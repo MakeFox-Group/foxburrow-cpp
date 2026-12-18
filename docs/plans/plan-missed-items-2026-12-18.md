@@ -372,7 +372,8 @@ Work is engine-first within a tier so one build and one test round cover as much
   next update): MOSS enhance denoise 0.6, distilled or not, one constant.
 - 5.2 DONE 12-18 (bot e911f85c; audited clean; the file is re-read when it changes, live on the test bot;
   prod gets it with its next update): Prompt Assist: the LoRA count and total-weight instructions removed.
-- 5.3 Wait estimates removed; the queue messages' wording unchanged.
+- 5.3 WRITTEN 12-18 (bot e5e900fc; built on the test bot; audit and the message check through Arden
+  running): wait estimates removed; the queue messages' wording unchanged.
 - 5.4 DONE 12-18: one default negative on both databases:
   `lazyloli, boring_e621_fluffyrock_v4, deformityv6, easynegative, bad-hands-5, bad anatomy, bad quality,
   low quality, signature, watermark, patreon, username, (human)`.
@@ -584,13 +585,684 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 ### Design agents (owner 12-18: up to three at a time, Opus 5.5 at medium effort, one research item each;
 ### each writes ONE design file and does no work; when an agent finishes, its design is rolled into THIS
 ### file and its own file is deleted)
-- 1.1 (with audit findings A1-A5): running, `design-encode-reservation-2026-12-18.md`.
+- 1.1 (with audit findings A1-A5): DESIGNED 12-18, rolled in below ("DESIGN 1.1: encode memory reserved before the next job is admitted (with audit findings A1-A5)").
 - 1.2 (with 1.3 and 8.1): running, `design-force-budget-per-job-2026-12-18.md`.
 - 2.3 (with 2.5's stored-variant defect): running, `design-plan-store-all-plans-2026-12-18.md`.
-- Queued, in order: 2.4; 3.1-3.4 (one agent); 2.2; 5.3; 5.5; 5.6; 8.4; 9.1; 9.2.
+- 2.4: running, `design-cold-plan-cost-2026-12-18.md`.
+- Queued, in order: 3.1-3.4 (one agent); 2.2; 5.5; 5.6; 8.4; 9.1; 9.2. (5.3 needed no design: owner 12-18.)
 
 ### No work (decided)
 - MOSS sampler menu (F.41); the Animate button on small pictures (F.43); repeat "Yes" on an old Animate
   price question; the output image check override (admins only); SDXL text encode's plans; the "5 s" figure;
   capped periodic checks (it was E19); novaFurryXL_V120's file (a false alarm); prod LoRA 40352 (removed
   12-18); backups (not ours).
+
+# DESIGNS (each written by a design agent 12-18 and rolled in here; the agent's own file is deleted)
+
+## DESIGN 1.1: encode memory reserved before the next job is admitted (with audit findings A1-A5)
+
+### Design: encode memory reserved before the next job is admitted (action plan 1.1, 2026-12-18)
+
+This design includes searching every bit of code for duplication and correcting it.
+
+Status: DESIGN COMPLETE, not built. It covers the five audit findings A1-A5 recorded in
+`docs/plans/plan-missed-items-2026-12-18.md` ("Findings of the owed audits", engine, encode overlap 488839a9)
+and replaces action 6.4 (`Job::weights_done` cleared on a requeue) with the claim-time check A5 asks for.
+Engine only (C++). No wire, database or bot change.
+
+#### Summary
+
+Today a video job that has finished its last weighted stage (decode) is marked `weights_done`
+(`work_queue.cpp:746-766`); it gives up its lane, its video slot and its main-lane slot, and the next job is
+admitted at once. Nothing is reserved for the encode that is still to run: its NVENC session, surface ring,
+conversion scratch and first-run code are claimed only when the encode itself is claimed, and by then the
+next job may hold the room (A1). Two encodes of one size are both planned against one idle session (A2);
+training and the other exemptions see no pending encode, so an encode can wait behind a long stage (A3);
+the lane flags are read before the claim lock (A4); nothing enforces that a weights_done job never runs
+weights again (A5). The design: at the mark, the job takes an **encode hold** on the card holding its
+decoded clip: an NVENC session **earmark** (an idle session, or a session slot to open) plus an ordinary
+ledger execution claim sized from the encode's exact plan for that earmark. Only once the hold is taken
+is the job marked weights_done. The encode's claim commits the hold as the tagger's stages commit their
+seat (no new planning, no new claim); every exit releases it through one RAII owner. A job that cannot
+take a hold keeps its lane and slot. At most the card's NVENC session count of jobs is in its encode.
+
+#### What the code does today
+
+All references are to the tree at 96cc5300 (2026-12-18).
+
+##### The mark
+- `src/work_queue.cpp:677-782` `WorkQueue::on_stage_complete`: for a video job not yet weights_done it
+  collects the job's unfinished stages (`:734-744`); if at least one non-Prep stage is left and none uses
+  model weights (`Stage::uses_model_weights`, false only for `LtxEncodeVideoStage`
+  `stage_decomposers.cpp:3702` and `H3EncodeVideoStage` `:4089`), it sets `Job::mark_weights_done()`
+  (`include/foxburrow/job.hpp:196-197`), calls `Gpus::mark_job_reservations_weights_done`
+  (`src/gpus.cpp:138-141` -> `Gpu::mark_job_reservation_weights_done` `gpu.cpp:2626-2634`: sets the row's
+  `weights_done = true`, `takes_lane = false`) and publishes `JobWeightsDone` (`:762-765`). Nothing is
+  reserved.
+- It runs on the lane's runner thread after the decode's claim was already released
+  (`gpu_runner.cpp:465` `release_stage_claim` precedes `:497-505` `on_stage_complete`).
+- `Job::counts_toward_main_lane()` (`job.hpp:187-189`) is false once weights_done: the job leaves
+  `main_lane_in_flight` and `live_lane_counts` (`work_queue.cpp:1639-1641`); the bot stops counting it
+  (`FoxBurrowWorker.cs:346-347`, `:4507-4511`, `:5164-5174`, via the `weights_done` job_event).
+
+##### What a weights_done row exempts (`src/gpu.cpp`)
+- `try_claim_stage` (`:1044-1576`): `encoding_only` (`:1134-1136`) bypasses the tagger seat (`:1172`), the
+  image-family limit (`:1249`), the video/image exclusion (`:1263-1273`) and max_parallel (`:1274-1294`).
+  Weights_done rows of other jobs are skipped by training admission (`:1207-1211`), the image-family limit
+  (`:1254`), the exclusion (`:1265`) and max_parallel (`:1280`).
+- `accepts_training_job` (`:2404-2414`) ignores weights_done rows; `accepts_job_family` (`:2503-2504`)
+  answers true at once for the job's own weights_done row, and skips other weights_done rows (`:2551`,
+  `:2559`); `job_reservation_count` (`:1730-1735`), `video_stages_active` (`:1842-1854`) and
+  `family_active_jobs` (`:1855-1861`) leave them out.
+
+##### The lane kept for the encode
+- `try_claim_stage:1137-1164` reads, before the claim lock, which weights_done jobs here have an encode
+  Ready or Pending that may run on this card; `:1295-1331` then refuses any other stage that would take the
+  card's last idle lane ("a lane is kept for a finished video's encode").
+- `EncodeRefusalNote` (`:1048-1074`) notes, on the way out of a claim of the encode that "tried for room" and
+  failed, `note_encode_refused` (`:2636-2644`), which sets `JobReservation::encode_refused`
+  (`include/foxburrow/gpu.hpp:1058-1060`): the keep ends, and the encode then waits, unreserved, for room.
+- `scheduler_driver.cpp:2447-2462` sorts a weights_done job's weightless stage first in every pass, and
+  `:3122-3125` wakes another pass once it is claimed.
+
+##### The encode's claim and its memory
+- The encode is planned like any stage: `Stage::resource_plans_for_inputs` (`stage_resource_plan.cpp:503-635`)
+  calls `ltx_resource_plans` / `h3_resource_plans`, which return `video_encoder_resource_plan`
+  (`ltx_resource_plan.cpp:264-266`, `h3_resource_plan.cpp:160-162`). That plan
+  (`video_encoder.cpp:1767-1807`) has `external_bytes` = the 4-surface NV12 ring at the clip's geometry
+  (`video_encoder_surface_bytes` `:973-981`) plus, when `VideoEncoderPool::has_idle` (`:1617-1627`) finds no
+  idle session that holds the video, the measured session bytes (`native_measure(device,
+  "nvenc_session_bytes_per_mpx")` x megapixels). `activation_bytes` covers the int32 NaN flag for
+  floating frames, a contiguous copy of strided frames, and the CUDA audio waveform's D2H staging. The
+  decoded clip itself is a funded allocation of the decode (counted in the ledger's `held`), added to the
+  plan only as `retained_input_bytes` (not part of the claim budget: `stage_resource_plan.hpp:177-196`).
+  `resource_plans_for_inputs` adds the first-run code forecast to `external_bytes`.
+- `try_claim_stage:1456-1464` claims `{durable, workspace, external}` with `Arena::claim_execution`
+  (reclaim on refusal, `vmm_space.cpp:2785-2819`), settles once, tries again; else refuses
+  ("execution storage and commitments require capacity").
+- At run time the encode opens or borrows a session inside its execution scope
+  (`gpu_runner.cpp:517` `ExecutionScope(stage_execution_owner)`): `VideoEncoderSession` ctor
+  (`video_encoder.cpp:2196-2238`) -> `VideoEncoderPool::acquire` (`:1480-1593`). Opening allocates the four
+  surfaces through `PitchedSurface::initialize` (`:480-500`, `claim_external` against the current execution)
+  and charges what the driver took beyond them as a standing charge (`open` `:1409-1436`,
+  `VmmSpace::charge_standing` `vmm_space.cpp:3007-3029`), which lowers the budget and is not part of any
+  claim. A reused session's surfaces stay charged as external under the execution that opened them.
+- Each card's pool count is set at boot to `min(lanes that may encode, max_parallel video)`
+  (`main.cpp:2550-2573`): **1 on glucose's 5090 and 5080** (glucose log 2026-12-18 06:50:14
+  "NVENC cuda:0: up to 1 session(s)"; sessions measured 9.9-21.5 MiB beyond their surfaces, same log
+  07:52-08:10). `acquire` throws "NVENC has no free session" when the count is reached with no idle session
+  and none being closed (`:1510-1526`).
+- `reconcile_video_demand` keeps a weights_done job's idle session open by adding its size to
+  `video_needs` and its card to `encoding_cards` (`scheduler_driver.cpp:647-658`, used at `:844-850`).
+
+##### The exits
+- Terminal (done, failed, cancelled, withdrawn): `Job::set_state` / `Job::fail` (`job.cpp:156-171`,
+  `:202-215`) -> `Gpus::mark_job_reservations_terminal` -> `Gpu::mark_job_reservation_terminal`
+  (`gpu.cpp:2605-2624`): erased now if no claim names the job, else marked terminal and erased by
+  `release_stage_claim` (`:1634-1652`).
+- Migration: `scheduler_driver.cpp:3119-3121` `Gpus::move_job_reservation` -> `Gpu::release_job_reservation`
+  (`gpu.cpp:2580-2603`) on every other card.
+- Requeue: `gpu_runner.cpp:481-494` -> `WorkQueue::requeue_stage` (`work_queue.cpp:784-834`): the stage is
+  Ready again with the card in its `oom_devices`; only `H3EncodeVideoStage` among the encodes is
+  `retriable()` (`stage_decomposers.cpp:4099`).
+
+##### Findings, restated against this code
+- **A1 (HIGH)**: between the mark and the encode's claim, the encode's workspace and external bytes are
+  in no claim. The next job is admitted in that window, and its claims may take the room; the encode is
+  then refused, `encode_refused` ends its kept lane, and it waits with its clip pinned for as long as the
+  next job's stage runs. Nothing caps how many jobs can be in that state on one card.
+- **A2 (MEDIUM)**: `has_idle` is a read, not a claim: two encodes on one card each plan without session
+  bytes against the same idle session; the second opens a session outside any claim (or, at a count of 1,
+  `acquire` throws).
+- **A3 (MEDIUM)**: training admission and every other weights_done exemption are blind to the pending
+  encode; a training segment claimed in the window takes lane and memory for minutes.
+- **A4 (LOW)**: `member_lanes_` reads `takes_lane` / `weights_done` before the claim lock (`gpu.cpp:1764-1775`)
+  and the row inserted at `:1337-1348` carries those values; a row inserted just after the mark keeps
+  `takes_lane = true` for the rest of the job.
+- **A5 (LOW)**: `weights_done` is never cleared and nothing checks that a weights_done job's claimed stage is
+  weightless (safe today only because `requeue_stage` cannot re-run a weighted stage after the mark).
+
+#### Owner rulings that bind this item
+
+- "I can't think of any good reason we shouldn't be starting the next job once all the weights are no
+  longer in use." (owner 2026-12-16 07:57, transcript chunk007.txt:2210, the origin of 0911b15e). The
+  overlap stays; this design makes it safe.
+- "Scheduling gaps (list D.33): TOP of the list (owner: 'these sound urgent')" and "the encode's footprint
+  is reserved before the next job is admitted (audit 12-16, F5)" (plan-missed-items, "Priorities and rulings",
+  lines 142-147).
+- REQUIREMENTS 7: "Coordinate checking and committing so another lane cannot spend the same capacity in
+  between." REQUIREMENTS 9: "One authoritative system accounts for memory ... No hidden engine allocations."
+  REQUIREMENTS 12 and memory `no-waiting-after-acceptance`: "Once work has been accepted by a burrow it
+  CANNOT wait; a card MUST be selected and space evicted IMMEDIATELY." REQUIREMENTS 14: ownership survives
+  cancellation and retries.
+- REQUIREMENTS 33 ("video:1 ... spans all stages and the gaps between them") was relaxed by the owner for the
+  weightless tail only (ruling above); the hold is what keeps the relaxation honest: the encode's room is a
+  commitment, not a hope.
+- Memory `no-guessed-sizes-in-admission`: every byte from shapes or measurement. Memory
+  `arena-no-fixed-no-reserve`: "No memory may sit reserved for a component that is not currently using
+  it." The hold is not a standing reserve: it lives from the mark until the encode ends (normally well under
+  a second, glucose sucrose figures 0.06-0.43 s, chunk007.txt:2214), sized for that one encode.
+- Memory `lazy-kernels-nvenc-video-keep-2026-12-08` (owner 12-08): "create it sized on the job. If the next
+  job is the same size or smaller, reuse it. Bigger, destroy it and recreate it" and the session stays open
+  "until such time the scheduler decides it's going to work on jobs of a different type"
+  (`video_encoder.cpp:1097-1106`). The earmark keeps both rules.
+- Memory `arena-shadow-lock-order` and the code's own rule (`gpu.cpp:1593-1594`): the arena is never asked
+  under `stage_claim_mu_`. Every release below runs after the card lock is let go.
+- Brief rules: no environment tunables, no silent fallback, unused code removed, nothing guessed.
+
+#### Research
+
+- NVIDIA Video Codec SDK 13.0, NVENC Programming Guide
+  (https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html):
+  input/output buffers "at least (1 + N_B)" for synchronous use, more recommended "to avoid resource hazards";
+  CUDA input must be `cuMemAlloc` memory registered with NV_ENC_REGISTER_RESOURCE; `nvEncReconfigureEncoder`
+  changes resolution within the `maxEncodeWidth/Height` set at session creation without a new session.
+  Supports: the surface ring (4 buffers, no B-frames: `video_encoder.cpp:984-988`) is fixed by geometry, and a
+  session sized to the largest video is reusable by smaller ones, so an idle session plus its existing
+  surfaces is a complete, exact resource for a smaller encode (the earmark's "reuse" case needs zero new
+  NVENC bytes).
+- NVENC Application Note 12.2/13.x (https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-application-note/):
+  concurrent sessions on non-qualified (GeForce) GPUs limited per system (8 in 12.2+). Supports: the session
+  is a scarce, countable resource and must be admitted like memory; `SessionGate` and the per-card pool count
+  already bound it; the earmark makes the per-card count an admission fact instead of a run-time throw.
+- NVIDIA developer forum, "Reducing NVENC Memory Usage"
+  (https://forums.developer.nvidia.com/t/reducing-nvenc-memory-usage/165325): a session initialised at
+  2880x1800 took about 130 MB before any frame. No official per-resolution table exists. Supports keeping
+  the session's bytes MEASURED per card model and megapixel (`nvenc_session_bytes_per_mpx`), never a constant;
+  glucose's own figures (9.9 MiB at 488x592, 21.5 MiB at 832x1216) agree in scale.
+- NVIDIA forum, "What is the recommended way to deal with NV_ENC_ERR_OUT_OF_MEMORY"
+  (https://forums.developer.nvidia.com/t/what-is-the-recommended-way-to-deal-with-nv-enc-err-out-of-memory/319472):
+  OUT_OF_MEMORY under VRAM pressure is memory, not session count. Supports reserving the session's memory,
+  not only its count.
+- Kubernetes scheduling framework, Reserve/Unreserve/Permit
+  (https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/): "The Reserve phase happens
+  before the scheduler actually binds ... It exists to prevent race conditions while the scheduler waits for
+  the bind to succeed"; Unreserve "must be idempotent and may not fail" and runs on every later failure.
+  Supports the shape here: a reservation taken before capacity is handed to anyone else, consumed by the
+  binding step (the encode's claim), and an idempotent, non-failing release on every other path (RAII
+  owner whose destructor cannot throw).
+- vLLM v1 KV cache manager (https://docs.vllm.ai/api/vllm/v1/core/kv_cache_manager.html): `reserved_blocks`
+  are "free blocks that must be left available for other in-flight sequences to complete", and "the actual
+  allocation is only made if it fits within (free blocks - reserved_blocks)". Supports reserving an in-flight
+  job's tail before admitting new work, rather than admitting and preempting; PagedAttention
+  (https://arxiv.org/pdf/2309.06180) shows the alternative (preempt and recompute) costs work, which the
+  owner forbids here ("no waiting after acceptance").
+- Reactive Streams specification (https://github.com/reactive-streams/reactive-streams-jvm/blob/master/README.md):
+  "all buffer sizes are to be bounded and these bounds must be known and controlled"; a publisher never
+  emits beyond demand. Supports the backpressure rule: a job enters the overlap only when a hold (a bounded
+  slot) is granted, so the number of jobs in their encode per card is bounded by a known figure, and when
+  none is granted the upstream (the next job's admission) waits by the job keeping its lane, never by an
+  unbounded pending set.
+- Where the web and the requirements differ: the web's common answer to a full tail is preemption
+  (vLLM) or rejection (Kubernetes deny); the requirements forbid both for accepted work, so the design never
+  preempts or refuses a held encode, and a job that cannot get a hold simply keeps the lane it already holds
+  (no new waiting is created).
+
+#### The duplication search
+
+Searched both repositories (`grep` over `src`, `include`, `tools`, `tests` of the engine and
+`src/makefoxsrv` of the bot) for mechanisms that do what this item needs: a reservation that outlives a
+stage, a claim handed to a later stage, a "claim, settle, claim again" sequence, idle-session predicates,
+job@attempt keys, "does any claim name this job" scans, and weights_done handling.
+
+| Found | Where | What the design does |
+|---|---|---|
+| A standing execution claim that later stages commit into: the tagger's seat | `gpu.cpp:2065-2167` `claim_tagger_seat`, `:2316-2375` `claim_tag_stage` (commits the seat's plan, `claim.execution = tagger_execution_`, no claim of its own), `:2178-2193` `release_tagger_seat` | **Reused as the pattern**: the encode hold is the same idea (claim held by an owner name, a stage commits its precomputed plan under that owner). The shared parts are factored out (next two rows); the hold is a field of the existing `JobReservation`, not a new map. |
+| "claim_execution; settle_wait_all; claim_execution again" | `gpu.cpp:1456-1464`, `gpu.cpp:2101-2107`, `tensor_transfer.cpp:65-69` | **Generalised** into `Arena::claim_execution_settled(owner, budget, shared)` (`cuda_arena.hpp`, beside `claim_execution`); all three sites and the new hold call it. |
+| StageClaim construction (stage, execution, job, attempt, members, family, op, model, inputs, empty-member refusal) | `gpu.cpp:1112-1128` (`try_claim_stage`), `gpu.cpp:2325-2338` (`claim_tag_stage`) | **Generalised** into `Gpu::make_stage_claim_(const Stage&, std::string family, const std::vector<torch::Tensor>&, std::shared_ptr<const std::string> execution, std::string& reason) -> std::optional<StageClaim>`; both sites and the hold's commit use it. |
+| "does any stage claim name job@attempt" scans | `gpu.cpp:1311-1316` (keep), `:1639-1645` (`release_stage_claim`), `:2585-2591` (`release_job_reservation`), `:2610-2616` (`mark_job_reservation_terminal`) | **One helper** `Gpu::job_claimed_locked_(const std::string& job, std::uint64_t attempt, const std::string* except_stage = nullptr) const`; all four sites use it. |
+| Idle reusable session predicate (healthy, not leased, not tearing_down, not discard, big enough) | `video_encoder.cpp:1494-1500` (`acquire`), `:1622-1625` (`has_idle`), `:1638-1643` (`close_idle`), `:1473` (`await_slot`), `:1513-1515` (replacement choice) | **One predicate** `VideoEncoderPool::idle_locked_(const Impl&)` (healthy, `!leased`, `!tearing_down`, `!discard`, `!earmark`) plus `holds_(const Impl&, w, h)`; every site uses them. |
+| Keeping a weights_done job's idle session open | `scheduler_driver.cpp:647-658` (`encoding_cards`, `video_needs`), `:844-845` | **Deleted**: the earmark itself protects the session (`close_idle` skips an earmarked session). The weights_done branch becomes `continue`. |
+| The refusal note that ends the kept lane | `gpu.cpp:1048-1074` `EncodeRefusalNote`, `:1357` / `:1552` `tried_for_room`, `:2636-2644` `note_encode_refused`, `gpu.hpp` `encode_refused` field and declaration | **Deleted**: a held encode is never refused for room, and an unheld one is the general claim path. |
+| `has_idle` as a plan input | `video_encoder.cpp:1799` | **Replaced**: the plan reads the earmark of the current execution (exact); without one (placement's estimate) it uses `has_idle` with earmarked sessions excluded. |
+| job@attempt key strings built by hand | `gpu.cpp` (16 sites: `:1186`, `:1231`, `:1314`, `:1339`, `:1638`, `:1770`, `:1848`, `:2405`, `:2475`, `:2582`, `:2607`, `:2628`, `:2638` and the rest found by `grep '"@" + std::to_string' src/gpu.cpp`), `scheduler_driver.cpp:457, 659, 995, 999, 1220, 1242, 2273`, `dispatcher.cpp:3036, 3237`, `scheduler.cpp:1263`, `train_stages.cpp:624` | **One function** `foxburrow::job_attempt_key(std::string_view job, std::uint64_t attempt)` in `include/foxburrow/job.hpp`; every listed site converts. (Not converted, different keys: `dit_fit_record.cpp:100`, `safetensors.cpp:442,1084`, `moss_pipeline.cpp:250`, `train_state.cpp:834`, `model_type.cpp:90`, `stage_decomposers.cpp:2929,3731`, `s3_dit.cpp:768`, `scheduler_driver.cpp:1516`.) |
+| Standing charge that does not know the execution it belongs to | `video_encoder.cpp:1423` -> `vmm_space.cpp:3007` | **Extended**, not duplicated: `charge_standing` takes the execution owner and draws the bytes out of that claim's unspent external plan (see design 4). |
+| Periodic retirement of per-card job records by live keys | `gpu.cpp:2399-2402` `retain_training_misfits`, called at `scheduler_driver.cpp:1066` | **Reused**: the hold leak sweep is `retain_encode_holds(live_keys)` beside it, fed by the same `live_keys` set. |
+| Bot's weights_done handling | `FoxQueue.cs` `WeightsDone`, `FoxBurrowWorker.cs:346-347, 4507-4511, 5164-5174` | **Unchanged**: the frame still means "holds no slot here"; it is now sent only after a hold is taken. |
+
+No second reservation system exists anywhere else in either repository (searched `reserve`, `hold`,
+`earmark`, `standing`, `claim_execution`, `ExecutionScope`).
+
+#### Alternatives considered and why each lost
+
+1. **Do not overlap; revert 0911b15e.** Loses the owner's ruling (start the next job once the weights are no
+   longer in use) and 0.3-1 s per video (chunk007.txt:2214).
+2. **Keep the lane until the encode has claimed (no hold).** Safe but gives up the overlap on every video,
+   because the encode's host prep must finish first; and a 1-lane card would still serialise. Lost to the
+   ruling.
+3. **Reserve only bytes (the auditor's outline) without an NVENC earmark.** Fixes A1's memory, not A2: the
+   session itself is a counted resource (count 1 on glucose); two holds could both plan "reuse" of one idle
+   session, and the second's encode would open outside its plan or throw at `acquire` (`:1525`).
+4. **Take the hold on the scheduler thread in the next pass instead of in `on_stage_complete`.** Works (the
+   job keeps its lane until then) but delays the overlap by one pass, and needs a new "pending mark" state.
+   The runner thread is a CUDA thread of the card, the encode plan is a closed formula (no trace), and the
+   hold's claim reclaims exactly as a stage claim does; doing it at completion is simpler and earlier.
+5. **A separate `encode_holds_` map on Gpu.** A sibling of `job_reservations_` keyed the same way, with its own
+   erase sites to keep in step; lost to a field on `JobReservation`, whose every erase site already exists.
+6. **Re-plan the encode at its claim and only "credit" the hold.** Two plans for one stage that can differ
+   (an earmark taken in between); the tagger's precedent (commit the seat's plan) is exact and cheaper.
+7. **Take a new hold after a requeue or migration.** Adds nothing: the job no longer holds a lane anywhere,
+   its encode is placed first in every pass, so its next claim is the first to see any room; a reservation
+   cannot create room that no card has (reasoning in design 7).
+8. **Raise each card's NVENC count to video concurrency + 1** so a second hold can always earmark. Not
+   needed: an encode runs in tenths of a second and the next video's decode is tens of seconds away, so one
+   session per video card serves the overlap; and the count also bounds the system-wide GeForce session
+   limit (`main.cpp:2568`). Raising it would hold more driver memory for nothing. A job refused a hold
+   because the session is busy keeps its lane: that is the intended backpressure.
+
+#### The design
+
+##### 1. Data structures
+
+`include/foxburrow/video_encoder.hpp`:
+
+```cpp
+// A card's NVENC session promised to one encode (its execution owner) until that encode
+// leases it or the promise is released. reuse: an idle open session at least the video's
+// size, its surfaces already charged; otherwise a session slot to open at exactly the
+// video's size (replacing an idle smaller one at the card's count when `replaces`).
+struct NvencEarmark {
+    std::uint64_t id = 0;
+    int device = -1, width = 0, height = 0;
+    bool reuse = false, replaces = false;
+};
+// Earmarks a session for `execution` (the hold's owner name) or says why none can be:
+// every session of the card is leased or earmarked (count reached), or the video exceeds
+// the card's NVENC cap. Never blocks.
+std::optional<NvencEarmark> earmark_video_encoder(int device, int width, int height,
+                                                  const std::string& execution, std::string& reason);
+void release_video_encoder_earmark(std::uint64_t id) noexcept;   // idempotent
+```
+
+`VideoEncoderPool` (in `video_encoder.cpp`) gains `struct Earmark { int device; std::string execution;
+Impl* session /* reuse */; Impl* replaced /* open at count */; int width, height; }`,
+`std::map<std::uint64_t, Earmark> earmarks` and `std::uint64_t next_earmark = 0`, all under `pool.mutex`;
+`Impl` gains `std::uint64_t earmark = 0` (the earmark that holds it; for a reuse earmark the session, for an
+open-at-count earmark the idle session it will replace).
+
+`include/foxburrow/gpu.hpp`, private:
+
+```cpp
+// A finished video's encode, held on this card from the mark until its claim ends
+// (design-encode-reservation-2026-12-18). Owns a ledger execution claim and an NVENC
+// earmark; its destructor gives back both and cannot throw. Destroyed only outside
+// stage_claim_mu_ (the arena is never asked under it).
+struct EncodeHold {
+    fb::Arena* arena = nullptr;
+    std::shared_ptr<const std::string> execution;   // "encode:<job@attempt>@cuda:<n>#<seq>"
+    fb::VmmSpace::ExecutionBudget budget{};
+    StageResourcePlan plan;                         // the encode's plan for this earmark
+    NvencEarmark earmark;
+    std::string stage;                              // the encode stage's id
+    EncodeHold() = default;
+    EncodeHold(EncodeHold&&) noexcept;              // leaves the source empty
+    EncodeHold& operator=(EncodeHold&&) noexcept;
+    ~EncodeHold();                                  // release_video_encoder_earmark, release_execution
+};
+```
+
+`JobReservation` gains `std::optional<EncodeHold> encode_hold;` (unconsumed hold) and loses
+`encode_refused`. `StageClaim` gains `std::optional<EncodeHold> encode_hold;` (the consumed hold: the claim
+owns it, so `release_stage_claim` releases it when the claim's node is destroyed). `MemberLane` gains
+`std::shared_ptr<const Job> job` (for the re-read under the lock, A4).
+
+Public on `Gpu`:
+
+```cpp
+// The mark (WorkQueue::on_stage_complete): takes the encode hold for `encode` here and, only
+// then, marks the job weights_done (row and Job, under this card's claim lock). False with a
+// reason when it cannot: the job then keeps its lane and slot.
+bool reserve_encode(const Stage& encode, Job& job, const std::vector<torch::Tensor>& inputs,
+                    std::string& reason);
+// The plan an unconsumed hold here will commit for `stage`, for placement (Scheduler::place).
+std::optional<std::pair<StageResourcePlan, std::shared_ptr<const std::string>>>
+    encode_hold_plan(const std::string& stage) const;
+// Releases holds whose job@attempt is not in `live` (a defect if any is found).
+void retain_encode_holds(const std::set<std::string>& live);
+```
+
+##### 2. What is reserved, computed from what
+
+For the encode stage `E` of job `J`, on card `C`, with `inputs = E.retained_inputs(stage_bus)` (the decoded
+clip, and for H3 the waveform):
+
+1. **NVENC**: `earmark_video_encoder(C, width, height, owner)` where width/height are read from
+   `inputs.front()` exactly as `video_encoder_resource_plan` reads them (`:1773-1774`). Decision, under
+   `pool.mutex`, in this order:
+   - the smallest session of `C` with `idle_locked_` and `holds_(w, h)`: **reuse** (`session->earmark = id`);
+   - else if `open_now + opening + open_earmarks(C) < count`: **open** (a free slot);
+   - else the first `idle_locked_` session of `C` (smaller than the video): **open, replaces** it
+     (`session->earmark = id`, so no other earmark or video takes it);
+   - else refuse: "all <count> NVENC session(s) of cuda:<C> are leased or earmarked"
+     (or "... one is being closed" when a session is `tearing_down`).
+   `open_earmarks(C)` counts open earmarks that do not replace a session (a replacing one reuses a slot).
+2. **Plan**: `E.resource_plans_for_inputs(C, inputs)` run inside `fb::ExecutionScope(owner)`.
+   `video_encoder_resource_plan` looks up the earmark of `(device, ExecutionScope::current())`:
+   - reuse: `external_bytes` gets **no** NVENC bytes (the session and its surfaces exist and are charged);
+   - open (with or without replace): `external_bytes` = `video_encoder_surface_bytes(w, h, device)` + measured
+     session bytes (`nvenc_session_bytes_per_mpx` x w x h / 1e6) when a measure exists for the card model;
+   - no earmark (placement's estimate for a card that holds none): today's formula, with `has_idle`
+     excluding earmarked sessions.
+   `activation_bytes` is unchanged (NaN flag, strided copy, audio staging). `resource_plans_for_inputs` adds
+   `input_copy_bytes` (zero: the clip is on `C`), `retained_input_bytes` (the clip, not in the budget) and
+   the first-run code forecast. The budget is `{plan.durable_bytes(), plan.workspace_bytes(),
+   plan.external_bytes}`, exactly what `try_claim_stage` would claim (`:1383-1384`).
+   The first session ever opened on a card model has no measure yet: its session bytes are not in the plan
+   and are taken from the budget by the standing charge when the session is measured (as today, and as the
+   first run of any kernel is, `native_kernel_residency`); the measure is recorded at once in
+   `<cache>/native_code.tsv` (`record_native_measure`), so every later plan has it.
+3. **Ledger**: `arena->claim_execution_settled(owner, budget, {})` (reclaim, settle, retry). This is an
+   ordinary `ExecutionClaim` (`vmm_space.hpp:1010-1020`): its unspent bytes count in every
+   `execution_held_locked_` (`vmm_space.cpp:2505-2537`), so every other claim, every `project_execution`
+   in placement and every training claim sees the encode's room as taken.
+
+The hold therefore reserves exactly the encode's own new bytes: its workspace, its new NVENC surfaces and
+session when one must be opened, its first-run code, and the NVENC session itself (by count). The clip and a
+reused session's memory are already charged in the ledger as funded allocations and are not charged twice.
+
+##### 3. When it is taken (the mark), and the order of operations
+
+`WorkQueue::on_stage_complete` (`work_queue.cpp:746-766`) becomes:
+
+1. Collect the job's unfinished stages as today. If at least one non-Prep stage is left and none uses weights:
+   find the single non-Prep weightless stage `E`. More than one is a decomposer defect: log
+   `[encode-hold] job=... has N weightless stages; it keeps its lane` at error and do not mark.
+2. `inputs = E->retained_inputs(*stage_bus_)`. The clip's card `C` = `inputs.front().device().index()`
+   (must be CUDA; else log warn and do not mark).
+3. Candidate cards: `C`, then (if different) the card holding the job's row
+   (`Gpus::card_holding_job(job, attempt)`, a scan of `has_job_reservation`). For each, call
+   `card.reserve_encode(*E, job, inputs, reason)`; stop at the first success.
+4. On success: `Gpus::instance().mark_job_reservations_weights_done(job, attempt)` (rows of this job on other
+   cards, if any, stop holding lanes), `Gpus::instance().move_job_reservation(job, attempt, held_card)`
+   (other cards' rows are released or marked moved, as at a migration), publish `JobWeightsDone`.
+5. On failure: `spdlog::warn("[encode-hold] action=refused job={} attempt={} cuda={} reason={} (it keeps
+   its lane and slot until its encode is done)")`. No mark, no event: the job holds its lane, video slot
+   and main-lane slot as before 0911b15e, and its encode is claimed through the inline hold (section 6).
+   Exceptions from planning are caught here and handled the same way, with the exception's text as reason.
+
+`Gpu::reserve_encode(E, J, inputs, reason)`:
+
+1. Refuse (no lock) when: card not Online, arena missing or `failed_completion()`, `!stage_allowed_on(E, *this,
+   J)` (`stage_placement`'s shared predicate: policy, pin, arena), `E.oom_devices()` contains this card.
+2. `take_encode_hold_(E, inputs, reason)` (private): builds the owner name
+   `"encode:" + job_attempt_key + "@cuda:" + n + "#" + seq` (a fresh name each time, as the tagger's seat,
+   `gpu.cpp:2082-2087`, because ledger usage rows are keyed by name), earmarks, plans in the owner's
+   `ExecutionScope` under `PlanNoTraceScope` (the encode plan is a formula; nothing is traced), claims. Any
+   step's failure releases what was taken (the `EncodeHold` destructor) and returns `std::nullopt`.
+   Logged at info: `[encode-hold] action=take job= attempt= cuda= session=reuse|open|open-replacing WxH
+   workspace_mib= external_mib=`.
+3. Under `stage_claim_mu_`:
+   - if `J.state()` is terminal: move the hold to a local (destroyed after the lock), refuse "job ended".
+     (Ordering: `Job::set_state` stores the terminal state before `mark_job_reservations_terminal` takes
+     each card's lock, so either we see it here, or the terminal mark runs after us and releases the hold.)
+   - find the row `job_attempt_key(J)`; if absent, insert `JobReservation{job, attempt, family,
+     established = true, terminal = false, moved = false, takes_lane = false, weights_done = true}` (the H3
+     case where the clip's card lost the job's row to the audio decode's card), subject to the same rules a
+     card applies to an encode it has no row for: refuse if `training_owner_` names another job,
+     `embed_exclusive()`, or `video_awaited_by_` is non-empty without this job.
+   - an existing row that already has an `encode_hold` is a defect: refuse (logged error).
+   - set `row.encode_hold = std::move(hold)`, `row.weights_done = true`, `row.takes_lane = false`, and
+     `J.mark_weights_done()` **inside the lock** (A4, section 8).
+4. Return true. After the lock: `StatusBroadcaster` is notified by the caller's event as today.
+
+##### 4. How it passes to the encode's claim
+
+`Gpu::try_claim_stage` (`gpu.cpp:1044`), for a stage `S`:
+
+1. **A5 check** (first, after `member_lanes_`): for every member with `job && job->weights_done()`, if
+   `S.uses_model_weights()` throw `std::logic_error("stage <id> (<op>) runs model weights for job <key>, whose
+   weights are done")`. The scheduler's catch (`scheduler_driver.cpp:3150-3157`) fails the stage with that
+   text: loud, never silent. This replaces action 6.4.
+2. **The hold path.** If `S` is weightless and its single member job's row here holds an `encode_hold` with
+   `hold.stage == S.id()`: build the claim with `make_stage_claim_(S, family, inputs, hold.execution, reason)`,
+   set `claim.budget = hold.budget`; under the lock re-check `stage_claims_.count(S.id())` ("stage already
+   claimed") and that the row still holds the hold; move the hold from the row into `claim.encode_hold`;
+   mark other claims `alone = false`; emplace. After the lock: `S.commit_resource_plan(cuda, hold plan)`.
+   No admission rule but those two applies (the job was admitted here when its hold was taken; the hold is
+   its commitment), no planning, no `claim_execution`. Logged `[encode-hold] action=commit`. The runner then
+   runs `S` under `ExecutionScope(claim.execution)` (`gpu_runner.cpp:517`), so its allocations draw on the
+   hold's claim; its `VideoEncoderSession` finds the earmark by the same owner name.
+3. **Held elsewhere.** If `S` is weightless and its job's row on another card holds an unconsumed hold for
+   `S`, and that card is Online with a working arena and not in `S.oom_devices()`: refuse here, transient,
+   "its encode is held on cuda:<n>". The pass excludes this card and re-places at once
+   (`scheduler_driver.cpp:3095-3102`), so it lands on the hold's card.
+4. **Inline hold (an encode with no hold anywhere usable).** Everything up to the claim block is as today
+   (admission checks with `encoding_only`). In place of the plan selection and `claim_execution` block
+   (`:1356-1464`), a weightless stage calls `take_encode_hold_(S, inputs, reason)` on this card (refusal:
+   reason from the earmark or the ledger, transient), inserts the row as today (flags re-read, section 8)
+   and commits the hold exactly as step 2. So **every** encode, held at the mark or not, runs under an
+   earmark and a hold: one path. (The general plan selection is not needed for the encode: it has one
+   plan, `ltx_resource_plans` returns it alone.)
+
+`VideoEncoderPool::acquire(params, device)`: looks up the earmark whose `(device, execution)` equals
+`(device, *fb::ExecutionScope::current())`. None: `TORCH_CHECK(false, "NVENC session acquired without an
+earmark")` (every encode is claimed through a hold; the two callers, `ltx_pipeline.cpp:1312` and
+`minimax_h3_pipeline.cpp:1569`, run only inside encode claims; `tests/video_encoder_check.cpp` is changed to
+take an earmark and an execution claim, step 10). Reuse earmark: lease that session (`earmark = 0`,
+`leased = true`), `begin_job`. Open earmark: close `replaced` first if any, then `open` + `begin_job`, counting
+in `opening` as today. The earmark entry is erased when leased. The `await_slot` loop in the
+`VideoEncoderSession` ctor stays only for the case a replacing earmark's session is being closed by the
+card's closer (it cannot be: `close_idle` skips earmarked sessions, see below), so `await_slot` and its
+`closed_cv` waits are **deleted** with `acquire`'s null return; `acquire` then never returns null.
+
+Opening a session inside a hold: `open` calls `arena->charge_standing(bytes, name, *ExecutionScope::current())`.
+`VmmSpace::charge_standing(bytes, owner, const std::string& execution)` (the one overload; the ownerless form
+is deleted: its only caller is `open`) lowers the budget by `taken` as today and, under the same `mu_`,
+lowers the named claim's `budget.bytes[2]` by `min(taken, remaining external)`. Held and budget then fall by
+the same amount for the part that was planned: the session's bytes are counted once (as a standing charge),
+not twice (as a standing charge and as the claim's unspent plan). `release_standing` is unchanged.
+
+`close_idle` and the replacement choice use `idle_locked_`, which is false for an earmarked session: an
+earmarked session is never marked for closing and never replaced by another video. `has_idle` (placement
+estimate) uses `idle_locked_` too.
+
+##### 5. How it is released, on every exit
+
+All releases destroy an `EncodeHold` outside `stage_claim_mu_`: the site extracts the row's node or moves the
+optional into a local, unlocks, and lets it go. `~EncodeHold` calls `release_video_encoder_earmark(id)`
+(idempotent: an earmark already consumed by `acquire` is gone; a reuse earmark clears `session->earmark`; an
+open-replacing earmark clears `replaced->earmark`) then `arena->release_execution(*execution)` (idempotent:
+`execution_claims_.erase` of an absent key). Neither throws.
+
+| Exit | Where | What happens |
+|---|---|---|
+| Encode finishes | runner -> `release_stage_claim` (`gpu.cpp:1605`) | The claim's node is extracted (owns `encode_hold`); native code is charged (`account_native_code`, unchanged order); `arena()->release_execution(*claim.execution)` (changed from `release_execution(stage)`: for ordinary claims the two names are equal); the node is destroyed after the lock, its hold's destructor finding both already released. Then `Job::set_state(Done)` -> terminal -> the row is erased. |
+| Encode fails (not retried) | same, then `on_stage_failed` -> job Failed | Same as above; terminal erases the row. |
+| Encode retried (H3 is `retriable()`), OOM requeue | runner `release_stage_claim`, then `requeue_stage` | The hold was consumed by the claim and is released with it. The requeued encode carries the card in `oom_devices`; it is placed first in every pass and claimed elsewhere through an inline hold (section 4 step 4). |
+| Cancelled, withdrawn, failed elsewhere, stall watchdog (before the encode is claimed) | `Job::set_state` / `Job::fail` -> `mark_job_reservation_terminal` | No claim names the job: the row's node is extracted and destroyed after the lock (releasing the hold). |
+| Cancelled while the encode runs | same | The row is marked terminal; the hold is in the claim; released at `release_stage_claim`, which then erases the row. |
+| Migration (hold card offline, arena failed, or the encode refused there for good) | scheduler `move_job_reservation` after the encode's claim on another card | `release_job_reservation` on the hold card: no claim names the job there, so the row is extracted and destroyed after the lock (releasing the hold; on a failed arena the release is a map erase). |
+| A claim of the encode rolled back after taking an inline hold | `try_claim_stage` catch (`:1551-1563`) and `ClaimRollback` (`scheduler_driver.cpp:3126-3147`) | `release_stage_claim` releases it as above; the inserted row, not established, is erased as today. |
+| Burrow restart | process exit | The hold, like the jobs and the arena, does not outlive the process (accepted policy: a restart ends running jobs). Nothing needs to survive. |
+| Any hold left on a row whose job@attempt is no longer live (a defect) | `retain_encode_holds(live_keys)` beside `retain_training_misfits` (`scheduler_driver.cpp:1066`) | Released, logged at error `[encode-hold] action=release reason=swept (defect: a hold outlived its job)`. |
+
+Each release logs `[encode-hold] action=release job= attempt= cuda= reason=claim-ended|terminal|moved|swept`.
+
+##### 6. When it cannot be taken
+
+- **At the mark**: the job is not marked weights_done. It keeps its lane, its video slot and its main-lane
+  slot, so the next job is not admitted on that lane (backpressure, exactly the pre-overlap behaviour); the
+  bot keeps counting it (no `weights_done` frame). Logged at warn with the reason (section 3). Its encode,
+  when Ready, takes an inline hold at its claim on the card it runs on (section 4 step 4); a refusal there
+  (session still leased by the previous encode, or no room) is transient, and the encode is retried first in
+  every pass; the reasons it could be refused (another encode's session, or a stage of this card's other
+  jobs) end within one encode or one stage of jobs admitted before the mark. No new waiting is created:
+  without a hold the job still owns the lane it held all along.
+- **At an inline claim**: a transient refusal with the earmark's or the ledger's reason, as any claim.
+
+##### 7. Requeue and migration take no new hold
+
+After a requeue or a migration the job holds no lane anywhere, and its encode is sorted first in every pass
+(`scheduler_driver.cpp:2447-2462`). A hold taken then on card B would need the same room the encode's own
+claim needs on B in the same pass; it cannot create room that B does not have. So the inline hold at the
+claim is the reservation, taken at the first moment it can be. The lane keep (section 9) applies only to the
+hold's card, and only while its hold is unconsumed, so a requeued encode no longer holds back its old card's
+last lane (the chunk008.txt:138 finding).
+
+##### 8. Locking and the flag race (A4)
+
+- The row's `weights_done`/`takes_lane` and the Job's `weights_done` are set together inside the hold card's
+  `stage_claim_mu_` (section 3 step 3), Job first.
+- `member_lanes_` keeps its pre-lock read for `lanes_admit_locked_` (a stale `takes_lane = true` only makes
+  that check stricter), and records `entry.job`. The row insertion (`gpu.cpp:1337-1348`) re-reads, **under
+  the lock**, `takes_lane = !entry.job || entry.job->counts_toward_main_lane()` and `weights_done =
+  entry.job && entry.job->weights_done()`. A claim on card B that inserts after the hold card's lock was
+  released sees the Job's store (it happened before that release, and B's insertion follows in the job's own
+  ordering through the work queue); a row inserted before is fixed by step 4 of section 3
+  (`mark_job_reservations_weights_done` on every card after the hold).
+- Lock order: `stage_claim_mu_` is never held across `take_encode_hold_` (earmark: `pool.mutex`; plan; ledger:
+  `VmmSpace::mu_`), nor across any hold's destruction. `pool.mutex` and `VmmSpace::mu_` are never nested in
+  either order by the new code (`charge_standing` is called from `open` with no pool lock held, as today).
+
+##### 9. The lane keep, re-keyed
+
+`try_claim_stage:1137-1164` and `:1295-1331` keep their logic, keyed on `reservation.encode_hold.has_value()`
+instead of `weights_done && !encode_refused`. The `encodes_ready` scan stays (Ready or Pending, allowed here,
+not out of memory here). Since a held encode is never refused for room, the keep lasts from the mark until
+the encode's host prep has run and its claim is made: milliseconds plus one pass. It applies to every
+incoming stage, training included (the keep check is generic), which with the hold answers A3.
+
+##### 10. Training and the other exemptions (A3)
+
+- Memory: the hold's claim is in `execution_held_locked_`, so a training segment's `claim_execution`
+  (`try_claim_stage` for `family == "train"`), every image job's claim and placement's `project_execution`
+  see the encode's room as taken. A training segment that needs the whole card is refused while the hold
+  exists and is claimed in the next pass after the encode ends (tenths of a second); the encode can no
+  longer wait behind training.
+- Lane: the keep (section 9) refuses a training stage that would take the card's last idle lane while an
+  encode is held and not yet claimed.
+- `accepts_training_job` (`:2410-2412`), `try_claim_stage:1207-1211`, `:1254`, `:1265`, `:1280`,
+  `accepts_job_family:2503-2504, 2551, 2559` keep skipping weights_done rows: what those rules protect
+  (lanes, video/image exclusion, family caps) is not what a weightless encode needs; its memory and its
+  session are now the hold's. Comments at each site are updated to say so ("its memory is its encode hold").
+- `image_family_excluded` (`:2655-2665`) counts only image rows; a video row is never image: unchanged.
+
+##### 11. How many jobs may be in their encode on one card
+
+At most `video_encoder_session_capacity(card)` (the pool's count, `main.cpp:2550-2573`): every job in its
+encode holds an earmark or a leased session of that card, and the earmark refuses beyond the count. On
+glucose's two cards and sucrose's that is 1. Across the burrow the boot check keeps the sum within
+`[defaults] nvenc_max_sessions` (`main.cpp:2568`), under the GeForce per-system limit. The comment at
+`main.cpp:2550-2554` is rewritten to say the count is also the number of jobs that may be in their encode on
+the card.
+
+##### 12. Placement of a held encode
+
+`Scheduler::place` `plans_for` (`scheduler.cpp:688-705`): if `card.encode_hold_plan(stage.id())` returns a plan,
+`plans_for` returns `{that plan}` for that card. `select_stage_resource_plan` gains a final parameter
+`const std::shared_ptr<const std::string>& credited_execution = nullptr`, pushed into `completed` before the
+first projection (`stage_resource_plan.cpp:972-976`): the hold's own claim is not counted against its own
+plan, so the hold's card always projects a fit with no eviction. Callers: `scheduler.cpp:946`, `:1094` pass the
+hold's execution when the card has one; `scheduler.cpp:260` and `gpu.cpp:1363/1377` pass nothing (the
+latter is no longer reached by encodes).
+
+##### 13. What is deleted
+
+`EncodeRefusalNote`, `tried_for_room`, `claimed_here` (`gpu.cpp:1048-1074`, `:1357`, `:1548`, `:1552`);
+`Gpu::note_encode_refused` and its declaration; `JobReservation::encode_refused`; the weights_done branch of
+`reconcile_video_demand` (`scheduler_driver.cpp:647-658`) and `encoding_cards` (`:529`, `:844`);
+`VideoEncoderPool::await_slot` and the null return of `acquire` (`video_encoder.cpp:1459-1479`, `:1516-1524`,
+the ctor loop `:2224-2235` becomes one `acquire`); the ownerless `charge_standing`; the three hand-written
+"claim, settle, claim" sequences; the hand-built job@attempt strings listed above; action 6.4 in the plan.
+
+##### 14. Compatibility during the rollout
+
+Engine-internal. The `weights_done` job_event and the welcome resync keep their shape and meaning ("holds no
+slot here"); the bot needs no change, and a bot that predates `weights_done` ignores it as today. Burrows on
+different versions differ only in whether a video's tail overlaps the next job. No INI key is added or
+removed.
+
+#### Step-by-step implementation plan
+
+Each step is committed and pushed as written (repository rule); the build happens once at the end.
+
+1. `include/foxburrow/job.hpp`: `job_attempt_key(std::string_view, std::uint64_t)`; convert every listed site
+   (gpu.cpp, scheduler_driver.cpp, dispatcher.cpp, scheduler.cpp, train_stages.cpp).
+2. `include/foxburrow/cuda_arena.hpp`: `Arena::claim_execution_settled`; convert `gpu.cpp:1456-1464`,
+   `gpu.cpp:2101-2107`, `tensor_transfer.cpp:65-69`.
+3. `vmm_space.hpp/.cpp`, `cuda_arena.hpp`: `charge_standing(bytes, owner, execution)` drawing from the claim's
+   unspent external plan; delete the ownerless form.
+4. `video_encoder.hpp/.cpp`: `NvencEarmark`, `earmark_video_encoder`, `release_video_encoder_earmark`;
+   pool `earmarks`; `Impl::earmark`; `idle_locked_`/`holds_` and their five uses; `acquire` by earmark (no
+   null return); `await_slot` and the ctor loop removed; `open` charges standing against the execution;
+   `video_encoder_resource_plan` reads the current execution's earmark. Update the comment block at
+   `:1097-1106`.
+5. `gpu.hpp/.cpp`: `EncodeHold` (move-only RAII); `JobReservation::encode_hold`, `StageClaim::encode_hold`,
+   `MemberLane::job`; `make_stage_claim_` (used by `try_claim_stage`, `claim_tag_stage`, the hold commit);
+   `job_claimed_locked_` (four sites); `take_encode_hold_`, `reserve_encode`, `encode_hold_plan`,
+   `retain_encode_holds`; `try_claim_stage`: A5 check, hold path, held-elsewhere refusal, inline hold,
+   flag re-read at insertion, keep re-keyed; `release_stage_claim` releases `*claim.execution`;
+   `release_job_reservation`, `mark_job_reservation_terminal`, `release_stage_claim` extract nodes and destroy
+   them after the lock; deletions of section 13; comments at the exemption sites.
+6. `gpus.hpp/.cpp`: `Gpus::card_holding_job(job, attempt)` (returns `Gpu*`).
+7. `work_queue.cpp`: `on_stage_complete` per section 3 (needs `stage_bus_`, already a member).
+8. `scheduler.cpp`, `stage_resource_plan.hpp/.cpp`: `plans_for` returns the hold plan; `credited_execution`.
+9. `scheduler_driver.cpp`: delete the weights_done session-keep branch and `encoding_cards`; call
+   `retain_encode_holds(live_keys)` beside `retain_training_misfits`.
+10. `tests/video_encoder_check.cpp`: before each encode, claim an execution (`claim_execution_settled`) and
+    an earmark under that owner, run inside its `ExecutionScope`, release both after; add the earmark cases of
+    test T1 below.
+11. `main.cpp:2550-2554` comment; `job.hpp:191-197` comment ("never cleared; enforced at the claim:
+    Gpu::try_claim_stage refuses a weighted stage of such a job").
+12. Plan file: mark 1.1 WRITTEN with the commits; remove 6.4 (replaced by A5's check).
+13. Sonnet audit of all of it (background), fix every finding, then one build (`ninja -j16` in `build`, exit
+    status checked), restart glucose, run the tests below.
+
+#### Tests
+
+All on glucose; each proves one point in seconds to minutes. No fault injection on a prod-serving burrow:
+every test uses ordinary jobs and reads the log lines this design adds.
+
+- **T1, earmark rules (seconds, `video_encoder_check`, GPU)**: with a card count of 1: earmark A (open) ->
+  earmark B refused ("all 1 NVENC session(s) ... leased or earmarked"); encode A under its earmark; after it,
+  earmark B at a smaller size -> reuse; earmark C refused while B is held; release B -> C reuses; an earmark
+  at a larger size with one idle smaller session -> open, replaces; `close_idle` with no videos leaves an
+  earmarked session open. Pass = every case as stated, and `[execution-fit]` for each encode shows external
+  `peak <= planned`.
+- **T2, one LTX video alone (about 30 s)**: log order `[encode-hold] action=take ... session=open|reuse` ->
+  `[job-reservation] action=weights-done` -> `[encode-hold] action=commit` -> `[execution-fit]
+  owner=encode:...` with no `[execution-overdraft]` -> `action=release reason=claim-ended` -> job Done.
+  A second identical video then shows `session=reuse` and `external_mib` without surface or session bytes.
+- **T3, overlap under load (minutes; this is plan item 4.2's "encode overlap under load")**: three H3 videos
+  and two SDXL jobs queued together for glucose's 5090. Pass: each video's next job claims its first GPU stage
+  after `action=take` and before that video's `action=release`; no `[starving]` line for any encode; no
+  `NVENC has no free session`; the bot's ledger for glucose never counts more jobs than lanes (test bot log).
+- **T4, cancel in the window (seconds)**: cancel an LTX video from the test bot right as its decode ends
+  (cancel on the `weights_done` job_event). Pass: `[encode-hold] action=release reason=terminal`, and
+  `/api/v1/vram` execution reservations list no `encode:` owner afterwards.
+- **T5, refusal path (natural, read from T3's log)**: if any `[encode-hold] action=refused` appears, the same
+  job shows no `weights-done` line, its encode takes an inline hold, and it finishes. If none appears in T3,
+  this path is covered by T1's refusal cases.
+- **T6, the A5 check (code reading in the audit)**: no weighted stage can reach a claim with weights_done in
+  normal service; the audit confirms the throw is reachable only through a defect and that the message
+  names stage and job.
+- **Milestone**: the canonical testset once, at the end, with prod traffic alongside (plan Tier 4.2).
+
+#### Risks
+
+- **A hold leaks and strands memory.** Prevented by RAII ownership on every path (section 5) and detected by
+  the per-pass sweep, which logs at error. T4 checks the cancel path.
+- **The runner thread is delayed at completion by the hold's reclaim.** The hold is tens of MiB; reclaim runs
+  only when the card is committed past it, and then evicts as any claim does. `[tick-slow]`-style timing is
+  not on this path; the hold logs its own duration if it exceeds 250 ms (`[encode-hold] action=take ...
+  took_ms=`), so a slow take is visible.
+- **The overlap is lost more often than expected** (holds refused because the single session is still leased).
+  Visible as `action=refused` lines; measured in T3. The cost is the pre-overlap behaviour, never a failure.
+- **First session on a new card model**: its bytes are not forecast; the standing charge lowers the budget when
+  measured, possibly leaving another claim briefly over budget (as today). Recorded at once; happens once per
+  card model and cache.
+- **acquire without an earmark throws**: any future caller of `VideoEncoderSession` outside an encode claim
+  fails loudly at once (by design: the earmark is the admission). Only two callers exist; the check tool is
+  converted in step 10.
+- **Placement credit bug** (a hold's card projected as infeasible or another card preferred): the held-elsewhere
+  refusal sends the encode to its hold's card in the same pass regardless; T2/T3 show the encode claimed on
+  the hold's card.
+- **Lock order**: no new nesting (section 8); the audit checks every new lock site against
+  `arena-shadow-lock-order`.
+
+#### Owner decisions
+
+None. Every choice above is technical and follows the owner's 12-16 ruling and the requirements. The one
+behaviour the owner may notice: when a video cannot take its hold (its card's NVENC session still busy with
+the previous video's encode), it does not overlap and keeps its card until its encode is done, logged as
+`[encode-hold] action=refused`.

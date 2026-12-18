@@ -202,7 +202,7 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   subsumed test) and 520a5340 (comments and text) change no behaviour, so round 40 on 40bd5a0f proves the
   shipped code. AUDIT 82 (520a5340): no code change confirmed; fixed the §5.2a tile paragraph's superseded
   "2, 3 and 4-or-more as conditions" (marked superseded by E14) and the P3 window's list of later commits.
-- [ ] **E15** (FOUND 12-18 01:10 local, the P3 reading of the window on 40bd5a0f: R3 coverage that can never fill.
+- [x] **E15** (CLOSED 12-18: proven by the 03:10 reading: ltx_text_encode 19 -> 0 full traces/h at 100% template share, ltx_connect 19 -> 2/h. FOUND 12-18 01:10 local, the P3 reading of the window on 40bd5a0f: R3 coverage that can never fill.
   0 discards and 0 failures, but 1,748 template+verify against 426 template+check and 1,286 traces in 2 h, and
   per-reason counts that do not climb: "positive.embedding.1 verified at 1 of 8 values" on every ltx_text_encode
   (31 times, 50% share flat: every answer paired with a trace), "moss.latent_h verified at 1 of 8" 65 times on
@@ -262,7 +262,7 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   single-legal-value exception to "a new variant stars nothing"; "two values" written min(2, legal) in the
   memo key's comment and the FIX text; the FIX text reflowed. Kept: a symbol with no legal value reports the
   range reason (no such binding reaches here: plan_stage routes it to the exact tier first).
-- [ ] **E16** (FOUND 12-18 03:10 local, P3 reading on 44b2bae4: 6 DISCARDS, sdxl denoise_base (4) and
+- [x] **E16** (CLOSED 12-18: proven by rounds 43 and 44: every regional SDXL job planned with no aten::dropout discard. FOUND 12-18 03:10 local, P3 reading on 44b2bae4: 6 DISCARDS, sdxl denoise_base (4) and
   denoise_hires (2), 03:01-03:04, at 1024x1024 and 2048x2048, both cards: "no template: operator aten::dropout has
   no shape rule".) Cause: SDXL's regional prompting (ADDCOL/ADDROW/ADDBASE/ADDCOMM; key flag prompt.regional) runs
   CrossAttention's to_out Sequential whole (unet.cpp: the regional paths keep to_out and the skip apart), and
@@ -296,7 +296,7 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   ROUND 42 (12-18 03:17, glucose on 022c2082, plan_rules_check PASSED; the runner refused video_workers 0, so the
   set ran alone after the restart): 7/12 ok, 5 errors (every hires job), 4 discards. The dropout operator gone
   (no "no shape rule" anywhere); two new defects: E17 and E18.
-- [ ] **E17** (FOUND 12-18, round 42: every regional hires job failed in denoise_hires, "convolution geometry
+- [x] **E17** (CLOSED 12-18: proven by rounds 43 and 44: 12/12 regional jobs, every hires one included. FOUND 12-18, round 42: every regional hires job failed in denoise_hires, "convolution geometry
   omitted from stage plan", a blur convolution of [2,1,222,128] with a 95-tall kernel against the plan's
   [2,1,332,192] with 141.) Cause: pipeline.cpp's regional setup built the base pass's masks (build_region_masks
   at H_latent, W_latent) in every stage, the hires one too (resume_mode), which then rebuilds them at the hires
@@ -305,7 +305,7 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   base sizes first: a convolution the plan never declared. FIX (written 12-18): the base masks are built only
   when the base pass runs (!resume_mode); a hires stage builds its masks once, at its own latent, as the trace
   does. (Latent mode was not affected: its masks are built lazily from the stage's latent and reset for hires.)
-- [ ] **E18** (FOUND 12-18, round 42: 4 discards, sdxl denoise_base regional at 832x1216 and 768x1024, both
+- [x] **E18** (CLOSED 12-18: proven by round 44 (build a1c44853, 12-18 03:48 local): 12/12, 4 template answers verified, 0 discards. FOUND 12-18, round 42: 4 discards, sdxl denoise_base regional at 832x1216 and 768x1024, both
   cards, "verification: compute_operations template 78500522007040, trace 78500521481728" (and 59777804620800
   against 59777804304384): the template over by 525,312 and 316,416 operations, 7e-9 and 5e-9 of the total,
   past R4's 1e-9; every byte field agreed, so no replay diagnosis was printed.) The template's compute is the

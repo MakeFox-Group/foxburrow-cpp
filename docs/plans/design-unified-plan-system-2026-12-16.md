@@ -90,8 +90,26 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   FB_PLAN_CHECKED_SOURCES, so the S1 size check never saw it. FIX (aee80145): the split through fb::shape, numel,
   narrow, reshape; every other read in the file through fb:: (host pictures weight_sizes, real-run values
   raw_size, reference grids floordiv(fb::dim)); the file added to the checked list; plan_rules_check
-  packed_row_split. FOLLOW-UP (running): every src/ file outside the checked list scanned with the same matcher,
-  so no other traced file escapes S1.
+  packed_row_split. FOLLOW-UP: every src/ file outside the checked list scanned with the same matcher
+  (75 .cpp files with plain reads; a detector over the live store's guards for "formula == traced constant"
+  found E9 and E10 only; the rest are plan machinery, loaders, host preparation and exact-tier training).
+  PROOF owed: round 39 (fb_round39_h3lcm, 3 H3 LCM sizes) on the E10+E11 build.
+- [ ] **E10** (FOUND 12-17 on round 39's guards: h3_text_encode one template per prompt length, guard
+  "rule aten::view: 8192*(piece.0 + piece.4) + C == <constant>"). CAUSE: nvfp4_w4a16_linear (src/nvfp4_w4a16.cu,
+  H3's Qwen text encoder's W4A16 linears) read the input's sizes plainly and built its Meta output with
+  at::empty/reshape, freezing the traced token count; the .cu file escaped S1 twice: it was not listed, and
+  clang-query without CUDA's headers parsed no CUDA source at all (0 matches, a silent pass). FIX (60059bb1):
+  sizes through fb:: (weight_sizes for the packed weight, gemm_rows, Dim M, fb::empty/reshape; M.value() only
+  for the real launch); the S1 check parses CUDA sources' host code (--cuda-host-only, --cuda-path from
+  CMAKE_CUDA_COMPILER, CCCL include) and FAILS a source that does not parse (17b63041, audit 71: here-string
+  grep, CCCL by glob, rule names interned in the trace). Every unlisted src/*.cu scanned with the CUDA flags.
+- [ ] **E11** (FOUND 12-17, the same scan's templated-path files): the Brownian tree's noise shape and W slab
+  (SDE samplers: x_like.sizes().vec()), the taggers' attention and pools (SigLIP, JTP-3, Hydra 3.5), CLIP-L/G
+  attention and positions, dit_common's timestep pad read sizes plainly. FIX (49424661): all through fb::
+  (Shape-typed tree, fb::randn/empty/zeros; host preparation as weight_sizes; NaFlex's batch loop pins B);
+  the seven files added to FB_PLAN_CHECKED_SOURCES. Left unchecked by design (never traced): gemma4_vision
+  host decode, text_embedder/diffusion_text_model loaders, upscale_op's real-run reporting, anima_image's host
+  mask, prompt_embeddings' file reader, image_ops' bgremove host prep (exact tier).
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

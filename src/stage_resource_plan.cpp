@@ -501,6 +501,16 @@ void stream_blocks(StageResourcePlan& plan, int depth, std::vector<StreamingLayo
     plan.streaming_layouts = std::move(layouts);
 }
 
+std::vector<TileCandidate> tile_candidates(const std::vector<int>& tiles, int maximum_batch) {
+    std::vector<TileCandidate> candidates;
+    for (const int tile : tiles)
+        for (int batch = tile ? std::max(1, maximum_batch) : 1;; batch = std::max(1, batch / 2)) {
+            candidates.push_back({tile, batch});
+            if (batch == 1) break;
+        }
+    return candidates;
+}
+
 std::vector<int> vae_tile_ladder(const GenerateParams& request, int width, int height, int minimum) {
     if (request.vae_tile_size > 0) return {request.vae_tile_size};
     const int latent_w = std::max(1, (width > 0 ? width : request.width) / 8);

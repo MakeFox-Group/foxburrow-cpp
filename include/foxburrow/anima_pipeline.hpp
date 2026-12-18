@@ -113,7 +113,11 @@ public:
     static std::vector<plan::PlanDraft> resource_plans(const Stage& stage, const Gpu& card,
         const std::vector<torch::Tensor>& inputs, const AnimaStageSizes* sizes, const GenerateParams& req,
         int width, int height, std::deque<StageResourcePlan>& traced,
-        const std::shared_ptr<PreparedAnimaWeights>& dit = nullptr);
+        const std::shared_ptr<PreparedAnimaWeights>& dit = nullptr, const TileCandidate* only = nullptr);
+    // The tiling candidates of a stage holding `components` for this request (tile_candidates over its VAE's
+    // ladder; the one untiled candidate for a stage that runs no VAE).
+    static std::vector<TileCandidate> plan_candidates(const ComponentPlanRequest& components, const Gpu& card,
+                                                      const GenerateParams& req, int width, int height);
     // The request's AnimaStageSizes (its prompts: the prepared host's Anima text; none without one).
     static AnimaStageSizes request_sizes(const GenerateParams& req);
     // The request's latent sides (width, height; /8, each snapped up to even for the 2x2 patch) and its
@@ -142,7 +146,7 @@ public:
     static std::vector<plan::PlanDraft> component_drafts(const std::shared_ptr<PreparedAnimaWeights>& dit,
         const Gpu& card,
         const GenerateParams& req, int width, int height, const ComponentPlanRequest& components,
-        const AnimaStageSizes* sizes, std::deque<StageResourcePlan>& traced);
+        const AnimaStageSizes* sizes, std::deque<StageResourcePlan>& traced, const TileCandidate* only = nullptr);
     static std::vector<StageResourcePlan> component_plans(const Stage& stage, const Gpu& card,
         const GenerateParams& req, int width, int height, const ComponentPlanRequest& components);
     // A generation op's components (no body): which of the DiT and the VAE its stage holds.

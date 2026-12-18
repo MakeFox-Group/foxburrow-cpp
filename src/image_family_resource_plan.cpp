@@ -125,7 +125,6 @@ struct ImageTemplate {
     std::vector<std::int64_t> values;
     std::function<std::vector<plan::Shape>(const std::vector<plan::Dim>&)> inputs;
     std::vector<std::pair<std::string, std::int64_t>> counts;
-    std::vector<int> tiles;
     void add(std::string name, const plan::Dim& value) {
         names.push_back(std::move(name));
         values.push_back(value.value());
@@ -184,27 +183,19 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
     };
     std::vector<std::pair<std::int64_t, std::int64_t>> references;   // (a denoise's reference latents: h, w)
     const bool reference = MossPipeline::reference_index(op) >= 0;
-    // (the VAE's tile candidates of an encode at the canvas: keyed, as the decode's)
-    const auto canvas_tiles = [&] { return vae_tile_ladder(request, width, height, MossPipeline::min_vae_tile(true)); };
     if (op == "moss_text_encode") t.templated = true;
     else if (op == "moss_init_latent") {
         // (with or without a source picture: the picture enters at the canvas, fb::prepared_input)
         if (!real.empty()) return {};
         t.templated = true;
-        if (!request.init_image.empty()) t.tiles = canvas_tiles();
     } else if (op == "moss_inpaint_encode" || op == "moss_enhance_encode") {
         if (!real.empty()) return {};
         t.templated = true;
-        t.tiles = canvas_tiles();
     } else if (op == "moss_enhance_source" || reference) {
         // (the stage's picture at its own size: a reference is encoded there, an enhance source passed on)
         if (!real.empty() || !request.prepared_anima_image) return {};
         t.templated = true;
         t.layout.picture = true;
-        if (reference) {
-            t.tiles = vae_tile_ladder(request, request.prepared_anima_image->width, request.prepared_anima_image->height,
-                                        MossPipeline::min_vae_tile(true));
-        }
     } else if (op == "moss_dit_sample" || op == "moss_dit_sample_hires") {
         // The packed text, the latent, an inpaint's clean latent and keep mask at the canvas, then each reference
         // latent at its own size (MossPipeline::resource_plans reads them in that order; the reference pass's
@@ -238,13 +229,11 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
         t.layout.box = inpaint_only_masked(request) && sizes.box.has_value();   // (the "only masked" paste)
         t.counts.emplace_back("moss.decode_hires", is_hires);
         shapes = [=](const MossStageSizes& s) { return std::vector<plan::Shape>{is_hires ? high(s) : base(s)}; };
-        t.tiles = vae_tile_ladder(request, width, height, MossPipeline::min_vae_tile(false));
     } else if (op == "moss_hires_encode") {
         t.templated = true;
         shapes = [](const MossStageSizes& s) {
             return std::vector<plan::Shape>{{1, 3, s.hires_h * 16, s.hires_w * 16}};
         };
-        t.tiles = vae_tile_ladder(request, width, height, MossPipeline::min_vae_tile(true));
     } else if (op == "moss_hires_latent") {
         t.templated = true;
         shapes = [=](const MossStageSizes& s) { return std::vector<plan::Shape>{base(s)}; };
@@ -290,11 +279,9 @@ ImageTemplate anima_template(const std::string& op, const GenerateParams& reques
     };
     // (the init latent from noise is the decomposer's noise plan, never this planner's; from a source picture,
     // the picture enters at the canvas, fb::prepared_input)
-    const auto canvas_tiles = [&] { return vae_tile_ladder(request, width, height, AnimaPipeline::min_vae_tile(true)); };
     if (op == "anima_init_latent" || op == "anima_inpaint_encode" || op == "anima_enhance_encode") {
         if (!real.empty() || request.init_image.empty()) return {};
         t.templated = true;
-        t.tiles = canvas_tiles();
     } else if (op == "anima_enhance_source") {
         // (the source at its own size, passed on to the upscaler)
         if (!real.empty() || !request.prepared_anima_image) return {};
@@ -319,13 +306,11 @@ ImageTemplate anima_template(const std::string& op, const GenerateParams& reques
         t.layout.box = inpaint_only_masked(request) && sizes.box.has_value();   // (the "only masked" paste)
         t.counts.emplace_back("anima.decode_hires", is_hires);
         shapes = [=](const AnimaStageSizes& s) { return std::vector<plan::Shape>{is_hires ? high(s) : base(s)}; };
-        t.tiles = vae_tile_ladder(request, width, height, AnimaPipeline::min_vae_tile(false));
     } else if (op == "anima_hires_encode") {
         t.templated = true;
         shapes = [](const AnimaStageSizes& s) {
             return std::vector<plan::Shape>{{1, 3, s.hires_grid_h * 16, s.hires_grid_w * 16}};
         };
-        t.tiles = vae_tile_ladder(request, width, height, AnimaPipeline::min_vae_tile(true));
     } else if (op == "anima_hires_latent") {
         t.templated = true;
         shapes = [=](const AnimaStageSizes& s) { return std::vector<plan::Shape>{base(s)}; };
@@ -617,6 +602,38 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
     return plan::plan_stage(request);
 }
 
+namespace {
+// One request per tiling candidate of `base` (the tile and the batch in its key, as the SDXL VAE's), planned at
+// once (plan::plan_each), the answers in candidate order: the order placement tries them. A stage's candidate
+// list is no longer in its key, so two sizes whose ladders differ share every candidate they have in common.
+// Each request owns the plans its trace records against (`traced`); `trace` runs one candidate, and what it
+// reads of its caller no request changes.
+using CandidateTrace = std::function<std::vector<plan::PlanDraft>(
+    const TileCandidate& candidate, std::deque<StageResourcePlan>& traced, std::span<const plan::Dim> symbols)>;
+std::vector<StageResourcePlan> candidate_plans(const plan::PlanRequest& base,
+                                               const std::vector<TileCandidate>& candidates,
+                                               const CandidateTrace& trace) {
+    std::vector<plan::PlanRequest> requests;
+    requests.reserve(candidates.size());
+    for (const auto candidate : candidates) {
+        auto request = base;
+        request.key.count("tile", candidate.tile).count("batch", candidate.batch);
+        if (candidates.size() > 1)
+            request.detail += " tile=" + std::to_string(candidate.tile) + " batch=" + std::to_string(candidate.batch);
+        request.trace = [&trace, candidate, traced = std::make_shared<std::deque<StageResourcePlan>>()](
+                            std::span<const plan::Dim> symbols) {
+            traced->clear();   // (each trace of the request from nothing)
+            return trace(candidate, *traced, symbols);
+        };
+        requests.push_back(std::move(request));
+    }
+    std::vector<StageResourcePlan> plans;
+    for (auto& answer : plan::plan_each(requests))
+        plans.insert(plans.end(), std::make_move_iterator(answer.begin()), std::make_move_iterator(answer.end()));
+    return plans;
+}
+}  // namespace
+
 std::vector<StageResourcePlan> image_family_resource_plans(
     const Stage& stage, const Gpu& card, const std::vector<torch::Tensor>& inputs,
     int width, int height) {
@@ -714,9 +731,6 @@ std::vector<StageResourcePlan> image_family_resource_plans(
                 template_sizes.push_back(plan_request.size(image_template.names[i], image_template.values[i]));
             for (const auto& [name, value] : image_template.counts) key.count(name, value);
             for (std::size_t i = 0; i < inputs.size(); ++i) plan_request.key_layout("input." + std::to_string(i), inputs[i]);
-            key.count("vae_tiles", static_cast<std::int64_t>(image_template.tiles.size()));
-            for (std::size_t i = 0; i < image_template.tiles.size(); ++i)
-                key.count("vae_tile." + std::to_string(i), image_template.tiles[i]);
         }
     }
     plan_request.templated = image_template.templated;
@@ -783,13 +797,6 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         request.prepared_host = prepared;
         request.resolved_loras = prepared->loras;
         if (storage) request.prepared_anima_image = storage->anima_image;
-        std::deque<StageResourcePlan> traced;   // (the drafts' plans, alive until plan_stage returns)
-        plan_request.trace = [&](std::span<const plan::Dim> symbols) {
-            const auto [flat, metadata] = trace_inputs(symbols);
-            const auto sizes = image_template.templated ? std::optional(moss_sizes(flat, image_template.layout)) : std::nullopt;
-            return MossPipeline::resource_plans(stage, card, metadata, sizes ? &*sizes : nullptr, request, width,
-                                                height, traced, &moss_masters);
-        };
         // Every answer: a denoise draft is its replay's work, scaled to the run's forwards (the reference pass,
         // once a stage, kept); the components are the job's; the prepared masters (and the DiT's LoRA factors)
         // ride each attempt's plans, the loaders reading them from the committed plan.
@@ -809,7 +816,15 @@ std::vector<StageResourcePlan> image_family_resource_plans(
                 for (const auto& held : owners) plan.prepared_models.push_back(held);
             }
         };
-        return plan::plan_stage(plan_request);
+        return candidate_plans(plan_request, MossPipeline::plan_candidates(op, card, request, width, height),
+            [&](const TileCandidate& candidate, std::deque<StageResourcePlan>& traced,
+                std::span<const plan::Dim> symbols) {
+                const auto [flat, metadata] = trace_inputs(symbols);
+                const auto sizes = image_template.templated ? std::optional(moss_sizes(flat, image_template.layout))
+                                                            : std::nullopt;
+                return MossPipeline::resource_plans(stage, card, metadata, sizes ? &*sizes : nullptr, request, width,
+                                                    height, traced, &moss_masters, &candidate);
+            });
     }
     std::vector<StageResourcePlan> plans;
     if (prepared->family == ModelFamily::Anima) {
@@ -822,13 +837,6 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         // CPU-prepared inputs" for EVERY Anima img2img: 0 of 29 finished
         // across the fleet on 2026-09-22.
         if (storage) request.prepared_anima_image = storage->anima_image;
-        std::deque<StageResourcePlan> traced;   // (the drafts' plans, alive until plan_stage returns)
-        plan_request.trace = [&](std::span<const plan::Dim> symbols) {
-            const auto [flat, metadata] = trace_inputs(symbols);
-            const auto sizes = image_template.templated ? std::optional(anima_sizes(flat, image_template.layout)) : std::nullopt;
-            return AnimaPipeline::resource_plans(stage, card, metadata, sizes ? &*sizes : nullptr, request, width,
-                                                 height, traced, anima_dit);
-        };
         // Every answer: the components are the job's (the DiT master's: the key's snapshot), and the DiT
         // master rides each attempt's plans.
         const auto components = AnimaPipeline::stage_components(op, request);
@@ -839,7 +847,15 @@ std::vector<StageResourcePlan> image_family_resource_plans(
                 if (dit_op) plan.prepared_models.push_back(anima_dit);
             }
         };
-        plans = plan::plan_stage(plan_request);
+        plans = candidate_plans(plan_request, AnimaPipeline::plan_candidates(components, card, request, width, height),
+            [&](const TileCandidate& candidate, std::deque<StageResourcePlan>& traced,
+                std::span<const plan::Dim> symbols) {
+                const auto [flat, metadata] = trace_inputs(symbols);
+                const auto sizes = image_template.templated ? std::optional(anima_sizes(flat, image_template.layout))
+                                                            : std::nullopt;
+                return AnimaPipeline::resource_plans(stage, card, metadata, sizes ? &*sizes : nullptr, request, width,
+                                                     height, traced, anima_dit, &candidate);
+            });
     } else if (prepared->family == ModelFamily::ZImage || prepared->family == ModelFamily::Flux2) {
         // The DiT and VAE stages replay their bodies on Meta (ZImagePipeline / Flux2Pipeline::resource_plans), the
         // exact tier's: the sizes and inputs keyed above.

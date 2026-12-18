@@ -1771,7 +1771,8 @@ GeneratedImage AnimaPipeline::stage_pack_image(const GenerateParams& /*req*/,
 
 std::vector<plan::PlanDraft> AnimaPipeline::resource_plans(const Stage& stage, const Gpu& card,
     const std::vector<torch::Tensor>& metadata, const AnimaStageSizes* sizes, const GenerateParams& request,
-    int width, int height, std::deque<StageResourcePlan>& traced, const std::shared_ptr<PreparedAnimaWeights>& dit) {
+    int width, int height, std::deque<StageResourcePlan>& traced, const std::shared_ptr<PreparedAnimaWeights>& dit,
+    const TileCandidate* only) {
     const auto op = stage.op_tag();
     auto components = stage_components(op, request);
     const bool denoise = components.dit;
@@ -1804,7 +1805,15 @@ std::vector<plan::PlanDraft> AnimaPipeline::resource_plans(const Stage& stage, c
     if (!request.prepared_host) throw std::logic_error("Anima planning has no prepared host metadata");
     const auto& weights = request.prepared_host->anima_dit_weights;
     return component_drafts(dit ? dit : (weights ? weights->snapshot() : nullptr), card, request, width, height,
-                            components, sizes, traced);
+                            components, sizes, traced, only);
+}
+
+std::vector<TileCandidate> AnimaPipeline::plan_candidates(const ComponentPlanRequest& components, const Gpu& card,
+                                                          const GenerateParams& request, int width, int height) {
+    const bool encode = components.vae_encode;
+    if (!components.vae_decode && !encode) return {TileCandidate{}};
+    return tile_candidates(vae_tile_ladder(request, width, height, min_vae_tile(encode)),
+                           vae_tile_batch_limit(request, card, encode));
 }
 
 std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage, const Gpu& card,
@@ -1858,7 +1867,7 @@ std::vector<ContentKey> AnimaPipeline::plan_components(const Stage& stage, const
 std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_ptr<PreparedAnimaWeights>& dit,
     const Gpu& card,
     const GenerateParams& request, int width, int height, const ComponentPlanRequest& components,
-    const AnimaStageSizes* sizes, std::deque<StageResourcePlan>& traced) {
+    const AnimaStageSizes* sizes, std::deque<StageResourcePlan>& traced, const TileCandidate* only) {
     if (!request.prepared_host) throw std::logic_error("Anima planning has no prepared host metadata");
     const auto& prepared = *request.prepared_host;
     const auto compute_dtype = family_fixed_dtype(ModelFamily::Anima).value();
@@ -1869,12 +1878,11 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_p
     const bool vae_needed = decode || encode;
     const auto& weights = dit;
     if (denoise && !weights) throw std::logic_error("Anima DiT planning preceded weight preparation");
-    const std::vector<int> tiles = vae_needed ? vae_tile_ladder(request, width, height, min_vae_tile(encode))
-                                              : std::vector<int>{0};
-    const int maximum_batch = vae_tile_batch_limit(request, card, encode);
+    const auto candidates = only ? std::vector<TileCandidate>{*only}
+                                 : plan_candidates(components, card, request, width, height);
     std::vector<plan::PlanDraft> alternatives;
-    for (const auto tile : tiles) {
-      for (int batch = tile ? maximum_batch : 1;; batch = std::max(1, batch / 2)) {
+    for (const auto [tile, batch] : candidates) {
+      {
         auto& traced_plan = traced.emplace_back();
         auto* plan = &traced_plan;
         plan->representation = "anima:" + op + ":" + std::to_string(tile);
@@ -1993,7 +2001,7 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_p
         // b3046a1c returned here, which kept only the first (untiled) plan
         // -- a 2048 hires VAE encode then fit no 12 GB card and every large
         // Anima hires job failed on maltose (16-24 a day before 09-21, 0 after).
-        if (!force_streamed) { if (batch == 1) break; continue; }
+        if (!force_streamed) continue;
         if (vae_needed) {
             if (!plan->forward_count) throw std::logic_error("Anima VAE metadata executed no tile forwards");
             const auto depths = card_streaming_depths(card);
@@ -2026,7 +2034,6 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_p
                 alternatives.push_back(std::move(streamed_draft));
             }
         }
-        if (batch == 1) break;
       }
     }
     return alternatives;

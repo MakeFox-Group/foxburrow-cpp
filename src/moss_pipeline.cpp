@@ -2596,13 +2596,13 @@ std::vector<ContentKey> MossPipeline::plan_components(const Stage& stage, const 
 
 std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, const Gpu& card,
     const std::vector<torch::Tensor>& metadata, const MossStageSizes* sizes, const GenerateParams& request,
-    int width, int height, std::deque<StageResourcePlan>& traced, const Masters* given) {
+    int width, int height, std::deque<StageResourcePlan>& traced, const Masters* given, const TileCandidate* only) {
     if (!request.prepared_host) throw std::logic_error("MOSS planning has no prepared host metadata");
     const auto& prepared = *request.prepared_host;
     const auto op = stage.op_tag();
     const auto dtype = c10::kBFloat16;
     const auto roles = moss_roles(op, request);
-    const bool text = roles.text, denoise = roles.denoise, decode = roles.decode, encode = roles.encode;
+    const bool text = roles.text, denoise = roles.denoise, decode = roles.decode;
     const bool is_reference = roles.reference;
     const bool hires = op.find("hires") != std::string::npos;
     // A reference is encoded at its own size (the CPU stage's prepared picture), not the request's.
@@ -2625,8 +2625,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
 
     // The whole picture first: the streamed VAE (row_streaming.hpp) needs only a few full activations, so it
     // fits most of the time and gives the untiled result; tiles are the fallback.
-    const std::vector<int> tiles = vae ? vae_tile_ladder(request, width, height, min_vae_tile(encode)) : std::vector<int>{0};
-    const int maximum_batch = vae_tile_batch_limit(request, card, encode);
+    const auto candidates = only ? std::vector<TileCandidate>{*only} : plan_candidates(op, card, request, width, height);
 
     // Weights are the same for every tile candidate: measured once on Meta, constant work of the key's layouts
     // (never the stage's trace or pool: paused, as every family's loads are).
@@ -2688,8 +2687,8 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     }
 
     std::vector<plan::PlanDraft> alternatives;
-    for (const auto tile : tiles) {
-      for (int batch = tile ? maximum_batch : 1;; batch = std::max(1, batch / 2)) {
+    for (const auto [tile, batch] : candidates) {
+      {
         auto& plan = traced.emplace_back();
         plan.representation = "moss:" + op + ":" + std::to_string(tile) + ":" + std::to_string(batch);
         plan.tile_width = plan.tile_height = tile;
@@ -2831,10 +2830,22 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
                 alternatives.push_back(std::move(streamed));
             }
         }
-        if (batch == 1) break;
       }
     }
     return alternatives;
+}
+
+std::vector<TileCandidate> MossPipeline::plan_candidates(const std::string& op, const Gpu& card,
+                                                         const GenerateParams& request, int width, int height) {
+    const auto roles = moss_roles(op, request);
+    if (!roles.vae()) return {TileCandidate{}};
+    if (roles.reference) {
+        if (!request.prepared_anima_image) throw std::logic_error("MOSS reference planning has no prepared picture");
+        width = request.prepared_anima_image->width;
+        height = request.prepared_anima_image->height;
+    }
+    return tile_candidates(vae_tile_ladder(request, width, height, min_vae_tile(roles.encode)),
+                           vae_tile_batch_limit(request, card, roles.encode));
 }
 
 }  // namespace foxburrow

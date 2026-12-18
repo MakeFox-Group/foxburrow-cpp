@@ -360,6 +360,15 @@ int vae_tile_batch_limit(const GenerateParams& request, const Gpu& card, bool en
 // own vae_tile_size, else the whole picture (0) then tile_ladder's edges (tile_starts.hpp) down to `minimum`
 // (MOSS, Anima, FLUX.2, Z-Image; SDXL adds its grid breakpoints to the same ladder).
 std::vector<int> vae_tile_ladder(const GenerateParams& request, int width, int height, int minimum);
+// One tiling a tiled stage may run: a tile edge (0: the whole picture) and how many tiles a forward batches.
+struct TileCandidate {
+    int tile = 0;
+    int batch = 1;
+};
+// A tiled stage's candidates, in the order placement tries them: each edge of `tiles` at `maximum_batch` tiles
+// a forward, then at each halving down to one; the whole picture (0) alone. One rule for every family's VAE
+// planner; each candidate is planned as its own request (plan::plan_each), the tile and batch in its key.
+std::vector<TileCandidate> tile_candidates(const std::vector<int>& tiles, int maximum_batch);
 // The card's [GPU-...] section (every lane of a card reads the one section). Throws for a card without a lane
 // or without a dispatcher: a plan for such a card has no configuration to be made from.
 GpuConfig card_gpu_config(const Gpu& card);

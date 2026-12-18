@@ -617,6 +617,15 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 ### each writes ONE design file and does no work; when an agent finishes, its design is rolled into THIS
 ### file and its own file is deleted)
 - 1.1 (with audit findings A1-A5): DESIGNED 12-18, rolled in below ("DESIGN 1.1: encode memory reserved before the next job is admitted (with audit findings A1-A5)").
+- 1.2, 1.3, 8.1 (DESIGN 1.2): ENGINE WRITTEN 12-18, steps 1-6, not yet built; audit running. Commits: 488a252b
+  (the clock), cd3a12f0 (wired in), 4d407f40 (the scheduler reads it; D3, D9, D11; restores stage.hpp, of
+  which cd3a12f0 removed 140 lines by a mistaken edit of mine), eaf8d4ba (waited_ms / served_ms on every
+  terminal delivery; `queue_ms`/`exec_ms` renamed on job_event and in the testset), 65ada070 (1.3 and 8.1:
+  `stage_failure`, the ladder's withdrawn checks, the prep lane), e3ba6421 (D8, D15: one urgency model),
+  38e90348 (`tests/wait_clock_check`, T1 and T2). Departures from the design text: the runner's inner
+  cancel handler is removed and one `drop_retry_cache` serves every cancel path (no second copy); the
+  force predicate is `waited >= budget` itself (the pressure formula gave the same answer but for float
+  rounding at the boundary). STILL OWED: step 7 (bot), steps 8-9 (tests T3-T8, marks).
 - 1.1: WRITTEN 12-18, steps 1-11, not yet built or audited (6283d255, 748631e6, 0fbd1bc9, 9e45a8ec, 6938231f,
   c92bd84b, 0daaee1c, 76d5b1b5, 9be98040 and the commit that follows them: the encoder check, the comments).
   Departures from the design text, each deliberate: `job_attempt_key` is in gpu.hpp (job.hpp includes gpu.hpp);

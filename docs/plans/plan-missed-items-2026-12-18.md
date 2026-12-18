@@ -920,6 +920,13 @@ Bot, embedding removal (2762d583), with Tier 5.4:
       ran with the trace recording (the siblings pause it): FIXED, paused as theirs; LOW, BiRefNet's
       sources (`birefnet*.cpp`) are not under the S1 size check and read sizes plainly: safe while both
       sides are key counts, said in a comment at the shape; putting them under S1 is with 7.8's sweep.
+      **BUILT AND TESTED 12-18 16:34 (glucose on e9408eff): PASSED.** `round42_bgremove` (1 job) after
+      each of two restarts: first `outcome=trace ... reason="no variant yet"` with no discard, then after
+      the restart `outcome=template ms=203.803 eval_ms=1.590 variant=1/1` (answered from the store, no
+      trace). The 204 ms beside a 1.6 ms evaluation is the operators' preparation after a start: for 2.6
+      to read. On the way: the utilities set's background removal sent `height`/`width`, which the
+      request refuses (fixed, d5301003), and the runner classed a job cut off by the whole-run stop as an
+      error (the websocket library's assertion in a cancelled receive; now `interrupted`).
     - **2.3 T4 PASSED 15:00** (restart on the same binary; build id and directory the same, nothing removed):
       `round42_rrdb_t0` and `round42_ltxpads` again, 5 of 5 ok. Of 80 plan lines after the restart: 39
       `template`, 15 `template+verify` (R3 coverage is the process's, not the store's: a stored variant is

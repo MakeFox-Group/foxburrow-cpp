@@ -524,9 +524,9 @@ Rules for this list (owner, 2026-12-16):
   been seen; not a defect. Items 3, 4, 5, 8, 9, 11, 12 stay open: their closing reading needs hours of prod
   traffic on ONE build (traces per hour falling as coverage fills), and every test round on glucose starts a
   new build. Read again once a build has served prod for 6 h or more without a restart.
-  WINDOW OPEN 12-17 23:14 local: glucose runs build 40bd5a0f (round 40's restart; every later commit, dfd0af2d,
-  and 520a5340, are comments, design text and a subsumed test only) and is not to be rebuilt or restarted for the reading: P3's closing
-  reading is due from 12-18 05:15 local on logs/plan_snapshots/10.0.2.50.jsonl.
+  WINDOW OPEN 12-17 23:14 local: glucose runs build 40bd5a0f (round 40's restart; every later commit, dfd0af2d
+  and 520a5340, is comments, design text and a subsumed test only) and is not to be rebuilt or restarted for
+  the reading: P3's closing reading is due from 12-18 05:15 local on logs/plan_snapshots/10.0.2.50.jsonl.
 - [x] **P4** INVENTORY (12-17, owner: "write it ALL, every plan, every model, every family, before a single bit
   of code runs again"). Read item by item against the code; what is still UNWRITTEN:
   - [x] **P4a** §12 "Rules, differential": a unit tool running every plan rule (plan_rules.cpp) against

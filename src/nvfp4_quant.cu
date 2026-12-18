@@ -128,7 +128,7 @@ __global__ void pack_kernel(const __nv_bfloat16* __restrict__ x,
                             const float* __restrict__ global_scale,
                             uint8_t* __restrict__ packed,
                             __nv_fp8_storage_t* __restrict__ bs,
-                            int64_t M, int64_t K, int64_t NB) {
+                            int64_t M, int64_t K, int64_t NB, int64_t scale_stride) {
     const int64_t tid = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
     const int64_t Kh  = K >> 1;                 // output bytes per row
     const int64_t total = M * Kh;
@@ -162,14 +162,16 @@ __global__ void pack_kernel(const __nv_bfloat16* __restrict__ x,
     // First byte of each block writes that block's scale (plain [M,NB] layout;
     // the swizzle to the hardware's blocked layout is done in ATen).
     if ((col_even % kBlock) == 0)
-        bs[m * NB + nb] = bs_f8.__x;
+        bs[m * scale_stride + nb] = bs_f8.__x;   // (a row of scales is `scale_stride` wide, NB or more)
 }
 
 }  // namespace
 
-// Returns {packed [M,K/2] u8, block_scale [M,NB] e4m3 (UNswizzled), global_scale [1] f32}.
+// Returns {packed [M,K/2] u8, block_scale [M,NB] e4m3 (UNswizzled), global_scale [1] f32}; with `tiles`,
+// the block scale at whole 128 x 4 tiles (see the header).
 std::tuple<at::Tensor, at::Tensor, at::Tensor>
-quant_activation_cuda(const at::Tensor& x_bf16) {
+quant_activation_cuda(const at::Tensor& x_bf16, ScaleTiles* tiles) {
+    constexpr int64_t kTileRows = 128, kTileColumns = 4;
     if (x_bf16.is_meta()) {
         // (sizes as Dims: formulas inside a PlanTrace, plain numbers otherwise)
         const auto width = fb::dim(x_bf16, -1);
@@ -177,7 +179,11 @@ quant_activation_cuda(const at::Tensor& x_bf16) {
         const auto rows = fb::dim(input, 0);
         const auto blocks = foxburrow::plan::floordiv(width, 16);
         const auto packed = fb::empty({rows, foxburrow::plan::floordiv(width, 2)}, input.options().dtype(at::kByte));
-        const auto scales = fb::empty({rows, blocks}, input.options().dtype(c10::kFloat8_e4m3fn));
+        if (tiles) *tiles = {foxburrow::plan::ceildiv(rows, kTileRows), foxburrow::plan::ceildiv(blocks, kTileColumns)};
+        const auto scales = tiles
+            ? fb::empty({tiles->row_tiles * kTileRows, tiles->column_tiles * kTileColumns},
+                        input.options().dtype(c10::kFloat8_e4m3fn))
+            : fb::empty({rows, blocks}, input.options().dtype(c10::kFloat8_e4m3fn));
         const auto amax = fb::empty({rows, blocks}, input.options().dtype(at::kFloat));
         const auto global = at::empty({1}, input.options().dtype(at::kFloat));
         const auto bits = at::zeros({1}, input.options().dtype(at::kInt));
@@ -202,8 +208,20 @@ quant_activation_cuda(const at::Tensor& x_bf16) {
 
     auto packed  = at::empty({M, K / 2}, at::TensorOptions().device(dev)
                                              .dtype(torch::kUInt8));
-    auto bs      = at::empty({M, NB}, at::TensorOptions().device(dev)
+    const int64_t scale_rows   = tiles ? (M + kTileRows - 1) / kTileRows * kTileRows : M;
+    const int64_t scale_stride = tiles ? (NB + kTileColumns - 1) / kTileColumns * kTileColumns : NB;
+    if (tiles) *tiles = {foxburrow::plan::Dim(scale_rows / kTileRows), foxburrow::plan::Dim(scale_stride / kTileColumns)};
+    auto bs      = at::empty({scale_rows, scale_stride}, at::TensorOptions().device(dev)
                                           .dtype(torch::kFloat8_e4m3fn));
+    // (what the kernel below does not write is zeros: the rows past M, one run at the end; and, where
+    // the layer's NB is not whole tiles, the columns past NB, for which the whole tensor is cleared.
+    // The scales are one byte each.)
+    if (scale_stride != NB)
+        AT_CUDA_CHECK(cudaMemsetAsync(bs.data_ptr(), 0, static_cast<std::size_t>(scale_rows * scale_stride),
+                                      stream.stream()));
+    else if (scale_rows != M)
+        AT_CUDA_CHECK(cudaMemsetAsync(static_cast<char*>(bs.data_ptr()) + M * scale_stride, 0,
+                                      static_cast<std::size_t>((scale_rows - M) * scale_stride), stream.stream()));
     auto amax    = at::empty({M, NB}, at::TensorOptions().device(dev)
                                           .dtype(torch::kFloat32));
     auto global_scale = at::empty({1}, at::TensorOptions().device(dev)
@@ -230,7 +248,7 @@ quant_activation_cuda(const at::Tensor& x_bf16) {
         xp, amax.data_ptr<float>(), global_scale.data_ptr<float>(),
         packed.data_ptr<uint8_t>(),
         reinterpret_cast<__nv_fp8_storage_t*>(bs.data_ptr()),
-        M, K, NB);
+        M, K, NB, scale_stride);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     return {packed, bs, global_scale};

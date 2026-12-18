@@ -17,6 +17,7 @@
 #include "foxburrow/fused_norm.hpp"       // fused RMSNorm (H3's kernel, shared)
 #include "foxburrow/runtime_tuning.hpp"   // [ltx] sage toggle
 #include "foxburrow/pinned_staging.hpp"
+#include <stdexcept>
 #include <ATen/cuda/CUDAContext.h>
 #include "foxburrow/cuda_graph_session.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -89,10 +90,16 @@ torch::Tensor feed_forward_by_tokens(nn::Linear& in, nn::Linear& out, const torc
     };
     if (fb::rank(y) != 3 || fb::dim(y, 1) <= kFeedForwardTokens) return whole(y);
     const auto tokens = fb::dim(y, 1);
-    torch::Tensor result;
+    // The result is made before the loop, never by its first pass: every pass but the remainder then
+    // allocates alike, and a plan has no pass count to split on (plan design E20; minimax_h3_dit.cpp has
+    // the account). It is the layer's own output: `out`'s width, in its input's format.
+    auto result = fb::empty({fb::dim(y, 0), tokens, out->output_width()}, y.options());
     fb::plan_chunks("ltx_feed_forward_tokens", tokens, kFeedForwardTokens, [&](const plan::Dim& at, const plan::Dim& count) {
         const auto part = whole(fb::narrow(y, 1, at, count).contiguous());
-        if (!result.defined()) result = fb::empty({fb::dim(y, 0), tokens, fb::dim(part, 2)}, part.options());
+        if (part.scalar_type() != result.scalar_type())
+            throw std::logic_error(std::string("ltx: ltx_feed_forward_tokens made its output as ")
+                                   + c10::toString(result.scalar_type()) + ", a pass produced "
+                                   + c10::toString(part.scalar_type()));
         fb::narrow(result, 1, at, count).copy_(part);
     });
     return result;

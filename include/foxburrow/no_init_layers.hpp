@@ -258,12 +258,18 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
       }
     }
 
+    // The width of what forward() returns: the rows of the weight it holds (a constant of the layer). A
+    // caller that makes a loop's output before the loop makes it this wide.
+    std::int64_t output_width() const {
+        return weight_fp4.defined() && fb::weight_bytes(weight_fp4) ? fb::weight_sizes(weight_fp4)[0]
+            : (weight_fp8.defined() && fb::weight_bytes(weight_fp8) ? fb::weight_sizes(weight_fp8)[0] : out_features_);
+    }
+
     torch::Tensor forward_impl(const torch::Tensor& input_raw) {
         if (input_raw.is_meta()) {
             auto* scope = MetaOperatorPlanningScope::current();
             TORCH_CHECK(scope, "linear metadata execution requires a native planning scope");
-            const std::int64_t outputs = weight_fp4.defined() && fb::weight_bytes(weight_fp4) ? fb::weight_sizes(weight_fp4)[0]
-                : (weight_fp8.defined() && fb::weight_bytes(weight_fp8) ? fb::weight_sizes(weight_fp8)[0] : out_features_);
+            const std::int64_t outputs = output_width();
             (void)scope;
             fb::count_work(fb::numel(input_raw) * (2 * outputs), 1);
         }

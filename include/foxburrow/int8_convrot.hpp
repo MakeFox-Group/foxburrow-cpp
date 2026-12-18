@@ -87,9 +87,10 @@ int64_t convrot_group_from_json(const char* data, std::size_t len, const std::st
 // hundreds of MB of pure traffic per layer.
 //
 // `x` must be 2-D, contiguous, and its last dim divisible by kGroupSize.
-// Returns {q [M, K] int8, scale [M, 1] float32}, scale = row_absmax / 127.
+// Returns {q [M rounded up to `row_align`, K] int8, scale [M, 1] float32}, scale = row_absmax / 127.
+// The rows past M are zeros (a GEMM that wants aligned rows gets them with no second copy).
 std::pair<torch::Tensor, torch::Tensor>
-rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size = kGroupSize);
+rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size = kGroupSize, int64_t row_align = 1);
 
 // TEST HOOK. Force the grouped (large-K, two-pass) quantise kernel regardless
 // of whether the row would fit whole-row shared memory, so the two kernels can

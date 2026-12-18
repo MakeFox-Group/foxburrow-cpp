@@ -7,6 +7,8 @@
 
 #include <torch/torch.h>
 
+#include "foxburrow/plan_dim.hpp"
+
 namespace foxburrow::nvfp4 {
 
 struct LinearPlan {
@@ -71,12 +73,22 @@ at::Tensor nvfp4_linear(const at::Tensor& x_bf16,
 at::Tensor dequantize_cuda(const at::Tensor& packed, const at::Tensor& scale,
                           float global_scale, std::int64_t input_width, bool blocked_scale);
 
+// The hardware's block-scale tiles (128 rows by 4 columns) a block-scale tensor fills: how many there are
+// each way. The tensor is [row_tiles * 128, column_tiles * 4].
+struct ScaleTiles {
+    plan::Dim row_tiles, column_tiles;
+};
+
 // Fused activation quantisation (nvfp4_quant.cu). Returns
 //   {packed [M,K/2] u8, block_scale [M,NB] e4m3 UNswizzled, global_scale [1] f32}
 // -- the block scale is NOT yet in the hardware's blocked layout; the caller
-// runs to_blocked() on it (cheap; it is the small scale tensor, not the
+// swizzles it (cheap; it is the small scale tensor, not the
 // activation). Bit-identical target to the reference ATen path.
+// With `tiles`, the block scale is made at whole tiles, [ceil(M/128)*128, ceil(NB/4)*4], its rows and
+// columns past [M, NB] zeros, and `tiles` says how many: what the GEMM's swizzle wants, for every M
+// alike (an aligned M and an unaligned one allocate the same things, so a plan has no "is M a multiple
+// of 128" branch to split on: plan design E20).
 std::tuple<at::Tensor, at::Tensor, at::Tensor>
-quant_activation_cuda(const at::Tensor& x_bf16);
+quant_activation_cuda(const at::Tensor& x_bf16, ScaleTiles* tiles = nullptr);
 
 }  // namespace foxburrow::nvfp4

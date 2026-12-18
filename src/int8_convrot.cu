@@ -358,7 +358,7 @@ std::atomic<bool> g_force_grouped{false};
 void set_convrot_force_grouped(bool on) { g_force_grouped.store(on, std::memory_order_relaxed); }
 
 std::pair<torch::Tensor, torch::Tensor>
-rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
+rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size, int64_t row_align) {
     TORCH_CHECK(x.dim() == 2, "int8-convrot: expected a 2-D activation, got ", x.dim(), "-D");
     TORCH_CHECK(group_size == kGroupSize,
                 "int8-convrot: only group size ", kGroupSize, " is implemented, got ", group_size);
@@ -368,13 +368,22 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
 
     auto xc = x.contiguous();
     const auto dim_m = fb::dim(x, 0), dim_k = fb::dim(x, 1);   // (formulas inside a PlanTrace)
-    auto q     = fb::empty({dim_m, dim_k}, xc.options().dtype(torch::kInt8));
+    TORCH_CHECK(row_align >= 1, "int8-convrot: row alignment ", row_align);
+    // The rows the GEMM wants (a multiple of `row_align`) are made here, in the one allocation, whatever M
+    // is: a pad that only aligns never decides anything (an aligned M and an unaligned one allocate alike,
+    // so a plan has no "is M a multiple" branch to split on: plan design E20).
+    auto q     = fb::empty({foxburrow::plan::align_up(dim_m, row_align), dim_k}, xc.options().dtype(torch::kInt8));
     auto scale = fb::empty({dim_m, 1}, xc.options().dtype(torch::kFloat32));
     if (x.is_meta() || dim_m == 0) return {q, scale};
     const int64_t M = dim_m.value();   // (a real input: a constant, no guard)
 
     const c10::cuda::CUDAGuard guard(xc.device());
     auto stream = at::cuda::getCurrentCUDAStream(xc.device().index());
+    // (the pad rows are zeros: they contribute nothing to the products that survive. The kernels below
+    // write rows < M only.)
+    if (const int64_t pad_rows = q.size(0) - M; pad_rows > 0)
+        AT_CUDA_CHECK(cudaMemsetAsync(q.data_ptr<int8_t>() + M * K, 0,
+                                      static_cast<std::size_t>(pad_rows) * static_cast<std::size_t>(K), stream));
     const std::size_t smem = static_cast<std::size_t>(K) * sizeof(float);
     const int64_t groups = K / group_size;
 
@@ -497,7 +506,9 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
 
     // Named rather than a structured binding: these are captured by the dispatch
     // lambdas below, which is only legal for structured bindings from C++20.
-    auto qr = rotate_and_quantize_rows(x2d, group_size);
+    // (cuBLASLt's int8 GEMM wants M a multiple of 32; the hand-written one takes any M)
+    constexpr int64_t kIntMmRowAlign = 32;
+    auto qr = rotate_and_quantize_rows(x2d, group_size, gemm == Int8Gemm::HandWritten ? 1 : kIntMmRowAlign);
     auto q  = qr.first;
     auto rs = qr.second;
 
@@ -553,16 +564,17 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
     }
 
     // at::_int_mm is cuBLASLt's int8 GEMM. It is picky about shapes -- M a
-    // multiple of 8, K and N of 8 -- so pad rather than fall off the tensor-core
+    // multiple of 32, K and N of 8 -- so pad rather than fall off the tensor-core
     // path. The padding rows/cols are dropped before the epilogue, and zeros
-    // contribute nothing to the dot products that survive.
-    const auto dim_mp = foxburrow::plan::align_up(dim_m, 32);
+    // contribute nothing to the dot products that survive. The rows are padded where `q` is made
+    // (rotate_and_quantize_rows), for every M alike; K and N are the layer's, constants.
+    const auto dim_mp = fb::dim(q, 0);
     const int64_t Kp = ((K + 7) / 8) * 8;
     const int64_t Np = ((N + 7) / 8) * 8;
     auto qa = q;
     auto wb = weight_transposed ? weight : weight.t();   // [K, N]
-    if (dim_mp != dim_m || Kp != K)
-        qa = fb::pad(qa, {0, Kp - K, 0, dim_mp - dim_m});
+    if (Kp != K)
+        qa = fb::pad(qa, {0, Kp - K, 0, 0});
     if (!weight_transposed && (Kp != K || Np != N))
         wb = at::pad(wb, {0, Np - N, 0, Kp - K});
     auto acc = [&] {
@@ -572,8 +584,10 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
             ? fb::empty({dim_mp, Np}, input.options().dtype(at::kInt))
             : at::_int_mm(qa_dense, wb_dense);
     }();
-    if (dim_mp != dim_m || Np != N)
-        acc = fb::narrow(fb::narrow(acc, 0, 0, dim_m), 1, 0, N);
+    // (the pad rows off, for every M alike: a view, all of it when M is aligned)
+    acc = fb::narrow(acc, 0, 0, dim_m);
+    if (Np != N)
+        acc = fb::narrow(acc, 1, 0, N);
     acc = acc.contiguous();
 
     auto cs = weight_scale.to(torch::kFloat32).reshape({-1}).contiguous();

@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include <nlohmann/json.hpp>
 #include "foxburrow/weights.hpp"
 #include "foxburrow/lora_keys.hpp"
@@ -240,16 +241,31 @@ torch::Tensor h3_rope_split_half(const torch::Tensor& t, const torch::Tensor& c,
 // size sets what the largest accumulators cost (8192 rows of the 28672-wide
 // layer: 0.9 GiB) against one more round of kernel launches per slice.
 constexpr int64_t kH3RowChunk = 8192;
+
+// A CHUNK LOOP'S OUTPUT IS MADE BEFORE THE LOOP, never by its first pass. Made by the first pass, that pass
+// allocates what no other does, and a plan template then has a head pass beside its middle and its tail:
+// the pass counts 1, 2 and 3 are each their own shape of trace, and every loop that runs so few passes
+// (these run 1 to 6) makes a plan variant per count (plan design E20: one H3 key met nine in two hours).
+// Made before, every pass but the remainder is alike. What it is made as is the layer's own output (its
+// width, and its rows' format, which is its input's); a pass that produced another format is a defect
+// said at once, not converted on the way in.
+void h3_store_rows(const torch::Tensor& made, const torch::Tensor& part, const char* loop) {
+    if (part.scalar_type() != made.scalar_type())
+        throw std::logic_error(std::string("minimax-h3: ") + loop + " made its output as "
+                               + c10::toString(made.scalar_type()) + ", a pass produced "
+                               + c10::toString(part.scalar_type()));
+    made.copy_(part);
+}
+
+// `op` over the rows of `x` in slices; `width` is the width of what `op` returns.
 template <class RowWise>
-torch::Tensor h3_by_rows(const torch::Tensor& x, RowWise&& op) {
+torch::Tensor h3_by_rows(const torch::Tensor& x, int64_t width, RowWise&& op) {
     if (fb::rank(x) != 2) return op(x);
     const auto rows = fb::dim(x, 0);
     if (rows <= kH3RowChunk) return op(x);
-    torch::Tensor out;
+    auto out = fb::empty({rows, width}, x.options());
     fb::plan_chunks("h3_rows", rows, kH3RowChunk, [&](const Dim& at, const Dim& count) {
-        const auto part = op(fb::narrow(x, 0, at, count));
-        if (!out.defined()) out = fb::empty({rows, fb::dim(part, 1)}, part.options());
-        fb::narrow(out, 0, at, count).copy_(part);
+        h3_store_rows(fb::narrow(out, 0, at, count), op(fb::narrow(x, 0, at, count)), "h3_rows");
     });
     return out;
 }
@@ -278,7 +294,7 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
     const auto project_out = [&](const torch::Tensor& rows) {
         const auto expanded = fb::rank(rows) == 2 && fb::dim(rows, 0) > kH3RowChunk
             ? out_proj->hold_w4_expanded() : nn::LinearImpl::W4Hold{};
-        return h3_by_rows(rows, [&](const torch::Tensor& part) { return out_proj->forward(part); });
+        return h3_by_rows(rows, out_proj->output_width(), [&](const torch::Tensor& part) { return out_proj->forward(part); });
     };
     torch::Tensor q, k, v;
     if (fb::rank(x) != 2 || s <= kH3RowChunk) {
@@ -292,16 +308,12 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
         // raw q and k alive through the whole attention, after their normed
         // copies had replaced them (two thirds of 3.1 GiB at 1920x1088).
         const auto expanded = qkv_proj->hold_w4_expanded();
+        for (auto* target : {&q, &k, &v}) *target = fb::empty({s, inner}, x.options());
         fb::plan_chunks("h3_qkv", s, kH3RowChunk, [&](const Dim& at, const Dim& count) {
             const auto part = qkv_proj->forward(fb::narrow(x, 0, at, count));
-            if (!q.defined()) {
-                q = fb::empty({s, inner}, part.options());
-                k = fb::empty({s, inner}, part.options());
-                v = fb::empty({s, inner}, part.options());
-            }
-            fb::narrow(q, 0, at, count).copy_(part.narrow(-1, 0, inner));
-            fb::narrow(k, 0, at, count).copy_(part.narrow(-1, inner, inner));
-            fb::narrow(v, 0, at, count).copy_(part.narrow(-1, 2 * inner, inner));
+            h3_store_rows(fb::narrow(q, 0, at, count), part.narrow(-1, 0, inner), "h3_qkv");
+            h3_store_rows(fb::narrow(k, 0, at, count), part.narrow(-1, inner, inner), "h3_qkv");
+            h3_store_rows(fb::narrow(v, 0, at, count), part.narrow(-1, 2 * inner, inner), "h3_qkv");
         });
     }
 
@@ -491,14 +503,18 @@ torch::Tensor H3AttentionImpl::forward_owned(torch::Tensor& x,
     torch::Tensor q, k, v;   // [1, heads, length, head_dim]
     {
         const auto expanded = qkv_proj->hold_w4_expanded();
+        for (auto* target : {&q, &k, &v}) {
+            *target = fb::empty({1, heads_, length, head_dim_}, x.options());
+            // (the FP4 kernel's padding rows: a job, plain numbers. Zeroing allocates nothing, so a planning
+            // trace has nothing to record for it, and no "is there padding" decision to split on.)
+            if (!x.is_meta() && length.value() > s.value()) fb::narrow(*target, 2, s, length - s).zero_();
+        }
         fb::plan_chunks("h3_qkv_owned", s, kH3RowChunk, [&](const Dim& at, const Dim& count) {
             const auto part = qkv_proj->forward(fb::narrow(x, 0, at, count));   // [count, 3*inner]
-            if (!q.defined()) {
-                for (auto* target : {&q, &k, &v}) {
-                    *target = fb::empty({1, heads_, length, head_dim_}, part.options());
-                    if (length > s) fb::narrow(*target, 2, s, length - s).zero_();
-                }
-            }
+            if (part.scalar_type() != q.scalar_type())
+                throw std::logic_error(std::string("minimax-h3: h3_qkv_owned made its output as ")
+                                       + c10::toString(q.scalar_type()) + ", a pass produced "
+                                       + c10::toString(part.scalar_type()));
             // q/k RMSNorm is PER HEAD (over head_dim), then the rotation, on
             // this slice alone.
             auto qs = rms_norm_w(fb::view(part.narrow(-1, 0, inner), {count, heads_, head_dim_}), q_norm_w, eps_);
@@ -520,14 +536,12 @@ torch::Tensor H3AttentionImpl::forward_owned(torch::Tensor& x,
     const auto attended = fp4 ? foxburrow::sage3::attention_owned(q, k, v, s)   // [1, heads, length, head_dim]
                               : foxburrow::sage_attn_fp8_owned(q, k, v, /*is_causal=*/false);
 
-    torch::Tensor out;
+    auto out = fb::empty({s, out_proj->output_width()}, attended.options());
     const auto expanded = out_proj->hold_w4_expanded();
     fb::plan_chunks("h3_out_owned", s, kH3RowChunk, [&](const Dim& at, const Dim& count) {
         // This slice token-major: [count, inner].
         const auto rows = fb::reshape(fb::narrow(attended.select(0, 0), 1, at, count).transpose(0, 1), {count, inner});
-        const auto part = out_proj->forward(rows);
-        if (!out.defined()) out = fb::empty({s, fb::dim(part, 1)}, part.options());
-        fb::narrow(out, 0, at, count).copy_(part);
+        h3_store_rows(fb::narrow(out, 0, at, count), out_proj->forward(rows), "h3_out_owned");
     });
     return out;
 }
@@ -552,7 +566,7 @@ torch::Tensor H3MLPImpl::forward(const torch::Tensor& x) {
         const bool sliced = fb::rank(x) == 2 && fb::dim(x, 0) > kH3RowChunk;
         const auto expanded1 = sliced ? fc1->hold_w4_expanded() : nn::LinearImpl::W4Hold{};
         const auto expanded2 = sliced ? fc2->hold_w4_expanded() : nn::LinearImpl::W4Hold{};
-        return h3_by_rows(x, [&](const torch::Tensor& part) {
+        return h3_by_rows(x, fc2->output_width(), [&](const torch::Tensor& part) {
             return fc2->forward(foxburrow::fused::swiglu_fused(fc1->forward(part), ffn_));
         });
     }
@@ -1702,12 +1716,11 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
         const auto run = [&](const Dim& at, const Dim& count) {
             return out->forward(fb::narrow(normed, 0, start + at, count).to(torch::kFloat32) * gain + offset);
         };
-        if (rows <= kH3RowChunk) return run(Dim(0), rows);
-        torch::Tensor result;
+        // (in slices whatever the rows: one pass when they are kH3RowChunk or fewer. The whole-or-sliced
+        // choice was a decision by the video's size for a copy of at most a few MiB.)
+        auto result = fb::empty({rows, out->output_width()}, normed.options().dtype(torch::kFloat32));
         fb::plan_chunks("h3_head", rows, kH3RowChunk, [&](const Dim& at, const Dim& count) {
-            const auto part = run(at, count);
-            if (!result.defined()) result = fb::empty({rows, fb::dim(part, 1)}, part.options());
-            fb::narrow(result, 0, at, count).copy_(part);
+            h3_store_rows(fb::narrow(result, 0, at, count), run(at, count), "h3_head");
         });
         return result;
     };

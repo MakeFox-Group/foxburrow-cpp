@@ -95,21 +95,15 @@ void configure_operation(Matmul& operation, bool with_bias) {
     }
 }
 
-// Hardware block scales are arranged in 128-row by 4-column tiles.
-at::Tensor to_blocked(const at::Tensor& scale) {
-    using plan::ceildiv;
-    using plan::Dim;
-    const auto rows = fb::dim(scale, 0), cols = fb::dim(scale, 1);
-    const auto row_blocks = ceildiv(rows, 128), col_blocks = ceildiv(cols, 4);
-    const auto padded_rows = row_blocks * 128, padded_cols = col_blocks * 4;
-    auto padded = scale;
-    if (rows != padded_rows || cols != padded_cols) {
-        padded = fb::zeros({padded_rows, padded_cols}, scale.options());
-        fb::narrow(fb::narrow(padded, 0, 0, rows), 1, 0, cols).copy_(scale);
-    }
-    const auto blocked = fb::reshape(fb::view(padded, {row_blocks, 128, col_blocks, 4}).permute({0, 2, 1, 3}),
+// Hardware block scales are arranged in 128-row by 4-column tiles. `scale` is the activation's, made at
+// whole tiles by its quantiser (quant_activation_cuda with `tiles`): nothing is padded here, so nothing
+// here depends on whether the rows were a multiple of 128.
+at::Tensor to_blocked(const at::Tensor& scale, const ScaleTiles& tiles) {
+    const auto& row_blocks = tiles.row_tiles;
+    const auto& col_blocks = tiles.column_tiles;
+    const auto blocked = fb::reshape(fb::view(scale, {row_blocks, 128, col_blocks, 4}).permute({0, 2, 1, 3}),
                                      {row_blocks * col_blocks, 4, 32, 4});
-    return fb::reshape(blocked.transpose(1, 2), {padded_rows, padded_cols}).contiguous();
+    return fb::reshape(blocked.transpose(1, 2), {row_blocks * 128, col_blocks * 4}).contiguous();
 }
 }
 
@@ -219,8 +213,9 @@ at::Tensor nvfp4_linear(const at::Tensor& input, const at::Tensor& weight,
         plan::OperatorUseScope use("nvfp4_linear", {m, n, k},
             {bias.defined() && bias.numel() ? 1 : 0, static_cast<std::int64_t>(scope->workspace_limit())});
         const auto selected = std::static_pointer_cast<const LinearPlan>(use.prepared().handle);
-        auto [packed, scales, global] = quant_activation_cuda(input);
-        const auto blocked = to_blocked(scales);
+        ScaleTiles tiles;
+        auto [packed, scales, global] = quant_activation_cuda(input, &tiles);
+        const auto blocked = to_blocked(scales, tiles);
         const auto alpha = (global * weight_global.to(torch::kFloat32)).contiguous();
         const auto beta = torch::zeros({1}, alpha.options());
         auto result = fb::empty({m, n}, input.options());
@@ -270,8 +265,9 @@ at::Tensor nvfp4_linear(const at::Tensor& input, const at::Tensor& weight,
     auto device_claim = arena->device_claim();
     TORCH_CHECK(device_claim, "nvfp4: execution device is unavailable");
     fb::LifetimeScope transient(fb::Lifetime::Transient);
-    auto [packed, block_scale, global_scale] = quant_activation_cuda(input);
-    auto activation_blocks = to_blocked(block_scale);
+    ScaleTiles tiles;
+    auto [packed, block_scale, global_scale] = quant_activation_cuda(input, &tiles);
+    auto activation_blocks = to_blocked(block_scale, tiles);
     // Every invocation owns its alpha and beta on this device and stream. The
     // tensor allocator retains their storage until the queued GEMM finishes.
     // No process-global device address or mutable cross-stream scalar is used.

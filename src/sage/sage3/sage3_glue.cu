@@ -96,11 +96,30 @@ foxburrow::plan::Dim head_chunk(const foxburrow::plan::Dim& batch, const foxburr
     return foxburrow::plan::max(Dim(1), foxburrow::plan::min(foxburrow::plan::floordiv(Dim(std::int64_t{768} << 20), per_head), heads));
 }
 
+// [B, H, L, D] at whole groups of 128 tokens, its rows past L zeros: one new contiguous tensor whatever L
+// is. (A pad that only aligns never decides anything: an L that is a multiple of 128 and one that is not
+// allocate alike, so a plan has no "is L a multiple" branch to split on. Plan design E20.)
 torch::Tensor pad128(const torch::Tensor& x) {
     const auto L = fb::dim(x, 2);
-    const auto pad = foxburrow::plan::align_up(L, kGroup) - L;
-    if (pad == 0) return x.contiguous();
-    return fb::pad(x, {0, 0, 0, pad}).contiguous();
+    const auto padded = foxburrow::plan::align_up(L, kGroup);
+    auto out = fb::empty({fb::dim(x, 0), fb::dim(x, 1), padded, fb::dim(x, 3)}, x.options());
+    fb::narrow(out, 2, 0, L).copy_(x);
+    // (a job: plain numbers. Zeroing allocates nothing, so a planning trace has nothing to record for it.)
+    if (!x.is_meta() && padded.value() > L.value()) fb::narrow(out, 2, L, padded - L).zero_();
+    return out;
+}
+
+// delta_s for the heads [h0, h0 + hn): the group means against the keys, [B, hn, groups, L] in fp32. One
+// bmm over the batch and the heads folded together, which is what fb::matmul's batched path comes to,
+// written here without matmul's "is a batch size 1" broadcast test: on a chunk of heads that test is a
+// decision by the chunk's size (a last chunk of one head), and it split plans (plan design E20).
+torch::Tensor delta_s_chunk(const torch::Tensor& qm, const torch::Tensor& k,
+                            const foxburrow::plan::Dim& h0, const foxburrow::plan::Dim& hn) {
+    const auto batch = fb::dim(qm, 0) * hn;
+    const auto means = fb::reshape(fb::narrow(qm, 1, h0, hn), {batch, fb::dim(qm, 2), fb::dim(qm, 3)});
+    const auto keys = fb::reshape(fb::narrow(k, 1, h0, hn), {batch, fb::dim(k, 2), fb::dim(k, 3)});
+    const auto product = at::bmm(means, keys.transpose(1, 2)).to(torch::kFloat32).contiguous();
+    return fb::view(product, {fb::dim(qm, 0), hn, fb::dim(qm, 2), fb::dim(k, 2)});
 }
 
 }  // namespace
@@ -176,10 +195,7 @@ torch::Tensor attention(const torch::Tensor& q_in, const torch::Tensor& k_in,
     const auto hc = head_chunk(B, H, fb::dim(qm, 2), fb::dim(k, 2));
     std::vector<torch::Tensor> ochunks;
     fb::plan_chunks("sage3_heads", H, hc, [&](const foxburrow::plan::Dim& h0, const foxburrow::plan::Dim& hn) {
-        auto delta_c = fb::matmul(fb::narrow(qm, 1, h0, hn),
-                                  fb::narrow(k, 1, h0, hn).transpose(-2, -1))
-                           .to(torch::kFloat32)
-                           .contiguous();
+        auto delta_c = delta_s_chunk(qm, k, h0, hn);
         c10::optional<at::Tensor> out_opt;   // kernel allocates
         auto q4c = fb::narrow(q4, 1, h0, hn);   // mha_fwd takes q by non-const ref
         if (q4c.is_meta()) {
@@ -226,11 +242,11 @@ torch::Tensor attention_owned(torch::Tensor& q, torch::Tensor& k,
     // centring only tightens what the quantiser has to cover.
     {
         auto mean = foxburrow::reduce_tensor(k, 2, foxburrow::Fp32Reduction::Mean, true);
+        // (rescaled whatever the two are: by exactly 1 when every row is a real token, which changes
+        // nothing in fp32 or on the way back. No "is there padding" decision: plan design E20.)
         const auto keys = fb::dim(k, 2);
-        if (tokens != keys) {
-            mean = (mean.to(torch::kFloat32) * (keys.scalar().as_double() / tokens.scalar().as_double()))
-                       .to(k.scalar_type());
-        }
+        mean = (mean.to(torch::kFloat32) * (keys.scalar().as_double() / tokens.scalar().as_double()))
+                   .to(k.scalar_type());
         fb::narrow(k, 2, 0, tokens).sub_(mean);
     }
 
@@ -277,10 +293,7 @@ torch::Tensor attention_owned(torch::Tensor& q, torch::Tensor& k,
     // go (hundreds of MiB), and the next chunk grew the pool another.
     auto out = fb::empty({B, H, L, D}, options);
     fb::plan_chunks("sage3_heads_owned", H, hc, [&](const foxburrow::plan::Dim& h0, const foxburrow::plan::Dim& hn) {
-        auto delta_c = fb::matmul(fb::narrow(qm, 1, h0, hn),
-                                  fb::narrow(k, 1, h0, hn).transpose(-2, -1))
-                           .to(torch::kFloat32)
-                           .contiguous();
+        auto delta_c = delta_s_chunk(qm, k, h0, hn);
         auto q4c = fb::narrow(q4, 1, h0, hn);   // mha_fwd takes q by non-const ref
         if (q4c.is_meta()) {
             auto lse = fb::empty({B, hn, fb::dim(q4c, 2)}, options.dtype(at::kFloat));

@@ -8,6 +8,7 @@
 // Needs a CUDA device. Exit 0 = pass.
 
 #include "foxburrow/int8_convrot.hpp"
+#include "foxburrow/nvfp4_native.hpp"
 
 #include <torch/torch.h>
 
@@ -150,6 +151,35 @@ int check_row_pad(int64_t K, c10::ScalarType dt) {
 
 }  // namespace
 
+// The NVFP4 quantiser's block scales at whole 128 x 4 tiles (plan design E20): the packed values and the global
+// scale are the unpadded quantisation's, the scales inside [M, NB] are its scales byte for byte, and every
+// scale past them is zero, whether the columns are whole tiles (K = 2048: 128 blocks) or not (K = 2080: 130).
+int check_scale_tiles(int64_t M, int64_t K) {
+    torch::manual_seed(977 + M + K);
+    const auto x = torch::randn({M, K}, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32)).to(torch::kBFloat16);
+    const auto [packed, scale, global] = foxburrow::nvfp4::quant_activation_cuda(x);
+    foxburrow::nvfp4::ScaleTiles tiles;
+    const auto [tiled_packed, tiled_scale, tiled_global] = foxburrow::nvfp4::quant_activation_cuda(x, &tiles);
+    torch::cuda::synchronize();
+    const int64_t blocks = scale.size(1), rows = (M + 127) / 128 * 128, columns = (blocks + 3) / 4 * 4;
+    const bool shape = scale.size(0) == M && tiled_scale.size(0) == rows && tiled_scale.size(1) == columns &&
+                       tiles.row_tiles.value() == rows / 128 && tiles.column_tiles.value() == columns / 4;
+    int64_t packed_differ = -1, inside_differ = -1, outside_nonzero = -1, global_differ = -1;
+    if (shape) {
+        // (the scales compared as the bytes they are)
+        const auto plain_bytes = scale.view(torch::kUInt8), tiled_bytes = tiled_scale.view(torch::kUInt8);
+        packed_differ = tiled_packed.ne(packed).sum().item<int64_t>();
+        global_differ = tiled_global.ne(global).sum().item<int64_t>();
+        inside_differ = tiled_bytes.narrow(0, 0, M).narrow(1, 0, blocks).ne(plain_bytes).sum().item<int64_t>();
+        outside_nonzero = tiled_bytes.ne(0).sum().item<int64_t>() - tiled_bytes.narrow(0, 0, M).narrow(1, 0, blocks).ne(0).sum().item<int64_t>();
+    }
+    std::printf("  nvfp4 scale tiles  M=%-4lld K=%-5lld  scales [%lld, %lld]  packed-mismatch=%lld  global-mismatch=%lld  "
+                "scale-mismatch=%lld  pad-nonzero=%lld\n",
+                (long long)M, (long long)K, (long long)rows, (long long)columns, (long long)packed_differ,
+                (long long)global_differ, (long long)inside_differ, (long long)outside_nonzero);
+    return shape && packed_differ == 0 && global_differ == 0 && inside_differ == 0 && outside_nonzero == 0 ? 0 : 1;
+}
+
 int main() {
     if (!torch::cuda::is_available()) { std::printf("no CUDA device; skipping\n"); return 0; }
     int fails = 0;
@@ -163,6 +193,8 @@ int main() {
         fails += check_one(9,  25600, dt, false);
     }
     for (c10::ScalarType dt : {c10::ScalarType::BFloat16, c10::ScalarType::Half}) fails += check_row_pad(5120, dt);
+    for (const int64_t rows : {128, 130})
+        for (const int64_t width : {2048, 2080}) fails += check_scale_tiles(rows, width);
     std::printf(fails ? "convrot_check: FAIL (%d)\n" : "convrot_check: OK\n", fails);
     return fails ? 1 : 0;
 }

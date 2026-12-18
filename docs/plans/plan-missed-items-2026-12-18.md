@@ -758,7 +758,7 @@ Bot, embedding removal (2762d583), with Tier 5.4:
     loop nested in a middle and for a growing body. `pad128` copying an aligned contiguous input it used to
     alias is KEPT, as the design's point: the alias was the branch on "is L a multiple of 128" that split
     plans, and the copy is one [B, H, L, D] tensor beside the delta_s chunk the head loop is sized by.
-    Still owed from this audit: the NVFP4 padded-rows check (T3's second half) in tools/convrot_check.cpp.
+    The NVFP4 padded-scales check (T3's second half) is `check_scale_tiles` in tools/convrot_check.cpp.
   - 2.2d WRITTEN 12-18 (engine 70342bd0, 86ec7e02, 440ad838; design file amended: E20's CAUSE and FIX,
     §4 R3's classes, §5.2a's loops and the arms decision, §5.6's message). Steps 1-9 of the design done, with
     these differences, each recorded in the code: `bound_free` also raises a loop's floor for a free a middle

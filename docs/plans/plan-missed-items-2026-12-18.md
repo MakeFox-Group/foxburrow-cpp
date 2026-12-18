@@ -342,12 +342,15 @@ Work is engine-first within a tier so one build and one test round cover as much
   clips "were correctly rejected", and the check tool still tests it, but the tool had not linked since
   12-07, so nothing said so. Restored, in the form today's rules ask (the old one copied each chunk to fp32
   inside the stage: an allocation of the chunk's size no plan names): `rgb_moments_launch` (rgb_to_nv12.cu)
-  sums each chunk's samples and squares where the chunk lies, normalised and clamped as the conversion reads
-  them, into two doubles; `submit` adds them to the session's clip totals; `finish` refuses a clip whose
-  standard deviation is under 0.002 (the old bound; exact constants are 0) with the old error text, so the
-  stage fails and the job runs again. Reset where a pooled session is set up for its next clip. Test: the
-  check tool's "constant clip disguised by mixed representations" case, and one ordinary video on glucose
-  (its `[video-stats]` line back in the log).
+  adds each chunk's sum and sum of squares, where the chunk lies and normalised as the conversion reads it
+  (uint8 over 255, floats as they are, not clamped), into ONE 16-byte tensor a clip on the card, which the
+  encode's plan counts; `finish` reads it once and fails the encode when the whole clip's standard deviation
+  is under 0.002 (the old bound; an exact constant is 0) with the old error text. A failed encode fails the
+  stage and the job: it is not delivered, and the engine does not run it again (what follows is the bot's).
+  The tensor goes at finish, at a session's retire and at its setup for the next clip. Float chunks keep
+  their one read-back a chunk (the non-finite flag, as before); uint8 chunks have none. Test: the check
+  tool's "constant clip disguised by mixed representations" case, and one ordinary video on glucose (its
+  `[video-stats]` line back in the log).
   - **AUDITED 12-18 (Sonnet on 1acedf14): no HIGH; 2 MEDIUM, 4 LOW, 3 NIT; all FIXED in the next commit.**
     MEDIUM: the per-chunk totals tensor was an allocation the encode's plan did not name (0 bytes planned
     for uint8 chunks): the two totals are now ONE 16-byte tensor a clip, made at its first chunk, added to
@@ -360,6 +363,12 @@ Work is engine-first within a tier so one build and one test round cover as much
     encoded); each block folds its threads' totals and adds once (was two atomics a thread), up to 1024
     blocks; judged over the whole clip, which is the form 3d7f2d49 left (the first form judged a chunk);
     the totals' stream is ordered before finish's read.
+  - **RE-AUDITED 12-18 (Sonnet on the rework): no HIGH; 1 MEDIUM (this item's text, rewritten above), 3 LOW,
+    2 NIT. FIXED:** a chunk sent on another stream than the one before is ordered after it (only the last
+    stream was waited on at finish); finish's read is inside the encoder's context scope; the comment names
+    the caller's current stream. ANSWERED: the variance's rounding error is about 1e-16 of the mean squared,
+    so it reaches the 4e-6 bound only at sample values near 2e5, which are no pixels; `workspace_bytes()`
+    includes `activation_bytes` (checked).
   - Owed: build, the check tool, one video on glucose.
 
 ### Tier 2: high (plan system correctness and cost)

@@ -2146,12 +2146,18 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
                     "video encoder input contains non-finite pixels");
     }
     // The clip's moments, for finish()'s refusal of a clip of one flat colour (owner incident 2026-08-11: an
-    // all-green clip was delivered). One kernel over the chunk where it lies, on the stream that made it, as
-    // the non-finite check above: no copy of the chunk, and nothing read back here (finish() reads the two
-    // totals once). Chunks of different representations add on one scale, so a constant clip sent as uint8
+    // all-green clip was delivered). One kernel over the chunk where it lies, on the caller's current stream
+    // (the one the session stream was ordered after, above): no copy of the chunk, and nothing read back here
+    // (finish() reads the two totals once). Chunks of different representations add on one scale, so a constant clip sent as uint8
     // and as float is still seen constant.
     {
         if (!clip_moments.defined()) clip_moments = torch::zeros({2}, src.options().dtype(torch::kFloat64));
+        // (a chunk sent on another stream than the last adds after it: the totals are one tensor)
+        if (clip_moments_stream && clip_moments_stream->stream() != current.stream()) {
+            at::cuda::CUDAEvent added;
+            added.record(*clip_moments_stream);
+            added.block(current);
+        }
         const auto samples = src.numel();
         const int launched = rgb_moments_launch(src.const_data_ptr(), dtype, static_cast<std::size_t>(samples),
                                                 clip_moments.data_ptr<double>(), current.stream());
@@ -2287,7 +2293,9 @@ std::vector<std::uint8_t> VideoEncoderSession::Impl::finish() {
         double sum = 0.0, squares = 0.0;
         if (clip_moments.defined()) {
             const c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(device_index));
-            // (the totals are read on this thread's stream: after the last kernel that added to them)
+            ContextScope ctx_scope(owned->primary.get());
+            // (the totals are read on this thread's stream: after the last kernel that added to them, which
+            // submit() ordered after every one before it)
             const auto reading = at::cuda::getCurrentCUDAStream(device_index);
             if (clip_moments_stream && clip_moments_stream->stream() != reading.stream()) {
                 at::cuda::CUDAEvent added;

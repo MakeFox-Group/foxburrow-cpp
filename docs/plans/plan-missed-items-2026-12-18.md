@@ -659,7 +659,7 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 - 8.4: DESIGNED 12-18, rolled in below ("DESIGN 8.4: engine log rotation (SegmentSink, stdout and stderr follow, kept history by size, one log reader)").
 - 9.1: DESIGNED 12-18, rolled in below ("DESIGN 9.1: the unified loader (one Model<> materialise, LoadSpec and LoadRecipe, the six caches removed)").
 - 9.2: DESIGNED 12-18, rolled in below ("DESIGN 9.2 (and 6.5b): typed values in place of strings (ErrorReason, one classify_failure, shared enums, StageOp table)").
-- 2.2d (E20, the H3 ninth variant): running, `design-h3-ninth-variant-2026-12-18.md`.
+- 2.2d (E20, the H3 ninth variant): DESIGNED 12-18, rolled in below ("DESIGN 2.2d (E20): the H3 ninth variant (pads made branch-free, loop outputs allocated before the loop, count classes)").
 - Bot commit 3d4cb149 AUDITED 12-18: no LoRA is ever stripped, the loop ends on every input; one MEDIUM
   (`(emb: 1.2)` leaves `(1.2)`), six LOW (`(- emb)` -> `()`; `(emb,)` -> `()`; `emb :3` eats the `:3`
   emoticon; debris from `emb:style`, `emb : b`, `(emb -)`; the menu lists aliases separately where
@@ -8845,3 +8845,510 @@ PlanOverdraft 1, ArenaOom 1, CardFull 1, OutputNonFinite 1.
 | `include/foxburrow/shape_module_construction.hpp:21` | "inference tensor binding requires defined tensors" | Invariant |
 | `include/foxburrow/shape_module_construction.hpp:22` | "inference tensor binding requires dense strided tensors" | Invariant |
 | `include/foxburrow/shape_module_construction.hpp:25` | "shape storage binding cannot run with autograd enabled" | Invariant |
+
+## DESIGN 2.2d (E20): the H3 ninth variant (pads made branch-free, loop outputs allocated before the loop, count classes)
+
+### Design: h3_dit_sample's ninth variant (E20, action plan 2.2d), 2026-12-18
+
+This design includes searching every bit of code for duplication and correcting it.
+
+#### Summary
+
+On glucose (build 1ef234eb) one `h3/h3_dit_sample` key grew to 8 variants between 07:08 and 09:01. At 09:06 a
+ninth discarded its template. No size was pinned: the discard message's guess was wrong. Every split was
+legitimate and came from values of the request. They were (1) the pass counts of three row/head chunk loops at
+counts 1-3, which the template compiler makes EXACT, so each count is a new variant; (2) "pad or not" branches on
+alignment (the int8 GEMM's 32-row pad, guard 40; the FP4 path's 128-token pad) that allocate differently; (3) a
+size-1 broadcast test in `fb::matmul` inside the Sage3 head loop. The splits are independent, so their product
+(hundreds of combinations) far exceeds 8. The design removes the splits at their sources (pads made
+branch-free, the size-1 test removed, the loops' outputs allocated before the loop). The compiler gets a sound
+extension: a loop whose middle was verified also serves counts down to head + tail, and guards are scoped to the
+bodies that run. R3 verifies each new count class by a full trace, as it does for the SDXL step loop. One key then
+needs about 2-4 variants. The limit of 8 stays as an alarm, and its message now names the splits.
+
+#### What the code does today (file:line on 1ef234eb; HEAD has no change in these files)
+
+##### The three loops and what drives their counts (question 1)
+- `h3_qkv_owned`: src/minimax_h3_dit.cpp:494, `fb::plan_chunks("h3_qkv_owned", s, kH3RowChunk, ...)`.
+  - `s = fb::dim(x, 0)` (:483) is the packed sequence: S = text + cond + audio + video rows.
+  - `kH3RowChunk = 8192` (:242). Count = ceil(S / 8192).
+  - The first pass allocates q, k, v (`if (!q.defined())`, :496-501), so pass 0 differs from the middle passes.
+    The last piece is the remainder, so the last pass differs too.
+- `h3_out_owned` (:525) and `h3_rows` (`h3_by_rows`, :249) count the same ceil(S / 8192). Each allocates its
+  output in pass 0 (:529, :251).
+- `h3_head`: :1707. Count = ceil(V / 8192), where V = video rows only.
+  - The loop runs only when `rows > kH3RowChunk` (:1706). Below that a direct path runs (a branch).
+  - Pass 0 allocates `result` (:1709).
+- `sage3_heads_owned`: src/sage/sage3/sage3_glue.cu:279. Count = ceil(H / hc), where H = 56 heads and
+  hc = `head_chunk` (:91-97) = max(1, min(floor(805306368 / (512·G²)), H)), with G = ceil(S / 128).
+  - The output is allocated before the loop (:278). Pass 0 is therefore the same as a middle pass: head 0.
+- S comes from `MinimaxH3Pack::build`, src/minimax_h3_dit.cpp:1350-1408:
+  - `total = text_len + cond_rows + audio_rows + video_rows`
+  - `audio_rows = 2·A`
+  - `video_rows = lat_t · frame_rows`
+  - `frame_rows = floor(LH/2)·floor(LW/2)`
+- The template's symbols are declared in src/h3_resource_plan.cpp:556-583 and :704-716:
+  - text tokens `states.1` (T)
+  - text run ends
+  - latent `video.2/3/4` (LT, LH, LW)
+  - audio `audio.3` (A)
+  - reference grids
+- **Answer to question 1:** every pass count is a formula of the template's symbols. The values are the prompt's
+  token count, the video length (LT and A follow the duration), and the picture size. They are request values,
+  never card state:
+  - `head_chunk`'s 768 MiB is a constant. It is not free memory, and nothing reads the card.
+  - The plan does not depend on anything outside the request.
+  - The counts are neither in the key nor symbols themselves. They are derived expressions of symbols, as they
+    should be.
+- Proven from the live store (`plan_eval_bench --guards` on glucose's key 55f08003..., read-only):
+  - guard 26 `16384 <= states.1 + 2·audio.3 + video.2·floor(video.4/2)·floor(video.3/2)` [rule aten::narrow]
+    (the head-pass precondition of the S loop);
+  - guard 48 `video.2·floor(video.4/2)·floor(video.3/2) > 8192` (the head branch);
+  - guard 72 `max(1, min(56, floor(805306368 / (512·G·G)))) != 1` (Sage3's hc).
+- One size meets different counts on different jobs. The log's "DiT plan traced" lines
+  (`tail -c 400000000 logs/foxburrowd.log | grep -a "DiT plan traced"`) show 124, 243, 362 and 481 engine frames
+  (5, 10, 15 and 20 s), so LT is 37, 72, 107 or 142.
+- Worked example, 576x576 at 10 s: S = T + 810 + 72·324 = 24138 + T. Then `h3_qkv_owned` runs 3 passes for
+  T ≤ 438 and 4 for longer prompts, while V = 23328 keeps `h3_head` at 3. That is exactly the 09:01 refusal:
+  "variant 1: loop h3_qkv_owned runs 4 passes; its bodies serve 3; variant 2: loop h3_head runs 3 passes; its
+  bodies serve 4 or more".
+- At 416x608 and 384x640 at 10 s, S ≈ 18.6k + T and 18.1k + T, so G ≤ 167 and hc = 56: Sage3 runs 1 pass. That is
+  the 07:48 and 08:57 refusal "sage3_heads_owned runs 1 passes; its bodies serve 2".
+
+##### Why a count outside the bodies makes a NEW variant (question 2)
+- `decide()` (src/plan_template.cpp:612-666) takes a middle only when the trace holds at least two middle passes:
+  `if (t > 4 || h + t + 2 > n) continue`.
+- It sets the least served count to h + t + 2 ("at least two middle passes, as the trace had", :641-648).
+- `compile_loop` (:885-886) sets `count_lo = exact ? n : max(d.lo, bounds.lo)` and `count_hi = n` for an exact
+  loop.
+- `evaluate` (:2066-2074) refuses any count outside [count_lo, count_hi]: "loop X runs n passes; its bodies serve
+  ...". A refusal by every variant is "no variant applies" (src/plan_cache.cpp:1226). The trace then becomes a new
+  variant (:1436-1440), and at the ninth the template is discarded (:1433-1435).
+- For a plan_chunks loop with a distinct first pass (h = 1) and a remainder tail (t = 1), counts 1, 2 and 3 are
+  each exact, and 4 or more is one class. With h = 0 (Sage3), counts 1 and 2 are exact and 3 or more is one class.
+- The SDXL step loop (`sampler_steps`, src/sampler.cpp:478 and following) runs 8-50 passes, always at or above
+  h + t + 2. So every count it meets lies inside the variant's range. Its differences are R3 count classes
+  (`count_class`, :1915-1924: 4 plus settle periods) inside one variant ("R3: a loop count class"), verified once
+  each by a full trace.
+- **The two kinds of loop do not differ in declaration.** Both use `plan_repeat` or `plan_chunks`. They differ in
+  where their counts fall relative to h + t + 2. The H3 loops run 1-6 passes, inside the exact zone.
+- Two things make that zone wider than it needs to be:
+  - (a) Four of the loops allocate their outputs lazily in pass 0, which forces h = 1.
+  - (b) The floor h + t + 2 is conservative. A count of h + t or h + t + 1 is a subset of what the trace showed (the
+    replay already handles any n ≥ head + tail, `body_for` :948-954 and `run_loop` :1638-1700). Only two things
+    prevent it: guards recorded in the represented middle pass are checked even when no middle pass runs, and the
+    middle pass's narrow precondition holds only when the middle runs (guard 26 above).
+- A count below the middle threshold also reaches the guards before the loop check. Guards are checked first
+  (:2058-2064), so a loop-count split can be reported as "guard N does not hold at rule aten::narrow". That is
+  the 07:24 creation of variant 3 at 576x576 (5 s, count 2, against variants traced at 3 and at 6).
+
+##### Guard 40 at foxburrowd+0x150f7af (question 3)
+- `addr2line -f -C -i -e build/foxburrowd 0x150f7ae` resolves to `int8cr::int8_convrot_linear`,
+  src/int8_convrot.cu:564: `if (dim_mp != dim_m || Kp != K) qa = fb::pad(...)`, where
+  `dim_mp = align_up(dim_m, 32)` (:559).
+- The cuBLASLt `_int_mm` path (H3's W4A8 linears: include/foxburrow/no_init_layers.hpp:273-291, expanded W4 into
+  int8, `weight_transposed = held`) pads M to a multiple of 32 by allocating a padded copy. When M is already a
+  multiple of 32 it does not.
+- The guard is "align32(M) != M" over a row count. The store shows two such sites in a live H3 key:
+  - guard 4 `(32·floor((states.1 + 31)/32)) != states.1`, the text refiner's rows T;
+  - guard 32, the last S-chunk's rows, `≡ S mod 32`.
+- A job whose T or S is a multiple of 32 (about 1 in 16 jobs) fails it. The padded copy and the narrow and copy
+  after it (:575-577) then do not happen, a different allocation list, so a new variant is made.
+- It splits variants because the build has no branch arms. §5.2a's "separable branch points compose" was
+  designed but not built: "Whole-trace variants (at most 8) stand in for regions/arms for now" (design file,
+  build progress, line 2865).
+- The same class of split, from the same live store:
+  - guards 67 and 71, `align128(S) > S` (the FP4 pad zeroing, minimax_h3_dit.cpp:497-500) and `S != align128(S)`
+    (Sage3's K-mean rescale, sage3_glue.cu:230-233, which allocates); about 1 in 128 jobs;
+  - guards 72 and 79 at `fb::matmul` (0x77ebc1): "hc != 1" and "last head piece != 1". These come from
+    `fb::matmul`'s broadcast test `*x == 1` (src/plan_access.cpp:640) on the narrowed batch dimension. 704x416 at
+    10 s (S ≈ 21.4k + T, G = 168, hc = 55, last piece 56 − 55 = 1) hit it at 06:57.
+
+##### What the ninth variant actually was
+- The key was created at 07:08:46 (544x544, 10 s; "no variant yet").
+- Its variants, with the reasons the log gives (lines `[plan] family=h3 op=h3_dit_sample`, 07:08-09:06):
+  - v2 480x608 20 s (qkv 6 against 3);
+  - v3 576x576 5 s (narrow guard = count 2);
+  - v4 544x544 (guard 40, int8 pad);
+  - v5 416x608 10 s (Sage3 1 against 2; qkv 3 against 4+);
+  - v6 544x544 20 s (guard 40);
+  - v7 384x640 10 s (Sage3 1; qkv 3);
+  - v8 576x576 10 s (qkv 4 against 3; head 3 against 4+);
+  - ninth 576x576 10 s (guard 40).
+- The independent splits for this one key:
+  - S-loop class: 4 values;
+  - head: 4 (the branch plus 2, 3, 4+);
+  - Sage3: 3;
+  - int8 pad on T and on S: 2 × 2;
+  - FP4 pad: 2;
+  - Sage3 last piece of 1: 2.
+- That is up to 768 combinations, of which prod traffic produced 9 in two hours.
+
+##### Evaluation cost against variant count (for question 5)
+- GET /api/v1/plan (glucose, 09:29), `h3_dit_sample`:
+  - answered p50 6.5 ms, max 15.5 ms;
+  - unanswered (every variant refused) p50 0.15 ms, max 0.33 ms with up to 8 variants;
+  - phase means: values and guards 0.07, uses 0.27, replay 5.0, plans 0.53 ms.
+- A variant that does not apply stops at its guards and loop checks, about 0.02-0.04 ms each. Evaluation time
+  therefore grows by about 0.03 ms per variant tried, and the replay (once, for the variant that applies)
+  dominates.
+- The cost of many variants is not CPU. It is:
+  - (1) a full trace per new variant (1.0-1.6 s each on the plan worker);
+  - (2) R3 coverage fragmented across variants: each variant restarts its symbol ranges. 15 of the window's 47
+    traces were "R3: a symbol's range";
+  - (3) the discard at 9, after which the key is served by exact traces (196-473 ms each) for the build's life.
+
+##### Other ops (question 6; reasons from the log, 06:50-09:22)
+Command: `tail -c 400000000 logs/foxburrowd.log | grep -a outcome=trace | grep -a "no variant applies"`; addresses
+resolved by addr2line.
+- **ltx_dit_sample** (17): shares the cause.
+  - 17 refusals at `nvfp4::to_blocked` (src/nvfp4_native.cpp:99-112): `if (rows != padded_rows || ...)` pads the
+    NVFP4 block scales to 128 rows (the store's guards 12/18/24/43: `lt·lh·lw`, text and audio rows, and the last
+    token chunk, each `!= align128`). This is the int8 pad's sibling.
+  - 2 refusals are the loop `ltx_feed_forward_tokens` (src/ltx_dit.cpp:93; output allocated in pass 0, :95) at
+    3 passes against 2.
+  - 9 are `rule aten::view` guards `16384 < 16384·ceil(audio/128)`: the block-scale view's row-block count of 1
+    against more than 1, an S3 size-1 test downstream of the same pad. The branch-free pad leaves it (a 1-block
+    scale tensor is a genuine size-1 case; it flips only at audio ≤ 128 rows, i.e. by duration, not per job).
+- **vae_decode** (278): shares the loop cause in part.
+  - 31 are `vae_tile_groups` (src/tiled_vae.cpp:77) "runs 2 passes; its bodies serve 3 or more" (h + t + 2 = 3).
+    The compiler change serves them.
+  - The rest are 109 narrow preconditions and the tile decisions in `tiled_vae_decode_impl` (0xe858d6,
+    0xe85901: tile counts per axis, real decisions) and 91 at `fb::is_contiguous` (0x777c1f): the layout class
+    that action 2.2c's rule S9 owns. Those are not this cause.
+- **denoise_base** (64): does NOT share it. All 64 are "operator convolution makes 1 workspaces at this geometry,
+  0 at the trace" (and the reverse) and attention 4 against 2. That is cuDNN's per-geometry kernel choice, a real
+  difference in what is allocated (plan_template.hpp ProgramUse::workspace_count).
+- **ltx_vae_decode** (54): `causal_conv` (0x126bb6e) and `LtxVideoVAEImpl::decode` (0x128726d) decisions plus 2
+  workspace choices. Its time-window loops are `plan_time_windows`, whose first pass is the head by
+  construction. Not this cause, except that the compiler change also serves its windows at head + tail.
+
+#### Owner rulings that bind this item (quoted)
+- "If you know about a defect, fixing it MUST be part of the todo plan" (owner 12-18, plan-missed-items line 365).
+- 2.2d: "Fix with the next build, before the P3 window is restarted" (plan-missed-items:353-357).
+- The common brief: "BEST does not always mean fastest ... consider ALL our requirements and ALL existing code".
+  "Never a silent fallback. No environment-variable tunables. No guessed sizes. No fixed magic values where a
+  computed one exists. Unused code is removed."
+- MEMORY: "fix ALL findings IN SCOPE; list out-of-scope ones for the owner"; "FIX ALL KNOWN ISSUES before the next
+  build"; "convert EVERY case, not only touched files"; "remove unused functions".
+- Design §4 R3 (binding): "A template is never used along a dimension it has not been verified along ... for each
+  loop count and tile count, its class: 1, 2, 3 or 4-or-more". §5.6: the 8-variant limit "is an alarm for a size
+  that got pinned to one value, not a working budget". A fix may not weaken R3 or R4.
+- REQUIREMENTS 18 (the requested result is preserved) and 35 (H3 performance): the source changes below are
+  bit-identical in output and remove work; none adds work on the common path.
+
+#### Research (sources and what each gives this design)
+- PyTorch Dynamo recompilation and its limits
+  [docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.recompilation.html],
+  [docs.pytorch.org/docs/main/torch.compiler.config.html]:
+  - `recompile_limit` 8 per function and `accumulated_recompile_limit` 256. At the limit the function runs eagerly
+    (our exact tier).
+  - `automatic_dynamic_shapes` (default True): after a recompile caused by a changed size, Dynamo marks that
+    dimension dynamic and generalises rather than adding another specialisation.
+  - What it gives this design: (1) 8 is the established alarm, kept; (2) the right response to a split along a
+    value that varies is to generalise inside one compiled artefact (here: serve every count class from one
+    variant, verified per class), never to multiply specialisations.
+- PyTorch dynamic-shapes core concepts (already the design's source for E14)
+  [docs.pytorch.org/docs/main/compile/dynamic_shapes_core_concepts.html]:
+  - A guard selects a specialisation; a check (`torch._check`) only validates and does not recompile.
+  - Gives this design: a branch whose arms allocate the same thing (the FP4 pad zeroing) must not be a guard at
+    all. A precondition is kept only where its body runs.
+- TorchScript profiling executor, `torch.jit.set_fusion_strategy`
+  [docs.pytorch.org/docs/2.7/_modules/torch/jit/_fuser.html]: a depth bounds specialisations, STATIC then
+  DYNAMIC, "before giving up on recompiling and falling back to a completely un-fused, un-specialized
+  implementation"; the bailout depth was set to 20 (#45710)
+  [app.semanticdiff.com/gh/strisunshinewentingwang/pytorch/commit/a0d08b2199660cd595121926a231ebb85aaabc5f].
+  It is the same shape: a few specialisations, then a general form, then the fallback. The general form here is
+  a variant serving all counts.
+- JAX jit [docs.jax.dev/en/latest/201/jit.html], [docs.jax.dev/en/latest/debugging/slow_tracing_compilation.html]:
+  - Every new shape is a new trace, with no limit. `jax_explain_cache_misses` logs WHY each miss happened.
+  - Gives this design: the discard must name the splits (the 09:06 message's guess, "a size is pinned", was
+    wrong, and the reasons had to be reconstructed by hand from the log).
+- TVM Relax, first-class symbolic shapes (Lai et al., ASPLOS 2025) [arxiv.org/abs/2311.02103]:
+  - Symbolic shape expressions are tracked across operators and library calls, with "a dynamic fallback
+    otherwise".
+  - Gives this design: derived counts (ceil(S/8192), ceil(H/hc)) are expressions of symbols, not new symbols or
+    key fields. Putting them in the key would undo the symbolic design.
+- V8 inline caches: a polymorphic IC holds at most 4 maps (`kMaxPolymorphicMapCount = 4`), then goes megamorphic
+  to a global stub cache [codereview.chromium.org/2728293005/diff/1/src/ic/ic.h],
+  [mrale.ph/blog/2015/01/11/whats-up-with-monomorphism.html]. Gives this design: a small flat polymorphism
+  limit works when the cases are few and independent of input values. A site that sees many shapes needs a
+  different, general mechanism, not a bigger limit. This supports keeping 8 and removing the splits, not raising
+  the limit.
+- Where the web and the requirements disagree: Dynamo falls back to eager silently, with a warning. Our rule
+  "never fall back silently" keeps R5's error line and adds the split list.
+
+#### The duplication search
+Searched both repositories (the bot has no plan system: no match for plan_chunks, variant or kMaxVariants in
+/home/makefoxbot/dev/bot/src).
+- **Outputs allocated in a loop's first pass** (`if (!X.defined()) X = fb::empty(...)` inside plan_chunks):
+  - src/minimax_h3_dit.cpp:251 (`h3_rows`), :297 (`h3_qkv`), :496 (`h3_qkv_owned`), :529 (`h3_out_owned`), :1709
+    (`h3_head`);
+  - src/ltx_dit.cpp:95 (`ltx_feed_forward_tokens`);
+  - src/ltx_vae.cpp:373 (`ltx_vae_tile_rows`).
+  - The design hoists every one of them (step 3).
+- **Alignment pads that branch** on a symbolic row count:
+  - src/int8_convrot.cu:564-577 (int8, 32 rows);
+  - src/nvfp4_native.cpp:105-108 (`to_blocked`, 128 rows and 4 columns);
+  - src/minimax_h3_dit.cpp:497-500 (FP4 q/k/v pad zeroing);
+  - src/sage/sage3/sage3_glue.cu:230-233 (K-mean rescale when tokens != keys) and :99-104 (`pad128`,
+    `if (pad == 0) return x.contiguous()`, used by the non-owned `attention`).
+  - Also scanned: `grep -rn "align_up(" src --include=*.cpp --include=*.cu` followed by a `!=` comparison.
+    nvfp4_w4a16.cu:343's `M <= 64` is a kernel choice, a real decision (E10), and is kept.
+  - All four pads are converted to one rule (step 2).
+- **Size-1 broadcast in a loop over a narrowed batch dimension:** sage3_glue.cu:179 and :280 (`fb::matmul` on
+  4-D narrowed views). Converted to `at::bmm` on 3-D views (bmm's rule, src/plan_rules.cpp:298-303, requires
+  equal batches and has no size-1 test).
+- **Existing mechanisms that answer "a count that splits"**, and what the design does with each:
+  - E14's keyed exact tile counts (src/h3_resource_plan.cpp:258, `key.count("tile_rows"/"tile_columns")`): kept.
+    Those loops are pinned by the row tails (bound_free), so the compiler change does not serve them. Keying stays
+    right there.
+  - `PlanRepeatCount` (plan_access.hpp:215-233): the step-count symbol. Not applicable: the chunk counts are
+    already formulas.
+  - R3's `count_class` (plan_template.cpp:1910-1924) with `class_seen` (plan_cache.cpp:437-455, a uint16 mask):
+    REUSED, extended with two classes (step 5).
+  - E14's precondition drop in folded middles (`in_folded_middle`, plan_template.cpp:288-304, :970-972): REUSED and
+    generalised into one scope rule for every guard recorded in a middle pass (step 4).
+  - The refusal text gathered for the outcome line (plan_cache.cpp:1081-1110): REUSED as each variant's
+    "created because" record (step 6). No second formatter.
+- No sibling mechanism is added. §5.2a's arms are NOT built (alternatives, below). That design text is amended
+  to say so (step 9).
+
+#### Alternatives considered and why each lost
+1. **Raise kMaxVariants, or a per-split limit (2^k for k independent splits).**
+   - Evaluation cost would barely move (about 0.03 ms per variant tried). But every variant costs a full trace
+     plus its own R3 coverage, and the product here is 768. Hundreds of traces per key is the exact tier's cost
+     with extra steps.
+   - A per-split limit needs the splits enumerated, which only arms would provide.
+   - The alarm would also stop catching frozen sizes, the defect class it exists for (E9, E10).
+   - Lost.
+2. **Put the counts in the key** (as E14 did for the VAE tiles). Each class combination becomes a cold key with
+   its own traces and coverage. It is about 40 keys for H3's durations and sizes, and it does nothing for the pad
+   and size-1 splits. Lost, except where a loop is pinned (E14, kept).
+3. **Make the counts symbols.** They are already expressions of symbols. A separate symbol would need a
+   consistency guard tying it to S, which is the same split. Lost.
+4. **Remove a run-time dependence.** There is none (question 1). Nothing to remove.
+5. **Build §5.2a's branch arms and regions** (separable branches compose).
+   - It is the general answer to pad-type splits, but a large compiler feature: trace trees, per-arm R3,
+     interface checks.
+   - After the source fixes there is no pad-type split left in H3 or LTX, and arms would leave the loop-count
+     splits untouched (a loop count is not an arm).
+   - Its cost buys nothing now. Lost, recorded as the mechanism for a future genuine pad that cannot be made
+     branch-free.
+6. **Accept a middle from ONE middle pass** (so a count-2 trace generalises). It extrapolates a repetition the
+   trace never showed. A wrong extrapolation fails R4 at the next class, and R5 then discards the whole key.
+   Lost: the compiler keeps requiring two middle passes to create a middle.
+7. **Make H3's `rows <= 8192` branches uniform** (always chunked).
+   - Kept for the MLP and `h3_by_rows` (guard 41, E14's guard 39): uniform would add an [S, 5120] bf16 copy per
+     call at S ≤ 8192. It is one legitimate split along one threshold.
+   - Done for `h3_head` (step 3): its copy is [V, 96] fp32, at most 3 MiB, and it removes the V ≤ 8192 split.
+8. **Sage3 head chunks as divisors of H** (so no last piece of 1). Choosing a divisor of a formula needs
+   threshold guards, which are new splits. Lost to the bmm change, which removes the size-1 test itself.
+
+#### The design
+
+##### 1. Pads made branch-free (one rule: a pad that only aligns never decides)
+- **int8_convrot_linear** (src/int8_convrot.cu):
+  - `rotate_and_quantize_rows(x2d, group, align)` gains `align` (32 for the cuBLASLt path, 1 for the hand-written
+    GEMM; a per-path constant). It allocates `q` as `[align_up(M, align), K]` and `rs` as `[M, 1]`.
+  - On a real tensor it zeroes the pad rows with one `cudaMemsetAsync` of (Mp − M)·K bytes on the current stream,
+    before the quantise kernel (which writes rows < M only). On Meta, nothing.
+  - In the cuBLASLt path, `qa = q` with no M pad. `if (Kp != K)` remains, a constant of the weight with no guard.
+  - `acc` is always `[Mp, Np]`, then `acc = fb::narrow(acc, 0, 0, dim_m)` unconditionally (a view), and
+    `if (Np != N)` (constant) narrows the columns.
+  - `acc.contiguous()` then aliases for every M (strides [Np, 1]: dim 0's stride does not depend on M; S9's
+    layout rule, action 2.2c, must not guard it, which its test checks).
+  - The hand-written path keeps `q` at M rows (align 1).
+  - Deleted: the `dim_mp != dim_m` comparisons at :564 and :575.
+  - Effect: one allocation and one copy fewer whenever M is unaligned, nothing more when it is aligned; output
+    bit-identical (zero rows contribute nothing, as today).
+- **nvfp4 `to_blocked`** (src/nvfp4_native.cpp:99-112):
+  - `quant_activation_cuda` (src/nvfp4_quant.cu:170-215) allocates its block scales as
+    `[align_up(rows, 128), align_up(blocks, 4)]` and zeroes the pad (memset of the pad rows and columns).
+  - The activation path calls `to_blocked_padded(scales)`, the same swizzle without the pad branch, asserting
+    that the input is padded.
+  - `to_blocked` (weights, constant shapes: no guard) calls `to_blocked_padded` after its constant pad. One
+    swizzle body, two entry points.
+  - Effect: removes a zeros allocation and a copy per unaligned activation GEMM (LTX: about 7,700 per video).
+- **FP4 q/k/v pad zeroing** (minimax_h3_dit.cpp:497-500): moved before the loop (step 3), run only on a real
+  tensor: `if (!q.is_meta() && length.value() > s.value())`.
+  - zero_ allocates nothing and is not a library use, so a Meta trace needs none.
+  - Precedent: sage3_glue.cu:237-239, "a job: plain numbers" under `!q.is_meta()`. `Dim::value()` records no
+    guard when no trace is active.
+- **Sage3 K-mean rescale** (sage3_glue.cu:230-233): unconditional, ratio `keys / tokens` (1.0 when equal; x·1.0 is
+  exact in fp32 and the cast back is exact). Three kernels on [1, 56, 1, 128].
+- **Sage3 `pad128`** (:99-104): `pad == 0 → x.contiguous()` against `fb::pad`. Always `fb::pad` (a 0-row pad
+  copies once, as `.contiguous()` of a non-contiguous input already does). Used by the non-owned `attention`,
+  the int8 first and last steps' sibling.
+
+##### 2. Size-1 test removed from the Sage3 head loops
+- In both loops (sage3_glue.cu:179, :280), with B == 1 (the key's structure: `head_chunk` returns H when B != 1,
+  and the owned path is B = 1):
+  `delta_c = at::bmm(fb::narrow(qm.select(0, 0), 0, h0, hn), fb::narrow(k.select(0, 0), 0, h0, hn).transpose(1, 2))`
+  followed by `.to(kFloat32).contiguous().unsqueeze(0)` (mha_fwd's [1, hn, G, L]).
+- bmm's rule only requires equal batches (proven: the same expression). Effect: guards "hc != 1" and "last piece
+  != 1" disappear. Arithmetic is the same GEMM (matmul's own path reshaped to this bmm).
+
+##### 3. Loop outputs allocated before the loop (head 0)
+For each first-pass allocation in the duplication list:
+- `h3_qkv_owned`: q, k, v as `fb::empty({1, heads_, length, head_dim_}, x.options())` (the W4A8 linear's output
+  dtype is its input's: int8_convrot.cu:585).
+- `h3_qkv`: q, k, v `[s, inner]`.
+- `h3_out_owned`: `out` `[s, hidden_]`.
+- `h3_rows`: `h3_by_rows(x, width, op)` gains the output width. Callers: the MLP (fc2: `hidden_`) and project_out
+  (out_proj: `hidden_`).
+- `h3_head`: `result` `[rows, out->out_features]` fp32. The `rows <= kH3RowChunk` direct path is removed: the head
+  always runs `plan_chunks` (count 1 when V ≤ 8192).
+- `ltx_feed_forward_tokens` (ltx_dit.cpp:95): `[B, tokens, out width]`.
+- `ltx_vae_tile_rows` (ltx_vae.cpp:373): its result at the full output geometry before the loop.
+- Each body then writes into the pre-made tensor. Every pass is alike except the remainder tail: h = 0, t = 1.
+
+##### 4. The compiler: a verified middle serves counts down to head + tail (plan_template.cpp)
+- **`decide()`:** the middle is still created only from two or more traced middle passes. The served floor
+  becomes h + t (`LoopDecision{h, t, true, false, h + t, {}}`; was h + t + 2). `bound_free`'s reference bounds
+  (`bounds.lo`) still raise it: `count_lo = max(h + t, bounds.lo)`. Pinned or exact loops are unchanged.
+- **Why the replay is exact at counts h + t and h + t + 1:**
+  - `body_for` and `run_loop` already map passes for any n ≥ head + tail.
+  - Rel references from tail into middle are bounded by `bound_free` (:575-581).
+  - FromStart and FromEnd name head or tail passes, which exist.
+  - A Range level covers [k, n−1−k2] with k ≤ h and k2 ≤ t (it "must cover the whole middle", :834-835), so its
+    length n − k − k2 ≥ 0. A zero-length range frees nothing, and there are no middle allocations then.
+  - A growing body's kept allocations are multiplied by m = 0 or 1 middle passes.
+- **Guard scopes** (generalising `in_folded_middle`):
+  - Each kept guard gets a scope: the conjunction, over the loops enclosing its event, of "count ≥ p + t + 1" for
+    every level where the event lies in middle pass p (represented or folded). Head and tail passes impose
+    nothing beyond count_lo.
+  - A guard recorded at several events keeps the alternatives (it is required where any alternative holds).
+    Unscoped, if any occurrence is unscoped.
+  - Folded-middle preconditions are still dropped (E14). The represented middle pass's precondition (guard 26's
+    kind) becomes scoped to count ≥ h + t + 1, which is exactly when that pass exists.
+  - Data:
+    - `struct GuardScope { std::vector<std::vector<std::pair<std::uint32_t, std::int64_t>>> any; }`, i.e.
+      (loop node, least count). Empty means unconditional.
+    - `PlanVariant::guard_scope_` runs parallel to `guards_`.
+    - A raw loop maps to its compiled node by its structural position (`loop_position_`, :517-536), the node
+      compiled for the represented body at that position.
+  - Stored with the variant (step 8).
+- **`evaluate()` order:**
+  - evaluate `guard_nodes_` (they include loop counts);
+  - check every loop's count against [count_lo, count_hi] first (the reason names the loop, never a disguised
+    narrow guard);
+  - then each guard whose scope holds at the evaluated counts.
+  - Cost: one comparison per scoped guard.
+- **Soundness under R3** (the dimension rule): a count class the variant has not passed is an R3 entry (step 5),
+  so its first job is traced in full and compared by R4 before any template answer at that class is used.
+  - Dropping a scoped guard where its body does not run can only change which jobs apply. Each newly reachable
+    class is verified before use.
+  - What remains is R3's stated conjunction gap (§4), unchanged.
+
+##### 5. R3 count classes for the new shapes (plan_template.cpp `count_class`)
+- n < 4: n (as today; for a given loop h and t are fixed, so 1, 2, 3 identify the coincidence pattern).
+- n ≥ 4 without a middle: 4.
+- With a middle and m = n − h − t:
+  - m = 0: class 9;
+  - m = 1: class 10;
+  - m ≥ 2: 4 + settle periods (4..8, as today).
+- `class_seen` is a uint16 mask (plan_cache.cpp:438), so 9 and 10 fit. Signature::count_class's comment
+  (plan_template.hpp) is updated.
+
+##### 6. The limit: 8 stays, and its message names the splits
+- `VariantState` gains `created_by` (std::string, bounded at 240 bytes): the `refusals` text of the trace that
+  made the variant, plus, for the first variant, "first". Set at plan_cache.cpp:1436-1440 and persisted.
+- The ninth's discard reads: "a ninth variant (the limit is 8); the variants split on: 2: <created_by>; 3: ...;
+  9: <refusals>". A frozen size shows as the same guard site repeating with a constant (E9's signature); a
+  legitimate split shows its loop or site. Nothing else changes: R5 semantics stay (exact tier, loud error).
+- The words "a size is pinned to a value" are deleted (a guess the evidence contradicted).
+
+##### 7. plan_eval_bench `--guards` output bounded
+- `PlanVariant::guard_text` prints a guard's expression tree in full. One live H3 key's dump was 2.2 GB, written by
+  this item's reading and deleted. Shared sub-expressions are now named once (`e17 = floor((S+127)/128)`) and
+  each line is capped at 2,000 characters with an elision mark.
+- The pool is hash-consed, so the names are its ExprIds. Used by the outcome line too.
+
+##### 8. Store format
+- `plan_store.cpp`'s format number goes up by one. Two new fields: per variant `created_by`, and per guard its
+  scope (count of alternatives, then (node, least) pairs as varints).
+- Each build writes its own directory (by build hash), so no old file is read by a new build. A mismatched format
+  is refused by the decoder (`validated decode`), loudly.
+
+##### 9. Design file amendments (docs/plans/design-unified-plan-system-2026-12-16.md)
+- §5.2a: loops serve counts from head + tail with body-scoped guards. Arms are not built: whole-trace variants
+  plus branch-free pads stand in, and the reason is given.
+- §4 R3: the count classes 9 and 10.
+- §5.6: the limit's message names the splits.
+- E20 entry: CAUSE and FIX.
+
+#### Step-by-step implementation plan (one build; the order matters only for review)
+1. Source pads (§1): `rotate_and_quantize_rows(align)`, `int8_convrot_linear`; `quant_activation_cuda` padded
+   scales, `to_blocked_padded`; the FP4 zeroing and the Sage3 rescale and `pad128`. All in
+   FB_PLAN_CHECKED_SOURCES already (E10-E12); the S1 check runs.
+2. Sage3 bmm (§2), both loops.
+3. Loop outputs hoisted (§3), all seven sites; `h3_by_rows` width parameter; `h3_head` direct path removed.
+4. Compiler (§4): `decide` floor, guard scopes, evaluation order. `in_folded_middle` becomes `scope_of(event)`,
+   one walk returning the scope (the folded-precondition drop is its special case).
+5. `count_class` (§5).
+6. `created_by` and the limit message (§6); plan_cache.cpp:1433-1440.
+7. `guard_text` naming (§7).
+8. Store format (§8).
+9. plan_rules_check additions (Tests, T1-T3), and the design amendments (§9).
+10. Audit (Sonnet, adversarial: the scope rule, Range refs at m = 0, the int8 pad rows, the bmm shapes), every
+    finding fixed, then the build, then the tests below.
+
+#### Tests (glucose only; each proves one point)
+- **T1, plan_rules_check (seconds).** A synthetic `plan_chunks` body with pre-made output (h = 0, t = 1), traced
+  at count 3 and at 6. Every count 1-8 evaluates and equals a full trace (R4 equal). Then the same with a pass-0
+  allocation (h = 1): counts ≥ 2 served, 1 refused.
+- **T2, plan_rules_check.** A loop whose tail frees the allocation one pass back. `bounds.lo` still refuses counts
+  where it would free a head allocation (the lowered floor must not bypass it).
+- **T3, plan_rules_check.** int8 and nvfp4 GEMM traces at M = 8191, 8192, 8193 (aligned and not): one variant
+  serves all three, with no guard at int8_convrot.cu or to_blocked. Plus a real-tensor equality check of
+  `int8_convrot_linear` at M = 8192 against 8193's first 8192 rows (bit-equal).
+- **T4, the reproduction (minutes; one key).** Through tools/testset (a new `round41_h3classes.ini` /
+  `fb_round41_h3classes.jsonl`, modelled on round39_h3lcm.ini): H3 LCM, 8 steps, the prod model, in this order:
+  - (a) 544x544 10 s, short prompt (S-loops 3, head 3, Sage3 2);
+  - (b) 480x608 20 s (S-loops 6, head 4+);
+  - (c) 576x576 5 s (S-loops 2);
+  - (d) 416x608 10 s (Sage3 1);
+  - (e) 576x576 10 s with a long prompt pushing T past 438 tokens (S-loops 4, head 3);
+  - (f) 704x416 10 s with a prompt putting S in 21377-21632 (Sage3 last piece 1 on today's build);
+  - (g) a prompt whose token count is a multiple of 32 at 544x544 10 s (guard 40's case);
+  - (h) a prompt making S a multiple of 128.
+  - Token counts are read from the trace (`states.1` in `plan_eval_bench --guards` on the key) and the prompt
+    adjusted, since words-to-tokens is the tokenizer's.
+  - On build 1ef234eb this sequence makes 8 or more variants: (a) through (h) each refused by the earlier ones,
+    as on 12-18.
+  - Pass on the fixed build: the key holds at most 2 variants; (c)-(h) are "R3: a loop count class" or "R3: a
+    symbol's range" traces, never "no variant applies" except (b) if (a)'s S-loop count was below 3; 0 discards;
+    every job FINISHED.
+- **T5, LTX (minutes).** Three LTX jobs at 536x536, 768x640 and 1440x1440 (the 12-18 refusals' sizes). No refusal
+  names to_blocked or `ltx_feed_forward_tokens`.
+- **T6, performance guard.** One 5 s and one 10 s H3 job at 576x576. Stage time within run-to-run noise of 12-18's
+  (the changes remove allocations; a regression means a hoist placed a tensor badly).
+- **Milestone.** The P3 reading window restarts on this build (plan 2.2d), with a discard count of 0 for
+  h3_dit_sample and ltx_dit_sample.
+
+#### Risks
+- **The scope rule drops a guard whose decision outlives its body** (state set in a middle pass and read after the
+  loop). Prevented: R3 traces the first job of every new count class and R4 compares in full. The worst case is a
+  loud R5 discard, never a wrong plan used unverified. The audit checks the H3 and LTX bodies for such state
+  (`if (!q.defined())` was the only kind; step 3 removes it).
+- **Pad rows not zeroed on a real run** would change GEMM outputs: T3's bit-equality check. The memset is on the
+  same stream before the quantise kernel.
+- **bmm layout:** `select(0, 0)` and narrow views are strided; bmm accepts strided batches. The `.contiguous()`
+  after `.to(kFloat32)` is unchanged. Covered by T4's (d) and (f), which run the real kernels.
+- **More count classes to verify:** at most 9 classes per loop, each one full trace once per variant. That is fewer
+  traces than today's per-variant coverage restarts (window: 14 "no variant applies" plus 15 range traces).
+- **Other families' loops** now serve counts at head + tail (SDXL `vae_tile_groups`, LTX time windows, the
+  upscaler's tile groups). Each new class is R3-verified before use, so the change can only add served jobs,
+  never unverified answers. The plan monitor's discard count is the detector.
+
+#### Out-of-scope findings for the owner (not fixed here)
+- `head_chunk`'s 768 MiB cap (sage3_glue.cu:96) is a fixed size where the stage's computed activation budget
+  exists (rule: no fixed magic values). It decides only the chunking, never admission (the trace plans the real
+  bytes), so it is listed rather than changed here.
+- denoise_base's 64 refusals are cuDNN's per-geometry workspace choices (a real allocation difference), and
+  vae_decode's `fb::is_contiguous` refusals belong to action 2.2c (rule S9).
+
+#### Owner decisions
+None. Every choice above is technical and settled by the code and the evidence. Keeping the limit at 8 follows
+the design's own §5.6 ruling.

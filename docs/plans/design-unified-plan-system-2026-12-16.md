@@ -61,6 +61,23 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   new-build store wipe are one per (structure x tile candidate): prod requests differ in hires, inpaint and
   cross-card source; round 37's 80 SDXL jobs of many sizes filled one template per tile key 18 times each. Lines
   logged in threes are single-flight waiters (one trace, count_trace inside once()).
+  MEASURED (12-17, hook review): the 56 vae_encode "no variant yet" traces all fall in 20:37:2x on cuda 1: the
+  latent caching planned 7 bucket sizes at once, and every tile key (7 keys x 7 sizes, 4 and 3 for tiles 96 and
+  64) traced each size before any variant of it existed. Single flight is per binding (memo key), by design: a
+  second binding waiting for the first variant would still be traced in full by R3 (a symbol's values, under 8
+  verified), so the concurrency moved those traces earlier and added none.
+  MEASURED (12-17): SDXL text_encode never answers from a template on prod (22 "no variant yet" in 19:30-20:20;
+  today 143 traces at 58 ms mean, 52 template+check at 43 ms). Its key holds the prompt structure (prompt count,
+  chunks per prompt, per chunk the token count, TI overrides and emphasis-rows flags): every chunk is 77 tokens,
+  so the structure fixes every size and §7's chunk symbol C is not used. Each new prompt structure costs one
+  58 ms trace, then the store answers it for the build's life. Kept: making C a symbol needs a chunk loop whose
+  bodies vary per chunk (overrides, emphasis rows), so a loop template would split into per-chunk variants anyway;
+  the cost is a fraction of a percent of an SDXL job and bounded by the distinct prompt structures. §7's row is
+  amended to "structure: prompt count, chunk counts and per-chunk flags (no symbol)".
+  plan_snapshot.sh (tmux plansnap) had stopped after 19:19; restarted 12-17 20:44 local. Items 3-5, 8, 9, 11 and
+  12 close on that record (STATUS 16:05): discards are 0 on prod since E7 and E8; their full traces' settling is
+  read once glucose's new store (build 5c461ff5, 20:36) has a day of traffic. Prod 02:31-02:44 UTC on glucose:
+  44 jobs (16 TXT2IMG, 8 IMG2IMG, 20 VIDEO), all FINISHED.
   ALL PROD KINDS NOW PROVEN ON GLUCOSE except Z-Image and Flux (owner: not used): SDXL, Anima, MOSS, H3, LTX,
   tagger, text embed, vision embed, bgremove, upscale, training.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
@@ -2072,6 +2089,9 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
 6. **Q-G:** the embedder and Z-Image need a burrow whose config serves them (Glucose's does not), or a
    Glucose test config that allows them; the tagger's seat sizing must open the trace scope. Then every
    question on them. Whether any burrow serves Z-Image decides whether it needs a template at all.
+   **CLOSED 12-17 (round 38/38b/38c):** glucose given the embedders ([dirs] embedders, maltose's files,
+   sha256-verified): qwen3_text and gemma4_vision templated with 0 discards after E8; bgremove one exact plan;
+   Z-Image and Flux unused (owner), so no template needed until one is served.
 7. **Code audit** of commit 04269546: DONE (see item 1); its minor findings fixed in 6716034f.
 8. **Reruns with the corrected tools:** `qc` on H3 and LTX with the pool and the card split: DONE (Q-C);
    `qsim` over all 610: DONE (4,396 of 4,396 exact); `qa`, `qdet` and `qfix` over all 610: running; H3 audio decode and LTX VAE decode's
@@ -3688,7 +3708,7 @@ the key's structure (S3). "Structure" below means typed key fields.
 
 | Family and op | Symbols | Structure in the key | Notes |
 |---|---|---|---|
-| **SDXL** text encode | chunks per prompt `C` | number of prompts, emphasis mode | hand-written plan moved to `Dim` |
+| **SDXL** text encode | none (every chunk 77 tokens) | number of prompts, chunks per prompt, per chunk its tokens, TI overrides and emphasis-rows flags | hand-written plan moved to `Dim`; C kept structural (measured 12-17, §Remaining work) |
 | **SDXL** denoise (base, hires) | latent `LH`, `LW`; batch width `B`; chunks `C`; steps `S` | sampler class, cache interval on/off, regional prompt count, UNet layout, fp8 settings, query-tile alternative | the two attention query-tile alternatives stay two bodies |
 | **SDXL** VAE decode/encode | latent or pixel `H`, `W`; tile batch | VAE layout, tile size and overlap settings | each tiling candidate is a body; tiles through `plan_repeat` |
 | **SDXL** upscale (ESRGAN) | input `H`, `W`; batch | RRDB layout, tile pad, tile override, channels-last | tiles through `plan_repeat` |

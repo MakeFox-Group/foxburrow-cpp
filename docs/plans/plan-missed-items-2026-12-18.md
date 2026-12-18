@@ -72,7 +72,9 @@ a burrow that has the LoRA ready, that is fixed here.
   number is raised only when the classifier's answers can change.
 
 ### Checks owed before this item's code
-1. Whether a burrow still advertises its not-yet-re-read LoRAs today (`model_registry.hpp:247` says so).
+1. ANSWERED 12-18: yes. A stale entry STAYS Ready and on the lists while it waits for its re-read
+   (`model_registry.cpp:2022`, `:2390-2400`), so it is advertised and the bot sends work for it. Under this
+   design it leaves the advertised set until re-read: a behaviour change, on purpose.
 2. That every LoRA directory's files are named by their hash (private and freshly trained ones included),
    for the "on disk, not hashed" report of Burrow 5.
 3. What the bot does today with an "unknown LoRA" rejection of an already-accepted job (see the race above).
@@ -402,18 +404,92 @@ Bot:
 - 7.6 `docs` in both repositories: skim every file, propose to the owner what goes and what stays, then
   remove what is no longer directly relevant.
 
-### Tier 8: the unverified section (list G): each checked, then fixed, closed or brought to the owner
-- 8.1 Dropped investigations: earlier 5090 outages against forced moves; reports built on time-of-day
-  searches of the multi-run log; the 12-16 04:09-04:22 restarts of maltose, carbohydrate and the LLM VM; the
-  two FILE_WRITE_FAILED sends; MEDIA_CAPTION_TOO_LONG on prod; a job "stuck on maltose"; an unknown shutdown
-  signal; the sdxl_load "stage cancelled" lines; tagger R3 traces that did not drop.
-- 8.2 Claims never confirmed by a check: streamed-DiT masters per depth are views of one storage; LoRA work
-  under Meta replay; the cuSOLVER and amax/cumsum/cholesky scratch assumptions; ref2va picture quality;
-  dpmpp_sde allocations per sigma pair; the MOSS stream_blocks throw; MOSS host tensors entering traces at
-  plain sizes; the size scan's "never traced" files.
-- 8.3 The 12-14 model-types audit LOWs: the stale tail's hash batch, the `?arch=` filter (seen 12-18: it
-  did not filter by `moss`), the library re-read cost, stale docs and compatibility paths, the CivitAI
-  header fetch.
+### Tier 8: the unverified section, SETTLED 12-18 (each checked; what is left is an action here or above)
+Closed, nothing to do:
+- The 12-16 04:09-04:22 "restarts" of maltose, carbohydrate and the LLM VM were whole-machine reboots
+  (maltose: clean shutdown 04:18, boot 04:21; carbohydrate boot 04:08:57; the LLM VM follows maltose; new
+  kernels). A system administration matter, not a burrow fault.
+- FILE_WRITE_FAILED (11 sends on prod today): Telegram's HTTP 500 on SendMedia; the bot resends the stored
+  picture 5 s later without regenerating it and the job finishes ("previously generated but not sent.
+  Resending."). Handled. (It is logged at ERROR with a stack: lowered to a warning in 6.12.)
+- MEDIA_CAPTION_TOO_LONG (4 on prod today): caught, and the details are sent as a new message
+  (`FoxCallbacks.cs:740`). Handled.
+- "indigoFurryMixXL_noobaiEPS11": no such model (prod has _cknEPS11 and _naiEPS10 enabled, _noobaiEPS and
+  _naiEPS3 disabled): a name the chatbot made up. The refusal text it got ("no workers available") is
+  wrong for an unknown model: fixed with Tier 3.2 (unknown is unknown everywhere).
+- The `?arch=` filter on stale entries: the listing has no arch filter any more (`http_server.cpp:6455-6512`);
+  nothing in the bot or docs uses one. Stale.
+- The maltose "stuck job" (12-15 06:21), the unknown shutdown signal on the test bot (12-15 06:09), the
+  earlier 5090 outages against forced moves, and reports built on time-of-day searches of the multi-run log:
+  the evidence is gone or cannot be separated from later runs (maltose's log is one 39.9 GB multi-run file).
+  Closed as unrecoverable; see 8.4 for the log itself.
+- Eden's deadlock retry and PID-file fixes: both in the bot (`FoxCivitaiRequest.cs:205`, `FoxMain.cs:716`).
+New or folded actions:
+- 8.1 `bake-prep stage sdxl_load failed: stage cancelled` is logged at ERROR on maltose (259 lines): a
+  cancelled stage is not an error. Find what cancels it and log it for what it is (with Tier 1.3).
+- 8.2 Claims proven by a targeted check each (with Tier 2.1): streamed-DiT masters per depth share one
+  host storage (the component payload hash differs per depth, `moss_pipeline.cpp:1568`: measure host RAM
+  with one master used at two depths on glucose's two cards); LoRA work under Meta replay (prod traffic
+  with LoRAs on glucose shows 0 discards since 06:50: to be recorded with the P3 reading);
+  dpmpp_sde / dpmpp_2m_sde step loops (not in the settle sets: add both samplers to one targeted run);
+  the cuSOLVER and amax/cumsum/cholesky scratch assumptions; MOSS host tensors entering traces at plain
+  sizes; the size scan's "never traced" files (design line 110); the tagger's R3 value traces.
+- 8.3 ref2va picture quality was claimed without looking: one ref2va sample made on glucose and shown to
+  the owner (with Tier 4.2).
+- 8.4 The engine's log is never rotated: maltose's is 39.9 GB in one file, and reading it is itself a load
+  on a prod machine. Rotation by size with a kept history, in the engine's logger (research: spdlog's
+  rotating sink, what the log readers and the testset's log window expect).
+- 8.5 The 12-14 model-types audit's LOW and NIT items still in today's code (each re-read, then fixed):
+  the compatibility paths with no removal trigger (`FoxBurrowWords.cs:258` IsRetired, `FoxModelTypes`
+  OldEngineClassifies: every burrow now runs an engine past them, to confirm, then delete); the bot's own
+  adapter-suffix list beside the engine's (`FoxLoraUploadValidation.cs:83`); `Supported` reported from a
+  static RunsHere flag, not "some burrow advertises it" (`FoxWebModelTypes.cs:44`; with Tier 3.2);
+  "Labelled Unknown" cannot be set; an upload retry re-hashes the whole file; the prod bot lists LoRAs of
+  architectures nothing runs (glucose advertises `wan` and `zimage` LoRAs); `UnknownWords` undocumented.
+  The library re-read cost and the stale tail's batch: answered inside Tier 3.1's design.
+
+### Findings of the owed audits (run 12-18; Tier 4.1 is DONE as audits, their fixes are actions)
+Engine, encode overlap (488839a9), with Tier 1.1:
+- A1 HIGH: the encode's NVENC session, surfaces and scratch are not reserved between "weights done" and the
+  encode's own claim (`gpu.cpp:1383`, `video_encoder.cpp:1767-1807`, `work_queue.cpp:757-767`); the decoded
+  clip is counted only as a retained input. A refused encode drops its kept lane, waits with its clip
+  pinned, and nothing caps how many jobs can be in that state on a card. Fix outline (auditor): at the
+  mark, plan the encode for the card holding the clip and take an execution claim for its workspace and
+  external bytes, handed to the encode's own claim and released on terminal, requeue or migration; where the
+  claim cannot be made, the job keeps its lane and slot.
+- A2 MEDIUM: two encodes of one size on one card are both planned against the same idle session
+  (`video_encoder.cpp:1617`, `:1799`); the second opens a session outside any claim.
+- A3 MEDIUM: training admission and the other `weights_done` exemptions ignore a pending encode's clip
+  (`gpu.cpp:2410-2413`, `:1208`, `:1254`, `:1265`, `:1280`, `:2504`): an encode can starve behind a long
+  training segment.
+- A4 LOW: a reservation inserted just after the mark keeps `takes_lane` (`gpu.cpp:1774`, `:1337`): the flag
+  is re-read under the claim lock.
+- A5 LOW: `weights_done` is never cleared; safe today (a weighted stage cannot be requeued after the mark:
+  `work_queue.cpp:784`), enforced by nothing: a check at the claim (replaces 6.4).
+- A6 LOW: a deferred plan check that finds a mismatch corrects the book only for later stages
+  (`scheduler_driver.cpp:1771-1800`). A7 NIT: `declare_after(vector)` with an aliased argument.
+Bot, LoRA handling (c44ee15c, 0ad1e368, 2da59648, bcecf365):
+- B1 MEDIUM: a LoRA tag in the user's or a style's NEGATIVE prompt is lost when Prompt Assist rewrites the
+  negative (`FoxGenerate.cs:418-423`, `PromptAssist/Image.cs:143`): the bot strips a LoRA. The negative
+  goes through the same merge as the positive.
+- B2 LOW: a style's LoRA tag the model leaves out is not put back (`Image.cs:392-425`): OWNER QUESTION
+  (11-27 ruling "nothing of a style is added by code" against "never strip a LoRA").
+- B3 LOW: a saved step count above the user's limit is refused on edits and distilled MOSS, which run a
+  fixed count anyway (`FoxGenerate.cs:2148-2160`). B4 LOW: the API reports 20 default steps for full MOSS,
+  which runs at least 30 (`FoxModel.cs:116`). B5 NIT: a leftover bare block.
+Bot, embedding removal (2762d583), with Tier 5.4:
+- C1 MEDIUM: a removed word with a bare weight leaves the weight on its neighbour
+  (`a, easynegative:1.2, b` becomes `a:1.2, b`; `FoxEmbeddings.cs:588`).
+- C2 MEDIUM: on a family with no embeddings, an embedding's name is removed only if an alias removal row
+  exists for that word (`:297-309`): removal becomes a rule of the family, not of hand-kept rows.
+- C3 MEDIUM: an `<emb:X>` tag that resolves to nothing usable is left as the literal text `emb:X`
+  (`:440-461`, `:728-790`).
+- C4 LOW: a trailing `.` or `-` hides the word (`:326`, `:488`); nested or unclosed groups leave `()` or
+  `(:1.2` (`:576-590`); video resolves removal against the running checkpoint, placement against the
+  setting's name (`FoxBurrowWorker.cs:6240`, `:6931`); variant-scoped aliases miss a checkpoint left on the
+  general SDXL row (`:260`, `:311`). NIT: a trailing separator.
+- Confirmed sound: the default negative goes through the removal on every job path (one place,
+  `FoxBurrowWorker.cs:506-533`), and the stored prompt is untouched.
 
 ### Tier 9: low and long-term
 - 9.1 The unified loader (A.1), designed with Tier 3's file identity.

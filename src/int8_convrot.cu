@@ -362,7 +362,7 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
     TORCH_CHECK(x.dim() == 2, "int8-convrot: expected a 2-D activation, got ", x.dim(), "-D");
     TORCH_CHECK(group_size == kGroupSize,
                 "int8-convrot: only group size ", kGroupSize, " is implemented, got ", group_size);
-    const int64_t M = x.size(0), K = x.size(1);
+    const int64_t K = fb::raw_size(x, 1);   // (the layer's input features: a constant of the key, pinned)
     TORCH_CHECK(K % group_size == 0,
                 "int8-convrot: input features ", K, " not divisible by group size ", group_size);
 
@@ -370,7 +370,8 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
     const auto dim_m = fb::dim(x, 0), dim_k = fb::dim(x, 1);   // (formulas inside a PlanTrace)
     auto q     = fb::empty({dim_m, dim_k}, xc.options().dtype(torch::kInt8));
     auto scale = fb::empty({dim_m, 1}, xc.options().dtype(torch::kFloat32));
-    if (M == 0 || x.is_meta()) return {q, scale};
+    if (x.is_meta() || dim_m == 0) return {q, scale};
+    const int64_t M = dim_m.value();   // (a real input: a constant, no guard)
 
     const c10::cuda::CUDAGuard guard(xc.device());
     auto stream = at::cuda::getCurrentCUDAStream(xc.device().index());
@@ -454,7 +455,8 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
 torch::Tensor int8_convrot_transposed(const torch::Tensor& weight) {
     TORCH_CHECK(weight.scalar_type() == torch::kInt8 && weight.dim() == 2,
                 "int8-convrot: weight must be int8 [N, K]");
-    const int64_t N = weight.size(0), K = weight.size(1);
+    const auto stored = fb::weight_sizes(weight);
+    const int64_t N = stored[0], K = stored[1];
     const int64_t Kp = ((K + 7) / 8) * 8, Np = ((N + 7) / 8) * 8;
     auto wb = weight.t();                    // [K, N]
     if (Kp != K || Np != N) wb = at::pad(wb, {0, Np - N, 0, Kp - K});
@@ -474,10 +476,12 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
 
     // A transposed weight is [Kp, Np], padded; the true N is the scale's
     // length and the true K the input's width.
+    // (the weight's sizes are constants of the key; the input's features too, pinned)
+    const auto stored = fb::weight_sizes(weight);
     const int64_t N = weight_transposed
-        ? (weight_scale.numel() > 1 ? weight_scale.numel() : weight.size(1))
-        : weight.size(0);
-    const int64_t K = weight_transposed ? input.size(-1) : weight.size(1);
+        ? (fb::weight_numel(weight_scale) > 1 ? fb::weight_numel(weight_scale) : stored[1])
+        : stored[0];
+    const int64_t K = weight_transposed ? fb::raw_size(input, -1) : stored[1];
     TORCH_CHECK(!weight_transposed ||
                 (weight.size(0) == ((K + 7) / 8) * 8 && weight.size(1) == ((N + 7) / 8) * 8),
                 "int8-convrot: transposed weight ", weight.size(0), "x", weight.size(1),
@@ -488,9 +492,8 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
     using foxburrow::plan::Dim;
     auto shape = fb::shape(input);
     auto x2d = fb::gemm_rows(input, K);
-    const int64_t M = x2d.size(0);
     const auto dim_m = fb::dim(x2d, 0);
-    if (M == 0) { shape.back() = N; return fb::reshape(fb::empty({0, N}, input.options()), shape); }   // a 0-block launch is invalid, not empty
+    if (dim_m == 0) { shape.back() = N; return fb::reshape(fb::empty({0, N}, input.options()), shape); }   // a 0-block launch is invalid, not empty
 
     // Named rather than a structured binding: these are captured by the dispatch
     // lambdas below, which is only legal for structured bindings from C++20.
@@ -508,16 +511,16 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
         if (dtype != at::kHalf && dtype != at::kBFloat16)
             throw std::logic_error("int8-convrot: the hand-written GEMM stores fp16 or bf16, not " +
                                    std::string(c10::toString(dtype)));
-        if (K % 128 || N % 8 || weight_scale.numel() != N)
+        if (K % 128 || N % 8 || fb::weight_numel(weight_scale) != N)
             throw std::logic_error("int8-convrot: the hand-written GEMM does not cover K=" + std::to_string(K) +
-                                   " N=" + std::to_string(N) + " with " + std::to_string(weight_scale.numel()) +
+                                   " N=" + std::to_string(N) + " with " + std::to_string(fb::weight_numel(weight_scale)) +
                                    " weight scale(s)");
         if (!has_hand_written_int8_gemm(input.device()))
             throw std::runtime_error("int8-convrot: the hand-written GEMM needs an sm_89 or newer card");
         // The kernel reads the bias in the output's format and adds it in fp32 before the one
         // rounding. A bias in another format would be rounded to it first (cuBLASLt's path adds
         // an fp32 bias unrounded): refused rather than computed differently.
-        const bool biased = bias.defined() && bias.numel() > 0;
+        const bool biased = bias.defined() && fb::weight_numel(bias) > 0;
         if (biased && bias.scalar_type() != dtype)
             throw std::logic_error("int8-convrot: the hand-written GEMM takes its bias in the output's format (" +
                                    std::string(c10::toString(dtype)) + "), not " +
@@ -577,13 +580,14 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
     TORCH_CHECK(cs.numel() == N || cs.numel() == 1,
                 "int8-convrot: weight scale must be scalar or per-output-channel, got ",
                 cs.numel(), " for N=", N);
-    if (cs.numel() == 1) cs = cs.expand({N}).contiguous();
+    if (fb::weight_numel(cs) == 1) cs = cs.expand({N}).contiguous();
 
     auto out = fb::empty({dim_m, N}, input.options());
     torch::Tensor bf;
-    if (bias.defined() && bias.numel() > 0) bf = bias.to(torch::kFloat32).contiguous();
+    if (bias.defined() && fb::weight_numel(bias) > 0) bf = bias.to(torch::kFloat32).contiguous();
 
     if (input.is_meta()) { shape.back() = N; return fb::reshape(out, shape); }
+    const int64_t M = dim_m.value();   // (a real input: a constant, no guard)
     const c10::cuda::CUDAGuard guard(input.device());
     auto stream = at::cuda::getCurrentCUDAStream(input.device().index());
     const int64_t total = M * N;
@@ -648,7 +652,8 @@ torch::Tensor dequantize_weight(const torch::Tensor& weight_i8,
                                 const torch::Tensor& weight_scale,
                                 int64_t group_size, c10::ScalarType dtype) {
     TORCH_CHECK(weight_i8.dim() == 2, "int8-convrot: weight must be [N, K]");
-    const int64_t N = weight_i8.size(0), K = weight_i8.size(1);
+    const auto stored = fb::weight_sizes(weight_i8);
+    const int64_t N = stored[0], K = stored[1];
     TORCH_CHECK(K % group_size == 0,
                 "int8-convrot: K ", K, " not divisible by group size ", group_size);
     auto w = weight_i8.to(torch::kFloat32) *
@@ -743,15 +748,16 @@ torch::Tensor dequant_grouped_to_int8(const torch::Tensor& qdata,
                 "grouped int8: s_rel must be CUDA float8_e4m3fn [N, K/group]");
     TORCH_CHECK(group_size > 0 && (group_size % 2) == 0,
                 "grouped int8: group_size must be even (two columns of one byte share a group)");
-    const auto n = qdata.size(0), cols = qdata.size(1);
-    TORCH_CHECK(s_rel.size(0) == n, "grouped int8: s_rel rows mismatch");
+    const auto packed = fb::weight_sizes(qdata), scales = fb::weight_sizes(s_rel);   // (a weight's: constants)
+    const auto n = packed[0], cols = packed[1];
+    TORCH_CHECK(scales[0] == n, "grouped int8: s_rel rows mismatch");
     // K from the scale grid, the bit depth from the packed width (comfy_kitchen's _w4a8_geometry).
-    const auto k = s_rel.size(1) * group_size;
+    const auto k = scales[1] * group_size;
     const int bits = (cols * 2 == k) ? 4 : (cols * 4 == 3 * k) ? 6 : 0;
     TORCH_CHECK(bits != 0, "grouped int8: packed width ", cols, " holds K=", k,
                 " at neither 4 nor 6 bits");
     TORCH_CHECK(bits == 4 || k % 4 == 0, "grouped int8: 6-bit K=", k, " is not a multiple of 4");
-    const bool has_cb = codebook.defined() && codebook.numel() == 16;
+    const bool has_cb = codebook.defined() && fb::weight_numel(codebook) == 16;
     TORCH_CHECK(bits == 4 || !codebook.defined() || codebook.numel() == 0,
                 "grouped int8: 6-bit storage is uniform and takes no codebook");
     auto qc = qdata.contiguous();
@@ -771,13 +777,13 @@ torch::Tensor dequant_grouped_to_int8(const torch::Tensor& qdata,
             has_cb ? cb.data_ptr<float>() : nullptr,
             has_cb,
             out.data_ptr<std::int8_t>(),
-            n, cols, s_rel.size(1), group_size);
+            n, cols, scales[1], group_size);
     } else {
         w6_dequant_kernel<<<blocks, kThreads, 0, stream.stream()>>>(
             reinterpret_cast<const std::uint8_t*>(qc.data_ptr<std::int8_t>()),
             reinterpret_cast<const __nv_fp8_e4m3*>(sc.data_ptr()),
             out.data_ptr<std::int8_t>(),
-            n, k, s_rel.size(1), group_size);
+            n, k, scales[1], group_size);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;

@@ -218,7 +218,7 @@ at::Tensor quantize_static(const at::Tensor& x_in, float inv_scale) {
     if (!std::isfinite(inv_scale) || inv_scale == 0.0f) inv_scale = 1.0f;
     auto x = x_in.contiguous();
     auto out = make_out(x);
-    const int64_t n = x.numel();
+    const int64_t n = fb::launch_numel(x);
     if (n == 0) return out;
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -247,11 +247,11 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
     auto x = x_in.contiguous();
     auto out = make_out(x);
     auto f32 = x.options().dtype(at::kFloat);
-    if (x.numel() == 0) { auto z = at::empty({1}, f32); z.fill_(1.0f); return {out, z}; }
+    if (fb::launch_numel(x) == 0) { auto z = at::empty({1}, f32); z.fill_(1.0f); return {out, z}; }
 
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
-    const int64_t n = x.numel();
+    const int64_t n = fb::launch_numel(x);
     const int partial_blocks = std::min(blocks_for(n), kPartialBlocks);
     // The quantising blocks each finish the maximum first (one read and a
     // block reduction per thread), so a thread there takes several elements
@@ -408,10 +408,11 @@ __global__ void ln_quant_kernel(const __half* __restrict__ x, const __half* __re
 
 DynQuant layer_norm_dynamic(const at::Tensor& x, const at::Tensor& gamma, const at::Tensor& beta, double eps) {
     TORCH_CHECK(x.scalar_type() == at::kHalf && x.is_contiguous() && x.dim() >= 1, "fp8 LayerNorm: contiguous fp16 input");
-    const int64_t C = x.size(-1), rows = x.numel() / std::max<int64_t>(C, 1);
-    TORCH_CHECK(C > 0 && C % 8 == 0 && C <= kLnMaxVec * 256 && rows > 0, "fp8 LayerNorm: rows of 8k <= 2048 halves");
+    // (sizes as Dims: formulas inside a PlanTrace, the geometry's bounds guards)
+    const auto dim_c = fb::dim(x, -1), dim_rows = fb::leading_rows(x);
+    TORCH_CHECK(dim_c > 0 && mod(dim_c, 8) == 0 && dim_c <= kLnMaxVec * 256 && dim_rows > 0, "fp8 LayerNorm: rows of 8k <= 2048 halves");
     for (const auto* p : {&gamma, &beta})
-        TORCH_CHECK(p->defined() && p->scalar_type() == at::kHalf && p->numel() == C && p->is_contiguous() &&
+        TORCH_CHECK(p->defined() && p->scalar_type() == at::kHalf && p->numel() == dim_c && p->is_contiguous() &&
                         p->device() == x.device(),
                     "fp8 LayerNorm: fp16 affine parameters of the row's width");
     const auto f32 = x.options().dtype(at::kFloat);
@@ -419,8 +420,6 @@ DynQuant layer_norm_dynamic(const at::Tensor& x, const at::Tensor& gamma, const 
     // outputs below: the plan covers the LayerNorm step's peak either way. Over the whole
     // block, the replay and the run take the same path: the caller's predicates are the same
     // on both.)
-    // (sizes as Dims: formulas inside a PlanTrace)
-    const auto dim_c = fb::dim(x, -1), dim_rows = fb::leading_rows(x);
     at::Tensor unfused;
     if (x.is_meta()) unfused = fb::empty({dim_rows, dim_c}, x.options());
     const auto out = fb::empty({dim_rows, dim_c}, x.options().dtype(c10::kFloat8_e4m3fn));
@@ -428,6 +427,7 @@ DynQuant layer_norm_dynamic(const at::Tensor& x, const at::Tensor& gamma, const 
     auto scratch = at::empty({kPartialBlocks + 1}, f32);
     auto scale = scratch.narrow(0, kPartialBlocks, 1);
     if (x.is_meta()) return {out, scale};
+    const int64_t C = dim_c.value(), rows = dim_rows.value();   // (a real input: constants, no guard)
     TORCH_CHECK(reinterpret_cast<std::uintptr_t>(x.const_data_ptr()) % 16 == 0, "fp8 LayerNorm: 16-byte aligned input");
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -544,21 +544,22 @@ __global__ void rows_s8_kernel(const __half* __restrict__ x, const __half* __res
 
 DynQuant rows_s8(const at::Tensor& x, const at::Tensor* gamma, const at::Tensor* beta, double eps) {
     TORCH_CHECK(x.scalar_type() == at::kHalf && x.is_contiguous() && x.dim() >= 1, "s8 rows: contiguous fp16 input");
-    const int64_t C = x.size(-1), rows = x.numel() / std::max<int64_t>(C, 1);
-    TORCH_CHECK(C > 0 && C % 8 == 0 && C <= kLnMaxVec * 256 && rows > 0, "s8 rows: rows of 8k <= 2048 halves");
+    // (sizes as Dims: formulas inside a PlanTrace, the geometry's bounds guards)
+    const auto dim_c = fb::dim(x, -1), dim_rows = fb::leading_rows(x);
+    TORCH_CHECK(dim_c > 0 && mod(dim_c, 8) == 0 && dim_c <= kLnMaxVec * 256 && dim_rows > 0, "s8 rows: rows of 8k <= 2048 halves");
     if (gamma)
         for (const auto* p : {gamma, beta})
-            TORCH_CHECK(p->defined() && p->scalar_type() == at::kHalf && p->numel() == C && p->is_contiguous() &&
+            TORCH_CHECK(p->defined() && p->scalar_type() == at::kHalf && p->numel() == dim_c && p->is_contiguous() &&
                             p->device() == x.device(),
                         "s8 LayerNorm rows: fp16 affine parameters of the row's width");
     // (The LayerNorm form's metadata replay also declares the unfused path's fp16 output, as
     // layer_norm_dynamic's does: the plan covers the step's peak either way.)
-    const auto dim_c = fb::dim(x, -1), dim_rows = fb::leading_rows(x);
     at::Tensor unfused;
     if (gamma && x.is_meta()) unfused = fb::empty({dim_rows, dim_c}, x.options());
     const auto out = fb::empty({dim_rows, dim_c}, x.options().dtype(at::kChar));
     const auto scale = fb::empty({dim_rows}, x.options().dtype(at::kFloat));
     if (x.is_meta()) return {out, scale};
+    const int64_t C = dim_c.value(), rows = dim_rows.value();   // (a real input: constants, no guard)
     TORCH_CHECK(reinterpret_cast<std::uintptr_t>(x.const_data_ptr()) % 16 == 0, "s8 rows: 16-byte aligned input");
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -600,7 +601,7 @@ DynQuant quantize_with_amax(const at::Tensor& x_in, const at::Tensor& amax) {
     check_in(x);
     TORCH_CHECK(amax.device() == x.device() && amax.scalar_type() == at::kFloat && amax.numel() == 1,
                 "fp8 quantise: amax must be one fp32 on the input's device");
-    const int64_t n = x.numel();
+    const int64_t n = fb::launch_numel(x);
     if (n == 0) { scale.fill_(1.0f); return {out, scale}; }
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -660,11 +661,11 @@ at::Tensor decode_e4m3(const at::Tensor& values, c10::ScalarType dtype) {
     TORCH_CHECK(dtype == at::kBFloat16 || dtype == at::kHalf, "fp8::decode_e4m3: unsupported dtype ", dtype);
     const auto in = values.contiguous();
     auto out = fb::empty(fb::shape(in), in.options().dtype(dtype));
-    if (in.is_meta() || in.numel() == 0) return out;
+    if (in.is_meta() || fb::launch_numel(in) == 0) return out;
     TORCH_CHECK(in.is_cuda(), "fp8::decode_e4m3: expected a CUDA tensor");
     const c10::cuda::CUDAGuard g(in.device());
     auto stream = at::cuda::getCurrentCUDAStream();
-    const int64_t n = in.numel();
+    const int64_t n = fb::launch_numel(in);
     const int blocks = blocks_for(n);
     const auto* source = reinterpret_cast<const __nv_fp8_storage_t*>(in.const_data_ptr());
     if (dtype == at::kBFloat16)
@@ -680,12 +681,12 @@ at::Tensor decode_e4m3(const at::Tensor& values, c10::ScalarType dtype) {
 void scale_inplace(at::Tensor& values, const at::Tensor& scale) {
     TORCH_CHECK(scale.numel() == 1 && scale.scalar_type() == at::kFloat,
                 "fp8::scale_inplace: the scale must be one fp32 value");
-    if (values.is_meta() || values.numel() == 0) return;
+    if (values.is_meta() || fb::launch_numel(values) == 0) return;
     TORCH_CHECK(values.is_cuda() && values.is_contiguous() && scale.device() == values.device(),
                 "fp8::scale_inplace: expected contiguous CUDA values and a scale on the same card");
     const c10::cuda::CUDAGuard g(values.device());
     auto stream = at::cuda::getCurrentCUDAStream();
-    const int64_t n = values.numel();
+    const int64_t n = fb::launch_numel(values);
     const int blocks = blocks_for(n);
     if (values.scalar_type() == at::kBFloat16) {
         scale_inplace_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
@@ -721,11 +722,11 @@ namespace foxburrow::fp8 {
 // two half types the fp8 path produces; anything else is ignored rather than
 // forcing a conversion that would allocate on a hot path.
 void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad) {
-    if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !first_bad.defined()) return;
+    if (!t.defined() || !t.is_cuda() || fb::launch_numel(t) == 0 || !first_bad.defined()) return;
     const auto dt = t.scalar_type();
     if (dt == at::kFloat8_e4m3fn) {
         auto x8 = t.contiguous();
-        const int64_t n8 = x8.numel();
+        const int64_t n8 = fb::launch_numel(x8);
         const c10::cuda::CUDAGuard g8(x8.device());
         auto st8 = at::cuda::getCurrentCUDAStream();
         const int b8 = (int)std::min<int64_t>((n8 + 255) / 256, 1024);
@@ -737,7 +738,7 @@ void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad) {
     }
     if (dt != at::kBFloat16 && dt != at::kHalf && dt != at::kFloat) return;
     auto x = t.contiguous();
-    const int64_t n = x.numel();
+    const int64_t n = fb::launch_numel(x);
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);
@@ -781,8 +782,8 @@ __global__ void count_nonfinite_kernel(const T* __restrict__ x, int64_t n,
 }  // namespace
 
 void count_nonfinite(const at::Tensor& t, at::Tensor& counter, int slot) {
-    if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !counter.defined()) return;
-    if (slot < 0 || slot >= counter.numel()) return;   // the only slot-indexed probe without the guard
+    if (!t.defined() || !t.is_cuda() || fb::launch_numel(t) == 0 || !counter.defined()) return;
+    if (slot < 0 || slot >= fb::launch_numel(counter)) return;   // the only slot-indexed probe without the guard
     const auto dt = t.scalar_type();
     // FLOAT32 TOO. This accepted only the two half types and silently
     // returned for anything else -- and the fp8 SCALES are float32. The GEMM
@@ -793,7 +794,7 @@ void count_nonfinite(const at::Tensor& t, at::Tensor& counter, int slot) {
     // instrument; it is a reassurance generator. Caught on read before it ran.
     if (dt != at::kBFloat16 && dt != at::kHalf && dt != at::kFloat) return;
     auto x = t.contiguous();
-    const int64_t n = x.numel();
+    const int64_t n = fb::launch_numel(x);
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);
@@ -834,12 +835,12 @@ __global__ void amax_slot_kernel(const T* __restrict__ x, int64_t n, int slot,
 }  // namespace
 
 void amax_into(const at::Tensor& t, at::Tensor& out, int slot) {
-    if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !out.defined()) return;
-    if (slot < 0 || slot >= out.numel()) return;   // every sibling probe checks; this one wrote past the buffer
+    if (!t.defined() || !t.is_cuda() || fb::launch_numel(t) == 0 || !out.defined()) return;
+    if (slot < 0 || slot >= fb::launch_numel(out)) return;   // every sibling probe checks; this one wrote past the buffer
     const auto dt = t.scalar_type();
     if (dt != at::kBFloat16 && dt != at::kHalf) return;
     auto x = t.contiguous();
-    const int64_t n = x.numel();
+    const int64_t n = fb::launch_numel(x);
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);
@@ -901,10 +902,10 @@ __global__ void count_poison_kernel(const unsigned short* __restrict__ p, int64_
 }  // namespace
 
 void poison_fp16(at::Tensor& t) {
-    if (!t.defined() || t.numel() == 0 || !t.is_cuda()) return;
+    if (!t.defined() || !t.is_cuda() || fb::launch_numel(t) == 0) return;
     if (t.scalar_type() != at::kHalf) return;   // bf16 path is not the failing one
     const c10::cuda::CUDAGuard g(t.device());
-    const int64_t n = t.numel();
+    const int64_t n = fb::launch_numel(t);
     const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);
     poison_kernel<<<blocks < 1 ? 1 : blocks, 256, 0,
                     at::cuda::getCurrentCUDAStream()>>>(
@@ -913,12 +914,12 @@ void poison_fp16(at::Tensor& t) {
 }
 
 void count_poison_fp16(const at::Tensor& t, at::Tensor& out, int slot) {
-    if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !out.defined()) return;
+    if (!t.defined() || !t.is_cuda() || fb::launch_numel(t) == 0 || !out.defined()) return;
     if (t.scalar_type() != at::kHalf) return;
-    if (slot < 0 || slot >= out.numel()) return;
+    if (slot < 0 || slot >= fb::launch_numel(out)) return;
     auto x = t.contiguous();
     const c10::cuda::CUDAGuard g(x.device());
-    const int64_t n = x.numel();
+    const int64_t n = fb::launch_numel(x);
     const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);
     count_poison_kernel<<<blocks < 1 ? 1 : blocks, 256, 0,
                           at::cuda::getCurrentCUDAStream()>>>(
@@ -928,11 +929,11 @@ void count_poison_fp16(const at::Tensor& t, at::Tensor& out, int slot) {
 }
 
 void amax_fp8_into(const at::Tensor& t, at::Tensor& out, int slot) {
-    if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !out.defined()) return;
+    if (!t.defined() || !t.is_cuda() || fb::launch_numel(t) == 0 || !out.defined()) return;
     if (t.scalar_type() != at::kFloat8_e4m3fn) return;
-    if (slot < 0 || slot >= out.numel()) return;
+    if (slot < 0 || slot >= fb::launch_numel(out)) return;
     auto x = t.contiguous();
-    const int64_t n = x.numel();
+    const int64_t n = fb::launch_numel(x);
     const c10::cuda::CUDAGuard g(x.device());
     const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);
     amax_fp8_kernel<<<blocks < 1 ? 1 : blocks, 256, 0,
@@ -970,17 +971,17 @@ bool nan_trace_amax_on() noexcept { return g_nan_trace_amax.load(std::memory_ord
 
 void record_gemm_scales(const at::Tensor& x_scale, const at::Tensor& w_scale,
                         int idx, at::Tensor& out) {
-    if (!out.defined() || idx < 0 || 2 * idx + 1 >= out.numel()) return;
+    if (!out.defined() || idx < 0 || 2 * idx + 1 >= fb::launch_numel(out)) return;
     // Both scales are float32 by construction (DynQuant::scale and the
     // registered weight_scale buffer). A non-float scale means the caller
     // changed something this recorder has not been taught, and recording a
     // reinterpreted value would be worse than recording none.
-    const float* xp = (x_scale.defined() && x_scale.numel() > 0
-                       && x_scale.is_cuda()
+    const float* xp = (x_scale.defined() && x_scale.is_cuda()
+                       && fb::launch_numel(x_scale) > 0
                        && x_scale.scalar_type() == at::kFloat)
                           ? x_scale.const_data_ptr<float>() : nullptr;
-    const float* wp = (w_scale.defined() && w_scale.numel() > 0
-                       && w_scale.is_cuda()
+    const float* wp = (w_scale.defined() && w_scale.is_cuda()
+                       && fb::launch_numel(w_scale) > 0
                        && w_scale.scalar_type() == at::kFloat)
                           ? w_scale.const_data_ptr<float>() : nullptr;
     // Do NOT early-return when both are unreadable: the slot must show NaN so

@@ -344,27 +344,27 @@ struct ModRows {
     const void* data = nullptr;
     long long stride = 0;
 };
-ModRows mod_rows(const torch::Tensor& value, const torch::Tensor& like, long long batches, long long cols) {
+ModRows mod_rows(const torch::Tensor& value, const torch::Tensor& like) {
+    // (the decisions on Dims: inside a PlanTrace each is a formula's guard; like is [B, T, D]. The stride is the
+    // launch's, read only from a real tensor)
+    const auto batches = fb::dim(like, 0), cols = fb::dim(like, -1);
     ModRows rows;
-    if (value.dim() == 1 && value.numel() == cols && value.scalar_type() == like.scalar_type()) {
+    if (fb::rank(value) == 1 && fb::numel(value) == cols && value.scalar_type() == like.scalar_type()) {
         // One row for every batch: a LayerNorm's weight or bias.
         rows.keep = value.contiguous();
         if (!rows.keep.is_meta()) rows.data = rows.keep.const_data_ptr();
         return rows;
     }
-    TORCH_CHECK(value.numel() == batches * cols && value.scalar_type() == like.scalar_type(),
+    TORCH_CHECK(fb::numel(value) == batches * cols && value.scalar_type() == like.scalar_type(),
                 "anima fused: modulate tensor must be [B, 1, D] in the activation dtype");
-    rows.keep = value.dim() == 3 && value.stride(-1) == 1 ? value : value.contiguous();
-    // (the batch as a Dim: a formula inside a PlanTrace; like is [B, T, D])
-    const auto shaped = fb::reshape(rows.keep, {fb::dim(like, 0), fb::dim(like, -1)});
-    if (shaped.stride(-1) != 1) {
-        rows.keep = value.contiguous();
-        rows.stride = cols;
-    } else {
-        rows.keep = shaped;
-        rows.stride = batches > 1 ? shaped.stride(0) : cols;
-    }
-    if (!rows.keep.is_meta()) rows.data = rows.keep.const_data_ptr();
+    rows.keep = fb::rank(value) == 3 && fb::stride(value, -1) == 1 ? value : value.contiguous();
+    const auto shaped = fb::reshape(rows.keep, {batches, cols});
+    const bool strided = fb::stride(shaped, -1) != 1;
+    rows.keep = strided ? value.contiguous() : shaped;
+    if (rows.keep.is_meta()) return rows;
+    const auto width = fb::launch_size(like, -1);
+    rows.stride = !strided && fb::launch_size(like, 0) > 1 ? fb::launch_stride(shaped, 0) : width;
+    rows.data = rows.keep.const_data_ptr();
     return rows;
 }
 
@@ -376,8 +376,8 @@ void launch_layer_norm_mod(const torch::Tensor& x, const ModRows* gate, const to
                            torch::Tensor& out, torch::Tensor* stats, long long rows_per_batch, double eps,
                            bool affine)
 {
-    const auto cols = static_cast<int>(x.size(-1));
-    const long long rows = x.numel() / cols;
+    const auto cols = static_cast<int>(fb::launch_size(x, -1));
+    const long long rows = fb::launch_numel(x) / cols;
     const auto stream = at::cuda::getCurrentCUDAStream(x.device().index());
     const dim3 grid(static_cast<unsigned>(rows));
     float* stats_data = stats ? stats->mutable_data_ptr<float>() : nullptr;
@@ -403,9 +403,10 @@ void launch_layer_norm_mod(const torch::Tensor& x, const ModRows* gate, const to
 }
 
 void check_rows(const torch::Tensor& x) {
-    TORCH_CHECK(x.dim() == 3 && x.size(-1) > 0 && x.size(-1) <= 65536,
+    // (Dims: inside a PlanTrace the row bound is a guard, so a template serves only sizes one launch takes)
+    TORCH_CHECK(fb::rank(x) == 3 && fb::dim(x, -1) > 0 && fb::dim(x, -1) <= 65536,
                 "anima fused: expected a [B, L, D] activation");
-    TORCH_CHECK(x.numel() / x.size(-1) <= 0x7fffffffLL, "anima fused: too many rows for one launch");
+    TORCH_CHECK(fb::leading_rows(x) <= 0x7fffffffLL, "anima fused: too many rows for one launch");
 }
 
 // Every forward: the norm alone, or (with `update`) the residual ahead of
@@ -421,20 +422,20 @@ std::pair<torch::Tensor, torch::Tensor> norm_forward(
     if (x.is_cuda()) guard.set_device(x.device());
     const auto input = x.contiguous();
     const auto delta = update ? update->contiguous() : torch::Tensor();
-    const auto batches = input.size(0), cols = input.size(2);
-    const auto rows = batches * input.size(1);
     const bool gated = update && gate.defined();
-    const auto gt = gated ? mod_rows(gate, input, batches, cols) : ModRows{};
-    const auto sc = mod_rows(scale, input, batches, cols);
-    const auto sh = mod_rows(shift, input, batches, cols);
+    const auto gt = gated ? mod_rows(gate, input) : ModRows{};
+    const auto sc = mod_rows(scale, input);
+    const auto sh = mod_rows(shift, input);
     auto summed = update ? torch::empty_like(input) : torch::Tensor();
     auto out = torch::empty_like(input);
     if (stats) *stats = fb::empty({fb::dim(input, 0) * fb::dim(input, 1), 2}, input.options().dtype(torch::kFloat32));
-    if (input.is_meta() || rows == 0) return {summed, out};
+    if (input.is_meta()) return {summed, out};
+    const auto rows_per_batch = fb::launch_size(input, 1);
+    if (fb::launch_size(input, 0) * rows_per_batch == 0) return {summed, out};
     const auto launch = [&](auto element) {
         using T = decltype(element);
         launch_layer_norm_mod<T>(input, gated ? &gt : nullptr, update ? &delta : nullptr,
-                                 update ? &summed : nullptr, sc, sh, out, stats, input.size(1), eps, affine);
+                                 update ? &summed : nullptr, sc, sh, out, stats, rows_per_batch, eps, affine);
     };
     switch (input.scalar_type()) {
         case torch::kBFloat16: launch(__nv_bfloat16{}); break;
@@ -454,8 +455,9 @@ bool anima_fused_supported(const torch::Tensor& x) {
 }
 
 bool qk_norm_rope_supported(const torch::Tensor& x) {
-    return anima_fused_supported(x) && x.dim() == 4 && x.size(-1) % 64 == 0
-        && x.size(-1) <= 32 * kMaxPerLane;
+    // (the head width: a constant of the model, pinned inside a PlanTrace)
+    return anima_fused_supported(x) && fb::rank(x) == 4 && fb::raw_size(x, -1) % 64 == 0
+        && fb::raw_size(x, -1) <= 32 * kMaxPerLane;
 }
 
 torch::Tensor layer_norm_mod(const torch::Tensor& x, const torch::Tensor& scale,
@@ -490,13 +492,14 @@ std::pair<torch::Tensor, torch::Tensor> residual_layer_norm_backward(
     const auto carried = carry.defined() ? carry.to(input.scalar_type()).contiguous() : torch::Tensor();
     TORCH_CHECK(!carried.defined() || carried.sizes() == input.sizes(),
                 "residual_layer_norm_backward: the carried gradient must match x");
-    const auto batches = input.size(0), cols = input.size(2);
-    const auto rows = batches * input.size(1);
-    const auto sc = mod_rows(scale, input, batches, cols);
-    const auto gt = gate.defined() ? mod_rows(gate, input, batches, cols) : ModRows{};
+    const auto sc = mod_rows(scale, input);
+    const auto gt = gate.defined() ? mod_rows(gate, input) : ModRows{};
     auto out = torch::empty_like(input);
     auto by_gate = gate.defined() ? torch::empty_like(input) : torch::Tensor();
-    if (input.is_meta() || rows == 0) return {out, by_gate};
+    if (input.is_meta()) return {out, by_gate};
+    const auto rows_per_batch = fb::launch_size(input, 1), cols = fb::launch_size(input, 2);
+    const auto rows = fb::launch_size(input, 0) * rows_per_batch;
+    if (rows == 0) return {out, by_gate};
     TORCH_CHECK(stats.numel() == 2 * rows && stats.scalar_type() == torch::kFloat32,
                 "residual_layer_norm_backward: stats do not belong to this input");
     const auto stream = at::cuda::getCurrentCUDAStream(input.device().index());
@@ -511,7 +514,7 @@ std::pair<torch::Tensor, torch::Tensor> residual_layer_norm_backward(
             gate.defined() ? static_cast<const T*>(gt.data) : nullptr, gt.stride,
             reinterpret_cast<T*>(out.mutable_data_ptr()),
             gate.defined() ? reinterpret_cast<T*>(by_gate.mutable_data_ptr()) : nullptr,
-            rows, input.size(1), static_cast<int>(cols), affine);
+            rows, rows_per_batch, static_cast<int>(cols), affine);
     };
     switch (input.scalar_type()) {
         case torch::kBFloat16: launch(__nv_bfloat16{}); break;
@@ -537,11 +540,12 @@ std::pair<torch::Tensor, torch::Tensor> layer_norm_mod_backward_mod(
     if (x.is_cuda()) guard.set_device(x.device());
     const auto input = x.contiguous();
     const auto upstream = grad.to(input.scalar_type()).contiguous();
-    const auto batches = input.size(0), cols = input.size(2);
     auto dscale = fb::empty({fb::dim(input, 0), 1, fb::dim(input, 2)}, input.options());
     auto dshift = fb::empty({fb::dim(input, 0), 1, fb::dim(input, 2)}, input.options());
-    if (input.is_meta() || input.numel() == 0) return {dscale, dshift};
-    TORCH_CHECK(stats.numel() == 2 * batches * input.size(1) && stats.scalar_type() == torch::kFloat32,
+    if (input.is_meta() || fb::launch_numel(input) == 0) return {dscale, dshift};
+    const auto batches = fb::launch_size(input, 0), tokens = fb::launch_size(input, 1);
+    const auto cols = fb::launch_size(input, 2);
+    TORCH_CHECK(stats.numel() == 2 * batches * tokens && stats.scalar_type() == torch::kFloat32,
                 "layer_norm_mod_backward_mod: stats do not belong to this input");
     const auto stream = at::cuda::getCurrentCUDAStream(input.device().index());
     const auto total = batches * cols;
@@ -553,7 +557,7 @@ std::pair<torch::Tensor, torch::Tensor> layer_norm_mod_backward_mod(
             reinterpret_cast<const T*>(upstream.const_data_ptr()),
             reinterpret_cast<T*>(dscale.mutable_data_ptr()),
             reinterpret_cast<T*>(dshift.mutable_data_ptr()),
-            batches, input.size(1), static_cast<int>(cols));
+            batches, tokens, static_cast<int>(cols));
     };
     switch (input.scalar_type()) {
         case torch::kBFloat16: launch(__nv_bfloat16{}); break;
@@ -569,27 +573,34 @@ namespace {
 
 struct QkInputs {
     torch::Tensor x, weight, cos, sin;
-    long long rows = 0;
-    int tokens = 0, heads = 0, width = 0;
     bool rope = false;
 };
+// The launch's geometry, read from the real input after the Meta branch's return.
+struct QkGeometry {
+    long long rows = 0;
+    int tokens = 0, heads = 0, width = 0;
+};
+QkGeometry qk_geometry(const torch::Tensor& x) {
+    const auto sizes = fb::launch_sizes(x);
+    return {sizes[0] * sizes[1] * sizes[2], static_cast<int>(sizes[1]), static_cast<int>(sizes[2]),
+            static_cast<int>(sizes[3])};
+}
 
 QkInputs qk_inputs(const torch::Tensor& x, const torch::Tensor& weight,
                    const torch::Tensor& cos, const torch::Tensor& sin) {
     TORCH_CHECK(qk_norm_rope_supported(x), "qk_norm_rope: unsupported input");
     QkInputs in;
     in.x = x.contiguous();
-    in.tokens = static_cast<int>(x.size(1));
-    in.heads = static_cast<int>(x.size(2));
-    in.width = static_cast<int>(x.size(3));
-    in.rows = x.size(0) * x.size(1) * x.size(2);
-    TORCH_CHECK(in.rows <= 0x7fffffffLL * kWarps, "qk_norm_rope: too many rows for one launch");
-    TORCH_CHECK(weight.defined() && weight.numel() == in.width, "qk_norm_rope: weight must be [Dh]");
+    // (Dims: inside a PlanTrace the row bound is a guard, and the tables' sizes are formulas, never constants)
+    const auto tokens = fb::dim(x, 1), width = fb::dim(x, 3);
+    TORCH_CHECK(fb::dim(x, 0) * tokens * fb::dim(x, 2) <= 0x7fffffffLL * kWarps,
+                "qk_norm_rope: too many rows for one launch");
+    TORCH_CHECK(weight.defined() && fb::weight_numel(weight) == width, "qk_norm_rope: weight must be [Dh]");
     in.weight = weight.to(x.device()).to(x.scalar_type()).contiguous();
     in.rope = cos.defined();
     if (in.rope) {
-        TORCH_CHECK(sin.defined() && cos.numel() == static_cast<long long>(in.tokens) * in.width
-                    && sin.numel() == cos.numel(), "qk_norm_rope: cos/sin must be [L, Dh]");
+        TORCH_CHECK(sin.defined() && fb::numel(cos) == tokens * width && fb::numel(sin) == fb::numel(cos),
+                    "qk_norm_rope: cos/sin must be [L, Dh]");
         in.cos = cos.to(torch::kFloat32).contiguous();
         in.sin = sin.to(torch::kFloat32).contiguous();
     }
@@ -605,9 +616,11 @@ torch::Tensor qk_norm_rope(const torch::Tensor& x, const torch::Tensor& weight,
     if (x.is_cuda()) guard.set_device(x.device());
     const auto in = qk_inputs(x, weight, cos, sin);
     auto out = fb::empty({fb::dim(x, 0), fb::dim(x, 2), fb::dim(x, 1), fb::dim(x, 3)}, in.x.options());
-    if (in.x.is_meta() || in.rows == 0) return out;
+    if (in.x.is_meta()) return out;
+    const auto geo = qk_geometry(in.x);
+    if (geo.rows == 0) return out;
     const auto stream = at::cuda::getCurrentCUDAStream(in.x.device().index());
-    const auto blocks = static_cast<unsigned>((in.rows + kWarps - 1) / kWarps);
+    const auto blocks = static_cast<unsigned>((geo.rows + kWarps - 1) / kWarps);
     const auto launch = [&](auto element) {
         using T = decltype(element);
         if (in.rope)
@@ -616,13 +629,13 @@ torch::Tensor qk_norm_rope(const torch::Tensor& x, const torch::Tensor& weight,
                 reinterpret_cast<const T*>(in.weight.const_data_ptr()),
                 in.cos.const_data_ptr<float>(), in.sin.const_data_ptr<float>(),
                 reinterpret_cast<T*>(out.mutable_data_ptr()),
-                in.rows, in.tokens, in.heads, in.width, static_cast<float>(eps));
+                geo.rows, geo.tokens, geo.heads, geo.width, static_cast<float>(eps));
         else
             qk_norm_rope_kernel<T, false><<<blocks, kThreads, 0, stream.stream()>>>(
                 reinterpret_cast<const T*>(in.x.const_data_ptr()),
                 reinterpret_cast<const T*>(in.weight.const_data_ptr()), nullptr, nullptr,
                 reinterpret_cast<T*>(out.mutable_data_ptr()),
-                in.rows, in.tokens, in.heads, in.width, static_cast<float>(eps));
+                geo.rows, geo.tokens, geo.heads, geo.width, static_cast<float>(eps));
     };
     switch (in.x.scalar_type()) {
         case torch::kBFloat16: launch(__nv_bfloat16{}); break;
@@ -641,19 +654,21 @@ torch::Tensor qk_norm_rope_backward(const torch::Tensor& x, const torch::Tensor&
     c10::cuda::OptionalCUDAGuard guard;
     if (x.is_cuda()) guard.set_device(x.device());
     const auto in = qk_inputs(x, weight, cos, sin);
-    TORCH_CHECK(grad.dim() == 4 && grad.size(0) == x.size(0) && grad.size(1) == x.size(2)
-                && grad.size(2) == x.size(1) && grad.size(3) == x.size(3),
+    TORCH_CHECK(fb::rank(grad) == 4 && fb::dim(grad, 0) == fb::dim(x, 0) && fb::dim(grad, 1) == fb::dim(x, 2)
+                && fb::dim(grad, 2) == fb::dim(x, 1) && fb::dim(grad, 3) == fb::dim(x, 3),
                 "qk_norm_rope_backward: grad must be [B, H, L, Dh]");
     // Attention's backward returns the gradient as a transposed view of
     // [B, L, H, Dh] storage. Read that storage as it lies rather than copy it
     // into [B, H, L, Dh] order.
     const auto typed = grad.to(in.x.scalar_type());
-    const bool grad_as_input = !typed.is_contiguous() && typed.transpose(1, 2).is_contiguous();
+    const bool grad_as_input = !fb::is_contiguous(typed) && fb::is_contiguous(typed.transpose(1, 2));
     const auto upstream = grad_as_input ? typed.transpose(1, 2) : typed.contiguous();
     auto out = torch::empty_like(in.x);
-    if (in.x.is_meta() || in.rows == 0) return out;
+    if (in.x.is_meta()) return out;
+    const auto geo = qk_geometry(in.x);
+    if (geo.rows == 0) return out;
     const auto stream = at::cuda::getCurrentCUDAStream(in.x.device().index());
-    const auto blocks = static_cast<unsigned>((in.rows + kWarps - 1) / kWarps);
+    const auto blocks = static_cast<unsigned>((geo.rows + kWarps - 1) / kWarps);
     const auto launch = [&](auto element) {
         using T = decltype(element);
         if (in.rope)
@@ -663,14 +678,14 @@ torch::Tensor qk_norm_rope_backward(const torch::Tensor& x, const torch::Tensor&
                 in.cos.const_data_ptr<float>(), in.sin.const_data_ptr<float>(),
                 reinterpret_cast<const T*>(upstream.const_data_ptr()),
                 reinterpret_cast<T*>(out.mutable_data_ptr()),
-                in.rows, in.tokens, in.heads, in.width, static_cast<float>(eps), grad_as_input);
+                geo.rows, geo.tokens, geo.heads, geo.width, static_cast<float>(eps), grad_as_input);
         else
             qk_norm_rope_backward_kernel<T, false><<<blocks, kThreads, 0, stream.stream()>>>(
                 reinterpret_cast<const T*>(in.x.const_data_ptr()),
                 reinterpret_cast<const T*>(in.weight.const_data_ptr()), nullptr, nullptr,
                 reinterpret_cast<const T*>(upstream.const_data_ptr()),
                 reinterpret_cast<T*>(out.mutable_data_ptr()),
-                in.rows, in.tokens, in.heads, in.width, static_cast<float>(eps), grad_as_input);
+                geo.rows, geo.tokens, geo.heads, geo.width, static_cast<float>(eps), grad_as_input);
     };
     switch (in.x.scalar_type()) {
         case torch::kBFloat16: launch(__nv_bfloat16{}); break;

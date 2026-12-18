@@ -237,7 +237,7 @@ torch::Tensor rms_norm_mod_fused(const torch::Tensor& x, const torch::Tensor& w,
                                  const torch::Tensor& row_map)
 {
     TORCH_CHECK(x.is_cuda() || x.is_meta(), "rms_norm_mod_fused: CUDA only");
-    const bool has_w = w.defined() && w.numel() > 0;
+    const bool has_w = w.defined() && fb::weight_numel(w) > 0;
     // Scale and shift of one dtype are read as stored; a mixed pair goes
     // through fp32 as before.
     const bool same = scale_rows.scalar_type() == shift_rows.scalar_type() && floating_element(scale_rows);
@@ -248,8 +248,8 @@ torch::Tensor rms_norm_mod_fused(const torch::Tensor& x, const torch::Tensor& w,
     auto out = torch::empty_like(input);
     if (x.is_meta()) return out;
     c10::cuda::CUDAGuard guard(x.device());
-    const auto cols = input.size(-1);
-    const auto rows = cols ? input.numel() / cols : 0;
+    const auto cols = fb::launch_size(input, -1);
+    const auto rows = cols ? fb::launch_numel(input) / cols : 0;
     TORCH_CHECK(row_map.dtype() == torch::kInt && row_map.is_cuda() && row_map.numel() == rows,
                 "rms_norm_mod_fused: row_map must be int32 [rows] on device");
     TORCH_CHECK(sc.size(-1) == cols && sh.size(-1) == cols && sc.sizes() == sh.sizes(),
@@ -291,7 +291,7 @@ torch::Tensor rms_norm_backward(const torch::Tensor& x, const torch::Tensor& w, 
 {
     TORCH_CHECK(x.is_cuda() || x.is_meta(), "rms_norm_backward: CUDA or Meta only");
     TORCH_CHECK(grad.sizes() == x.sizes(), "rms_norm_backward: the gradient is not of the input's shape");
-    const bool has_w = w.defined() && w.numel() > 0;
+    const bool has_w = w.defined() && fb::weight_numel(w) > 0;
     const bool modulated = scale_rows.defined();
     const auto input = x.contiguous();
     const auto upstream = grad.to(x.scalar_type()).contiguous();
@@ -302,8 +302,8 @@ torch::Tensor rms_norm_backward(const torch::Tensor& x, const torch::Tensor& w, 
     auto out = torch::empty_like(input);
     if (x.is_meta()) return out;
     c10::cuda::CUDAGuard guard(x.device());
-    const auto cols = input.size(-1);
-    const auto rows = cols ? input.numel() / cols : 0;
+    const auto cols = fb::launch_size(input, -1);
+    const auto rows = cols ? fb::launch_numel(input) / cols : 0;
     TORCH_CHECK(!has_w || weight.numel() == cols, "rms_norm_backward: weight width mismatch");
     TORCH_CHECK(!modulated || (sc.size(-1) == cols && row_map.dtype() == torch::kInt && row_map.is_cuda()
                                && row_map.numel() == rows),
@@ -453,9 +453,9 @@ torch::Tensor geglu_fused_backward(const torch::Tensor& h, const torch::Tensor& 
     const auto input = h.contiguous();
     const auto upstream = grad.to(h.scalar_type()).contiguous();
     auto output = torch::empty_like(input);
-    if (h.is_meta() || output.numel() == 0) return output;
+    if (h.is_meta() || fb::launch_numel(output) == 0) return output;
     const auto stream = at::cuda::getCurrentCUDAStream(h.get_device());
-    const auto total = upstream.numel();
+    const auto total = fb::launch_numel(upstream);
     const auto blocks = static_cast<int>(std::min<int64_t>((total + kThreads - 1) / kThreads, 65535));
     switch (h.scalar_type()) {
         case torch::kHalf:
@@ -495,9 +495,9 @@ torch::Tensor geglu_fused(const torch::Tensor& h, int64_t ffn)
     if (h.is_cuda()) guard.set_device(h.device());
     auto input = h.contiguous();
     auto output = fb::empty(shape, h.options());
-    if (h.is_meta() || output.numel() == 0) return output;
+    if (h.is_meta() || fb::launch_numel(output) == 0) return output;
     const auto stream = at::cuda::getCurrentCUDAStream(h.get_device());
-    const auto total = output.numel();
+    const auto total = fb::launch_numel(output);
     const auto blocks = static_cast<int>(std::min<int64_t>((total + kThreads - 1) / kThreads, 65535));
     switch (h.scalar_type()) {
         case torch::kHalf:
@@ -534,7 +534,7 @@ torch::Tensor swiglu_fused(const torch::Tensor& h, int64_t ffn)
     c10::cuda::CUDAGuard guard(h.device());
     auto hc = h.contiguous();
     auto h2d = hc.view({-1, 2 * ffn});
-    const long long rows = h2d.size(0);
+    const long long rows = fb::launch_size(h2d, 0);
     auto out = at::empty({rows, ffn}, h.options());
     if (rows == 0) return out;   // zero blocks is an invalid launch, not an empty result
     auto stream = at::cuda::getCurrentCUDAStream(h.device().index());
@@ -551,7 +551,7 @@ torch::Tensor swiglu_fused(const torch::Tensor& h, int64_t ffn)
     // sizes.back() only after proving there IS a back(): the compiler cannot
     // see that a tensor always has at least one dimension, so under -Werror
     // it reads the unguarded call as a possible index of -1.
-    auto sizes = hc.sizes().vec();
+    auto sizes = fb::launch_sizes(hc).vec();
     TORCH_CHECK(!sizes.empty(), "swiglu_fused: input has no dimensions");
     sizes.back() = ffn;
     return out.view(sizes);
@@ -567,9 +567,9 @@ torch::Tensor swiglu_fused_backward(const torch::Tensor& h, const torch::Tensor&
     const auto input = h.contiguous();
     const auto upstream = grad.to(h.scalar_type()).contiguous();
     auto output = torch::empty_like(input);
-    if (h.is_meta() || output.numel() == 0) return output;
+    if (h.is_meta() || fb::launch_numel(output) == 0) return output;
     const auto stream = at::cuda::getCurrentCUDAStream(h.get_device());
-    const long long rows = input.numel() / (2 * ffn);
+    const long long rows = fb::launch_numel(input) / (2 * ffn);
     const long long total = rows * ffn;
     const int blocks = static_cast<int>(std::min<long long>((total + kThreads - 1) / kThreads, 65535));
     with_element(h.scalar_type(), "swiglu_fused_backward", [&](auto element) {
@@ -587,14 +587,14 @@ torch::Tensor rms_norm_w_fused(const torch::Tensor& x, const torch::Tensor& w,
                                double eps, RmsNormRows form)
 {
     TORCH_CHECK(x.is_cuda() || x.is_meta(), "rms_norm_w_fused: CUDA tensors only");
-    const bool has_w = w.defined() && w.numel() > 0;
+    const bool has_w = w.defined() && fb::weight_numel(w) > 0;
     const auto input = x.contiguous();
     const auto weight = has_w ? as_stored(w, x.device()) : torch::Tensor();
     auto out = torch::empty_like(input);
     if (x.is_meta()) return out;
     c10::cuda::CUDAGuard guard(x.device());
-    const auto cols = input.size(-1);
-    const auto rows = cols ? input.numel() / cols : 0;
+    const auto cols = fb::launch_size(input, -1);
+    const auto rows = cols ? fb::launch_numel(input) / cols : 0;
     TORCH_CHECK(!has_w || weight.numel() == cols, "rms_norm_w_fused: weight width mismatch");
     if (rows == 0) return out;   // a zero-row grid is an invalid launch, not an empty result
     const bool narrow = form == RmsNormRows::Narrow || (form == RmsNormRows::Automatic && cols <= kNarrowCols);

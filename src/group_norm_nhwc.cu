@@ -519,8 +519,8 @@ __global__ void apply_norm_silu_fp8(const T* input, const T* weight, const T* bi
 
 template<class I>
 Geometry<I> geometry_of(const at::Tensor& input, int64_t groups, int64_t tiles) {
-    const auto c = input.size(1), spatial = input.size(2) * input.size(3);
-    return {c, spatial, groups, tiles, input.numel(),
+    const auto c = fb::launch_size(input, 1), spatial = fb::launch_size(input, 2) * fb::launch_size(input, 3);
+    return {c, spatial, groups, tiles, fb::launch_numel(input),
             Divider<I>(static_cast<I>(tiles)), Divider<I>(static_cast<I>(groups)),
             Divider<I>(static_cast<I>(c / groups)), Divider<I>(static_cast<I>(c)),
             Divider<I>(static_cast<I>(spatial * c))};
@@ -557,7 +557,7 @@ void launch(const at::Tensor& input, const at::Tensor& weight, const at::Tensor&
     int64_t groups, int64_t tiles, double eps, bool silu, GroupNormLaunch form) {
     const auto device = static_cast<int>(input.get_device());
     const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
-    const auto n = input.size(0);
+    const auto n = fb::launch_size(input, 0);
     const auto* x = reinterpret_cast<const T*>(input.const_data_ptr());
     const auto* w = weight.defined() ? reinterpret_cast<const T*>(weight.const_data_ptr()) : nullptr;
     const auto* b = bias.defined() ? reinterpret_cast<const T*>(bias.const_data_ptr()) : nullptr;
@@ -578,7 +578,7 @@ void launch(const at::Tensor& input, const at::Tensor& weight, const at::Tensor&
     if (form == GroupNormLaunch::Cooperative) {
         void* kernel = silu ? reinterpret_cast<void*>(&norm_cooperative<T,true,I>)
                             : reinterpret_cast<void*>(&norm_cooperative<T,false,I>);
-        const auto wanted = static_cast<unsigned>((input.numel() + kThreads - 1) / kThreads);
+        const auto wanted = static_cast<unsigned>((fb::launch_numel(input) + kThreads - 1) / kThreads);
         const auto blocks = std::min(wanted, cooperative_grid(kernel, device));
         if (blocks > 0) {
             void* arguments[] = {&x, &w, &b, &part, &stats, &y, &g, &rows, &e};
@@ -591,7 +591,7 @@ void launch(const at::Tensor& input, const at::Tensor& weight, const at::Tensor&
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     finish_moments<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(part, stats, tiles, e);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const auto blocks = static_cast<unsigned>((input.numel() + kThreads - 1) / kThreads);
+    const auto blocks = static_cast<unsigned>((fb::launch_numel(input) + kThreads - 1) / kThreads);
     if (silu) apply_norm<T,true,I><<<blocks,kThreads,0,stream>>>(x,w,b,stats,y,g);
     else apply_norm<T,false,I><<<blocks,kThreads,0,stream>>>(x,w,b,stats,y,g);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -603,7 +603,8 @@ void launch_backward(const at::Tensor& input, const at::Tensor& grad, const at::
     at::Tensor& output, int64_t groups, int64_t tiles, bool silu, GroupNormLaunch form) {
     const auto device = static_cast<int>(input.get_device());
     const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
-    const auto n = input.size(0), c = input.size(1), spatial = input.size(2) * input.size(3);
+    const auto n = fb::launch_size(input, 0), c = fb::launch_size(input, 1);
+    const auto spatial = fb::launch_size(input, 2) * fb::launch_size(input, 3);
     const auto* x = reinterpret_cast<const T*>(input.const_data_ptr());
     const auto* dy = reinterpret_cast<const T*>(grad.const_data_ptr());
     const auto* w = weight.defined() ? reinterpret_cast<const T*>(weight.const_data_ptr()) : nullptr;
@@ -628,7 +629,7 @@ void launch_backward(const at::Tensor& input, const at::Tensor& grad, const at::
     if (form == GroupNormLaunch::Cooperative) {
         void* kernel = silu ? reinterpret_cast<void*>(&backward_cooperative<T,true,I>)
                             : reinterpret_cast<void*>(&backward_cooperative<T,false,I>);
-        const auto wanted = static_cast<unsigned>((input.numel() + kThreads - 1) / kThreads);
+        const auto wanted = static_cast<unsigned>((fb::launch_numel(input) + kThreads - 1) / kThreads);
         const auto blocks = std::min(wanted, cooperative_grid(kernel, device));
         if (blocks > 0) {
             void* arguments[] = {&x, &dy, &w, &b, &stats, &part, &sum, &out, &group_elements, &g, &rows};
@@ -642,7 +643,7 @@ void launch_backward(const at::Tensor& input, const at::Tensor& grad, const at::
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     finish_backward_sums<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(part, sum, tiles);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const auto blocks = static_cast<unsigned>((input.numel() + kThreads - 1) / kThreads);
+    const auto blocks = static_cast<unsigned>((fb::launch_numel(input) + kThreads - 1) / kThreads);
     if (silu) apply_backward<T,true,I><<<blocks, kThreads, 0, stream>>>(
         x, dy, w, b, stats, sum, out, group_elements, g);
     else apply_backward<T,false,I><<<blocks, kThreads, 0, stream>>>(
@@ -654,11 +655,11 @@ void launch_backward(const at::Tensor& input, const at::Tensor& grad, const at::
 namespace {
 // The scratch tensors' sizes as Dims (formulas inside a PlanTrace): the batch, and the tiles of one group.
 struct ScratchDims {
-    foxburrow::plan::Dim n, tiles;
+    foxburrow::plan::Dim n, length, tiles;   // (length: one group's elements)
 };
 ScratchDims scratch_dims(const at::Tensor& input, int64_t groups) {
-    const auto length = fb::dim(input, 2) * fb::dim(input, 3) * (input.size(1) / groups);
-    return {fb::dim(input, 0), foxburrow::plan::ceildiv(length, kTile)};
+    const auto length = fb::dim(input, 2) * fb::dim(input, 3) * floordiv(fb::dim(input, 1), groups);
+    return {fb::dim(input, 0), length, foxburrow::plan::ceildiv(length, kTile)};
 }
 }  // namespace
 
@@ -670,18 +671,17 @@ at::Tensor group_norm_nhwc_backward(const at::Tensor& input, const at::Tensor& w
         (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16) &&
         grad.sizes() == input.sizes(),
         "NHWC group norm backward requires the forward's channels-last input and a gradient of its shape");
-    const auto n = input.size(0), c = input.size(1), spatial = input.size(2) * input.size(3);
-    const auto length = spatial * (c / groups), tiles = (length + kTile - 1) / kTile;
     const auto upstream = grad.to(input.scalar_type()).contiguous(at::MemoryFormat::ChannelsLast);
     const auto dims = scratch_dims(input, groups);
     auto partial = fb::empty({dims.n, groups, dims.tiles, 2}, input.options().dtype(at::kFloat));
     auto sums = fb::empty({dims.n, groups, 2}, input.options().dtype(at::kFloat));
     auto output = at::empty_like(input, input.options(), at::MemoryFormat::ChannelsLast);
     if (input.is_meta()) return output;
+    const auto n = fb::launch_size(input, 0), tiles = dims.tiles.value();   // (a real input: constants, no guard)
     TORCH_CHECK(statistics.numel() == n * groups * 2 && statistics.scalar_type() == at::kFloat,
         "NHWC group norm backward: statistics do not belong to this input");
     c10::cuda::CUDAGuard guard(input.device());
-    const bool narrow = input.numel() <= INT_MAX;
+    const bool narrow = fb::launch_numel(input) <= INT_MAX;
     if (input.scalar_type() == at::kHalf) {
         if (narrow) launch_backward<__half,unsigned>(input,upstream,weight,bias,statistics,partial,sums,output,groups,tiles,silu,form);
         else launch_backward<__half,int64_t>(input,upstream,weight,bias,statistics,partial,sums,output,groups,tiles,silu,form);
@@ -703,7 +703,7 @@ void launch_fp8(const at::Tensor& input, const at::Tensor& weight, const at::Ten
     const auto* b = bias.defined() ? reinterpret_cast<const T*>(bias.const_data_ptr()) : nullptr;
     auto* bits = reinterpret_cast<unsigned*>(amax.data_ptr<int32_t>());
     const auto g = geometry_of<I>(input, groups, tiles);
-    const auto rows = static_cast<unsigned>(input.size(0) * groups);
+    const auto rows = static_cast<unsigned>(fb::launch_size(input, 0) * groups);
     C10_CUDA_CHECK(cudaMemsetAsync(bits, 0, sizeof(unsigned), stream));
     partial_moments_bounds<T,I><<<static_cast<unsigned>(rows * tiles), kThreads, 0, stream>>>(
         x, partial.data_ptr<float>(), g);
@@ -711,7 +711,7 @@ void launch_fp8(const at::Tensor& input, const at::Tensor& weight, const at::Ten
     finish_moments_bounds<T,I><<<rows, kThreads, 0, stream>>>(partial.data_ptr<float>(),
         statistics.data_ptr<float>(), w, b, bits, tiles, static_cast<float>(eps), g);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const auto blocks = static_cast<unsigned>((input.numel() + kThreads - 1) / kThreads);
+    const auto blocks = static_cast<unsigned>((fb::launch_numel(input) + kThreads - 1) / kThreads);
     auto* out = reinterpret_cast<uint8_t*>(output.mutable_data_ptr());
     if (int8) apply_norm_silu_fp8<T,I,true><<<blocks, kThreads, 0, stream>>>(x, w, b, statistics.data_ptr<float>(),
         bits, out, scale.data_ptr<float>(), g);
@@ -727,19 +727,19 @@ std::pair<at::Tensor, at::Tensor> group_norm_silu_nhwc_fp8(const at::Tensor& inp
         input.is_contiguous(at::MemoryFormat::ChannelsLast) &&
         (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16),
         "NHWC group norm (fp8 out) requires rank-four CUDA/meta FP16/BF16 channels-last input");
-    const auto n = input.size(0), c = input.size(1), spatial = input.size(2) * input.size(3);
-    TORCH_CHECK(n > 0 && c > 0 && spatial > 0 && groups > 0 && c % groups == 0,
+    // (the geometry as Dims: in a trace each bound is a guard, so a template serves only sizes the kernels index)
+    const auto n = fb::dim(input, 0), c = fb::dim(input, 1), spatial = fb::dim(input, 2) * fb::dim(input, 3);
+    TORCH_CHECK(n > 0 && c > 0 && spatial > 0 && groups > 0 && mod(c, groups) == 0,
         "invalid NHWC group norm geometry");
-    const auto length = spatial * (c / groups), tiles = (length + kTile - 1) / kTile;
-    TORCH_CHECK(length <= UINT_MAX && n * groups * tiles <= INT_MAX && n * groups <= INT_MAX &&
-        (input.numel() + kThreads - 1) / kThreads <= INT_MAX,
+    const auto dims = scratch_dims(input, groups);
+    TORCH_CHECK(dims.length <= UINT_MAX && n * groups * dims.tiles <= INT_MAX && n * groups <= INT_MAX &&
+        ceildiv(fb::numel(input), kThreads) <= INT_MAX,
         "NHWC group norm geometry exceeds kernel index range");
     for (const auto& parameter : {weight, bias})
         TORCH_CHECK(!parameter.defined() || (parameter.device() == input.device() &&
             parameter.scalar_type() == input.scalar_type() && parameter.numel() == c &&
             parameter.is_contiguous()), "invalid NHWC group norm affine parameter");
     const auto floats = input.options().dtype(at::kFloat);
-    const auto dims = scratch_dims(input, groups);
     auto partial = fb::empty({dims.n, groups, dims.tiles, 5}, floats);
     auto statistics = fb::empty({dims.n, groups, 2}, floats);
     auto amax = at::empty({1}, input.options().dtype(at::kInt));
@@ -747,8 +747,9 @@ std::pair<at::Tensor, at::Tensor> group_norm_silu_nhwc_fp8(const at::Tensor& inp
                                  at::MemoryFormat::ChannelsLast);
     auto scale = at::empty({1}, floats);
     if (input.is_meta()) return {output, scale};
+    const auto tiles = dims.tiles.value();   // (a real input: a constant, no guard)
     c10::cuda::CUDAGuard guard(input.device());
-    const bool narrow = input.numel() <= INT_MAX;
+    const bool narrow = fb::launch_numel(input) <= INT_MAX;
     if (input.scalar_type() == at::kHalf) {
         if (narrow) launch_fp8<__half,unsigned>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps,int8);
         else launch_fp8<__half,int64_t>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps,int8);
@@ -766,27 +767,28 @@ at::Tensor group_norm_nhwc(const at::Tensor& input, const at::Tensor& weight,
         input.is_contiguous(at::MemoryFormat::ChannelsLast) &&
         (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16),
         "NHWC group norm requires rank-four CUDA/meta FP16/BF16 channels-last input");
-    const auto n = input.size(0), c = input.size(1), spatial = input.size(2) * input.size(3);
-    TORCH_CHECK(n > 0 && c > 0 && spatial > 0 && groups > 0 && c % groups == 0,
+    // (the geometry as Dims: in a trace each bound is a guard, so a template serves only sizes the kernels index)
+    const auto n = fb::dim(input, 0), c = fb::dim(input, 1), spatial = fb::dim(input, 2) * fb::dim(input, 3);
+    TORCH_CHECK(n > 0 && c > 0 && spatial > 0 && groups > 0 && mod(c, groups) == 0,
         "invalid NHWC group norm geometry");
-    const auto length = spatial * (c / groups), tiles = (length + kTile - 1) / kTile;
-    TORCH_CHECK(length <= UINT_MAX && n * groups * tiles <= INT_MAX &&
-        (input.numel() + kThreads - 1) / kThreads <= INT_MAX,
+    const auto dims = scratch_dims(input, groups);
+    TORCH_CHECK(dims.length <= UINT_MAX && n * groups * dims.tiles <= INT_MAX &&
+        ceildiv(fb::numel(input), kThreads) <= INT_MAX,
         "NHWC group norm geometry exceeds kernel index range");
     for (const auto& parameter : {weight, bias})
         TORCH_CHECK(!parameter.defined() || (parameter.device() == input.device() &&
             parameter.scalar_type() == input.scalar_type() && parameter.numel() == c &&
             parameter.is_contiguous()), "invalid NHWC group norm affine parameter");
-    const auto dims = scratch_dims(input, groups);
     auto partial = fb::empty({dims.n, groups, dims.tiles, 3}, input.options().dtype(at::kFloat));
     auto statistics = fb::empty({dims.n, groups, 2}, input.options().dtype(at::kFloat));
     auto output = at::empty_like(input, input.options(), at::MemoryFormat::ChannelsLast);
     if (statistics_out) *statistics_out = statistics;
     if (input.is_meta()) return output;
+    const auto tiles = dims.tiles.value();   // (a real input: a constant, no guard)
     c10::cuda::CUDAGuard guard(input.device());
     // The fast divider's documented dividend bound is INT_MAX, not UINT_MAX.
     // Larger tensors keep exact 64-bit indexing rather than truncate coordinates.
-    const bool narrow = input.numel() <= INT_MAX;
+    const bool narrow = fb::launch_numel(input) <= INT_MAX;
     if (input.scalar_type() == at::kHalf) {
         if (narrow) launch<__half,unsigned>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu,form);
         else launch<__half,int64_t>(input,weight,bias,partial,statistics,output,groups,tiles,eps,silu,form);

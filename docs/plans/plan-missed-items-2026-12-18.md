@@ -92,9 +92,28 @@ shit if burrow B could have taken the work."
 - Duplication search for this item therefore covers every `await_ready` caller and every reader of a
   burrow's model list in the bot, as well as the LoRA ones.
 
+### Every component, one system (owner 2026-12-18)
+"We should really unify all of these to the same load-hash-check system, and the bot should never queue
+work to a burrow that doesn't have ALL components ready."
+- ONE registry path for every file a job can use: found, hashed, header read, classified, then ready. Models,
+  LoRAs, VAEs, upscalers, embeddings, and each family's own parts (text encoders, video VAEs, audio parts,
+  taggers, background removers) all go through it; none keeps a readiness rule of its own. Duplication
+  search: every place a file is discovered, hashed or checked for presence today (to be listed here file by
+  file before the design of this part is written).
+- A burrow advertises a thing only when it and everything it needs are ready. Proposed split of who checks what:
+  - the BURROW knows what a model needs that a request does not name (its family's text encoder, VAE and
+    other fixed parts): a model is advertised ready only when all of those are ready too, and a capability
+    (a family, hires, video) only when its fixed parts are;
+  - the BOT checks everything the request names (model, each LoRA, VAE override, upscaler, each embedding)
+    against one burrow's ready sets, and only a burrow that has ALL of them is a candidate. No burrow with
+    all of them: the request is refused as naming something unknown, as above.
+- Intake on the burrow applies the same test to the whole job and rejects at once when any part is not ready.
+- Relation to list item 1 (the unified loader): that item is how a ready file is LOADED; this one is how a
+  file BECOMES ready and is advertised. They share the registry's identity of a file (its content hash), and
+  are designed together so there is one identity and one state per file.
+
 ### Open with the owner
-- The other files a job can name (VAE overrides, upscalers, embeddings, and each family's own components:
-  text encoders, video VAEs): the same rule for all of them, or models and LoRAs only?
+- The split above (burrow answers for a model's fixed parts, bot for what the request names): agreed?
 
 ## Items still to discuss
 Every other item of the source list, in the owner's order.

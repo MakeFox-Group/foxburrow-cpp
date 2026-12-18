@@ -624,10 +624,10 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 - 3.1-3.4: DESIGNED 12-18, rolled in below ("DESIGN 3.1-3.4: readiness (one ready path, one advertised list, no waits, one availability function, test/prod isolation)").
 - 2.2 (with the 12-18 upscale discard): DESIGNED 12-18, rolled in below ("DESIGN 2.2: the template discards (a and b already fixed; c: layout facts rule S9, uniform RRDB tiling, R3 divisibility)").
 - 5.5: DESIGNED 12-18, rolled in below ("DESIGN 5.5: late claim reply (cancel by attempt, engine fence, claim deadline, reconcile by attempt)").
-- 5.6: running, `design-nuget-2026-12-18.md`.
+- 5.6: DESIGNED 12-18, rolled in below ("DESIGN 5.6: NuGet and the .NET runtime (advisories, .NET 10, ImageSharp licence, unused references)").
 - 8.4: running, `design-engine-log-rotation-2026-12-18.md`.
 - 9.1: running, `design-unified-loader-2026-12-18.md`.
-- Queued: 9.2. (5.3 needed no design: owner 12-18.)
+- 9.2: running, `design-typed-values-2026-12-18.md`. (5.3 needed no design: owner 12-18.)
 
 ### No work (decided)
 - MOSS sampler menu (F.41); the Animate button on small pictures (F.43); repeat "Yes" on an old Animate
@@ -681,6 +681,18 @@ Each is answered with a recommendation where there is one; none holds any work t
     takes a burrow down (the bot cancels that one attempt and sends the job elsewhere; the session stays up).
     A burrow still running a job the bot had given up on is asked to deliver it (when the job is still
     waiting) or told to stop it. It needs 3.4's session namespace, so it ships with or after the readiness build.
+18. NuGet (design 5.6): apply for the free Six Labors Community licence key for assembly `makefoxsrv`?
+    ImageSharp 3.2.1 fixes six advisories (three reachable from user uploads, one a heap out-of-bounds write
+    in the TIFF decoder) but will not build in Release without a key; the key is free for non-profits.
+    Recommended: yes. If not: stop decoding TIFF everywhere, which leaves one advisory open.
+19. NuGet: move the bot to .NET 10 (LTS to 2028-11-14)? .NET 9 left support on 2026-11-10 and the runtime in
+    use has at least 10 advisories that will not be fixed. It needs the dotnet-10 packages on glucose and on
+    carbohydrate BEFORE the change reaches master, or prod's pull will not build. Recommended: yes.
+20. NuGet: PDFsharp stays on 6.2.4, the last MIT release (6.5 is AGPL or paid). Recommended: stay.
+21. NuGet: the deprecated PayPalCheckoutSdk is kept (replacing it rewrites the PayPal flows). Recommended:
+    keep for now; its own item if PayPal announces an end date.
+22. NuGet: the admin GUI moves to .NET 10 and Websocket.Client 5.5.1, which only the owner can build and
+    check, on Windows. Recommended: after the bot's move.
 (Further questions are added here as each remaining design comes in.)
 
 ## Glucose config overrides (owner 12-18: "If glucose has weird stuff in its config, like overrides for budgets and such, remove them")
@@ -5915,3 +5927,469 @@ cancel only where proven. Behaviour the owner will notice:
   burrow then answers nothing for another wait window.
 - A burrow that is still running a job the bot had given up on is either asked to deliver it (when no other
   burrow has the job), or told to stop it (when another burrow does).
+
+## DESIGN 5.6: NuGet and the .NET runtime (advisories, .NET 10, ImageSharp licence, unused references)
+
+### Design: NuGet packages and the .NET runtime (action plan item 5.6), 2026-12-18
+
+This design includes searching every bit of code for duplication and correcting it.
+
+#### Summary
+
+The bot (`~/dev/bot`, makefoxsrv, `net9.0`) has nine NuGet advisories open on direct packages: ImageSharp 3.1.12
+(4 high, 2 moderate), System.Text.Json 10.0.0 (2 high) and MySqlConnector 2.5.0 (1 moderate). It also has two on a
+transitive package, System.Security.Cryptography.Pkcs 8.0.1 (1 high, 1 moderate). The larger exposure is one no
+package scan shows. **.NET 9 went out of support on 2026-11-10.** Glucose runs runtime 9.0.18, which has at least
+10 published runtime/ASP.NET Core advisories against it (Aug-Nov 2026). The December 2026 Kestrel and runtime fixes
+(10.0.16) will never be made for 9. The best version of "update where safe" is therefore:
+(1) security-patch releases inside each current major, now, on net9.0;
+(2) move makefoxsrv to **net10.0 (LTS, supported to 2028-11-14)**, with the small, named fixes this needs: one renamed
+local, an explicit SIGTERM handler, and direct references the framework now supplies taken out;
+(3) the remaining safe majors (MySqlConnector 3, Stripe.net 53, Tiktoken 3, AsyncKeyedLock 8);
+(4) remove the eight package references nothing uses.
+Two packages are held for licence reasons, not for code: PDFsharp 6.5 (AGPL) and ImageSharp 4 (needs the Drawing 3
+rewrite). ImageSharp 3.2.1 needs a free Six Labors community key, which only the owner can apply for (Owner decisions).
+
+#### What the code does today (read 2026-12-18)
+
+Projects in the bot repo (every `*.csproj`):
+
+| Project | TFM | PackageReferences |
+|---|---|---|
+| `src/makefoxsrv/makefoxsrv.csproj` | net9.0, `FrameworkReference Microsoft.AspNetCore.App` | 30 (table below) |
+| `src/wtelegramclient-multipath/src/WTelegramClient.csproj` (fork) | net8.0 | none |
+| `src/wtelegramclient-multipath/generator/MTProtoGenerator.csproj` (fork) | netstandard2.0 | CodeAnalysis.Analyzers 3.3.4, CodeAnalysis.CSharp 4.4.0, System.Collections.Immutable 6.0.0 |
+| `src/admingui/admingui.csproj` (owner's Windows GUI) | net8.0-windows | Websocket.Client 5.1.2 |
+| `tools/prompt-rules-check/PromptRulesCheck.csproj` | net9.0 | none |
+| `tools/lora-enrichment-check/DeadlineCheck.csproj` | net9.0 | none |
+
+- `makefoxsrv.csproj:12-13`: `TreatWarningsAsErrors` with `WarningsNotAsErrors NU1902;NU1903`. Its comment records the
+  owner's 2026-10-09 decision to stay on ImageSharp 3.1.12 because "its only fixed release (4.1.2 and later) checks
+  for a Six Labors licence at build time". That fact is now out of date: 3.2.0 (2026-10-09) also fixes all six
+  advisories, and it enforces the licence too (see Research).
+- Test-bot build: `cd ~/dev/bot/src/makefoxsrv && dotnet build -c Release -r linux-x64 --no-self-contained`. The test
+  bot runs `src/makefoxsrv/bin/Release/net9.0/linux-x64/makefoxsrv` (memory test-bot-restart-on-every-change). The
+  csproj also has `PublishSingleFile` + `SelfContained` with `PublishDir ../../bin`. `~/dev/bot/bin/makefoxsrv` is a
+  May 2026 single-file publish that bundles runtime 9.0.15.
+- Prod bot: carbohydrate, `~/bot`. The owner pulls, builds and restarts it (prod-bot-never-touch). Its SDK/runtime
+  and whether it runs `dotnet build` or the single-file publish cannot be read from here: my brief forbids ssh. Step
+  0 of the plan reads them.
+- Glucose (`dotnet --list-sdks/--list-runtimes`, `rpm -qa`): SDK 9.0.119 and 10.0.110; runtimes NETCore/AspNetCore
+  9.0.18 and 10.0.10 (Fedora 44 RPMs). No `global.json`, so SDK 10.0.110 builds today, with the net9.0 targeting
+  pack. `dnf list --available`: Fedora `updates` offers dotnet-runtime-9.0 9.0.23 (the last 9 release),
+  dotnet-runtime-10.0 10.0.15 and dotnet-sdk-10.0 10.0.115. Bodhi shows Fedora ships each monthly patch about 1 week
+  after Microsoft and marks it stable about 9 days later. 10.0.16 (Microsoft, 2026-12-08) is not yet submitted for
+  F44.
+
+##### Every package: current, latest, advisory, verdict
+
+Source: `dotnet list ... package --no-restore --outdated / --highest-minor / --highest-patch / --vulnerable
+--include-transitive / --deprecated` (run 2026-12-18, saved in the scratchpad `nuget/`), the nuget.org registration
+API (dependency groups per TFM), and `gh api /advisories/<id>` for every advisory.
+
+| Package | Now | Latest (same major) | Latest | Advisory on current | Used at | Verdict |
+|---|---|---|---|---|---|---|
+| SixLabors.ImageSharp | 3.1.12 | 3.2.1 | 4.1.4 | 6, see below; all fixed in 3.2.0 | 19 files; untrusted decode at `FoxImage.cs:1091-1096` (NormalizeIngestImage: every non-PNG/JPEG upload, TIFF included, is decoded), `FoxImage.cs:359,370,402,500,1020,1417,1668,1682`, `FoxSendQueue.cs:922`, `FoxBurrowWorker.cs:1940-1951,6145,6184`, `FoxLoraUploads.cs:856-860`, `FoxLoraTraining.cs:1242`, `CivitAI/FoxCivitai.cs:1744`, `web/FoxWebLoras.cs:1343`, `web/FoxWebChatMediaModule.cs:319`, `FoxWatermark.cs:130` | **3.2.1 with a community licence key** (batch B). Hold 4.x: Drawing 3 replaced the extension-method drawing API with `DrawingCanvas` (a rewrite of `FoxWatermark.cs`, `FoxStickerify.cs`, `FoxGenerate.cs` drawing) |
+| SixLabors.ImageSharp.Drawing | 2.1.7 | 2.2.0 | 3.1.3 | none | `FoxWatermark.cs:6,113`, `FoxStickerify.cs:8,378-382,495`, `FoxGenerate.cs:21` | 2.2.0 with ImageSharp (it requires ImageSharp >= 3.2.0, Fonts 2.2.0) |
+| SixLabors.Fonts | 2.1.3 | 2.2.0 | 3.2.1 | none | only `using SixLabors.Fonts.Tables.AdvancedTypographic;` `FoxContentFilter.cs:21`, no type from it found | delete the using and the direct reference (Drawing 2.2.0 brings Fonts 2.2.0). If the compile shows the using was needed, keep a direct 2.2.0 |
+| System.Text.Json | 10.0.0 | 10.0.16 | 11.0.1 | GHSA-jhxf-6qff-p2jg (CVE-2026-128145, high, JSON/CBOR validation CPU DoS), GHSA-mr7c-36pq-2g89 (CVE-2026-136570, high, unbounded property-name cache memory DoS); both fixed 10.0.16 | 61 files | 10.0.16 now (batch A). On net10.0 the reference is removed (framework supplies it; NU1510) |
+| MySqlConnector | 2.5.0 | 2.6.2 | 3.0.0 | GHSA-473q-m89c-ghf8 (moderate; password to a MITM only with `SslMode=VerifyCA/VerifyFull` and no `SslCa`), fixed 2.6.1 | 97 files; connection string `FoxMain.cs:246-258` sets no SslMode (default Preferred), so **not exposed** | 2.6.2 now (batch A); 3.0.0 in batch D |
+| Microsoft.Extensions.Caching.Memory | 10.0.0 | 10.0.16 | 11.0.1 | none | `OpenAI/FoxEmbedding.cs:1,23` | 10.0.16 (A); removed on net10 (in Microsoft.AspNetCore.App) |
+| Microsoft.Extensions.DependencyInjection | 10.0.0 | 10.0.16 | 11.0.1 | none | `FoxMain.cs:16`, `web/FoxWeb.cs:19` | same |
+| Microsoft.Extensions.Configuration | 10.0.0 | 10.0.16 | 11.0.1 | none | none (the only `ConfigurationBuilder` is Config.Net's, `FoxMain.cs:242`) | **remove** (C) |
+| Microsoft.Extensions.Configuration.Binder | 10.0.0 | 10.0.16 | 11.0.1 | none | none | **remove** (C) |
+| Microsoft.Extensions.Diagnostics | 10.0.0 | 10.0.16 | 11.0.1 | none | none | **remove** (C) |
+| Microsoft.Extensions.Http | 10.0.0 | 10.0.16 | 11.0.1 | none | none (no IHttpClientFactory / AddHttpClient) | **remove** (C) |
+| System.Configuration.ConfigurationManager | 10.0.0 | 10.0.16 | 11.0.1 | none | none in our code; lifts Config.Net 5.2.1's (>=8.0.1) and Stripe's dependency | 10.0.16, kept as the lift (not in either shared framework, so no NU1510) |
+| System.Diagnostics.PerformanceCounter | 10.0.0 | 10.0.16 | 11.0.1 | none | none (Windows-only API; added 2024-07-20 for /info, use since removed) | **remove** (C) |
+| System.Drawing.Common | 10.0.0 | 10.0.16 | 11.0.1 | none | dead `using System.Drawing;` `FoxGenerate.cs:11`, `FoxGroupAdmin.cs:11`, `using System.Drawing.Imaging;` `FoxSendQueue.cs:19`. No System.Drawing type used; it throws PlatformNotSupportedException on Linux since .NET 7 anyway | **remove** package and the 3 usings (C) |
+| System.Numerics.Tensors | 10.0.0 | 10.0.16 | 11.0.1 | none | none (commit 342abecc "Uhhh... I don't remember") | **remove** (C) |
+| System.Security.Permissions | 10.0.0 | 10.0.16 | 11.0.1 | none | none (CAS stubs) | **remove** (C) |
+| System.Windows.Extensions | 10.0.0 | 10.0.16 | 11.0.1 | none | none (Windows-only) | **remove** (C) |
+| Newtonsoft.Json.Schema | 4.0.1 | 4.0.2 | 4.0.2 | none | none; and it is **AGPL-3.0** or commercial (LICENSE.md in the nupkg) | **remove** (C) |
+| Newtonsoft.Json | 13.0.4 | 13.0.4 | 13.0.4 | none | 25 files | current |
+| Castle.Core | 5.2.1 | 5.2.1 | 5.2.1 | none | dead `using Castle.Core.Smtp;` `FoxMain.cs:24`; Config.Net needs it (>=5.1.1) | delete the using; keep 5.2.1 as the lift, with a comment |
+| Config.Net | 5.2.1 | 5.2.1 | 5.2.1 (5.3.0-pre only) | none | `FoxMain.cs:13,242` | current |
+| AsyncKeyedLock | 7.1.8 | - | 8.1.7 | none listed; 8.1.1 fixes a rare pooling race "under extreme load", 8.1.4 a pooled-releaser comparer bug | 11 lockers, all `new AsyncKeyedLocker<T>()` + `LockAsync(key[, ct])` (`FoxTokens.cs:124`, `FoxLoraUploads.cs:22-23`, `FoxLoraTraining.cs:62,64`, `FoxUser.cs:69,275,1049`, `FoxCache.cs:237`, `FoxQueue.cs:793`, `LLM/FoxLLMUserSettings.cs:304`, `LLM/FoxLLMRound.cs:123`) | 8.1.7 (D). 8.0 dropped only the non-generic constructors and sealed the classes; `AsyncKeyedLocker<TKey>()` is still there (source read) |
+| OpenCvSharp4 + official.runtime.linux-x64 | 4.13.0.20260627 | 4.14.0.20261127 | 4.14 (5.x is OpenCV 5, separate line) | none | `FoxVideoTagger.cs:1,150,199,204` (VideoCapture, Cv2.Resize, Cv2.ImEncode) | 4.14.0.20261127 (A), the two together |
+| PDFsharp | 6.2.1 | 6.2.4 (last MIT) | 6.5.1 | none on itself; it pulls Pkcs 8.0.1 | `payments/FoxDonationReceiptPdf.cs:8-11,245-354` | **6.2.4** (A). Hold 6.5.x: from 6.5.0 code must call `PdfSharpLicense.SetAgplLicense()` (AGPL) or load a commercial key |
+| SmartFormat | 3.6.1 | 3.7.0 | 3.7.0 | none | `FoxLocalization.cs:18,299,315`; dead `using SmartFormat.Core.Extensions;` `FoxCommands.cs:7` | 3.7.0 (A). Only behaviour change: plural category from \|n\| (affects negative counts only) |
+| SSH.NET | 2026.0.0 | 2026.0.1 | 2026.0.1 | 2026.0.1 hardens ScpClient (GHSA-h4g8-5qcx-7ccw, not yet in the global DB). We use only SshClient/SftpClient (`FoxLoraServer.cs:117-363`) | 2026.0.1 (A); "Breaking changes: None known" |
+| Stripe.net | 47.2.0 | 47.4.0 | 53.3.0 | none | `payments/FoxStripe.cs:44-118`, `payments/FoxDonations.cs:597-612`, `payments/FoxPayments.cs:47,57`, `FoxMain.cs:433`; dead `using Stripe.FinancialConnections/Forwarding` in 6 files | 53.3.0 (D, own sub-batch) |
+| Tiktoken | 2.2.0 | - | 3.1.5 | none | `LLM/BurrowLlm.cs:132,436,455`, `LLM/FoxLLMConversation.cs` (ModelToEncoder.For / CountTokens, 30 sites), `LLM/Models.cs:323-324`, `using Tiktoken.Core` `FoxCallbackHandler.cs:8` | 3.1.5 (D). v3 is a performance release; `ModelToEncoder.For`, `Encoder.CountTokens` and the `Tiktoken.Core` namespace are unchanged (README + 3.1.5 nupkg read) |
+| PayPalCheckoutSdk | 1.0.4 | 1.0.4 | deprecated ("Legacy", alternative PayPalServerSDK) | none | 7 files (`payments/FoxPayPal.cs`, `FoxDonations.cs:640+`, ...) | **hold**: the replacement SDK has a different API, so moving means rewriting every PayPal call. No advisory |
+| Websocket.Client (admingui) | 5.1.2 | 5.5.1 | 5.5.1 | none | `admingui/WebSocketManager.cs:6-34` | 5.5.1 + retarget net10.0-windows (batch F). Built and tested on the owner's Windows machine only |
+| Fork generator: CodeAnalysis.* 3.3.4/4.4.0, Immutable 6.0.0 | | | 5.13.0 / 11.0.1 | none | Roslyn generator | **unchanged**: upstream wiz0u master pins exactly these (read via gh). The fork follows upstream (fork-acts-like-upstream, wtelegramclient-fork-upstream-sync) |
+
+Transitive packages with advisories:
+
+| Transitive | Pulled by | Advisory | Lift |
+|---|---|---|---|
+| System.Security.Cryptography.Pkcs 8.0.1 | PDFsharp 6.2.1/6.2.4 (`>= 8.0.1`) | GHSA-846f-f764-76mx (CVE-2026-84008, high, `SignedCms.CheckSignature` quadratic CPU), GHSA-2fmv-rv2c-59x7 (moderate, Windows-only `EnvelopedCms.Decode`); fixed 8.0.2 / 9.0.21 / 10.0.13 | Not exploitable here: we never parse CMS (the receipt PDF is unsigned). At run time the framework's copy is used: Microsoft.AspNetCore.App ships `System.Security.Cryptography.Pkcs.dll`, read in `/usr/lib64/dotnet/shared/Microsoft.AspNetCore.App/9.0.18/`, and its version beats the package's. But 9.0.18's own copy is in the vulnerable range (fixed 9.0.21), which is another reason for .NET 10. **On net9.0 (batch A):** a direct `System.Security.Cryptography.Pkcs` 10.0.16, a lift with a comment. **On net10.0 (batch C):** NuGet pruning removes the transitive package (SDK 10 prunes packages the shared frameworks supply), and the direct lift is deleted with the other framework-supplied references |
+
+Advisories on ImageSharp 3.1.12 (all `>= 2.x/3.0, < 3.2.0`, patched 3.2.0; 4.x patched 4.1.1/4.1.2):
+GHSA-v76p-62qx-wwq2 (CVE-2026-106118, high, tiled fax TIFF **heap out-of-bounds write** on decode),
+GHSA-j3p4-wp97-rph4 (high, HistogramEqualization; we never call it), GHSA-j9gm-c75j-xc9q and GHSA-jjfr-hcj7-qf5w
+(high, TIFF T4/T6 *encoder*; we never encode TIFF), GHSA-gwg2-r3hj-4w44 (moderate, ICC CLUT allocation ~115 MB from
+200 bytes on decode), GHSA-wmxv-xphr-5c9g (moderate, BigTIFF IFD loop pins a thread). Three are reachable from
+user uploads today: v76p, gwg2 and wmxv. `FoxImage.NormalizeIngestImage` decodes every non-PNG/JPEG upload with the
+default configuration, which includes TIFF. 3.2.1 (2026-11-24) adds four more fixes under advisories still embargoed
+(GHSA-728h-j83x-rx28 BMP colour table, GHSA-hh64-22wf-5398, GHSA-29m3-m8cq-vcwf, GHSA-44ch-5xxf-8g8f), so 3.2.1,
+not 3.2.0.
+
+#### Owner rulings that bind this item
+
+- Plan line 287 (owner 12-18): "NuGet packages: UPDATE all where safe without major code rewrites; minor fixes for
+  new versions are fine. ... for every package, the newest release that clears its advisories within what the code
+  can take (a patched release of the current major first; a major step only where its changes are minor for us),
+  build with warnings as errors, test on the test bot. Research each package's release notes first."
+- warnings-are-errors-explicit-nullability (10-09): every warning is an error; no `NoWarn`, no pragma, no `!`.
+  So NU1510 on net10 must be answered by removing the reference, never by suppressing it. The existing
+  `WarningsNotAsErrors NU1902;NU1903` is deleted once no advisory remains, so that a new advisory stops the build.
+- no-vendoring-libraries: no library source copied in. Licence workarounds by forking ImageSharp 3.1.x are out.
+- fork-acts-like-upstream / wtelegramclient-fork-upstream-sync: the fork's own dependencies change only when
+  upstream's do. Upstream's generator pins are identical to ours, so the fork is unchanged.
+- prod-bot-never-touch / prod-pulls-latest-master / restart-go-must-be-unmissable: the owner deploys master. Any
+  change that needs a new SDK/runtime on carbohydrate must be on master only after the owner has installed it.
+- 10-09 decision recorded in `makefoxsrv.csproj:9-11` (stay on 3.1.12 pending the licence). The 12-18 ruling
+  supersedes it in direction ("update where safe"), but the licence key itself is the owner's to obtain.
+- test-bot-restart-on-every-change: the exact test-bot build command; restart without asking.
+- remove-unused-functions / the brief's "unused code is removed": unused package references and dead usings go.
+
+#### Research (sources)
+
+- .NET support policy, https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core : .NET 9 and 8 end of
+  support 2026-11-10 (last 9.0.23); .NET 10 LTS and .NET 11 STS both supported to 2028-11-14; latest 10.0.16 and
+  11.0.1 (2026-12-08).
+- GitHub Advisory DB (`gh api /advisories?ecosystem=nuget&affects=...`): runtime advisories against 9.0.18 fixed in
+  9.0.19-9.0.23 (GHSA-9mr8-pwpw-3j2w, GHSA-m93f-wj8c-rp8p, GHSA-w6wh-p4g7-mpj2, GHSA-2j93-m82w-73j2,
+  GHSA-wxxw-5cvc-53j7, GHSA-3rxq-g8rj-r2cf, GHSA-87vj-4hqv-22p9, GHSA-mc4q-93x5-f6hj, GHSA-p3jp-9v83-76w9 Brotli
+  OOB write, GHSA-3g4v-f5gv-c7xf; ASP.NET Core GHSA-wr8v-9x5q-ggcm, GHSA-67wp-ghc2-fw2g EoP, GHSA-x33c-w48q-qrgc).
+  December 2026 ASP.NET Core / runtime advisories fixed only in 10.0.16/11.0.1 (GHSA-fq9x-gv3c-8fxr,
+  GHSA-c35g-x539-955v, GHSA-rqwp-67g9-2w53, GHSA-h75v-rcgg-854x EoP, GHSA-qq45-j3hf-6c4j, GHSA-v6gj-8rrw-2vg5, ...).
+  None of these will be fixed for .NET 9. The per-package advisories in the tables come from the same API.
+- NuGet pruning, https://learn.microsoft.com/en-us/nuget/consume-packages/package-references-in-project-files#prunepackagereference :
+  on by default for net10.0 with SDK 10; covers direct framework references (Microsoft.AspNetCore.App); direct
+  references the framework supplies get NU1510; pruning also removes false NuGetAudit hits.
+- .NET 10 breaking changes, https://learn.microsoft.com/en-us/dotnet/core/compatibility/10 . The items that apply here:
+  "runtime no longer provides default termination signal handlers"
+  (https://learn.microsoft.com/en-us/dotnet/core/compatibility/core-libraries/10.0/sigterm-signal-handler : on
+  SIGTERM, ProcessExit is no longer raised; replicate it with `PosixSignalRegistration.Create(SIGTERM,
+  _ => Environment.Exit(0))`); "single-file apps no longer look for native libraries in executable directory"
+  (https://learn.microsoft.com/en-us/dotnet/core/compatibility/interop/10.0/native-library-search : default
+  DllImport search still includes the app directory, so OpenCvSharp's default P/Invoke is unaffected); "System.Text.
+  Json checks for property name conflicts" (only `$type/$id/$ref` with polymorphism or reference preservation; we
+  use neither, grep: no `JsonPolymorphic`, `JsonDerivedType`, `ReferenceHandler.Preserve`); NU1510.
+- ASP.NET Core 10 breaking changes, https://learn.microsoft.com/en-us/aspnet/core/breaking-changes/10/overview :
+  cookie redirects, WithOpenApi, IExceptionHandler, IActionContextAccessor, IPNetwork/KnownNetworks, WebHostBuilder.
+  None used (`web/FoxWeb.cs:129-149` uses `WebApplication.CreateEmptyBuilder` + `UseKestrelCore`).
+- C# 14 compiler breaking changes,
+  https://learn.microsoft.com/en-us/dotnet/csharp/whats-new/breaking-changes/compiler%20breaking%20changes%20-%20dotnet%2010 :
+  `field` is a keyword inside property accessors (a local named `field` there is error CS9272). Array `.Reverse()`
+  is unaffected on net10.0, which added `Enumerable.Reverse(this T[])` (our two array uses are `web/FoxWeb.cs:1711,
+  1740`). `extension`, `scoped` and `partial` break only as type names or lambda parameters; ours are locals.
+- ImageSharp releases (gh api repos/SixLabors/ImageSharp/releases): v3.2.0 "Backport v3 security fixes and license
+  enforcement" (PR 3208); v3.2.1 more fixes. Fonts 2.2.0 and Drawing 2.2.0 "with license enforcement".
+- The 3.2.1 nupkg itself (downloaded to the scratchpad, read): `build/SixLabors.ImageSharp.targets` runs
+  `ValidateLicenseTask` before CoreCompile, takes `$(SixLaborsLicenseKey)`, `$(SixLaborsLicenseFile)` or a
+  `**/sixlabors.lic`, fails Release builds without one (Debug continues). Licence: Six Labors Split License 1.0,
+  Apache-2.0 for non-profits / registered charities and companies under USD 1M revenue. Fonts and Drawing use the
+  same task and public key, so one key covers all three.
+- https://sixlabors.com/pricing/ and https://licensing.sixlabors.com/ : the Community licence is free, by
+  application, for non-profits and companies under USD 1M. Keys are scoped to exact `AssemblyName`s (here
+  `makefoxsrv`), an assembly-scoped key may be committed, renewal is possible in the last 90 days, and an expired key
+  stops builds, not running binaries. The bot is run by a registered US non-profit
+  (`payments/FoxDonationReceiptPdf.cs:269-271,320`), so it qualifies.
+- PDFsharp history, https://docs.pdfsharp.net/General/History.html : 6.2.4 swaps Logging for Logging.Abstractions; 6.5.0
+  breaking: "your code must select the type of license", AGPL via `SetAgplLicense()` or a commercial key. The 6.5.1
+  nuspec adds a dependency on `empira.License`.
+- MySqlConnector version history, https://mysqlconnector.net/overview/version-history/ : 2.6.0 behaviour changes
+  (EnableResultSetHeaderEvent opt-in, DI APIs moved, negative DATETIME ticks rejected, BINARY no longer read as Guid,
+  stricter parameter validation); 2.6.1 the advisory fix; 2.6.2 adds an option. 3.0.0: net9 target dropped (uses the
+  net8.0 build), experimental OTel conventions removed, VARBINARY(16) no longer Guid with Binary16, ChangeDatabase/USE
+  reselect, TransactionScope XA defaults SERIALIZABLE, schema `tables` long to ulong.
+- Stripe.net CHANGELOG (raw from github, read for 48.0.0-53.3.0): all ⚠️ removals; none touches the members we use
+  (see batch D). 51.0.0 switched internal JSON to System.Text.Json. 53.0.0 dropped .NET 6. API pin moves 2024-12
+  acacia → 2026-12-16.endive.
+- AsyncKeyedLock releases and `AsyncKeyedLocker`1.cs` on master (constructors listed); SmartFormat v3.7.0 / v3.6.2
+  release notes; SSH.NET 2026.0.1 release ("Breaking changes: None known"); OpenCvSharp 4.14.0.20261127 release
+  notes (no API removals); Tiktoken v3.0.0 notes and README.
+- Fedora Bodhi JSON API (`/updates/?packages=dotnet10.0&releases=F44`): 10.0.115 stable 2026-11-26, cadence ~1 week
+  to submit, ~9 days to stable.
+
+#### The duplication search
+
+Searched both repositories for every mechanism this item touches:
+
+- Version declarations: each csproj declares its own versions; there is no `Directory.Packages.props` or
+  `Directory.Build.props`. Only makefoxsrv carries real dependencies; the fork must stay upstream-shaped and the
+  admingui is a separate Windows app. Central Package Management would therefore manage one project, so it buys
+  nothing and it is not added.
+- The Microsoft.* 10.0.x family is repeated as 14 lines that must move in lockstep. The design removes 8 of them as
+  unused and, on net10, removes the 6 the framework supplies. One lockstep line remains:
+  System.Configuration.ConfigurationManager, plus the Pkcs lift on net9 only.
+- Duplicate capability: three JSON stacks (System.Text.Json in 61 files, Newtonsoft.Json in 25 files, and
+  Newtonsoft.Json.Schema with no users). The unused one is removed. Merging Newtonsoft into STJ is a rewrite, not a
+  package update: out of scope, listed for the owner. Two imaging stacks: ImageSharp (used) and
+  System.Drawing.Common (unused and inoperative on Linux); the latter is removed.
+- Dead `using` directives that keep packages looking used: `FoxMain.cs:24` (Castle.Core.Smtp), `FoxGenerate.cs:11`,
+  `FoxGroupAdmin.cs:11`, `FoxSendQueue.cs:19` (System.Drawing*), `FoxContentFilter.cs:21` (SixLabors.Fonts),
+  `FoxCommands.cs:7` (SmartFormat.Core.Extensions), and `using Stripe.FinancialConnections;` / `Stripe.Forwarding` in
+  `FoxGroupAdmin.cs:21`, `FoxCommands.cs:9`, `payments/FoxStripe.cs:16,22`, `web/FoxWebPayments.cs:17`,
+  `payments/FoxPayPal.cs:16`. Each is deleted. The compiler proves each deletion: a needed using fails the build.
+- Shutdown handling: one `ProcessExit` handler in `FoxMain.cs:501-514` and one in `FoxLog.cs:410`. The SIGTERM
+  registration added for .NET 10 calls `Environment.Exit(0)`, which raises the existing ProcessExit handlers. It
+  reuses them instead of adding a second shutdown path.
+
+#### Alternatives considered
+
+1. **Stay on net9.0 and only bump packages.** This clears every NuGet warning, but leaves an unsupported runtime
+   with known, never-to-be-fixed Kestrel and runtime CVEs on an internet-facing web server (behind Cloudflare and
+   nginx, still reachable). It fails "where safe". Lost.
+2. **net11.0 (STS).** Same end date as 10 (2028-11-14), but 11.0.0 is a month old, Fedora 44 does not package it,
+   and the owner's fleet rule is to pick toolchains the whole fleet has. Lost to 10 LTS.
+3. **ImageSharp 4.1.4.** Clears everything, but needs the licence key too, and Drawing 3's canvas API rewrites every
+   draw call. Lost to 3.2.1 (same fixes in-major).
+4. **Stay on ImageSharp 3.1.12 and block TIFF.** Pass a `DecoderOptions.Configuration` without the TIFF format
+   everywhere we decode. This removes the three reachable advisories without a key. Rejected as the design: it is a
+   workaround, it leaves the moderate ICC one (any format carries ICC), it keeps the advisory warnings, and it means
+   touching ~20 decode sites. It is the recorded fallback only if the owner declines the free key (Owner decisions).
+5. **PDFsharp 6.5.x with `SetAgplLicense()`.** AGPL obliges a network service to offer its source to users. That is
+   a product/licence decision for the owner, and nothing in 6.5 fixes anything we need. Lost to 6.2.4 (MIT).
+6. **Self-contained publish pinned to runtime pack 10.0.16** (`RuntimeFrameworkVersion`), to get the December fixes
+   before Fedora ships them. This changes how the test bot and possibly prod are built and run. Fedora's 10.0.16
+   will land within about two weeks by its cadence. Lost; the gap is stated under Risks.
+
+#### The design
+
+##### Batch A: security and in-major updates on net9.0 (no code change)
+
+`src/makefoxsrv/makefoxsrv.csproj` ItemGroup becomes:
+- `Microsoft.Extensions.Caching.Memory`, `Microsoft.Extensions.DependencyInjection`,
+  `System.Configuration.ConfigurationManager`, `System.Text.Json`: `10.0.16`.
+- `MySqlConnector` `2.6.2`; `OpenCvSharp4` and `OpenCvSharp4.official.runtime.linux-x64` `4.14.0.20261127`;
+  `PDFsharp` `6.2.4`; `SmartFormat` `3.7.0`; `SSH.NET` `2026.0.1`; `Stripe.net` `47.4.0` (in-major; batch D takes it
+  to 53); `Newtonsoft.Json.Schema` is not bumped (removed in C).
+- Add `<PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.16" />` with the comment "lifts
+  PDFsharp 6.2.x's 8.0.1 (GHSA-846f-f764-76mx); removed when the project targets net10.0, where the framework
+  supplies it".
+- The other Microsoft.* 10.0.0 lines that C removes are left alone in A, so each batch stays independent.
+
+MySqlConnector 2.6.0's behaviour changes against our code: no `GuidFormat`, BINARY(16) or Binary16 is used (Guids
+are CHAR(36): `pay_donations.uuid`, `lora_upload_batches.id`, `llm_rounds.round_uuid` and others, read from the
+test DB's information_schema; CHAR(36) → Guid is unchanged); no ResultSetHeader event; no `AddMySqlDataSource`.
+"Stricter parameter validation" is runtime-only, so the batch-A test exercises the main write paths.
+
+After A, ImageSharp is the only advisory left. `WarningsNotAsErrors` stays until batch B.
+
+##### Batch B: ImageSharp 3.2.1 (needs the owner's community key)
+
+- `SixLabors.ImageSharp` `3.2.1`, `SixLabors.ImageSharp.Drawing` `2.2.0`. Delete the `SixLabors.Fonts` reference and
+  `FoxContentFilter.cs:21`'s using. If that using turns out to be needed, keep `SixLabors.Fonts` `2.2.0`.
+- Licence key: the key text goes in `src/makefoxsrv/sixlabors.lic` (assembly-scoped to `makefoxsrv`, committed;
+  Six Labors states such a key may be committed). The targets file searches `**/sixlabors.lic` from the project
+  directory. Exactly one such file must exist ("Multiple license files" is an error), so no other copy is made.
+  The `tools/burrow-integration` and `tools/crypto-integration` harness builds compile the same project (same
+  AssemblyName), so the same file covers them.
+- Delete `WarningsNotAsErrors` and its comment from `makefoxsrv.csproj:9-13`; keep `TreatWarningsAsErrors`.
+  From here a new advisory stops the build. That is the owner's warnings-are-errors rule applied to NuGet as well.
+- Key expiry: an expired key stops Release builds (not running binaries). The expiry date is written as a comment in
+  the csproj next to `TreatWarningsAsErrors`. Six Labors accepts renewals in the last 90 days.
+
+##### Batch C: net10.0 and removal of unused references (named small fixes)
+
+`makefoxsrv.csproj`:
+- `<TargetFramework>net10.0</TargetFramework>`. Same in `tools/prompt-rules-check/PromptRulesCheck.csproj` and
+  `tools/lora-enrichment-check/DeadlineCheck.csproj`, which compile files of the bot.
+- Remove, as supplied by Microsoft.NETCore.App / Microsoft.AspNetCore.App 10 (else NU1510 = error):
+  `Microsoft.Extensions.Caching.Memory`, `Microsoft.Extensions.DependencyInjection`, `System.Text.Json`,
+  `System.Security.Cryptography.Pkcs` (the A lift).
+- Remove as unused: `Microsoft.Extensions.Configuration`, `Microsoft.Extensions.Configuration.Binder`,
+  `Microsoft.Extensions.Diagnostics`, `Microsoft.Extensions.Http`, `System.Diagnostics.PerformanceCounter`,
+  `System.Drawing.Common`, `System.Numerics.Tensors`, `System.Security.Permissions`, `System.Windows.Extensions`,
+  `Newtonsoft.Json.Schema`.
+- Keep `System.Configuration.ConfigurationManager` `10.0.16` and `Castle.Core` `5.2.1` (lifts; one-line comment each).
+- Delete the dead usings listed in the duplication search.
+
+Code fixes, exact:
+1. `src/makefoxsrv/cs/FoxLoraBlockRules.cs`, property `Term.Text` getter, lines 50, 70, 74: rename the local
+   `field` to `fieldText` (`string fieldText = Field switch ...`, `return mode + fieldText + compare + ...`, `return
+   mode + fieldText + Value.Replace(...)`). C# 14 error CS9272 otherwise. It is the only `field` local inside a property
+   accessor that the grep found. The other `field` names are method parameters or locals of methods
+   (FoxLoraBlockRules.cs:216-306, FoxDB.cs:488/572, FoxBurrowWorker.cs:517/3159, FoxLORAs.cs:2396,
+   SearchLORAs.cs:163, FoxLLMRequest.cs:733, FoxWebStats.cs:54-64). Any other the compiler reports is renamed the same
+   way.
+2. `src/makefoxsrv/cs/FoxMain.cs`, after the `ProcessExit` registration (line 514): register SIGTERM so .NET 10 keeps
+   .NET 9's behaviour, i.e. ProcessExit runs `cts.Cancel()`, `FoxWebAccessLog.Stop(2 s)` and `FoxLog.Flush()`:
+   ```csharp
+   // .NET 10 no longer turns SIGTERM into ProcessExit (it kills the process at once); this restores what .NET 9 did,
+   // so the access log closes its rows and FoxLog writes its last lines on every systemctl stop / kill.
+   _sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => Environment.Exit(0));
+   ```
+   with `private static PosixSignalRegistration? _sigterm;` on the class: the registration must live as long as the
+   process; a disposed registration unregisters. `using System.Runtime.InteropServices;`. Leaving `ctx.Cancel` false
+   keeps the default; `Environment.Exit(0)` runs the ProcessExit handlers exactly as .NET 9's runtime handler did.
+   This is behaviour-preserving, not the open "graceful SIGTERM" question (memory bot-sigterm-skips-shutdown), which
+   stays the owner's.
+3. Launch path: the test-bot binary moves to `src/makefoxsrv/bin/Release/net10.0/linux-x64/makefoxsrv`. The main
+   session updates the memory note test-bot-restart-on-every-change (a memory edit, not a repo edit). Nothing in the
+   repo hard-codes `net9.0` (grep of *.sh, *.md, *.service, *.json); `bin/restart_testbot.sh` uses `dotnet run`.
+4. GC settings (`ServerGarbageCollection`, `ConcurrentGarbageCollection`, `GarbageCollectionAdaptationMode 1`,
+   `ConserveMemory 5`) are valid on 10; no change.
+5. The fork stays `net8.0` (upstream-shaped). A net8.0 library loads on the 10 runtime. Its `NoWarn` already
+   holds NETSDK1138 (out-of-support TFM), so it builds clean under SDK 10. It already compiles with
+   `LangVersion latest`, i.e. C# 14 under SDK 10.
+
+Host prerequisites (owner, before C reaches master): on glucose and carbohydrate, `dnf upgrade
+dotnet-sdk-10.0 dotnet-runtime-10.0 aspnetcore-runtime-10.0` to at least 10.0.115/10.0.15 now, and to 10.0.116/10.0.16
+when Fedora ships it. Optionally `dnf remove dotnet-sdk-9.0 dotnet-runtime-9.0 aspnetcore-runtime-9.0` afterwards,
+so nothing runs on 9 by accident.
+
+##### Batch D: safe majors (each its own sub-batch, testable alone)
+
+- D1 `MySqlConnector` `3.0.0`. Breaking items checked against the code. No `ChangeDatabase` or `USE`, no
+  `TransactionScope`, no `GetSchema`, no OTel `ActivitySource` consumer, no `UseCompression`, no
+  `ConnectionReset`, no Binary16 Guids. 29 `BeginTransactionAsync` sites use explicit isolation levels or the
+  default, which is not XA. Its dependency floors of Microsoft.Extensions.*.Abstractions 10.0.15 are supplied by
+  the framework on net10. Requires C first (on net9 it would fall back to the net8.0 asset, which works, but C
+  removes the question).
+- D2 `Stripe.net` `53.3.0`. The members we call survive every ⚠️ removal from 48.0.0 to 53.3.0:
+  `ChargeCreateOptions{Amount,Currency,Description,Source}`, `Charge{Captured,Status,Id,FailureMessage}`,
+  `CustomerCreateOptions.Email`, `PriceCreateOptions{UnitAmount,Currency,Recurring{Interval,IntervalCount},
+  ProductData.Name}`, `SubscriptionCreateOptions{Customer,Items}`, `SubscriptionItemOptions.Price`,
+  `Subscription.Id`, `StripeException.StripeError{Type,Message}`, `StripeConfiguration.ApiKey`. The removals touch
+  Coupon/PromotionCode/BillingThresholds on customers/subscriptions, `Invoice.Charge`, `PriceRecurring.AggregateUsage`
+  and `Charge.Invoice`, none of which we use. No webhooks (no `EventUtility`), so the pinned API version never meets
+  a dashboard endpoint version. The dead `Stripe.FinancialConnections` / `Stripe.Forwarding` usings are deleted in
+  C, so a namespace move cannot break the build.
+- D3 `Tiktoken` `3.1.5` (adds p50k/r50k/Tokenizer encoding packages as dependencies; API unchanged).
+- D4 `AsyncKeyedLock` `8.1.7`.
+
+##### Batch F: admingui (owner's Windows machine)
+
+`src/admingui/admingui.csproj`: `net8.0-windows` → `net10.0-windows`, `Websocket.Client` `5.1.2` → `5.5.1`. The
+API we use (`new WebsocketClient(uri)`, `MessageReceived`, `DisconnectionHappened`) is unchanged across 5.x. It
+cannot be built or tested on glucose (WinForms). The main session commits it after batch C, and the owner builds
+it on Windows and connects it to the test bot's websocket.
+
+##### Not changed (held), with exposure
+
+- PDFsharp 6.5.x (AGPL/commercial): no advisory on 6.2.4; the Pkcs transitive is lifted (A) or pruned (C).
+- ImageSharp/Drawing/Fonts 4.x/3.x: 3.2.1 carries every fix.
+- PayPalCheckoutSdk (deprecated, no advisory): replacing it is a rewrite of the PayPal flows; listed for the owner.
+- Fork generator packages: upstream-pinned.
+- Out of scope, noticed: the fork is at layer 229 while upstream is at 233 (a fork sync, its own item).
+
+#### Step-by-step implementation plan
+
+Each batch: edit, commit and push the moment the code is written (owner rule); build with the exact test-bot
+command in the background; read the **full** warning list; restart the test bot (kill the exact pid from `pgrep -u
+makefoxbot -x makefoxsrv`); run the batch's test; send the code-audit agent the diff; fix its findings; only then
+the next batch. Each batch is a separate master state the owner can deploy.
+
+0. Read-only facts (main session, allowed by prod-bot-never-touch as a read-only look):
+   `ssh 10.0.2.30 'dotnet --list-sdks; dotnet --list-runtimes; ls -la ~/bot/bin/makefoxsrv; ps -o args= -C makefoxsrv'`.
+   This settles whether prod has SDK 10 and whether it runs the build output or the single-file publish. If it runs
+   the publish, batch C's single-file native-library check (test C5) applies to prod's binary too.
+1. Batch A (now). Build, restart, tests A1-A4.
+2. Batch C on glucose (the SDK and runtime are already installed). The owner first upgrades carbohydrate's dotnet-10
+   packages and glucose's to 10.0.15+ (Owner decision 2). Build, restart, tests C1-C5. Tell the owner, at the top of
+   the reply, that prod needs SDK 10 before it pulls this master.
+3. Batch B, when the owner has the key (it can come before C if the key arrives first; the order between B and C
+   does not matter).
+4. D1, D2, D3, D4, one at a time.
+5. F (owner builds).
+6. When Fedora ships 10.0.16: the owner upgrades glucose and carbohydrate; the main session restarts the test bot
+   and checks that `dotnet --list-runtimes` shows 10.0.16 and that the running process maps it:
+   `grep -m1 Microsoft.NETCore.App /proc/<pid>/maps`.
+7. At the end: `dotnet list src/makefoxsrv/makefoxsrv.csproj package --vulnerable --include-transitive` shows none;
+   one full test-bot pass of the owner's usual flows.
+
+#### Tests (each proves one point; test bot on glucose, Arden as the Telegram user, web via https://test.makefox.bot)
+
+- Build gate for every batch: exit 0 with zero warnings. The full log is read, not grepped for errors.
+- A1 (MySqlConnector 2.6.2, STJ 10.0.16): Arden sends `/start`, a `/generate` with a prompt, then presses a result
+  button. Pass: the image arrives and the queue row and its `queue_*` rows are written in the test DB (SELECT by
+  uid 125). Then an LLM chat message: an `llm_rounds` row with a CHAR(36) `round_uuid` and token counts. This
+  exercises the Guid read path.
+- A2 (OpenCvSharp 4.14): send a short MP4 to the bot as an admin-moderated upload (or run the video-tag path via
+  `/admin` on an existing video). Pass: `FoxVideoTagger` logs frames sampled and tags written, no
+  DllNotFoundException.
+- A3 (PDFsharp 6.2.4): make a test-mode donation on https://test.makefox.bot donate page (Stripe test card 4242 4242
+  4242 4242, any future date). Pass: the receipt PDF is produced and opens, with text and the EIN line.
+- A4 (SmartFormat 3.7, SSH.NET 2026.0.1): a localized plural string (Arden's `/start` in ru via language setting).
+  Then one LoRA-server SFTP operation the admin LoRA tools trigger (`FoxLoraServer.cs`; an admin LoRA install on the
+  test bot). Pass: correct plural; SFTP upload succeeds.
+- B1 (ImageSharp 3.2.1 + licence): the Release build passes the `SixLabors_ValidateLicense` target. The build log
+  shows "Six Labors license validated". If the key file is removed the build fails, which proves the gate is real.
+- B2: Arden sends a PNG, a JPEG, a WebP and a TIFF as documents, plus a sticker. Pass: each is stored and
+  `/img2img` or `/edit` on each works. TIFF/WebP go through `NormalizeIngestImage` to PNG. Then watermark and
+  stickerify (Drawing): a free-user output carries the watermark; a sticker reply renders.
+- B3 (advisory regression): send the 24-byte BigTIFF from GHSA-wmxv's report as a document. Pass: rejected at once
+  ("not a readable picture"), no thread pinned (the bot answers the next message within a second).
+- C1 (net10 runs): `dotnet --info` in the process (`/proc/<pid>/maps` shows `shared/Microsoft.NETCore.App/10.0.x`).
+  A1's flows pass again.
+- C2 (SIGTERM fix): `kill -TERM <pid>` of the test bot. Pass: `~/dev/tmp/testbot.log` ends with "System termination
+  detected. Initiating shutdown..." and the access log's open rows are closed (FoxWebAccessLog). Without the fix
+  that line is missing on .NET 10.
+- C3 (web on Kestrel 10): load https://test.makefox.bot/ pages, the membership page, the LoRA browser and a gallery
+  image, and open a websocket (web chat). Pass: all 200, websocket connects and reconnects invisibly.
+- C4 (removed packages): the build is the proof (nothing references them). Plus `/info` admin command still
+  answers (PerformanceCounter was once used there).
+- C5 (only if prod runs the single-file publish, step 0): a second copy of the bot must never run against the test
+  bot's Telegram session, so this test does not start the bot. Instead: stop the test bot, `dotnet publish -c Release
+  -r linux-x64` into the scratchpad (never `~/dev/bot/bin`), start that published single-file binary in place of the
+  test bot, and repeat A2 (video tagging, the only native-library load besides libc). Then restart the normal
+  test-bot build. Pass: tags are written, no DllNotFoundException for OpenCvSharpExtern.
+- D1 (MySqlConnector 3.0): A1 again, plus a LoRA upload batch (`FoxLoraUploads.cs:208`, ReadCommitted transaction)
+  and a token purchase in Stripe test mode (`FoxTokens` + payment transaction). Pass: rows committed, no
+  InvalidCastException.
+- D2 (Stripe 53.3): on https://test.makefox.bot/membership.html pay with 4242 4242 4242 4242. Pass: the charge
+  succeeds, `pay_charges.status` complete, membership days granted. Then card 4000 0000 0000 0002. Pass: the buyer
+  sees the issuer's decline text (`FoxPayments.cs:47`). If the UI offers a subscription plan, one subscription in
+  test mode. Pass: `pay_subscriptions` row ACTIVE.
+- D3 (Tiktoken 3): an LLM chat round with memory. Pass: reply arrives, `llm_rounds` token columns non-zero, and the
+  memory condense path logs its token counts as before. Also a one-line check in a scratch console: "Hello, World!"
+  with gpt-4o (o200k) counts 4, as in 2.2.0 (a few milliseconds, allowed).
+- D4 (AsyncKeyedLock 8): two parallel `/generate` from Arden and a payment, which exercise `FoxTokens._uidLocks`
+  and `FoxUser.PaymentLocks`. Pass: both complete, token balance correct in the DB.
+- Final: one full pass of the owner's usual test flows on the test bot.
+
+#### Risks
+
+- **The Fedora gap for 10.0.16.** Until Fedora ships 10.0.116, the hosts run 10.0.15. That fixes everything through
+  November, but not the December ASP.NET Core/runtime DoS advisories. Detection: step 6 checks the runtime the
+  process actually maps. This is still strictly better than 9.0.18, which will never get them.
+- **Prod without SDK 10.** If master moves to net10 before carbohydrate has SDK 10, the owner's pull fails to
+  build. Prevented: batch C goes to master only after the owner confirms the install (step 0 reads it), and the
+  restart go names the requirement.
+- **Licence key loss or expiry** stops Release builds. Mitigated: the key is committed; expiry is in the csproj
+  comment; renewal opens 90 days ahead.
+- **Stripe API pin jump** (acacia → endive) could change a response field we read. Mitigated: only `Captured`,
+  `Status`, `Id`, `FailureMessage` and `StripeError.Type/Message` are read, all present in endive; D2 runs real
+  test-mode charges, success and decline, before master.
+- **Hidden runtime-only breaks** (MySqlConnector stricter parameter validation; STJ 10 behaviours). Detected by the
+  per-batch tests over the main DB write paths. Every batch can be reverted alone, because batches never share a
+  line of the csproj except the TFM.
+- **A removed reference was used through reflection or config.** None of the removed packages is loaded by name
+  anywhere (grep of type names and assembly names). Config.Net's dependency on ConfigurationManager is kept.
+- **SIGTERM fix changes shutdown.** No: it restores exactly the pre-10 behaviour (ProcessExit on SIGTERM). The
+  owner's open question about a graceful drain is untouched.
+
+#### Owner decisions
+
+1. **Six Labors Community licence key** (free, non-profit). Recommendation: apply at https://licensing.sixlabors.com/
+   for assembly name `makefoxsrv` with the org's email; give the key to the main session for
+   `src/makefoxsrv/sixlabors.lic`. Evidence: three advisories reachable from user uploads, including a heap write on
+   TIFF decode; 3.2.1 fixes all, in-major, no code change. If declined, the fallback is alternative 4 (decoders
+   without TIFF on every decode site), which leaves the ICC advisory open.
+2. **Move the bot to .NET 10 LTS** and upgrade the dotnet-10 RPMs on glucose and carbohydrate (now 10.0.115/10.0.15;
+   10.0.116/10.0.16 when Fedora ships it). Optionally remove the 9.0 RPMs. Recommendation: yes. .NET 9 has been out
+   of support since 2026-11-10, with known unpatched runtime/Kestrel CVEs. The code changes are one renamed local,
+   one SIGTERM line, and references removed.
+3. **PDFsharp stays on 6.2.4 (MIT)** rather than 6.5 (AGPL or paid). Recommendation: stay; revisit only if a 6.2.x
+   advisory appears.
+4. **PayPalCheckoutSdk (deprecated)**: keep for now. Moving to PayPalServerSDK is a rewrite of the PayPal flows,
+   outside "without major code rewrites". Recommendation: a separate item if PayPal announces the end of the v2
+   Orders API used by the old SDK.
+5. **admingui** retarget to net10.0-windows: the owner builds and checks it on Windows (batch F).

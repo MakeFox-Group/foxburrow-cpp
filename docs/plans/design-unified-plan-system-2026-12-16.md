@@ -696,6 +696,11 @@ Rules for this list (owner, 2026-12-16):
   tail 4: the re-decide ran; escape 5 a middle yet pinned: the need past 4) and escape 5's exactness at 40;
   the four remaining step-count reads (pipeline.cpp img2img and hires) use sampler_steps; comments. Kept: a
   third and later class each cost one more verifying trace a key while R3 fills (a cost, not an error).
+  AUDIT 63 (Sonnet, 6625a29c): nothing above LOW; count_class proven monotone (period P's condition implies
+  every smaller one's, so classes 4-8 name distinct path sets) and trace_reason never stale. Fixed: a
+  static_assert that the classes fit the 16-bit seen sets; the reason sanitised to one quoted field and
+  bounded; the structural test checks fail a stage with no sampler_steps loop (not pass vacuously). Kept: the
+  older long lines (the repository has no line limit).
 
 - [x] **A5** (build 119cb18f, 12-17 02:08, targeted sets plan_p1 25/25, h3_vae 2/2, sdxl_vae 12/12; 201
   execution-fit lines, 0 overdrafts) Open from that run, each investigated before the next build:

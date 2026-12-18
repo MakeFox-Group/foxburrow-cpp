@@ -424,7 +424,9 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     const std::string& stage_id = {},
     // The card's upcoming component uses, worked out once by the caller for a decision that
     // prices several lanes or alternatives; null works them out here (this stage excluded).
-    const UpcomingComponentUses* upcoming = nullptr);
+    const UpcomingComponentUses* upcoming = nullptr,
+    // An execution claim already held for these very plans (an encode's hold): not counted against them.
+    const std::shared_ptr<const std::string>& credited_execution = nullptr);
 
 // A stage's measured compute on its card, learned per card type (architecture, SMs, memory size, bus width) and representation and kept in
 // the compute-fits table (configure_compute_fits) across restarts.

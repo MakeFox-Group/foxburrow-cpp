@@ -740,6 +740,10 @@ Rules for this list (owner, 2026-12-16):
   runs 44b2bae4 (E15 with audits 83-84; plan_rules_check PASSED; audit 85's fixes, 12-18, are text and comments
   only), fresh store; not to be rebuilt or restarted until the closing reading, due from 12-18 07:35 local,
   unless a defect is found.
+  WINDOW OPEN 12-18 03:55 local (09:55Z), the window for the closing reading: glucose runs 67c81815 (E15-E18
+  fixed and proven; round 44 12/12 with 0 discards on a1c44853, the later commits a test seam unused by the
+  daemon and the rules check, which PASSED with case (e)); fresh store (a new build hash). Not to be rebuilt or
+  restarted until the closing reading, due 12-18 09:55 local, unless a defect is found.
   READING 12-18 03:10 local (owner check; snapshots 07:39Z-09:09Z, build 44b2bae4). DISCARDS 6: E16 (sdxl
   denoise regional prompts, aten::dropout), found, fixed, the window ended by its build. FAILURES 6 (the same).
   E15 effective: ltx_text_encode 19 -> 0 traces/h, share 57 -> 100% (positive.embedding.1 gone from every

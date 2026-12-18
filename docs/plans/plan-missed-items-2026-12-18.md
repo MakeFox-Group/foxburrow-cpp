@@ -510,7 +510,12 @@ Bot:
   messages: WRITTEN 12-18, bot 2b3391f6: fourteen sites, one
   function; the two that also fill the sender or the peer are different shapes and stay.) Duplication: MESSAGE_ID_INVALID handling (four places), the flagged-image rule (four places), the
   eight stand-in `TL.Message` objects (F.46).
-- 6.11 CivitAI base model carried as a name; alias match on raw Base, "SDXL 1.0" links (F.47).
+- 6.11 WRITTEN 12-18 (bot 0299a3e6; build and audit with the next bot round). An upload's item now carries
+  its model type row (`CivitaiInfoItem.ModelTypeId`), and the eight sites that asked `FoxModelTypes` with the
+  item's name ask the item (`KnownModelType`, `ResolveModelTypeAsync`, `LearnModelTypeAsync`). CLOSED as
+  already fixed, read 12-18: embedding aliases are scoped by a model type row (`embedding_aliases.model_type_id`,
+  `FoxEmbeddings` compares the row's type and base, no CivitAI string), and LoRA links carrying `BaseModel`
+  names are resolved to rows (`FoxWebLoras` list filter). Was: CivitAI base model carried as a name; alias match on raw Base, "SDXL 1.0" links (F.47).
 - 6.12 (the broad catch: WRITTEN 12-18, bot 980f95b3, a typed FoxJobNotChargeableException. CLOSED as not
   defects, checked 12-18: the boot sweep's clocks are one clock, FoxClock, and `date_added` is datetime(3);
   the uca1400 collation is on `embedding_stats` alone, which has no text column, on MariaDB 12.3 both

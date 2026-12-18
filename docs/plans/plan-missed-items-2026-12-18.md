@@ -863,6 +863,14 @@ Bot, embedding removal (2762d583), with Tier 5.4:
       leased, earmarked or being closed (it keeps its lane and slot until its encode is done)"), the job's
       encode then placed and the job finished ok. T1 (video_encoder_check), T3 (three H3 overlapping), T4
       (cancel in the window): OWED.
+    - **1.1 T3 PASSED by prod traffic, 14:33-15:27** (three videos at once cannot be sent by one tester: the
+      bot allows a user one video at a time; Arden's try 15:26 had its second and third refused by that
+      rule, its two pictures finished while the first video rendered). Read from the log instead: 43 holds
+      taken, 43 released (`claim-ended`), none left open; held for 218 ms at the median, 687 ms at most; in
+      10 of them another job's stage was placed on the same card inside the hold (ltx_dit_sample,
+      h3_text_encode, h3_image_encode, moss_text_encode, sdxl_text_encode); 0 "NVENC has no free session";
+      11 `[starving]` lines, none an encode (each a new video's first stages behind the running video's
+      whole-job reservation on the 5090, as before this build).
     - **1.2 seen:** `[urgency] job=... spent its budget: waited 12964 ms of 12000 ms`, once a job, then
       `[force]` lines for its later stages with the job's waited time (16864 ms), not a stage's; `[rtt]`
       prints waited and served apart. Embeds say "of 1 ms": the bot sends 1 for them by design

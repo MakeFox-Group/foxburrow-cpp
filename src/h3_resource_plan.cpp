@@ -242,6 +242,12 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             if (fb::rank(latent) != 5) throw std::logic_error("H3 video decode latent must be [B, C, T, H, W]");
             const auto pixels_h = fb::raw_size(latent, 3) * windows.vae_ratio;
             const auto pixels_w = fb::raw_size(latent, 4) * windows.vae_ratio;
+            // (the trace decides its windows from the canvas symbols: they must be the latent's sides, or the key
+            //  and the plan would disagree on tiling)
+            if (pixels_h <= 0 || pixels_w <= 0 || pixels_h != geometry.height || pixels_w != geometry.width)
+                throw std::logic_error("H3 video decode latent " + std::to_string(pixels_w) + "x" +
+                                       std::to_string(pixels_h) + " px is not the canvas " +
+                                       std::to_string(geometry.width) + "x" + std::to_string(geometry.height));
             const bool tiled = pixels_w > windows.tile_size || pixels_h > windows.tile_size;
             const auto tiles = [&](std::int64_t extent) {
                 return tiled ? static_cast<std::int64_t>(tile_starts(extent, windows.tile_size,

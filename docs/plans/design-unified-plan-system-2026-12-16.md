@@ -142,8 +142,8 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   each middle pass carries that pass's constant start (i * stride), true only at counts that reach pass i,
   though the template folds every middle pass into one body (and the passes plan_repeat skips record no
   guards at all); (2) the tail's start was the constant (N-2) * stride of the traced count N, so its bounds
-  held at N and above only; (3) under four tiles a tile loop is too short to fold (decide needs head + tail +
-  2 passes), so counts 2 and 3 are exact loops, and H3's two nested axes multiply: prod's 19 decode sizes on
+  held at N and above only; (3) under five tiles a tile loop is too short to fold (decide needs head + tail +
+  2 passes, head and tail at least 1), so counts 2 to 4 are exact loops, and H3's two nested axes multiply: prod's 19 decode sizes on
   glucose give 8 (rows, columns) classes, all canvases up to the single-pass cap 15, past the 8 variants a key
   holds (the ninth discards the template). PRECEDENT: PyTorch's symbolic shapes separate a guard (selects a
   specialisation; a broken one recompiles) from a check that only validates (torch._check, deferred to a
@@ -155,14 +155,14 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   the same check at its own position and a frozen size is still caught there (the passes plan_repeat skips
   record no guards at all: the same stance); (2) a tile's start is counted from the front (i * stride) or from
   the end ((count - (N - i)) * stride), whichever narrow bounds hold at more counts (front: counts >= i + 2;
-  end: counts >= N - i; so the end form for i > (N - 2) / 2, the tile before the last always): both equal
+  end: counts >= N - i; so the end form for i > (N - 2) / 2, from 3 tiles the tile before the last; with 2 it is the first, start 0): both equal
   i * stride at the trace, and a position feeds only a narrow's precondition, which chooses no path, so
   either form is sound and the choice only widens the counts a variant serves (plan_tiles and tile groups
   alike); (3) H3's decode keys each axis's EXACT tile count, from the latent's sides x vae_ratio as the
   decoder reads them: every stored
   h3_vae_decode template on glucose shows each tile loop exact ("head 3 no middle" at 4 tiles), because a
-  loop folds only from head + tail + 2 passes and, at any count, each column's stashed tail is freed in the
-  next row, outside the columns loop (bound_free pins it). So a key holds one variant per tile-count pair.
+  loop folds only from head + tail + 2 passes and, with two rows or more, each column's stashed tail is freed
+  in the next row, outside the columns loop (bound_free pins it) at any count. So a key holds one variant per tile-count pair.
   AUDIT 77 (12-17, Sonnet; b277c42d, 885ccabf): no HIGH. Fixed: (MEDIUM) the 4+ class claimed one variant
   for every count from 4, but 4 tiles is an exact loop (and pinning makes every count exact): exact counts
   keyed, tile_count_class deleted; (LOW) the second-half rule could count a head pass from the end: only the
@@ -177,6 +177,11 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   rule is now the end form wherever it holds at more counts (audit 77's worry, a head pass end-counted, is
   sound by the precondition argument above: it can only change which counts refuse); (NIT) the key read the
   canvas geometry while the decoder reads the latent: the key now reads the latent's sides; comment typo.
+  AUDIT 79 (12-17, Sonnet; affd41fe): no HIGH/MEDIUM; the start rule, its users (every start feeds only a
+  narrow's offset: H3 decode, tiled_vae, realesrgan) and the key verified. Fixed: (LOW) the "tile before the
+  last always" claim (at 2 tiles it is the first, start 0) and E14's stale "under four tiles" / "at any
+  count" text; (NIT) the key now refuses a latent whose sides x vae_ratio are not the canvas the trace's
+  window decision reads, or a zero side.
   PROOF owed: round 40 (fb_round40_h3tiles): pairs sharing tile counts, 704x416/832x448 (4x2 columns x
   rows), 512x608/544x544 (3x3), 768x768/736x736 (4x4), and 768x512 (4x3): the second of each pair answers
   template+verify; plan_rules_check.

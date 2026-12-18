@@ -454,7 +454,7 @@ void SchedulerDriver::reconcile_embed_exclusive(WorkQueue& wq) {
         if (reserved) ++pending[reserved->cuda_index()];
         if (!job->exclusive()) continue;
 
-        const auto key = job->id() + "@" + std::to_string(job->attempt_id());
+        const auto key = job_attempt_key(job->id(), job->attempt_id());
         live.insert(key);
         // A reservation is the authority: the card running it is the one held.
         if (reserved && eligible(*reserved)) {
@@ -656,7 +656,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                 }
             continue;
         }
-        const auto key = job->id() + "@" + std::to_string(job->attempt_id());
+        const auto key = job_attempt_key(job->id(), job->attempt_id());
         live.insert(key);
         // Once execution has established a durable reservation, it is the
         // authority. Follow migrations instead of leaving the old drain card
@@ -992,11 +992,11 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
     // has just ended is free in this same pass, not one heartbeat later.
     for (const auto& base : jobs)
         if (const auto* job = live_training(base))
-            live_keys.insert(job->id() + "@" + std::to_string(job->attempt_id()));
+            live_keys.insert(job_attempt_key(job->id(), job->attempt_id()));
     for (const auto& base : jobs) {
         const auto* job = live_training(base);
         if (!job) continue;
-        const auto key = job->id() + "@" + std::to_string(job->attempt_id());
+        const auto key = job_attempt_key(job->id(), job->attempt_id());
         const auto op = "train_" + std::string(family_to_string(job->family())) + "_segment";
         const auto pin = job->pinned_gpu();
         const auto may_train = [&](Gpu& card) { return lane_allows(card, op, pin); };
@@ -1217,7 +1217,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         // other (Gpu::accepts_training_job): a segment's replay takes seconds,
         // and on every other card it was built for nothing.
         const auto training = stage->sched_class() == SchedulingClass::Train
-            ? owner->id() + "@" + std::to_string(owner->attempt_id()) : std::string{};
+            ? job_attempt_key(owner->id(), owner->attempt_id()) : std::string{};
         auto& asked = plan_asked_[stage->id()];   // the caches key on the card, not the lane
         std::optional<std::vector<torch::Tensor>> inputs;
         for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
@@ -1239,7 +1239,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             // but by a job already reserved there (it finishes there).
             if (training.empty()) {
                 const auto designated = card.training_owner();
-                if (!designated.empty() && designated != owner->id() + "@" + std::to_string(owner->attempt_id())
+                if (!designated.empty() && designated != job_attempt_key(owner->id(), owner->attempt_id())
                     && !card.has_job_reservation(owner->id(), owner->attempt_id()))
                     continue;
             }
@@ -2270,7 +2270,7 @@ bool SchedulerDriver::plan_built(const StageId& stage, int cuda_index) {
 
 bool SchedulerDriver::plan_card_accepts(const Gpu& card, const Stage& stage, const Job& owner) const {
     if (stage.sched_class() == SchedulingClass::Train) return true;
-    const auto drain = video_drain_card_.find(owner.id() + "@" + std::to_string(owner.attempt_id()));
+    const auto drain = video_drain_card_.find(job_attempt_key(owner.id(), owner.attempt_id()));
     if (drain != video_drain_card_.end() && drain->second == card.cuda_index()) return true;
     return card.accepts_job_family(stage.model_ref().family, owner.id(), owner.attempt_id(),
                                    owner.kind() == JobKind::Embed, &stage);

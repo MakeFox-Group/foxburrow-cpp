@@ -621,7 +621,7 @@ std::vector<StageResourcePlan> least_tiled_plan(const Gpu& card, std::vector<Sta
 // Applied to every training stage's plans.
 std::vector<StageResourcePlan> leave_tagger_room(const TrainJob& job, const Gpu& card,
                                                  std::vector<StageResourcePlan> plans) {
-    const auto key = job.id() + "@" + std::to_string(job.attempt_id());
+    const auto key = job_attempt_key(job.id(), job.attempt_id());
     if (card.training_owner() != key) return plans;   // (planning for a card that is not the job's)
     if (card.tagger_decision(key).value_or(false)) return plans;
     // What the card's tagger holds, as its seat was last sized (from the

@@ -1260,7 +1260,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             // A training stage is only ever offered to its job's card. When
             // that card can never hold it, say so, and the driver moves the job.
             if (!structural && allowed_edge && sch.sched_class == SchedulingClass::Train) {
-                g.note_training_misfit(sch.job_id + "@" + std::to_string(sch.attempt_id));
+                g.note_training_misfit(job_attempt_key(sch.job_id, sch.attempt_id));
                 deferred_busy = true;
             }
             last_reason = lane_tag(gpus, static_cast<int>(i))

@@ -1157,7 +1157,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                     && (waiting->state() == StageState::Ready || waiting->state() == StageState::Pending)
                     && !waiting->oom_devices().count(cuda_index_)
                     && stage_allowed_on(*waiting, *this, owner)) {
-                    encodes_ready.insert(job + "@" + std::to_string(attempt));
+                    encodes_ready.insert(job_attempt_key(job, attempt));
                     break;
                 }
         }
@@ -1183,7 +1183,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             reason = "stage execution member has incomplete identity";
             return false;
         }
-        reservation_keys.push_back(member.job + "@" + std::to_string(member.attempt));
+        reservation_keys.push_back(job_attempt_key(member.job, member.attempt));
     }
     std::sort(reservation_keys.begin(), reservation_keys.end());
     reservation_keys.erase(std::unique(reservation_keys.begin(), reservation_keys.end()), reservation_keys.end());
@@ -1228,7 +1228,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // (every member new to the card must be a job it is kept for)
     if (incoming_video && !all_reserved && !video_awaited_by_.empty()
         && std::any_of(claim_members.begin(), claim_members.end(), [&](const auto& member) {
-               return !job_reservations_.count(member.job + "@" + std::to_string(member.attempt))
+               return !job_reservations_.count(job_attempt_key(member.job, member.attempt))
                    && !std::binary_search(video_awaited_by_.begin(), video_awaited_by_.end(), member.job);
            })) {
         reason = "card is kept for the next stage of video job " + video_awaited_by_.front();
@@ -1311,7 +1311,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 return std::none_of(stage_claims_.begin(), stage_claims_.end(), [&](const auto& claimed) {
                     return std::any_of(claimed.second.members.begin(), claimed.second.members.end(),
                         [&](const auto& member) {
-                            return member.job + "@" + std::to_string(member.attempt) == item.first;
+                            return job_attempt_key(member.job, member.attempt) == item.first;
                         });
                 });
             });
@@ -1336,7 +1336,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     }
     std::vector<std::string> inserted_reservations;
     for (const auto& member : claim_members) {
-        const auto key = member.job + "@" + std::to_string(member.attempt);
+        const auto key = job_attempt_key(member.job, member.attempt);
         JobReservation reservation{member.job, member.attempt, family, false, false, false};
         for (const auto& entry : member_lanes)
             if (entry.key == key) {
@@ -1635,7 +1635,7 @@ void Gpu::release_stage_claim(const std::string& stage) {
         if (!retired.empty()) {
             const auto& claim = retired.mapped();
             for (const auto& member : claim.members) {
-                const auto key = member.job + "@" + std::to_string(member.attempt);
+                const auto key = job_attempt_key(member.job, member.attempt);
                 const bool another_claim = std::any_of(stage_claims_.begin(), stage_claims_.end(),
                     [&](const auto& item) {
                         return std::any_of(item.second.members.begin(), item.second.members.end(),
@@ -1749,7 +1749,7 @@ std::size_t Gpu::occupied_lanes_locked_() const {
     for (const auto& [id, claim] : stage_claims_) {
         std::set<std::string> jobs;
         for (const auto& member : claim.members)
-            jobs.insert(member.job + "@" + std::to_string(member.attempt));
+            jobs.insert(job_attempt_key(member.job, member.attempt));
         for (const auto& key : jobs) ++claims_by_attempt[key];
     }
     for (const auto& [attempt, claims] : claims_by_attempt) {
@@ -1767,7 +1767,7 @@ std::vector<Gpu::MemberLane> Gpu::member_lanes_(const Stage& stage) const {
     auto& gpus = Gpus::instance();
     for (const auto& member : stage.execution_members()) {
         MemberLane entry;
-        entry.key = member.job + "@" + std::to_string(member.attempt);
+        entry.key = job_attempt_key(member.job, member.attempt);
         // One lane per job, however many of its stages a composite carries.
         if (!seen.insert(entry.key).second) continue;
         const auto job = WorkQueue::instance().get_job_for_stage(member.stage);
@@ -1837,7 +1837,7 @@ bool Gpu::lanes_admit_locked_(const std::vector<MemberLane>& members) const {
 }
 bool Gpu::has_job_reservation(const std::string& job, std::uint64_t attempt) const {
     std::lock_guard lk(stage_claim_mu_);
-    return job_reservations_.count(job + "@" + std::to_string(attempt)) != 0;
+    return job_reservations_.count(job_attempt_key(job, attempt)) != 0;
 }
 bool Gpu::video_stages_active() const {
     std::lock_guard lk(stage_claim_mu_);
@@ -1845,7 +1845,7 @@ bool Gpu::video_stages_active() const {
     for (const auto& [id, claim] : stage_claims_) {
         if (!family_is_video(family_from_string(claim.family))) continue;
         const bool encoding = std::all_of(claim.members.begin(), claim.members.end(), [&](const auto& member) {
-            const auto held = job_reservations_.find(member.job + "@" + std::to_string(member.attempt));
+            const auto held = job_reservations_.find(job_attempt_key(member.job, member.attempt));
             return held != job_reservations_.end() && held->second.weights_done;
         });
         if (!encoding) return true;
@@ -2402,7 +2402,7 @@ void Gpu::retain_training_misfits(const std::set<std::string>& live_job_keys) {
 }
 
 bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) const {
-    const auto own = job + "@" + std::to_string(attempt);
+    const auto own = job_attempt_key(job, attempt);
     std::lock_guard lk(stage_claim_mu_);
     if (training_owner_ != own) return false;
     // (the tagger first: see try_claim_stage)
@@ -2472,7 +2472,7 @@ void Gpu::set_video_awaited_by(std::vector<std::string> keys) {
 
 bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
                              std::uint64_t attempt, std::optional<bool> embed, const Stage* stage) const {
-    const auto own = job.empty() ? std::string{} : job + "@" + std::to_string(attempt);
+    const auto own = job.empty() ? std::string{} : job_attempt_key(job, attempt);
     // Read before this card's lock (the work queue and other cards lock their
     // own). With the stage at hand, the lane rule is exactly the claim's
     // (member_lanes_: a forced move included). Without it, a job already on
@@ -2579,7 +2579,7 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
 
 void Gpu::release_job_reservation(const std::string& job, std::uint64_t attempt) {
     std::lock_guard lk(stage_claim_mu_);
-    const auto key = job + "@" + std::to_string(attempt);
+    const auto key = job_attempt_key(job, attempt);
     auto found = job_reservations_.find(key);
     if (found == job_reservations_.end()) return;
     const bool claimed = std::any_of(stage_claims_.begin(), stage_claims_.end(),
@@ -2604,7 +2604,7 @@ void Gpu::release_job_reservation(const std::string& job, std::uint64_t attempt)
 
 void Gpu::mark_job_reservation_terminal(const std::string& job, std::uint64_t attempt) {
     std::lock_guard lk(stage_claim_mu_);
-    const auto key = job + "@" + std::to_string(attempt);
+    const auto key = job_attempt_key(job, attempt);
     auto reservation = job_reservations_.find(key);
     if (reservation == job_reservations_.end()) return;
     const bool claimed = std::any_of(stage_claims_.begin(), stage_claims_.end(),
@@ -2625,7 +2625,7 @@ void Gpu::mark_job_reservation_terminal(const std::string& job, std::uint64_t at
 
 void Gpu::mark_job_reservation_weights_done(const std::string& job, std::uint64_t attempt) {
     std::lock_guard lk(stage_claim_mu_);
-    const auto reservation = job_reservations_.find(job + "@" + std::to_string(attempt));
+    const auto reservation = job_reservations_.find(job_attempt_key(job, attempt));
     if (reservation == job_reservations_.end() || reservation->second.weights_done) return;
     reservation->second.weights_done = true;
     reservation->second.takes_lane = false;   // (Job::counts_toward_main_lane, from now on)
@@ -2635,7 +2635,7 @@ void Gpu::mark_job_reservation_weights_done(const std::string& job, std::uint64_
 
 void Gpu::note_encode_refused(const std::string& job, std::uint64_t attempt) {
     std::lock_guard lk(stage_claim_mu_);
-    const auto reservation = job_reservations_.find(job + "@" + std::to_string(attempt));
+    const auto reservation = job_reservations_.find(job_attempt_key(job, attempt));
     if (reservation == job_reservations_.end() || !reservation->second.weights_done
         || reservation->second.encode_refused) return;
     reservation->second.encode_refused = true;

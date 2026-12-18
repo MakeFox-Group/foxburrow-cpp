@@ -3012,7 +3012,7 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         if (!job || job->kind() != JobKind::Train) continue;
         const auto state = job->state();
         if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) continue;
-        const auto key = job->id() + "@" + std::to_string(job->attempt_id());
+        const auto key = job_attempt_key(job->id(), job->attempt_id());
         bool seated = false;
         for (auto* card : Gpus::instance().all()) seated = seated || card->training_owner() == key;
         training_unseated = training_unseated || !seated;
@@ -3213,7 +3213,7 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         bool drained = false;
         if (video) {
             if (auto* driver = scheduler_driver_instance()) {
-                const auto kept = driver->video_cards(job->id() + "@" + std::to_string(job->attempt_id()));
+                const auto kept = driver->video_cards(job_attempt_key(job->id(), job->attempt_id()));
                 // (a card kept for the video starts nothing new: neither the
                 // drain card, busy or not, nor the one held beside it)
                 for (const auto& card : {kept.drain, kept.held}) {

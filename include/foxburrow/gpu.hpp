@@ -36,6 +36,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <unordered_set>
@@ -84,6 +85,15 @@ enum class GpuArch : std::uint8_t {
 };
 
 std::string_view to_string(GpuArch a);
+
+// The key of one life of a job on a card ("<job>@<attempt>"): reservation rows, video demand, training
+// owners and the encode hold are all named by it. The one place it is spelled.
+[[nodiscard]] inline std::string job_attempt_key(std::string_view job, std::uint64_t attempt) {
+    std::string key(job);
+    key += '@';
+    key += std::to_string(attempt);
+    return key;
+}
 
 class Gpu {
 public:

@@ -138,5 +138,19 @@ most of those internal things, so we don't need to get picky about them."
 - **Capped periodic checks (list C.22):** NOT a separate item. What I offered on 12-18 was "ask for fewer
   distinct values before a template is trusted", which is E19 (two values, built and under proof).
 
+- **Scheduling gaps (list D.33): TOP of the list (owner: "these sound urgent").**
+  - Encode memory: when a video's weighted stages are done and it is only encoding, the next job is admitted
+    (`work_queue.cpp:748-760`, `Job::weights_done`), but the finished video's decoded clip and the encoder
+    session are not reserved when that next job is admitted. To fix: the encode's footprint is reserved
+    before the next job is admitted (audit 12-16, F5).
+  - Total wait: each stage's patience is counted from when THAT stage became ready
+    (`scheduler.cpp:601-631`, own_waiting_since), so a job of several stages can wait its budget once per
+    stage. Whether the budget is per stage or per job: being discussed with the owner.
+- **Cold plan cost (list C.14): HIGHER on the list (owner: "if there's a better way, it MUST do it the best
+  way").** A stage's verification traces of its independent alternatives run together on the plan pool's
+  threads instead of one after another, and the next stage of a running job is planned ahead from its
+  request-derived input shapes (the training segments' ahead replay, extended to every family), so the cold
+  cost leaves the job's path. Research pass (web and code) before its design is written.
+
 ## Items still to discuss
 Every other item of the source list, in the owner's order.

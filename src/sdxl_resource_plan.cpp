@@ -774,6 +774,8 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     plan::PlanRequest plan_request{plan::PlanKey("sdxl", hires ? "denoise_hires" : "denoise_base",
                                                   card.cuda_index(), workspace)};
+    // (the trace finishes with the latent the stage publishes: kSlotSdxlXFinal)
+    plan_request.output_slots = {0};
     auto& key = plan_request.key;
     plan_request.detail = "width=" + std::to_string(width) + " height=" + std::to_string(height);
 

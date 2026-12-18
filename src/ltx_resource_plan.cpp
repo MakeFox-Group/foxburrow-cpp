@@ -281,6 +281,8 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
     // settings each op's code reads. (What a stage retains of its inputs is the stage layer's, per job:
     // Stage::resource_plans_for_inputs.) The exact tier unless an op says otherwise.
     plan::PlanRequest plan_request{plan::PlanKey("ltx", op, card.cuda_index(), workspace)};
+    // (every LTX stage publishes what its trace finishes with, at slot 0: stage_decomposers.cpp kSlotLtx*)
+    plan_request.output_slots = {0};
     auto& key = plan_request.key;
     plan_request.templated = false;
     plan_request.detail = "width=" + std::to_string(geometry.out_width) + " height=" +

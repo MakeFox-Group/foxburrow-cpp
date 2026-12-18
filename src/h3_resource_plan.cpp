@@ -191,6 +191,11 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     }
 
     plan::PlanRequest request{plan::PlanKey("h3", op, card.cuda_index(), workspace)};
+    // (what each trace finishes with is what its stage publishes, stage_decomposers.cpp kSlotH3*: the decodes'
+    //  clip and wave and the keyframe rows at slot 0; the text encoder's states and tags, and a sampling
+    //  pass's video and audio latents, at slots 0 and 1)
+    request.output_slots = op == "h3_vae_decode" || op == "h3_audio_decode" || op == "h3_image_encode"
+        ? std::vector<int>{0} : std::vector<int>{0, 1};
     // The traces' plan objects: their drafts point at them (draft_of), and PlanVariant::compile reads those
     // pointers after the trace returns, so they live until plan_stage does.
     std::deque<StageResourcePlan> traced;

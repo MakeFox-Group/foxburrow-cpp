@@ -913,8 +913,24 @@ void record_outputs(foxburrow::plan::PlanDraft& draft, const std::vector<at::Ten
     auto* trace = PlanTrace::active();
     for (std::size_t i = 0; i < outputs.size(); ++i) {
         const auto& t = outputs[i];
-        if (!t.defined()) throw std::logic_error("plan: a planned output is no tensor");
-        const auto layout = trace ? trace->layout_of(t) : foxburrow::plan::constant_layout(t);
+        // (a slot below 0: finished with, not published; no tensor: nothing is published at its slot)
+        if (slots[i] < 0 || !t.defined()) continue;
+        auto layout = trace ? trace->layout_of(t) : foxburrow::plan::constant_layout(t);
+        // (the traced layout is the tensor's own at the traced sizes, or the trace explains another tensor:
+        //  no template then, as for any layout the trace got wrong, and this plan's numbers are the tensor's)
+        if (trace) {
+            bool same = layout.sizes.size() == layout.strides.size() &&
+                        static_cast<std::int64_t>(layout.sizes.size()) == t.dim() &&
+                        layout.offset.traced_value() == t.storage_offset();
+            for (std::size_t d = 0; same && d < layout.sizes.size(); ++d)
+                same = layout.sizes[d].traced_value() == t.size(static_cast<std::int64_t>(d)) &&
+                       layout.strides[d].traced_value() == t.stride(static_cast<std::int64_t>(d));
+            if (!same) {
+                trace->fail("plan: the traced layout of the output at slot " + std::to_string(slots[i]) +
+                            " is not the tensor's");
+                layout = foxburrow::plan::constant_layout(t);
+            }
+        }
         // (the storage's bytes as asked; of an empty output, which output_bytes does not count, its own)
         const auto bytes = t.numel() ? output_storage_bytes(trace, t)
                                      : Dim(static_cast<std::int64_t>(t.storage().nbytes()));
@@ -930,20 +946,11 @@ void record_outputs(foxburrow::plan::PlanDraft& draft, const std::vector<at::Ten
         formulas.sizes.resize(layout.sizes.size());
         planned.strides.resize(layout.strides.size());
         formulas.strides.resize(layout.strides.size());
-        if (layout.sizes.size() != layout.strides.size() ||
-            static_cast<std::int64_t>(layout.sizes.size()) != t.dim())
-            throw std::logic_error("plan: a planned output's traced layout has another rank than the tensor");
         for (std::size_t d = 0; d < layout.sizes.size(); ++d) {
             number(layout.sizes[d], planned.sizes[d], formulas.sizes[d]);
             number(layout.strides[d], planned.strides[d], formulas.strides[d]);
-            // (the traced layout is the tensor's own at the traced sizes, or the trace explains another tensor)
-            if (planned.sizes[d] != t.size(static_cast<std::int64_t>(d)) ||
-                planned.strides[d] != t.stride(static_cast<std::int64_t>(d)))
-                throw std::logic_error("plan: a planned output's traced layout is not the tensor's");
         }
         number(layout.offset, planned.storage_offset, formulas.storage_offset);
-        if (planned.storage_offset != t.storage_offset())
-            throw std::logic_error("plan: a planned output's traced offset is not the tensor's");
         number(bytes, planned.storage_bytes, formulas.storage_bytes);
         draft.plan.outputs.push_back(std::move(planned));
         draft.outputs.push_back(std::move(formulas));

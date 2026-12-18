@@ -452,6 +452,9 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
     // tokens; Flux2 pads to 512, a count). Contents never: the components (the encoder's and the factors'
     // contents, the stage's model reference) and the prepared host owners are the job's, attached by finish.
     plan::PlanRequest request{plan::PlanKey("image", stage.op_tag(), card.cuda_index(), workspace)};
+    // (the trace finishes with what the stage publishes: Anima's three conditioning tensors at slots 0 to 2,
+    //  kSlotAnimaQh / T5 / T5w; the other families' hidden states at slot 0)
+    request.output_slots = prepared.family == ModelFamily::Anima ? std::vector<int>{0, 1, 2} : std::vector<int>{0};
     auto& key = request.key;
     request.templated = true;
     request.alignment = 512;
@@ -655,6 +658,14 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     // that read the job.
     // (The Anima and MOSS replays size their operators against the card's whole memory: the key's workspace.)
     plan::PlanRequest plan_request{plan::PlanKey("image", op, card.cuda_index(), card.total_vram_bytes())};
+    // What each family's trace finishes with, as its stage publishes it (stage_decomposers.cpp): Z-Image and
+    // Flux2 one tensor at slot 0; MOSS and Anima the stage's tensor at slot 0 and an inpaint's clean latent
+    // and keep mask at slots 1 and 2 (kSlot*Clean, kSlot*Keep; an inpaint-encode stage publishes only those
+    // two: its first tensor is the clean latent again, or none).
+    if (prepared->family == ModelFamily::ZImage || prepared->family == ModelFamily::Flux2)
+        plan_request.output_slots = {0};
+    else if (prepared->family == ModelFamily::Moss || prepared->family == ModelFamily::Anima)
+        plan_request.output_slots = {op.find("inpaint_encode") != std::string::npos ? -1 : 0, 1, 2};
     auto& key = plan_request.key;
     plan_request.detail = "width=" + std::to_string(width) + " height=" + std::to_string(height);
     key.count("dtype", static_cast<std::int64_t>(dtype)).count("max_depth", depths.maximum)

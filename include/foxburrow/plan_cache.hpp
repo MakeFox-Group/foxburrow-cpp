@@ -145,7 +145,9 @@ struct PlanRequest {
     // The bus slots of the tensors the trace finishes each alternative with (fb::finish_trace's outputs), in
     // their order: set where those are exactly what the stage publishes. The plans then carry them as
     // planned outputs (StageResourcePlan::outputs), from which the stage's consumers are planned before it
-    // ends. Empty: none are recorded, and its consumers are planned when it has published.
+    // ends. A slot below 0: that tensor is finished with but not published. A tensor that is not defined
+    // publishes nothing at its slot. Empty: none are recorded, and its consumers are planned when it has
+    // published.
     std::vector<int> output_slots{};
 
     // S3 as one rule for every family: a size of 0 or 1 goes into the key as a count and stays a constant (it

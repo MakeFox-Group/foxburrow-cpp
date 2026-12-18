@@ -855,7 +855,17 @@ Bot, embedding removal (2762d583), with Tier 5.4:
       (FoxBurrowWorker.cs:6870). T3 (pinned), T4 (idle, alone), T5-T7: OWED.
     - **2.3 T3 (part), T8 PASSED:** the store's `k/` holds 474 files and `v/` 567, GET /plan says keys 474,
       variants 567; no `[plan-store]` warning; the build id line says "42 files, 0 without a build id"; each
-      rebuild made a new directory and removed the last. T4 (restart, same binary) RUNNING 15:0x; T5-T7 OWED.
+      rebuild made a new directory and removed the last.
+    - **2.3 T4 PASSED 15:00** (restart on the same binary; build id and directory the same, nothing removed):
+      `round42_rrdb_t0` and `round42_ltxpads` again, 5 of 5 ok. Of 80 plan lines after the restart: 39
+      `template`, 15 `template+verify` (R3 coverage is the process's, not the store's: a stored variant is
+      verified again at each new class, as designed), 26 `trace`, every one a key not seen before ("no
+      variant yet") or a refusal with its rule. Read to the end: moss_hires_encode 1600x2112 traced again
+      though it had run before the restart. NOT the store: the two runs are two keys (`input.0.contiguous`
+      1 against a permuted layout, key_layout): RRDB's output reaches the encode contiguous or as a
+      permuted view, by which alternative ran. Noted for 2.6 (whether the encode should take one layout).
+    - T5 (corruption) and 1.1 T1 / convrot_check (both need the cards, so glucose is stopped a minute):
+      RUNNING 15:1x. T6, T7 OWED.
   - **Fix-audit round 2, 12-18** (Sonnet on 7ea78a70 / c6d54cc6: no compile error; 2 MEDIUM, 5 LOW, 1 NIT;
     all FIXED in a43b94e3, re-audit running beside the build). The dropped-base test now drops the base; a
     live base is compared with LibTorch's flags again; chains are cut when settled for good and freed link

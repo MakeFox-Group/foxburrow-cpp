@@ -53,6 +53,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -870,6 +871,38 @@ void check_safety() {
                 fail(std::string("safety: the computed-weight convolution case threw: ") + e.what());
             }
         }
+    }
+    // (f) R3's symbol rule (E19): a verified value is covered; another inside the verified range once two values
+    // are verified; outside the range never; a symbol with one legal value needs only it. Each case, read and
+    // unread alike, against what r3_symbol_missing says.
+    {
+        plan::SymbolInfo wide{"w", 2, 4096, 8, 0};      // every multiple of 8 in [8, 4096]
+        plan::SymbolInfo single{"s", 16, 16, 1, 0};     // one legal value
+        struct Case { const char* what; std::set<std::int64_t> seen; std::int64_t binding; const plan::SymbolInfo* sym;
+                      bool covered; };
+        const Case cases[] = {
+            {"nothing verified", {}, 512, &wide, false},
+            {"the one verified value", {512}, 512, &wide, true},
+            {"a second value, one verified", {512}, 640, &wide, false},
+            {"inside the range of two", {512, 1024}, 768, &wide, true},
+            {"a verified value of two", {512, 1024}, 1024, &wide, true},
+            {"below the range of two", {512, 1024}, 256, &wide, false},
+            {"above the range of two", {512, 1024}, 2048, &wide, false},
+            {"a symbol's only legal value, unverified", {}, 16, &single, false},
+            {"a symbol's only legal value, verified", {16}, 16, &single, true},
+        };
+        for (const bool read : {true, false})
+            for (const auto& c : cases) {
+                ++checks;
+                const auto why = plan::r3_symbol_missing(c.seen, c.binding, *c.sym, read);
+                if (why.empty() != c.covered)
+                    fail(std::string("safety: R3's rule, ") + c.what + (read ? "" : " (unread)") + ": " +
+                         (why.empty() ? "covered" : "not covered (" + why + ")") + ", expected " +
+                         (c.covered ? "covered" : "not covered"));
+            }
+        ++checks;
+        if (plan::r3_values_needed(wide) != plan::kR3Values || plan::r3_values_needed(single) != 1)
+            fail("safety: R3's value count is not min(kR3Values, the legal values)");
     }
     std::printf("safety: %d checks\n", checks);
 }

@@ -399,6 +399,8 @@ struct TemplateEntry {
     bool loaded = false;
 };
 
+}  // namespace
+
 // R3's symbol rule, one for every symbol, read or not (§4 R3, E19): a value verified itself, or any value inside
 // the verified range once kR3Values distinct values are verified (fewer when the symbol has fewer legal values).
 // A template's formulas are derived from the trace, not fitted to it, so more points prove nothing more about a
@@ -408,19 +410,22 @@ struct TemplateEntry {
 // (d)). Prod's own values make the count a requirement that is met: steps are 20, 30, sometimes 40 and 50, or
 // fixed by the model (owner 12-18: "If you're waiting for more, they will not come"), so a key's verification
 // ends within its first few jobs of a build. The periodic check stays (kCheckInterval).
-constexpr std::int64_t kR3Values = 2;
 std::int64_t r3_values_needed(const SymbolInfo& symbol) { return std::min<std::int64_t>(kR3Values, legal_values(symbol)); }
-// Empty when `binding` is covered by `seen` (the values R4 agreed at); else why not.
-std::string symbol_missing(const std::set<std::int64_t>& seen, std::int64_t binding, const SymbolInfo& symbol,
+std::string r3_symbol_missing(const std::set<std::int64_t>& seen, std::int64_t binding, const SymbolInfo& symbol,
                            bool read) {
     if (seen.contains(binding)) return {};
     const std::string name = "symbol " + symbol.name + (read ? "" : " (unread)");
     const auto need = r3_values_needed(symbol);
-    if (static_cast<std::int64_t>(seen.size()) < need)
-        return name + " verified at " + std::to_string(seen.size()) + " of " + std::to_string(need) + " values";
-    if (binding < *seen.begin() || binding > *seen.rbegin()) return name + " outside its verified range";
+    // (the range first, as before E19, so GET /plan's reason kinds keep their meaning; an empty set has no range)
+    if (!seen.empty() && (binding < *seen.begin() || binding > *seen.rbegin()))
+        return name + " outside its verified range";
+    if (seen.empty() || static_cast<std::int64_t>(seen.size()) < need)
+        return name + " verified at " + std::to_string(seen.size()) + " of " + std::to_string(std::max<std::int64_t>(need, 1)) +
+               " values";
     return {};
 }
+
+namespace {
 
 // What the R3 state says about one evaluation: whether it may skip the full trace.
 std::string r3_missing(const VariantState& s, const Signature& sig, std::span<const std::int64_t> bindings,
@@ -436,7 +441,7 @@ std::string r3_missing(const VariantState& s, const Signature& sig, std::span<co
     // (a value verified itself: S3's key constant, a size always the same, included; whether the variant reads the
     //  symbol only names it in the reason, and decides the memo key's star, templated_memo_key)
     for (std::size_t k = 0; k < bindings.size(); ++k)
-        if (auto why = symbol_missing(s.verified.at(k), bindings[k], symbols[k], s.read->at(k)); !why.empty())
+        if (auto why = r3_symbol_missing(s.verified.at(k), bindings[k], symbols[k], s.read->at(k)); !why.empty())
             return why;
     return {};
 }

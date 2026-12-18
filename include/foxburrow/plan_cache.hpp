@@ -17,6 +17,7 @@
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -168,6 +169,14 @@ inline constexpr PlanComparison kExactComparison{"remembered", "fresh", UINT64_M
 // R4 (§4) and the exact tier's check: `templated` against `traced`. Empty when they agree: every byte field
 // never under and at most `how.over_bytes` over, every other field equal, the same alternatives, the same
 // library operator counts, and the same number of nonzero allocations. Otherwise the first difference, named.
+// R3's symbol rule (§4 R3, E19): empty when `binding` is covered by `seen`, the values R4 agreed at (a value
+// verified itself, or one inside the verified range once kR3Values distinct values are verified, fewer when the
+// symbol has fewer legal values); else the reason, naming an unread symbol as such. One rule for every symbol.
+inline constexpr std::int64_t kR3Values = 2;
+std::int64_t r3_values_needed(const SymbolInfo& symbol);
+std::string r3_symbol_missing(const std::set<std::int64_t>& seen, std::int64_t binding, const SymbolInfo& symbol,
+                              bool read);
+
 std::string compare_plans(const std::vector<StageResourcePlan>& templated,
                           const std::vector<StageResourcePlan>& traced,
                           std::size_t templated_nonzero, std::size_t traced_nonzero,

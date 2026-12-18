@@ -893,24 +893,22 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
         for (int rows = 1; rows <= side; ++rows)
             for (int columns = 1; columns <= side && rows * columns <= kJTP3MaxSeqLen; ++columns)
                 order.push_back({{rows, columns}, order.size()});
-        // Each key's symbols' extremes and eight values across their ranges first, then the rest: the template's
-        // verification (R3) then covers every symbol of every key after a few dozen full traces. A side of 1 is
+        // Each key's symbols' extremes first, then the rest: R3 covers a symbol once it is verified at two values
+        // and a value lies inside the verified range (E19), so the two extremes cover every value between, and
+        // every symbol of every key is covered after a handful of full traces. A side of 1 is
         // a key count, not a symbol (PlanRequest::size, S3), so the grids are three keys: one row (the width a
         // symbol), one column (the height), and both sides 2 or more (both symbols). Each is spread with the
         // other side at its least: 1 for the first two, 2 for the third (whose sides reach maxseq / 2). In
         // rows-then-columns order every new side lay past the range verified so far, and in the third key a
         // row of 2 held its height at one value seen while the width ran, so every grid of rows 2 to 9 traced
-        // (1,402 traces of R3's values check, 268 of its range, in a 5,044-grid sweep: 12-17). (A side under 9
-        // has fewer than R3's eight values to give: its key traces every grid, as before; side is the edge
-        // limit over 16, at least 9 for any limit of 144 pixels or more.) The set of
+        // (1,402 traces of R3's values check, 268 of its range, in a 5,044-grid sweep: 12-17). The set of
         // grids, the seat (each field's largest over every grid) and the largest grid (ties by rank) are
         // unchanged.
         std::vector<std::pair<int, int>> first;
         const auto spread = [&](int least, int other) {
             const int most = std::min(side, kJTP3MaxSeqLen / other);
             if (most < least) return;
-            for (int i = 0; i < 8; ++i) {
-                const int value = least + static_cast<int>(static_cast<std::int64_t>(most - least) * i / 7);
+            for (const int value : {least, most}) {
                 first.emplace_back(value, other);
                 first.emplace_back(other, value);
             }

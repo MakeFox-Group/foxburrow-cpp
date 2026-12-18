@@ -156,5 +156,22 @@ most of those internal things, so we don't need to get picky about them."
   request-derived input shapes (the training segments' ahead replay, extended to every family), so the cold
   cost leaves the job's path. Research pass (web and code) before its design is written.
 
+## Bot rulings (owner 2026-12-18)
+
+- **MOSS sampler menu (list F.41): DROPPED.** A design decision: during MOSS's preview phase the user's
+  sampler choices are ignored on purpose. Revisited after the preview phase, if at all. No work.
+- **Wait estimates (list F.42):** "The wait estimates are kind of stupid, let's just drop them." Read as:
+  REMOVE the wait-estimate feature (`WaitEstimator.cs` and every place that shows its figure), not merely
+  drop the list item. TO CONFIRM with the owner before any code. If removed: every caller, string (5
+  languages) and setting goes with it (remove unused functions).
+- **Animate button on pictures too small to animate (list F.43): NO CHANGE.** Buttons do not move with
+  context (owner: "I don't like interface buttons that move with context"); the press is refused, as now.
+- **A claim reply after the bot gave up (list F.45, `FoxBurrowWorker.cs:6530-6537`): the bot CANCELS it on
+  the burrow.** Today a late reply is dropped and the burrow may run the job for nothing. The code's own
+  comment gives the reason it was left: the abandoned claim and a re-dispatched copy share the SAME job id on
+  the SAME burrow, so a cancel by job id could kill the legitimate re-dispatch. So the cancel must name the
+  ATTEMPT (the attempt epoch the job frames already carry), never the job id alone; the burrow cancels only
+  that attempt. Research pass on the burrow's cancel path and attempt identity before the code.
+
 ## Items still to discuss
 Every other item of the source list, in the owner's order.

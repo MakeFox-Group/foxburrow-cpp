@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "foxburrow/component_id.hpp"   // payload_hash_of, Digest128
+#include "foxburrow/file_publish.hpp"
 #include "foxburrow/fp_cache.hpp"       // the sha256 the registry already keeps
 
 #include <spdlog/spdlog.h>
@@ -163,34 +164,26 @@ void calib_save(const CalibId& id, const std::string& layout_digest,
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     const auto p   = file_for(dir, id, layout_digest);
-    // Write to a temp and rename, so a crash mid-write cannot leave a short file that
-    // the loader would have to be clever about.
-    // Unique per writer: two lanes calibrating the same key at once wrote the
-    // same "<file>.tmp" and renamed an interleaved file into place.
-    const auto tmp = p.string() + ".tmp." + std::to_string(::getpid()) + "."
-                   + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) {
-            static std::once_flag warned;
-            std::call_once(warned, [&] {
-                spdlog::warn("[fp8-calib] cannot write {} — calibration will not persist "
-                             "(this costs a slow first generation per load, nothing else)",
-                             tmp);
-            });
-            return;
-        }
-        Header h{};
-        h.count  = static_cast<std::uint32_t>(scales.size());
-        h.arch   = static_cast<std::uint32_t>(id.arch);
-        h.layout = digest64(layout_digest);
-        f.write(reinterpret_cast<const char*>(&h), sizeof(h));
-        f.write(reinterpret_cast<const char*>(scales.data()),
-                static_cast<std::streamsize>(scales.size() * sizeof(float)));
-        if (!f) { f.close(); std::filesystem::remove(tmp, ec); return; }
+    // Whole or not at all (publish_file: a temp of this writer's own, so two lanes calibrating the same key
+    // at once each publish a whole file). No checksum is needed beyond the header: not forced to disk.
+    try {
+        publish_file(p, [&](std::ostream& f) {
+            Header h{};
+            h.count  = static_cast<std::uint32_t>(scales.size());
+            h.arch   = static_cast<std::uint32_t>(id.arch);
+            h.layout = digest64(layout_digest);
+            f.write(reinterpret_cast<const char*>(&h), sizeof(h));
+            f.write(reinterpret_cast<const char*>(scales.data()),
+                    static_cast<std::streamsize>(scales.size() * sizeof(float)));
+        }, false);
+    } catch (const std::exception& e) {
+        static std::once_flag warned;
+        std::call_once(warned, [&] {
+            spdlog::warn("[fp8-calib] cannot write {} ({}) — calibration will not persist "
+                         "(this costs a slow first generation per load, nothing else)",
+                         p.string(), e.what());
+        });
     }
-    std::filesystem::rename(tmp, p, ec);
-    if (ec) std::filesystem::remove(tmp, ec);
 }
 
 }  // namespace foxburrow::fp8

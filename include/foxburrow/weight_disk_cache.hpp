@@ -28,6 +28,7 @@
 // is enforced after each save, oldest-used first: what keeps being served keeps
 // its entry, a one-off ages out.
 
+#include "foxburrow/file_publish.hpp"
 #include "foxburrow/host_storage_claim.hpp"
 
 #include <c10/core/ScalarType.h>
@@ -141,12 +142,7 @@ public:
     static constexpr int kMaxPending = 2;
 
 private:
-    struct Entry {
-        std::filesystem::path path;
-        std::uintmax_t bytes = 0;
-        std::filesystem::file_time_type used{};
-    };
-    std::vector<Entry> scan_entries() const;
+    std::vector<UsedFile> scan_entries() const;
     void reap();
     void index(const std::filesystem::path& path, const Metadata& extra);
     void unindex(const std::filesystem::path& path);

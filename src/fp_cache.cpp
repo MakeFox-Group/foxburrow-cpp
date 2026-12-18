@@ -1,5 +1,6 @@
 #include "foxburrow/fp_cache.hpp"
 #include "foxburrow/content_digest.hpp"
+#include "foxburrow/file_publish.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -184,23 +185,14 @@ void FpCache::put_keeping(const FpRow& row, std::string_view keep_prefix) {
 }
 
 void FpCache::rewrite_all_locked() {
-    std::error_code ec;
-    std::filesystem::create_directories(dir_, ec);
-    auto tmp = cache_path_;
-    tmp += ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f) {
-            spdlog::warn("fp_cache: cannot open {} for rewrite", tmp.string());
-            return;
-        }
-        for (const auto& [_, row] : rows_) {
-            f << safe_dump(record_json(row)) << "\n";
-        }
+    try {
+        publish_file(cache_path_, [&](std::ostream& f) {
+            for (const auto& [_, row] : rows_) f << safe_dump(record_json(row)) << "\n";
+        }, false);
+    } catch (const std::exception& e) {
+        spdlog::warn("fp_cache: rewriting {} failed ({}): the old file stays, rows changed since are in memory only "
+                     "until the next rewrite", cache_path_.string(), e.what());
     }
-    std::filesystem::rename(tmp, cache_path_, ec);
-    if (ec) spdlog::warn("fp_cache: rewrite rename {} -> {} failed: {}",
-                         tmp.string(), cache_path_.string(), ec.message());
 }
 
 void FpCache::rename_entry(const std::string& old_filename,

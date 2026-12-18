@@ -66,8 +66,8 @@ std::size_t WeightDiskCache::budget() const {
 // cache directory is shared with the other caches, the calibration files and
 // the band hints, and a reaper that swept the whole directory would delete
 // those too.
-std::vector<WeightDiskCache::Entry> WeightDiskCache::scan_entries() const {
-    std::vector<Entry> v;
+std::vector<UsedFile> WeightDiskCache::scan_entries() const {
+    std::vector<UsedFile> v;
     const auto d = dir();
     std::error_code ec;
     if (d.empty() || !std::filesystem::is_directory(d, ec)) return v;
@@ -129,27 +129,9 @@ void WeightDiskCache::configure(bool on, std::size_t budget_bytes) {
         index_.clear();
     }
     if (!on) return;
-    // A write a crash cut short leaves "<entry>.<pid>.<n>.tmp" (safetensors_write),
-    // which is no entry and so outside the budget: removed here unless the
-    // process that was writing it is alive (EPERM: alive, another user's; this
-    // process's own pid is a previous run's).
-    const auto d = dir();
-    std::error_code ec;
-    if (!d.empty() && std::filesystem::is_directory(d, ec)) {
-        const auto prefix = tag_ + "-";
-        for (const auto& de : std::filesystem::directory_iterator(d, ec)) {
-            const auto name = de.path().filename().string();
-            if (name.rfind(prefix, 0) != 0 || de.path().extension() != ".tmp") continue;
-            // <entry>.safetensors.<pid>.<n>.tmp
-            const auto marker = name.find(".safetensors.");
-            const long pid = marker == std::string::npos
-                ? 0 : std::strtol(name.c_str() + marker + 13, nullptr, 10);
-            if (pid > 0 && pid != ::getpid() && (::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM)) continue;
-            std::error_code removed;
-            if (std::filesystem::remove(de.path(), removed))
-                spdlog::info("[{}] removed unfinished write {}", tag_, name);
-        }
-    }
+    // A write a crash cut short leaves "<entry>.<pid>.<n>.tmp" (publish_file), which is no entry and so
+    // outside the budget: removed here unless the process that was writing it is alive.
+    remove_stale_temps(dir(), tag_ + "-", tag_);
     // What is already there: an entry of another magic or version is left out of
     // the index, and is removed when it is asked for.
     for (const auto& entry : scan_entries()) {
@@ -191,28 +173,7 @@ bool WeightDiskCache::touch(const Id& id) const {
 void WeightDiskCache::reap() {
     const std::size_t cap = budget();
     if (cap == 0) return;                       // enabled, no limit
-    auto v = scan_entries();
-    std::size_t total = 0;
-    for (const auto& e : v) total += e.bytes;
-    if (total <= cap) return;
-    std::sort(v.begin(), v.end(),
-              [](const Entry& a, const Entry& b) { return a.used < b.used; });
-    std::size_t freed = 0, n = 0;
-    for (const auto& e : v) {
-        if (total - freed <= cap) break;
-        std::error_code ec;
-        const auto sz = e.bytes;
-        if (!std::filesystem::remove(e.path, ec) || ec) continue;
-        unindex(e.path);
-        freed += sz;
-        ++n;
-        spdlog::info("[{}] reaped {} ({} MiB, least recently used)", tag_,
-                     e.path.filename().string(), sz >> 20);
-    }
-    if (n) {
-        spdlog::info("[{}] cache {} MiB after reaping {} entr{} (cap {} MiB)", tag_,
-                     (total - freed) >> 20, n, n == 1 ? "y" : "ies", cap >> 20);
-    }
+    for (const auto& gone : reap_oldest_used(scan_entries(), cap, tag_)) unindex(gone.path);
 }
 
 bool WeightDiskCache::identity_matches(const std::unordered_map<std::string, std::string>& metadata,

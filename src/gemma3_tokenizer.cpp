@@ -2,6 +2,8 @@
 
 #include "foxburrow/safetensors.hpp"
 
+#include "foxburrow/varint.hpp"
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -25,16 +27,16 @@ struct WireReader {
     bool done() const { return p >= end; }
 
     uint64_t varint() {
-        uint64_t r = 0;
-        int shift = 0;
-        while (p < end) {
-            const uint8_t b = *p++;
-            r |= static_cast<uint64_t>(b & 0x7f) << shift;
-            if (!(b & 0x80)) return r;
-            shift += 7;
-            if (shift > 63) throw std::runtime_error("spiece: varint overflow");
+        // (foxburrow::get_varint, the one copy; its errors named for this reader)
+        const std::string_view rest(reinterpret_cast<const char*>(p), static_cast<std::size_t>(end - p));
+        std::size_t at = 0;
+        try {
+            const auto value = foxburrow::get_varint(rest, at);
+            p += at;
+            return value;
+        } catch (const std::runtime_error& e) {
+            throw std::runtime_error(std::string("spiece: ") + e.what());
         }
-        throw std::runtime_error("spiece: truncated varint");
     }
 
     // Returns {field_number, wire_type}.

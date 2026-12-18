@@ -2122,6 +2122,21 @@ lines, 0 discards, 0 failures in /plan. Answered p99: sdxl denoise_base 1.26 ms,
 division entries, 1 symbol's values; denoise_hires and vae_decode: a symbol's range). Found: E6 (tiled plans
 keyed per size), fixed.
 
+*Round 37 (build 43 = e3550705, glucose idle, 12-17 18:33-18:37; fb_round37_prodmix.jsonl: 80 SDXL jobs drawn
+from prod's Illustrious size and step distributions, prod_shapes_2026-12-16.tsv, samplers Euler A / DPM++ 2M /
+Euler 6:3:1, random order, two workers), items 2, 3, 9, 10 on a prod-shaped mix:* 80/80 passed, 0 [error] lines,
+**0 discards in every op** (denoise_base, denoise_hires, text_encode, vae_decode: no template answer ever under its
+trace). denoise_base by quarter of the run: 16 template / 14 trace, then 29/2, 28/2, 27/4: templates answer from
+the second quarter, every one still verified (R3 asks 8 values of each symbol a key; 80 jobs spread over sizes,
+steps, three samplers and two cards fill no key). Refusals ("no variant applies", 22) are structural and add
+variants: region guards, and the convolution algorithm making one workspace more or fewer at a geometry (a
+kernel choice: §4, the variant does not serve it). Cost while R3 fills: a denoise verifying trace 1.27 s
+(98 of them, 124 s over the run's two lanes), vae_decode 12 ms (1,100), so a job on a key R3 has not covered
+pays about a second of planning on top of its seconds of work; it ends per key as coverage persists in the store
+(first-day counts, item 10 above). Template evaluation p50 3.6 ms live (the idle-clock effect, A4). Item 10's
+remaining question, how fast prod's own traffic fills the keys, is read from glucose's /plan snapshots once it
+serves prod.
+
 14. **Feasibility of the build-time pieces:** the `GenerateParams` X-macro migration (about 100 members,
    §5.6) and the AST check's accessor list run over today's src/ (how many reads it flags, which files the
    exclusion list needs).

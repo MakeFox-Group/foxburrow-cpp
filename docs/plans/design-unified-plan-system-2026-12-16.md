@@ -681,6 +681,21 @@ Rules for this list (owner, 2026-12-16):
   refusal; the step count is read by one function (sampler_steps) in the twelve samplers and the fused batch.
   The mutation runs of audit 60 were by hand (not a harness): recorded as such. compare_plans compares compute
   operations at 1e-9 relative (doubles), the byte fields exactly.
+  ROUND 35 (build 39 = 388cb8cd, glucose idle, 12-17 18:10): 6/6 passed, 0 errors, 0 discards (DPM++ 2M at 30
+  and 40 steps, UniPC 40, Heun hires, Euler 20 and 28). The store was empty (a new build hash), so every job's
+  stage traced in full ("no variant yet" 14 for denoise_base); the startup pixel-ceiling probes answered from
+  templates at 1.0-1.7 ms eval (denoise_base 1.27-1.72, denoise_hires 0.89-1.30); replay_mean.cycled_passes 3
+  (denoise_base) and 6 (denoise_hires): the periodic settle working on real UNet replays. The two Euler jobs
+  ran at once on the two cards (the card is in the key), so each was its key's first: the cross-count answer
+  is proven by plan_rules_check (every count 8-48 and 80 exact) and is read live from prod traffic as R3 fills
+  (8 verified step values a key). The outcome line now names a full trace's reason (6625a29c), so the next
+  round and prod show each trace's cause.
+  AUDIT 62 (Sonnet, 388cb8cd): no HIGH. Fixed (6625a29c): class 5 still held three replay paths (period 1
+  only; 1-2; 1-3): the class is now 4 plus the settle periods that may skip a whole period at the middle's
+  length (4-8), the seen sets 16-bit, store format 6; the escape stages now assert their structure (escape 4
+  tail 4: the re-decide ran; escape 5 a middle yet pinned: the need past 4) and escape 5's exactness at 40;
+  the four remaining step-count reads (pipeline.cpp img2img and hires) use sampler_steps; comments. Kept: a
+  third and later class each cost one more verifying trace a key while R3 fills (a cost, not an error).
 
 - [x] **A5** (build 119cb18f, 12-17 02:08, targeted sets plan_p1 25/25, h3_vae 2/2, sdxl_vae 12/12; 201
   execution-fit lines, 0 overdrafts) Open from that run, each investigated before the next build:

@@ -830,6 +830,32 @@ Bot, embedding removal (2762d583), with Tier 5.4:
     (chunk loops, six shapes, traced at their least and at 6 passes, exact at every count from each floor to
     8, whole chunks and short), 2.2c T1 (layout facts, dropped base), the "unevaluated" class: all in it.
   - **wait_clock_check: PASSED 12-18** (1.2 T1 and T2).
+  - **TESTS ON GLUCOSE 12-18 14:46-14:59 (build f16cfbb2a42008aa = 68a7783f; ordinary prod traffic beside
+    them; 0 `[error]` lines, 0 "template discarded" in the whole window):**
+    - **E20 T4 PASSED** (`round42_h3classes.ini`, 6 of 6 jobs ok): the h3_dit_sample key holds 2 variants
+      (8 or more on 1ef234eb). Lines: 576x576 trace "no variant yet"; 544x544 trace; 480x608 trace "loop
+      sage3_heads_owned runs 4 passes; its bodies serve 2" (the second variant, as T4 allows for (b));
+      then every job `template+verify` on "R3: a division entry" or "R3: a loop count class"; 0 discards.
+    - **E20 T5 PASSED** (`round42_ltxpads.ini`, 3 of 3 ok): no refusal names to_blocked or
+      ltx_feed_forward_tokens. SEEN, to read in 2.6: 768x640x121 was refused by the 536x536 variant with
+      "operator nvfp4_linear makes 0 workspaces at this geometry, 1 at the trace" (a second variant, not a
+      discard; whether the workspace count should be a class of one variant is the question).
+    - **2.2c T2 PASSED** (`round42_rrdb_t0.ini` 2 of 2, `round42_rrdb_t2.ini` 3 of 3: 1024x1536, 1280x1632,
+      1808x1152): first size of a dtype traces, every later one `template+verify variant=1/1`; rrdb
+      `discards {}`. **2.2c T3 PASSED by the LTX jobs:** ltx_vae_decode 58 "no variant yet", 16 "no variant
+      applies: guard N does not hold" (a guard, never a discard), 0 "R1: layout facts".
+    - **1.1 T2 PASSED, T5 seen:** 17 `[encode-hold]` take / commit / release triples (11 session=open, 6
+      reuse), every release `claim-ended`; 2 `action=refused` ("all 1 NVENC session(s) of cuda:1 are
+      leased, earmarked or being closed (it keeps its lane and slot until its encode is done)"), the job's
+      encode then placed and the job finished ok. T1 (video_encoder_check), T3 (three H3 overlapping), T4
+      (cancel in the window): OWED.
+    - **1.2 seen:** `[urgency] job=... spent its budget: waited 12964 ms of 12000 ms`, once a job, then
+      `[force]` lines for its later stages with the job's waited time (16864 ms), not a stage's; `[rtt]`
+      prints waited and served apart. Embeds say "of 1 ms": the bot sends 1 for them by design
+      (FoxBurrowWorker.cs:6870). T3 (pinned), T4 (idle, alone), T5-T7: OWED.
+    - **2.3 T3 (part), T8 PASSED:** the store's `k/` holds 474 files and `v/` 567, GET /plan says keys 474,
+      variants 567; no `[plan-store]` warning; the build id line says "42 files, 0 without a build id"; each
+      rebuild made a new directory and removed the last. T4 (restart, same binary) RUNNING 15:0x; T5-T7 OWED.
   - **Fix-audit round 2, 12-18** (Sonnet on 7ea78a70 / c6d54cc6: no compile error; 2 MEDIUM, 5 LOW, 1 NIT;
     all FIXED in a43b94e3, re-audit running beside the build). The dropped-base test now drops the base; a
     live base is compared with LibTorch's flags again; chains are cut when settled for good and freed link

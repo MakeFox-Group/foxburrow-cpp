@@ -369,6 +369,16 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   layer norm explaining its gamma/beta copies with constant shapes; they now take fb::shape of the operand,
   as its input copy already did. Searched: every other constant_shape operand site is either outside a trace
   (attention's no-trace fallback) or a packed parameter (image_family conversion).
+  AUDIT 92 (12-18, Sonnet; a1c44853): no finding above LOW. Parameter weights keep their constant geometry
+  (no trace entry: layout_of's constant_layout); weights made inside a trace take their ruled layout (R1
+  checked), now correct at other sizes; the no-trace path is unchanged; the copy's explained layout is checked
+  by explain_internal (a wrong one fails the trace, never a wrong template); prepare_convolution_use reads the
+  same geometry order. (LOW) No regression test covered a computed weight: plan_rules_check's safety section
+  gains case (e), a convolution with a 2n + 1-tap weight made by fb::arange and fb::view, traced at 8 and at
+  20, each template's answer at the other size checked by R4 against a fresh trace (cuDNN prepared on card 0).
+  (LOW, no change) the store's kFormat is not bumped: a variant from before the fix is never served, because
+  the store is keyed by the build hash (the binary's path, size, mtime and inode, and the CUDA and cuDNN
+  versions) and drops other builds' directories at start. (NIT, kept) a small Layout copy per use.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

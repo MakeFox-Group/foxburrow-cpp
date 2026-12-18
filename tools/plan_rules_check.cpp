@@ -761,6 +761,57 @@ void check_safety() {
             }
         }
     }
+    // (e) A library operator whose weight the stage computes (E18: the regional mask blur's gaussian, 2r + 1 taps
+    // with r a formula of the latent): the convolution use must take the weight's sizes as the trace knows them.
+    // As constants, the template traced at n = 8 prepares a 17-tap convolution at every n, and its answer at
+    // n = 20 differs from the trace's (compute, and the cuDNN geometry the run would not find). Traced at 8 and
+    // at 20, each template must pass R4 against a fresh trace at the other's size (compute equal to 1e-9).
+    {
+        struct Traced { std::shared_ptr<plan::PlanVariant> variant; std::vector<foxburrow::StageResourcePlan> plans;
+                        std::size_t nonzero = 0; };
+        const auto traced = [](std::int64_t value) {
+            Traced out;
+            plan::PlanTrace trace("safety:conv_weight", 64, false);
+            const auto n = trace.declare({"n", 4, 32}, value);
+            foxburrow::StageResourcePlan plan;
+            std::vector<plan::PlanDraft> drafts;
+            {
+                foxburrow::MetaOperatorPlanningScope operators(0, plan, std::size_t{256} << 20);
+                foxburrow::MetaAllocationTraceScope scope(64);
+                const auto k = n * 2 + 1;
+                const auto weight = fb::view(fb::arange(k, kF), {1, 1, k, 1});
+                const auto y = at::conv2d(fb::empty({1, 1, n * 3, 8}, kF), weight);
+                drafts.push_back(fb::draft_of(plan));
+                fb::finish_trace(drafts.front(), scope, {y});
+            }
+            trace.finish();
+            out.nonzero = trace.skipped_nonzero();
+            for (const auto& a : trace.allocations()) out.nonzero += a.asked > 0 ? 1 : 0;
+            out.plans.push_back(drafts.front().plan);
+            out.variant = plan::PlanVariant::compile(trace, std::move(drafts));
+            return out;
+        };
+        for (const auto [at, asked] : {std::pair<std::int64_t, std::int64_t>{8, 20}, {20, 8}}) {
+            try {
+                ++checks;
+                const auto t = traced(at);
+                const auto answer = t.variant->evaluate(std::span<const std::int64_t>(&asked, 1), 0);
+                if (!answer.applies) {
+                    fail("safety: the computed-weight convolution traced at " + std::to_string(at) + " refused n = " +
+                         std::to_string(asked) + " (" + answer.reason + ")");
+                    continue;
+                }
+                const auto fresh = traced(asked);
+                if (const auto d = plan::compare_plans(answer.plans, fresh.plans, answer.nonzero_allocations,
+                                                         fresh.nonzero);
+                    !d.empty())
+                    fail("safety: the computed-weight convolution traced at " + std::to_string(at) + " answered n = " +
+                         std::to_string(asked) + " unlike its trace: " + d);
+            } catch (const std::exception& e) {
+                fail(std::string("safety: the computed-weight convolution case threw: ") + e.what());
+            }
+        }
+    }
     std::printf("safety: %d checks\n", checks);
 }
 

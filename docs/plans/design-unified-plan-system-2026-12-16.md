@@ -11,6 +11,20 @@ service. Every discovery is written into this file the moment it is made (owner,
 
 **12-17 ~19:00: owner ordered glucose back into prod; workers id 43 set enabled = 1 (build 43, conf/foxburrow.ini);
 owner reloads the bot. Item 1: owner "just go with it", compares on prod.**
+- [ ] **E7** (FOUND ON PROD 12-17 19:39, glucose's first hour back) h3_dit_sample at 768x1344 (second pass, VDN
+  attention): "template discarded: R2: allocation 742 (21823488 bytes) made by aten::empty inside aten::matmul is
+  no output's storage". H3 VDN's batched matmuls on a transposed operand (readout = q @ state^T and kin) take
+  _matmul_impl's batched path, whose reshape of the expanded operand cannot view and copies: a temporary inside
+  the ruled aten::matmul, which R2 refuses (the job ran on an exact trace: correct, but every such job traces).
+  Rejected: aten::matmul transparent (its children would take LibTorch's plain integer sizes, computed inside
+  _matmul_impl, as constants: a template wrong at other sizes). FIX (81db2f73): fb::matmul (every engine site
+  calls it; no direct at::matmul exists) runs LibTorch's whole _matmul_impl on Meta, operator for operator with
+  Dims (LinearAlgebra.cpp:1921-2190 at cf30153c: dot; mv; vector @ matrix; should_fold's fold to one mm/mv, its
+  stride test and empty case as guards; the batched path's infer_size broadcast, expand, reshape, bmm,
+  _unsafe_view as a view), so every size is a formula and the copy is the ruled reshape's own output. Rules for
+  aten::mv and aten::dot. plan_rules_check: every branch a case (matmul_4d_t is the prod failure), plus
+  check_matmul_reference (the decomposition's output layout against LibTorch's own matmul on CPU tensors, whose
+  _matmul_impl is CUDA's). Calls with an operand requiring grad keep LibTorch's matmul (its rule; R2 refuses).
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

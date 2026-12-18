@@ -492,6 +492,12 @@ Bot:
   `NoteResultMessageAsync` are removed again. Answered, not changed: the pressed old message cannot be
   redrawn (that is why the result is resent); a follow-up notice raised while its resend drains waits one
   turn of the chat's pending queue. NIT "a,emb, BREAK b" gives "a,BREAK b": to fix with the next bot change.
+- 6.8 RE-AUDITED 12-18 (Sonnet on d1433d53: no HIGH; 2 MEDIUM, 4 LOW, 2 NIT). FIXED in bot aded544e
+  (built, test bot restarted): a job's message id is used only in the job's own chat
+  (`FoxSendQueue.ResultMessageInAsync`), so an admin's press from another chat neither compares nor answers
+  a foreign id; a resend whose record cannot be written still serves the press; waiting resends are per
+  user; plain insert. `queue_resends` CREATED ON PROD 12-18 (new table, before the update). Kept: a failed
+  lookup in `FetchByMessage` is logged and reads as no picture, as its first query's failure always did.
 - 6.8 WRITTEN 12-18 (bot a4aa791f; its audit is running; the bot build is running). A result sent again
   becomes the job's message (`SetMessageID`), so a later press on the old message finds a result message
   with a later id and gives it the buttons, or answers it, with no upload; one resend of a job at a time
@@ -521,7 +527,13 @@ Bot:
   the uca1400 collation is on `embedding_stats` alone, which has no text column, on MariaDB 12.3 both
   sides; type names match ignoring case as the table's own collation does.) The broad catch at `FoxGenerate.cs:1723`; the boot sweep's two clocks; the collation in two SQL
   files; type names matched ignoring case (F.48).
-- 6.13 The LoRA trainer page's hard-coded families (A.3).
+- 6.13 WRITTEN 12-18 (bot 7fcf7105, built, test bot restarted; audit running). No family is written in
+  the page any more: each family's starting values, each kind's values on it, the settings only it has, its
+  preview guidance and its seconds a picture are `FoxLoraTraining.FamilyProfile`, sent in
+  `LoraTraining:Options`; the page shows what is sent (`familyInfo`, `startingValues`, fields shown by the
+  family's `Fields`), a new job starts on the first family listed. TEST owed: the page on the test bot (an
+  SDXL and an Anima job: the same starting values as before, the family's fields shown). Was: the LoRA
+  trainer page's hard-coded families (A.3).
 - 6.14 A sync PR to MakeFox-Group/makefoxbot when a batch of bot work is finished (A.6; outward-facing: on
   the owner's word each time).
 
@@ -764,6 +776,13 @@ Bot, embedding removal (2762d583), with Tier 5.4:
     a shared body is deleted only when the file itself does not read; the tally survives a failed startup
     sweep; one UTF-8 trim; key records range-checked; a body hashed once. Kept, with the reason written at
     the site: `load` waits for a sweep under its entry (shorter than the trace a miss costs).
+  - **Fix-audit round 2, 12-18** (Sonnet on 7ea78a70 / c6d54cc6: no compile error; 2 MEDIUM, 5 LOW, 1 NIT;
+    all FIXED in a43b94e3, re-audit running beside the build). The dropped-base test now drops the base; a
+    live base is compared with LibTorch's flags again; chains are cut when settled for good and freed link
+    by link; a view rule's copy is told by its storage; `list_store` throws so the tally is kept; fields
+    without atoms are refused before the replay; new test case "unevaluated" (division class 4, loop not
+    reached). Answered: the `Runs` Unreadable-beside-Yes path cannot be reached through `evaluate` (a
+    reached loop with an unreadable count refuses in the loops' pass first), so it has no test of its own.
   - **2.2c fix audit 12-18** (Sonnet on 420c0bc6: 1 HIGH compile error, 1 MEDIUM dead base, LOWs): FIXED in
     7ea78a70 (views share their base's layout cell; a fresh non-contiguous output is settled by proof).
     To read on the first run: whether `pool.prove` discharges the channels-last comparisons.

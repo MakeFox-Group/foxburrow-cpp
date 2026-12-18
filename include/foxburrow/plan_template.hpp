@@ -60,6 +60,13 @@ void set_plan_field(StageResourcePlan& plan, PlanField field, std::int64_t value
 // One alternative as a family's trace fills it: the concrete plan the trace produced (exactly what a full
 // trace returns), and, for every field that depends on the shape, its expression. A field with no
 // expression is the same for every job of the key (R4 checks that on every verification).
+// The formulas of one PlannedOutput (plan.outputs, the same index, holds the traced numbers): kNoExpr where
+// the number is a constant of the trace.
+struct DraftOutput {
+    std::vector<ExprId> sizes{}, strides{};
+    ExprId storage_offset = kNoExpr, storage_bytes = kNoExpr;
+};
+
 struct PlanDraft {
     StageResourcePlan plan;
     const void* traced_plan = nullptr;   // the plan object MetaOperatorPlanningScope filled (OperatorUse::plan)
@@ -79,6 +86,18 @@ struct PlanDraft {
     double traced_use_compute = 0.0;
     std::uint64_t traced_once_use_invocations = 0;   // (their part made in a plan::OnceWorkScope)
     double traced_once_use_compute = 0.0;
+    // plan.outputs' formulas (fb::finish_trace): one per planned output, or none in an exact trace.
+    std::vector<DraftOutput> outputs{};
+    // Every expression of `outputs`.
+    template <typename F>
+    void each_output_expr(F&& f) const {
+        for (const auto& o : outputs) {
+            for (const auto e : o.sizes) f(e);
+            for (const auto e : o.strides) f(e);
+            f(o.storage_offset);
+            f(o.storage_bytes);
+        }
+    }
 };
 
 // ---- the program -----------------------------------------------------------------------------------------

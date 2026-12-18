@@ -303,8 +303,23 @@ void plan_tile_groups(const std::string& name, const foxburrow::TileAxis& ys, co
 // The peak and pool are the scope's whole-run figures in a template (its body's simulation to the end): an
 // alternative finished while its scope keeps allocating for another is evaluated at least as large as traced,
 // never smaller. Give each alternative its own scope where that matters.
+// `outputs` are also recorded as the plan's planned outputs (StageResourcePlan::outputs, with their formulas in
+// a template) when the trace's request names their bus slots (PlanRequest::output_slots, TraceOutputSlots):
+// then they must be the stage's published outputs in that order, one per slot (else std::logic_error).
 void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAllocationTraceScope& scope,
                   const std::vector<at::Tensor>& outputs);
+// The bus slots of the outputs this thread's trace finishes with (plan_cache's traces set it around a
+// request's trace; set and read on the tracing thread only). Null or empty: none are recorded.
+class TraceOutputSlots {
+public:
+    explicit TraceOutputSlots(const std::vector<int>* slots);
+    ~TraceOutputSlots();
+    TraceOutputSlots(const TraceOutputSlots&) = delete;
+    TraceOutputSlots& operator=(const TraceOutputSlots&) = delete;
+
+private:
+    const std::vector<int>* outer_;
+};
 // The same finish for a simulation that is not a Meta allocator scope (a hand-written plan's ResourceLiveness):
 // its body's serial, alignment and capture, its peak and pool, the output as a Dim.
 void finish_simulation(foxburrow::plan::PlanDraft& draft, std::uint64_t body_serial, std::size_t alignment,

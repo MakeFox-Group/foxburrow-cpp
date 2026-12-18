@@ -142,6 +142,11 @@ struct PlanRequest {
     // The per-job parts (prepared models, retained components, owners), applied to every result.
     std::function<void(std::vector<StageResourcePlan>&)> finish{};
     std::string detail{};   // for the log line ("width=1280 height=720")
+    // The bus slots of the tensors the trace finishes each alternative with (fb::finish_trace's outputs), in
+    // their order: set where those are exactly what the stage publishes. The plans then carry them as
+    // planned outputs (StageResourcePlan::outputs), from which the stage's consumers are planned before it
+    // ends. Empty: none are recorded, and its consumers are planned when it has published.
+    std::vector<int> output_slots{};
 
     // S3 as one rule for every family: a size of 0 or 1 goes into the key as a count and stays a constant (it
     // changes which code runs); any other size is a symbol (`modulus`: its value is only ever this residue).

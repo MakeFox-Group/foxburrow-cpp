@@ -861,6 +861,28 @@ void plan_region(const std::string& name, const std::function<void()>& body) {
 
 // ---- finish_trace ------------------------------------------------------------------------------------------
 
+namespace {
+// One output's storage, in bytes as asked (before the device alignment): outside a trace the storage's own;
+// in one its formula, the allocation that made it, else the tensor's own span when it covers the whole
+// storage. Never a plain number in a formula's place (that would pin a shape-dependent size): such an
+// output fails the trace. The one formula of output_bytes and of a planned output's storage_bytes.
+Dim output_storage_bytes(PlanTrace* trace, const at::Tensor& t) {
+    const auto nbytes = static_cast<std::int64_t>(t.storage().nbytes());
+    if (!trace) return Dim(nbytes);
+    if (const auto id = foxburrow::plan::detail::traced_allocation_id(t)) {
+        const auto& a = trace->allocations().at(*id);
+        if (a.formula != foxburrow::plan::kNoExpr) return Dim::symbolic(a.asked, a.formula);
+    }
+    const auto span = foxburrow::plan::storage_bytes(trace->layout_of(t), t.element_size());
+    if (span.traced_value() != nbytes) {
+        trace->fail("plan: an output whose storage (" + std::to_string(nbytes) + " bytes) is neither a traced "
+                    "allocation nor spanned by the tensor (" + std::to_string(span.traced_value()) + ")");
+        return Dim(nbytes);
+    }
+    return span;
+}
+}  // namespace
+
 Dim output_bytes(const std::vector<at::Tensor>& outputs) {
     auto* trace = PlanTrace::active();
     // (S9: a stage output's layout is read by whatever takes it next, outside this trace)
@@ -870,31 +892,69 @@ Dim output_bytes(const std::vector<at::Tensor>& outputs) {
     for (const auto& t : outputs) {
         if (!t.defined() || !t.numel()) continue;
         if (!seen.insert(t.storage().unsafeGetStorageImpl()).second) continue;
-        const auto nbytes = static_cast<std::int64_t>(t.storage().nbytes());
-        if (!trace) {
-            total += Dim(static_cast<std::int64_t>(foxburrow::aligned_device_tensor_bytes(t.storage().nbytes())));
-            continue;
-        }
-        // The storage's formula: the allocation that made it, else the tensor's own span when it covers the
-        // whole storage. Never a plain number in its place (that would pin a shape-dependent size).
-        if (const auto id = foxburrow::plan::detail::traced_allocation_id(t)) {
-            const auto& a = trace->allocations().at(*id);
-            if (a.formula != foxburrow::plan::kNoExpr) {
-                total += align_up(Dim::symbolic(a.asked, a.formula), kDeviceAlign);
-                continue;
-            }
-        }
-        const auto span = foxburrow::plan::storage_bytes(trace->layout_of(t), t.element_size());
-        if (span.traced_value() != nbytes) {
-            trace->fail("plan: an output whose storage (" + std::to_string(nbytes) + " bytes) is neither a traced "
-                        "allocation nor spanned by the tensor (" + std::to_string(span.traced_value()) + ")");
-            total += Dim(static_cast<std::int64_t>(foxburrow::aligned_device_tensor_bytes(t.storage().nbytes())));
-            continue;
-        }
-        total += align_up(span, kDeviceAlign);
+        // (512 either way: aligned_device_tensor_bytes outside a trace, the same rounding as a formula in one)
+        total += align_up(output_storage_bytes(trace, t), kDeviceAlign);
     }
     return total;
 }
+
+namespace {
+thread_local const std::vector<int>* trace_output_slots = nullptr;
+
+// finish_trace's planned outputs: each output's layout and storage as the trace explains them.
+void record_outputs(foxburrow::plan::PlanDraft& draft, const std::vector<at::Tensor>& outputs) {
+    draft.plan.outputs.clear();
+    draft.outputs.clear();
+    if (!trace_output_slots || trace_output_slots->empty()) return;
+    const auto& slots = *trace_output_slots;
+    if (slots.size() != outputs.size())
+        throw std::logic_error("plan: the request names " + std::to_string(slots.size()) + " output slots and its "
+                               "trace finished with " + std::to_string(outputs.size()) + " outputs");
+    auto* trace = PlanTrace::active();
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        const auto& t = outputs[i];
+        if (!t.defined()) throw std::logic_error("plan: a planned output is no tensor");
+        const auto layout = trace ? trace->layout_of(t) : foxburrow::plan::constant_layout(t);
+        // (the storage's bytes as asked; of an empty output, which output_bytes does not count, its own)
+        const auto bytes = t.numel() ? output_storage_bytes(trace, t)
+                                     : Dim(static_cast<std::int64_t>(t.storage().nbytes()));
+        foxburrow::PlannedOutput planned;
+        foxburrow::plan::DraftOutput formulas;
+        planned.slot = slots[i];
+        planned.dtype = static_cast<int>(t.scalar_type());
+        const auto number = [](const Dim& dim, std::int64_t& value, foxburrow::plan::ExprId& formula) {
+            value = dim.traced_value();
+            formula = dim.expr();
+        };
+        planned.sizes.resize(layout.sizes.size());
+        formulas.sizes.resize(layout.sizes.size());
+        planned.strides.resize(layout.strides.size());
+        formulas.strides.resize(layout.strides.size());
+        if (layout.sizes.size() != layout.strides.size() ||
+            static_cast<std::int64_t>(layout.sizes.size()) != t.dim())
+            throw std::logic_error("plan: a planned output's traced layout has another rank than the tensor");
+        for (std::size_t d = 0; d < layout.sizes.size(); ++d) {
+            number(layout.sizes[d], planned.sizes[d], formulas.sizes[d]);
+            number(layout.strides[d], planned.strides[d], formulas.strides[d]);
+            // (the traced layout is the tensor's own at the traced sizes, or the trace explains another tensor)
+            if (planned.sizes[d] != t.size(static_cast<std::int64_t>(d)) ||
+                planned.strides[d] != t.stride(static_cast<std::int64_t>(d)))
+                throw std::logic_error("plan: a planned output's traced layout is not the tensor's");
+        }
+        number(layout.offset, planned.storage_offset, formulas.storage_offset);
+        if (planned.storage_offset != t.storage_offset())
+            throw std::logic_error("plan: a planned output's traced offset is not the tensor's");
+        number(bytes, planned.storage_bytes, formulas.storage_bytes);
+        draft.plan.outputs.push_back(std::move(planned));
+        draft.outputs.push_back(std::move(formulas));
+    }
+}
+}  // namespace
+
+TraceOutputSlots::TraceOutputSlots(const std::vector<int>* slots) : outer_(trace_output_slots) {
+    trace_output_slots = slots;
+}
+TraceOutputSlots::~TraceOutputSlots() { trace_output_slots = outer_; }
 
 namespace {
 // The one finish: `body` is the simulation's body in the recording trace (read only when one records).
@@ -952,6 +1012,7 @@ void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAlloca
                   const std::vector<at::Tensor>& outputs) {
     finish_body(draft, [&](PlanTrace& trace) { return trace.body_of(scope); }, scope.peak_bytes(),
                 scope.graph_pool_bytes(), output_bytes(outputs));
+    record_outputs(draft, outputs);
 }
 
 void finish_simulation(foxburrow::plan::PlanDraft& draft, std::uint64_t body_serial, std::size_t alignment,

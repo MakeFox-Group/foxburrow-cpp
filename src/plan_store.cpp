@@ -37,7 +37,7 @@ namespace foxburrow::plan::store {
 namespace {
 
 // (4: once-a-stage work, design B17; 6: count classes 4-8, one a settle period that may skip, 16-bit seen sets)
-constexpr std::uint32_t kFormat = 8;   // (8: where each guard and loop runs, why each variant was made, two facts a division)
+constexpr std::uint32_t kFormat = 9;   // (9: each draft's planned outputs and their formulas)
 
 // ---- fields: varints (signed ones zigzag), doubles as 8 little-endian bytes ---------------------------------
 // (fixed 8-byte integers made the store 5.45 times larger: nearly every field is a small index)
@@ -98,6 +98,7 @@ public:
         if (v > 0xffffffffu) throw std::runtime_error("plan store: a 32-bit field out of range");
         return static_cast<std::uint32_t>(v);
     }
+    std::size_t remaining() const { return in_.size() - at_; }
     // (an element is a byte at least, so a count past the bytes left is no count)
     std::size_t count() {
         const auto n = u64();
@@ -781,6 +782,28 @@ std::string encode_variant(const PlanVariant& v) {
         w.f64(d.traced_use_compute);
         w.u64(d.traced_once_use_invocations);
         w.f64(d.traced_once_use_compute);
+        // (the planned outputs: the traced numbers, each with its formula; compile and evaluate hold the two
+        //  lists to one length and each output's ranks to its formulas')
+        if (d.outputs.size() != d.plan.outputs.size()) throw std::logic_error("plan store: a draft's output formulas");
+        // (a formula or none: 0 for a constant of the trace, else the node's index + 1)
+        const auto formula = [&](ExprId e) { w.u64(e == kNoExpr ? 0 : std::uint64_t{e} + 1); };
+        w.u64(d.outputs.size());
+        for (std::size_t o = 0; o < d.outputs.size(); ++o) {
+            const auto& out = d.plan.outputs[o];
+            const auto& from = d.outputs[o];
+            if (from.sizes.size() != out.sizes.size() || from.strides.size() != out.strides.size() ||
+                out.sizes.size() != out.strides.size())
+                throw std::logic_error("plan store: a planned output's rank");
+            w.i64(out.slot);
+            w.i64(out.dtype);
+            w.u64(out.sizes.size());
+            for (std::size_t k = 0; k < out.sizes.size(); ++k) {
+                w.i64(out.sizes[k]); formula(from.sizes[k]);
+                w.i64(out.strides[k]); formula(from.strides[k]);
+            }
+            w.i64(out.storage_offset); formula(from.storage_offset);
+            w.i64(out.storage_bytes); formula(from.storage_bytes);
+        }
     });
     w.list(v.division_nodes(), [&](ExprId e) { w.u64(e); });
     w.u64(v.traced_nonzero_allocations());
@@ -899,6 +922,30 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
         d.traced_use_compute = r.f64();
         d.traced_once_use_invocations = r.u64();
         d.traced_once_use_compute = r.f64();
+        const auto formula = [&]() -> ExprId {
+            const auto e = r.u64();
+            if (e > node_count) throw std::runtime_error("plan store: an output formula beyond the pool");
+            return e ? static_cast<ExprId>(e - 1) : kNoExpr;
+        };
+        const auto outputs = r.u64();
+        // (each output is at least six bytes: a count the file cannot hold is refused before anything is reserved)
+        if (outputs > r.remaining() / 6) throw std::runtime_error("plan store: planned outputs");
+        for (std::uint64_t o = 0; o < outputs; ++o) {
+            PlannedOutput out;
+            DraftOutput from;
+            out.slot = static_cast<int>(r.i64());
+            out.dtype = static_cast<int>(r.i64());
+            const auto rank = r.u64();
+            if (rank > r.remaining() / 4) throw std::runtime_error("plan store: a planned output's rank");
+            for (std::uint64_t k = 0; k < rank; ++k) {
+                out.sizes.push_back(r.i64()); from.sizes.push_back(formula());
+                out.strides.push_back(r.i64()); from.strides.push_back(formula());
+            }
+            out.storage_offset = r.i64(); from.storage_offset = formula();
+            out.storage_bytes = r.i64(); from.storage_bytes = formula();
+            d.plan.outputs.push_back(std::move(out));
+            d.outputs.push_back(std::move(from));
+        }
         v->drafts_.push_back(std::move(d));
     });
     r.list([&] { v->divisions_.push_back(expr()); });

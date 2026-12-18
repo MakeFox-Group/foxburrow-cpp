@@ -365,6 +365,23 @@ std::string compare_plans(const std::vector<StageResourcePlan>& templated, const
             a.sage_plans.size() != b.sage_plans.size() || a.nvfp4_plans.size() != b.nvfp4_plans.size())
             return where + "library operator counts differ";
         if (a.workspace_prewarm.size() != b.workspace_prewarm.size()) return where + "workspace_prewarm differs";
+        // (the planned outputs: exact, each a layout its consumer's plan is keyed on)
+        if (a.outputs != b.outputs) {
+            const auto text = [](const std::vector<PlannedOutput>& outputs) {
+                const auto list = [](const std::vector<std::int64_t>& numbers) {
+                    std::string l;
+                    for (const auto n : numbers) l += (l.empty() ? "" : ",") + std::to_string(n);
+                    return l;
+                };
+                std::string s;
+                for (const auto& o : outputs)
+                    s += fmt::format("{}slot {} dtype {} sizes [{}] strides [{}] offset {} bytes {}", s.empty() ? "" : "; ",
+                                     o.slot, o.dtype, list(o.sizes), list(o.strides), o.storage_offset,
+                                     o.storage_bytes);
+                return s.empty() ? std::string("none") : s;
+            };
+            return where + "planned outputs" + A + text(a.outputs) + B + text(b.outputs);
+        }
         if (a.streamed != b.streamed || a.stream_when_best != b.stream_when_best || a.complete != b.complete)
             return where + "streamed/complete flags differ";
     }
@@ -766,7 +783,10 @@ Traced template_trace(const PlanRequest& request) {
         for (std::size_t k = 0; k < request.symbols.size(); ++k)
             symbols.push_back(trace.declare(request.symbols[k], request.bindings.at(k)));
         out.cuda = request.key.cuda_index();
-        drafts = request.trace(symbols);
+        {
+            const fb::TraceOutputSlots slots(&request.output_slots);
+            drafts = request.trace(symbols);
+        }
         trace.finish();
         for (const auto& a : trace.allocations()) out.nonzero += a.asked > 0 ? 1 : 0;
         out.nonzero += trace.skipped_nonzero();   // (the settled passes fb::plan_repeat skipped)
@@ -804,7 +824,12 @@ Traced template_trace(const PlanRequest& request) {
 std::vector<StageResourcePlan> exact_trace(const PlanRequest& request) {
     std::vector<Dim> symbols;
     for (const auto b : request.bindings) symbols.emplace_back(b);
-    auto plans = plans_of(request.trace(symbols), request.per_stage);
+    std::vector<PlanDraft> drafts;
+    {
+        const fb::TraceOutputSlots slots(&request.output_slots);
+        drafts = request.trace(symbols);
+    }
+    auto plans = plans_of(drafts, request.per_stage);
     if (trace_capture) trace_capture->push_back(plans);
     return plans;
 }

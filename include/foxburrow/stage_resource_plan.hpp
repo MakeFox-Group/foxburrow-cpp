@@ -84,6 +84,17 @@ struct ResidentLoadLayoutPlan {
     std::size_t bytes = 0;
 };
 
+// One published output as its stage's plan predicts it: what the bus will hold at `slot` when the stage ends.
+// A template evaluates every number at the job's sizes, as it does a plan's fields.
+struct PlannedOutput {
+    int slot = 0;
+    std::vector<std::int64_t> sizes, strides;
+    std::int64_t storage_offset = 0;
+    std::int64_t storage_bytes = 0;   // the storage's bytes as asked (fb::output_bytes' formula before alignment)
+    int dtype = 0;                    // c10::ScalarType's number (this header does not include torch)
+    bool operator==(const PlannedOutput&) const = default;
+};
+
 // One executable alternative. Fields describe simultaneous peak ownership;
 // neither a cache label nor a byte count grants a sharing credit. The allocator
 // resolves immutable allocation generations when it commits this declaration.
@@ -170,6 +181,9 @@ struct StageResourcePlan {
     // measured library-workspace bound. An incomplete declaration cannot be
     // represented as production evidence by a successful small workload.
     bool complete = false;
+    // The stage's published outputs as this plan predicts them (PlannedOutput), for planning its consumers
+    // before it ends. Empty: not declared (its request named no output slots).
+    std::vector<PlannedOutput> outputs;
 
     [[nodiscard]] bool tiled() const noexcept {
         return tile_width > 0 || tile_height > 0 || tile_frames > 0 || attention_query_tile > 0;

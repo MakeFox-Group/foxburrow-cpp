@@ -1192,6 +1192,8 @@ void PlanVariant::index() {
     for (const auto& site : program_.sites) if (site.use == kNoIndex) value_roots.push_back(site.bytes);
     for (const auto& u : program_.uses) value_roots.insert(value_roots.end(), u.geometry.begin(), u.geometry.end());
     for (const auto& draft : drafts_) for (const auto& [field, e] : draft.fields) value_roots.push_back(e);
+    for (const auto& draft : drafts_)
+        draft.each_output_expr([&](ExprId e) { if (e != kNoExpr) value_roots.push_back(e); });
     for (const auto d : divisions_) value_roots.push_back(d);
     guard_nodes_ = pool_.closure(guard_roots);
     std::vector<std::uint8_t> in_guards(pool_.size(), 0);
@@ -1274,6 +1276,7 @@ std::vector<bool> PlanVariant::read_symbols(bool evaluated) const {
     for (const auto& loop : program_.loops) root(loop.count);
     for (const auto& u : program_.uses) for (const auto e : u.geometry) root(e);
     for (const auto& draft : drafts_) for (const auto& [field, e] : draft.fields) root(e);
+    for (const auto& draft : drafts_) draft.each_output_expr(root);   // (a planned output is read by its consumer)
     for (const auto& g : guards_) { root(g.lhs); root(g.rhs); }
     if (evaluated) for (const auto d : divisions_) root(d);
     while (!stack.empty()) {
@@ -2290,6 +2293,14 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
             for (const auto& [field, expr] : draft.fields)
                 if (unreadable(expr)) return result;
     }
+    {
+        // (a planned output's numbers have no atom: read like the fields, with or without a failed node)
+        bool output_unreadable = false;
+        if (!tainted.empty())
+            for (const auto& draft : drafts_)
+                draft.each_output_expr([&](ExprId e) { output_unreadable = output_unreadable || unreadable(e); });
+        if (output_unreadable) return result;
+    }
     for (const auto& d : divisions_) {
         const auto operands = pool_.operands(d);
         // (a division this job could not evaluate, in a pass it does not run -- its divisor is not positive
@@ -2411,6 +2422,20 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         auto plan = draft.plan;
         for (const auto& [field, expr] : draft.fields)
             set_plan_field(plan, field, expr == kNoExpr ? get_plan_field(draft.plan, field) : values.at(expr));
+        // (the planned outputs at this job's sizes: each number its formula's value, a constant as traced)
+        if (draft.outputs.size() != plan.outputs.size())
+            throw std::logic_error("plan: a draft's output formulas do not match its planned outputs");
+        for (std::size_t o = 0; o < draft.outputs.size(); ++o) {
+            const auto& from = draft.outputs[o];
+            auto& out = plan.outputs[o];
+            if (from.sizes.size() != out.sizes.size() || from.strides.size() != out.strides.size())
+                throw std::logic_error("plan: a planned output's rank differs from its formulas'");
+            const auto at_job = [&](ExprId e, std::int64_t& number) { if (e != kNoExpr) number = values.at(e); };
+            for (std::size_t d = 0; d < from.sizes.size(); ++d) at_job(from.sizes[d], out.sizes[d]);
+            for (std::size_t d = 0; d < from.strides.size(); ++d) at_job(from.strides[d], out.strides[d]);
+            at_job(from.storage_offset, out.storage_offset);
+            at_job(from.storage_bytes, out.storage_bytes);
+        }
         plan.convolution_plans.clear();
         plan.nvfp4_plans.clear();
         plan.attention_plans.clear();

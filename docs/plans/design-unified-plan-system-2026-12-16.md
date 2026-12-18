@@ -401,6 +401,33 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   (LOW, no change) the store's kFormat is not bumped: a variant from before the fix is never served, because
   the store is keyed by the build hash (the binary's path, size, mtime and inode, and the CUDA and cuDNN
   versions) and drops other builds' directories at start. (NIT, kept) a small Layout copy per use.
+
+- [ ] **E19** (FOUND 12-18, the settle test, passes A-C: R3's coverage that prod's own values never fill. OWNER
+  12-18: "1.2s on the first few SDXL images is fine, so long as it's once per build. We usually go weeks on a
+  single build on prod." "you'll only ever see 20, 30, rarely 40 and sometimes 50. If you're waiting for more,
+  they will not come. Especially true for other model types who don't even allow the user to choose.")
+  CAUSE: R3 asked every read symbol verified at min(8, legal) values per key before a template answered
+  unverified. Prod's steps are 20/30/40/50 or fixed by the model, so a key never reaches 8 step values and
+  verifies (a full trace, about 1.3 s for SDXL denoise) for the life of the build: 100 of the last 140 denoise
+  plans in pass C were template+verify, and denoise_base traces stayed at 65 a pass.
+  DECISION: one rule for every symbol, read or not: a value verified itself, or any value inside the verified
+  range once 2 distinct values are verified (min(2, legal)). Why 2 is the sound count, not a cheaper one:
+  a template's formulas are DERIVED from the trace's symbolic sizes, not fitted to samples, so more sample
+  points prove nothing more about a formula (curve-fitting needs degree + 1 points; a derived expression needs
+  none). What verification exists to catch is a size the trace did not record, a number frozen at its traced
+  value, and every such defect found so far disagreed with the trace at the first other value: E9 and E10
+  (frozen sizes, round 39), E18 (a convolution weight's taps, found at the first other size, 832x1216). A frozen
+  number differs at any second value, so two values expose it. Kept: the range (a read the expressions missed
+  is not trusted to extrapolate past every verified value: plan_rules_check safety (d), which needs it, still
+  passes by construction), the division entries and loop count classes (each a handful of cases, filled in a
+  few jobs), and the periodic check (every 64th use) as the long-run net for a frozen read that matters only in
+  part of a range. The unread-symbol rule (E15) was already this rule; S3's key constant (one value, asked at
+  it) is its first case. Effect: a key's verification ends within its first few jobs of a build (about 2 per
+  key, plus the extremes), the once-per-build cost the owner set.
+  FIX WRITTEN: src/plan_cache.cpp: kR3Values = 2; symbol_missing (one helper for read and unread symbols,
+  the reason still naming an unread one) and r3_values_needed (shared with templated_memo_key's star rule,
+  which keeps its stricter unread-only condition: a star answers every value, so it needs the count and the
+  range, not one verified value). §4 R3 updated.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and
@@ -3777,10 +3804,12 @@ exactly its bytes at the trace's numbers. An unexplained allocation means no tem
       smallest or above the largest verified one is an entry: the template is not trusted to extrapolate).
     The entries are bounded by the template's own expressions (one per condition, division node and count),
     so a signature has a fixed size per template, typically some hundreds of bits.
-  - **Coverage per symbol:** each symbol must have passed at `min(8, n)` distinct values, `n` being the number
-    of values its bounds and modulus allow (a symbol with fewer legal values than 8, such as a count of 2-4
-    references, needs all of them; a value that is always the same is a constant of the key by S3's rule and
-    never a symbol: prod video's 8 steps make `S` a key constant for video).
+  - **Coverage per symbol:** a value already verified is covered; any other value is covered inside the
+    verified range once the symbol has passed at `min(2, n)` distinct values, `n` being the number of values its
+    bounds and modulus allow (E19, 12-18; it was `min(8, n)`, which prod's own step counts never fill). Two, not
+    more: formulas are derived from the trace, not fitted, and the defect verification catches (a size the trace
+    did not record, frozen at its traced value) disagrees at any second value. A value that is always the same is
+    a constant of the key by S3's rule (prod video's 8 steps make `S` a key constant for video).
   A job is traced in full, and compared, before the template's answer is used, when it exhibits an entry not
   yet passed or its key's symbols lack coverage. Only otherwise does it skip the full trace; checks then
   become deferred and periodic (every 64th use, memo hits included).

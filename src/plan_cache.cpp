@@ -399,6 +399,29 @@ struct TemplateEntry {
     bool loaded = false;
 };
 
+// R3's symbol rule, one for every symbol, read or not (§4 R3, E19): a value verified itself, or any value inside
+// the verified range once kR3Values distinct values are verified (fewer when the symbol has fewer legal values).
+// A template's formulas are derived from the trace, not fitted to it, so more points prove nothing more about a
+// formula; what verification exists to catch is a size the trace did not record (a number frozen at the traced
+// value: E9, E10, E18), and a frozen number disagrees with the trace at any second value. The range is kept: a
+// read the expressions missed is not trusted to extrapolate past every verified value (plan_rules_check safety
+// (d)). Prod's own values make the count a requirement that is met: steps are 20, 30, sometimes 40 and 50, or
+// fixed by the model (owner 12-18: "If you're waiting for more, they will not come"), so a key's verification
+// ends within its first few jobs of a build. The periodic check stays (kCheckInterval).
+constexpr std::int64_t kR3Values = 2;
+std::int64_t r3_values_needed(const SymbolInfo& symbol) { return std::min<std::int64_t>(kR3Values, legal_values(symbol)); }
+// Empty when `binding` is covered by `seen` (the values R4 agreed at); else why not.
+std::string symbol_missing(const std::set<std::int64_t>& seen, std::int64_t binding, const SymbolInfo& symbol,
+                           bool read) {
+    if (seen.contains(binding)) return {};
+    const std::string name = "symbol " + symbol.name + (read ? "" : " (unread)");
+    const auto need = r3_values_needed(symbol);
+    if (static_cast<std::int64_t>(seen.size()) < need)
+        return name + " verified at " + std::to_string(seen.size()) + " of " + std::to_string(need) + " values";
+    if (binding < *seen.begin() || binding > *seen.rbegin()) return name + " outside its verified range";
+    return {};
+}
+
 // What the R3 state says about one evaluation: whether it may skip the full trace.
 std::string r3_missing(const VariantState& s, const Signature& sig, std::span<const std::int64_t> bindings,
                        const ExprPool& pool) {
@@ -410,35 +433,11 @@ std::string r3_missing(const VariantState& s, const Signature& sig, std::span<co
         if (!(s.class_seen.at(l) & (1u << sig.count_class[l])))
             return "loop count class " + std::to_string(sig.count_class[l]) + " of loop " + std::to_string(l);
     const auto& symbols = pool.symbols();
-    for (std::size_t k = 0; k < bindings.size(); ++k) {
-        const auto& seen = s.verified.at(k);
-        if (!s.read->at(k)) {
-            // A size the variant never reads (a family size another op of the family reads: the image templates
-            // declare one set for every op): its plans cannot move with it. Two verified values (R4 agreeing at
-            // both) are the "second value" that would catch a dependence the expressions missed (§4 R3, what
-            // remains), and the verified range as for any symbol (a value past it is traced: a dependence the
-            // expressions missed is not trusted to extrapolate); no eighth value, which would trace every new
-            // prompt length inside the range forever.
-            if (seen.contains(bindings[k])) continue;
-            const auto need = std::min<std::int64_t>(2, legal_values(symbols[k]));
-            if (static_cast<std::int64_t>(seen.size()) < need)
-                return "symbol " + symbols[k].name + " (unread) verified at " + std::to_string(seen.size()) +
-                       " of " + std::to_string(need) + " values";
-            if (seen.empty() || bindings[k] < *seen.begin() || bindings[k] > *seen.rbegin())
-                return "symbol " + symbols[k].name + " (unread) outside its verified range";
-            continue;
-        }
-        // A size verified at one value only, asked at that value: a constant of the key in practice (S3: a value
-        // that is always the same is a key constant). Every other symbol's coverage was verified at it, so the
-        // variant is exactly as verified as one keyed on it; a second value leaves the range and is traced.
-        if (seen.size() == 1 && *seen.begin() == bindings[k]) continue;
-        if (seen.empty() || bindings[k] < *seen.begin() || bindings[k] > *seen.rbegin())
-            return "symbol " + symbols[k].name + " outside its verified range";
-        const auto need = std::min<std::int64_t>(8, legal_values(symbols[k]));
-        if (static_cast<std::int64_t>(seen.size()) < need)
-            return "symbol " + symbols[k].name + " verified at " + std::to_string(seen.size()) + " of " +
-                   std::to_string(need) + " values";
-    }
+    // (a value verified itself: S3's key constant, a size always the same, included; whether the variant reads the
+    //  symbol only names it in the reason, and decides the memo key's star, templated_memo_key)
+    for (std::size_t k = 0; k < bindings.size(); ++k)
+        if (auto why = symbol_missing(s.verified.at(k), bindings[k], symbols[k], s.read->at(k)); !why.empty())
+            return why;
     return {};
 }
 
@@ -804,7 +803,7 @@ std::string templated_memo_key(const PlanRequest& request, const std::vector<Var
     if (variants.empty()) return memo_key_of(request);
     std::string text = request.key.text() + "cuda=" + std::to_string(request.key.cuda_index()) + ";|";
     for (std::size_t k = 0; k < request.bindings.size(); ++k) {
-        const auto need = std::min<std::int64_t>(2, legal_values(request.symbols[k]));
+        const auto need = r3_values_needed(request.symbols[k]);
         const auto b = request.bindings[k];
         bool unread = true;
         for (const auto& v : variants) {

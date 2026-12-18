@@ -308,10 +308,16 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         // Templated on each prompt's padded length and real-token count (Gemma and the projections are on
         // Dims): [1, T, H] embeddings, [1, T] masks (the embedding's sizes: checked by meta_input).
         struct PromptSizes { std::vector<plan::PlanSize> embedding; plan::PlanSize real_tokens; };
+        // A prompt under the encoder's floor pads to it (Gemma3Tokenizer::encode's min_length, kMinTokens), so
+        // every such job has the same padded length: a key count (S3), never a symbol R3 would wait forever to
+        // see at eight values. A longer prompt (no padding) keeps the length a symbol, under its own key.
         const auto key_prompt = [&](const std::string& name, const PreparedLtxPrompt& p) {
             plan_request.key_layout(name + ".mask", p.mask);   // (its sizes are the embedding's: meta_input checks)
-            return PromptSizes{plan_request.tensor(name + ".embedding", p.embedding, {0, 2}),
-                               plan_request.size(name + ".real_tokens", p.real_tokens)};
+            const bool floor = fb::raw_size(p.embedding, 1) == LtxTextEncoderImpl::kMinTokens;
+            key.flag(name + ".padded", floor);
+            auto embedding = floor ? plan_request.tensor(name + ".embedding", p.embedding, {0, 1, 2})
+                                   : plan_request.tensor(name + ".embedding", p.embedding, {0, 2});
+            return PromptSizes{std::move(embedding), plan_request.size(name + ".real_tokens", p.real_tokens)};
         };
         const auto positive_sizes = key_prompt("positive", prompt->positive);
         key.flag("negative", prompt->negative.has_value());

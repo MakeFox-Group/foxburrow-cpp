@@ -362,7 +362,14 @@ struct VariantState {
     std::vector<std::uint8_t> division_seen;   // bit 0: a multiple seen; bit 1: a non-multiple seen
     std::vector<std::uint16_t> class_seen;     // bit c: count class c seen (classes 0-8)
     std::vector<std::set<std::int64_t>> verified;
+    std::vector<bool> read;                    // per symbol: the variant reads it (PlanVariant::read_symbols)
 };
+VariantState variant_state(std::shared_ptr<const PlanVariant> variant, std::vector<std::uint8_t> division_seen = {},
+                           std::vector<std::uint16_t> class_seen = {}, std::vector<std::set<std::int64_t>> verified = {}) {
+    auto read = variant->read_symbols();
+    return VariantState{std::move(variant), std::move(division_seen), std::move(class_seen), std::move(verified),
+                        std::move(read)};
+}
 
 struct TemplateEntry {
     std::pair<std::string, std::string> op;   // (family, op): GET /plan counts keys and variants per op
@@ -389,6 +396,22 @@ std::string r3_missing(const VariantState& s, const Signature& sig, std::span<co
     const auto& symbols = pool.symbols();
     for (std::size_t k = 0; k < bindings.size(); ++k) {
         const auto& seen = s.verified.at(k);
+        if (!s.read.at(k)) {
+            // A size the variant never reads (a family size another op of the family reads: the image templates
+            // declare one set for every op): its plans cannot move with it. Two verified values (R4 agreeing at
+            // both) are the "second value" that would catch a dependence the expressions missed (§4 R3, what
+            // remains); no range and no eighth value, which would trace every new prompt length forever.
+            if (seen.contains(bindings[k])) continue;
+            const auto need = std::min<std::int64_t>(2, legal_values(symbols[k]));
+            if (static_cast<std::int64_t>(seen.size()) < need)
+                return "symbol " + symbols[k].name + " (unread) verified at " + std::to_string(seen.size()) +
+                       " of " + std::to_string(need) + " values";
+            continue;
+        }
+        // A size verified at one value only, asked at that value: a constant of the key in practice (S3: a value
+        // that is always the same is a key constant). Every other symbol's coverage was verified at it, so the
+        // variant is exactly as verified as one keyed on it; a second value leaves the range and is traced.
+        if (seen.size() == 1 && *seen.begin() == bindings[k]) continue;
         if (seen.empty() || bindings[k] < *seen.begin() || bindings[k] > *seen.rbegin())
             return "symbol " + symbols[k].name + " outside its verified range";
         const auto need = std::min<std::int64_t>(8, legal_values(symbols[k]));
@@ -751,6 +774,23 @@ std::string memo_key_of(const PlanRequest& request) {
            bindings_text(request.bindings);
 }
 
+// The templated tier's memo key (the entry locked): memo_key_of with each symbol that no variant reads, and that
+// every variant has verified at its two values (r3_missing's unread rule), written "*". A variant that does not read
+// a symbol answers the same at every value of it, guards included; a variant added later that reads it brings the
+// value back into the key (variants are only removed by a discard, which retires the generation).
+std::string templated_memo_key(const PlanRequest& request, const std::vector<VariantState>& variants) {
+    if (variants.empty()) return memo_key_of(request);
+    std::string text = request.key.text() + "cuda=" + std::to_string(request.key.cuda_index()) + ";|";
+    for (std::size_t k = 0; k < request.bindings.size(); ++k) {
+        const auto need = std::min<std::int64_t>(2, legal_values(request.symbols[k]));
+        bool unread = true;
+        for (const auto& v : variants)
+            unread = unread && !v.read.at(k) && static_cast<std::int64_t>(v.verified.at(k).size()) >= need;
+        text += (unread ? std::string("*") : std::to_string(request.bindings[k])) + ",";
+    }
+    return text;
+}
+
 // What the answer is, for a book that records it (PlanBook::Answer): the exact tier's by default.
 struct AnswerKind {
     std::uint64_t generation = 0;
@@ -844,8 +884,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 entry->exact_only = stored->exact_only;
                 entry->reason = stored->reason;
                 for (auto& v : stored->variants)
-                    entry->variants.push_back(VariantState{std::move(v.variant), std::move(v.division_seen),
-                                                           std::move(v.class_seen), std::move(v.verified)});
+                    entry->variants.push_back(variant_state(std::move(v.variant), std::move(v.division_seen),
+                                                            std::move(v.class_seen), std::move(v.verified)));
             }
         }
         exact = exact || entry->exact_only;
@@ -946,9 +986,11 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     // is noted and run when the scope replays (DeferredPlanChecks); a replay's use is not counted again.
     std::uint64_t generation;
     bool check_due = false;
+    std::string answer_key;   // (the memo's key for this tier's answers: templated_memo_key)
     {
         std::lock_guard lock(entry->mu);
         generation = entry->generation;
+        answer_key = templated_memo_key(request, entry->variants);
         auto* deferred = DeferredPlanChecks::current();
         if (deferred && deferred->running()) {
             check_due = deferred->take(memo_key, generation);
@@ -980,7 +1022,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     std::size_t used_index = 0;
     Signature used_signature;
     // (a due check skips the memo: it checks what a variant answers now)
-    if (auto memo = check_due ? std::nullopt : cache.memo(memo_key); memo && memo->generation == generation) {
+    if (auto memo = check_due ? std::nullopt : cache.memo(answer_key); memo && memo->generation == generation) {
         answer = std::move(memo->plans);
         answer_nonzero = memo->nonzero;
         answer_traced = memo->traced;
@@ -1211,17 +1253,23 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             discard_template(*entry, request, "a ninth variant (the limit is " + std::to_string(kMaxVariants) +
                                                   "): a size is pinned to a value");
         } else {
-            VariantState state;
-            state.variant = traced.variant;
+            auto state = variant_state(traced.variant);
             r3_pass(state, fresh.signature, request.bindings);
             entry->variants.push_back(std::move(state));
             persist(*entry, key);
         }
-        if (request.memoize) cache.remember(memo_key, Memo{entry->generation, traced.plans, traced.nonzero, true});
+        if (request.memoize) {
+            cache.remember(memo_key, Memo{entry->generation, traced.plans, traced.nonzero, true});
+            // (where unread symbols left the key, the variant's answer, which R4 just passed, serves their every
+            //  value: the trace's own is this binding's alone)
+            if (answer_key != memo_key && answer && r4_diff.empty() && entry->generation == generation &&
+                !entry->exact_only)
+                cache.remember(answer_key, Memo{generation, *answer, answer_nonzero, false});
+        }
         log(answer ? (check_due ? "template+check" : "template+verify") : "trace");
         return finished(request, traced.plans, AnswerKind{entry->generation, true});
     }
-    if (used && request.memoize) cache.remember(memo_key, Memo{generation, *answer, answer_nonzero, false});
+    if (used && request.memoize) cache.remember(answer_key, Memo{generation, *answer, answer_nonzero, false});
     log(used ? "template" : "memo");
     return finished(request, std::move(*answer), AnswerKind{generation, answer_traced});   // (false for a variant's)
 }

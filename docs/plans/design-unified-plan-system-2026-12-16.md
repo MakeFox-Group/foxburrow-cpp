@@ -202,6 +202,43 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   subsumed test) and 520a5340 (comments and text) change no behaviour, so round 40 on 40bd5a0f proves the
   shipped code. AUDIT 82 (520a5340): no code change confirmed; fixed the §5.2a tile paragraph's superseded
   "2, 3 and 4-or-more as conditions" (marked superseded by E14) and the P3 window's list of later commits.
+- [ ] **E15** (FOUND 12-18 01:10 local, the P3 reading of the window on 40bd5a0f: R3 coverage that can never fill.
+  0 discards and 0 failures, but 1,748 template+verify against 426 template+check and 1,286 traces in 2 h, and
+  per-reason counts that do not climb: "positive.embedding.1 verified at 1 of 8 values" on every ltx_text_encode
+  (31 times, 50% share flat: every answer paired with a trace), "moss.latent_h verified at 1 of 8" 65 times on
+  repeated 2048x2048 and 1440x1440 jobs, "width verified at 1 of 8" 149.) Two causes, both in R3's rule, not the
+  templates:
+  (1) THE IMAGE FAMILIES' UNREAD SIZES. image_family_resource_plan.cpp declares one symbol set for every MOSS
+  and Anima op (latent, hires, every prompt's token count, references, picture); moss_vae_decode's stored
+  templates carry moss.prompt.0.tokens and .1.tokens, which decoding never reads. The design already meant such
+  a size to be harmless (plan_cache.cpp C2: "a family size that an op does not read is not refused: the image
+  templates share one op's template across such a size's values on purpose"), but the memo key held every
+  binding and R3 asked 8 values and the range of every symbol: each new prompt was a new binding (memo miss)
+  and the decode's own size, the same 2048 every time, stayed at one value, so every job traced.
+  (2) A SIZE THAT NEVER VARIES IN PRACTICE. LTX's padded prompt length is max(1024, tokens)
+  (Gemma3Tokenizer::encode, kMinTokens): 1024 on every prompt under it, so positive.embedding.1 could never reach
+  8 values while real_tokens moved every job. The same holds wherever a key's traffic keeps one size (a user's
+  one canvas) while another symbol moves.
+  FIX (written 12-18): plan_cache.cpp. Each VariantState keeps the variant's read_symbols (the same walk C2
+  uses: allocation sizes, loop counts, operator geometry, plan fields, guards). r3_missing: (a) a symbol the
+  variant never reads needs min(2, legal) verified values, no range and no eighth: its plans cannot move with it,
+  and the second value (R4 agreeing at both) is §4's "R3's second value would catch it" for a dependence the
+  expressions missed; (b) a symbol verified at one value only, asked at that value, is a constant of the key in
+  practice (S3's own rule: "a value that is always the same is a constant of the key"): every other symbol's
+  coverage was verified at that value, so the variant is exactly as verified as one keyed on it, and a second
+  value leaves the range and is traced as before. templated_memo_key: the templated tier's memo key writes "*"
+  for a symbol no variant reads once every variant has its two values; a variant that does not read a symbol
+  answers the same at all its values, guards included, and a later variant reading it brings the value back
+  (variants leave only by a discard, which retires the generation). A full trace's own plans stay under the
+  job's full key; the variant's answer, R4 just passed, goes under the shared key. ltx_resource_plan.cpp: a
+  prompt at the floor keys its padded length (key flag `positive.padded`/`negative.padded`, the length a key
+  count, S3); a longer prompt keeps it a symbol under its own key, so the floor's jobs never share R3 state with
+  the rare long prompts (with (b) alone, one long prompt would put the length at two values and send every
+  floor job back to verifying until 8 lengths).
+  Prior art: PyTorch's dynamic shapes specialise a symbol seen at one value (0/1 specialisation and
+  `mark_dynamic` only where values vary; https://docs.pytorch.org/docs/main/compile/dynamic_shapes_core_concepts.html),
+  and its guards cover only the symbols the graph reads; the memo key's "*" is the same rule applied to an
+  answer cache.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and
@@ -527,6 +564,16 @@ Rules for this list (owner, 2026-12-16):
   WINDOW OPEN 12-17 23:14 local: glucose runs build 40bd5a0f (round 40's restart; every later commit, dfd0af2d
   and 520a5340, is comments, design text and a subsumed test only) and is not to be rebuilt or restarted for
   the reading: P3's closing reading is due from 12-18 05:15 local on logs/plan_snapshots/10.0.2.50.jsonl.
+  READING 12-18 01:10 local (owner check; snapshots 05:19Z-07:09Z, 12, and 3,460 [plan] lines since 23:14 local,
+  build 40bd5a0f). DISCARDS 0 (every op, every snapshot, and the log); FAILURES 0. Traces per hour, first hour
+  -> next 50 min, and template answer share: sdxl vae_decode 1523 -> 597/h (44% -> 43%), vae_encode 254 -> 239
+  (39 -> 48%), denoise_base 76 -> 31 (10 -> 0%), denoise_hires 26 -> 7, text_encode 66 -> 13; moss_vae_decode
+  46 -> 24 (30 -> 41%), moss_init_latent 24 -> 25 (33 -> 48%), moss_text_encode 28 -> 25 (12 -> 42%),
+  moss_dit_sample 26 -> 29 (28 -> 40%); ltx_vae_decode 48 -> 19, ltx_text_encode 10 -> 23 (50 -> 50%),
+  ltx_connect 10 -> 6 (50 -> 79%); h3 ops 1-8/h; rrdb 20 -> 6. "No variant yet" fell in every op (sdxl
+  vae_decode 340 -> 114, moss_vae_decode 26 -> 4). NOT SETTLED, and found why: E15 (R3 coverage that could never
+  fill: unread family sizes and a size constant in practice). Items 3, 4, 5, 8, 9, 11, 12 stay open; this
+  window is ended by E15's build, and the closing reading moves to a 6-hour window on E15's build.
 - [x] **P4** INVENTORY (12-17, owner: "write it ALL, every plan, every model, every family, before a single bit
   of code runs again"). Read item by item against the code; what is still UNWRITTEN:
   - [x] **P4a** §12 "Rules, differential": a unit tool running every plan rule (plan_rules.cpp) against

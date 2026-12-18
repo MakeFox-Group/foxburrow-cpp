@@ -363,8 +363,8 @@ Work is engine-first within a tier so one build and one test round cover as much
 - 4.3 The offline config comparison promised 12-14 (A.5).
 
 ### Tier 5: bot behaviour changes the owner settled
-- 5.1 MOSS enhance denoise 0.6, distilled or not, one constant.
-- 5.2 Prompt Assist: the LoRA count and total-weight instructions removed.
+- 5.1 WRITTEN 12-18 (bot e911f85c, awaiting build and test): MOSS enhance denoise 0.6, distilled or not, one constant.
+- 5.2 WRITTEN 12-18 (bot e911f85c): Prompt Assist: the LoRA count and total-weight instructions removed.
 - 5.3 Wait estimates removed; the queue messages' wording unchanged.
 - 5.4 One default negative for both bots, modern names (its four steps above).
 - 5.5 A claim reply after the bot gave up: cancelled on the burrow by attempt, only if proven safe for the
@@ -396,13 +396,59 @@ Bot:
   the owner's word each time).
 
 ### Tier 7: unused code and housekeeping
-- 7.1 Remove `UseTotals`, LTX `stream_depth` and `stream_path_`, the rules check's dead `valid` field (E.34-36).
+- 7.1 DONE 12-18 (7f93683e, awaiting the build): remove `UseTotals`, LTX `stream_depth` and `stream_path_`, the rules check's dead `valid` field (E.34-36).
 - 7.2 Design text naming files that do not exist; prove.py wording; tools calling `Tensor::norm` (E.39).
-- 7.3 My prod monitor: no user-limit notices or admin queue-search timeouts reported (E.40).
-- 7.4 Delete `ithp`; `__pycache__` ignored (E.37).
-- 7.5 `~/claude-fable`'s old plan files: skim, remove those done or irrelevant (E.38).
+- 7.3 DONE 12-18: my prod monitor no longer reports user-limit notices or admin queue-search timeouts (E.40).
+- 7.4 DONE 12-18 (7f93683e): `ithp` deleted; `__pycache__` ignored (E.37).
+- 7.5 DONE 12-18: `~/claude-fable`'s old plan files. Removed: design-per-job-lock (built: `FoxQueue.LockJobAsync`),
+  design-lora-tag-blacklist (built; prod has its table), plan-six-items (dead; leftovers in 7.7),
+  decisions-2026-12-09 (moved to 7.8), two empty files. Kept: plan-video-models (the next major task),
+  moss-prompt-assist-research (research, not a plan).
 - 7.6 `docs` in both repositories: skim every file, propose to the owner what goes and what stays, then
   remove what is no longer directly relevant.
+
+- 7.7 Left over from the 11-23 six-item plan (its file removed 12-18; the scheduler redesign items 4b, 4c,
+  4d stay PARKED in memory `todo-scheduler-redesign`). Each checked against today's code, then fixed or
+  closed: (a) the bot accepting a "handed back / unplaceable" from a burrow and placing the job elsewhere
+  at once, and the engine handing back a stage it cannot place within seconds (`scheduler.cpp`
+  at_rest_refusal; with Tier 3.3, the same hand-back); (b) a streaming ring that cannot be made
+  (`block_prefetcher.cpp`, `cuda_arena.cpp` ensure_ring) is a retryable refusal, not a hard failure;
+  (c) the terminal outbox kept only for sessions whose hello declares it; (d) carbohydrate's log rotation
+  (`/etc/logrotate.d/netconsole`, `~/bot/logs/output.txt`): a system administration matter, told to the
+  owner, not done by me.
+- 7.8 Decisions I made without the owner in the Prompt Assist queue build (12-09; its file removed 12-18).
+  Never shown. Each is checked against today's code, then put to the owner:
+  1. **No LLM slot is held back for the chatbot.** Rewrites and chat share a card's slots first
+     come, first served. Why: the owner's rulings are "count the slots" and "reaching the max
+     never refuses work, it waits"; a reserve for chat was never asked for, and prod's card has
+     32 slots. Risk: a burst of rewrites can fill the card and a chat message gets "no burrow can
+     take this now" until one finishes. Reverse: have Phase A leave N slots free per card.
+  2. **A picture's encoding wait (at most 15 s) is spent holding the LLM slot.** Why: the slot
+     is taken at hand-out so it cannot be lost; the encoding is asked for when the job is made,
+     so the wait is rare. Reverse: encode before the hand-out.
+  3. **Prompt Assist's instruction file is not frozen in the row.** A retry after the file was
+     edited sends the edited text. (Told to the owner 12-09; no answer yet.)
+  4. **Video stays paid for premium members.** The audit found three "generation is free" tests
+     (admin or premium group) I had listed as copies of the premium test; they stay as they
+     are, as one function of their own. Only the Prompt Assist fee becomes free for members.
+  5. **A content warning in a slow-mode group** is posted as a pending notice; its 10 minutes
+     count from when the notice is actually posted. A notice still waiting at a bot restart is
+     lost; the hold then times out and is refunded without the user having seen the card.
+  6. **Chain fall-through kept**: when a model gives nothing usable the job goes to the chain's
+     next model (as today); cancelled only when none is left. On prod (one model) that is at once.
+  7. **A warned request keeps its Prompt Assist and its fee** (today a WARN switched Prompt
+     Assist off for that request). Follows the owner's "WARN is charged; Continue then rewrites".
+  8. **At low balance the charge question comes before the content warning.** The user confirms
+     the 2 tokens, and only then sees that the request is flagged (then Continue / Cancel, with a
+     refund on Cancel or timeout). Follows the owner's two rulings together. Reverse: show the
+     warning first, then the question.
+  9. **"Typing…" is not shown during a rewrite** beside a status message (owner rule 11-30);
+     only for a job with no status message. The design had said "typing"; the owner's rule won.
+  10. **The give-up text when no LLM is available for 10 minutes** is the bot's existing fatal
+      wording ("Encountered a fatal error. Task Cancelled. Error: No available worker has the
+      Prompt Assist model."), as for a GPU job nothing can take. Softer wording is a string change.
+  11. **A request whose size cannot be counted by the card is sent anyway** and the card decides
+      (the alternative was to wait for ever on an estimate).
 
 ### Tier 8: the unverified section, SETTLED 12-18 (each checked; what is left is an action here or above)
 Closed, nothing to do:

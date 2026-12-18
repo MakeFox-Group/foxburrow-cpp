@@ -194,6 +194,10 @@ public:
     // refuses, loudly, a weighted stage of such a job.
     bool             weights_done() const noexcept { return weights_done_.load(std::memory_order_acquire); }
     void             mark_weights_done() noexcept { weights_done_.store(true, std::memory_order_release); }
+    // One thread at a time takes the job's encode hold at the mark (WorkQueue::on_stage_complete: two of a
+    // job's stages can complete together). False: another completion is at it.
+    bool             begin_encode_mark() noexcept { return !encode_mark_.exchange(true, std::memory_order_acq_rel); }
+    void             end_encode_mark() noexcept { encode_mark_.store(false, std::memory_order_release); }
 
     // §U.7 per-job forcing budget (ms of wait before this job force-places), sent by the bot as
     // urgency_budget_ms. How long a user may be left queued is a service promise the BOT owns, so
@@ -302,6 +306,7 @@ private:
     std::optional<double> urgency_budget_ms_{};   // §U.7 bot-supplied SLA ceiling
     std::atomic<bool>     priority_{false};       // (priority())
     std::atomic<bool>     weights_done_{false};   // (weights_done())
+    std::atomic<bool>     encode_mark_{false};    // (begin_encode_mark())
     int                   home_gpu_ = -1;
     JobTimings            timings_{};
     std::shared_ptr<JobWaitClock> wait_clock_;   // (never null; its own lock)

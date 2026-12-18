@@ -551,7 +551,8 @@ public:
         std::shared_ptr<const std::string> execution;
     };
     [[nodiscard]] std::optional<EncodeHoldPlan> encode_hold_plan(const std::string& stage) const;
-    // Releases the holds whose job@attempt is not in `live`: none should be found (each is logged as a defect).
+    // Once a scheduler pass. Lets go the holds a job's end set aside (end_job_reservation_), and releases
+    // any hold whose job@attempt is not in `live`: none should be found (each is logged as a defect).
     void retain_encode_holds(const std::set<std::string>& live);
     void release_job_reservation(const std::string& job, std::uint64_t attempt);
 
@@ -1004,7 +1005,9 @@ private:
     // A finished video's encode, held on this card from the mark until its claim ends. Owns a ledger
     // execution claim (the encode's own new bytes) and an NVENC earmark; letting it go gives back both and
     // cannot throw. Let go only outside stage_claim_mu_ (the arena and the encoder pool are never asked
-    // under it).
+    // under it), and never by a job's end itself: that runs under WorkQueue::mu_ (cancel, the terminal
+    // doors), so the hold of a row that ends is set aside (retired_encode_holds_) for the scheduler's next
+    // pass, which is asked for at once.
     struct EncodeHold {
         fb::Arena* arena = nullptr;
         std::shared_ptr<const std::string> execution;     // "encode:<job@attempt>@cuda:<n>#<seq>"; null: empty
@@ -1059,6 +1062,7 @@ private:
     [[nodiscard]] std::optional<EncodeHold> take_encode_hold_(const Stage& stage, const std::string& job,
         std::uint64_t attempt, const std::vector<torch::Tensor>& inputs, std::string& reason);
     std::atomic<std::uint64_t> encode_hold_seq_{0};
+    std::vector<EncodeHold> retired_encode_holds_;   // (stage_claim_mu_; let go by retain_encode_holds)
     std::unordered_map<std::string, StageClaim> stage_claims_;
     // The tagger's seat and the tag stages on it. Guarded by stage_claim_mu_.
     // Tag stages are NOT in stage_claims_ and hold no job reservation: every

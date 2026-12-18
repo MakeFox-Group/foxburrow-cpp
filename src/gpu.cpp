@@ -2,6 +2,7 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // the arena IS residency now
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/scheduler_driver.hpp"   // request_pass (a retired encode hold is let go by the next pass)
 #include "foxburrow/tagger_cache.hpp"   // tagger_seat_plan
 #include "foxburrow/cuda_thread.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
@@ -1065,7 +1066,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // below). One path: no encode is planned or claimed as other stages are.
     const bool encode = !stage.uses_model_weights();
     if (encode) {
-        if (member_lanes.size() != 1)
+        // (none: refused below, as any stage with no ownership members)
+        if (member_lanes.size() > 1)
             throw std::logic_error("encode stage " + stage.id() + " names " + std::to_string(member_lanes.size())
                                    + " jobs; an encode is one job's");
         std::optional<EncodeHold> superseded;   // (let go after the lock)
@@ -1124,7 +1126,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             return false;
         }
     }
-    const auto transfer_demand = capture_component_demand(stage);
+    // (an encode has no components to bring: neither figure is asked for one)
+    const auto transfer_demand = encode ? nullptr : capture_component_demand(stage);
     // (read as placement read them, never traced on the scheduler's thread: PlanNoTraceScope)
     // (an encode's one plan is made inside its hold, under its earmark: take_encode_hold_)
     std::vector<StageResourcePlan> alternatives;
@@ -1144,7 +1147,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // clearly best is not used unless it is now (stream_clearly_best).
     // The queued stages' next uses of this card's residents, once for the whole claim (the
     // selection below may run several times).
-    const auto upcoming = WorkQueue::instance().upcoming_component_uses(*this, stage.id());
+    const auto upcoming = encode ? UpcomingComponentUses{}
+                                 : WorkQueue::instance().upcoming_component_uses(*this, stage.id());
     if (!encode) {
         gate_streamed_plans(*this, stage.job_id(), stage.id(), stage.op_tag(), copy_lane,
                             transfer_demand.get(), alternatives, &upcoming, true, &stage);
@@ -1550,15 +1554,12 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             if (!arena()->claim_execution_settled(execution, budget, shared)) continue;
             stage.commit_resource_plan(cuda_index(), std::move(plan));
             std::vector<Established> established_reservations;
+            bool retired_in_admission = false;
             {
                 std::lock_guard lock(stage_claim_mu_);
                 auto found = stage_claims_.find(stage.id());
-                if (found == stage_claims_.end()) {
-                    arena()->release_execution(stage.id());
-                    stage.clear_resource_plan();
-                    reason = "stage claim retired during admission";
-                    return false;
-                }
+                if (found == stage_claims_.end()) retired_in_admission = true;
+                else {
                 found->second.budget = budget;
                 const double duration_ms = selection->plan.compute_ms + selection->transfer_cost_ms
                     + selection->producer_wait_ms;
@@ -1581,6 +1582,14 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 found->second.shared = std::move(shared);
                 found->second.resident_hold = std::move(resident_hold);
                 establish_locked(established_reservations);
+                }
+            }
+            if (retired_in_admission) {
+                arena()->release_execution(stage.id());
+                stage.clear_resource_plan();
+                roll_back();   // (the rows this claim made and never established go too, as on every refusal)
+                reason = "stage claim retired during admission";
+                return false;
             }
             log_established(established_reservations);
             const auto& committed = selection->plan;
@@ -2614,7 +2623,8 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
 }
 
 void Gpu::end_job_reservation_(const std::string& job, std::uint64_t attempt, bool terminal) {
-    decltype(job_reservations_)::node_type ended;   // (let go after the lock: it may own an encode hold)
+    decltype(job_reservations_)::node_type ended;
+    bool retired = false;
     {
         std::lock_guard lk(stage_claim_mu_);
         const auto found = job_reservations_.find(job_attempt_key(job, attempt));
@@ -2627,10 +2637,20 @@ void Gpu::end_job_reservation_(const std::string& job, std::uint64_t attempt, bo
             return;
         }
         ended = job_reservations_.extract(found);
+        // An unconsumed hold is NOT let go here: a job's end runs under WorkQueue::mu_ (cancel and the
+        // terminal doors call Job::set_state inside it), and the arena and the encoder pool are not to be
+        // asked under that lock. It is set aside for the scheduler's next pass (retain_encode_holds).
+        if (auto& hold = ended.mapped().encode_hold) {
+            hold->release_reason = terminal ? "terminal" : "moved";
+            retired_encode_holds_.push_back(std::move(*hold));
+            hold.reset();
+            retired = true;
+        }
     }
-    if (ended.mapped().encode_hold) ended.mapped().encode_hold->release_reason = terminal ? "terminal" : "moved";
     spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason={}",
                  job, attempt, ended.mapped().family, cuda_index_, terminal ? "terminal" : "moved");
+    if (retired)
+        if (auto* driver = scheduler_driver_instance()) driver->request_pass();
 }
 void Gpu::release_job_reservation(const std::string& job, std::uint64_t attempt) {
     end_job_reservation_(job, attempt, false);
@@ -2672,10 +2692,14 @@ void Gpu::EncodeHold::release() noexcept {
     // (both idempotent: an earmark its encode leased is gone, and so is a claim its stage claim released)
     release_video_encoder_earmark(earmark);
     if (arena) arena->release_execution(*execution);
-    try {
-        spdlog::info("[encode-hold] action=release job={} attempt={} cuda={} reason={}", job, attempt, cuda,
-                     release_reason);
-    } catch (...) {}
+    // (said only of a hold that was taken whole: one refused its memory gave back its earmark and no more,
+    // and its refusal is its claim's reason)
+    if (plan) {
+        try {
+            spdlog::info("[encode-hold] action=release job={} attempt={} cuda={} reason={}", job, attempt, cuda,
+                         release_reason);
+        } catch (...) {}
+    }
     execution.reset();
     plan.reset();
     arena = nullptr;
@@ -2808,6 +2832,10 @@ bool Gpu::reserve_encode(const Stage& encode, const std::shared_ptr<Job>& job,
         } else if (row->second.terminal) {
             reason = "job ended";
             return false;
+        } else if (stage_claims_.count(encode.id())) {
+            // (claimed inline while this hold was being taken: that claim has its own)
+            reason = "its encode is already claimed here";
+            return false;
         } else if (row->second.encode_hold) {
             reason = "its encode is already held here";
             defect = true;
@@ -2844,9 +2872,10 @@ std::optional<Gpu::EncodeHoldPlan> Gpu::encode_hold_plan(const std::string& stag
 }
 
 void Gpu::retain_encode_holds(const std::set<std::string>& live) {
-    std::vector<EncodeHold> swept;   // (let go after the lock)
+    std::vector<EncodeHold> retired, swept;   // (let go after the lock)
     {
         std::lock_guard lk(stage_claim_mu_);
+        retired.swap(retired_encode_holds_);
         for (auto& [key, row] : job_reservations_)
             if (row.encode_hold && !live.count(key)) {
                 row.encode_hold->release_reason = "swept";

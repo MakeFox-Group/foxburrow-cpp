@@ -641,12 +641,14 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     };
 
     for (const auto& base : jobs) {
+        const auto* job = dynamic_cast<const GenerateJob*>(base.get());
+        if (!job || !family_is_video(job->family())) continue;
+        // (an ended video still listed too: its hold is its terminal mark's to let go, which may not have
+        // run yet; only a hold whose job is nowhere is a defect)
+        live_videos.insert(job_attempt_key(job->id(), job->attempt_id()));
         const auto state = base->state();
         if (state == JobState::Done || state == JobState::Failed
             || state == JobState::Cancelled) continue;
-        const auto* job = dynamic_cast<const GenerateJob*>(base.get());
-        if (!job || !family_is_video(job->family())) continue;
-        live_videos.insert(job_attempt_key(job->id(), job->attempt_id()));
         // A video in its encode (Job::weights_done) needs no card drained or kept. Its encoder session is
         // its hold's (Gpu::reserve_encode): an earmarked session is never marked for closing.
         if (job->weights_done()) continue;
@@ -2440,10 +2442,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // Urgency is applied to every stage, including tails and auxiliary work.
     // Stable ordering preserves FIFO when urgency ties. A PRIORITY job's
     // stages (Job::priority) come before all others, whatever their urgency.
-    // Before those, a finished video's encode (Job::weights_done): tenths of a
-    // second that hand a user their video, and a lane its card keeps for it
-    // (Gpu::try_claim_stage) until it is claimed -- claimed first, the moment
-    // its card has the room.
+    // Before those, every encode (a stage that runs no model weights): tenths
+    // of a second that hand a user their video, under a hold of its card's
+    // encoder session and its memory (Gpu::reserve_encode, or taken at its
+    // claim) -- claimed first, the moment it is ready.
     // (each item's key is worked out once for the pass, at one `now`, not at every comparison)
     using PendingRank = std::tuple<bool, bool, bool, double>;
     std::unordered_map<const Stage*, PendingRank> pending_rank;

@@ -2,8 +2,10 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
 #include <boost/property_tree/ini_parser.hpp>
+#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/torch.h>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -34,7 +36,8 @@ public:
                 earmark_ = earmark->id;
                 break;
             }
-            if (std::chrono::steady_clock::now() >= deadline)
+            // (only a session another lane holds is waited for; any other refusal is the check's failure)
+            if (reason.find("leased") == std::string::npos || std::chrono::steady_clock::now() >= deadline)
                 throw std::runtime_error("no NVENC earmark for " + name + ": " + reason);
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
@@ -191,6 +194,18 @@ int main(int argc, char** argv) {
         request.pool_reserve = std::size_t(16) << 20;
         for (const auto& result : fb::FbCudaAllocator::carve_all(request, devices))
             require(result.ok, "encoder check arena carve failed");
+        // As the daemon's boot: each card's encoder pool is configured (one session a lane, at the check's
+        // clip size) and its physical budget sealed, before any encode asks for an earmark or a claim.
+        for (int device : devices) {
+            foxburrow::initialize_video_encoder_pool(device, config.get<int>("video.width"),
+                                                     config.get<int>("video.height"), lanes);
+            auto* arena = fb::FbCudaAllocator::instance().arena(device);
+            require(arena, "encoder check has no arena for its card");
+            c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+            std::size_t free_bytes = 0, total_bytes = 0;
+            require(cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess, "cannot measure boot capacity");
+            arena->seal_boot_budget(std::min(total_bytes, free_bytes + arena->space_stats().physical));
+        }
         std::vector<std::future<void>> runs;
         for (int device : devices) for (int lane = 0; lane < lanes; ++lane)
             runs.push_back(std::async(std::launch::async, [&, device, lane] { run(device, lane, config); }));

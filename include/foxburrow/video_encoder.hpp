@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <memory>
 #include <utility>
@@ -62,11 +63,16 @@ std::pair<int, int> video_encoder_frame_size(const std::vector<torch::Tensor>& i
 // the card's count when `replaces`).
 struct NvencEarmark {
     std::uint64_t id = 0;
-    int device = -1, width = 0, height = 0;
     bool reuse = false, replaces = false;
 };
+// Every NVENC session of a card was lost to an encoder fault (quarantined in use, held for process
+// recovery): no earmark can ever be given there. Not a refusal to wait out: it fails the encode that asks.
+struct NvencSessionsLost : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 // Earmarks a session for `execution` (the hold's owner name) or says why none can be: every session of
-// the card is leased or earmarked (count reached), or the video exceeds the card's NVENC cap. Never blocks.
+// the card is leased or earmarked (count reached), or the video exceeds the card's NVENC cap. Never
+// blocks. Throws NvencSessionsLost.
 std::optional<NvencEarmark> earmark_video_encoder(int device, int width, int height,
                                                   const std::string& execution, std::string& reason);
 void release_video_encoder_earmark(std::uint64_t id) noexcept;   // idempotent
@@ -115,7 +121,9 @@ std::vector<std::uint8_t> encode_video_h264_with_audio(const torch::Tensor& fram
 // video VAE that is already near the ceiling, it is the difference between fitting
 // and OOM. Encode each chunk the moment it exists and drop it.
 //
-// Usage:
+// Usage (inside the encode's hold: an earmark of its card's session, earmark_video_encoder, taken for the
+// execution the encode runs under, fb::ExecutionScope; the engine's is Gpu::EncodeHold. A session
+// constructed under an execution with no earmark is refused):
 //     VideoEncoderSession enc({.width=W, .height=H, .fps_num=24}, dev);
 //     enc.submit(first_chunk);   // [1,3,H,W]
 //     enc.submit(next_chunk);    // [4,3,H,W]  ... any number of frames per call
@@ -127,14 +135,15 @@ std::vector<std::uint8_t> encode_video_h264_with_audio(const torch::Tensor& fram
 //   • The total frame count is never needed in advance; timing and the chunk-offset
 //     tables are built incrementally and finalised in finish().
 //   • Not thread-safe. One session belongs to one producer thread.
-//   • The session borrows one pool entry until finish() proves completion.
+//   • The session borrows the pool entry its execution's earmark names (an idle one reused, or one
+//     opened at the video's size) until finish() proves completion.
 //     Unfinished or failed submissions retain that entry through retirement.
 //   • submit()/finish() throw std::runtime_error on failure. The destructor never
 //     throws; if it has to clean up an unfinished session it logs and swallows.
 class VideoEncoderSession {
 public:
-    // Borrows and reconfigures a boot-initialized native session. The requested
-    // geometry must fit its INI envelope; submitted tensors stay on this device.
+    // Leases the session earmarked for the current execution. The requested
+    // geometry must fit the card's INI envelope; submitted tensors stay on this device.
     VideoEncoderSession(const VideoEncodeParams& p, int device_index);
     ~VideoEncoderSession();
 

@@ -617,6 +617,20 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 ### each writes ONE design file and does no work; when an agent finishes, its design is rolled into THIS
 ### file and its own file is deleted)
 - 1.1 (with audit findings A1-A5): DESIGNED 12-18, rolled in below ("DESIGN 1.1: encode memory reserved before the next job is admitted (with audit findings A1-A5)").
+- 1.1 AUDITED 12-18 (Sonnet): no compile error, no hold destroyed under the claim lock, no earmark leak
+  found. All findings FIXED in the commit "Encode-hold audit": F1 the encoder check never configured the
+  pool nor sealed the budget (it does both now, and waits only for a busy session); F2 a job's end let a
+  hold go under WorkQueue::mu_ (set aside now, let go by the scheduler's next pass, asked for at once); F3
+  the pool's shutdown left earmarks naming deleted sessions (cleared); F4 a card whose every session was
+  lost to an encoder fault refused every encode for ever, silently (NvencSessionsLost now fails the encode
+  that asks, as the old "no free session" did); F5 two completions at the mark at once (one at a time:
+  Job::begin_encode_mark); F6 a second hold for an encode already claimed inline (refused); F7 a replaced
+  session lost its closing mark (kept; the closer is woken when an earmark is released); F8 the unused
+  `closed_cv` and three stale comments (removed, the header's usage text rewritten); F9 "not taken" release
+  lines every pass (said only of a hold taken whole); F10 the sweep's false "defect" for a job just ended
+  (ended videos still listed count as live); F11 the ordinary claim's retire path left unestablished rows
+  (it rolls back as every refusal); F12 the mark without cards (marks and publishes as before); NITs
+  (unused figures for an encode, the zero-member throw, unused earmark fields, comments).
 - 1.2, 1.3, 8.1 (DESIGN 1.2): ENGINE WRITTEN 12-18, steps 1-6, not yet built; audit running. Commits: 488a252b
   (the clock), cd3a12f0 (wired in), 4d407f40 (the scheduler reads it; D3, D9, D11; restores stage.hpp, of
   which cd3a12f0 removed 140 lines by a mistaken edit of mine), eaf8d4ba (waited_ms / served_ms on every

@@ -756,16 +756,31 @@ void WorkQueue::on_stage_complete(const StageId& id) {
     // encode's host-storage prep waits for the decodes, so it is still to run
     // when the last of them completes).
     const auto runs_on_card = [](const auto& stage) { return stage->role() != StageRole::Prep; };
-    if (Gpus::initialised() && std::ranges::any_of(unfinished, runs_on_card)
+    // (one completion at a time is at the mark: begin_encode_mark, given back below)
+    if (std::ranges::any_of(unfinished, runs_on_card)
         && std::ranges::none_of(unfinished, [&](const auto& stage) {
                return runs_on_card(stage) && stage->uses_model_weights();
-           })) {
+           })
+        && completed_owner->begin_encode_mark()) {
+        struct MarkEnd {
+            Job& job;
+            ~MarkEnd() { job.end_encode_mark(); }
+        } mark_end{*completed_owner};
         std::vector<std::shared_ptr<Stage>> encodes;
         for (const auto& stage : unfinished)
             if (runs_on_card(stage)) encodes.push_back(stage);
         const auto& job = completed_owner->id();
         const auto attempt = completed_owner->attempt_id();
-        if (encodes.size() != 1) {
+        if (completed_owner->weights_done()) {
+            // (marked by the completion that was here before this one)
+        } else if (!Gpus::initialised()) {
+            // (no cards: a tool or a test. There is no session or memory to hold and no lane to keep)
+            completed_owner->mark_weights_done();
+            if (bus_) {
+                try { bus_->publish(JobWeightsDone{job, attempt}); }
+                catch (...) {}
+            }
+        } else if (encodes.size() != 1) {
             spdlog::error("[encode-hold] job={} attempt={} has {} weightless stages left (defect: one encode is "
                           "expected); it keeps its lane", job, attempt, encodes.size());
         } else {

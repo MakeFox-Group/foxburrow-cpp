@@ -1121,11 +1121,10 @@ struct VideoEncoderPool {
     bool stopping = false;
     // Each card's closer: one thread at a time per card, started by a mark
     // (close_idle) and ending when no marked session of its card is left.
-    // closed_cv: a close has ended (a video waiting for a session slot looks
-    // again). closers is started from only under `mutex`, and joined by
-    // shutdown once `stopping` is set.
+    // closers is started from only under `mutex`, and joined by shutdown once
+    // `stopping` is set. (Nothing waits for a session: an encode holds its own
+    // by earmark before it runs, earmark_video_encoder.)
     std::map<int, bool> closer_running;   // by device
-    std::condition_variable closed_cv;
     struct Earmark {
         int device = -1;
         std::string execution;      // the hold's owner name (fb::ExecutionScope::current() at acquire)
@@ -1588,12 +1587,10 @@ void VideoEncoderPool::release(Impl* session) noexcept {
 void VideoEncoderPool::return_completed(Impl* session) noexcept {
     const bool reusable = session->retire_job();
     auto& pool = instance();
-    {
-        std::lock_guard lock(pool.mutex);
-        if (reusable) session->leased = false;
-    }
-    // (a video waiting for a slot may take this one)
-    if (reusable) pool.closed_cv.notify_all();
+    // (one not reusable stays leased for good: quarantined, its slot lost until process recovery, which
+    // earmark_video_encoder says of a card that has no other)
+    std::lock_guard lock(pool.mutex);
+    if (reusable) session->leased = false;
 }
 bool VideoEncoderPool::supports(int device, int width, int height) {
     auto& pool = instance();
@@ -1639,10 +1636,15 @@ std::optional<NvencEarmark> earmark_video_encoder(int device, int width, int hei
     if (!made.session) {
         // (a session being closed still counts: its NVENC slot and memory are not given back until its
         // close has ended; an earmark that opens without replacing one takes a slot too)
-        std::size_t taken = static_cast<std::size_t>(limit->second.opening);
+        std::size_t taken = static_cast<std::size_t>(limit->second.opening), lost = 0;
         bool being_closed = false;
         for (const auto* session : pool.sessions)
-            if (session->device_index == device) { ++taken; being_closed = being_closed || session->tearing_down; }
+            if (session->device_index == device) {
+                ++taken;
+                being_closed = being_closed || session->tearing_down;
+                // (quarantined in use: never given back, VideoEncoderPool::return_completed)
+                if (session->leased && !session->healthy.load(std::memory_order_acquire)) ++lost;
+            }
         for (const auto& [key, other] : pool.earmarks) {
             (void)key;
             if (other.device == device && !other.session && !other.replaced) ++taken;
@@ -1653,17 +1655,26 @@ std::optional<NvencEarmark> earmark_video_encoder(int device, int width, int hei
             for (auto* session : pool.sessions)
                 if (VideoEncoderPool::idle_locked_(session, device)) { made.replaced = session; break; }
             if (!made.replaced) {
+                // Every session lost to an encoder fault: nothing here ever comes free, so this is no
+                // refusal to wait out. It fails the encode that asks, as the old "no free session" did.
+                if (lost >= static_cast<std::size_t>(limit->second.count))
+                    throw NvencSessionsLost("every NVENC session of " + where + " (" + std::to_string(lost)
+                        + ") was lost to an encoder fault and is held for process recovery: no video can be "
+                          "encoded on this card until the daemon restarts");
                 reason = "all " + std::to_string(limit->second.count) + " NVENC session(s) of " + where
-                    + (being_closed ? " are leased, earmarked or being closed" : " are leased or earmarked");
+                    + (being_closed ? " are leased, earmarked or being closed" : " are leased or earmarked")
+                    + (lost ? " (" + std::to_string(lost) + " lost to an encoder fault)" : "");
                 return std::nullopt;
             }
         }
     }
     const auto id = ++pool.next_earmark;
     if (made.session) { made.session->earmark = id; made.session->closing = false; }
-    if (made.replaced) { made.replaced->earmark = id; made.replaced->closing = false; }
+    // (a replaced session keeps its mark for closing: it is only ever closed, by the encode that takes
+    // this earmark or, the earmark released unused, by the card's closer)
+    if (made.replaced) made.replaced->earmark = id;
     NvencEarmark result;
-    result.id = id; result.device = device; result.width = width; result.height = height;
+    result.id = id;
     result.reuse = made.session != nullptr; result.replaces = made.replaced != nullptr;
     pool.earmarks.emplace(id, std::move(made));
     return result;
@@ -1671,15 +1682,15 @@ std::optional<NvencEarmark> earmark_video_encoder(int device, int width, int hei
 void release_video_encoder_earmark(std::uint64_t id) noexcept {
     if (!id) return;
     auto& pool = VideoEncoderPool::instance();
-    {
-        std::lock_guard lock(pool.mutex);
-        const auto found = pool.earmarks.find(id);
-        if (found == pool.earmarks.end()) return;   // (leased by acquire, or released before)
-        if (found->second.session && found->second.session->earmark == id) found->second.session->earmark = 0;
-        if (found->second.replaced && found->second.replaced->earmark == id) found->second.replaced->earmark = 0;
-        pool.earmarks.erase(found);
-    }
-    pool.closed_cv.notify_all();
+    std::lock_guard lock(pool.mutex);
+    const auto found = pool.earmarks.find(id);
+    if (found == pool.earmarks.end()) return;   // (leased by acquire, released before, or the pool shut down)
+    if (found->second.session && found->second.session->earmark == id) found->second.session->earmark = 0;
+    if (found->second.replaced && found->second.replaced->earmark == id) found->second.replaced->earmark = 0;
+    const int device = found->second.device;
+    pool.earmarks.erase(found);
+    // (a session marked for closing that the earmark kept from the closer is the closer's again)
+    try { VideoEncoderPool::wake_closer_locked(device); } catch (...) {}
 }
 // ONLY MARKED HERE, NEVER CLOSED: the caller is the scheduler, and a close
 // frees the session's frames, which waits for everything queued on its card.
@@ -1744,9 +1755,8 @@ void VideoEncoderPool::run_closer(int device) noexcept {
         if (!closed) {
             // Quarantined (no longer listed, never reused), or not begun: a
             // capture was in progress. That one stays listed and marked, for
-            // the next mark to start a closer again (or a video waiting for
-            // its slot to close itself). The closer ends in the same section,
-            // so a mark made after it finds no closer running.
+            // the next mark to start a closer again. The closer ends in the
+            // same section, so a mark made after it finds no closer running.
             std::lock_guard lock(pool.mutex);
             if (std::find(pool.sessions.begin(), pool.sessions.end(), session) != pool.sessions.end()) {
                 session->tearing_down = false;
@@ -1755,10 +1765,8 @@ void VideoEncoderPool::run_closer(int device) noexcept {
             }
         }
         any_closed = any_closed || closed;
-        pool.closed_cv.notify_all();
         if (blocked) break;
     }
-    pool.closed_cv.notify_all();
     // The memory a close gave back is placed at once, not at the next event.
     if (any_closed)
         if (auto* driver = scheduler_driver_instance()) driver->request_pass();
@@ -1772,10 +1780,13 @@ bool VideoEncoderPool::shutdown() noexcept {
     }
     // A closer ends after the close it is in; what it did not reach is closed here.
     pool.closers.join();
-    pool.closed_cv.notify_all();
     {
         std::lock_guard lock(pool.mutex);
         sessions.swap(pool.sessions);
+        // (the sessions are deleted below: no earmark may name one after this. A hold let go later, at the
+        // cards' own teardown, finds no earmark and gives back only its memory)
+        pool.earmarks.clear();
+        for (auto* session : sessions) session->earmark = 0;
     }
     bool released = true;
     for (auto* session : sessions) {

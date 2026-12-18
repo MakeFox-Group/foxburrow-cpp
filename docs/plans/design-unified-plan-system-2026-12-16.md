@@ -10,7 +10,7 @@ made for this design is the H3 tiling the owner accepted for a visual A/B (Q-H, 
 service. Every discovery is written into this file the moment it is made (owner, 2026-12-16).
 
 **12-17 ~19:00: owner ordered glucose back into prod; workers id 43 set enabled = 1 (build 43, conf/foxburrow.ini);
-owner reloads the bot. Item 1: owner "just go with it", compares on prod.**
+owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays until the owner reports an issue).**
 - [x] **E7** (FOUND ON PROD 12-17 19:39, glucose's first hour back) h3_dit_sample at 768x1344 (second pass, VDN
   attention): "template discarded: R2: allocation 742 (21823488 bytes) made by aten::empty inside aten::matmul is
   no output's storage". H3 VDN's batched matmuls on a transposed operand (readout = q @ state^T and kin) take
@@ -42,7 +42,7 @@ serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discard
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and
 closed only outside this session's hands: P3 items 2-5 and 8-12 (prediction and R3 cost on real traffic: GET /plan
 snapshots, logs/plan_snapshots/10.0.2.50.jsonl, once glucose serves prod, the fleet after the owner's rollout),
-item 1 (the owner's visual A/B judgement), item 6 (the embedder, served only by burrows not yet on this build).
+item 6 (the embedder, served only by burrows not yet on this build).
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
@@ -1994,6 +1994,8 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    either. **Measured: no visible quality loss; slight measurable steps at short seams in both splits, in
    different places.** The owner's visual judgement of the stills is what closes Q-H. Not yet recorded:
    the decode's planned peak and time (item 1's last part).
+   **CLOSED (owner 12-17 ~20:20: "h3 tiling was decided, use the new one until I've seen issues. its not an open
+   item").**
    *OWNER 12-17 (~19:00): "i cant see video right now, just go with it and I'll compare when it hits prod."*
    Equal-stride tiling ships; the owner's own comparison on prod output is the visual check. The planned peak
    and decode time are read from /plan (h3 vae_decode) on prod traffic.

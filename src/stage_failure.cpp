@@ -48,8 +48,10 @@ bool work_withdrawn(const Stage& stage) {
     return stage.withdrawn();
 }
 
-WithdrawnFailure withdrawn_failure(const Stage* work, const std::string& what) {
+WithdrawnFailure withdrawn_failure(const Stage* work, const std::string& text) {
     if (!work || !work_withdrawn(*work)) return WithdrawnFailure::NotWithdrawn;
+    // (the failure's own line: a c10::Error's backtrace names cuDNN and cudaMalloc frames whatever failed)
+    const std::string what = failure_head(text);
     if (dead_card_text(what) || is_sticky_gpu_fault(what)
         || classify_error(what) == ErrorClass::GpuFault
         || (cuda_failure_text(what) && !is_oom_text(what)))

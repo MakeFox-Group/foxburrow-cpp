@@ -283,9 +283,21 @@ std::optional<foxburrow::Epoch> cancellation_epoch(const nlohmann::json& value) 
 const std::string& ws_instance_id();
 std::mutex g_term_outbox_mu;
 std::uint64_t g_terminal_revision = 0;
-// What this attempt of the job waited on this burrow, in ms (the bot's own earlier wait excluded).
+// What this attempt of the job waited on this burrow, in ms (the bot's own earlier wait excluded), and how
+// long it was served here.
 std::int64_t waited_here_ms(const foxburrow::Job& job) {
     return job.wait_clock().waited_here(std::chrono::steady_clock::now()).count();
+}
+std::int64_t served_here_ms(const foxburrow::Job& job) {
+    return job.wait_clock().served(std::chrono::steady_clock::now()).count();
+}
+// Which attempt a terminal job_event describes (the accepted claim's epoch), for the frame: a client that
+// has started the job again tells an earlier attempt's terminal from the new attempt's by it. Empty when
+// the job was never claimed (a REST submit, a failure before the claim).
+nlohmann::json attempt_epoch_field(foxburrow::Epoch epoch) {
+    nlohmann::json extra;
+    if (epoch.gen != 0 || epoch.seq != 0) extra["attempt_epoch"] = {{"gen", epoch.gen}, {"seq", epoch.seq}};
+    return extra;
 }
 struct TerminalRecord {
     std::string terminal_token;
@@ -1385,6 +1397,8 @@ template <> bool        get_or(const RequestParams&,
 // kind's default), the bot's forcing budget (absent or 0: this daemon's budget for the tier) and what the
 // job had already waited before this claim (the bot's queued_ms_ago; absent: nothing). The force budget
 // is counted against the job's total waiting time (JobWaitClock), which starts from that figure.
+// The REST submits read all three too, as a claim does (one reader; before design 1.2 they read the tier
+// alone): REST is the same LAN-bound door as the socket, and a test or an operator sets a budget by it.
 void read_scheduling_fields(const RequestParams& q, foxburrow::Job& job, foxburrow::ServiceTier default_tier);
 
 
@@ -4187,9 +4201,6 @@ std::string get_or(const RequestParams& q, const std::string& k, std::string def
     auto it = q.find(k); return it == q.end() ? def : it->second;
 }
 
-// A claim's scheduling fields, one reader for every kind: the tier, the job's forcing budget (0 or absent:
-// this daemon's for the tier) and what the job had already waited at the bot (`queued_ms_ago`, the wait
-// clock's starting figure: design 1.2).
 void read_scheduling_fields(const RequestParams& q, foxburrow::Job& job, foxburrow::ServiceTier default_tier) {
     const auto tier = get_or<std::string>(q, "tier", default_tier == foxburrow::ServiceTier::Free ? "free" : "premium");
     job.set_service_tier(tier == "free" ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
@@ -8869,7 +8880,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "done", /*old_state=*/"", /*gpu_index=*/-1,
-                      /*stage=*/"", /*progress_pct=*/-1, ev.waited_ms, ev.served_ms));
+                      /*stage=*/"", /*progress_pct=*/-1, ev.waited_ms, ev.served_ms,
+                      attempt_epoch_field(term_epoch)));
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
             if (auto sp = info->session.lock()) {
                 // The submitter is popped before this delivery attempt. Keep
@@ -8922,6 +8934,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["error"]       = ev.error;
         f["error_class"] = foxburrow::to_string(ev.error_class);
         f["waited_ms"]   = waited_here_ms(*j);
+        f["served_ms"]   = served_here_ms(*j);
+        if (const auto named = attempt_epoch_field(term_epoch); named.is_object()) f.update(named);
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f);
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
             if (auto sp = info->session.lock()) {
@@ -8957,7 +8971,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "cancelled", /*old_state=*/"", /*gpu_index=*/-1, /*stage=*/"",
-                      /*progress_pct=*/-1, static_cast<double>(waited_here_ms(*j))));
+                      /*progress_pct=*/-1, static_cast<double>(waited_here_ms(*j)),
+                      static_cast<double>(served_here_ms(*j)), attempt_epoch_field(term_epoch)));
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
             if (auto sp = info->session.lock()) {
                 // (caught, as JobDone's is: see JobFailed)

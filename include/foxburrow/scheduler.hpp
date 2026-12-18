@@ -25,9 +25,6 @@
 
 namespace foxburrow {
 
-// Lightweight non-owning view used by the scoring core. Built by
-// place(Job&) and place(Stage&); their construction is the only
-// difference between the two paths.
 // A stage's urgency (design 1.2): its job's total waiting time (JobWaitClock: the bot's already-waited
 // plus every instant here at which a stage of the job was Ready and none was Assigned or Running) against
 // the job's forcing budget. Per JOB, never per stage, and it never runs backward: a job forced once is
@@ -45,6 +42,7 @@ struct StageUrgency {
 // nearest (or furthest past) its budget.
 StageUrgency stage_urgency(const Stage& stage, const Job& job, std::chrono::steady_clock::time_point now);
 
+// Lightweight non-owning view of one stage, used by the scoring core. Built by place().
 struct Schedulable {
     // Temporarily excluded lanes, including rejected physical-card claims.
     std::set<int>   blocked_gpus{};

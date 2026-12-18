@@ -1259,6 +1259,7 @@ target_link_libraries(job_lifetime_check PRIVATE foxburrow_core Threads::Threads
 
 add_executable(wait_clock_check EXCLUDE_FROM_ALL tests/wait_clock_check.cpp)
 target_link_libraries(wait_clock_check PRIVATE foxburrow_core Threads::Threads)
+
 add_executable(video_encoder_check EXCLUDE_FROM_ALL tests/video_encoder_check.cpp)
 target_link_libraries(video_encoder_check PRIVATE foxburrow_core Threads::Threads)
 

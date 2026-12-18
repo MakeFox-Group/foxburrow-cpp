@@ -572,6 +572,21 @@ void GpuRunner::loop() {
         // first run only, never on the runner's second try of it in place after an out-of-memory.
         // A stage put back in the queue is a pass of its own; the arming was used up by the first.)
         bool test_fault_looked_for = false;
+        // RELEASE THE WORKSPACE, KEEP THE MODELS: what every cancel of running work does, wherever in this
+        // loop it is recognised (the stage's own poll, a withdrawn job's failure taken as its cancel, a
+        // cancel during a retry). The retry cache DELIBERATELY retains the stage's input tensors so an OOM
+        // can re-run in place; on a cancel no retry is coming, so holding them just pins latents and
+        // activations nothing will read (idempotent with WorkQueue::cancel's own clear). Everything else
+        // unwinds by itself and SHOULD: the VRAM reservation is RAII and the intermediates are locals.
+        // Deliberately NOT the component stores: the loaded DiT/VAE/text encoder are content-addressed and
+        // shared, the next job almost certainly wants the same weights, and evicting them would turn a
+        // cancel into a multi-second reload for an unrelated job.
+        const auto drop_retry_cache = [&] {
+            if (!w) return;
+            const auto members = w->composite_members();
+            if (members.empty()) w->clear_input_cache();
+            else for (const auto& member : members) member->clear_input_cache();
+        };
         auto run_work = [&]() {
             // GPU-split: pin this lane's work to its own CUDA stream so concurrent
             // lanes on the same physical card overlap on the hardware. When not split
@@ -847,10 +862,17 @@ void GpuRunner::loop() {
                     std::weak_ptr<const fb::AllocOwner>(*sp)};
 
 
-                {   // (a cancel's cleanup is the loop's: drop_retry_cache)
+                try {
                     StageOutputFingerprintScope fingerprint_scope(stage, lane_);
                     stage.run(lane_, bus_);
                     _fb_trace.complete();
+                } catch (const foxburrow::CancelledSignal&) {
+                    // (here, before this frame's guards unwind: the stage-boundary accounting must not
+                    // find the cancelled stage's cached inputs still alive; the success path below clears
+                    // them at the same point. The loop's handlers call it again for the cancels that are
+                    // recognised only there, a withdrawn job's failure among them.)
+                    drop_retry_cache();
+                    throw;
                 }
                 // This stage's own reservation is released by the time run()
                 // returns, so what remains is other holders.
@@ -971,21 +993,6 @@ void GpuRunner::loop() {
         // poisoned-context throws are plain runtime_errors), still says
         // something about the card, so it keeps its own path: the offline
         // gate, the dead-card bounce and the health score need it.
-        // RELEASE THE WORKSPACE, KEEP THE MODELS: what every cancel of running work does, wherever in this
-        // loop it is recognised (the stage's own poll, a withdrawn job's failure taken as its cancel, a
-        // cancel during a retry). The retry cache DELIBERATELY retains the stage's input tensors so an OOM
-        // can re-run in place; on a cancel no retry is coming, so holding them just pins latents and
-        // activations nothing will read (idempotent with WorkQueue::cancel's own clear). Everything else
-        // unwinds by itself and SHOULD: the VRAM reservation is RAII and the intermediates are locals.
-        // Deliberately NOT the component stores: the loaded DiT/VAE/text encoder are content-addressed and
-        // shared, the next job almost certainly wants the same weights, and evicting them would turn a
-        // cancel into a multi-second reload for an unrelated job.
-        const auto drop_retry_cache = [&] {
-            if (!w) return;
-            const auto members = w->composite_members();
-            if (members.empty()) w->clear_input_cache();
-            else for (const auto& member : members) member->clear_input_cache();
-        };
         auto run_and_finish = [&]() {
             try {
                 run_work();

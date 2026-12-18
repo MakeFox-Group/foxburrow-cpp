@@ -22,11 +22,12 @@ public:
     JobWaitClock& operator=(const JobWaitClock&) = delete;
 
     // What the job had waited before this claim (the bot's queued_ms_ago). At submit, before the job is
-    // published to the scheduler. Negative is no wait.
+    // published to the scheduler. Negative is no wait; a year is the most it is taken to say.
     void set_waited_before(std::chrono::milliseconds waited) noexcept;
-    // One call per successful stage transition of the job. Throws std::logic_error when a count would go
-    // below zero (a transition the clock was never told the start of: a defect).
-    void on_transition(StageState from, StageState to, clock::time_point now);
+    // One call per successful stage transition of the job, from Stage::set_state after its state changed.
+    // The calls of two threads may arrive in the other order than the changes were made: the counts are
+    // sums, so the end is the same, and no call is refused.
+    void on_transition(StageState from, StageState to, clock::time_point now) noexcept;
     // The job is decomposed and its root stages are Ready: the admission token is given back.
     void admitted(clock::time_point now);
     // The job is terminal: the figure stops for good. Idempotent.
@@ -39,7 +40,7 @@ public:
     [[nodiscard]] bool note_budget_spent() noexcept { return !budget_spent_.exchange(true, std::memory_order_acq_rel); }
 
 private:
-    [[nodiscard]] bool waiting_locked_() const noexcept { return !frozen_ && ready_ > 0 && serving_ == 0; }
+    [[nodiscard]] bool waiting_locked_() const noexcept { return !frozen_ && ready_ > 0 && serving_ <= 0; }
     [[nodiscard]] bool serving_locked_() const noexcept { return !frozen_ && serving_ > 0; }
     void settle_locked_(clock::time_point now) noexcept;   // closes the open interval at `now`
     mutable std::mutex mu_;   // a leaf: nothing is called while it is held

@@ -617,6 +617,21 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 ### each writes ONE design file and does no work; when an agent finishes, its design is rolled into THIS
 ### file and its own file is deleted)
 - 1.1 (with audit findings A1-A5): DESIGNED 12-18, rolled in below ("DESIGN 1.1: encode memory reserved before the next job is admitted (with audit findings A1-A5)").
+- 1.2 ENGINE AUDITED 12-18 (Sonnet): no compile error found, stage.hpp's restore confirmed exact, T1/T2's
+  expectations traced by hand. All findings FIXED in the commit "Wait-clock audit": HIGH, Stage::set_state
+  tells the clock after its CAS, so two threads' calls can arrive in the other order, and the clock threw
+  and lost a count (a job stuck "served", never forced): the clock no longer refuses anything, its counts
+  are plain sums and a count at or below zero reads as zero (T1 (i) now tests the two orders); MEDIUM, the
+  retry cache was cleared after the stage frame's guards unwound (cleared in the frame again, by the one
+  `drop_retry_cache`); MEDIUM, the prep lane took any cancel signal as "withdrawn" and left a live stage
+  Running (only a withdrawn stage now; another is failed as before); LOW: a cohort had no urgency in the
+  pass order or the [starving] line (its job is the one it names, as placement takes it); `queued_ms_ago`
+  unclamped (a year at most); the freeze now inside the job's terminal section; the classifier reads the
+  failure's first line, not a backtrace; NITs (comments, include order, `served_ms` and `attempt_epoch`
+  on the failed and cancelled job_events). DECIDED, recorded here: the REST submits read the budget and
+  the earlier wait as a claim does (one reader; REST is the same LAN-bound door, and tests set a budget by
+  it). The composite-rollback finding (a composite's set_state throwing) cannot occur now: nothing in
+  set_state throws.
 - 1.1 AUDITED 12-18 (Sonnet): no compile error, no hold destroyed under the claim lock, no earmark leak
   found. All findings FIXED in the commit "Encode-hold audit": F1 the encoder check never configured the
   pool nor sealed the budget (it does both now, and waits only for a busy session); F2 a job's end let a

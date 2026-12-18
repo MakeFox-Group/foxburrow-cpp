@@ -1,4 +1,5 @@
 #include <set>
+#include "foxburrow/job_wait_clock.hpp"
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/scheduler.hpp"
@@ -24,7 +25,6 @@
 #include <exception>
 #include <thread>
 #include <limits>
-#include "foxburrow/job_wait_clock.hpp"
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -501,7 +501,7 @@ std::size_t foreign_family_bytes(const Gpu& g, ModelFamily fam) {
 }
 
 // The remaining dwell this card owes its current commitment, in ms, already
-// decayed by queue age. 0 when the card is uncommitted, committed to this same
+// forgiven by the share of its budget the work's job has waited. 0 when the card is uncommitted, committed to this same
 // family, or has waited out its dwell.
 double layout_dwell_penalty_ms(int gpu_index, ModelFamily fam, const StageUrgency& urgency) {
     std::lock_guard<std::mutex> lk(g_layout_mu);
@@ -687,7 +687,7 @@ PlacementDecision Scheduler::place(const Stage& stage,
     // composite Jobs, every Stage of that Job inherits the pin so
     // the whole DAG lands on a single GPU.
     // Retain the admitted owner across scoring; a same-ID retry cannot lend
-    // this stage its pin or SLA clock while placement is in progress.
+    // this stage its pin or its wait clock while placement is in progress.
     s.pinned_gpu = scheduling.pinned_gpu;
     s.urgency = stage_urgency(stage, *job, std::chrono::steady_clock::now());
     s.plans_for = [&stage, &inputs, &plans](const Gpu& card) -> std::vector<StageResourcePlan> {

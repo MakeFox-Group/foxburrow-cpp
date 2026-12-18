@@ -99,15 +99,21 @@ void clock_checks() {
         l.clock.set_waited_before(ms(-5));
         require(l.clock.waited(l.at(2000)).count() == 2000, "a negative earlier wait is not taken as none");
     }
-    {   // (i) a stage leaving a state the clock never saw it enter
+    {   // (i) two threads' transitions told in the other order than they were made: a claim (Ready ->
+        // Assigned) and its rollback (Assigned -> Ready), the rollback's call arriving first. Nothing is
+        // refused, and the job is waiting again once both have arrived.
         Line l;
-        l.clock.admitted(l.at(0));
-        bool threw = false;
-        try { l.move(10, R, A); } catch (const std::logic_error&) { threw = true; }
-        require(threw, "a negative ready count did not throw");
-        threw = false;
-        try { l.move(10, X, D); } catch (const std::logic_error&) { threw = true; }
-        require(threw, "a negative serving count did not throw");
+        l.move(0, P, R); l.clock.admitted(l.at(0));
+        l.move(1000, A, R);
+        l.move(1000, R, A);
+        l.expect("a rollback told before its claim", 3000, 3000, 0);
+        // a start (Assigned -> Running) and a cancel (Running -> Cancelled), the cancel's call first
+        Line m;
+        m.move(0, P, R); m.clock.admitted(m.at(0));
+        m.move(500, R, A);
+        m.move(600, X, StageState::Cancelled);
+        m.move(600, A, X);
+        m.expect("a cancel told before its start", 2000, 500, 100);
     }
     {   // (j) the budget is said spent once
         Line l;

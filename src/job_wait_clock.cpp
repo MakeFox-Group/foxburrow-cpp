@@ -1,6 +1,6 @@
 #include "foxburrow/job_wait_clock.hpp"
 
-#include <stdexcept>
+#include <algorithm>
 
 namespace foxburrow {
 namespace {
@@ -21,20 +21,22 @@ void JobWaitClock::settle_locked_(clock::time_point now) noexcept {
 }
 
 void JobWaitClock::set_waited_before(std::chrono::milliseconds waited) noexcept {
+    // (a figure from the wire: kept inside what the sums below can hold, whatever it says)
+    constexpr std::chrono::milliseconds limit = std::chrono::hours(24 * 365);
     std::lock_guard lock(mu_);
-    before_ = waited.count() > 0 ? waited : std::chrono::milliseconds{0};
+    before_ = std::clamp(waited, std::chrono::milliseconds{0}, limit);
 }
 
-void JobWaitClock::on_transition(StageState from, StageState to, clock::time_point now) {
+void JobWaitClock::on_transition(StageState from, StageState to, clock::time_point now) noexcept {
     std::lock_guard lock(mu_);
     if (frozen_) return;
-    const int ready = ready_ + (to == StageState::Ready) - (from == StageState::Ready);
-    const int serving = serving_ + is_serving(to) - is_serving(from);
-    if (ready < 0 || serving < 0)
-        throw std::logic_error("a job's wait clock saw a stage leave a state it never saw it enter");
     settle_locked_(now);
-    ready_ = ready;
-    serving_ = serving;
+    // Sums of deltas, in whatever order they arrive: two threads that change one stage's state one after
+    // the other (a claim and its rollback, a start and a cancel) may tell the clock in the other order, and
+    // a count is then one below its true value until the second arrives. Nothing is refused and nothing
+    // is lost; the readers take a count at or below zero as zero.
+    ready_ += (to == StageState::Ready) - (from == StageState::Ready);
+    serving_ += is_serving(to) - is_serving(from);
 }
 
 void JobWaitClock::admitted(clock::time_point now) {

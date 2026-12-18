@@ -2446,12 +2446,18 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // of a second that hand a user their video, under a hold of its card's
     // encoder session and its memory (Gpu::reserve_encode, or taken at its
     // claim) -- claimed first, the moment it is ready.
+    // (a fused stage, a cohort or a text-embed batch, is in no job's list: its job is the one it names, as
+    // placement takes it, and stage_urgency then judges it by every member's own job)
+    const auto stage_owner = [&](const Stage& stage) {
+        auto job = wq.get_job_for_stage(stage.id());
+        return job ? job : wq.get_job(stage.job_id());
+    };
     // (each item's key is worked out once for the pass, at one `now`, not at every comparison)
     using PendingRank = std::tuple<bool, bool, bool, double>;
     std::unordered_map<const Stage*, PendingRank> pending_rank;
     pending_rank.reserve(pending.size());
     for (const auto& item : pending) {
-        const auto job = wq.get_job_for_stage(item.stage->id());
+        const auto job = stage_owner(*item.stage);
         if (!job) { pending_rank.emplace(item.stage.get(), PendingRank{false, false, false, 0.0}); continue; }
         // (held at the mark or not: one whose hold could not be taken then takes it at its claim)
         const bool encode = !item.stage->uses_model_weights();
@@ -2468,7 +2474,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             std::chrono::steady_clock::now() - item.enqueued_at).count();
         if (pooled < 20 || pooled / 20 == stale_logged_[stage.id()]) return;
         stale_logged_[stage.id()] = pooled / 20;
-        const auto job = wq.get_job_for_stage(stage.id());
+        const auto job = stage_owner(stage);
         const auto urgency = job ? stage_urgency(stage, *job, std::chrono::steady_clock::now()) : StageUrgency{};
         spdlog::warn("[starving] {} ({}) in the pool {} s; job {} waited {:.0f} ms of budget {:.0f} ms; {}",
                      stage.id(), stage.op_tag(), pooled, urgency.job_id, urgency.waited_ms, urgency.budget_ms, what);
@@ -3243,17 +3249,17 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s,
         clear_stage_load_context();
         // A prep whose job was withdrawn while it ran (its cancel poll threw CancelledSignal, or it failed
         // on what the withdrawal took from under it) is not a failure: a prep touches no card, so there is
-        // no card fault to tell apart. Said as what it is; the stage is terminal already.
-        if (dynamic_cast<const CancelledSignal*>(&e) != nullptr
-            || withdrawn_failure(s.get(), e.what()) != WithdrawnFailure::NotWithdrawn) {
+        // no card fault to tell apart. Said as what it is; the stage is terminal already. (A cancel signal
+        // from a prep whose job is NOT withdrawn is a failure like any other: the stage is failed below.)
+        if (withdrawn_failure(s.get(), e.what()) != WithdrawnFailure::NotWithdrawn) {
+            const bool cancel_signal = dynamic_cast<const CancelledSignal*>(&e) != nullptr;
             std::string how = withdrawn_state(*s);
             if (how == "Failed")
                 if (const auto job = wq.get_job_for_stage(s->id()))
                     how += ": " + failure_head(job->terminal_snapshot().error);
             spdlog::info("[prep] stage {} ({}, job {}) ended: its job was withdrawn ({}){}", s->id(), s->op_tag(),
                          s->job_id(), how,
-                         dynamic_cast<const CancelledSignal*>(&e) != nullptr
-                             ? std::string{} : " with \"" + failure_head(e.what()) + "\"");
+                         cancel_signal ? std::string{} : " with \"" + failure_head(e.what()) + "\"");
             return;
         }
         spdlog::error("bake-prep stage {} ({}, job {}) failed: {}", s->op_tag(), s->id(), s->job_id(), e.what());

@@ -153,16 +153,18 @@ void Job::release_holds_() {
 
 bool Job::set_state(JobState s) {
     std::vector<std::shared_ptr<void>> released;
+    const bool terminal = s == JobState::Done || s == JobState::Failed || s == JobState::Cancelled;
     {
         // Serialize competing writers and timing readers. Publishing an atomic
         // state alone cannot protect speculative ordinary timestamp writes.
         std::lock_guard lk(mu_);
         if (!transition_locked_(s, released)) return false;
+        // (with the terminal state, inside the one section: the clock's mutex is a leaf)
+        if (terminal) wait_clock_->freeze(std::chrono::steady_clock::now());
     }
     // Releasing the final reference can free GiB of host storage. Do that
     // outside mu_, after the terminal transition prevents new holds.
-    if (s == JobState::Done || s == JobState::Failed || s == JobState::Cancelled) {
-        wait_clock_->freeze(std::chrono::steady_clock::now());
+    if (terminal) {
         terminal_cv_.notify_all();
         if (Gpus::initialised()) Gpus::instance().mark_job_reservations_terminal(id_, attempt_id_);
     }
@@ -207,8 +209,8 @@ bool Job::fail(std::string error) {
             return false;
         error_ = std::move(error);
         transition_locked_(JobState::Failed, released);
+        wait_clock_->freeze(std::chrono::steady_clock::now());
     }
-    wait_clock_->freeze(std::chrono::steady_clock::now());
     terminal_cv_.notify_all();
     if (Gpus::initialised()) Gpus::instance().mark_job_reservations_terminal(id_, attempt_id_);
     return true;

@@ -679,7 +679,20 @@ Bot, embedding removal (2762d583), with Tier 5.4:
   (`(emb: 1.2)` leaves `(1.2)`), six LOW (`(- emb)` -> `()`; `(emb,)` -> `()`; `emb :3` eats the `:3`
   emoticon; debris from `emb:style`, `emb : b`, `(emb -)`; the menu lists aliases separately where
   /commands groups them; `weighed` unset after a group removal), three NIT (full-width punctuation, BREAK,
-  an empty description would fail the whole menu call). ALL TO FIX (owed, next bot batch). (5.3 needed no design: owner 12-18.)
+  an empty description would fail the whole menu call). ALL FIXED 12-18 (bot d6efd228, 54522b4c, 0662ff85,
+  "BREAK" commit): the removal loop was run by itself on 72 written cases (the audit's among them), 0
+  differ; a word alone on its line now takes the line, and a BREAK left with nothing on one side goes
+  too. The test bot builds (exit 0). Re-audit launched. (5.3 needed no design: owner 12-18.)
+- Bot commit e99b66bf (the job's wait clock, bot side) AUDITED 12-18. FIXED in d6efd228: MEDIUM, the
+  cancelled job_event did not record the attempt's wait (now every frame of the job's burrow that carries
+  `waited_ms` is taken, in one place); LOW, a burrow lost mid-job counted its whole attempt as waiting
+  (the engine's progress frames now carry `waited_ms`, engine 85b1dc9b, so only what followed the
+  burrow's last word counts, and the line is logged at INFO with the burrow named); a job claimed anew
+  while its attempt was unsettled lost that attempt (settled first now); the FORCED band's comments said
+  "longest-starved" where the order is the queue slot (DateQueued), which is what is wanted: a job keeps
+  its slot. OPEN, for the owner (question 30): UPSCALE and BGREMOVE claims now send the tier, the budget
+  and the wait as every other kind does, so a free user's go as "free" where the engine took them as
+  premium before.
 
 ### No work (decided)
 - MOSS sampler menu (F.41); the Animate button on small pictures (F.43); repeat "Yes" on an old Animate
@@ -769,6 +782,10 @@ Each is answered with a recommendation where there is one; none holds any work t
     the next fleet rollout. Two small parts can go with any batch: the REST error-class words, and the
     bot's dead text rules.
 (Further questions are added here as each remaining design comes in.)
+30. Wait clock, bot side (design 1.2): an upscale's and a background removal's claim now carries the user's
+    tier and budget like every other job's, so a free user's upscale is "free" to the burrow (it was
+    always premium there, because the bot sent no tier). Recommended: keep it (one rule for every kind;
+    both are a second or two of work and neither holds a card). Say if they are to stay premium for all.
 
 ## Glucose config overrides (owner 12-18: "If glucose has weird stuff in its config, like overrides for budgets and such, remove them")
 

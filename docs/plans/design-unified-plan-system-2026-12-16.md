@@ -198,8 +198,10 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   AUDIT 81 (12-17, Sonnet; dfd0af2d): no code defect (the removed test is subsumed: snap_canvas never makes a
   side under 32). Fixed: the start rule's comment and text (the end form covers the second half of the tiles,
   not only the tile before the last, from 5 tiles), the stale proof-owed line, E14's wrapping, its tile/pass
-  units and its 8-pairs clause, the single-row note restored in the key comment. dfd0af2d and this fix change
-  no behaviour (comments and a subsumed test), so round 40 on 40bd5a0f proves the shipped code.
+  units and its 8-pairs clause, the single-row note restored in the key comment. dfd0af2d (comments and the
+  subsumed test) and 520a5340 (comments and text) change no behaviour, so round 40 on 40bd5a0f proves the
+  shipped code. AUDIT 82 (520a5340): no code change confirmed; fixed the §5.2a tile paragraph's superseded
+  "2, 3 and 4-or-more as conditions" (marked superseded by E14) and the P3 window's list of later commits.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and
@@ -523,7 +525,7 @@ Rules for this list (owner, 2026-12-16):
   traffic on ONE build (traces per hour falling as coverage fills), and every test round on glucose starts a
   new build. Read again once a build has served prod for 6 h or more without a restart.
   WINDOW OPEN 12-17 23:14 local: glucose runs build 40bd5a0f (round 40's restart; every later commit, dfd0af2d,
-  is comments and a dead test only) and is not to be rebuilt or restarted for the reading: P3's closing
+  and 520a5340, are comments, design text and a subsumed test only) and is not to be rebuilt or restarted for the reading: P3's closing
   reading is due from 12-18 05:15 local on logs/plan_snapshots/10.0.2.50.jsonl.
 - [x] **P4** INVENTORY (12-17, owner: "write it ALL, every plan, every model, every family, before a single bit
   of code runs again"). Read item by item against the code; what is still UNWRITTEN:
@@ -2138,9 +2140,10 @@ equal-stride traces, Remaining work 2). Scaled by that share, with the ordered m
   the last, whose stashed tail and trim use the LAST seam's overlap, which is wider (`extent - tile` is not a
   multiple of the stride in general, so the last start is moved back and that seam overlaps 64 to
   `tile - 16` px); and the last. With 2 tiles an axis has two kinds (the first tile stashes the last seam's
-tail); with 3, the middle tile is also the one before the last; the template holds the tile count's cases
-2, 3 and 4-or-more as conditions, and each seam's overlap is a binding of its body (`split_tiles` gives one
-per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider last
+  tail); with 3, the middle tile is also the one before the last. (SUPERSEDED 12-17 by E14: the template
+  does not hold the counts 2, 3 and 4-or-more as conditions of one key; under five tiles each count is its
+  own exact loop and H3's decode keys each axis's exact tile count.) Each seam's overlap is a binding of its
+  body (`split_tiles` gives one per seam). A 2-D grid is the product of the two axes' kinds. The wider last
   seam also makes the last tail clone larger, so the A/B records each decode's planned peak and time as well
   as its pixels.
 

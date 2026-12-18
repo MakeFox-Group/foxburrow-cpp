@@ -264,8 +264,8 @@ struct TileStep {
 };
 // Runs body over the tiles of `axis`: the tiles before the last as one repeat (its first pass the head, the
 // one before the last its tail: the last seam overlaps more), then the last tile on its own. One tile: one
-// call. Each step's position is told without a guard; every size in it is a formula of the extent, , and the
-// tile before the last starts at (count - 2) * stride, counted from the end (true at every count).
+// call. Each step's position is told without a guard; every size in it is a formula of the extent, and a
+// start is counted from the front or the end, whichever bounds hold at more counts (axis_step).
 void plan_tiles(const std::string& name, const foxburrow::TileAxis& axis,
                 const std::function<void(const TileStep&)>& body);
 // One tile of a two-axis grid (its row's step and its column's step).

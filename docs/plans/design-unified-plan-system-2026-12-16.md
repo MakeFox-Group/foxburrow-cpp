@@ -153,9 +153,13 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   (RuleCall::require's guards), and a precondition in a FOLDED middle pass (after the represented middle
   pass, before the tail) is not kept: every pass runs the same code, so the represented middle pass records
   the same check at its own position and a frozen size is still caught there (the passes plan_repeat skips
-  record no guards at all: the same stance); (2) the tile before the last starts at (count - 2) * stride,
-  counted from the end (head passes keep front constants, true at every count served; a longer escape tail
-  keeps constants, which can only refuse); (3) H3's decode keys each axis's EXACT tile count: every stored
+  record no guards at all: the same stance); (2) a tile's start is counted from the front (i * stride) or from
+  the end ((count - (N - i)) * stride), whichever narrow bounds hold at more counts (front: counts >= i + 2;
+  end: counts >= N - i; so the end form for i > (N - 2) / 2, the tile before the last always): both equal
+  i * stride at the trace, and a position feeds only a narrow's precondition, which chooses no path, so
+  either form is sound and the choice only widens the counts a variant serves (plan_tiles and tile groups
+  alike); (3) H3's decode keys each axis's EXACT tile count, from the latent's sides x vae_ratio as the
+  decoder reads them: every stored
   h3_vae_decode template on glucose shows each tile loop exact ("head 3 no middle" at 4 tiles), because a
   loop folds only from head + tail + 2 passes and, at any count, each column's stashed tail is freed in the
   next row, outside the columns loop (bound_free pins it). So a key holds one variant per tile-count pair.
@@ -166,6 +170,13 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   every pass running the same code (a require made only in a folded pass would be dropped; the only folded
   tile users are axis_step's and plan_chunks'); stable_site's value changed with E13 (its only stored use is
   the guard_where text, per build hash).
+  AUDIT 77's fixes in d2fcc1de. AUDIT 78 (12-17, Sonnet; d2fcc1de): no HIGH/MEDIUM. Fixed: (LOW) "exact at
+  any count" holds with two rows or more (the stashed tails pin the columns loop); a single row's columns
+  loop could fold from five columns, exact here by the key: comment and text say so; (LOW) d2fcc1de's
+  before-last-only rule left a tile group's second-half cells front-counted (refusing smaller counts): the
+  rule is now the end form wherever it holds at more counts (audit 77's worry, a head pass end-counted, is
+  sound by the precondition argument above: it can only change which counts refuse); (NIT) the key read the
+  canvas geometry while the decoder reads the latent: the key now reads the latent's sides; comment typo.
   PROOF owed: round 40 (fb_round40_h3tiles): pairs sharing tile counts, 704x416/832x448 (4x2 columns x
   rows), 512x608/544x544 (3x3), 768x768/736x736 (4x4), and 768x512 (4x3): the second of each pair answers
   template+verify; plan_rules_check.

@@ -942,13 +942,16 @@ void finish_simulation(foxburrow::plan::PlanDraft& draft, std::uint64_t body_ser
 }
 
 namespace {
-// Tile i of an axis (every size in it a formula of the extent). Its start is i * stride, but the tile before
-// the last (the tail of the repeat, structurally its own: the last seam's wider overlap) starts at
-// (count - 2) * stride, counted from the end, true at every count. As the constant (N - 2) * stride of the traced
-// count N its narrow bounds held at N and above only: a variant traced at 4 tiles refused 3 (round 39,
-// h3_vae_decode "guard 20 does not hold at rule aten::narrow"). The head passes keep their front-counted
-// constants (true at every count the template serves); the middle passes' bounds are not kept as guards
-// (plan_template.cpp in_folded_middle); a longer tail (escaping passes) keeps constants, which only refuse.
+// Tile i of an axis (every size in it a formula of the extent). Its start, at the traced count N, is i * stride
+// either way; as a formula it is counted from the front (the constant i * stride) or from the end
+// ((count - (N - i)) * stride), whichever narrow bounds hold at more counts: the front form's hold at counts of
+// i + 2 and more, the end form's at N - i and more, so the end form for i > (N - 2) / 2 (the tile before the
+// last at every count: (count - 2) * stride). A position feeds only a narrow, whose bounds are a precondition
+// (it throws where they fail) and choose no path, so either form is sound; the choice only decides which other
+// counts a variant serves. As the constant (N - 2) * stride the tail's bounds held at N and above only: a variant
+// traced at 4 tiles refused 3 (round 39, h3_vae_decode "guard 20 does not hold at rule aten::narrow"). The same
+// rule serves a tile group's cells (plan_tile_groups). Middle passes' bounds are not kept as guards at all
+// (plan_template.cpp in_folded_middle).
 TileStep axis_step(const foxburrow::TileAxis& axis, std::int64_t i) {
     if (axis.single) return TileStep{0, true, true, axis.start(0, true), axis.length(), Dim(0), Dim(0)};
     const auto count = axis.count.traced_value();   // (positions only)
@@ -957,7 +960,7 @@ TileStep axis_step(const foxburrow::TileAxis& axis, std::int64_t i) {
     step.index = i;
     step.first = i == 0;
     step.last = last;
-    step.start = !last && i > 0 && i + 2 == count ? (axis.count - 2) * axis.stride : axis.start(i, last);
+    step.start = !last && 2 * i > count - 2 ? (axis.count - (count - i)) * axis.stride : axis.start(i, last);
     step.length = axis.length();
     step.before = i == 0 ? Dim(0) : axis.overlap_after(last);
     step.after = last ? Dim(0) : axis.overlap_after(i + 2 == count);

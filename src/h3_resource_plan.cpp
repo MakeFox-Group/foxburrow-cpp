@@ -230,20 +230,25 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         const auto width = request.size("width", geometry.width);
         const auto height = request.size("height", geometry.height);
         {
-            // Each axis's tile count is structure. Every count is its own exact loop: under five tiles a loop is too
-            // short to fold into head, middle and tail (plan_template.cpp decide), and at any count each column's
-            // stashed tail is freed in the next row, outside the columns loop, which pins it (bound_free). Every
-            // stored h3_vae_decode template on glucose (12-17) shows exactly that. As one key the counts
-            // multiplied past the 8 variants it holds (design E14). The windows are the config's (never read
-            // from the file).
+            // Each axis's tile count is structure, from the latent's own sides as the decoder reads them (decode,
+            // decode_tiles: the latent's sides times vae_ratio; the windows are the config's, never read from the
+            // file). Under five tiles a loop is too short to fold into head, middle and tail (plan_template.cpp
+            // decide); with two rows or more each column's stashed tail is freed in the next row, outside the
+            // columns loop, which pins it (bound_free) at any count. Every stored h3_vae_decode template on glucose
+            // (12-17) is exact by tile count; as one key the counts multiplied past the 8 variants it holds
+            // (design E14). (A single row's columns loop could fold from five columns; keyed, it is exact.)
             const MinimaxH3VaeConfig windows;
-            const bool tiled = geometry.width > windows.tile_size || geometry.height > windows.tile_size;
+            const auto& latent = inputs.front();
+            if (fb::rank(latent) != 5) throw std::logic_error("H3 video decode latent must be [B, C, T, H, W]");
+            const auto pixels_h = fb::raw_size(latent, 3) * windows.vae_ratio;
+            const auto pixels_w = fb::raw_size(latent, 4) * windows.vae_ratio;
+            const bool tiled = pixels_w > windows.tile_size || pixels_h > windows.tile_size;
             const auto tiles = [&](std::int64_t extent) {
-                return tiled ? static_cast<std::int64_t>(
-                                   tile_starts(extent, windows.tile_size, windows.tile_overlap_min, windows.vae_ratio).size())
+                return tiled ? static_cast<std::int64_t>(tile_starts(extent, windows.tile_size,
+                                                                     windows.tile_overlap_min, windows.vae_ratio).size())
                              : std::int64_t{0};
             };
-            key.count("tile_rows", tiles(geometry.height)).count("tile_columns", tiles(geometry.width));
+            key.count("tile_rows", tiles(pixels_h)).count("tile_columns", tiles(pixels_w));
         }
         request.alignment = 512;
         request.graph_pool = true;

@@ -527,7 +527,13 @@ Bot:
   the uca1400 collation is on `embedding_stats` alone, which has no text column, on MariaDB 12.3 both
   sides; type names match ignoring case as the table's own collation does.) The broad catch at `FoxGenerate.cs:1723`; the boot sweep's two clocks; the collation in two SQL
   files; type names matched ignoring case (F.48).
-- 6.13 WRITTEN 12-18 (bot 7fcf7105, built, test bot restarted; audit running). No family is written in
+- 6.11 / 6.13 / 6.8 AUDITED 12-18 (Sonnet on the bot round: no HIGH; 1 MEDIUM, 2 LOW, 2 NIT; FIXED in
+  bot 9826dfac, built, test bot restarted). A job with no family stored is the server's default family on
+  the page as on the server (`Options.DefaultFamily`, from `StoredFamily`); the family's fields are set
+  again once the options arrive; no space after `[`; the details log names a resend only where there was
+  one. 6.8's resend path was NOT reached by Arden's first test (the test bot still addresses its old
+  messages); second test asked 12-18 14:35: long details under a deleted picture.
+- 6.13 WRITTEN 12-18 (bot 7fcf7105, built, test bot restarted; audited, see above). No family is written in
   the page any more: each family's starting values, each kind's values on it, the settings only it has, its
   preview guidance and its seconds a picture are `FoxLoraTraining.FamilyProfile`, sent in
   `LoraTraining:Options`; the page shows what is sent (`familyInfo`, `startingValues`, fields shown by the
@@ -782,6 +788,17 @@ Bot, embedding removal (2762d583), with Tier 5.4:
     a shared body is deleted only when the file itself does not read; the tally survives a failed startup
     sweep; one UTF-8 trim; key records range-checked; a body hashed once. Kept, with the reason written at
     the site: `load` waits for a sweep under its entry (shorter than the trace a miss costs).
+  - **Fix-audit round 3, 12-18** (Sonnet on a43b94e3: 2 HIGH in the new test, 1 MEDIUM, 2 LOW; FIXED in
+    debd9e36, itself audited: nothing above LOW). A division that itself cannot be evaluated is classed "not
+    evaluated" (`tainted[d]`; before, a non-positive divisor shared class 0 with a real "not a multiple");
+    a cell replaced by its tensor's new layout drops its tensor reference; the tally is counted again after
+    any failed sweep; the test's floor is 2 passes. Answered LOWs: a cell replaced though its numbers were
+    unchanged loses only the extra comparison with LibTorch, not its guards; a store whose directory cannot
+    be listed warns at every save, which is the fault being said.
+  - **BUILD 12-18 14:20-:** first run failed on `work_queue.cpp` (an unread snapshot) and `gpu.cpp` (the
+    reservation's encode hold with no default); second on `video_encoder.cpp` (the closer's wake private to
+    the earmark's release) and `safetensors_writer.cpp` (a name pointer added to a string). Fixed in debd9e36
+    and 1fc0ac0c; third run going.
   - **Fix-audit round 2, 12-18** (Sonnet on 7ea78a70 / c6d54cc6: no compile error; 2 MEDIUM, 5 LOW, 1 NIT;
     all FIXED in a43b94e3, re-audit running beside the build). The dropped-base test now drops the base; a
     live base is compared with LibTorch's flags again; chains are cut when settled for good and freed link

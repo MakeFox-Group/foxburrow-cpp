@@ -384,7 +384,8 @@ std::string r3_missing(const VariantState& s, const Signature& sig, std::span<co
         if (!(s.division_seen.at(d) & bit)) return "division entry " + std::to_string(d);
     }
     for (std::size_t l = 0; l < sig.count_class.size(); ++l)
-        if (!(s.class_seen.at(l) & (1u << sig.count_class[l]))) return "loop count class " + std::to_string(l);
+        if (!(s.class_seen.at(l) & (1u << sig.count_class[l])))
+            return "loop count class " + std::to_string(sig.count_class[l]) + " of loop " + std::to_string(l);
     const auto& symbols = pool.symbols();
     for (std::size_t k = 0; k < bindings.size(); ++k) {
         const auto& seen = s.verified.at(k);

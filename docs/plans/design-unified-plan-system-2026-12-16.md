@@ -703,6 +703,24 @@ Rules for this list (owner, 2026-12-16):
   older long lines (the repository has no line limit).
   AUDIT 64 (Sonnet, e37e9aba): no defect; fixed its LOW and NIT (2470c513): the 400-byte bound cut at a
   UTF-8 character boundary, every control character a space.
+  ROUND 36 (build 42 = 2470c513, glucose idle, 12-17 18:21): 20/20 passed, 0 errors, 0 discards. 20 sequential
+  SDXL Euler jobs at 1024x1024, steps 12-50: ONE variant (1/1, compiled at 12 steps) answered every step count on
+  both cards (DECISION ESCAPE TAIL verified live; before it each step count was its own variant), each answer
+  R4-accepted by its verifying trace (verifying because the steps rose every job, so each lay past R3's verified
+  range: the test's order, not a refusal). The outcome line's reason worked; its R3 count-class text named the
+  loop's index as if a class (fixed: "loop count class C of loop L").
+  MEASURED, NOT ACTED ON (owner 12-17: the 2 ms bar is mine, speed after the plan is complete): live eval_ms
+  2.0-2.9 (p50 3.3 over 43 answers incl. startup probes, max 7.3) against 0.65 ms offline for the same stored
+  template at 50 steps. Every phase is ~3.5x slower live (replay 1.87 vs 0.54 ms for the same operations).
+  Cause reproduced offline: plan_eval_bench --idle 500 (the core idle 500 ms before each evaluation, as between a
+  job's GPU work) gives 2.38 ms: the schedutil governor clocks an idle core down and C6 empties its caches, and a
+  0.6 ms burst ends before the clock ramps. Not the allocator (jemalloc preloaded: 0.62 ms). Option for when
+  speed is wanted: per-task utilisation clamping, sched_setattr SCHED_FLAG_UTIL_CLAMP_MIN = 1024 on the planning
+  thread ("UCLAMP_MIN=1024 will ensure such tasks will always see the highest performance level when they start
+  running", https://docs.kernel.org/scheduler/sched-util-clamp.html; raising needs CAP_SYS_NICE since 5.14
+  unless under sched_util_clamp_min, glucose's is 1024: unprivileged works, tested): --idle 500 p50 2.33 -> 1.77
+  ms, worst 2.28; the rest is the cold core (C6), which only a per-CPU PM QoS resume latency (root) or less
+  work would address. The cost against a multi-second job is under 0.1%.
 
 - [x] **A5** (build 119cb18f, 12-17 02:08, targeted sets plan_p1 25/25, h3_vae 2/2, sdxl_vae 12/12; 201
   execution-fit lines, 0 overdrafts) Open from that run, each investigated before the next build:

@@ -314,6 +314,10 @@ torch::Tensor sample_ddim(
 torch::Tensor ddim_sigmas(int steps, const DDPMSchedule& ddpm,
                           torch::Device device);
 
+// A sigma trajectory's step count (its length less the final sigma). A plain read of the size: a symbol where
+// the family binds the step count (sdxl_resource_plan.cpp steps_symbol, PlanRepeatCount), else a key field.
+std::int64_t sampler_steps(const torch::Tensor& sigmas);
+
 // Dispatcher: picks the right sample_*() for `s`. For stochastic samplers,
 // `generator` controls per-step noise; for deterministic ones (and DDIM
 // with eta=0) it's ignored. `s_churn / s_tmin / s_tmax` activate the

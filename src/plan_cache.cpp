@@ -564,7 +564,8 @@ public:
         std::map<std::string, std::uint64_t> full_traces, discards;   // (reason, count)
         std::array<double, 4> phase_total{};   // (the answering variant's evaluation by phase, summed)
         std::uint64_t phase_count = 0;
-        std::uint64_t replay_bodies = 0, replay_ops = 0, replay_skipped = 0, replay_reused = 0, replay_cycled = 0;   // (summed over phase_count)
+        // (summed over phase_count)
+        std::uint64_t replay_bodies = 0, replay_ops = 0, replay_skipped = 0, replay_reused = 0, replay_cycled = 0;
     };
     std::map<std::pair<std::string, std::string>, OpRecord> op_records_;   // (family, op)
     static double mean(std::uint64_t total, std::uint64_t count) {

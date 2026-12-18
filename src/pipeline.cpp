@@ -2240,7 +2240,7 @@ SDXLPipeline::generate_batch_no_decode(const std::vector<BaseDenoiseBatchItem>& 
 
     // The EulerA loop: one widened forward per step over every member's uncond and cond rows.
     const bool v_pred = resolved_prediction(first) == PredictionType::VPrediction;
-    const int64_t steps = fb::raw_size(sigmas, 0) - 1;
+    const int64_t steps = sampler_steps(sigmas);
     std::map<double, float> timestep_cache;
     // (the step loop: a plan repeat, as sampler.cpp's "Step loops")
     fb::plan_repeat("sampler_steps", plan::Dim(steps), [&](std::int64_t step) {

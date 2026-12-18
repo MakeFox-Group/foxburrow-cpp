@@ -265,7 +265,10 @@ public:
         // Then every free, once: which counts each loop's compiled bodies serve. A loop pinned because a pass
         // among its last 4 made what is freed after the loop (a step loop's result) is decided again with that
         // pass in its tail -- a tail pass is fixed from the end, so the free names it at any count -- and every
-        // free bounded again; the tails only grow (at most 4), so this ends.
+        // free bounded again. Each round grows some position's need (each at most 4) or is the last, so this
+        // ends within 4 rounds a loop position (nested loops: more than 4 in all). A need is never lowered, and
+        // one instance's need holds for every loop at its position (a need that cannot be met falls back to the
+        // least tail and pins, as before the escape tail).
         for (;;) {
             bounds_.clear();
             tail_need_grew_ = false;
@@ -645,7 +648,7 @@ private:
         //  the lower-order final steps, at most 4. A loop shorter than head + tail + 2 stays exact. The tail is at
         //  least what the loop's escaping last passes need (tail_need, from bound_free); with none that fits, the
         //  least tail, and bound_free pins as before.)
-        for (const auto least_tail : {static_cast<std::int64_t>(tail_need(loop_id)), std::int64_t{0}}) {
+        const auto search = [&](std::int64_t least_tail) {
             for (std::int64_t total = least_tail; total <= 12 && !found; ++total) {
                 for (std::int64_t h = 0; h <= std::min<std::int64_t>(8, total - least_tail) && !found; ++h) {
                     const auto t = total - h;
@@ -659,8 +662,10 @@ private:
                     found = true;
                 }
             }
-            if (found) break;
-        }
+        };
+        const auto need = static_cast<std::int64_t>(tail_need(loop_id));
+        search(need);
+        if (!found && need > 0) search(0);
         if (!found) {
             // (which passes repeat their predecessor, and where the first that does not after pass 1 parts from
             //  it: the record each holds at the first differing token)
@@ -1177,6 +1182,14 @@ struct SimState {
 // test can pass; 4 covers every multistep order the samplers use.
 constexpr std::int64_t kSettlePeriods = 4;
 
+// The middle passes a loop's replay runs before it can test settling at `period`: past every middle free's reach
+// back (a pass that frees an instance `reach` passes back must not free a head pass's, which the states do not
+// show); at period P the first transition compared is the (3P-1)th last middle pass, so reach + 3P - 1, and 3P
+// at least (three samples a phase). run_loop's window and count_class read it.
+std::int64_t settle_window(std::int64_t reach, std::int64_t period) {
+    return std::max<std::int64_t>(3 * period, reach + 3 * period - 1);
+}
+
 struct PassState {
     std::vector<SimState> sims;
     // live instances made in this loop's middle passes, relative to the pass: (site, age, deeper passes,
@@ -1244,7 +1257,8 @@ public:
     }
 
     void run() { run_body(0); }
-    std::uint64_t bodies_run = 0, ops_run = 0, passes_skipped = 0, passes_reused = 0, passes_cycled = 0;   // (EvaluationResult's replay_*)
+    // (EvaluationResult's replay_*)
+    std::uint64_t bodies_run = 0, ops_run = 0, passes_skipped = 0, passes_reused = 0, passes_cycled = 0;
 
     std::vector<PoolSimulation> sims_;
     std::size_t nonzero = 0;
@@ -1594,12 +1608,10 @@ private:
         made_[depth].clear();
         const auto head = static_cast<std::int64_t>(loop.head);
         const auto middle_end = loop.has_middle ? n - static_cast<std::int64_t>(loop.tail) : head;
-        // Settling is tested only over passes past every middle free's reach back (a pass that frees an
-        // instance `reach` passes back must not free a head pass's, which the states do not show): at period P
-        // the first transition compared is the (3P-1)th last middle pass, so the history holds reach + 3P - 1.
+        // (the history settling is tested over: settle_window)
         const auto reach = loop_reach_[node];
         const auto window_for = [reach](std::int64_t period) {
-            return static_cast<std::size_t>(std::max<std::int64_t>(3 * period, reach + 3 * period - 1));
+            return static_cast<std::size_t>(settle_window(reach, period));
         };
         const auto window = window_for(kSettlePeriods);
         std::vector<PassState> history;
@@ -1857,15 +1869,17 @@ private:
 };
 
 // R3's class of a loop's count (Signature::count_class): 0 (no pass), 1, 2, 3 (each its own), 4 (four or more)
-// for a loop without a middle; with one, 4 while its middle is shorter than the period-1 settle window plus a
-// pass (every middle pass replayed), 5 once it reaches it (the replay skips): the two paths an exact answer comes
-// by, each verified by a full trace before it is trusted.
+// for a loop without a middle; with one, by the replay paths its middle allows (settle_window): 4, too short to
+// settle at any period (every middle pass replayed); 5, long enough for some periods to skip and not all; 6,
+// long enough for every period up to kSettlePeriods to skip a whole period. Each path verified by a full trace
+// before it is trusted (whether a loop settles is the data's: a class says what may happen, not what does).
 std::int64_t count_class(std::int64_t n, const ProgramLoop& loop, std::int64_t reach) {
     if (n <= 0) return 0;
     if (n < 4) return n;
     if (!loop.has_middle) return 4;
     const auto middle = n - static_cast<std::int64_t>(loop.head) - static_cast<std::int64_t>(loop.tail);
-    return middle > std::max<std::int64_t>(3, reach + 2) ? 5 : 4;
+    if (middle <= settle_window(reach, 1)) return 4;
+    return middle < settle_window(reach, kSettlePeriods) + kSettlePeriods ? 5 : 6;
 }
 
 }  // namespace

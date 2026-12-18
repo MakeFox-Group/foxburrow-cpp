@@ -46,6 +46,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <map>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -744,7 +746,9 @@ void check_step_loops() {
         return out;
     };
     // (a stage's step count, read the way the samplers read theirs: the loop takes the bound symbol)
-    struct StepStage { std::string name; std::function<at::Tensor(const at::Tensor&, std::int64_t)> run; bool cycles; };
+    // (`cycles`: must skip by cycles; `pinned`: must serve its traced count only)
+    struct StepStage { std::string name; std::function<at::Tensor(const at::Tensor&, std::int64_t)> run; bool cycles;
+                       bool pinned = false; };
     std::vector<StepStage> stages;
     for (const auto sampler : {Sampler::EulerA, Sampler::Euler, Sampler::Heun, Sampler::DPMPP_2M,
                                Sampler::DPMPP_2M_SDE, Sampler::DPMPP_SDE, Sampler::DPMPP_2S_A, Sampler::UniPC,
@@ -804,10 +808,25 @@ void check_step_loops() {
         });
         return y;
     }, true});
+    // (a ring of the last `keep` results, freed after the loop: its last `keep` passes' allocations escape it;
+    //  up to 4 the compiler holds them in the tail (DECISION ESCAPE TAIL), 5 stays pinned to the traced count)
+    for (const std::int64_t keep : {4, 5})
+        stages.push_back({"escape " + std::to_string(keep), [keep](const at::Tensor& x, std::int64_t steps) {
+            auto y = x * 2.0;
+            std::deque<at::Tensor> ring;
+            fb::plan_repeat("sampler_steps", plan::Dim(steps), [&](std::int64_t) {
+                y = y * 2.0;
+                ring.push_back(y);
+                if (static_cast<std::int64_t>(ring.size()) > keep) ring.pop_front();
+            });
+            auto out = y * 2.0;
+            ring.clear();
+            return out;
+        }, false, keep > 4});
     for (const auto& st : stages) {
         try {
-            const Stage at40 = [&](const at::Tensor& x) { return st.run(x, 40); };
-            const auto compiled = trace_at(st.name, at40, 40);
+            const Stage traced40 = [&](const at::Tensor& x) { return st.run(x, 40); };
+            const auto compiled = trace_at(st.name, traced40, 40);
             std::string loops;   // (the step loop's structure, printed beside the counts)
             for (std::size_t l = 0; l < compiled.variant->program().loops.size(); ++l) {
                 const auto& loop = compiled.variant->program().loops[l];
@@ -816,35 +835,54 @@ void check_step_loops() {
                          " tail " + std::to_string(loop.tail) + " reach " +
                          std::to_string(compiled.variant->loop_reach().at(l)) + "]";
             }
-            std::uint64_t ops[3] = {}, skipped[3] = {}, cycled[3] = {};
-            const std::int64_t counts[3] = {40, 41, 80};
-            for (int c = 0; c < 3; ++c) {
-                const std::int64_t bindings[2] = {32, counts[c]};
-                const auto result = compiled.variant->evaluate(bindings, -1);
+            if (st.pinned) {
+                // (refused past its traced count, exact at it)
+                for (const std::int64_t count : {40, 41}) {
+                    const std::int64_t bindings[2] = {32, count};
+                    const auto result = compiled.variant->evaluate(bindings, -1);
+                    if (result.applies != (count == 40))
+                        fail("step loops: " + st.name + (count == 40 ? " refused its traced count: " + result.reason
+                                                                     : std::string(" served 41 steps; it must pin")));
+                }
+                std::printf("step loops: %-16s pinned to its traced count%s\n", st.name.c_str(), loops.c_str());
+                continue;
+            }
+            // Every count from the least the step loop serves to 48, and 80: each exact against a fresh trace.
+            std::int64_t least = 40;
+            for (const auto& loop : compiled.variant->program().loops)
+                if (loop.name == "sampler_steps") least = std::max<std::int64_t>(8, std::min(least, loop.count_lo));
+            std::vector<std::int64_t> counts;
+            for (auto c = least; c <= 48; ++c) counts.push_back(c);
+            counts.push_back(80);
+            std::map<std::int64_t, plan::EvaluationResult> answered;
+            for (const auto count : counts) {
+                const std::int64_t bindings[2] = {32, count};
+                auto result = compiled.variant->evaluate(bindings, -1);
                 if (!result.applies) {
-                    fail("step loops: " + st.name + " refused " + std::to_string(counts[c]) + " steps: " + result.reason);
+                    fail("step loops: " + st.name + " refused " + std::to_string(count) + " steps: " + result.reason);
                     continue;
                 }
-                ops[c] = result.replay_ops;
-                skipped[c] = result.replay_skipped;
-                cycled[c] = result.replay_cycled;
-                const Stage fresh_stage = [&](const at::Tensor& x) { return st.run(x, counts[c]); };
-                const auto fresh = trace_at(st.name, fresh_stage, counts[c]);
+                const Stage fresh_stage = [&](const at::Tensor& x) { return st.run(x, count); };
+                const auto fresh = trace_at(st.name, fresh_stage, count);
                 const auto differs = plan::compare_plans(result.plans, fresh.plans, result.nonzero_allocations,
                                                          fresh.nonzero, plan::PlanComparison{"replay", "trace", 0});
                 if (!differs.empty())
-                    fail("step loops: " + st.name + " at " + std::to_string(counts[c]) + " steps: " + differs);
+                    fail("step loops: " + st.name + " at " + std::to_string(count) + " steps: " + differs);
+                answered.emplace(count, std::move(result));
             }
-            std::printf("step loops: %-16s replay ops %6llu / %6llu / %6llu at 40 / 41 / 80 steps, skipped %llu, "
-                        "by cycles %llu at 80%s\n", st.name.c_str(), static_cast<unsigned long long>(ops[0]),
-                        static_cast<unsigned long long>(ops[1]), static_cast<unsigned long long>(ops[2]),
-                        static_cast<unsigned long long>(skipped[2]), static_cast<unsigned long long>(cycled[2]),
-                        loops.c_str());
-            if (skipped[2] == 0) fail("step loops: " + st.name + " skipped no pass at 80 steps");
-            if (static_cast<double>(ops[2]) > 1.1 * static_cast<double>(ops[0]))
-                fail("step loops: " + st.name + "'s replay grows with the steps (" + std::to_string(ops[0]) +
-                     " ops at 40, " + std::to_string(ops[2]) + " at 80)");
-            if (st.cycles && cycled[2] == 0) fail("step loops: " + st.name + " did not skip by cycles");
+            if (!answered.count(40) || !answered.count(80)) continue;   // (refusals failed above)
+            const auto& at40 = answered.at(40);
+            const auto& at80 = answered.at(80);
+            std::printf("step loops: %-16s replay ops %6llu at 40, %6llu at 80, skipped %llu, by cycles %llu at 80; "
+                        "exact at %lld-48 and 80%s\n", st.name.c_str(), static_cast<unsigned long long>(at40.replay_ops),
+                        static_cast<unsigned long long>(at80.replay_ops),
+                        static_cast<unsigned long long>(at80.replay_skipped),
+                        static_cast<unsigned long long>(at80.replay_cycled), static_cast<long long>(least), loops.c_str());
+            if (at80.replay_skipped == 0) fail("step loops: " + st.name + " skipped no pass at 80 steps");
+            if (static_cast<double>(at80.replay_ops) > 1.1 * static_cast<double>(at40.replay_ops))
+                fail("step loops: " + st.name + "'s replay grows with the steps (" + std::to_string(at40.replay_ops) +
+                     " ops at 40, " + std::to_string(at80.replay_ops) + " at 80)");
+            if (st.cycles && at80.replay_cycled == 0) fail("step loops: " + st.name + " did not skip by cycles");
         } catch (const std::exception& e) {
             fail("step loops: " + st.name + " threw: " + e.what());
         }

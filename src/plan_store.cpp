@@ -30,7 +30,7 @@ namespace foxburrow::plan::store {
 
 namespace {
 
-constexpr std::uint32_t kFormat = 4;   // (4: once-a-stage work, design B17)
+constexpr std::uint32_t kFormat = 5;   // (4: once-a-stage work, design B17; 5: count classes 4-6 by replay path, e8e3a4bb)
 
 // ---- canonical little-endian fields ----------------------------------------------------------------------------
 

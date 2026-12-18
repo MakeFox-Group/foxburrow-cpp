@@ -1,6 +1,7 @@
 // Design 1.2 tests T1 and T2 (docs/plans/plan-missed-items-2026-12-18.md): the job's wait clock on a fake
 // `now`, to the millisecond, and the withdrawn-failure classifier on the texts the fleet has produced.
 // No card, no daemon; under a second.
+#include "foxburrow/events.hpp"
 #include "foxburrow/job_wait_clock.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/stage_failure.hpp"

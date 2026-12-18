@@ -495,8 +495,9 @@ Bot:
 - 6.10 (WRITTEN 12-18, bot 3c3c60a2: one `FoxTelegram.SendReplyOrPlainAsync` for the two reply-or-plain
   copies; the callbacks' copy resends the result first, a different act, and `ShowScreenAsync` already owns
   the edit case. CLOSED 12-18: the flagged-image rule is already one function, `FoxImage.RequireUsable`;
-  the other sites flag an upload or skip a training image, which are different acts. OPEN: the stand-in
-  messages.) Duplication: MESSAGE_ID_INVALID handling (four places), the flagged-image rule (four places), the
+  the other sites flag an upload or skip a training image, which are different acts. The stand-in
+  messages: WRITTEN 12-18, bot 2b3391f6: fourteen sites, one
+  function; the two that also fill the sender or the peer are different shapes and stay.) Duplication: MESSAGE_ID_INVALID handling (four places), the flagged-image rule (four places), the
   eight stand-in `TL.Message` objects (F.46).
 - 6.11 CivitAI base model carried as a name; alias match on raw Base, "SDXL 1.0" links (F.47).
 - 6.12 (the broad catch: WRITTEN 12-18, bot 980f95b3, a typed FoxJobNotChargeableException. CLOSED as not

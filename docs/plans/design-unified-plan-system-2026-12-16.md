@@ -37,6 +37,16 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   5/1), moss (dit 3/7, vae 4/6), ltx (text encode 30/4, vae 12/32), sdxl (vae_decode 155/661, vae_encode 32/300,
   denoise_base 4/31), upscale rrdb 2/4. The tagger: 5,040 answers, p99 0.048 ms. Coverage fills per key as R3
   designs it; read on from logs/plan_snapshots/10.0.2.50.jsonl.
+- [ ] **E8** (FOUND 12-17 20:32, round 38b: the owner ordered every prod kind proven on glucose, and glucose had
+  never served EMBED or BGREMOVE: the embedders copied from maltose, sha256-verified, [dirs] embedders added) every
+  qwen3_text template discarded: "operator aten::norm has no shape rule" (text_embedder.cpp's unit vectors). CUDA's
+  aten::norm is a thin wrapper: norm_out = at::linalg_vector_norm_out (ReduceOps.cpp:1558-1588 at cf30153c, its own
+  comment: "We should swap those by linalg_vector_norm"), and linalg_vector_norm is ruled with its CUDA staging
+  mirrored (reduction_plan.cu). FIX (5c461ff5): every engine norm calls at::linalg_vector_norm (text embedder, LoRA
+  DoRA weight norms and max-norm constraint, training's adapter norm, RMS, gradient clipping); plan_rules_check
+  l2_normalize. Round 38 otherwise: 19/19 gemma4 vision embeds (6 sizes), bgremove (7 prod sizes, one exact plan
+  as designed), upscale (6 prod sizes): 0 errors, 0 discards; the 18 text embeds first failed on the TEST HARNESS
+  (it attached an image to every embed; fixed), then passed 18/18 with the discard above.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

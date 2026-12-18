@@ -955,7 +955,8 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
         }
         if (std::find(v->guards_.begin(), v->guards_.end(), g.guard) == v->guards_.end()) {
             v->guards_.push_back(g.guard);
-            v->guard_where_.push_back(code_location(g.address));
+            // (a shape rule's guard names its operator; model code's, the code that compared)
+            v->guard_where_.push_back(!g.rule.empty() ? "rule " + std::string(g.rule) : code_location(g.address));
         }
     }
     Compiler compiler(trace, *v);

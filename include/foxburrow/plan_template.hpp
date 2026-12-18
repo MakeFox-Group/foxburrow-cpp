@@ -235,8 +235,9 @@ public:
     const std::vector<std::int64_t>& loop_reach() const noexcept { return loop_reach_; }
     // A guard as text: "lhs rel rhs" (a failed evaluation's failed_guard).
     std::string guard_text(std::size_t guard) const;
-    // Where the guard was taken: "<module>+0x<offset>" of the asking code (addr2line -e <module> <offset>
-    // names the source line), empty when unknown. Diagnostics only; decides nothing.
+    // Where the guard was taken: "rule <operator>" for a shape rule's, else "<module>+0x<offset>" of the asking
+    // code (addr2line -e <module> <offset> names the source line); empty when unknown. A guard taken at several
+    // places (guards are kept once each) names the first. Diagnostics only; decides nothing.
     const std::string& guard_where(std::size_t guard) const;
 };
 

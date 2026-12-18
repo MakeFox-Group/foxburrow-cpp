@@ -315,7 +315,8 @@ Facts were checked 12-18 against the code, the prod and test databases and the b
 - **Video models plan (`~/claude-fable/plan-video-models-2026-12-14.md`): LEFT as it is.** It is the next
   major task in the coming days, taken up on the owner's word.
 
-## THE TO-DO LIST (ordered; every item of the source list is here or under "No work")
+## THE TO-DO LIST (ordered; each item is marked WRITTEN, IN PROGRESS or DONE with its date and commit the
+moment its state changes; every item of the source list is here or under "No work")
 
 Draft order, for discussion with the owner. "List X.n" is the item's number in
 `~/claude-fable/missed-items-2026-12-18.md`. Each action starts with its own research pass (code, then web
@@ -325,7 +326,7 @@ Work is engine-first within a tier so one build and one test round cover as much
 ### Tier 0: already running (the standing goal)
 - 0.1 Plan system P3: the readings on glucose close work items 3, 4, 5, 8, 9, 11, 12; then the design
   file's header loses INCOMPLETE (list C.11). E19 is done (list C.10).
-- 0.2 Design-file loose ends closed with P3: the two stale OPEN markers (C.15); the H3 decode's planned peak
+- 0.2 Design-file loose ends closed with P3: the two stale OPEN markers (C.15: DONE 12-18, 0e8d334c); the H3 decode's planned peak
   and time recorded (C.16); the behaviour-change list (design 3505-3521) given to the owner (C.21).
 
 ### Tier 1: urgent (owner: top of the list)
@@ -352,19 +353,22 @@ Work is engine-first within a tier so one build and one test round cover as much
 - 3.3 The accepted-job race: what the bot does with an "unknown LoRA/model" rejection, fixed if it fails
   without a refund or without trying a burrow that has it.
 - 3.4 A LoRA the TEST bot installs on a shared burrow is registered by the PROD bot: designed out.
-- 3.5 MOSS LoRAs on glucose: install row set to `moss`, the 97 files copied from maltose, verified by hash;
+- 3.5 IN PROGRESS 12-18 (copy and hash check running; the prod install row is set after the hashes pass;
+  sucrose's missing file is 60aeb616...9a4b, copied in the same run): MOSS LoRAs on glucose: install row set to `moss`, the 97 files copied from maltose, verified by hash;
   sucrose's one missing file found (operational; can be done as soon as the owner says go).
 
 ### Tier 4: audits and tests owed (cheap; audits run in the background beside other tiers)
-- 4.1 Audits never run: bot c44ee15c, 0ad1e368, 2da59648, bcecf365; bot 2762d583 re-audit; engine
+- 4.1 DONE 12-18 as audits (findings and their fixes: "Findings of the owed audits" below): audits never run: bot c44ee15c, 0ad1e368, 2da59648, bcecf365; bot 2762d583 re-audit; engine
   e71b1dee, 488839a9, cacefac2 (list B.7-9). Every finding fixed.
 - 4.2 Tests never run: encode overlap under load; the too-small-video refusal through Arden; the canonical
   testset at the milestone (list A.2); non-owner Animate refusal and the two 12-14 bot rounds (F.49).
 - 4.3 The offline config comparison promised 12-14 (A.5).
 
 ### Tier 5: bot behaviour changes the owner settled
-- 5.1 WRITTEN 12-18 (bot e911f85c, awaiting build and test): MOSS enhance denoise 0.6, distilled or not, one constant.
-- 5.2 WRITTEN 12-18 (bot e911f85c): Prompt Assist: the LoRA count and total-weight instructions removed.
+- 5.1 WRITTEN 12-18 (bot e911f85c, b8bbeffc; built, test bot restarted, audited clean; the test through
+  Arden on mossImage_sft8step is running): MOSS enhance denoise 0.6, distilled or not, one constant.
+- 5.2 DONE 12-18 (bot e911f85c; audited clean; the file is re-read when it changes, live on the test bot;
+  prod gets it with its next update): Prompt Assist: the LoRA count and total-weight instructions removed.
 - 5.3 Wait estimates removed; the queue messages' wording unchanged.
 - 5.4 One default negative for both bots, modern names (its four steps above).
 - 5.5 A claim reply after the bot gave up: cancelled on the burrow by attempt, only if proven safe for the
@@ -396,8 +400,8 @@ Bot:
   the owner's word each time).
 
 ### Tier 7: unused code and housekeeping
-- 7.1 DONE 12-18 (7f93683e, awaiting the build): remove `UseTotals`, LTX `stream_depth` and `stream_path_`, the rules check's dead `valid` field (E.34-36).
-- 7.2 Design text naming files that do not exist; prove.py wording; tools calling `Tensor::norm` (E.39).
+- 7.1 WRITTEN 12-18 (7f93683e; audited clean; the engine build is held until P3's 13:03 closing reading): remove `UseTotals`, LTX `stream_depth` and `stream_path_`, the rules check's dead `valid` field (E.34-36).
+- 7.2 (the design text naming `evalbench.cpp`: DONE 12-18, 0e8d334c; the rest open) Design text naming files that do not exist; prove.py wording; tools calling `Tensor::norm` (E.39).
 - 7.3 DONE 12-18: my prod monitor no longer reports user-limit notices or admin queue-search timeouts (E.40).
 - 7.4 DONE 12-18 (7f93683e): `ithp` deleted; `__pycache__` ignored (E.37).
 - 7.5 DONE 12-18: `~/claude-fable`'s old plan files. Removed: design-per-job-lock (built: `FoxQueue.LockJobAsync`),

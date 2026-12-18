@@ -389,6 +389,18 @@ Work is engine-first within a tier so one build and one test round cover as much
 - 2.4 Cold plan cost: alternatives verified in parallel, the next stage planned ahead (C.14).
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
+- 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the
+  head loop so a chunk's `delta_s` stays under a fixed 768 MiB. The plan charges the real bytes, so admission
+  is not guessed; but the chunk is a fixed number where the stage's own activation budget exists (rule: no
+  fixed values), and it sets the pass count class of `sage3_heads_owned`. To do: read what the constant was
+  measured for (git history, the H3 10 s stack notes), then either make the chunk one of the stage's planned
+  alternatives (as the VAE tile ladder is: the scheduler picks the largest that fits) or show the constant is
+  the kernel's own limit and say so in the code. After the current build.
+- 2.7 NEW 12-18 (same source): sdxl `denoise_base` had 64 "no variant applies" refusals in the 06:50-09:19
+  window, read as cuDNN choosing a different workspace per convolution geometry (a real allocation
+  difference). To do: read the refusing guards on the next build's window, count variants per key against
+  the limit of 8, and confirm no key approaches it; if one does, it is E20's class (a count or a pad
+  splitting variants) and is fixed the same way.
 
 ### Tier 3: the readiness system (engine and bot together)
 - 3.1 One found-hashed-read-ready path for every file a job can use; nothing advertised before it is ready;

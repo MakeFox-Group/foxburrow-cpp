@@ -752,6 +752,27 @@ Rules for this list (owner, 2026-12-16):
   h3 ops 30-43%; ltx's periodic checks pass. Training ops trace by the exact tier ("a new binding"), as
   designed. Items 3, 4, 5, 8, 9, 11, 12 stay open: traces have not settled after one hour of a fresh store;
   the closing reading is due 09:55 local (cron at 10:03).
+  SETTLE TEST 12-18 05:20-05:50 local (owner: "if there are tests you can do to measure what you need to know,
+  you should do them"; tools/testset/plan_paths/make_settle_set.py, fb_settle_{a,b,c}.jsonl): independent
+  draws of 66 jobs each from prod's own distributions (prod_shapes_2026-12-16.tsv: Illustrious and NoobAI with
+  hires to 2048x2048, MOSS, Anima, prod step counts 18-50, H3 at every length class 121/241/361/481, LTX), on
+  glucose's window build without a restart; /plan read before A, between, after B. Pass A fills, pass B is
+  held-out work from the same distribution.
+  DISCARDS 0 and FAILURES 0 in both passes, every op (H3 at 361 frames, never traced before, included: item 4).
+  Job errors 6, none the engine's: five hires assertions in the fixture (the engine puts hires output on its
+  64 grid, pipeline.cpp hires_ratio_size, by design; the fixture asserted 2x exactly) and one LTX 208x312 (a
+  prod shape from before the owner's 256x256 floor of 12-16, config.hpp nvenc_min_*, which makefoxsrv also
+  refuses). The fixture now follows both rules.
+  A -> B: sdxl denoise_base full traces 104 -> 65, share 29 -> 43% ("no variant applies" 36 -> 8, "no variant
+  yet" 24 -> 6: the variants are made; what remains is R3 coverage: symbol values 27, division entries 12,
+  ranges 12); denoise_hires 34 -> 16, 12 -> 30%; MOSS DiT 0 -> 50% (only R3 ranges left); LTX VAE decode 0 ->
+  50% ("no variant applies" 8 -> 0); vae_decode 1,683 -> 1,213, 47 -> 53%. Template evaluation p99 at most
+  33 ms (h3_vae_decode), SDXL ops at most 6.5 ms, vae_decode 0.4 ms.
+  vae_decode's count is R3 working as designed, not a defect: the scheduler plans several (tile, batch)
+  alternatives a job, each its own key, and a key answers unverified only after 8 values of its latent-side
+  symbol (source.2) and the range of its unread width and height (E15's rule) are verified; each such
+  verifying trace costs about 10 ms (log: ms=9.9-14.3), so a job pays about 0.25 s of planning while its keys
+  fill, and coverage persists in the store (item 10's first-day cost). Pass C, a third draw, measures the trend.
   READING 12-18 03:10 local (owner check; snapshots 07:39Z-09:09Z, build 44b2bae4). DISCARDS 6: E16 (sdxl
   denoise regional prompts, aten::dropout), found, fixed, the window ended by its build. FAILURES 6 (the same).
   E15 effective: ltx_text_encode 19 -> 0 traces/h, share 57 -> 100% (positive.embedding.1 gone from every

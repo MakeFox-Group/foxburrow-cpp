@@ -10,7 +10,8 @@ Families glucose serves: SDXL (Illustrious and NoobAI, with hires), MOSS, Anima,
 class, 121/241/361/481 frames, one each) and LTX. Steps are prod's (a plan reads them as its loop counts:
 item 9). Video sizes are prod's, capped at 832x832 (a few minutes a pass on two lanes).
 
-Run: python3 make_settle_set.py   (writes ../fb_settle_a.jsonl and ../fb_settle_b.jsonl)"""
+Pass C, a third independent draw, shows the trend past B. Run: python3 make_settle_set.py   (writes
+../fb_settle_a.jsonl, ../fb_settle_b.jsonl and ../fb_settle_c.jsonl)"""
 import collections, json, pathlib, random
 
 HERE = pathlib.Path(__file__).parent
@@ -20,6 +21,7 @@ MODELS = {"Illustrious": "xavier_v10", "NoobAI": "willysNoobRealism_vPredV20", "
 SAMPLERS = ["Euler A"] * 6 + ["DPM++ 2M"] * 3 + ["Euler"]   # round 37's prod mix
 COUNTS = {"Illustrious": (26, 9), "NoobAI": (10, 3), "MOSS Image": (6, 0), "Anima": (6, 0)}   # (base, hires)
 VIDEO_CAP = 832 * 832
+VIDEO_FLOOR = 256   # the owner's smallest video side since 12-16 (config.hpp nvenc_min_*; makefoxsrv refuses it too)
 
 rows = collections.defaultdict(list)   # (kind, family) -> [(fields, weight)]
 for line in (HERE / "prod_shapes_2026-12-16.tsv").read_text().splitlines():
@@ -43,24 +45,26 @@ def make(pass_name, seed):
             if i < base:
                 width, height = draw(rng, "DIM", family)
                 add(f"{family.split()[0].lower()}_{width}x{height}_{steps}", width=width, height=height, **job)
-            else:   # prod's hires output sizes, made from a base of half the side (2x, prod's commonest)
+            else:   # prod's hires output sizes, made from a base of half the side (2x, prod's commonest); the
+                    # output is on the engine's 64 grid (pipeline.cpp hires_ratio_size)
                 out_w, out_h, hires_steps = draw(rng, "HIRES", family, lambda v: v[0] >= 1024 and v[1] >= 1024)
                 width, height = out_w // 2 // 8 * 8, out_h // 2 // 8 * 8
                 add(f"{family.split()[0].lower()}_hires_{out_w}x{out_h}_{steps}", width=width, height=height,
                     hires_upscale=2.0, hires_steps=hires_steps, hires_denoise=0.4, hires_upscaler="RealESRGAN_x2plus",
-                    _output_width=width * 2, _output_height=height * 2, **job)
+                    _output_width=round(width * 2 / 64) * 64, _output_height=round(height * 2 / 64) * 64, **job)
     for frames in (121, 241, 361, 481):   # every H3 length class (361: never traced before)
-        width, height, _, fps = draw(rng, "VID", "H3", lambda v: v[2] == frames and v[0] * v[1] <= VIDEO_CAP)
+        width, height, _, fps = draw(rng, "VID", "H3", lambda v: v[2] == frames and v[0] * v[1] <= VIDEO_CAP
+                                          and min(v[0], v[1]) >= VIDEO_FLOOR)
         add(f"h3_{width}x{height}x{frames}", model=MODELS["H3"], width=width, height=height, frames=frames, fps=fps,
             steps=8, cfg=1.0, sampler="LCM")
     for _ in range(2):
-        width, height, frames, fps = draw(rng, "VID", "LTX", lambda v: v[0] * v[1] <= VIDEO_CAP)
+        width, height, frames, fps = draw(rng, "VID", "LTX", lambda v: v[0] * v[1] <= VIDEO_CAP and min(v[0], v[1]) >= VIDEO_FLOOR)
         add(f"ltx_{width}x{height}x{frames}", model=MODELS["LTX"], width=width, height=height, frames=frames,
             fps=fps, steps=8, cfg=1.0, sampler="Euler A")
     rng.shuffle(jobs)
     return jobs
 
-for name, seed in (("a", 46001), ("b", 46002)):
+for name, seed in (("a", 46001), ("b", 46002), ("c", 46003)):
     path = HERE.parent / f"fb_settle_{name}.jsonl"
     path.write_text("".join(json.dumps(j, sort_keys=True) + "\n" for j in make(name, seed)))
     print(path, sum(1 for _ in path.open()))

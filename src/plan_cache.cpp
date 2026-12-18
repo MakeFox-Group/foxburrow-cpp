@@ -406,12 +406,12 @@ std::string r3_missing(const VariantState& s, const Signature& sig, std::span<co
             // expressions missed is not trusted to extrapolate); no eighth value, which would trace every new
             // prompt length inside the range forever.
             if (seen.contains(bindings[k])) continue;
-            if (seen.empty() || bindings[k] < *seen.begin() || bindings[k] > *seen.rbegin())
-                return "symbol " + symbols[k].name + " (unread) outside its verified range";
             const auto need = std::min<std::int64_t>(2, legal_values(symbols[k]));
             if (static_cast<std::int64_t>(seen.size()) < need)
                 return "symbol " + symbols[k].name + " (unread) verified at " + std::to_string(seen.size()) +
                        " of " + std::to_string(need) + " values";
+            if (seen.empty() || bindings[k] < *seen.begin() || bindings[k] > *seen.rbegin())
+                return "symbol " + symbols[k].name + " (unread) outside its verified range";
             continue;
         }
         // A size verified at one value only, asked at that value: a constant of the key in practice (S3: a value
@@ -800,8 +800,8 @@ std::string templated_memo_key(const PlanRequest& request, const std::vector<Var
                 break;
             }
             const auto& seen = v.verified[k];
-            unread = !(*v.read)[k] && static_cast<std::int64_t>(seen.size()) >= need && b >= *seen.begin() &&
-                     b <= *seen.rbegin();
+            unread = !(*v.read)[k] && !seen.empty() && static_cast<std::int64_t>(seen.size()) >= need &&
+                     b >= *seen.begin() && b <= *seen.rbegin();
         }
         text += (unread ? std::string("*") : std::to_string(b)) + ",";
     }
@@ -1249,7 +1249,6 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
         std::lock_guard lock(entry->mu);
         end_check();
-        bool added = false;   // (this trace's variant joined the entry)
         if (entry->generation != generation || entry->exact_only) {
             // (discarded meanwhile)
         } else if (answer) {
@@ -1274,22 +1273,16 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             auto state = variant_state(traced.variant);
             r3_pass(state, fresh.signature, request.bindings);
             entry->variants.push_back(std::move(state));
-            added = true;
             persist(*entry, key);
         }
         if (request.memoize) {
             cache.remember(memo_key, Memo{entry->generation, traced.plans, traced.nonzero, true});
             // Where unread symbols leave the key (recomputed: this trace's verification may have just starred one),
-            // the variant's answer serves their every value: the one R4 just passed, or a new variant's own
-            // (its self-check passed). The trace's plans are this binding's alone.
-            if (entry->generation == generation && !entry->exact_only) {
+            // the variant's answer R4 just passed serves their every value; the trace's plans are this binding's
+            // alone. (A new variant has one verified value of each symbol, so it stars nothing.)
+            if (answer && r4_diff.empty() && entry->generation == generation && !entry->exact_only) {
                 const auto shared_key = templated_memo_key(request, entry->variants);
-                if (shared_key != memo_key) {
-                    if (answer && r4_diff.empty())
-                        cache.remember(shared_key, Memo{generation, *answer, answer_nonzero, false});
-                    else if (added)
-                        cache.remember(shared_key, Memo{generation, fresh.plans, fresh.nonzero_allocations, false});
-                }
+                if (shared_key != memo_key) cache.remember(shared_key, Memo{generation, *answer, answer_nonzero, false});
             }
         }
         log(answer ? (check_due ? "template+check" : "template+verify") : "trace");

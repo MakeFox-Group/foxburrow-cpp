@@ -687,6 +687,20 @@ Each is answered with a recommendation where there is one; none holds any work t
   an invariant becomes a plain exception; one that reports the device or the library stays. Best done
   with the error classing rework (item D.26: classing by message text), so the class is carried by the
   exception's type, not chosen call by call.
+- 6.2 CLOSED 12-18, no defect: `/loras/classify` runs on the dedicated synchronous HTTP pool
+  (http_server.cpp:9245), as every plain HTTP request does; the io_context threads that carry the bot's
+  websocket are not touched by it.
+- 6.7 12-18 (engine a14f72cd, not built): `moss_distill_space()` WRITTEN (the versioned file cache, as the
+  tokenizer); the CCCL directory WRITTEN (`FB_TORCH_CCCL` to CMake, the old path the default); "LTX
+  step-cache settings have no INI" CLOSED, stale: `[ltx] fbcache*` is parsed and applied (config.cpp:1498,
+  main.cpp:1191), only a comment said otherwise (fixed); the tagger cache's function static CLOSED as its
+  own item: the four other caches are the same singleton, and all six go with the unified loader (9.1);
+  `restart_wait()` is replaced by DESIGN 1.2's job clock. 6.4 is replaced by DESIGN 1.1 (A5).
+- 6.6 OPEN: `LtxPipeline::release_free_vram` empties the allocator's stock cache; whether it still costs
+  anything is a measurement (the stock cache's size and refill around an LTX job in glucose's log), to be
+  read with the next LTX run.
+- 6.1 OPEN: the bake's "already contains non-finite clean weights" warning (lora.cpp:1831) for tensors the
+  family never reads: needs the list of tensors each family reads; with 3.1's header classification.
 - 6.3 WRITTEN 12-18 (engine bf5882f1, not built): the Z-Image / Flux2 hires size goes through
   `hires_ratio_size(…, 16)` (nearest 16, as Anima and MOSS; it was floor-16), held inside the 8192 edge.
 - `[training] pool_trace` / `pool_trace_mib` (the TEMPORARY 10-13 diagnostic) removed from glucose's INI 12-18.

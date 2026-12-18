@@ -402,7 +402,7 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   the store is keyed by the build hash (the binary's path, size, mtime and inode, and the CUDA and cuDNN
   versions) and drops other builds' directories at start. (NIT, kept) a small Layout copy per use.
 
-- [ ] **E19** (FOUND 12-18, the settle test, passes A-C: R3's coverage that prod's own values never fill. OWNER
+- [x] **E19** (FOUND 12-18, the settle test, passes A-C: R3's coverage that prod's own values never fill. OWNER
   12-18: "1.2s on the first few SDXL images is fine, so long as it's once per build. We usually go weeks on a
   single build on prod." "you'll only ever see 20, 30, rarely 40 and sometimes 50. If you're waiting for more,
   they will not come. Especially true for other model types who don't even allow the user to choose.")
@@ -509,6 +509,18 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
     trace was counted with the proven disagreements: FIXED (kind "settle check could not replay", apart).
   - NIT, a throw while copying the unskipped answer left both a verdict and an error: FIXED (the verdict is set
     last). NIT, AUDIT 98's "the job takes the unskipped answer": only where there is one, as above.
+  AUDIT 100 (Sonnet, 0df776d6): NO findings. Build fix 1ef234eb (the unasked ops' stats row built by field
+  name: the new settle field had broken its positional list; found by the compiler).
+  **E19 PROVEN 12-18 06:50-07:40, glucose, build 1ef234eb (fresh build hash, every key cold), settle passes
+  A, B, C (fb_settle_{a,b,c}, 66 jobs each): 198 of 198 jobs passed, 0 discards, 0 failures. Settle check:
+  498 + 865 + 935 = 2,298 unskipped replays, 0 differences, 0 refusals, 0 errors (p99 per op 0.2-30 ms; SDXL
+  VAE decode 5 ms, denoise_base 19 ms, the upscaler 30 ms).** sdxl/denoise_base full traces per pass: 104
+  (cold), 37, 45, against 65 a pass before E19 and not falling; "R3: a loop count class" (the step count's
+  value coverage, what E19 changed): 2, 0, 0; template share 29%, 56%, 55%. What still traces in pass C is not
+  value count: 20 a symbol's range and 10 division entries (sizes the earlier passes had not drawn), 6 keys
+  with no variant yet, 5 periodic checks, 4 no variant applies. sdxl/vae_decode: 1,525, 429, 450 traces, share
+  50%, 73%, 73%. Those remaining kinds fall as a key's sizes are seen: P3's readings, on prod-shaped traffic.
+
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

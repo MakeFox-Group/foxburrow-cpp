@@ -78,6 +78,7 @@ int main(int argc, char** argv) {
     int cuda = 0;
     int repeat = 5;
     bool flush = false;
+    bool guards = false;  // (--guards: each variant's guards as text and its verified values per symbol; no evaluation)
     bool loops = false;   // (--loops: each variant's loops -- name, traced count, head, middle, tail, reach)
     int idle_ms = 0;
     std::vector<std::filesystem::path> files;
@@ -87,6 +88,7 @@ int main(int argc, char** argv) {
         else if (arg == "--repeat" && i + 1 < argc) repeat = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--flush") flush = true;
         else if (arg == "--loops") loops = true;
+        else if (arg == "--guards") guards = true;
         else if (arg == "--idle" && i + 1 < argc) idle_ms = std::max(0, std::atoi(argv[++i]));
         else if (std::filesystem::is_directory(arg)) {
             for (const auto& entry : std::filesystem::directory_iterator(arg))
@@ -141,6 +143,23 @@ int main(int argc, char** argv) {
         }
         const auto& [key, state] = stored;
         std::printf("%s\n", key.substr(0, 160).c_str());
+        if (guards) {
+            if (state.exact_only) std::printf("  exact only: %s\n", state.reason.c_str());
+            for (std::size_t vi = 0; vi < state.variants.size(); ++vi) {
+                const auto& v = *state.variants[vi].variant;
+                std::printf("  variant %zu: %zu guards\n", vi + 1, v.guards().size());
+                for (std::size_t g = 0; g < v.guards().size(); ++g)
+                    std::printf("    guard %zu: %s\n", g, v.guard_text(g).c_str());
+                const auto& verified = state.variants[vi].verified;
+                for (std::size_t sy = 0; sy < verified.size(); ++sy) {
+                    std::string values;
+                    for (const auto x : verified[sy]) values += (values.empty() ? "" : ",") + std::to_string(x);
+                    std::printf("    symbol %zu (%s) verified {%s}\n", sy,
+                                sy < v.pool().symbols().size() ? v.pool().symbols()[sy].name.c_str() : "?", values.c_str());
+                }
+            }
+            continue;
+        }
         for (std::size_t vi = 0; vi < state.variants.size(); ++vi) {
             const auto& sv = state.variants[vi];
             std::size_t combos = 1;

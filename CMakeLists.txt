@@ -692,6 +692,7 @@ add_custom_command(TARGET foxburrowd POST_BUILD
 # sources are not parsed by clang-query against nvcc's flags: their Meta branches are kept on fb:: by review.
 set(FB_PLAN_CHECKED_SOURCES
     src/minimax_h3_dit.cpp
+    src/minimax_h3_pipeline.cpp
     src/minimax_h3_audio_vae.cpp
     src/minimax_h3_vae.cpp
     src/h3_latent_upscaler.cpp

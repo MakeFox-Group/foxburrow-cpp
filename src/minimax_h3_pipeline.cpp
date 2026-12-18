@@ -259,7 +259,8 @@ std::vector<double> h3_sigmas(int steps, double shift) {
 // reconcile against generated frames that do not have them.
 torch::Tensor h3_center_crop_resize(const torch::Tensor& src_hwc,
                                     int64_t out_h, int64_t out_w) {
-    const int64_t H = src_hwc.size(0), W = src_hwc.size(1);
+    const auto host_sizes = fb::weight_sizes(src_hwc);   // (a host picture: read plainly)
+    const int64_t H = host_sizes.at(0), W = host_sizes.at(1);
     const double want = static_cast<double>(out_w) / static_cast<double>(out_h);
     const double have = static_cast<double>(W) / static_cast<double>(H);
     int64_t ch = H, cw = W, y = 0, x = 0;
@@ -836,22 +837,24 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
         // The two samplers that take a denoiser (the model's clean-sample prediction) rather than the
         // velocity: video and audio packed into one row, so one call carries both. A kept sound (the
         // second pass) is not in the row: it is handed over as it is and comes back unchanged.
-        const auto vshape = x_v.sizes().vec(), ashape = x_a.sizes().vec();
-        const auto vn = x_v.numel();
-        auto packed = audio_kept ? x_v.reshape({1, -1})
-                                 : torch::cat({x_v.reshape({1, -1}), x_a.reshape({1, -1})}, 1);
+        // (every size through fb::, so the split at vn stays a formula of the latents' symbols: read plainly
+        //  it froze the traced job's video length into the template, and every other size refused it, E9)
+        const auto vshape = fb::shape(x_v), ashape = fb::shape(x_a);
+        const auto vn = fb::numel(x_v), an = fb::numel(x_a);
+        auto packed = audio_kept ? fb::reshape(x_v, {1, vn})
+                                 : torch::cat({fb::reshape(x_v, {1, vn}), fb::reshape(x_a, {1, an})}, 1);
         auto schedule = torch::tensor(sig, torch::TensorOptions().dtype(torch::kFloat32));
         int step = 0;
         DenoiseFn denoise = [&](const torch::Tensor& input, double sigma) {
-            auto video = input.narrow(1, 0, vn).reshape(vshape);
+            auto video = fb::reshape(fb::narrow(input, 1, 0, vn), vshape);
             if (audio_kept) {
                 auto vv = velocity(video, x_a, sigma, step++).first;
-                return (video - vv * sigma).reshape({1, -1});
+                return fb::reshape(video - vv * sigma, {1, vn});
             }
-            auto audio = input.narrow(1, vn, input.size(1) - vn).reshape(ashape);
+            auto audio = fb::reshape(fb::narrow(input, 1, vn, an), ashape);
             auto [vv, va] = velocity(video, audio, sigma, step++);
-            return torch::cat({(video - vv * sigma).reshape({1, -1}),
-                               (audio - va * sigma).reshape({1, -1})}, 1);
+            return torch::cat({fb::reshape(video - vv * sigma, {1, vn}),
+                               fb::reshape(audio - va * sigma, {1, an})}, 1);
         };
         // H3 keeps its established first-sigma offset; ComfyUI would use its
         // model's percent_to_sigma(1e-4) here (the Anima path does).
@@ -866,8 +869,8 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
         SamplerProgressQuiet quiet;
         auto out = key == "lcm" ? sample_lcm_rf(packed, schedule, denoise, g)
                                 : sample_er_sde_rf(packed, schedule, denoise, g, 1.0, 3, 1.0 - 1e-4);
-        x_v = out.narrow(1, 0, vn).reshape(vshape);
-        if (!audio_kept) x_a = out.narrow(1, vn, out.size(1) - vn).reshape(ashape);
+        x_v = fb::reshape(fb::narrow(out, 1, 0, vn), vshape);
+        if (!audio_kept) x_a = fb::reshape(fb::narrow(out, 1, vn, an), ashape);
     } else {
         torch::Tensor old_den_v, old_den_a;
         double old_sigma_down = 0.0;
@@ -925,8 +928,8 @@ MinimaxH3Pack h3_build_pack(const MinimaxH3Config& config, const GenerateParams&
     // (each reference's grid from the sized picture itself, [1, 3, h, w])
     std::vector<std::array<plan::Dim, 2>> ref_grids;
     for (const auto& reference : references) {
-        if (reference.dim() != 4) throw std::logic_error("minimax-h3: a reference picture is not [1, 3, h, w]");
-        ref_grids.push_back({plan::Dim(reference.size(2) / 16), plan::Dim(reference.size(3) / 16)});
+        if (fb::rank(reference) != 4) throw std::logic_error("minimax-h3: a reference picture is not [1, 3, h, w]");
+        ref_grids.push_back({plan::floordiv(fb::dim(reference, 2), 16), plan::floordiv(fb::dim(reference, 3), 16)});
     }
     return MinimaxH3Pack::build(config, text_tags, text_len, geo.lat_t, geo.lat_h, geo.lat_w,
                                 geo.audio_t, keyframes, geo.frames, torch::kCPU, ref_grids);
@@ -968,7 +971,8 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
         // canvas's pixel area, then each side goes to a multiple of 32. The text
         // encoder is shown that same picture.
         for (const auto& image : ref_images) {
-            const double h = static_cast<double>(image.size(0)), w = static_cast<double>(image.size(1));
+            const auto image_sizes = fb::weight_sizes(image);   // (a host picture: read plainly)
+            const double h = static_cast<double>(image_sizes.at(0)), w = static_cast<double>(image_sizes.at(1));
             const double scale = std::min(1.0, std::sqrt(static_cast<double>(geo.width) * geo.height / (w * h)));
             const auto side = [&](double value) {
                 return std::max<int64_t>(32, std::llround(value * scale / 32.0) * 32);
@@ -1204,7 +1208,7 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     std::vector<int64_t> kf;
     if (!req.init_image.empty()) kf.push_back(0);
     if (!req.end_image.empty())  kf.push_back(geo.frames - 1);
-    const int64_t text_len = text_states.size(1);
+    const int64_t text_len = fb::raw_size(text_states, 1);
     if (!req.prepared_host || !req.prepared_host->h3_inputs)
         throw std::logic_error("H3 sampling requires CPU prepared pack");
     // ONE PASS OR TWO. `geo` is the video the request gets. A two-pass request
@@ -1217,7 +1221,7 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     if (refining && (!refine_inputs || !base_video.defined() || !base_audio.defined()))
         throw std::logic_error("H3 second pass has no prepared inputs or no first-pass latent");
     const auto base_geo = base_geometry_for(req);
-    const int64_t all_cond_rows = cond_rows.defined() ? cond_rows.size(0) : 0;
+    const int64_t all_cond_rows = cond_rows.defined() ? fb::raw_size(cond_rows, 0) : 0;
     if (all_cond_rows != (first_inputs.pack.cond_rows + (refine_inputs ? refine_inputs->pack.cond_rows : plan::Dim(0))).value())
         throw std::runtime_error("h3_dit_sample: conditioning rows do not match the "
                                  "keyframes and reference pictures of the request");
@@ -1522,7 +1526,7 @@ torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
                            plan->tile_width);          // [1,3,T,H,W] in [-1,1]
     // NVENC wants [T,3,H,W] in [0,1] and takes it straight off the GPU.
     auto clip = pix.squeeze(0).permute({1, 0, 2, 3}).add_(1.0f).mul_(0.5f).clamp_(0.f, 1.f);
-    if (clip.size(0) > geo.output_frames)
+    if (fb::raw_size(clip, 0) > geo.output_frames)
         clip = clip.narrow(0, 0, geo.output_frames);
     if (geo.out_height != geo.height || geo.out_width != geo.width)
         clip = clip.narrow(2, (geo.height - geo.out_height) / 2, geo.out_height)
@@ -1561,7 +1565,7 @@ MinimaxH3Pipeline::stage_encode_video(const GenerateParams& req, const Geometry&
     auto audio = waveform;
     const auto samples = (static_cast<std::int64_t>(geo.output_frames) *
         MinimaxH3AudioVaeConfig{}.sample_rate + geo.fps - 1) / geo.fps;
-    if (audio.size(-1) > samples) audio = audio.narrow(-1, 0, samples);
+    if (fb::raw_size(audio, -1) > samples) audio = audio.narrow(-1, 0, samples);
     return encode_video_h264_with_audio(clip, audio,
                                         static_cast<int>(MinimaxH3AudioVaeConfig{}.sample_rate),
                                         p);

@@ -17,9 +17,12 @@ StageResourcePlan bgremover_resource_plan(const std::shared_ptr<ModelBase>& prep
     if (!model || !model->master()) throw std::logic_error("BiRefNet planning requires its prepared source");
     const auto source = model->master();
     auto plans = shared_model_plans("bgremove", "birefnet", prepared, card, {{"height", 1024}, {"width", 1024}},
-                                    [&](std::size_t limit, std::span<const plan::Dim>, std::deque<StageResourcePlan>&) {
+                                    [&](std::size_t limit, std::span<const plan::Dim>,
+                                        std::deque<StageResourcePlan>& traced) {
         torch::NoGradGuard no_grad;
-        StageResourcePlan plan;
+        // (the plan its operators' uses are recorded against lives in `traced`, and its draft is what is
+        // returned: a template is compiled from it, and a draft made anew from a moved plan names no uses)
+        auto& plan = traced.emplace_back();
         plan.representation = "birefnet-fp16";
         // (the model and its key: attached by shared_model_plans to this call's copy, never to the shared plan)
         BiRefNet metadata{nullptr};
@@ -47,7 +50,7 @@ StageResourcePlan bgremover_resource_plan(const std::shared_ptr<ModelBase>& prep
         (void)nonfinite;
         auto draft = fb::draft_of(plan);
         fb::finish_trace(draft, trace, {output});
-        return plan::drafts_of(std::vector<StageResourcePlan>{std::move(draft.plan)});
+        return std::vector<plan::PlanDraft>{std::move(draft)};
     });
     return std::move(plans.front());
 }

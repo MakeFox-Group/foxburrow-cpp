@@ -906,6 +906,16 @@ Bot, embedding removal (2762d583), with Tier 5.4:
     - **2.3 T3 (part), T8 PASSED:** the store's `k/` holds 474 files and `v/` 567, GET /plan says keys 474,
       variants 567; no `[plan-store]` warning; the build id line says "42 files, 0 without a build id"; each
       rebuild made a new directory and removed the last.
+    - **2.3 DEFECT FOUND 15:53, FIXED (not built):** `[plan] family=bgremove op=birefnet ...: template
+      discarded ...: no template: alternative 0 (birefnet-fp16) holds library operators planned without an
+      operator use`, once a start (the job is served by its exact trace). Cause: 2.3 made every
+      shared-model key a template (so its plan is stored), and birefnet's builder was still the exact form:
+      it traced into a local plan and returned `plan::drafts_of` of a moved copy, a draft that names no
+      traced plan, so none of the operator uses recorded in the trace belonged to it. Now as its siblings
+      (gemma4_vision, qwen3_text, tagger): the plan lives in `traced` and its own draft is returned. T3's
+      "birefnet appears as a templated key (keys 1, variants 1)" was the check that would have said so; it
+      had not been read. To test after the next build: one background removal, the key answered `template`
+      after a restart.
     - **2.3 T4 PASSED 15:00** (restart on the same binary; build id and directory the same, nothing removed):
       `round42_rrdb_t0` and `round42_ltxpads` again, 5 of 5 ok. Of 80 plan lines after the restart: 39
       `template`, 15 `template+verify` (R3 coverage is the process's, not the store's: a stored variant is

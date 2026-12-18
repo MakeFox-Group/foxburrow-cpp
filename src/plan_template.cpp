@@ -9,6 +9,7 @@
 #include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <functional>
 #include <limits>
@@ -285,23 +286,57 @@ public:
         map_uses(root_, 0);
     }
 
-    // Whether event `e` lies in a middle pass the template folds into its loop's one middle body (a pass after
-    // the represented middle pass and before the tail; nested loops' events inside such a pass included). Its
-    // guards differ from the represented pass's by that pass's own position, and it exists on a job only when
-    // the job's count reaches it; the passes plan_repeat skipped recorded no guards at all.
-    bool in_folded_middle(std::uint32_t e) const {
+    // Where event `e` was recorded, as what a job must run for the event to be its own (E20):
+    // - `when`: for every loop whose MIDDLE pass holds the event (the represented one or one folded into
+    //   it; nested loops' events inside such a pass included), that the loop's count reaches the pass. A
+    //   recorded pass p is the job's pass p or a later one (the passes plan_repeat skipped lie before it),
+    //   and a middle pass at p exists once the count is p + tail + 1: the number is never above the true
+    //   one, so a guard is asked wherever its pass may exist. Head and tail passes ask nothing: every count
+    //   the loop serves has them.
+    // - `folded`: the event lies in a middle pass the template folds into its loop's one middle body (a pass
+    //   after the represented middle pass and before the tail). Its guards differ from the represented
+    //   pass's by that pass's own position; the passes plan_repeat skipped recorded no guards at all.
+    // The loop NODE a condition names is the one the pass's body holds: walked from the root body through
+    // each enclosing loop's body for the pass (a loop compiles once per body of its parent, not per pass).
+    struct EventScope {
+        RunWhen when;
+        bool folded = false;
+    };
+    EventScope event_scope(std::uint32_t e) const {
+        struct Enclosing { std::uint32_t begin; std::uint32_t loop; std::int64_t pass; };
+        std::vector<Enclosing> enclosing;
         for (std::size_t id = 0; id < loops_.size(); ++id) {
-            const auto& d = decisions_.at(id);
-            if (!d.middle) continue;
             const auto& r = trace_.repeats()[loops_[id].repeat];
             if (e <= r.begin || e >= r.end) continue;
-            const auto n = static_cast<std::int64_t>(r.pass_ends.size());
-            for (auto p = static_cast<std::int64_t>(d.head) + 1; p < n - static_cast<std::int64_t>(d.tail); ++p) {
-                const auto from = r.pass_ends.at(static_cast<std::size_t>(p - 1));
-                if (e > from && e <= r.pass_ends.at(static_cast<std::size_t>(p))) return true;
+            for (std::size_t p = 0; p < r.pass_ends.size(); ++p) {
+                if (e > r.pass_ends[p]) continue;
+                enclosing.push_back({r.begin, static_cast<std::uint32_t>(id), static_cast<std::int64_t>(p)});
+                break;
             }
         }
-        return false;
+        std::sort(enclosing.begin(), enclosing.end(),
+                  [](const Enclosing& a, const Enclosing& b) { return a.begin < b.begin; });
+        EventScope scope;
+        std::uint32_t body = 0;
+        for (const auto& level : enclosing) {
+            const auto ordinal = loop_position_.at(level.loop).back();
+            std::uint32_t seen = 0, node = kNoIndex;
+            for (const auto& op : p_.bodies.at(body)) {
+                if (op.kind != ProgramOp::Kind::Loop) continue;
+                if (seen++ == ordinal) { node = op.a; break; }
+            }
+            if (node == kNoIndex) unsupported("an event's loop is not in the body that stands for its pass");
+            const auto& d = decisions_.at(level.loop);
+            const auto n = static_cast<std::int64_t>(loops_[level.loop].passes.size());
+            const auto h = static_cast<std::int64_t>(d.head), t = static_cast<std::int64_t>(d.tail);
+            if (level.pass >= n) unsupported("an event in a pass its loop did not record");
+            if (d.middle && level.pass >= h && level.pass < n - t) {
+                scope.when.emplace_back(node, level.pass + t + 1);
+                scope.folded = scope.folded || level.pass > h;
+            }
+            body = body_for(p_.loops.at(node), level.pass, n);
+        }
+        return scope;
     }
 
 private:
@@ -597,7 +632,19 @@ private:
     void bound_free(std::uint32_t a, const Chain& chain, std::optional<std::size_t> ranged = std::nullopt) {
         const auto& pos = positions_.at(a);
         if (!pos.seen) return;   // (make_ref refuses it)
+        // (a free a MIDDLE pass q makes of what is not a middle pass's -- a head pass's allocation, or one
+        // from outside the loop -- is made only on a job whose count has that pass, q + tail + 1: at a
+        // lesser count the allocation would be left, where the job's own code may well free it elsewhere)
+        const auto needs_middle_pass = [&](const ChainLevel& freer) {
+            const auto& d = decisions_.at(freer.loop);
+            if (!d.middle) return;
+            const auto n = static_cast<std::int64_t>(loops_[freer.loop].passes.size());
+            const auto h = static_cast<std::int64_t>(d.head), t = static_cast<std::int64_t>(d.tail);
+            if (freer.pass >= h && freer.pass < n - t)
+                bounds_of(freer.loop).lo = std::max(bounds_of(freer.loop).lo, freer.pass + t + 1);
+        };
         std::size_t i = 0;
+        std::size_t freer_only = chain.size();   // the freer's levels from here on do not hold the allocation
         for (; i < pos.chain.size() && i < chain.size(); ++i) {
             if (pos.chain[i].loop != chain[i].loop) break;
             const auto back = chain[i].pass - pos.chain[i].pass;
@@ -615,11 +662,16 @@ private:
                 } else if (q >= h && target < h && n - t - h <= back) {
                     pin(loop, a, target, q, "a middle pass freeing a head pass's allocation, at a distance the "
                                             "middle passes never freed each other's");
+                } else if (target < h) {
+                    needs_middle_pass(chain[i]);
                 }
             }
+            freer_only = i + 1;
             ++i;
             break;
         }
+        if (freer_only == chain.size()) freer_only = std::min(i, chain.size());
+        for (auto k = freer_only; k < chain.size(); ++k) needs_middle_pass(chain[k]);
         for (; i < pos.chain.size(); ++i) {
             if (ranged && i == *ranged) continue;
             const auto& level = pos.chain[i];
@@ -676,9 +728,15 @@ private:
                     bool same = true;
                     for (auto p = h + 1; p < n - t && same; ++p) same = tokens[p] == tokens[h];
                     if (!same) continue;
-                    // (at least two middle passes, as the trace had; bound_free raises it for the references)
+                    // (a middle is MADE only from two or more middle passes the trace had, the test above;
+                    // made, it serves every count that has the head and the tail, with no middle pass or
+                    // with one too: the replay maps any such count's passes onto the bodies, and what a
+                    // lesser count would miss is asked for where it is found -- bound_free raises this
+                    // for the references, and a guard taken in a middle pass is asked only of a job that
+                    // has the pass, event_scope. Each such count is its own class to R3, count_class: its
+                    // first job is traced in full before the template answers there. E20.)
                     best = LoopDecision{static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(t), true, false,
-                                        h + t + 2, {}};
+                                        h + t, {}};
                     found = true;
                 }
             }
@@ -856,6 +914,7 @@ private:
         compiled.head = d.head;
         compiled.tail = d.middle ? d.tail : 0;
         compiled.has_middle = d.middle;
+        compiled.runs_when = runs_when_;
         std::vector<std::int64_t> represented;   // the trace pass each body is compiled from
         for (std::int64_t p = 0; p < std::min<std::int64_t>(d.head, n); ++p) represented.push_back(p);
         if (d.middle) {
@@ -872,7 +931,12 @@ private:
         for (std::size_t b = 0; b < represented.size(); ++b) {
             auto c = chain;
             c.push_back({loop_id, represented[b], ordinal});
+            // (what the middle body holds runs only on a job whose count has a middle pass)
+            const bool middle_body = d.middle && represented[b] == static_cast<std::int64_t>(d.head);
+            if (middle_body)
+                runs_when_.emplace_back(node, static_cast<std::int64_t>(d.head) + static_cast<std::int64_t>(d.tail) + 1);
             compile_list(loop.passes[static_cast<std::size_t>(represented[b])], c, p_.loops[node].bodies[b]);
+            if (middle_body) runs_when_.pop_back();
         }
         auto& done = p_.loops[node];
         const auto& bounds = bounds_of(loop_id);
@@ -895,6 +959,8 @@ private:
             }
         }
     }
+
+    RunWhen runs_when_;   // (the middle bodies open while compiling: ProgramLoop::runs_when)
 
     std::uint32_t use_site(std::uint32_t trace_use) {
         auto& site = p_.trace_use_site.at(trace_use);
@@ -968,8 +1034,20 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
     compiler.run();
     // Guards: one each, the ones the analyzer proves always true dropped; one proved false is an error.
     // A precondition in a folded middle pass is not one: that pass's position is its own (GuardRecord::precondition).
+    // Each is asked where it was taken (event_scope): one taken at several places, where any of them runs;
+    // one taken anywhere outside a middle pass, always.
+    // (x implies y: every job x holds on, y holds on)
+    const auto implies = [](const RunWhen& x, const RunWhen& y) {
+        return std::all_of(y.begin(), y.end(), [&](const auto& need) {
+            return std::any_of(x.begin(), x.end(), [&](const auto& has) {
+                return has.first == need.first && has.second >= need.second;
+            });
+        });
+    };
+    std::vector<bool> always;   // parallel to guards_
     for (const auto& g : trace.guards()) {
-        if (g.precondition && compiler.in_folded_middle(g.event)) continue;
+        auto scope = compiler.event_scope(g.event);
+        if (g.precondition && scope.folded) continue;
         switch (v->pool_.prove(g.guard)) {
             case Truth::True: continue;
             case Truth::False: throw TemplateUnsupported("a guard the trace took is never true: " +
@@ -977,11 +1055,27 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
                                                          v->pool_.to_string(g.guard.rhs));
             case Truth::Unknown: break;
         }
-        if (std::find(v->guards_.begin(), v->guards_.end(), g.guard) == v->guards_.end()) {
+        auto found = static_cast<std::size_t>(std::find(v->guards_.begin(), v->guards_.end(), g.guard) - v->guards_.begin());
+        if (found == v->guards_.size()) {
             v->guards_.push_back(g.guard);
             // (a shape rule's guard names its operator; model code's, the code that compared)
             v->guard_where_.push_back(!g.rule.empty() ? "rule " + std::string(g.rule) : code_location(g.address));
+            v->guard_scope_.emplace_back();
+            always.push_back(false);
         }
+        if (always[found]) continue;
+        auto& alternatives = v->guard_scope_[found];
+        if (scope.when.empty()) {
+            always[found] = true;
+            alternatives.clear();
+            continue;
+        }
+        // (the alternatives kept are the widest: one that holds only where another does adds nothing)
+        if (std::any_of(alternatives.begin(), alternatives.end(),
+                        [&](const RunWhen& kept) { return implies(scope.when, kept); }))
+            continue;
+        std::erase_if(alternatives, [&](const RunWhen& kept) { return implies(kept, scope.when); });
+        alternatives.push_back(std::move(scope.when));
     }
     for (std::size_t t = 0; t < trace.uses().size(); ++t) {
         const auto site = v->program_.trace_use_site.at(t);
@@ -1071,6 +1165,7 @@ void PlanVariant::index() {
         local_ref_.push_back(ref.shared == ref.levels.size() &&
                              std::all_of(ref.levels.begin(), ref.levels.end(),
                                          [](const LevelRef& l) { return l.kind == LevelRef::Kind::Same; }));
+    if (guard_scope_.size() != guards_.size()) throw std::logic_error("plan: a variant's guards without their scopes");
     // the nodes an evaluation reads: the guards' and loop counts' first, then the rest
     std::vector<ExprId> guard_roots, value_roots;
     for (const auto& g : guards_) { guard_roots.push_back(g.lhs); guard_roots.push_back(g.rhs); }
@@ -1140,7 +1235,16 @@ const std::string& PlanVariant::guard_where(std::size_t guard) const {
 
 std::string PlanVariant::guard_text(std::size_t guard) const {
     const auto& g = guards_.at(guard);
-    return pool_.to_string(g.lhs) + " " + relation_name(g.rel) + " " + pool_.to_string(g.rhs);
+    const std::array<ExprId, 2> sides{g.lhs, g.rhs};
+    const auto text = pool_.to_shared_text(sides);
+    auto line = text.roots[0] + " " + relation_name(g.rel) + " " + text.roots[1] +
+                (text.definitions.empty() ? "" : " where " + text.definitions);
+    if (line.size() > kGuardTextLimit) {
+        const auto more = line.size() - kGuardTextLimit;
+        line.resize(kGuardTextLimit);
+        line += " ... (" + std::to_string(more) + " more characters)";
+    }
+    return line;
 }
 
 std::vector<bool> PlanVariant::read_symbols(bool evaluated) const {
@@ -1912,11 +2016,18 @@ private:
 // length (period P may once the middle holds settle_window(reach, P) + P passes): 4, none (every middle pass
 // replayed), up to 4 + kSettlePeriods = 8, every period. Each replay path verified by a full trace before it is
 // trusted (whether a loop settles, and at which period, is the data's: a class says what may happen).
+// With a middle and four or more passes of which NONE is a middle pass, 9, and of which ONE is, 10 (E20: a
+// middle serves these counts though the trace it was made from had two middle passes or more; head against
+// tail with nothing between, and one pass between, are each a replay path of their own). The classes are
+// bits of VariantState::class_seen, a 16-bit mask.
+constexpr std::int64_t kNoMiddlePassClass = 9, kOneMiddlePassClass = 10;
 std::int64_t count_class(std::int64_t n, const ProgramLoop& loop, std::int64_t reach) {
     if (n <= 0) return 0;
     if (n < 4) return n;
     if (!loop.has_middle) return 4;
     const auto middle = n - static_cast<std::int64_t>(loop.head) - static_cast<std::int64_t>(loop.tail);
+    if (middle == 0) return kNoMiddlePassClass;
+    if (middle == 1) return kOneMiddlePassClass;
     std::int64_t periods = 0;
     for (std::int64_t period = 1; period <= kSettlePeriods; ++period)
         periods += middle >= settle_window(reach, period) + period ? 1 : 0;
@@ -2055,15 +2166,20 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         return false;
     };
     if (!evaluate_nodes(guard_nodes_)) return result;
-    for (std::size_t g = 0; g < guards_.size(); ++g) {
-        if (!ExprPool::holds(guards_[g], values)) {
-            result.reason = "guard " + std::to_string(g) + " does not hold";   // (its text: guard_text)
-            result.failed_guard = g;
-            return result;
-        }
-    }
+    // (the loops' counts before the guards: a count the bodies do not serve is said as that, not as whichever
+    // guard of a pass the job does not have happens to fail. A loop inside a middle the job has no pass of
+    // does not run: its count is not asked, and its class is "no pass".)
+    const auto runs = [&](const RunWhen& when) {
+        return std::all_of(when.begin(), when.end(), [&](const auto& need) {
+            return values.at(program_.loops[need.first].count) >= need.second;
+        });
+    };
     for (std::size_t l = 0; l < program_.loops.size(); ++l) {
         const auto& loop = program_.loops[l];
+        if (!runs(loop.runs_when)) {
+            result.signature.count_class.push_back(0);
+            continue;
+        }
         const auto n = values.at(loop.count);
         if (n != loop.traced_count && (n < loop.count_lo || n > loop.count_hi)) {
             result.reason = "loop " + loop.name + " runs " + std::to_string(n) + " passes; its bodies serve " +
@@ -2072,6 +2188,16 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
             return result;
         }
         result.signature.count_class.push_back(static_cast<std::uint8_t>(count_class(n, loop, loop_reach_.at(l))));
+    }
+    for (std::size_t g = 0; g < guards_.size(); ++g) {
+        // (a guard taken in middle passes only is asked of a job that has one of them)
+        const auto& scope = guard_scope_[g];
+        if (!scope.empty() && std::none_of(scope.begin(), scope.end(), runs)) continue;
+        if (!ExprPool::holds(guards_[g], values)) {
+            result.reason = "guard " + std::to_string(g) + " does not hold";   // (its text: guard_text)
+            result.failed_guard = g;
+            return result;
+        }
     }
     if (!evaluate_nodes(value_nodes_)) return result;
     for (const auto d : divisions_) {

@@ -534,32 +534,69 @@ bool ExprPool::holds(const Guard& g, std::span<const std::int64_t> values) {
     return false;
 }
 
-std::string ExprPool::to_string(ExprId id) const {
-    if (id == kNoExpr) return "<none>";
-    const auto& n = nodes_.at(id);
-    const auto ops = operands(id);
+namespace {
+// One node as text, its operands written by `operand`.
+template <class Operand>
+std::string node_text(const ExprPool& pool, ExprId id, Operand&& operand) {
+    const auto& n = pool.node(id);
+    const auto ops = pool.operands(id);
     const auto join = [&](const char* sep) {
         std::string s = "(";
-        for (std::size_t i = 0; i < ops.size(); ++i) s += (i ? sep : "") + to_string(ops[i]);
+        for (std::size_t i = 0; i < ops.size(); ++i) s += (i ? sep : "") + operand(ops[i]);
         return s + ")";
     };
     switch (n.op) {
         case ExprOp::Const: return std::to_string(n.k);
-        case ExprOp::Symbol: return symbols_.at(static_cast<std::size_t>(n.k)).name;
+        case ExprOp::Symbol: return pool.symbols().at(static_cast<std::size_t>(n.k)).name;
         case ExprOp::Atom: {
-            const auto& a = atoms_.at(static_cast<std::size_t>(n.k));
+            const auto& a = pool.atoms().at(static_cast<std::size_t>(n.k));
             static const char* kinds[] = {"Peak", "Pool", "Slot", "Workspace", "Funding"};
             return std::string(kinds[static_cast<int>(a.kind)]) + "(" + std::to_string(a.body) +
                    (a.kind == AtomKind::Slot ? "," + std::to_string(a.index) : "") + ")";
         }
         case ExprOp::Add: return join(" + ");
         case ExprOp::Mul: return join(" * ");
-        case ExprOp::FloorDiv: return "floor(" + to_string(ops[0]) + " / " + to_string(ops[1]) + ")";
-        case ExprOp::Mod: return "(" + to_string(ops[0]) + " mod " + to_string(ops[1]) + ")";
+        case ExprOp::FloorDiv: return "floor(" + operand(ops[0]) + " / " + operand(ops[1]) + ")";
+        case ExprOp::Mod: return "(" + operand(ops[0]) + " mod " + operand(ops[1]) + ")";
         case ExprOp::Min: return "min" + join(", ");
         case ExprOp::Max: return "max" + join(", ");
     }
     return "?";
+}
+}  // namespace
+
+std::string ExprPool::to_string(ExprId id) const {
+    if (id == kNoExpr) return "<none>";
+    return node_text(*this, id, [&](ExprId operand) { return to_string(operand); });
+}
+
+ExprPool::SharedText ExprPool::to_shared_text(std::span<const ExprId> roots) const {
+    // How many places read each node (a node's operands are walked once, at its first reading).
+    std::map<ExprId, std::size_t> read;
+    std::vector<ExprId> stack;
+    for (const auto root : roots)
+        if (root != kNoExpr) stack.push_back(root);
+    while (!stack.empty()) {
+        const auto e = stack.back();
+        stack.pop_back();
+        if (++read[e] > 1) continue;
+        for (const auto operand : operands(e)) stack.push_back(operand);
+    }
+    const auto named = [&](ExprId e) { return read.at(e) > 1 && !operands(e).empty(); };
+    const auto operand_text = [&](auto&& self, ExprId e) -> std::string {
+        if (named(e)) return "e" + std::to_string(e);
+        return node_text(*this, e, [&](ExprId operand) { return self(self, operand); });
+    };
+    SharedText text;
+    // (ascending ids: a node's operands are before it in the pool, so a name is defined before it is used)
+    for (const auto& [e, count] : read) {
+        if (!named(e)) continue;
+        text.definitions += (text.definitions.empty() ? "" : "; ") + ("e" + std::to_string(e)) + " = " +
+                            node_text(*this, e, [&](ExprId operand) { return operand_text(operand_text, operand); });
+    }
+    for (const auto root : roots)
+        text.roots.push_back(root == kNoExpr ? std::string("<none>") : operand_text(operand_text, root));
+    return text;
 }
 
 void ExprPool::restore(std::vector<SymbolInfo> symbols, std::vector<AtomRef> atoms, std::vector<Node> nodes,

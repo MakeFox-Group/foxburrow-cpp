@@ -117,7 +117,7 @@ struct GuardRecord {
     std::string_view rule;               // the operator whose shape rule asked, when a rule did (the trace's copy)
     // A rule's precondition (RuleCall::require): the operator throws where it does not hold, so it selects no
     // path. One recorded in a loop's middle pass that the template folds into its one middle body is not
-    // kept among the variant's guards (plan_template.cpp in_folded_middle), as the passes plan_repeat skips
+    // kept among the variant's guards (plan_template.cpp event_scope), as the passes plan_repeat skips
     // record none: every pass runs the same code, so the represented middle pass records the same check at
     // its own position (a frozen size is caught there), and a folded pass's position is its own (true on a
     // job that reaches the pass and runs).

@@ -31,7 +31,7 @@ namespace foxburrow::plan::store {
 namespace {
 
 // (4: once-a-stage work, design B17; 6: count classes 4-8, one a settle period that may skip, 16-bit seen sets)
-constexpr std::uint32_t kFormat = 7;   // (7: each guard's code location)
+constexpr std::uint32_t kFormat = 8;   // (8: where each guard and loop runs, and why each variant was made)
 
 // ---- canonical little-endian fields ----------------------------------------------------------------------------
 
@@ -100,6 +100,18 @@ private:
 
 bool storable(const StageResourcePlan& p) {
     return p.retained_components.empty() && p.component_transfers.empty() && p.prepared_models.empty();
+}
+
+void write_run_when(Writer& w, const RunWhen& when) {
+    w.list(when, [&](const std::pair<std::uint32_t, std::int64_t>& need) { w.u64(need.first); w.i64(need.second); });
+}
+RunWhen read_run_when(Reader& r) {
+    RunWhen when;
+    r.list([&] {
+        const auto node = r.u32();
+        when.emplace_back(node, r.i64());
+    });
+    return when;
 }
 
 void write_plan(Writer& w, const StageResourcePlan& p) {
@@ -256,6 +268,7 @@ void write_now(const std::string& key, const StoredKey& state) {
         w.str(encoded(v->variant));
         w.list(v->division_seen, [&](std::uint8_t b) { w.u64(b); });
         w.list(v->class_seen, [&](std::uint16_t b) { w.u64(b); });
+        w.str(v->created_by);
         w.u64(v->verified.size());
         for (const auto& s : v->verified) {
             w.u64(s.size());
@@ -325,6 +338,7 @@ std::string encode_variant(const PlanVariant& v) {
         w.i64(l.count_lo); w.i64(l.count_hi); w.str(l.name);
         w.list(l.bodies, [&](std::uint32_t b) { w.u64(b); });
         w.list(l.kept, [&](bool k) { w.u64(k); });
+        write_run_when(w, l.runs_when);
     });
     w.list(p.uses, [&](const ProgramUse& u) {
         w.str(u.kind);
@@ -339,6 +353,9 @@ std::string encode_variant(const PlanVariant& v) {
     w.list(p.sims, [&](const TraceBody& b) { w.u64(b.serial); w.u64(b.alignment); w.u64(b.capture); });
     w.list(v.guards(), [&](const Guard& g) { w.u64(g.lhs); w.u64(g.rhs); w.u64(static_cast<std::uint64_t>(g.rel)); });
     w.list(v.guards(), [&](const Guard& g) { w.str(v.guard_where(static_cast<std::size_t>(&g - v.guards().data()))); });
+    w.list(v.guard_scope_, [&](const std::vector<RunWhen>& alternatives) {
+        w.list(alternatives, [&](const RunWhen& when) { write_run_when(w, when); });
+    });
     w.list(v.drafts(), [&](const PlanDraft& d) {
         write_plan(w, d.plan);
         w.list(d.fields, [&](const std::pair<PlanField, ExprId>& f) { w.u64(static_cast<std::uint64_t>(f.first)); w.u64(f.second); });
@@ -412,6 +429,7 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
         l.count_lo = r.i64(); l.count_hi = r.i64(); l.name = r.str();
         r.list([&] { l.bodies.push_back(r.u32()); });
         r.list([&] { l.kept.push_back(r.u64() != 0); });
+        l.runs_when = read_run_when(r);
         p.loops.push_back(std::move(l));
     });
     r.list([&] {
@@ -437,6 +455,12 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
     });
     r.list([&] { v->guard_where_.push_back(r.str()); });
     if (v->guard_where_.size() != v->guards_.size()) throw std::runtime_error("plan store: guard locations");
+    r.list([&] {
+        std::vector<RunWhen> alternatives;
+        r.list([&] { alternatives.push_back(read_run_when(r)); });
+        v->guard_scope_.push_back(std::move(alternatives));
+    });
+    if (v->guard_scope_.size() != v->guards_.size()) throw std::runtime_error("plan store: guard scopes");
     r.list([&] {
         PlanDraft d;
         d.plan = read_plan(r);
@@ -498,7 +522,17 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
                 return l.kind == LevelRef::Kind::RangeAsc || l.kind == LevelRef::Kind::RangeDesc;
             }));
         }
+    const auto check_run_when = [&](const RunWhen& when) {
+        for (const auto& [node, least] : when) check(node < p.loops.size() && least >= 1);
+    };
+    for (const auto& alternatives : v->guard_scope_) {
+        for (const auto& when : alternatives) {
+            check(!when.empty());   // (an alternative that asks nothing is "always": no alternatives at all)
+            check_run_when(when);
+        }
+    }
     for (const auto& l : p.loops) {
+        check_run_when(l.runs_when);
         check(l.count < node_count);
         check(l.bodies.size() == l.head + (l.has_middle ? 1u + l.tail : 0u));
         check(l.count_lo <= l.count_hi && l.count_lo <= l.traced_count && l.traced_count <= l.count_hi);
@@ -609,6 +643,7 @@ std::pair<std::string, StoredKey> read_file(const std::filesystem::path& path) {
         v.variant = decode_variant(r.str());
         r.list([&] { v.division_seen.push_back(static_cast<std::uint8_t>(r.u64())); });
         r.list([&] { v.class_seen.push_back(static_cast<std::uint16_t>(r.u64())); });
+        v.created_by = r.str();
         r.list([&] {
             std::set<std::int64_t> s;
             r.list([&] { s.insert(r.i64()); });

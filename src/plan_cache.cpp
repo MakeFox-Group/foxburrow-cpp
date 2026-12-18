@@ -374,17 +374,24 @@ std::int64_t legal_values(const SymbolInfo& s) {
 struct VariantState {
     std::shared_ptr<const PlanVariant> variant;
     std::vector<std::uint8_t> division_seen;   // bit 0: a multiple seen; bit 1: a non-multiple seen
-    std::vector<std::uint16_t> class_seen;     // bit c: count class c seen (classes 0-8)
+    std::vector<std::uint16_t> class_seen;     // bit c: count class c seen (classes 0-10: count_class)
     std::vector<std::set<std::int64_t>> verified;
+    // Why the variant was made: what the variants before it refused the job with ("first" for a key's first).
+    // The discard at the variant limit lists these, so it says what the key split on (E20: the limit's old
+    // message guessed "a size is pinned", and the evidence said pass counts and alignment pads).
+    std::string created_by;
     // per symbol: an evaluation of the variant reads it (PlanVariant::read_symbols(true)); shared, as the variants
     // are copied out of the entry on every evaluation
     std::shared_ptr<const std::vector<bool>> read;
 };
-VariantState variant_state(std::shared_ptr<const PlanVariant> variant, std::vector<std::uint8_t> division_seen = {},
+constexpr std::size_t kCreatedByLimit = 240;
+VariantState variant_state(std::shared_ptr<const PlanVariant> variant, std::string created_by,
+                           std::vector<std::uint8_t> division_seen = {},
                            std::vector<std::uint16_t> class_seen = {}, std::vector<std::set<std::int64_t>> verified = {}) {
     auto read = std::make_shared<const std::vector<bool>>(variant->read_symbols(true));
+    if (created_by.size() > kCreatedByLimit) created_by.resize(kCreatedByLimit);
     return VariantState{std::move(variant), std::move(division_seen), std::move(class_seen), std::move(verified),
-                        std::move(read)};
+                        std::move(created_by), std::move(read)};
 }
 
 struct TemplateEntry {
@@ -770,7 +777,7 @@ void persist(const TemplateEntry& e, const std::string& key) {
     state.exact_only = e.exact_only;
     state.reason = e.reason;
     for (const auto& v : e.variants)
-        state.variants.push_back(store::StoredVariant{v.variant, v.division_seen, v.class_seen, v.verified});
+        state.variants.push_back(store::StoredVariant{v.variant, v.division_seen, v.class_seen, v.verified, v.created_by});
     store::save(key, std::move(state));
 }
 
@@ -925,8 +932,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 entry->exact_only = stored->exact_only;
                 entry->reason = stored->reason;
                 for (auto& v : stored->variants)
-                    entry->variants.push_back(variant_state(std::move(v.variant), std::move(v.division_seen),
-                                                            std::move(v.class_seen), std::move(v.verified)));
+                    entry->variants.push_back(variant_state(std::move(v.variant), std::move(v.created_by),
+                                                            std::move(v.division_seen), std::move(v.class_seen),
+                                                            std::move(v.verified)));
             }
         }
         exact = exact || entry->exact_only;
@@ -1431,10 +1439,18 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         } else if (!fresh_diff.empty()) {
             discard_template(*entry, request, "self-check: " + fresh_diff);
         } else if (entry->variants.size() >= kMaxVariants) {
-            discard_template(*entry, request, "a ninth variant (the limit is " + std::to_string(kMaxVariants) +
-                                                  "): a size is pinned to a value");
+            // (what each variant was made for: a size frozen to a value shows as one guard site again and
+            // again, a real split as its loop or its site)
+            std::string split;
+            for (std::size_t i = 1; i < entry->variants.size(); ++i)
+                split += fmt::format("{}{}: {}", split.empty() ? "" : "; ", i + 1, entry->variants[i].created_by);
+            discard_template(*entry, request,
+                             fmt::format("variant {} (the limit is {}); the variants split on: {}; {}: {}",
+                                         entry->variants.size() + 1, kMaxVariants, split, entry->variants.size() + 1,
+                                         refusals.substr(0, kCreatedByLimit)));
         } else {
-            auto state = variant_state(traced.variant);
+            auto state = variant_state(traced.variant, entry->variants.empty() ? std::string("first")
+                                                           : refusals.empty() ? std::string("no refusal recorded") : refusals);
             r3_pass(state, fresh.signature, request.bindings);
             entry->variants.push_back(std::move(state));
             persist(*entry, key);

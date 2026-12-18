@@ -119,6 +119,10 @@ struct ProgramRef {
     std::uint32_t ordinal = 0;
 };
 
+// When a part of the program runs on a job (E20): every listed loop node's count is at least the number
+// beside it (a pass of a loop's middle exists only on a job whose count reaches it). Empty: always.
+using RunWhen = std::vector<std::pair<std::uint32_t, std::int64_t>>;
+
 struct ProgramLoop {
     ExprId count = kNoExpr;
     std::int64_t traced_count = 0;
@@ -128,6 +132,9 @@ struct ProgramLoop {
     std::int64_t count_lo = 0, count_hi = 0;   // the counts this loop's bodies are valid for
     std::vector<bool> kept;             // per allocation ordinal of the middle body: never freed in the loop
     std::string name;
+    // The loop is inside middle bodies of the loops listed: it runs, and its count is asked, only on a job
+    // on which each of those middles has a pass.
+    RunWhen runs_when;
 };
 
 struct ProgramUse {
@@ -233,6 +240,10 @@ public:
     Program program_;
     std::vector<Guard> guards_;
     std::vector<std::string> guard_where_;   // (parallel to guards_: guard_where)
+    // Parallel to guards_: where the guard was taken, as the alternatives under which it is asked (it is
+    // asked when any holds). None: always. A guard taken inside a loop's middle pass is that pass's: a job
+    // whose count does not reach the pass runs no such code, and is not held to it (E20).
+    std::vector<std::vector<RunWhen>> guard_scope_;
     std::vector<PlanDraft> drafts_;
     std::vector<ExprId> divisions_;
     std::size_t traced_nonzero_ = 0;
@@ -260,7 +271,9 @@ public:
     const std::vector<std::uint32_t>& body_allocs() const noexcept { return body_allocs_; }
     const std::vector<std::uint8_t>& local_refs() const noexcept { return local_ref_; }
     const std::vector<std::int64_t>& loop_reach() const noexcept { return loop_reach_; }
-    // A guard as text: "lhs rel rhs" (a failed evaluation's failed_guard).
+    // A guard as text: "lhs rel rhs" (a failed evaluation's failed_guard), a sub-expression it reads at more
+    // than one place written once under a name, and the whole held to kGuardTextLimit characters.
+    static constexpr std::size_t kGuardTextLimit = 2000;
     std::string guard_text(std::size_t guard) const;
     // Where the guard was taken: "rule <operator>" for a shape rule's, else "<module>+0x<offset>" of the asking
     // code (addr2line -e <module> <offset> names the source line); empty when unknown. A guard taken at several
@@ -275,8 +288,9 @@ struct TemplateUnsupported : std::runtime_error {
 // R3's signature of one evaluation: the entries the job exhibits (§4).
 struct Signature {
     std::vector<std::uint8_t> division_zero;   // per division node: 1 when the dividend is a multiple
-    // per loop: 1, 2, 3, 4 (four or more; with a middle, 4 plus the settle periods that may skip, up to 8):
-    // plan_template.cpp count_class
+    // per loop: 0 (no pass, or a loop the job does not reach), 1, 2, 3, 4 (four or more; with a middle, 4 plus
+    // the settle periods that may skip, up to 8; 9 and 10, four or more passes with no middle pass and with
+    // one): plan_template.cpp count_class
     std::vector<std::uint8_t> count_class;
 };
 

@@ -102,6 +102,14 @@ public:
     const std::vector<SymbolInfo>& symbols() const noexcept { return symbols_; }
     const std::vector<AtomRef>& atoms() const noexcept { return atoms_; }
     std::string to_string(ExprId id) const;
+    // `roots` as text, every operator node that two or more places of them read written once, under a name
+    // ("e17": its id), its definition before its first use. Written in full at every place, a shared
+    // sub-expression makes the text exponential in the depth (one H3 guard was 2.2 GB).
+    struct SharedText {
+        std::string definitions;          // "e17 = ...; e20 = ..." (empty when nothing is shared)
+        std::vector<std::string> roots;   // parallel to the roots asked
+    };
+    SharedText to_shared_text(std::span<const ExprId> roots) const;
 
     // Evaluation: forward passes over `nodes` (ascending ids, a closure: every operand of a listed node listed
     // or evaluated before -- closure()), node i's value in values[i] (sized size() by the caller, 0 where not

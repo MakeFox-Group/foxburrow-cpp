@@ -29,6 +29,7 @@ struct StoredVariant {
     std::vector<std::uint8_t> division_seen;
     std::vector<std::uint16_t> class_seen;
     std::vector<std::set<std::int64_t>> verified;
+    std::string created_by;   // why the variant was made (VariantState::created_by)
 };
 struct StoredKey {
     bool exact_only = false;

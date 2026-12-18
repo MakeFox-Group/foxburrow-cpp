@@ -1058,9 +1058,13 @@ void check_step_loops() {
                 continue;
             }
             // Every count from the least the step loop serves to 48, and 80: each exact against a fresh trace.
+            // (From the loop's own floor, the head and the tail with no middle pass between: E20. Below
+            // kLeastRequired steps a count the template refuses, or the sampler itself cannot run, is said
+            // and passed over; one the template ANSWERS must equal its trace like any other.)
+            constexpr std::int64_t kLeastRequired = 8;
             std::int64_t least = 40;
             for (const auto& loop : compiled.variant->program().loops)
-                if (loop.name == "sampler_steps") least = std::max<std::int64_t>(8, std::min(least, loop.count_lo));
+                if (loop.name == "sampler_steps") least = std::max<std::int64_t>(1, std::min(least, loop.count_lo));
             std::vector<std::int64_t> counts;
             for (auto c = least; c <= 48; ++c) counts.push_back(c);
             counts.push_back(80);
@@ -1070,11 +1074,24 @@ void check_step_loops() {
                 const std::int64_t bindings[2] = {32, count};
                 auto result = compiled.variant->evaluate(bindings, -1);
                 if (!result.applies) {
-                    fail("step loops: " + st.name + " refused " + std::to_string(count) + " steps: " + result.reason);
+                    if (count < kLeastRequired)
+                        std::printf("step loops: %-16s refuses %lld steps (%s)\n", st.name.c_str(),
+                                    static_cast<long long>(count), result.reason.c_str());
+                    else
+                        fail("step loops: " + st.name + " refused " + std::to_string(count) + " steps: " + result.reason);
                     continue;
                 }
                 const Stage fresh_stage = [&](const at::Tensor& x) { return st.run(x, count); };
-                const auto fresh = trace_at(st.name, fresh_stage, count);
+                std::optional<decltype(trace_at(st.name, fresh_stage, count))> fresh_trace;
+                try {
+                    fresh_trace.emplace(trace_at(st.name, fresh_stage, count));
+                } catch (const std::exception& e) {
+                    if (count >= kLeastRequired) throw;
+                    std::printf("step loops: %-16s does not run %lld steps (%s)\n", st.name.c_str(),
+                                static_cast<long long>(count), e.what());
+                    continue;
+                }
+                const auto& fresh = *fresh_trace;
                 const auto differs = plan::compare_plans(result.plans, fresh.plans, result.nonzero_allocations,
                                                          fresh.nonzero, plan::PlanComparison{"replay", "trace", 0});
                 if (!differs.empty())

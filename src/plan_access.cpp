@@ -953,7 +953,7 @@ namespace {
 // constant (N - 2) * stride the tail's bounds held at N and above only: a variant traced at 4 tiles refused
 // 3 (round 39, h3_vae_decode "guard 20 does not hold at rule aten::narrow"). The same rule serves a tile
 // group's cells (plan_tile_groups). Middle passes' bounds are not kept as guards at all
-// (plan_template.cpp in_folded_middle).
+// (plan_template.cpp event_scope).
 TileStep axis_step(const foxburrow::TileAxis& axis, std::int64_t i) {
     if (axis.single) return TileStep{0, true, true, axis.start(0, true), axis.length(), Dim(0), Dim(0)};
     const auto count = axis.count.traced_value();   // (positions only)

@@ -61,6 +61,8 @@ class EventBus;
 // complete — gpu.cpp includes the real definition.
 struct ContentKey;
 class Stage;
+class Job;
+struct StageResourcePlan;
 struct StageExecutionMember {
     std::string stage;
     std::string job;
@@ -536,9 +538,21 @@ public:
     }
     void mark_job_reservation_terminal(const std::string& job, std::uint64_t attempt);
     void mark_job_reservation_weights_done(const std::string& job, std::uint64_t attempt);
-    // A finished video's encode was refused a claim here (try_claim_stage, on
-    // its way out): this card stops keeping its last idle lane for it.
-    void note_encode_refused(const std::string& job, std::uint64_t attempt);
+    // THE ENCODE HOLD (design 1.1, 2026-12-18). The mark (WorkQueue::on_stage_complete): takes the encode
+    // hold for `encode` here -- its NVENC session, by earmark, and its memory, as an execution claim -- and,
+    // only then, marks the job weights_done (this card's row and the Job, under this card's claim lock).
+    // False with a reason when it cannot: the job then keeps its lane and slot until its encode is done.
+    bool reserve_encode(const Stage& encode, const std::shared_ptr<Job>& job,
+                        const std::vector<torch::Tensor>& inputs, std::string& reason);
+    // The plan an unconsumed hold here will commit for `stage`, and the hold's execution: for placement
+    // (Scheduler::place), which does not count the hold's own claim against its own plan.
+    struct EncodeHoldPlan {
+        std::shared_ptr<const StageResourcePlan> plan;
+        std::shared_ptr<const std::string> execution;
+    };
+    [[nodiscard]] std::optional<EncodeHoldPlan> encode_hold_plan(const std::string& stage) const;
+    // Releases the holds whose job@attempt is not in `live`: none should be found (each is logged as a defect).
+    void retain_encode_holds(const std::set<std::string>& live);
     void release_job_reservation(const std::string& job, std::uint64_t attempt);
 
     // ---- PER-JOB-TYPE PARALLELISM CAP ([GPU-...] max_parallel) -------------
@@ -987,6 +1001,28 @@ private:
     mutable std::string tagger_decided_for_;
     mutable bool tagger_withheld_ = false;
     mutable std::set<std::string> training_misfits_;   // guarded by stage_claim_mu_
+    // A finished video's encode, held on this card from the mark until its claim ends. Owns a ledger
+    // execution claim (the encode's own new bytes) and an NVENC earmark; letting it go gives back both and
+    // cannot throw. Let go only outside stage_claim_mu_ (the arena and the encoder pool are never asked
+    // under it).
+    struct EncodeHold {
+        fb::Arena* arena = nullptr;
+        std::shared_ptr<const std::string> execution;     // "encode:<job@attempt>@cuda:<n>#<seq>"; null: empty
+        fb::VmmSpace::ExecutionBudget budget{};
+        std::shared_ptr<const StageResourcePlan> plan;    // the encode's plan under this earmark
+        std::uint64_t earmark = 0;                        // release_video_encoder_earmark
+        std::string stage, job;                           // the encode stage's id; its job
+        std::uint64_t attempt = 0;
+        int cuda = -1;
+        const char* release_reason = "claim-ended";       // logged when it is let go
+        EncodeHold() = default;
+        EncodeHold(EncodeHold&& other) noexcept { *this = std::move(other); }
+        EncodeHold& operator=(EncodeHold&& other) noexcept;   // leaves `other` empty
+        EncodeHold(const EncodeHold&) = delete;
+        EncodeHold& operator=(const EncodeHold&) = delete;
+        ~EncodeHold() { release(); }
+        void release() noexcept;
+    };
     struct StageClaim {
         std::string stage, job, family, model;
         std::string op;   // the stage's op tag (account_native_code at release)
@@ -1005,7 +1041,24 @@ private:
         std::shared_ptr<TenancyPins> resident_hold;
         std::vector<torch::Tensor> inputs;
         std::shared_ptr<const std::string> execution;
+        // The encode hold this claim runs under (an encode's claim always has one): released with the claim.
+        std::optional<EncodeHold> encode_hold;
     };
+    // The fields every claim starts from. Empty, with the reason, when the stage names no member.
+    [[nodiscard]] std::optional<StageClaim> make_stage_claim_(const Stage& stage, const std::string& family,
+        const std::vector<torch::Tensor>& inputs, std::shared_ptr<const std::string> execution,
+        std::string& reason) const;
+    // The job's row here ends (terminal, or moved to another card): let go now, or, while a claim of the job
+    // still runs here, marked and let go when its last claim retires.
+    void end_job_reservation_(const std::string& job, std::uint64_t attempt, bool terminal);
+    // Whether a stage claim here names the job's attempt.
+    [[nodiscard]] bool job_claimed_locked_(const std::string& job, std::uint64_t attempt) const;
+    // Earmarks the card's encoder for the encode, plans it under that earmark and claims the plan's bytes.
+    // Empty, with the reason, when the session or the room is not to be had now. Never called under
+    // stage_claim_mu_.
+    [[nodiscard]] std::optional<EncodeHold> take_encode_hold_(const Stage& stage, const std::string& job,
+        std::uint64_t attempt, const std::vector<torch::Tensor>& inputs, std::string& reason);
+    std::atomic<std::uint64_t> encode_hold_seq_{0};
     std::unordered_map<std::string, StageClaim> stage_claims_;
     // The tagger's seat and the tag stages on it. Guarded by stage_claim_mu_.
     // Tag stages are NOT in stage_claims_ and hold no job reservation: every
@@ -1042,6 +1095,7 @@ private:
         bool takes_lane = true;     // Job::counts_toward_main_lane
         bool forced_move = false;   // held on another card that cannot run this stage
         bool weights_done = false;  // Job::weights_done: a video in its encode
+        std::shared_ptr<const Job> job;   // read again under the claim lock when its row is made
     };
     [[nodiscard]] std::vector<MemberLane> member_lanes_(const Stage& stage) const;
     // Whether the members new to this card find lanes for themselves here.
@@ -1065,9 +1119,9 @@ private:
         // left. The reservation still admits the job's own stages, but holds
         // no lane and counts in no exclusion or max_parallel limit.
         bool weights_done = false;
-        // Its encode was refused a claim here (Gpu::note_encode_refused): the
-        // card keeps no lane for it any more (see try_claim_stage).
-        bool encode_refused = false;
+        // Its encode's hold, from the mark (reserve_encode) until the encode's claim takes it. While it is
+        // here the card keeps its last idle lane for that encode (see try_claim_stage).
+        std::optional<EncodeHold> encode_hold;
     };
     // Per-card job ownership outlives individual stage claims. In particular,
     // video:1 must remain held while a video job moves from text encode through

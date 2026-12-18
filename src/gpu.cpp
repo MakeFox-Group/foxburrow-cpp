@@ -1045,42 +1045,77 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                           const std::vector<torch::Tensor>& inputs, int copy_lane, std::string& reason) {
     if (copy_lane < 0 || copy_lane >= static_cast<int>(lane_indices_.size()))
         throw std::logic_error("stage admission has an invalid physical-card lane");
-    // A finished video's encode that tried for room here and was refused has
-    // had its try: this card keeps no lane for it any more, for the rest of the
-    // reservation (see "A LANE FOR A FINISHED VIDEO'S ENCODE" below). It is
-    // still placed first in every pass (SchedulerDriver), so it has the first
-    // claim on any room that comes back. A refusal before it asked for room
-    // (card offline, plans not ready, a duplicate claim) leaves the keep. Noted
-    // on the way out, after the claim lock is let go.
-    bool claimed_here = false, tried_for_room = false;
-    struct EncodeRefusalNote {
-        Gpu& card;
-        const Stage& stage;
-        const bool& claimed;
-        const bool& tried;
-        ~EncodeRefusalNote() {
-            if (claimed || !tried || stage.uses_model_weights()) return;
-            try {
-                for (const auto& member : stage.execution_members())
-                    if (const auto owner = WorkQueue::instance().get_job_for_stage(member.stage);
-                        owner && owner->weights_done())
-                        card.note_encode_refused(member.job, member.attempt);
-            } catch (const std::exception& error) {
-                // (the keep then lasts until the encode is claimed or the job ends)
-                spdlog::debug("[job-reservation] encode refusal on cuda:{} not noted: {}",
-                              card.cuda_index(), error.what());
-            } catch (...) {}
-        }
-    } encode_refusal_note{*this, stage, claimed_here, tried_for_room};
     if (!gpu_stage_allowed(lane_indices_[copy_lane], stage)) {
         reason = "stage is forbidden by GPU policy";
         return false;
     }
     if (power_status() != Power::Online) { reason = "card offline"; return false; }
     if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
+    const auto member_lanes = member_lanes_(stage);
+    // A job whose weights are done (Job::weights_done, never cleared) holds no lane and counts in no limit:
+    // a weighted stage of it would run outside every rule a card keeps. It is a defect wherever it comes
+    // from (a requeue of a finished decode, a decomposer's error), and it fails loudly here.
+    for (const auto& member : member_lanes)
+        if (member.weights_done && stage.uses_model_weights())
+            throw std::logic_error("stage " + stage.id() + " (" + stage.op_tag() + ") runs model weights for job "
+                                   + member.key + ", whose weights are done");
+    // AN ENCODE RUNS UNDER ITS HOLD, ALWAYS (design 1.1): the card's encoder session and the encode's memory
+    // are reserved together, at the mark (reserve_encode) or, when that could not be, here (the inline hold
+    // below). One path: no encode is planned or claimed as other stages are.
+    const bool encode = !stage.uses_model_weights();
+    if (encode) {
+        if (member_lanes.size() != 1)
+            throw std::logic_error("encode stage " + stage.id() + " names " + std::to_string(member_lanes.size())
+                                   + " jobs; an encode is one job's");
+        std::optional<EncodeHold> superseded;   // (let go after the lock)
+        {
+            std::unique_lock held(stage_claim_mu_);
+            const auto row = job_reservations_.find(member_lanes.front().key);
+            if (row != job_reservations_.end() && row->second.encode_hold) {
+                if (row->second.encode_hold->stage != stage.id()) {
+                    superseded = std::move(row->second.encode_hold);
+                    row->second.encode_hold.reset();
+                    superseded->release_reason = "superseded";
+                } else {
+                    // The job was admitted here when its hold was taken, and the hold is its commitment:
+                    // no admission rule applies again, nothing is planned and nothing more is claimed.
+                    if (stage_claims_.count(stage.id())) { reason = "stage already claimed"; return false; }
+                    auto claim = make_stage_claim_(stage, family, inputs, row->second.encode_hold->execution, reason);
+                    if (!claim) return false;
+                    claim->budget = row->second.encode_hold->budget;
+                    const auto plan = row->second.encode_hold->plan;
+                    claim->encode_hold = std::move(row->second.encode_hold);
+                    row->second.encode_hold.reset();
+                    row->second.moved = false;
+                    for (auto& [id, other] : stage_claims_) other.alone = false;
+                    stage_claims_.emplace(stage.id(), std::move(*claim));
+                    held.unlock();
+                    stage.commit_resource_plan(cuda_index(), StageResourcePlan(*plan));
+                    spdlog::info("[encode-hold] action=commit job={} attempt={} stage={} cuda={}",
+                                 stage.job_id(), stage.attempt_id(), stage.id(), cuda_index_);
+                    return true;
+                }
+            }
+        }
+        if (superseded)
+            spdlog::error("[encode-hold] job={} cuda={} held stage {} while its encode is {} (defect: the hold is "
+                          "released and the encode takes its own)", stage.job_id(), cuda_index_, superseded->stage,
+                          stage.id());
+        // Held on another card that can still run it: it runs there, where its session and room wait.
+        if (Gpus::initialised()) {
+            auto& gpus = Gpus::instance();
+            for (std::size_t i = 0; i < gpus.card_count(); ++i) {
+                const auto& other = gpus.card(static_cast<int>(i));
+                if (&other == this || !other.encode_hold_plan(stage.id())) continue;
+                if (other.power_status() != Power::Online || !other.arena() || other.arena()->failed_completion()
+                    || stage.oom_devices().count(other.cuda_index())) continue;
+                reason = "its encode is held on cuda:" + std::to_string(other.cuda_index());
+                return false;
+            }
+        }
+    }
     // One job per lane: refused before any planning when there is no lane for
     // it (checked again, authoritatively, under the claim lock below).
-    const auto member_lanes = member_lanes_(stage);
     {
         std::lock_guard lk(stage_claim_mu_);
         if (!lanes_admit_locked_(member_lanes)) {
@@ -1090,42 +1125,34 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     }
     const auto transfer_demand = capture_component_demand(stage);
     // (read as placement read them, never traced on the scheduler's thread: PlanNoTraceScope)
+    // (an encode's one plan is made inside its hold, under its earmark: take_encode_hold_)
     std::vector<StageResourcePlan> alternatives;
-    try {
-        const PlanNoTraceScope no_trace;
-        alternatives = stage.resource_plans_for_inputs(*this, inputs);
-    } catch (const PlanNotBuilt& missing) {
-        reason = std::string("its plans are not built for this card: ") + missing.what();
-        return false;
+    if (!encode) {
+        try {
+            const PlanNoTraceScope no_trace;
+            alternatives = stage.resource_plans_for_inputs(*this, inputs);
+        } catch (const PlanNotBuilt& missing) {
+            reason = std::string("its plans are not built for this card: ") + missing.what();
+            return false;
+        }
+        alternatives.erase(std::remove_if(alternatives.begin(), alternatives.end(),
+            [](const auto& plan) { return !plan.complete; }), alternatives.end());
+        if (alternatives.empty()) { reason = "stage resource preparation is incomplete"; return false; }
     }
-    alternatives.erase(std::remove_if(alternatives.begin(), alternatives.end(),
-        [](const auto& plan) { return !plan.complete; }), alternatives.end());
-    if (alternatives.empty()) { reason = "stage resource preparation is incomplete"; return false; }
     // The claim is the authority: a streamed plan this card may use only when
     // clearly best is not used unless it is now (stream_clearly_best).
     // The queued stages' next uses of this card's residents, once for the whole claim (the
     // selection below may run several times).
     const auto upcoming = WorkQueue::instance().upcoming_component_uses(*this, stage.id());
-    gate_streamed_plans(*this, stage.job_id(), stage.id(), stage.op_tag(), copy_lane,
-                        transfer_demand.get(), alternatives, &upcoming, true, &stage);
-    if (alternatives.empty()) { reason = "streaming here is not clearly best now"; return false; }
-    StageClaim claim;
-    claim.stage = stage.id();
-    claim.execution = std::make_shared<const std::string>(claim.stage);
-    claim.job = stage.job_id();
-    claim.attempt = stage.attempt_id();
-    claim.members = stage.execution_members();
-    if (claim.members.empty()) {
-        reason = "stage execution has no ownership members";
-        return false;
+    if (!encode) {
+        gate_streamed_plans(*this, stage.job_id(), stage.id(), stage.op_tag(), copy_lane,
+                            transfer_demand.get(), alternatives, &upcoming, true, &stage);
+        if (alternatives.empty()) { reason = "streaming here is not clearly best now"; return false; }
     }
+    auto made = make_stage_claim_(stage, family, inputs, std::make_shared<const std::string>(stage.id()), reason);
+    if (!made) return false;
+    StageClaim claim = std::move(*made);
     const auto claim_members = claim.members;
-    claim.family = family;
-    claim.op = stage.op_tag();
-    claim.model = stage.model_ref().label;
-    // Keep the same input owners used by placement until execution completion.
-    // Cancellation may remove their bus entries while dispatch is committing.
-    claim.inputs = inputs;
     // Every member is a job in its encode (Job::weights_done): it gave up its
     // lane and slot so the next job could start, and is admitted whatever that
     // job is, and before a tagger waiting for its seat -- refusing it would
@@ -1134,8 +1161,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     const bool encoding_only = !member_lanes.empty()
         && std::all_of(member_lanes.begin(), member_lanes.end(),
                        [](const auto& member) { return member.weights_done; });
-    // The finished videos here whose encode is ready to run on this card now
-    // (see "A LANE FOR A FINISHED VIDEO'S ENCODE" below). Read before the claim
+    // The finished videos held here (an encode hold not yet taken by its claim) whose encode is ready to
+    // run on this card now (see "A LANE FOR A FINISHED VIDEO'S ENCODE" below). Read before the claim
     // lock: the work queue is not asked under it.
     std::set<std::string> encodes_ready;
     if (!encoding_only) {
@@ -1143,7 +1170,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         {
             std::lock_guard held(stage_claim_mu_);
             for (const auto& [key, reservation] : job_reservations_)
-                if (reservation.weights_done && !reservation.encode_refused)
+                if (reservation.encode_hold)
                     encoding.emplace_back(reservation.job, reservation.attempt);
         }
         auto& queue = WorkQueue::instance();
@@ -1294,26 +1321,21 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     }
     // A LANE FOR A FINISHED VIDEO'S ENCODE. A video in its encode holds no lane
     // (Job::weights_done), but its encode still runs on one of this card's lane
-    // threads: while it is ready to run here and not yet claimed, nothing else
-    // takes the card's last idle lane, so the encode (tenths of a second) never
-    // waits behind another job's whole stage. The other job's host work goes on
-    // meanwhile. (Only until the encode has had its try here: not for one this
-    // card may not run -- policy, the job's pin, a failed arena -- nor one
-    // refused here once it asked for room (EncodeRefusalNote, above), nor one
-    // that ran out of memory here and was requeued. Refused for memory, an idle kept lane would not give it room,
-    // and a smaller stage might fit there; the encode is placed first in every
-    // pass instead, so it has the first claim on the room when it comes back.)
+    // threads: while its hold is here and its encode is ready to run and not yet
+    // claimed, nothing else takes the card's last idle lane (a training stage
+    // included), so the encode (tenths of a second) never waits behind another
+    // job's whole stage. The other job's host work goes on meanwhile. The keep
+    // lasts from the mark until the encode's claim, which the hold cannot be
+    // refused: its session and its room are the hold's already. (Not for an
+    // encode this card may not run -- policy, the job's pin, a failed arena --
+    // nor one that ran out of memory here and was requeued: that one holds
+    // nothing here any more and takes its hold where it is claimed.)
     if (!encoding_only && !encodes_ready.empty()) {
         const bool encode_pending = std::any_of(job_reservations_.begin(), job_reservations_.end(),
             [&](const auto& item) {
-                if (!item.second.weights_done || is_member_reservation(item.first)
-                    || !encodes_ready.count(item.first)) return false;
-                return std::none_of(stage_claims_.begin(), stage_claims_.end(), [&](const auto& claimed) {
-                    return std::any_of(claimed.second.members.begin(), claimed.second.members.end(),
-                        [&](const auto& member) {
-                            return job_attempt_key(member.job, member.attempt) == item.first;
-                        });
-                });
+                return item.second.encode_hold && !is_member_reservation(item.first)
+                    && encodes_ready.count(item.first)
+                    && !job_claimed_locked_(item.second.job, item.second.attempt);
             });
         if (encode_pending && Gpus::initialised()) {
             auto& gpus = Gpus::instance();
@@ -1338,10 +1360,12 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     for (const auto& member : claim_members) {
         const auto key = job_attempt_key(member.job, member.attempt);
         JobReservation reservation{member.job, member.attempt, family, false, false, false};
+        // (read again, under this lock: the mark sets the Job's flag under its card's claim lock, and a row
+        // made here after that must not hold a lane the job has let go)
         for (const auto& entry : member_lanes)
             if (entry.key == key) {
-                reservation.takes_lane = entry.takes_lane;
-                reservation.weights_done = entry.weights_done;
+                reservation.takes_lane = !entry.job || entry.job->counts_toward_main_lane();
+                reservation.weights_done = entry.job && entry.job->weights_done();
             }
         if (job_reservations_.try_emplace(key, std::move(reservation)).second)
             inserted_reservations.push_back(key);
@@ -1354,7 +1378,76 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // Provisional metadata closes duplicate dispatch and parallelism races.
     // Physical admission may evict idle residents and must not hold this lock.
     lk.unlock();
-    tried_for_room = true;
+    // What a claim that did not come to hold its room leaves behind is taken back: the provisional claim, and
+    // the rows made for it that no claim established.
+    const auto roll_back = [&] {
+        release_stage_claim(stage.id());
+        std::lock_guard lock(stage_claim_mu_);
+        for (const auto& key : inserted_reservations) {
+            const auto found = job_reservations_.find(key);
+            if (found != job_reservations_.end() && !found->second.established)
+                job_reservations_.erase(found);
+        }
+    };
+    struct Established { std::string job; std::uint64_t attempt = 0; std::string family; };
+    const auto establish_locked = [&](std::vector<Established>& established) {
+        for (const auto& reservation_key : reservation_keys) {
+            auto reservation = job_reservations_.find(reservation_key);
+            if (reservation == job_reservations_.end()) continue;
+            if (!reservation->second.established) {
+                reservation->second.established = true;
+                established.push_back({reservation->second.job, reservation->second.attempt,
+                                       reservation->second.family});
+            }
+            // This card is the destination again. A row marked moved
+            // during an earlier A→B handoff must become durable when a
+            // later branch returns B→A, or the next zero-claim gap
+            // erases the live job's class/cap protection.
+            reservation->second.moved = false;
+        }
+    };
+    const auto log_established = [&](const std::vector<Established>& established) {
+        for (const auto& reservation : established)
+            spdlog::info("[job-reservation] action=acquire job={} attempt={} family={} cuda={}",
+                         reservation.job, reservation.attempt, reservation.family, cuda_index_);
+    };
+    if (encode) {
+        // THE INLINE HOLD: an encode with no hold anywhere usable (the mark could not take one, or it was
+        // requeued or moved) takes it here, at the first moment it can be had. A refusal is transient: the
+        // session is another encode's, or the room another stage's, and both end.
+        std::optional<EncodeHold> hold;
+        try {
+            hold = take_encode_hold_(stage, claim_members.front().job, claim_members.front().attempt, inputs, reason);
+        } catch (...) {
+            roll_back();
+            throw;
+        }
+        std::shared_ptr<const StageResourcePlan> plan;
+        std::vector<Established> established;
+        if (hold) {
+            std::lock_guard lock(stage_claim_mu_);
+            const auto found = stage_claims_.find(stage.id());
+            if (found == stage_claims_.end()) reason = "stage claim retired during admission";
+            else {
+                plan = hold->plan;
+                found->second.execution = hold->execution;
+                found->second.budget = hold->budget;
+                found->second.encode_hold = std::move(hold);
+                hold.reset();
+                establish_locked(established);
+            }
+        }
+        if (!plan) {
+            roll_back();
+            if (reason.empty()) reason = "execution storage and commitments require capacity";
+            return false;   // (a hold taken and not committed is let go here, outside the lock)
+        }
+        stage.commit_resource_plan(cuda_index(), StageResourcePlan(*plan));
+        log_established(established);
+        spdlog::info("[encode-hold] action=commit job={} attempt={} stage={} cuda={} (taken at its claim)",
+                     stage.job_id(), stage.attempt_id(), stage.id(), cuda_index_);
+        return true;
+    }
     try {
         // Re-select against current residency after each unsuccessful claim.
         // Every alternative is attempted at most once; a stale resident plan
@@ -1455,7 +1548,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             }
             if (!arena()->claim_execution_settled(execution, budget, shared)) continue;
             stage.commit_resource_plan(cuda_index(), std::move(plan));
-            std::vector<JobReservation> established_reservations;
+            std::vector<Established> established_reservations;
             {
                 std::lock_guard lock(stage_claim_mu_);
                 auto found = stage_claims_.find(stage.id());
@@ -1486,24 +1579,9 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 }
                 found->second.shared = std::move(shared);
                 found->second.resident_hold = std::move(resident_hold);
-                for (const auto& reservation_key : reservation_keys) {
-                    auto reservation = job_reservations_.find(reservation_key);
-                    if (reservation == job_reservations_.end()) continue;
-                    if (!reservation->second.established) {
-                        reservation->second.established = true;
-                        established_reservations.push_back(reservation->second);
-                    }
-                    // This card is the destination again. A row marked moved
-                    // during an earlier A→B handoff must become durable when a
-                    // later branch returns B→A, or the next zero-claim gap
-                    // erases the live job's class/cap protection.
-                    reservation->second.moved = false;
-                }
+                establish_locked(established_reservations);
             }
-            for (const auto& reservation : established_reservations)
-                spdlog::info("[job-reservation] action=acquire job={} attempt={} family={} cuda={}",
-                             reservation.job, reservation.attempt,
-                             reservation.family, cuda_index_);
+            log_established(established_reservations);
             const auto& committed = selection->plan;
             spdlog::info("[stage-plan] job={} stage={} op={} cuda={} representation={} "
                          "tile={}x{}x{} batch={} attention_tile={} streamed={} "
@@ -1537,32 +1615,14 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 if (broker_instance().on_bake_use(stage.job_id(), model.label, now_ms))
                     DemandTracker::instance().record_request(model.label);
             }
-            claimed_here = true;
             return true;
         }
     } catch (...) {
-        tried_for_room = false;   // (a failure, not a refusal for room: the keep stays)
-        release_stage_claim(stage.id());
-        {
-            std::lock_guard lock(stage_claim_mu_);
-            for (const auto& key : inserted_reservations) {
-                const auto found = job_reservations_.find(key);
-                if (found != job_reservations_.end() && !found->second.established)
-                    job_reservations_.erase(found);
-            }
-        }
+        roll_back();
         stage.clear_resource_plan();
         throw;
     }
-    release_stage_claim(stage.id());
-    if (!inserted_reservations.empty()) {
-        std::lock_guard lock(stage_claim_mu_);
-        for (const auto& key : inserted_reservations) {
-            const auto found = job_reservations_.find(key);
-            if (found != job_reservations_.end() && !found->second.established)
-                job_reservations_.erase(found);
-        }
-    }
+    roll_back();
     if (reason.empty()) reason = "execution storage and commitments require capacity";
     return false;
 }
@@ -1628,17 +1688,14 @@ void Gpu::release_stage_claim(const std::string& stage) {
             const auto& claim = retired.mapped();
             for (const auto& member : claim.members) {
                 const auto key = job_attempt_key(member.job, member.attempt);
-                const bool another_claim = std::any_of(stage_claims_.begin(), stage_claims_.end(),
-                    [&](const auto& item) {
-                        return std::any_of(item.second.members.begin(), item.second.members.end(),
-                            [&](const auto& other) {
-                                return other.job == member.job && other.attempt == member.attempt;
-                            });
-                    });
                 auto reservation = job_reservations_.find(key);
-                if (!another_claim && reservation != job_reservations_.end()
+                if (!job_claimed_locked_(member.job, member.attempt) && reservation != job_reservations_.end()
                     && (reservation->second.terminal || reservation->second.moved)) {
-                    released_reservations.push_back(reservation->second);
+                    // (a hold its claim never took goes with the row, let go after this lock)
+                    if (reservation->second.encode_hold)
+                        reservation->second.encode_hold->release_reason =
+                            reservation->second.terminal ? "terminal" : "moved";
+                    released_reservations.push_back(std::move(reservation->second));
                     job_reservations_.erase(reservation);
                 }
             }
@@ -1655,7 +1712,8 @@ void Gpu::release_stage_claim(const std::string& stage) {
             spdlog::warn("[native-code] cuda:{} accounting after {} failed: {}", cuda_index_,
                          retired.mapped().op, error.what());
         }
-        arena()->release_execution(stage);
+        // (by the claim's own execution name: an encode's is its hold's, every other claim's its stage id)
+        arena()->release_execution(retired.mapped().execution ? *retired.mapped().execution : stage);
     }
     for (const auto& released_reservation : released_reservations)
         spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason={}",
@@ -1765,6 +1823,7 @@ std::vector<Gpu::MemberLane> Gpu::member_lanes_(const Stage& stage) const {
         const auto job = WorkQueue::instance().get_job_for_stage(member.stage);
         entry.takes_lane = !job || job->counts_toward_main_lane();
         entry.weights_done = job && job->weights_done();
+        entry.job = job;
         // A FORCED MOVE. A job holding another card that cannot run this stage
         // has to move, and when no card that could take it would, refusing it
         // everywhere could hold two cards against each other for good (each
@@ -2308,20 +2367,10 @@ bool Gpu::claim_tag_stage(const Stage& stage, const std::vector<torch::Tensor>& 
     const auto seat_plan = tagger_seat_plan(*this);
     if (!seat_plan || !seat_plan->complete) { reason = "this card's tagger is not loaded in its seat"; return false; }
     auto plan = *seat_plan;
-    StageClaim claim;
-    claim.stage = stage.id();
-    claim.job = stage.job_id();
-    claim.attempt = stage.attempt_id();
-    claim.members = stage.execution_members();
-    if (claim.members.empty()) {
-        reason = "stage execution has no ownership members";
-        return false;
-    }
-    claim.family = "tag";
-    claim.model = stage.model_ref().label;
-    // Keep the same input owners used by placement until execution completion.
-    // Cancellation may remove their bus entries while dispatch is committing.
-    claim.inputs = inputs;
+    // (its execution is the seat's, read under the lock below)
+    auto made = make_stage_claim_(stage, "tag", inputs, nullptr, reason);
+    if (!made) return false;
+    StageClaim claim = std::move(*made);
     claim.budget = fb::VmmSpace::ExecutionBudget{{plan.durable_bytes(), plan.workspace_bytes(),
         plan.external_bytes}};
     // The tagger's weights are held for the stage as any stage holds its
@@ -2563,50 +2612,30 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     return true;
 }
 
-void Gpu::release_job_reservation(const std::string& job, std::uint64_t attempt) {
-    std::lock_guard lk(stage_claim_mu_);
-    const auto key = job_attempt_key(job, attempt);
-    auto found = job_reservations_.find(key);
-    if (found == job_reservations_.end()) return;
-    const bool claimed = std::any_of(stage_claims_.begin(), stage_claims_.end(),
-        [&](const auto& item) {
-            return std::any_of(item.second.members.begin(), item.second.members.end(),
-                [&](const auto& member) {
-                    return member.job == job && member.attempt == attempt;
-                });
-        });
-    if (claimed) {
-        // Migration establishes the destination before retiring the source.
-        // Keep exclusion and parallelism accounting on this card until CUDA
-        // completion releases its final local stage claim.
-        found->second.moved = true;
-        return;
+void Gpu::end_job_reservation_(const std::string& job, std::uint64_t attempt, bool terminal) {
+    decltype(job_reservations_)::node_type ended;   // (let go after the lock: it may own an encode hold)
+    {
+        std::lock_guard lk(stage_claim_mu_);
+        const auto found = job_reservations_.find(job_attempt_key(job, attempt));
+        if (found == job_reservations_.end()) return;
+        if (job_claimed_locked_(job, attempt)) {
+            // Its claims here still run. A migration establishes the destination before retiring the
+            // source: exclusion and parallelism accounting stay on this card until CUDA completion
+            // releases its final local stage claim (release_stage_claim), which then lets the row go.
+            (terminal ? found->second.terminal : found->second.moved) = true;
+            return;
+        }
+        ended = job_reservations_.extract(found);
     }
-    const auto family = found->second.family;
-    job_reservations_.erase(found);
-    spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason=moved",
-                 job, attempt, family, cuda_index_);
+    if (ended.mapped().encode_hold) ended.mapped().encode_hold->release_reason = terminal ? "terminal" : "moved";
+    spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason={}",
+                 job, attempt, ended.mapped().family, cuda_index_, terminal ? "terminal" : "moved");
 }
-
+void Gpu::release_job_reservation(const std::string& job, std::uint64_t attempt) {
+    end_job_reservation_(job, attempt, false);
+}
 void Gpu::mark_job_reservation_terminal(const std::string& job, std::uint64_t attempt) {
-    std::lock_guard lk(stage_claim_mu_);
-    const auto key = job_attempt_key(job, attempt);
-    auto reservation = job_reservations_.find(key);
-    if (reservation == job_reservations_.end()) return;
-    const bool claimed = std::any_of(stage_claims_.begin(), stage_claims_.end(),
-        [&](const auto& item) {
-            return std::any_of(item.second.members.begin(), item.second.members.end(),
-                [&](const auto& member) {
-                    return member.job == job && member.attempt == attempt;
-                });
-        });
-    if (claimed) reservation->second.terminal = true;
-    else {
-        const auto family = reservation->second.family;
-        job_reservations_.erase(reservation);
-        spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason=terminal",
-                     job, attempt, family, cuda_index_);
-    }
+    end_job_reservation_(job, attempt, true);
 }
 
 void Gpu::mark_job_reservation_weights_done(const std::string& job, std::uint64_t attempt) {
@@ -2619,14 +2648,214 @@ void Gpu::mark_job_reservation_weights_done(const std::string& job, std::uint64_
                  "(its encode holds no lane or slot)", job, attempt, reservation->second.family, cuda_index_);
 }
 
-void Gpu::note_encode_refused(const std::string& job, std::uint64_t attempt) {
+// ---- THE ENCODE HOLD (design 1.1) ------------------------------------------------------------------------
+Gpu::EncodeHold& Gpu::EncodeHold::operator=(EncodeHold&& other) noexcept {
+    if (this == &other) return *this;
+    release();
+    arena = std::exchange(other.arena, nullptr);
+    execution = std::move(other.execution);
+    other.execution.reset();
+    budget = other.budget;
+    plan = std::move(other.plan);
+    other.plan.reset();
+    earmark = std::exchange(other.earmark, 0);
+    stage = std::move(other.stage);
+    job = std::move(other.job);
+    attempt = other.attempt;
+    cuda = other.cuda;
+    release_reason = other.release_reason;
+    return *this;
+}
+void Gpu::EncodeHold::release() noexcept {
+    if (!execution) return;
+    // (both idempotent: an earmark its encode leased is gone, and so is a claim its stage claim released)
+    release_video_encoder_earmark(earmark);
+    if (arena) arena->release_execution(*execution);
+    try {
+        spdlog::info("[encode-hold] action=release job={} attempt={} cuda={} reason={}", job, attempt, cuda,
+                     release_reason);
+    } catch (...) {}
+    execution.reset();
+    plan.reset();
+    arena = nullptr;
+    earmark = 0;
+}
+
+std::optional<Gpu::StageClaim> Gpu::make_stage_claim_(const Stage& stage, const std::string& family,
+    const std::vector<torch::Tensor>& inputs, std::shared_ptr<const std::string> execution,
+    std::string& reason) const {
+    StageClaim claim;
+    claim.stage = stage.id();
+    claim.execution = std::move(execution);
+    claim.job = stage.job_id();
+    claim.attempt = stage.attempt_id();
+    claim.members = stage.execution_members();
+    if (claim.members.empty()) {
+        reason = "stage execution has no ownership members";
+        return std::nullopt;
+    }
+    claim.family = family;
+    claim.op = stage.op_tag();
+    claim.model = stage.model_ref().label;
+    // Keep the same input owners used by placement until execution completion.
+    // Cancellation may remove their bus entries while dispatch is committing.
+    claim.inputs = inputs;
+    return claim;
+}
+
+bool Gpu::job_claimed_locked_(const std::string& job, std::uint64_t attempt) const {
+    return std::any_of(stage_claims_.begin(), stage_claims_.end(), [&](const auto& item) {
+        return std::any_of(item.second.members.begin(), item.second.members.end(),
+            [&](const auto& member) { return member.job == job && member.attempt == attempt; });
+    });
+}
+
+std::optional<Gpu::EncodeHold> Gpu::take_encode_hold_(const Stage& stage, const std::string& job,
+    std::uint64_t attempt, const std::vector<torch::Tensor>& inputs, std::string& reason) {
+    auto* space = arena();
+    if (!space || space->failed_completion()) { reason = "physical arena unavailable"; return std::nullopt; }
+    // (a fresh name each time, as the tagger's seat: the ledger's usage rows are keyed by name)
+    const auto owner = std::make_shared<const std::string>("encode:" + job_attempt_key(job, attempt) + "@cuda:"
+        + std::to_string(cuda_index_) + "#" + std::to_string(encode_hold_seq_.fetch_add(1) + 1));
+    const auto [width, height] = video_encoder_frame_size(inputs);
+    const auto earmark = earmark_video_encoder(cuda_index_, width, height, *owner, reason);
+    if (!earmark) return std::nullopt;
+    // (from here the hold gives back what it has taken on every way out)
+    EncodeHold hold;
+    hold.arena = space;
+    hold.execution = owner;
+    hold.earmark = earmark->id;
+    hold.stage = stage.id();
+    hold.job = job;
+    hold.attempt = attempt;
+    hold.cuda = cuda_index_;
+    hold.release_reason = "not taken";
+    std::vector<StageResourcePlan> plans;
+    try {
+        // The encode's plan is a formula over its clip and its earmark (video_encoder_resource_plan reads
+        // the earmark of this execution): nothing is traced.
+        const PlanNoTraceScope no_trace;
+        const fb::ExecutionScope scope(owner);
+        plans = stage.resource_plans_for_inputs(*this, inputs);
+    } catch (const PlanNotBuilt& missing) {
+        reason = std::string("its plans are not built for this card: ") + missing.what();
+        return std::nullopt;
+    }
+    plans.erase(std::remove_if(plans.begin(), plans.end(), [](const auto& plan) { return !plan.complete; }),
+                plans.end());
+    if (plans.empty()) { reason = "stage resource preparation is incomplete"; return std::nullopt; }
+    if (plans.size() != 1)
+        throw std::logic_error("encode stage " + stage.id() + " has " + std::to_string(plans.size())
+                               + " plans; an encode has one");
+    hold.budget = fb::VmmSpace::ExecutionBudget{{plans.front().durable_bytes(), plans.front().workspace_bytes(),
+                                                 plans.front().external_bytes}};
+    if (!space->claim_execution_settled(owner, hold.budget, {})) {
+        reason = "the encode's memory is not free on cuda:" + std::to_string(cuda_index_);
+        return std::nullopt;
+    }
+    spdlog::info("[encode-hold] action=take job={} attempt={} cuda={} session={} {}x{} workspace_mib={:.1f} "
+                 "external_mib={:.1f}", job, attempt, cuda_index_,
+                 earmark->reuse ? "reuse" : earmark->replaces ? "open-replacing" : "open", width, height,
+                 plans.front().workspace_bytes() / (1024.0 * 1024.0),
+                 plans.front().external_bytes / (1024.0 * 1024.0));
+    hold.plan = std::make_shared<const StageResourcePlan>(std::move(plans.front()));
+    hold.release_reason = "claim-ended";
+    return hold;
+}
+
+bool Gpu::reserve_encode(const Stage& encode, const std::shared_ptr<Job>& job,
+                         const std::vector<torch::Tensor>& inputs, std::string& reason) {
+    if (!job) { reason = "the encode has no job"; return false; }
+    if (power_status() != Power::Online) { reason = "card offline"; return false; }
+    if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
+    if (!stage_allowed_on(encode, *this, job)) { reason = "its encode may not run on this card"; return false; }
+    if (encode.oom_devices().count(cuda_index_)) { reason = "its encode ran out of memory on this card"; return false; }
+    auto hold = take_encode_hold_(encode, job->id(), job->attempt_id(), inputs, reason);
+    if (!hold) return false;
+    hold->release_reason = "not kept";   // (until the row takes it)
+    const auto key = job_attempt_key(job->id(), job->attempt_id());
+    const auto* generate = dynamic_cast<const GenerateJob*>(job.get());
+    const auto family = std::string(family_to_string(generate ? generate->family() : encode.model_ref().family));
+    bool defect = false;
+    {
+        std::lock_guard lk(stage_claim_mu_);
+        // (Job::set_state stores a terminal state before it takes each card's lock for the terminal mark: it is
+        // either seen here, or that mark runs after this section and lets the hold go with the row)
+        const auto state = job->state();
+        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) {
+            reason = "job ended";
+            return false;
+        }
+        auto row = job_reservations_.find(key);
+        if (row == job_reservations_.end()) {
+            // The clip's card is not the one that holds the job's row (H3: the audio decode ran last, on
+            // another card). The rules a card applies to an encode it has no row for:
+            if (!training_owner_.empty() && training_owner_ != key) {
+                reason = "card is designated to a training job";
+                return false;
+            }
+            if (embed_exclusive()) { reason = "card is held for image embedding"; return false; }
+            if (!video_awaited_by_.empty()
+                && !std::binary_search(video_awaited_by_.begin(), video_awaited_by_.end(), job->id())) {
+                reason = "card is kept for the next stage of video job " + video_awaited_by_.front();
+                return false;
+            }
+            JobReservation made{job->id(), job->attempt_id(), family, true, false, false};
+            row = job_reservations_.emplace(key, std::move(made)).first;
+            spdlog::info("[job-reservation] action=acquire job={} attempt={} family={} cuda={} (for its encode)",
+                         job->id(), job->attempt_id(), family, cuda_index_);
+        } else if (row->second.terminal) {
+            reason = "job ended";
+            return false;
+        } else if (row->second.encode_hold) {
+            reason = "its encode is already held here";
+            defect = true;
+        }
+        if (!defect) {
+            // Job first, then the row: both inside this lock, so no claim on this card sees one without the other.
+            job->mark_weights_done();
+            row->second.weights_done = true;
+            row->second.takes_lane = false;   // (Job::counts_toward_main_lane, from now on)
+            row->second.established = true;
+            row->second.moved = false;
+            hold->release_reason = "claim-ended";
+            row->second.encode_hold = std::move(hold);
+            hold.reset();
+        }
+    }
+    if (defect) {
+        spdlog::error("[encode-hold] job={} attempt={} cuda={}: a second hold for one encode (defect: refused)",
+                      job->id(), job->attempt_id(), cuda_index_);
+        return false;
+    }
+    spdlog::info("[job-reservation] action=weights-done job={} attempt={} family={} cuda={} "
+                 "(its encode is held here; it holds no lane or slot)", job->id(), job->attempt_id(), family,
+                 cuda_index_);
+    return true;
+}
+
+std::optional<Gpu::EncodeHoldPlan> Gpu::encode_hold_plan(const std::string& stage) const {
     std::lock_guard lk(stage_claim_mu_);
-    const auto reservation = job_reservations_.find(job_attempt_key(job, attempt));
-    if (reservation == job_reservations_.end() || !reservation->second.weights_done
-        || reservation->second.encode_refused) return;
-    reservation->second.encode_refused = true;
-    spdlog::info("[job-reservation] action=encode-refused job={} attempt={} cuda={} "
-                 "(no lane kept for its encode here any more)", job, attempt, cuda_index_);
+    for (const auto& [key, row] : job_reservations_)
+        if (row.encode_hold && row.encode_hold->stage == stage)
+            return EncodeHoldPlan{row.encode_hold->plan, row.encode_hold->execution};
+    return std::nullopt;
+}
+
+void Gpu::retain_encode_holds(const std::set<std::string>& live) {
+    std::vector<EncodeHold> swept;   // (let go after the lock)
+    {
+        std::lock_guard lk(stage_claim_mu_);
+        for (auto& [key, row] : job_reservations_)
+            if (row.encode_hold && !live.count(key)) {
+                row.encode_hold->release_reason = "swept";
+                swept.push_back(std::move(*row.encode_hold));
+                row.encode_hold.reset();
+            }
+    }
+    for (const auto& hold : swept)
+        spdlog::error("[encode-hold] job={} attempt={} cuda={}: a hold outlived its job (defect: released)",
+                      hold.job, hold.attempt, hold.cuda);
 }
 
 void Gpu::set_max_parallel(std::map<std::string, int> caps) {

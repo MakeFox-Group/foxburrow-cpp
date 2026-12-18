@@ -485,6 +485,20 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
     compaction capture's walk did is kept, compact(depth)).
   - LOW, the tagger sweep's comment kept the 8-value reasoning and spread(2,2) queued one grid twice: FIXED.
   - NIT, compare_plans's doc comment was separated from it by the R3 block: FIXED (the R3 block moved above).
+  AUDIT 98 (Sonnet, 3894cdc3: no CRITICAL or HIGH; the discard path, memo, locks and compact(depth) verified),
+  every finding fixed:
+  - MEDIUM, an unskipped replay that THREW discarded the variant for good, against the cache's own rule (a
+    variant is discarded by a comparison, never by a throw): FIXED. Only a proven disagreement discards (the two
+    replays differ, or the unskipped one does not apply where the skipping one did: both deterministic). A throw
+    asks for the full trace, whose R4 decides, logged at warn and counted settle_errors.
+  - LOW, a proven disagreement whose full trace then failed left the variant in place: FIXED (discarded there
+    too, under the entry's lock and generation check; the job takes the unskipped answer).
+  - LOW, settle discards were counted under "verification": FIXED (reason kind "settle check" in
+    ops[].discards, as in full_traces). LOW, R4's side-by-side replay diagnosis ran for a settle-only
+    disagreement, where the two it compares agree: FIXED (skipped). LOW, two error lines for one event: FIXED
+    (the discard's line is the one; it carries the difference and the passes skipped).
+  - NIT, the settle time included operator preparation: FIXED (subtracted, as `answered` does; the comparison
+    is outside the clock). NIT, the counters' comment: FIXED (differences and refusals discard; errors do not).
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

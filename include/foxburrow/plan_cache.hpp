@@ -204,7 +204,8 @@ struct PlanOpStats {
     PlanEvaluationQuantiles answered, unanswered;
     PlanEvaluationQuantiles preparation;   // (operators prepared for a new geometry during those evaluations,
                                            //  excluded from both: execution needs them, and they are cached)
-    PlanEvaluationQuantiles settle;        // (the settle check's unskipped replays, E19: apart from `answered`)
+    PlanEvaluationQuantiles settle;        // (the settle check's unskipped replays, E19: apart from `answered`,
+                                           //  and like it without operator preparation)
     std::vector<std::pair<std::string, std::uint64_t>> full_traces, discards;   // (reason, count)
     std::size_t keys = 0, variants = 0;   // (the template keys of this op the cache holds now, their variants)
     // (the answering variant's evaluation by phase, mean ms: values and guards, library uses without their
@@ -221,8 +222,9 @@ struct PlanCacheStats {
     std::size_t keys = 0, variants = 0, exact_keys = 0, memo_entries = 0;
     std::uint64_t traces = 0, evaluations = 0, memo_hits = 0, exact_hits = 0, failures = 0;
     // The settle check (E19): fresh answers that skipped passes, replayed unskipped; those whose unskipped
-    // replay differed, and those whose unskipped replay did not apply or threw (each discards its variant).
-    std::uint64_t settle_checks = 0, settle_differences = 0, settle_refusals = 0;
+    // replay differed and those whose unskipped replay did not apply (either discards the variant); and those
+    // whose unskipped replay threw (no verdict: the full trace's R4 decides).
+    std::uint64_t settle_checks = 0, settle_differences = 0, settle_refusals = 0, settle_errors = 0;
     std::vector<PlanOpStats> ops;   // (GET /plan)
 };
 PlanCacheStats plan_cache_stats();

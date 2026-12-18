@@ -1168,13 +1168,18 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     // the fit's answer at that value is otherwise checked only by the periodic check: this checks it at every
     // value's first answer (once per memo key: later uses take the memo), with no trace. A difference asks for
     // the full trace below, whose R4 then discards the variant (the trace and the unskipped replay agree) or
-    // finds the trace's answer differs too. Either way the variant is discarded after the trace (settle_diff joins
-    // R4's verdict below): a template whose two replays disagree is a defect whichever the trace sides with, and
-    // kept it would repeat this check, a trace and this error at every new value of its range.
+    // finds the trace's answer differs too. Either way the variant is discarded (settle_diff: after the trace, or
+    // where the trace fails): a template whose two replays disagree, or whose unskipped replay does not apply
+    // where its skipping one did, is a defect whichever the trace sides with, and kept it would repeat this
+    // check, a trace and the error at every new value of its range. An unskipped replay that THREW proves nothing
+    // of the template (a variant is discarded by a comparison, never by a throw: an allocation or a preparation
+    // can fail for the card's reasons): it asks for the trace, whose R4 decides, and is said and counted.
     std::optional<std::vector<StageResourcePlan>> unskipped;   // (a differing settle check's every-pass answer)
-    std::string settle_diff;
+    std::string settle_diff;   // (a proven disagreement: discards the variant)
     if (answer && used && verify_reason.empty() && !check_due && answer_skipped > 0) {
         const auto settling = std::chrono::steady_clock::now();
+        const auto prepared_before = operator_preparation_ms();
+        std::string threw;
         bool refused = false;
         try {
             const auto full = used->evaluate(request.bindings, request.key.cuda_index(), nullptr, nullptr, false);
@@ -1185,22 +1190,27 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                                                                  kTemplateToleranceBytes});
             if (!refused && !settle_diff.empty()) unskipped = full.plans;
         } catch (const std::exception& e) {
-            refused = true;
-            settle_diff = std::string("the unskipped replay threw: ") + e.what();
+            threw = e.what();
         }
-        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - settling).count();
+        // (the replay's own time: operator preparation apart, as `answered` has it)
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - settling).count() -
+                        (operator_preparation_ms() - prepared_before);
         {
             std::lock_guard lock(cache.mu_);
             ++cache.stats_.settle_checks;
-            if (refused) ++cache.stats_.settle_refusals;
+            if (!threw.empty()) ++cache.stats_.settle_errors;
+            else if (refused) ++cache.stats_.settle_refusals;
             else if (!settle_diff.empty()) ++cache.stats_.settle_differences;
-            cache.op_records_[{request.key.family(), request.key.op()}].settle.add(ms);
+            cache.op_records_[{request.key.family(), request.key.op()}].settle.add(std::max(0.0, ms));
         }
         if (!settle_diff.empty()) {
-            verify_reason = "settle check: " + settle_diff;
-            spdlog::error("[plan] family={} op={} cuda={} {}: the settle extrapolation's answer ({} passes skipped) is "
-                          "not the unskipped replay's: {}", request.key.family(), request.key.op(),
-                          request.key.cuda_index(), request.detail, answer_skipped, bounded_text(settle_diff, 400));
+            settle_diff += " (" + std::to_string(answer_skipped) + " passes skipped)";
+            verify_reason = "settle check: " + settle_diff;   // (said once, by the discard that follows)
+        } else if (!threw.empty()) {
+            verify_reason = "settle check could not replay: " + threw;
+            spdlog::warn("[plan] family={} op={} cuda={} {}: the settle check's unskipped replay threw ({}): the full "
+                         "trace verifies this answer", request.key.family(), request.key.op(),
+                         request.key.cuda_index(), request.detail, bounded_text(threw, 400));
         }
     }
     if (!answer || !verify_reason.empty() || check_due) {
@@ -1233,23 +1243,29 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                     return template_trace(request);
                 }));
         } catch (const std::exception& e) {
+            auto served_generation = generation;
             {
                 std::lock_guard lock(entry->mu);
                 end_check();
+                // (the settle check's disagreement is proven without the trace: the variant is discarded here too)
+                if (!settle_diff.empty() && entry->generation == generation && !entry->exact_only) {
+                    discard_template(*entry, request, "settle check: " + settle_diff);
+                    served_generation = entry->generation;
+                }
             }
             if (!answer) throw;
             // (a check or verification that could not trace leaves the job its template answer; after a settle
             //  check that differed, the unskipped replay's: every pass run, no extrapolation; after one whose
-            //  unskipped replay refused or threw, there is none, and the answer served is unverified: said so)
+            //  unskipped replay did not apply there is none, and the answer served is unverified: said so)
             if (unskipped) answer = std::move(unskipped);
             else if (!settle_diff.empty())
                 spdlog::error("[plan] family={} op={} cuda={} {}: serving the settle extrapolation's answer unverified "
-                              "(its unskipped replay failed and so did the full trace)", request.key.family(),
+                              "(its unskipped replay did not apply and the full trace failed)", request.key.family(),
                               request.key.op(), request.key.cuda_index(), request.detail);
             spdlog::warn("[plan] family={} op={} cuda={} {}: the full trace for {} failed: {}", request.key.family(),
                          request.key.op(), request.key.cuda_index(), request.detail,
                          check_due ? "the periodic check" : "verification", e.what());
-            return finished(request, std::move(*answer), AnswerKind{generation, false});
+            return finished(request, std::move(*answer), AnswerKind{served_generation, false});
         }
         const auto& traced = *traced_ptr;
 
@@ -1289,13 +1305,15 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         // prepares operators).
         // (anything thrown here still ends a due check, as the trace's failure above does)
         std::string r4_diff, replays;
+        bool settle_only = false;   // (r4_diff is the settle check's, R4 itself agreeing)
         try {
             if (answer) r4_diff = compare_plans(*answer, traced.plans, answer_nonzero, traced.nonzero);
-            // (the settle check's disagreement discards the variant as R4's does, the trace answering the job)
-            if (r4_diff.empty() && !settle_diff.empty())
-                r4_diff = "the variant's skipping and unskipped replays differ (settle check): " + settle_diff;
+            // (the settle check's disagreement discards the variant as R4's does, the trace answering the job; its
+            //  discard is named apart, and R4's side-by-side replays explain nothing of it: they agree)
+            settle_only = r4_diff.empty() && !settle_diff.empty();
+            if (settle_only) r4_diff = settle_diff;
             bool still_current = false;
-            if (!r4_diff.empty() && used && traced.variant) {
+            if (!r4_diff.empty() && !settle_only && used && traced.variant) {
                 std::lock_guard lock(entry->mu);
                 still_current = entry->generation == generation && !entry->exact_only;
             }
@@ -1390,7 +1408,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         } else if (answer) {
             const auto& diff = r4_diff;
             if (!diff.empty()) {
-                discard_template(*entry, request, (check_due ? "periodic check: " : "verification: ") + diff +
+                discard_template(*entry, request, (settle_only ? "settle check: " : check_due ? "periodic check: "
+                                                                                              : "verification: ") + diff +
                                                       (replays.empty() ? "" : " [replays: " + replays + "]"));
             } else if (used && used_index < entry->variants.size() && entry->variants[used_index].variant == used) {
                 r3_pass(entry->variants[used_index], used_signature, request.bindings);

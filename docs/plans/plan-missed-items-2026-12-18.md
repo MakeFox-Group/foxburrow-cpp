@@ -253,16 +253,33 @@ Facts were checked 12-18 against the code, the prod and test databases and the b
   day it is picked up: `kromoss8step` is the OPD-priming checkpoint merged with a LoRA distilled from
   another checkpoint (`conf/foxburrow.ini:368`); `mossImage_sft8step` is a pairing the model card does not
   list; both are on glucose and maltose only, `enabled = 0` on prod.
-- **Default negatives: being discussed** (see the reply of 12-18). Owner: test's default is updated to match
-  prod's, and the relevant embedding names from test's list go back in, now that embeddings and their
-  aliases exist. Found: prod `lazyloli, bad anatomy, bad quality, low quality, signature, watermark,
-  patreon, username, (human)`; test `lazyloli, boring_e621_fluffyrock_v4, deformityv6, easynegative,
-  bad-hands-5, bad anatomy, low quality, signature, logo, watermark`.
+- **Default negatives: SETTLED (owner 12-18).** One default for both bots: prod's list, with the embeddings
+  test's list had put back in, written with MODERN names (owner: "go ahead with modern names in the list"),
+  not the old SD1.5 names that only work through aliases. Found: prod `lazyloli, bad anatomy, bad quality,
+  low quality, signature, watermark, patreon, username, (human)`; test `lazyloli,
+  boring_e621_fluffyrock_v4, deformityv6, easynegative, bad-hands-5, bad anatomy, low quality, signature,
+  logo, watermark`. The four old names' aliases as read 12-15 (to be re-read before the change):
+  boring_e621_fluffyrock_v4 -> boring_sdxl_v1 (every SDXL family); deformityv6 ->
+  Stable_Yogis_Anatomy_Negatives_V1-neg (Illustrious/NoobAI), deep_negative_pony (Pony), DeepNegative_xl_v1
+  (other SDXL); easynegative -> lazyneg, zPDXL3, negativeXL_D; bad-hands-5 -> lazyhand, NEGATIVE_HANDS,
+  NEGATIVE_HANDS. Actions:
+  1. Choose the modern names for the list (those real on our main families, Illustrious/NoobAI first) and
+     make sure each has alias rows for the other SDXL families, so one list resolves everywhere; the exact
+     list is shown to the owner before it is set.
+  2. Verify every target embedding file is hashed and ready on EVERY burrow that serves SDXL (under the
+     readiness rule a default naming a missing embedding would make that burrow ineligible for nearly every
+     SDXL job).
+  3. Confirm that for families with no embeddings (MOSS, Anima, video) the embedding names are removed from
+     the negative, the default included (bot 2762d583, whose re-audit is owed: list B.8), so none reaches
+     those models as a literal word.
+  4. Set the value on test, test it, then on prod (a settings row; the bot re-reads settings live).
 - **Prompt Assist LoRA limits: REMOVE** the instructions that limit the number of LoRAs or their total
   weight (`conf/moss_assist_prompt.txt:173`, `:181`, and every other line and worked example that states
   or applies them; every assist prompt file is searched for the same rule). Prompt Assist is edited only
   for this named change.
-- **Admin queue search timeouts: being discussed** (a text index; see the reply of 12-18).
+- **Admin queue search timeouts: LEFT UNADDRESSED for now (owner 12-18: "it's a known limitation and I
+  don't want to create a ton of text indexes").** No work. Known: an all-users "contains" filter scans the
+  whole queue table and hits the 30 s limit (`FoxWebQueue.cs:171`); the monitor treats these lines as known.
 - **Repeat "Yes" on an old Animate price question: FINE AS IT IS.** No work.
 - **NuGet packages: UPDATE all where safe without major code rewrites; minor fixes for new versions are
   fine.** Found 12-18 (`dotnet list package --vulnerable`): SixLabors.ImageSharp 3.1.12 (4 high, 2

@@ -1091,6 +1091,10 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         trace_reason = !verify_reason.empty() ? trace_kind + ": " + verify_reason
                      : !answer && !refusals.empty() ? trace_kind + ": " + refusals
                      : trace_kind;
+        // (one line, one quoted field: quotes and line breaks of an exception's text replaced, the length bounded)
+        for (auto& c : trace_reason)
+            if (c == '"' || c == '\n' || c == '\r') c = c == '"' ? '\'' : ' ';
+        if (trace_reason.size() > 400) trace_reason = trace_reason.substr(0, 400) + "...";
         std::shared_ptr<const Traced> traced_ptr;
         try {
             traced_ptr = std::make_shared<const Traced>(

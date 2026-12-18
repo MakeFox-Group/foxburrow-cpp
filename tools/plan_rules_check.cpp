@@ -839,8 +839,10 @@ void check_step_loops() {
                          " tail " + std::to_string(loop.tail) + " reach " +
                          std::to_string(compiled.variant->loop_reach().at(l)) + "]";
             }
+            std::size_t step_loops = 0;   // (the structural checks below must not pass for want of the loop)
             for (const auto& loop : compiled.variant->program().loops) {
                 if (loop.name != "sampler_steps") continue;
+                ++step_loops;
                 if (st.tail >= 0 && static_cast<std::int64_t>(loop.tail) != st.tail)
                     fail("step loops: " + st.name + " decided with tail " + std::to_string(loop.tail) + ", not " +
                          std::to_string(st.tail));
@@ -848,6 +850,7 @@ void check_step_loops() {
                 if (st.pinned && (!loop.has_middle || loop.count_lo != 40 || loop.count_hi != 40))
                     fail("step loops: " + st.name + " is not pinned with a middle");
             }
+            if (step_loops == 0) fail("step loops: " + st.name + " compiled no sampler_steps loop");
             if (st.pinned) {
                 // (refused past its traced count, exact at it)
                 for (const std::int64_t count : {40, 41}) {
@@ -857,8 +860,9 @@ void check_step_loops() {
                         fail("step loops: " + st.name + (count == 40 ? " refused its traced count: " + result.reason
                                                                      : std::string(" served 41 steps; it must pin")));
                     if (count != 40 || !result.applies) continue;
-                    const auto differs = plan::compare_plans(result.plans, compiled.plans, result.nonzero_allocations,
-                                                             compiled.nonzero, plan::PlanComparison{"replay", "trace", 0});
+                    const auto differs =
+                        plan::compare_plans(result.plans, compiled.plans, result.nonzero_allocations, compiled.nonzero,
+                                            plan::PlanComparison{"replay", "trace", 0});
                     if (!differs.empty()) fail("step loops: " + st.name + " at 40 steps: " + differs);
                 }
                 std::printf("step loops: %-16s pinned to its traced count%s\n", st.name.c_str(), loops.c_str());

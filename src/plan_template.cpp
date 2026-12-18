@@ -1181,6 +1181,8 @@ struct SimState {
 // 34), a multistep history over k slots with period up to k. Each period P costs 3P middle passes run before the
 // test can pass; 4 covers every multistep order the samplers use.
 constexpr std::int64_t kSettlePeriods = 4;
+// (count classes run to 4 + kSettlePeriods, one bit each in R3's 16-bit seen sets: plan_cache.cpp class_seen)
+static_assert(4 + kSettlePeriods < 16, "count classes must fit R3's 16-bit seen sets");
 
 // The middle passes a loop's replay runs before it can test settling at `period`: past every middle free's reach
 // back (a pass that frees an instance `reach` passes back must not free a head pass's, which the states do not

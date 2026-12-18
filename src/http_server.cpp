@@ -8079,6 +8079,7 @@ void handle_one_request(
                                         {"preparation", quantiles(t.preparation)},
                                         {"settle", quantiles(t.settle)},
                                         {"full_traces", counts(t.full_traces)}, {"discards", counts(t.discards)},
+                                        {"fanout_tasks", t.fanout_tasks}, {"fanout_inline", t.fanout_inline},
                                         {"keys", t.keys}, {"variants", t.variants},
                                         {"phase_mean_ms", {{"values_guards", t.phase_mean_ms[0]},
                                                            {"uses", t.phase_mean_ms[1]},

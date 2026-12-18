@@ -1245,6 +1245,10 @@ struct PlanStructureScope::Trace {
     }
 };
 void PlanStructureScope::set_trace_directory(const std::string& directory) { plan_trace_directory = directory; }
+PlanStructureScope* PlanStructureScope::current() noexcept { return active_plan_structure; }
+void PlanStructureScope::adopt(std::vector<PlanStructureRecord> records) {
+    records_.insert(records_.end(), std::make_move_iterator(records.begin()), std::make_move_iterator(records.end()));
+}
 bool PlanStructureScope::tracing() noexcept { return active_plan_structure && active_plan_structure->trace_; }
 void PlanStructureScope::event(const std::string& text) {
     auto& trace = *active_plan_structure->trace_;
@@ -1326,6 +1330,9 @@ PlanStructureScope::PlanStructureScope() : previous_(active_plan_structure) {
     } else {
         // (a scope opened inside another writes into the outer one's file)
     }
+}
+PlanStructureScope::PlanStructureScope(Carried) : previous_(active_plan_structure) {
+    active_plan_structure = this;
 }
 PlanStructureScope::~PlanStructureScope() {
     if (observing_) at::removeCallback(observer_);

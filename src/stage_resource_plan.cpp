@@ -245,13 +245,19 @@ DeferredPlanChecks::~DeferredPlanChecks() {
     }
 }
 DeferredPlanChecks* DeferredPlanChecks::current() noexcept { return deferred_checks; }
+DeferredPlanChecks::Carried::Carried(DeferredPlanChecks* checks) : previous_(deferred_checks) {
+    deferred_checks = checks;
+}
+DeferredPlanChecks::Carried::~Carried() { deferred_checks = previous_; }
 bool DeferredPlanChecks::note(const std::string& key, std::uint64_t generation, std::function<void()> abandon) {
-    if (running_) return false;
+    if (running()) return false;
+    std::lock_guard lock(mu_);
     due_.push_back({key, generation, std::move(abandon)});
     return true;
 }
 bool DeferredPlanChecks::take(const std::string& key, std::uint64_t generation) {
-    if (!running_) return false;
+    if (!running()) return false;
+    std::lock_guard lock(mu_);
     const auto noted = std::ranges::find_if(due_, [&](const Due& due) {
         return due.key == key && due.generation == generation;
     });
@@ -260,7 +266,7 @@ bool DeferredPlanChecks::take(const std::string& key, std::uint64_t generation) 
     return true;
 }
 void DeferredPlanChecks::run(const std::function<void()>& replay) {
-    if (due_.empty()) return;
+    if (empty()) return;
     // (this scope is the thread's current one again for the replay, inline checks and all)
     auto* const outer = deferred_checks;
     deferred_checks = this;

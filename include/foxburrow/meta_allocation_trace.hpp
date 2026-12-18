@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace at { class Tensor; }
@@ -27,10 +28,21 @@ struct PlanStructureRecord {
 class PlanStructureScope {
 public:
     PlanStructureScope();
+    // On a thread that carries the asking thread's LibTorch state (plan::plan_each: at::ThreadLocalState, the
+    // asker's operator observer in it): no second observer, which would count every operator twice, and no
+    // whole-trace file.
+    struct Carried {};
+    explicit PlanStructureScope(Carried);
     ~PlanStructureScope();
     PlanStructureScope(const PlanStructureScope&) = delete;
     PlanStructureScope& operator=(const PlanStructureScope&) = delete;
     bool empty() const noexcept { return records_.empty(); }
+    // A plan-pool thread's traces for one of the asking thread's requests (plan::plan_each): taken out of its
+    // scope there, and added after the asker's own here, in request order.
+    std::vector<PlanStructureRecord> release() noexcept { return std::exchange(records_, {}); }
+    void adopt(std::vector<PlanStructureRecord> records);
+    // This thread's scope, if any.
+    static PlanStructureScope* current() noexcept;
     // [plan-structure]: one line for a build that traced anything (a plan
     // served from a cache traces nothing, and logs nothing): the job, the
     // inputs' shapes, and every trace's structure.

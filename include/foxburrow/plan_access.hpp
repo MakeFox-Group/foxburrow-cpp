@@ -132,6 +132,19 @@ public:
     ~PlanInputArrival();
     PlanInputArrival(const PlanInputArrival&) = delete;
     PlanInputArrival& operator=(const PlanInputArrival&) = delete;
+    // The thread's innermost one, if any.
+    static const PlanInputArrival* current() noexcept;
+    // While alive, `arrival` (may be null) and those around it are this thread's: a plan-pool thread answering
+    // one of the asking thread's requests (plan::plan_each) reads the asker's stage boundary, which outlives it.
+    class Carried {
+    public:
+        explicit Carried(const PlanInputArrival* arrival);
+        ~Carried();
+        Carried(const Carried&) = delete;
+        Carried& operator=(const Carried&) = delete;
+    private:
+        const PlanInputArrival* previous_;
+    };
 private:
     std::vector<std::pair<const void*, at::Device>> arrivals_;
     const PlanInputArrival* previous_;

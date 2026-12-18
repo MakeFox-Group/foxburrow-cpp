@@ -12,11 +12,14 @@
 #include "foxburrow/stage_resource_plan.hpp"
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string>
@@ -158,6 +161,45 @@ std::vector<Dim> dims_of(const std::vector<PlanSize>& sizes, std::span<const Dim
 
 std::vector<StageResourcePlan> plan_stage(const PlanRequest& request);
 
+// Several whole plan_stage calls run as one group: by the thread that asked (which starts on them at once and
+// alone can finish the group, so it never waits on a pool that is full) and by any plan-pool thread that takes
+// the group meanwhile. A thread only ever runs tasks of the group it was handed: one that helped by running
+// other groups' work while it waits could run into a lock its own caller holds.
+class PlanTaskGroup {
+public:
+    // Each task is told whether a pool thread runs it, and must not throw (plan_each's keep their own error).
+    explicit PlanTaskGroup(std::vector<std::function<void(bool pooled)>> tasks);
+    std::size_t size() const noexcept { return tasks_.size(); }
+    // No task is left to start (the ones started may still run).
+    bool exhausted() const noexcept { return next_.load(std::memory_order_relaxed) >= tasks_.size(); }
+    // Runs tasks until none is left to start.
+    void work(bool pooled);
+    // The asking thread, after its own work(): until every task has ended.
+    void wait();
+private:
+    std::vector<std::function<void(bool)>> tasks_;
+    std::atomic<std::size_t> next_{0};
+    std::mutex mu_;
+    std::condition_variable ended_;
+    std::size_t done_ = 0;   // under mu_
+};
+// Where plan_each hands a group to the plan pool (SchedulerDriver installs it at start, and takes it away
+// before its workers end): `submit` queues the group for up to `helpers` pool threads and returns at once.
+// None installed (the tools, the tests): plan_each runs on the asking thread alone.
+struct PlanFanout { std::function<void(std::shared_ptr<PlanTaskGroup> group, std::size_t helpers)> submit; };
+void install_plan_fanout(PlanFanout fanout);
+
+// Answers each request as plan_stage would, results in request order. On a plan worker with a fan-out
+// installed the requests run at once, on the plan pool's threads and on this one (each pool thread given
+// what plan_stage reads of the asking thread: PlanThreadContext in plan_cache.cpp, with the list of every
+// thread-local considered); otherwise in order on this thread (placement, which only reads; the tools): the
+// answers are the same either way, so nothing is said. Every request's `trace` and `finish` must own what
+// they change, and may read only what no other request changes. An exception from a request is rethrown
+// after every request has ended: the first by request order, as the loop would have thrown it. Under
+// [scheduler] plan_trace_dir (test runs) every request a pool thread traced is traced again here and the two
+// compared exactly: a difference is logged as an error, and is a context the fan-out failed to carry.
+std::vector<std::vector<StageResourcePlan>> plan_each(const std::vector<PlanRequest>& requests);
+
 inline constexpr std::size_t kTemplateToleranceBytes = std::size_t{32} << 20;
 // How two answers are compared: their names in the message, and how far the first's byte fields may exceed
 // the second's (never fall under: that is the unsafe direction).
@@ -207,6 +249,8 @@ struct PlanOpStats {
     PlanEvaluationQuantiles settle;        // (the settle check's unskipped replays, E19: apart from `answered`,
                                            //  and like it without operator preparation)
     std::vector<std::pair<std::string, std::uint64_t>> full_traces, discards;   // (reason, count)
+    // (plan_each's requests of this op that a plan-pool thread answered, and that the asking thread did)
+    std::uint64_t fanout_tasks = 0, fanout_inline = 0;
     std::size_t keys = 0, variants = 0;   // (the template keys of this op the cache holds now, their variants)
     // (the answering variant's evaluation by phase, mean ms: values and guards, library uses without their
     //  preparation, replay, plans; what `answered` holds beyond their sum is variants tried that did not apply)

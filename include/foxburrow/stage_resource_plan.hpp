@@ -300,11 +300,11 @@ public:
     ~DeferredPlanChecks();
     DeferredPlanChecks(const DeferredPlanChecks&) = delete;
     DeferredPlanChecks& operator=(const DeferredPlanChecks&) = delete;
-    bool empty() const noexcept { return due_.empty(); }
+    bool empty() const { std::lock_guard lock(mu_); return due_.empty(); }
     // `replay` asks for the same plans again; its checks are made inline.
     void run(const std::function<void()>& replay);
     // Inside run(): the replay that makes the checks.
-    bool running() const noexcept { return running_; }
+    bool running() const noexcept { return running_.load(std::memory_order_relaxed); }
     // A check fell due: noted for run() (true), or, inside run(), to be made now (false). `abandon` is
     // called for a noted check that never ran.
     bool note(const std::string& key, std::uint64_t generation, std::function<void()> abandon);
@@ -312,10 +312,22 @@ public:
     static DeferredPlanChecks* current() noexcept;
     // Inside run(): whether this key's entry `generation` was noted (and no longer is).
     bool take(const std::string& key, std::uint64_t generation);
+    // While alive, `checks` (may be null) is this thread's current scope too: a plan-pool thread answering one
+    // of the asking thread's requests (plan::plan_each) notes and takes in the asker's scope, which outlives it.
+    class Carried {
+    public:
+        explicit Carried(DeferredPlanChecks* checks);
+        ~Carried();
+        Carried(const Carried&) = delete;
+        Carried& operator=(const Carried&) = delete;
+    private:
+        DeferredPlanChecks* previous_;
+    };
 private:
     struct Due { std::string key; std::uint64_t generation; std::function<void()> abandon; };
+    mutable std::mutex mu_;   // due_: several threads note and take at once (Carried)
     std::vector<Due> due_;
-    bool running_ = false;
+    std::atomic<bool> running_{false};   // (written by run() only, on the asking thread, around its replay)
     DeferredPlanChecks* previous_;
 };
 

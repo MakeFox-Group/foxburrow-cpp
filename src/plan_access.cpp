@@ -354,6 +354,11 @@ PlanInputArrival::PlanInputArrival(const std::vector<at::Tensor>& inputs, const 
     current_arrival = this;
 }
 PlanInputArrival::~PlanInputArrival() { current_arrival = previous_; }
+const PlanInputArrival* PlanInputArrival::current() noexcept { return current_arrival; }
+PlanInputArrival::Carried::Carried(const PlanInputArrival* arrival) : previous_(current_arrival) {
+    current_arrival = arrival;
+}
+PlanInputArrival::Carried::~Carried() { current_arrival = previous_; }
 
 InputLayout input_layout(const at::Tensor& t) {
     using How = InputLayout::How;

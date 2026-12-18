@@ -1,15 +1,21 @@
 #include "foxburrow/plan_cache.hpp"
 
+#include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/cuda_thread.hpp"
 #include "foxburrow/kernel_tuning.hpp"
 #include "foxburrow/lora.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/lru_map.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_operator.hpp"
 #include "foxburrow/plan_store.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/train_job.hpp"   // ahead_plan_replay: carried to a pool thread (PlanThreadContext)
 #include "foxburrow/weights.hpp"
+#include <ATen/ThreadLocalState.h>
 #include <ATen/core/Tensor.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <ATen/Context.h>
 #include <spdlog/spdlog.h>
@@ -20,6 +26,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <exception>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
@@ -621,6 +629,7 @@ public:
     struct OpRecord {
         EvaluationHistogram answered, unanswered, preparation, settle;
         std::map<std::string, std::uint64_t> full_traces, discards;   // (reason, count)
+        std::uint64_t fanout_tasks = 0, fanout_inline = 0;   // (plan_each: answered by a pool thread, by the asker)
         std::array<double, 4> phase_total{};   // (the answering variant's evaluation by phase, summed)
         std::uint64_t phase_count = 0;
         // (summed over phase_count)
@@ -642,6 +651,12 @@ public:
         std::lock_guard lock(mu_);
         ++op_records_[{request.key.family(), request.key.op()}].full_traces[kind];
     }
+    // One of plan_each's requests on a plan worker, by the thread that answered it.
+    void count_fanout(const PlanRequest& request, bool pooled) {
+        std::lock_guard lock(mu_);
+        auto& record = op_records_[{request.key.family(), request.key.op()}];
+        ++(pooled ? record.fanout_tasks : record.fanout_inline);
+    }
 
     // (entry locks are taken after mu_ is released: everywhere else an entry's lock is taken first)
     PlanCacheStats stats() {
@@ -654,7 +669,8 @@ public:
                 s.ops.push_back({name.first, name.second, record.answered.quantiles(), record.unanswered.quantiles(),
                                  record.preparation.quantiles(), record.settle.quantiles(),
                                  {record.full_traces.begin(), record.full_traces.end()},
-                                 {record.discards.begin(), record.discards.end()}, 0, 0,   // (keys, variants: below)
+                                 {record.discards.begin(), record.discards.end()},
+                                 record.fanout_tasks, record.fanout_inline, 0, 0,   // (keys, variants: below)
                                  phase_means(record), mean(record.replay_bodies, record.phase_count),
                                  mean(record.replay_ops, record.phase_count),
                                  mean(record.replay_skipped, record.phase_count),
@@ -732,6 +748,10 @@ std::vector<StageResourcePlan> plans_of(const std::vector<PlanDraft>& drafts, bo
     return plans;
 }
 
+// Where this thread's full traces leave their plans as traced (before any finish), when someone wants them:
+// plan_each's pool threads under plan_trace_dir, for the asking thread's comparison.
+thread_local std::vector<std::vector<StageResourcePlan>>* trace_capture = nullptr;
+
 // A full trace inside a PlanTrace (the template tier's), compiled into a variant when it can be.
 Traced template_trace(const PlanRequest& request) {
     Traced out;
@@ -746,6 +766,7 @@ Traced template_trace(const PlanRequest& request) {
         for (const auto& a : trace.allocations()) out.nonzero += a.asked > 0 ? 1 : 0;
         out.nonzero += trace.skipped_nonzero();   // (the settled passes fb::plan_repeat skipped)
         out.plans = plans_of(drafts, request.per_stage);
+        if (trace_capture) trace_capture->push_back(out.plans);
         try {
             out.variant = PlanVariant::compile(trace, std::move(drafts));
             // C2: an input's declared sizes the template never reads (its own storage aside) mean the trace
@@ -778,7 +799,9 @@ Traced template_trace(const PlanRequest& request) {
 std::vector<StageResourcePlan> exact_trace(const PlanRequest& request) {
     std::vector<Dim> symbols;
     for (const auto b : request.bindings) symbols.emplace_back(b);
-    return plans_of(request.trace(symbols), request.per_stage);
+    auto plans = plans_of(request.trace(symbols), request.per_stage);
+    if (trace_capture) trace_capture->push_back(plans);
+    return plans;
 }
 
 // The entry's state, kept on disk (written in the background). Called with the entry locked.
@@ -1508,6 +1531,200 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     if (used && request.memoize) cache.remember(answer_key, Memo{generation, *answer, answer_nonzero, false});
     log(used ? "template" : "memo");
     return finished(request, std::move(*answer), AnswerKind{generation, answer_traced});   // (false for a variant's)
+}
+
+// ---- plan_each: several requests at once ------------------------------------------------------------------
+
+PlanTaskGroup::PlanTaskGroup(std::vector<std::function<void(bool)>> tasks) : tasks_(std::move(tasks)) {}
+void PlanTaskGroup::work(bool pooled) {
+    for (;;) {
+        const auto index = next_.fetch_add(1, std::memory_order_relaxed);
+        if (index >= tasks_.size()) return;
+        tasks_[index](pooled);
+        std::lock_guard lock(mu_);
+        if (++done_ == tasks_.size()) ended_.notify_all();
+    }
+}
+void PlanTaskGroup::wait() {
+    std::unique_lock lock(mu_);
+    ended_.wait(lock, [&] { return done_ == tasks_.size(); });
+}
+
+namespace {
+std::mutex fanout_mu;
+std::shared_ptr<const PlanFanout> fanout;   // under fanout_mu
+
+// What a plan_stage call reads of the thread that asked for it, taken there and given to the pool thread
+// that answers it. Both are plan workers, so a pool thread differs from the asker only by the scopes the
+// asker opened between SchedulerDriver::plan_worker and plan_each; every thread_local of the engine
+// (grep thread_local, 2026-12-18) is one of:
+//
+//  CARRIED (set by the asker around its planner, read under plan_stage):
+//   LibTorch's own (grad and inference mode, dispatch keys, the operator observers): at::ThreadLocalState.
+//     The asker's PlanStructureScope observer is among them, so the pool thread's scope adds none
+//     (PlanStructureScope::Carried).
+//   stage_resource_plan.cpp plan_worker                   PlanWorkerScope (a due check may be made here)
+//   stage_resource_plan.cpp deferred_checks               DeferredPlanChecks::Carried: the asker's, locked
+//   plan_access.cpp current_arrival                       PlanInputArrival::Carried: the asker's stage boundary
+//   train_stages.cpp replaying_ahead                      set_ahead_plan_replay
+//   vmm_space.cpp DeviceClaim::active_, the CUDA context  its own claim, attach and guard on the request's card
+//
+//  ITS OWN, MERGED AFTER (the asker's would be written by several threads):
+//   stage_resource_plan.cpp plan_book_recording           a book a request, into the asker's in request order
+//   lora.cpp active_plan_structure                        a scope a request, its records adopted in request order
+//
+//  NEVER HERE: plan_no_trace and plan_book_reading (placement reads in order on its own thread).
+//
+//  SET AND READ INSIDE ONE plan_stage CALL, or inside the request's own trace (nothing to carry):
+//   plan_cache.cpp trace_capture; plan_trace.cpp active_trace, recording_state, stashed_shapes,
+//   stashed_dims, known, asking_rule, asking_precondition; plan_dim.cpp active_context; plan_template.cpp
+//   values_buffer; plan_access.cpp forward_sums, repeat_counts; plan_operator.cpp once_work_depth and
+//   preparation_ms (read only as a difference inside one call); meta_operator_plan.cpp active; lora.cpp
+//   active_meta_trace, resident_bake_planning, t_plan_mirrors, t_plan_mirror_cast, t_read_factors (opened by
+//   the bake planners inside a trace); stage_resource_plan.cpp `known`; shape_module_construction.hpp;
+//   host_tensor_allocation.cpp and image_io.cpp (a query's own scope); train_stages.cpp micro_batch_size and
+//   train_autograd.cpp, train_adapter.hpp, train_dataset.cpp (training plans are not asked through
+//   plan_each); moss_dit.cpp g_adapters and g_rope, regional.cpp, h3_veda.cpp, h3_vdn.cpp,
+//   h3_attn_profile.cpp, sdxl_host_blocks.cpp, reduction_plan.cu (a forward's own scopes, opened by the
+//   model code a trace runs); kernel_tuning.cpp, sdxl_fp8_gemm.cu, gemma4_engine.cpp, s3_dit.cpp (caches a
+//   thread keeps for itself).
+//
+//  NOT ON THE PLAN PATH (execution, loading and allocation state; planning allocates on Meta only):
+//   stage.cpp t_*, gpu.cpp t_stage_ctx, stage_resource_plan.cpp current_plan (the running stage's),
+//   stage_output_fingerprint.cpp, progress.cpp, residency.cpp, model_cache.cpp, model_base.hpp,
+//   model_loader_gate.hpp, fbcache.cpp, cuda_allocator.cpp, cuda_arena.cpp, vmm_space.cpp t_execution,
+//   t_in_reclaim, t_last_refusal and capture_sensitive_depth, lora.cpp t_bake_mirrors, g_tl_bake,
+//   t_bake_device, t_bake_mirror and bounce, fp8_quant, no_init_layers.hpp, main.cpp.
+//
+// A request whose planner opens another scope around plan_each must add it here; the comparison under
+// plan_trace_dir (plan_each) is what shows one that was missed.
+struct PlanThreadContext {
+    at::ThreadLocalState torch{};
+    bool ahead = ahead_plan_replay();
+    const fb::PlanInputArrival* arrival = fb::PlanInputArrival::current();
+    DeferredPlanChecks* checks = DeferredPlanChecks::current();
+    bool structure = PlanStructureScope::current() != nullptr;
+    bool tracing = PlanStructureScope::tracing();
+    bool recording = PlanBookRecording::current() != nullptr;
+};
+
+struct FanoutAnswer {
+    std::vector<StageResourcePlan> plans;
+    std::exception_ptr error;
+    bool pooled = false;
+    PlanBook book;                                           // (a pool thread's: what it was answered)
+    std::vector<PlanStructureRecord> structure;              // (a pool thread's traces)
+    std::vector<std::vector<StageResourcePlan>> traced;      // (a pool thread's full traces, under plan_trace_dir)
+};
+
+// One request answered on a pool thread, as the asker would have answered it.
+void answer_pooled(const PlanRequest& request, const PlanThreadContext& context, FanoutAnswer& out) {
+    const at::ThreadLocalStateGuard torch_state(context.torch);
+    const PlanWorkerScope worker;
+    struct Ahead {
+        explicit Ahead(bool ahead) { set_ahead_plan_replay(ahead); }
+        ~Ahead() { set_ahead_plan_replay(false); }   // (a plan worker between tasks: never ahead)
+    } const ahead(context.ahead);
+    const int cuda = request.key.cuda_index();
+    auto* arena = fb::FbCudaAllocator::instance().arena(cuda);
+    TORCH_CHECK(arena, "plan: a request planned on a pool thread requires a managed physical device");
+    auto device_claim = arena->device_claim();
+    TORCH_CHECK(device_claim, "plan: the request's device is unavailable");
+    TORCH_CHECK(attach_cuda_thread(cuda), "plan: could not query the pool thread's CUDA context");
+    const c10::cuda::CUDAGuard device(static_cast<c10::DeviceIndex>(cuda));
+    C10_CUDA_CHECK(cudaSetDevice(cuda));
+    const fb::PlanInputArrival::Carried arrival(context.arrival);
+    const DeferredPlanChecks::Carried checks(context.checks);
+    std::optional<PlanStructureScope> structure;
+    if (context.structure) structure.emplace(PlanStructureScope::Carried{});
+    std::optional<PlanBookRecording> recording;
+    if (context.recording) recording.emplace(out.book);
+    struct Capture {
+        explicit Capture(std::vector<std::vector<StageResourcePlan>>* into) { trace_capture = into; }
+        ~Capture() { trace_capture = nullptr; }
+    } const capture(context.tracing ? &out.traced : nullptr);
+    struct Records {   // (kept however the request ends: a trace that threw is still in the build's line)
+        std::optional<PlanStructureScope>& scope;
+        FanoutAnswer& out;
+        ~Records() { if (scope) out.structure = scope->release(); }
+    } const records{structure, out};
+    out.plans = plan_stage(request);
+}
+}  // namespace
+
+void install_plan_fanout(PlanFanout installed) {
+    auto next = installed.submit ? std::make_shared<const PlanFanout>(std::move(installed)) : nullptr;
+    std::lock_guard lock(fanout_mu);
+    fanout = std::move(next);
+}
+
+std::vector<std::vector<StageResourcePlan>> plan_each(const std::vector<PlanRequest>& requests) {
+    std::vector<std::vector<StageResourcePlan>> plans(requests.size());
+    // (placement only reads, in order on its own thread; a thread that is no plan worker has no pool)
+    const bool worker = PlanWorkerScope::active() && !PlanNoTraceScope::active();
+    std::shared_ptr<const PlanFanout> pool;
+    if (worker && requests.size() > 1) {
+        std::lock_guard lock(fanout_mu);
+        pool = fanout;
+    }
+    if (!pool) {
+        for (std::size_t index = 0; index < requests.size(); ++index) {
+            plans[index] = plan_stage(requests[index]);
+            if (worker) Cache::instance().count_fanout(requests[index], false);
+        }
+        return plans;
+    }
+    const PlanThreadContext context;
+    std::vector<FanoutAnswer> answers(requests.size());
+    std::vector<std::function<void(bool)>> tasks;
+    tasks.reserve(requests.size());
+    for (std::size_t index = 0; index < requests.size(); ++index)
+        tasks.emplace_back([&requests, &context, &answers, index](bool pooled) {
+            auto& out = answers[index];
+            out.pooled = pooled;
+            try {
+                if (pooled) answer_pooled(requests[index], context, out);
+                else out.plans = plan_stage(requests[index]);
+            } catch (...) {
+                out.error = std::current_exception();
+            }
+            Cache::instance().count_fanout(requests[index], pooled);
+        });
+    const auto group = std::make_shared<PlanTaskGroup>(std::move(tasks));
+    pool->submit(group, requests.size() - 1);
+    group->work(false);
+    group->wait();   // (every task has ended: nothing of this frame is read by another thread past here)
+    auto* const book = PlanBookRecording::current();
+    auto* const structure = PlanStructureScope::current();
+    for (std::size_t index = 0; index < requests.size(); ++index) {
+        auto& out = answers[index];
+        if (!out.pooled) continue;
+        if (book)
+            for (auto& [key, answer] : out.book.answers) book->answers.insert_or_assign(key, std::move(answer));
+        // (under plan_trace_dir the traces below are this build's records, and its file's)
+        if (structure && !context.tracing) structure->adopt(std::move(out.structure));
+        for (const auto& traced : out.traced) {
+            // The same request traced again here, where every scope of the asker is live by construction.
+            std::string differs;
+            try {
+                const auto inline_plans = exact_trace(requests[index]);
+                constexpr PlanComparison kFanned{"pool thread", "asking thread", 0};
+                constexpr PlanComparison kInline{"asking thread", "pool thread", 0};
+                differs = compare_plans(traced, inline_plans, 0, 0, kFanned);
+                if (differs.empty()) differs = compare_plans(inline_plans, traced, 0, 0, kInline);
+            } catch (const std::exception& error) {
+                differs = std::string("the asking thread's trace threw: ") + error.what();
+            }
+            if (!differs.empty())
+                spdlog::error("[plan] fanout differs: family={} op={} cuda={} {}: {}", requests[index].key.family(),
+                              requests[index].key.op(), requests[index].key.cuda_index(), requests[index].detail,
+                              differs);
+        }
+    }
+    for (auto& out : answers)
+        if (out.error) std::rethrow_exception(out.error);
+    for (std::size_t index = 0; index < requests.size(); ++index) plans[index] = std::move(answers[index].plans);
+    return plans;
 }
 
 }  // namespace foxburrow::plan

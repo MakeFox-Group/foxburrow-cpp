@@ -643,12 +643,32 @@ Each is answered with a recommendation where there is one; none holds any work t
   training claims today, and the testsets) takes the compiled 120 s premium / 300 s free on glucose as on
   every other burrow, instead of 12 s / 180 s. To prove after the restart: `/api/v1/config` or the boot log
   shows the compiled figures.
-- Other tuning overrides in the file, NOT removed (each is a recorded decision or a machine fact; listed for
-  the owner): `overprovision_slots = 0`, `[defaults] overprovision_resident = 0`, `hires_cache_interval = 1`,
-  `job_stall_deadline_seconds = 300`, `video_mode_dwell_ms = 1500`, `video_oom_reclaim_ms = 2000`,
-  `fb_arena_reserve_mib = 256`, `[moss] fbcache*` (threshold 0.035, warmup 6), `[ltx] sched_*` and `eta`,
-  `[type-sdxl-loras] evict_priority = 0.10`, `[type-sdxl-vae] evict_priority = 2.00`, `[anima] fp8 = false`,
-  `[training] *`, and the diagnostics `pool_trace`, `thermal_trace`.
+- DONE in the file 12-18 (owner: "Glucose should mostly match Sucrose for overprovisioning slots. The model
+  behavior settings that match the defaults should be removed"): `[defaults] overprovision_resident = 0`
+  removed (sucrose sets none, so both take the compiled 2; `overprovision_slots = 0` stays, sucrose and
+  maltose have the same); removed because equal to the compiled default: `cache_interval`,
+  `cache_branch_id`, `hires_cache_interval`, `job_stall_deadline_seconds`, `[moss] fbcache_taylor_order`,
+  `[ltx] sage`, `[ltx] sched_stretch`, and `[training] segment_steps`, `segment_target_seconds`,
+  `max_images`, `dataset_max_mib`, `cuda_graph`, `cuda_graph_shapes`. All read at glucose's next start.
+- 6.15 OPEN (owner 12-18: eviction weights "should be using the defaults as should all burrows; the defaults
+  should be tuned to the best possible values in the code"): glucose alone sets `[type-sdxl-loras]
+  evict_priority = 0.10` and `[type-sdxl-vae] evict_priority = 2.00`; every type's compiled default is 1.0
+  (`TypePolicy`, config.hpp:173), and a separate `sdxl_baked_evict_priority = 0.10` exists. Steps: research
+  what each type's weight should be (which types are still separate residents now that LoRAs are baked;
+  reload cost against bytes freed per type, from the logs); put the tuned figures in the code as the
+  defaults for every type; remove glucose's two lines in the same change (removing them first would make
+  the shared SDXL VAE the first thing evicted again); check no other burrow sets any. Same rule for the
+  settings glucose and sucrose both override away from the default with one value (`overprovision_slots = 0`,
+  `urgency_*` on sucrose and maltose): the code's default should be the value every burrow runs.
+- Still in glucose's file and differing from the defaults (machine facts or recorded decisions):
+  `overprovision_slots = 0`, `video_mode_dwell_ms = 1500`, `video_oom_reclaim_ms = 2000`,
+  `fb_arena_reserve_mib = 256`, `[moss] fbcache` (on, threshold 0.035, warmup 6, max skips 1), `[ltx] eta`
+  and `sched_*`, `[anima] fp8 = false`, `vae_tile_batch = 2`.
+- Trace settings: `[defaults] thermal_trace` (a CSV of each card's temperature and power, written
+  continuously: logs/gpu_thermal.csv, 4.5 MB) and `[training] pool_trace = true`, `pool_trace_mib = 600`
+  (marked TEMPORARY 2026-10-13 in the file: logs the call stack of every memory pool growth of 600 MiB or
+  more). Sucrose still has `urgency_premium_budget_ms = 12000` and `urgency_free_budget_ms = 180000`, maltose
+  `urgency_free_budget_ms = 180000`: prod burrows, not touched (owner's to order).
 
 ## Bot work of 12-18 not under a numbered item
 

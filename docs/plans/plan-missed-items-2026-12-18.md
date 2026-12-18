@@ -864,8 +864,18 @@ Bot, embedding removal (2762d583), with Tier 5.4:
       though it had run before the restart. NOT the store: the two runs are two keys (`input.0.contiguous`
       1 against a permuted layout, key_layout): RRDB's output reaches the encode contiguous or as a
       permuted view, by which alternative ran. Noted for 2.6 (whether the encode should take one layout).
-    - T5 (corruption) and 1.1 T1 / convrot_check (both need the cards, so glucose is stopped a minute):
-      RUNNING 15:1x. T6, T7 OWED.
+    - **2.3 T5 PASSED for a key file, NOT REACHED for a body (15:12):** one byte flipped in a key file and one
+      in another key's body, burrow stopped. Boot: `[plan-store] ...57c01299....key ignored (checksum):
+      removed; its key is traced again when next asked`, then "removed 1 variant body no key names"; the 5
+      jobs after it ok. The flipped body (`v/ec73eb79...`, of key `bb2d1b95...`, the 5080's permuted-input
+      hires encode) is read only when its key is asked, and no job asked it: its file stands. TO READ: the
+      body's warning when prod traffic asks that key (grep `[plan-store]` warnings). T6, T7 OWED.
+    - **convrot_check PASSED 15:09** (glucose stopped: the tools need a card's memory, the daemon holds it).
+    - **1.1 T1 NOT YET RUN: `video_encoder_check` is stale in two more ways** (it had not linked since
+      12-07): its 256 MiB arena left the new execution claims no budget (now 1024, f6e8dca2), and it never
+      made the staging rings the encode's frames cross ("pinned_staging: device has no boot-allocated
+      staging buffers"; added). It also HANGS after a failure until killed (both runs ended by timeout,
+      3.5 minutes of glucose down the second time): to find and fix before it is run again.
   - **Fix-audit round 2, 12-18** (Sonnet on 7ea78a70 / c6d54cc6: no compile error; 2 MEDIUM, 5 LOW, 1 NIT;
     all FIXED in a43b94e3, re-audit running beside the build). The dropped-base test now drops the base; a
     live base is compared with LibTorch's flags again; chains are cut when settled for good and freed link

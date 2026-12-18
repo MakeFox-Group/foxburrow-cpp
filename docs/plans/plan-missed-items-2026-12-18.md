@@ -373,7 +373,21 @@ Work is engine-first within a tier so one build and one test round cover as much
 - 5.2 DONE 12-18 (bot e911f85c; audited clean; the file is re-read when it changes, live on the test bot;
   prod gets it with its next update): Prompt Assist: the LoRA count and total-weight instructions removed.
 - 5.3 Wait estimates removed; the queue messages' wording unchanged.
-- 5.4 One default negative for both bots, modern names (its four steps above).
+- 5.4 DONE 12-18: one default negative on both databases:
+  `lazyloli, boring_e621_fluffyrock_v4, deformityv6, easynegative, bad-hands-5, bad anatomy, bad quality,
+  low quality, signature, watermark, patreon, username, (human)`.
+  The four added words are the ALIAS names, on purpose: an alias is the one mechanism that picks the modern
+  embedding per SDXL family (EasyNegative -> lazyneg on Illustrious/NoobAI, zPDXL3 on Pony, negativeXL_D on
+  other SDXL; bad-hands-5 -> lazyhand / NEGATIVE_HANDS; deformityv6 -> Stable_Yogis_Anatomy_Negatives_V1-neg
+  / deep_negative_pony / DeepNegative_xl_v1; boring_e621_fluffyrock_v4 -> boring_sdxl_v1). A modern name
+  written directly means that one family's file on every SDXL model (`FoxEmbeddings.Resolve`: an
+  embedding's own name wins wherever its type matches), and a modern name cannot be aliased.
+  Checked: all ten target files are on glucose, sucrose and maltose (carbohydrate serves no SDXL). Proven on
+  the test bot (job 990011682, xavier_v10: embedding_stats shows lazyhand, lazyneg, lazyloli,
+  Stable_Yogis_Anatomy_Negatives_V1-neg, boring_sdxl_v1; job 990011683, mossImage_sft: none). Prod's
+  setting is written; the prod bot reads settings at start or on the admin reload command.
+  With it (bot 6b444981, awaiting its audit): the embedding-removal defects C1-C4 fixed; a type with no
+  embedding at all removes every catalogued name by rule.
 - 5.5 A claim reply after the bot gave up: cancelled on the burrow by attempt, only if proven safe for the
   good copy; otherwise left, with the reason recorded (list F.45a).
 - 5.6 NuGet packages updated where safe.
@@ -394,7 +408,10 @@ Bot:
 - 6.10 Duplication: MESSAGE_ID_INVALID handling (four places), the flagged-image rule (four places), the
   eight stand-in `TL.Message` objects (F.46).
 - 6.11 CivitAI base model carried as a name; alias match on raw Base, "SDXL 1.0" links (F.47).
-- 6.12 The broad catch at `FoxGenerate.cs:1723`; the boot sweep's two clocks; the collation in two SQL
+- 6.12 (the broad catch: WRITTEN 12-18, bot 980f95b3, a typed FoxJobNotChargeableException. CLOSED as not
+  defects, checked 12-18: the boot sweep's clocks are one clock, FoxClock, and `date_added` is datetime(3);
+  the uca1400 collation is on `embedding_stats` alone, which has no text column, on MariaDB 12.3 both
+  sides; type names match ignoring case as the table's own collation does.) The broad catch at `FoxGenerate.cs:1723`; the boot sweep's two clocks; the collation in two SQL
   files; type names matched ignoring case (F.48).
 - 6.13 The LoRA trainer page's hard-coded families (A.3).
 - 6.14 A sync PR to MakeFox-Group/makefoxbot when a batch of bot work is finished (A.6; outward-facing: on
@@ -520,6 +537,8 @@ Engine, encode overlap (488839a9), with Tier 1.1:
 - A6 LOW: a deferred plan check that finds a mismatch corrects the book only for later stages
   (`scheduler_driver.cpp:1771-1800`). A7 NIT: `declare_after(vector)` with an aliased argument.
 Bot, LoRA handling (c44ee15c, 0ad1e368, 2da59648, bcecf365):
+- (B1, B3, B4 WRITTEN 12-18, bot 6efd6840 and 5cecf021, built on the test bot, audit running; B5 not a
+  defect: the file's checks are each a bare block.)
 - B1 MEDIUM: a LoRA tag in the user's or a style's NEGATIVE prompt is lost when Prompt Assist rewrites the
   negative (`FoxGenerate.cs:418-423`, `PromptAssist/Image.cs:143`): the bot strips a LoRA. The negative
   goes through the same merge as the positive.

@@ -650,16 +650,19 @@ Each is answered with a recommendation where there is one; none holds any work t
   `cache_branch_id`, `hires_cache_interval`, `job_stall_deadline_seconds`, `[moss] fbcache_taylor_order`,
   `[ltx] sage`, `[ltx] sched_stretch`, and `[training] segment_steps`, `segment_target_seconds`,
   `max_images`, `dataset_max_mib`, `cuda_graph`, `cuda_graph_shapes`. All read at glucose's next start.
-- 6.15 OPEN (owner 12-18: eviction weights "should be using the defaults as should all burrows; the defaults
-  should be tuned to the best possible values in the code"): glucose alone sets `[type-sdxl-loras]
-  evict_priority = 0.10` and `[type-sdxl-vae] evict_priority = 2.00`; every type's compiled default is 1.0
-  (`TypePolicy`, config.hpp:173), and a separate `sdxl_baked_evict_priority = 0.10` exists. Steps: research
-  what each type's weight should be (which types are still separate residents now that LoRAs are baked;
-  reload cost against bytes freed per type, from the logs); put the tuned figures in the code as the
-  defaults for every type; remove glucose's two lines in the same change (removing them first would make
-  the shared SDXL VAE the first thing evicted again); check no other burrow sets any. Same rule for the
-  settings glucose and sucrose both override away from the default with one value (`overprovision_slots = 0`,
-  `urgency_*` on sucrose and maltose): the code's default should be the value every burrow runs.
+- 6.15 WRITTEN 12-18 (engine, the commit after 9f4d187b's docs: "Eviction weights: the tuned defaults live
+  in the code"; not built; audit running): eviction weights. Research: a bake and a LoRA master already
+  took 0.10 by default through a second lookup in the dispatcher (so glucose's `[type-sdxl-loras] = 0.10`
+  changed nothing); the standalone VAE's 2.00 was glucose's alone, with the reasoning in model_type.hpp and
+  the example INI; no other burrow sets a type section. Now one function, `ModelCache::policy_for`: a
+  section if present, else bake/LoRA = `sdxl_baked_evict_priority` (0.10), standalone VAE = 2.0, the rest
+  1.0 (owner 12-18: "these sound like reasonable defaults that should be written into the code"); the
+  dispatcher's duplicate lookup and its copy of the type map removed; glucose's two sections removed from
+  its INI. To prove after the build: glucose's boot with no [type-*] section, and an eviction pass in the
+  log that takes a bake before a clean checkpoint and leaves the VAE.
+- Glucose's `urgency_premium_budget_ms = 12000` / `urgency_free_budget_ms = 180000` RESTORED 12-18 (owner:
+  "If those values for the budgets were in the prod burrows, they should remain in glucose"; sucrose has
+  both). The earlier "DONE: removed" entry above is undone.
 - Still in glucose's file and differing from the defaults (machine facts or recorded decisions):
   `overprovision_slots = 0`, `video_mode_dwell_ms = 1500`, `video_oom_reclaim_ms = 2000`,
   `fb_arena_reserve_mib = 256`, `[moss] fbcache` (on, threshold 0.035, warmup 6, max skips 1), `[ltx] eta`

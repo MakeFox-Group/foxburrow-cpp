@@ -44,6 +44,7 @@ struct CacheKeyHash {
 
 struct Kind {
     UsePreparer preparer;
+    std::uint64_t generation = 0;   // (counts preparer replacements: a preparation made by a replaced one is not kept)
     UseContext context;
     LruMap<CacheKey, std::shared_ptr<const PreparedUse>, CacheKeyHash> prepared{kEntriesPerKind};
 };
@@ -71,6 +72,7 @@ UsePreparer replace_operator_preparer(const std::string& kind, UsePreparer prepa
     if (it == registry().end() || !it->second) throw std::logic_error("plan: operator kind " + kind + " not registered");
     auto& slot = *it->second;
     std::swap(slot.preparer, preparer);
+    ++slot.generation;
     slot.prepared = decltype(slot.prepared){kEntriesPerKind};   // (no answer of the other preparer serves)
     return preparer;
 }
@@ -89,6 +91,7 @@ std::shared_ptr<const PreparedUse> prepare_use(const std::string& kind, int cuda
                                                std::span<const std::int64_t> flags) {
     CacheKey key{cuda_index, 0, {geometry.begin(), geometry.end()}, {flags.begin(), flags.end()}};
     UsePreparer preparer;
+    std::uint64_t generation = 0;
     {
         std::lock_guard lock(registry_mutex);
         const auto it = registry().find(kind);
@@ -97,6 +100,7 @@ std::shared_ptr<const PreparedUse> prepare_use(const std::string& kind, int cuda
         if (k.context) key.context = k.context();
         if (const auto* hit = k.prepared.find(key)) return *hit;
         preparer = k.preparer;
+        generation = k.generation;
     }
     // (prepared outside the lock: preparing a convolution queries cuDNN; two threads preparing one geometry
     // at once both prepare, and the operators' own caches share the result. The preparation's own Meta
@@ -118,6 +122,7 @@ std::shared_ptr<const PreparedUse> prepare_use(const std::string& kind, int cuda
     }
     std::lock_guard lock(registry_mutex);
     auto& k = *registry().at(kind);
+    if (k.generation != generation) return prepared;   // (its preparer was replaced meanwhile: served, not kept)
     if (const auto* hit = k.prepared.find(key)) return *hit;
     return k.prepared.put(key, std::move(prepared));
 }

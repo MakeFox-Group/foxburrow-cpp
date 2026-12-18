@@ -778,15 +778,27 @@ void check_safety() {
                 previous = plan::replace_operator_preparer("convolution", [](int, std::span<const std::int64_t> g,
                                                                              std::span<const std::int64_t> f) {
                     // geometry [rank, input sizes, strides, offset, weight sizes, strides, offset]; flags
-                    // [transposed, groups, ..., stride, padding, dilation, output padding] (one per spatial axis)
-                    const auto rank = static_cast<std::size_t>(g[0]), dims = rank - 2;
+                    // [transposed, groups, ..., stride, padding, dilation, output padding] (one per spatial axis).
+                    // Checked as prepare_convolution_use checks them; a forward convolution only (a transposed
+                    // one's output is not this formula: refused, not answered wrong).
+                    if (g.empty()) throw std::invalid_argument("stand-in convolution: empty geometry");
+                    const auto rank = static_cast<std::size_t>(g[0]);
+                    if (rank < 3 || rank > 5 || g.size() != 1 + 4 * rank + 2 || f.size() != 6 + 4 * (rank - 2))
+                        throw std::invalid_argument("stand-in convolution: malformed geometry");
+                    if (f[0] != 0) throw std::invalid_argument("stand-in convolution: transposed is not modelled");
+                    const auto dims = rank - 2;
                     const auto groups = f[1];
                     double output = static_cast<double>(g[1]) * static_cast<double>(g[2 + 2 * rank]), kernel = 1;
                     for (std::size_t d = 0; d < dims; ++d) {
                         const auto in = g[3 + d], k = g[4 + 2 * rank + d];
                         const auto stride = f[6 + d], pad = f[6 + dims + d], dilation = f[6 + 2 * dims + d];
                         const auto side = (in + 2 * pad - dilation * (k - 1) - 1) / stride + 1;
-                        if (side <= 0) throw std::invalid_argument("stand-in convolution: empty output");
+                        // (a kernel larger than the padded input: what a constant weight from a larger traced size
+                        //  makes, so named)
+                        if (side <= 0)
+                            throw std::invalid_argument("stand-in convolution: a " + std::to_string(k) +
+                                                        "-tap kernel over " + std::to_string(in) +
+                                                        " (its weight taken as a constant?)");
                         output *= static_cast<double>(side);
                         kernel *= static_cast<double>(k);
                     }
@@ -796,7 +808,14 @@ void check_safety() {
                     return use;
                 });
             }
-            ~StandIn() { plan::replace_operator_preparer("convolution", std::move(previous)); }
+            ~StandIn() {
+                try {
+                    plan::replace_operator_preparer("convolution", std::move(previous));
+                } catch (const std::exception& e) {   // (unreachable: the constructor's swap found the kind)
+                    std::fprintf(stderr, "safety: the convolution preparer was not restored: %s\n", e.what());
+                    std::abort();
+                }
+            }
         } stand_in;
         struct Traced { std::shared_ptr<plan::PlanVariant> variant; std::vector<foxburrow::StageResourcePlan> plans;
                         std::size_t nonzero = 0; };

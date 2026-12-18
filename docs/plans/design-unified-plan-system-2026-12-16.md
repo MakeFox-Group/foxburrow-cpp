@@ -377,7 +377,8 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   gains case (e), a convolution with a 2n + 1-tap weight made by fb::arange and fb::view, traced at 8 and at
   20, each template's answer at the other size checked by R4 against a fresh trace and its compute against
   the convolution's own, 2 x n x 8 x (2n + 1) (pre-fix, the template at 8 asked 20 convolves 60 rows with 17
-  taps: 44 rows, refused). AUDIT 93 (12-18, Sonnet; ea3d6451): (HIGH) as first written the case could never
+  taps: 44 rows, answered and flagged by both checks; at 20 asked 8, 41 taps over 24 rows: no output, an error
+  naming the constant weight). AUDIT 93 (12-18, Sonnet; ea3d6451): (HIGH) as first written the case could never
   run: real cuDNN preparation needs the daemon's carved arena (prepare_convolution throws without it), which a
   host tool beside the service must not carve; it would also have opened a CUDA context on card 0 beside
   foxburrowd. Fixed: plan_operator gains replace_operator_preparer (a registered kind's preparer swapped,
@@ -386,6 +387,14 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   restored when the case ends. No card is touched; the tool stays host-only. The analytic compute check names
   a constant weight as the cause, apart from other failures. (plan_eval_bench registers its stand-ins for
   kinds it never installs, so it needs no swap.)
+  AUDIT 94 (12-18, Sonnet; 2486a281): no finding above LOW; geometry and flag indices, the compute formula,
+  the analytic value and the pre-fix failure checked. Fixed: (LOW) a preparation in flight across a swap could
+  put the replaced preparer's answer into the fresh cache: each kind counts its replacements, and a
+  preparation made under an earlier count is served to its caller but not kept; (LOW) the stand-in checks the
+  geometry and flag sizes as prepare_convolution_use does, and refuses a transposed convolution (another output
+  formula) rather than answering it wrong; (NIT) the restore cannot throw out of the destructor; (NIT) the
+  other direction's pre-fix failure (a kernel larger than its input) names the constant weight; the design's
+  "refused" wording corrected.
   (LOW, no change) the store's kFormat is not bumped: a variant from before the fix is never served, because
   the store is keyed by the build hash (the binary's path, size, mtime and inode, and the CUDA and cuDNN
   versions) and drops other builds' directories at start. (NIT, kept) a small Layout copy per use.

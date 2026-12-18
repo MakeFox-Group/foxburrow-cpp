@@ -347,7 +347,18 @@ Work is engine-first within a tier so one build and one test round cover as much
   bytes by aten::empty_strided against 50135040 by aten::empty ... 39436 allocations against 39440",
   variant 2/2, reason "R3: a loop count class: loop count class 7 of loop 1"). The key is served by exact
   traces since; the job ran. Goes with this item.
-- 2.2c OPEN, A FIX IS OWED (owner 12-18: "if you know about a defect, fixing it MUST be part of the todo
+- 2.2a, 2.2b CLOSED 12-18 by the design's reading (to be re-read by me before it is called DONE): (a) fixed
+  by 8d38d78b / 0ea8fabb, periodic checks at 1024x680 tile=0 passed on both cards 07:03:24; (b) fixed by A1,
+  template+verify and template+check passed since 06:50, no "no output's storage" line.
+- 2.2c ROOT CAUSE FOUND 12-18 (DESIGN 2.2 below): `Tensor::contiguous()` aliases or copies before any
+  operator is dispatched, so the trace holds no guard; the RRDB crop aliases only when the tile divides both
+  sides. Fix designed: rule S9 (`plan::layout_facts`, layout flags guarded at first use and checked against
+  LibTorch's on every trace), the RRDB tiling made uniform (tiles written into the output canvas, no crop),
+  and a second defect it found, R3 never checking that a tile divides a side (plan store format 8).
+  Confirming run T0 owed BEFORE the code: two MOSS enhance jobs, RealESRGAN_x2plus, 768x1024 then 800x1056;
+  confirmed if the second discards naming aten::empty_strided (48·H·W) against aten::empty (24·H·W), 3
+  allocations apart.
+- 2.2c (the steps as first written) (owner 12-18: "if you know about a defect, fixing it MUST be part of the todo
   plan"): the upscale rrdb template discard above. Steps: (1) root cause from the design agent's file
   (`design-discards-2026-12-18.md`, rolled in here when it lands); (2) the fix written, for the whole class
   of defect it belongs to, with every other operator or family exposed to it converted; (3) audit; (4) one
@@ -604,9 +615,10 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 - 2.3 (with 2.5's stored-variant defect): DESIGNED 12-18, rolled in below ("DESIGN 2.3 with 2.5's stored-variant defect: every plan kept on disk, the store's own defects").
 - 2.4: running, `design-cold-plan-cost-2026-12-18.md`.
 - 3.1-3.4: DESIGNED 12-18, rolled in below ("DESIGN 3.1-3.4: readiness (one ready path, one advertised list, no waits, one availability function, test/prod isolation)").
-- 2.2 (with the 12-18 upscale discard): running, `design-discards-2026-12-18.md`.
+- 2.2 (with the 12-18 upscale discard): DESIGNED 12-18, rolled in below ("DESIGN 2.2: the template discards (a and b already fixed; c: layout facts rule S9, uniform RRDB tiling, R3 divisibility)").
 - 5.5: running, `design-late-claim-reply-2026-12-18.md`.
-- Queued, in order: 5.6; 8.4; 9.1; 9.2. (5.3 needed no design: owner 12-18.)
+- 5.6: running, `design-nuget-2026-12-18.md`.
+- Queued, in order: 8.4; 9.1; 9.2. (5.3 needed no design: owner 12-18.)
 
 ### No work (decided)
 - MOSS sampler menu (F.41); the Animate button on small pictures (F.43); repeat "Yes" on an old Animate
@@ -3728,3 +3740,445 @@ bot); bot tests on the test bot. Each proves one point.
      try a different /model."), because it reads right both for a model that never existed (Tier 8's
      chatbot case) and for one no burrow has ready.
    - `Generate.ModelDisabled` ("no longer available") stays for a model an admin switched off.
+
+## DESIGN 2.2: the template discards (a and b already fixed; c: layout facts rule S9, uniform RRDB tiling, R3 divisibility)
+
+### Design 2.2: the plan-template discards with no root cause (2026-12-18)
+
+This design includes searching every bit of code for duplication and correcting it.
+
+#### Summary
+
+- (a) SDXL VAE decode tile=0 1024x680 (R4) and (b) H3 VAE decode R2 "7 MiB aten::bmm" are already fixed
+  (8d38d78b, and A1's Meta linear bias path); the current build 1ef234eb confirms both with live checks.
+  Nothing to build for them.
+- (c) the 08:21:52 upscale discard has a proven root cause. LibTorch's `Tensor::contiguous()` decides
+  "alias or copy" in inline header code BEFORE any operator is dispatched. When the tensor is already
+  contiguous, no `aten::contiguous` runs, so no rule runs and no guard is recorded. The RRDB crop is a
+  full-extent view exactly when the tile divides both sides. So the variant traced at 1536x1024 (no copy in 6
+  alternatives) was taken at 1632x1280, where 4 of those alternatives copy.
+- This is a class: any decision LibTorch makes from a tensor's cached layout flags (contiguity,
+  channels-last, non-overlapping-and-dense, stride order), whether in model code, in header code or inside a
+  kernel, is invisible to the trace unless a rule ports it. The fix is one new rule, S9: a tensor whose flags
+  could differ at another binding has its flags derived symbolically and recorded as guards when something
+  uses it. It is checked against LibTorch's real flags (R1).
+- It also covers: the uniform RRDB program (canvas at the output's size, no crop), fb::is_contiguous's missing
+  stride guards, and R3's division entries, which never test ceildiv exactness.
+
+#### What the code does today (file:line, read 12-18 on HEAD 0a2efa3f; engine source unchanged since 1ef234eb
+#### except 7f93683e, which removes unused code)
+
+##### (c) the discard, step by step
+- The log, glucose, run started 06:50:09 (line 178,999,233 of the 27.6 GB multi-run log), every line for the
+  key `family=upscale op=rrdb batch=1 dtype=6 tile_pad=10 max_tile_batch=1 tile_override=0 channels_last=0
+  alternatives=14 (tile 0, 768, 512, 384, 256, 192, 128, 96, 64, 48, 32, 24, 16, 12; grid 6 then 121)`:
+  - 07:57:38 height=1152 width=1808, both cards: `trace "no variant yet"` (variant 1).
+  - 08:01:11 height=1536 width=1024: `trace "no variant applies: variant 1: guard 25 does not hold at rule
+    aten::contiguous"` (variant 2).
+  - 08:21:52 height=1632 width=1280: `template+verify variant=2/2 reason="R3: a loop count class: loop count
+    class 7 of loop 1"`, then at ERROR: "template discarded, the key is served by exact traces: verification:
+    nonzero allocations: template 19250811, trace 19250815 [replays: first differing allocation 6900:
+    100270080 bytes by aten::empty_strided = 512*floor((511 + 32HW + 8W + 8W(2H-1))/512) against 50135040
+    by aten::empty = 512*floor((4W + 511 + 16HW + 4W(2H-1))/512); pools part after allocation 6903: 36224000
+    against 609971200; 39436 allocations against 39440]".
+  - 08:27:30/32: `exact-memo+check "exact: periodic check"` (the key is exact-only since).
+  - The stage was `moss_esrgan` (MOSS enhance, caller fp32, contiguous): `inputs=[1x3x1632x1280]`,
+    `traces=15`. The job chose tile=0, which both programs share, so it ran with a correct plan. The danger is
+    a tiled choice (below, Risks).
+- Simplified: 32HW + 8W + 8W(2H-1) = 48HW, which is the fp32 output of a 2x net (3 * 2H * 2W * 4 bytes).
+  16HW + 4W + 4W(2H-1) = 24HW, the same picture in fp16. 48*1632*1280 = 100,270,080 and
+  24*1632*1280 = 50,135,040, exactly the logged numbers.
+- The forward, `rrdbnet_tiled_forward` (src/realesrgan.cpp:278-335). The canvas is
+  `out_padded = fb::empty({B, C, y.count*y.core*scale, x.count*x.core*scale}, compute dtype, mem_format)`
+  (:307), where `count = ceildiv(side, tile)` (rrdb_tile_grid :238-275). The end is
+  `fb::narrow(fb::narrow(out_padded, 2, 0, H*scale), 3, 0, W*scale).contiguous().to(caller_dtype)` (:334).
+  - When tile | H and tile | W, the two narrows span the whole canvas. The view is then contiguous and
+    `contiguous()` returns `*this`. `.to(fp32)` reaches `_to_copy`, whose Preserve branch makes
+    `empty_strided(self.strides)` for a non-overlapping, dense input: **aten::empty_strided, 48HW**.
+  - Otherwise the view is strided. `contiguous()` dispatches `aten::contiguous` → clone → **aten::empty,
+    fp16, 24HW**, then `_to_copy` → empty_strided 48HW.
+- LibTorch 2.13 (the required version, CMakeLists.txt:148-158),
+  `/home/makefoxbot/libtorch-2.13/include/ATen/core/TensorBase.h:136-142`:
+  `TensorBase contiguous(MemoryFormat mf) const { if (is_contiguous_or_false(mf)) return *this; else return
+  __dispatch_contiguous(mf); }`. `expect_contiguous` does the same (TensorBody.h:5464-5470,
+  TensorBase.h:1030-1036). The flag is a cached TensorImpl field, recomputed from concrete sizes and strides
+  in `_refresh_contiguous` (c10/core/TensorImpl.h:2719-2765; the algorithm is in c10/core/Contiguity.h).
+- The trace sees only dispatched operators (`on_begin`/`end_operator`, src/plan_trace.cpp:259-386). The
+  `aten::contiguous` rule (src/plan_rules.cpp:747-761) does decide symbolically (`symbolic_contiguous`
+  :737-745, each stride compared with `call.decide`), but it **runs only when LibTorch copies**. That is why
+  variant 1 (traced at 1152x1808: the 512 alternative copied) has "guard 25 at rule aten::contiguous", which
+  fails at 1536x1024 where the 512 tile divides both sides. Variant 2 (1536x1024) recorded nothing for its
+  six aliasing crops, because nothing was dispatched.
+- Which alternatives alias. At 1536x1024 the tile divides both sides for {512, 256, 128, 64, 32, 16}. At
+  1632x1280 (1632 = 32*51, 1280 = 32*40) only for {32, 16}. The difference is {512, 256, 128, 64}: 4 crops
+  copy in the trace and not in the template. That is the logged "39436 allocations against 39440" and
+  19250811 against 19250815. The first difference is the 512 alternative (alternative 2), after alternatives
+  0 and 1, at replay index 6900. Every other tile copies, or does not, the same way at both sizes (768, 384,
+  192, 96, 48, 24 and 12 divide 1536 but not 1024, and not 1280).
+- Corroboration from the same build: the `channels_last=1 dtype=5` RRDB keys (the SDXL hires/upscale path)
+  had 26 R3 verifications and periodic checks today with no discard. With a channels-last canvas, the crop's
+  default-format `contiguous()` always copies (NCHW-contiguity is false for C = 3), so their program never
+  depends on divisibility. Only the contiguous key could alias, and only it discarded.
+- Why R3 did not separate the two sizes earlier. R3's division entry records, per FloorDiv/Mod node,
+  `floor_mod(dividend, divisor) == 0` (src/plan_template.cpp:2077-2082). `ceildiv(a, b)` is built as
+  `floordiv(a + b - 1, b)` (src/plan_expr.cpp:256; align_up :269-273 likewise). The entry for `ceildiv(W, 512)`
+  therefore asks whether W = 1 (mod 512), never whether 512 | W. For even sides it is always "not a multiple",
+  so the exactness that changes the program is never an R3 entry. The verification ran here only because the
+  512 alternative's loop went from 6 to 12 passes (a new count class). Had that class been seen before, the
+  wrong template would have answered unverified.
+- `fb::is_contiguous` (src/plan_access.cpp:128-135), the sanctioned way for traced code to ask (the S1 query
+  refuses raw `is_contiguous` reads, tools/plan_size_check/size_reads.query:5), guards only whether each
+  symbolic size is 1. It does not guard the stride equalities, so it has the same hole for any strided view.
+  Its traced callers are src/plan_access.cpp:314 (topk's dense flag), :569 (linear's flatten path), unet.cpp:188
+  and :746, moss_dit.cpp:54, sdxl_components.cpp:827/865/1009/1099 (weights: constant layouts, unaffected), and
+  anima_pipeline/ltx_text/moss_pipeline (host sources, constant).
+- Other unguarded flag reads inside rules: the contiguous rule for ChannelsLast/ChannelsLast3d copies
+  LibTorch's alias decision without deciding it (plan_rules.cpp:752-756). `fresh()` (plan_rules.cpp:47-62)
+  takes the output's stride ORDER from LibTorch's tensor, and its comment says "R3's verification against full
+  traces is what catches that". `clone_like` covers `_to_copy`, whose empty_strided-or-empty_like choice is
+  read from the actual output (plan_rules.cpp:763). Also the linear rule's `input.is_contiguous()`
+  (plan_access.cpp:555) and `fb::interpolate`'s area stand-in `t.suggest_memory_format()` (plan_access.cpp:537).
+
+##### (a) SDXL VAE decode tile=0 at 1024x680 (design-unified-plan-system 12-16 testset 2 (e), :3359)
+- Root cause found 12-16 (design :3549-3564): `torch interpolate` with a scale factor computed the output size
+  in the C++ frontend (`_interp_output_size`), so the trace got plain integers and the upsample output was a
+  constant (31,457,280 bytes at every size). Fixed in 8d38d78b (fb::interpolate with {2H, 2W} at every
+  model-forward site). The class was closed in 0ea8fabb, where the S1 query refuses every other frontend
+  call (design C1 :2117-2131, verified 12-17 as the plan_size_check target in ALL). The 12-16 crossing-off is
+  at design :560-561 (target_sdxl_vae.ini, which includes 1024x680, 12/12 with no discard).
+- Current build: `07:03:24 family=sdxl op=vae_decode cuda=0/1 width=1024 height=680 tile=0 batch=1
+  outcome=template+check variant=1/1 reason="periodic check"` passed on both cards (a periodic check traces
+  and compares with R4). `width=680 height=1024 tile=0` was answered at 07:01:06. GET /api/v1/plan:
+  `sdxl vae_decode discards {}` over 5,635 answers and 700 variants. **Closed; no work.**
+
+##### (b) H3 VAE decode R2 "7 MiB aten::bmm is no output's storage" (design :3363)
+- Root cause found 12-16 (design A1 :1136-1152): Meta tensors count as tensor-subclass-like, so LibTorch's
+  linear adds the bias out of place on Meta (`at::add`) and in place on CUDA (`add_`). The bmm result freed
+  inside linear is Meta-only. fb::linear reproduces CUDA's decomposition. The class (A2) was enumerated over
+  every isTensorSubclassLike use. A1 was verified 12-17 (target_h3_vae rounds 19 and 27, both streamed and
+  resident).
+- Current build: no "no output's storage" line since 06:50. The h3_vae_decode lines include two
+  template+verify (608x512, 672x448) and one template+check (576x576), all passing. GET /plan:
+  `h3 h3_vae_decode discards {}`. **Closed; no work.**
+
+#### Owner rulings that bind this item
+- "Any discard is a defect: fix it at once, audit, record." (owner's standing P3 check, repeated verbatim in
+  the 12-17/12-18 transcripts, tx/chunk0xx).
+- Plan item 2.2 (plan-missed-items-2026-12-18.md:341-349): the two old discards "shown fixed by a targeted run,
+  or investigated and fixed". The 12-18 discard "goes with this item", and "P3 does NOT close clean" because of
+  it.
+- Governing law (docs/REQUIREMENTS.md:14): "work never OOMs; work always fits". A template that leaves out an
+  allocation under-funds a stage.
+- MEMORY: never fall back silently; no guessed sizes (bytes computed from shapes); fix all known issues before
+  the next build; targeted tests per fix; research and reuse existing mechanisms; remove unused code; no
+  env-var tunables; no vendoring (so no patched LibTorch).
+- Owner 12-16: targeted tests, not the full set per fix (design :3566).
+
+#### Research
+
+- LibTorch 2.13 local headers (the engine's required version): TensorBase.h:136-142 (`contiguous` decides
+  before dispatch), :269-289 (`is_contiguous`, `is_contiguous_or_false`), TensorBody.h:5464 and TensorBase.h:1030
+  (`expect_contiguous`), TensorImpl.h:2719-2765 (`_refresh_contiguous`: rank 4 sets contiguous,
+  channels-last-contiguous, strides-like-channels-last and non-overlapping-and-dense; rank 5 adds the 3d
+  forms; any other rank sets contiguous and non-overlapping-and-dense), c10/core/Contiguity.h
+  (`_compute_contiguous`: size-1 dimensions skipped, each stride compared with the running product). These are
+  the exact algorithms S9 ports.
+- PyTorch `_to_copy` and `to_will_alias`
+  (https://raw.githubusercontent.com/pytorch/pytorch/main/aten/src/ATen/native/TensorConversions.cpp,
+  ~356-402 and ~431-447). Preserve with `is_non_overlapping_and_dense()` gives `empty_strided(self.strides)`,
+  else `suggest_memory_format()` then `empty_like`/`empty`. `to()` aliases when dtype and device match and
+  the format is Preserve or equals `suggest_memory_format()`. This supports the empty_strided-against-empty
+  reading of the log, and shows that `to` itself branches on flags (another consumer S9 must cover).
+- PyTorch SymBool work ("Implement SymBool (#92149)",
+  https://app.semanticdiff.com/gh/strisunshinewentingwang/pytorch/commit/5c6f5439b7e6a5e63a68b36b4cf093a00d46e8be;
+  follow-up https://github.com/pytorch/pytorch/pull/94431): contiguity logic branches on sizes. PyTorch's answer for symbolic tensors is to make the
+  flags symbolic and **guard only when contiguity is actually accessed**. That is S9's lazy rule, the proven
+  design point. PR 157472 (https://github.com/pytorch/pytorch/pull/157472) adds `is_contiguous_or_false`:
+  where a guard is not allowed, `contiguous()` assumes "not contiguous" and clones.
+- PyTorch dev log "Guard-Free Dynamic Shapes"
+  (https://docs.pytorch.org/devlogs/dynamic_shapes/2025-07-08-guard-free-dynamic-shapes/):
+  `guard_or_false(stride == expected_stride)` means "take the general path" (copy) rather than specialise.
+  "Usually not harmful". This supports making the RRDB program itself uniform (one general path) where the
+  code is ours. Where it is LibTorch's, guards are the only sound option, as Dynamo does for backed symbols.
+- PyTorch troubleshooting for data-dependent guards
+  (https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/dynamic_shapes_troubleshooting_guardon_errors.html):
+  contiguity, reshape and broadcasting are the framework decisions that need symbolic treatment. That matches
+  the set this design checks (reshape and broadcasting already decide symbolically: plan_rules.cpp:76-104,
+  :381-409).
+- Tracing compilers in general. TorchScript's `torch.jit.trace` records only the executed path and warns that
+  control flow on values is frozen (https://docs.pytorch.org/docs/stable/generated/torch.jit.trace.html). JAX
+  jit treats shapes as static and retraces per shape
+  (https://docs.jax.dev/en/latest/jit-compilation.html). Both are the "no guards" extreme. The plan system
+  sits between them, so every branch must be either a guard or keyed. Loop specialisation by trip-count class
+  (the classes here, count_class plan_template.cpp:1910-1925) is the same idea as loop versioning: one code
+  version per runtime condition, chosen by a runtime check (https://llvm.org/docs/Passes.html, "loop-versioning-licm": a
+  versioned loop guarded by runtime checks of the assumptions it was specialised on). The condition must cover every fact the versions differ in, which is exactly
+  what was missing here.
+- Real-ESRGAN tiled inference (https://raw.githubusercontent.com/xinntao/Real-ESRGAN/master/realesrgan/utils.py,
+  `tile_process`). Edge tiles are clamped with `min(ofs + tile, width)` (non-uniform), the canvas is
+  `new_zeros` at exactly `scale *` the input size, each tile's core is copied in, and there is no final crop of
+  the tile grid (only mod/pre-pad crops). The engine's uniform padded tiles are kept, because a group of tiles
+  stacks on the batch axis. But writing straight into an output-sized canvas, as upstream does, removes the
+  divisibility-dependent crop altogether.
+
+#### The duplication search
+
+Searched both repositories for every mechanism that decides or reads layout facts:
+
+| Found | file:line | What the design does |
+|---|---|---|
+| `symbolic_contiguous` (contiguous, default format) | src/plan_rules.cpp:737-745 | Replaced by the one port `plan::layout_facts`; deleted. |
+| `fb::is_contiguous` (size-1 guards only) | src/plan_access.cpp:128-135 | Becomes a call to `layout_facts` with guards; the size-1 loop deleted. |
+| `is_one` (a derived size equal to 1, guarded) | src/plan_rules.cpp:74-77 | Kept; `layout_facts` uses it for the size-1 skip (one helper). |
+| contiguous rule, channels-last path reading LibTorch's alias | src/plan_rules.cpp:752-756 | Decided from `layout_facts` for every format; the "decision differs" check is kept as part of the R1 facts check. |
+| `order_of` / `fresh` (stride order read from LibTorch) | src/plan_rules.cpp:38-62 | Kept (the order of a settled input is structural); the comment is corrected: an unsettled input's order is guarded by S9 at the consumer. |
+| `bias_fusable` / `linear_diverges_on_meta` raw `is_contiguous` | src/plan_access.cpp:548-556 | `input.is_contiguous()` → `fb::is_contiguous(input)` (bias is a weight: constant layout, kept). |
+| area stand-in `t.suggest_memory_format()` | src/plan_access.cpp:537 | → new `fb::suggest_memory_format(t)` (from `layout_facts`, guarded). |
+| `input_layout` dense test on stage inputs | src/plan_access.cpp:346-365 | Not traced (declared inputs, real tensors): unchanged. |
+| `weight_dense` | src/plan_access.cpp:250 | Weights: constant layouts: unchanged. |
+| R1 sizes/strides/offset check | src/plan_trace.cpp:333-352 | Extended (same failure path, `state->fail("R1: ...")`) to the facts check. |
+| Guard recording `compare` / `RuleCall::decide` / `AskingRule` | src/plan_dim.cpp:130-138, src/plan_trace.cpp:912-922 | Reused: S9's comparisons go through `compare` under `AskingRule(op, false)`, so a failed guard names its consumer ("guard N does not hold at rule aten::_to_copy"). |
+| Guard de-duplication by linear `std::find` | src/plan_template.cpp:983 | Replaced by a hash set over (lhs, rhs, rel) during compile (S9 adds guards; O(G^2) would grow). |
+| R3 division entry (`division_zero`, `division_seen`) | plan_template.cpp:2077-2082, plan_cache.cpp:376-455, plan_store.cpp:257/610 | Generalised to two facts per node (jump, exactness); store format 7 → 8. |
+| The S1 AST query (raw layout reads refused) | tools/plan_size_check/size_reads.query:5 | Kept as is. `contiguous()`/`expect_contiguous()` are NOT added: S9 covers their effect wherever it reaches an operator or an output (below), and refusing ~250 call sites would add churn and no cover. |
+| A sibling crop pattern in our own code | realesrgan.cpp:147 (net's own pad crop), :334 | :334 replaced by the output-sized canvas. :147 is structural (pad keyed by residue: `2H0+2 ≠ 2H0` proves), so it is unchanged. |
+| Bot repository | /home/makefoxbot/dev/bot | No plan-template code. Nothing found. |
+
+No second implementation of the contiguity port remains after the change. `layout_facts` is the only one.
+
+#### Alternatives considered, and why each lost
+
+1. **Convert every raw `.contiguous()` to an `fb::contiguous` and refuse the raw form in the S1 query.** About
+   250 call sites. It still misses decisions inside kernels (`_to_copy`'s Preserve branch, `to_will_alias`,
+   TensorIterator's output order, the channels-last contiguous rule), and `fb::is_contiguous` itself was
+   wrong. It covers part of the class at a high cost. Lost.
+2. **Guard every tensor's flags at every operator.** Sound, but traces run up to ~3M operators (h3_vae_decode
+   06:51:49 `operators=2977927`). Even 2 µs each adds seconds per trace. It would also guard views whose flags
+   nothing reads, splitting variants for no reason. Lost to the lazy, unsettled-only form (PyTorch's own
+   choice, PR 92149).
+3. **Guard at view creation** (narrow/slice decide "length equals the extent"). Over-specialises (views whose
+   flags never matter, such as a narrow feeding another narrow), and misses fresh layouts whose derived sizes
+   may be 1. Lost.
+4. **Key the RRDB alternatives by divisibility** (add "tile divides H/W" bits to `alternative.N.grid`,
+   upscaler_cache.cpp:431-434). Fixes one family, multiplies keys, and leaves the class open. Lost. Making
+   the program uniform does better for the family, and S9 closes the class.
+5. **A custom Meta TensorImpl with a CustomStrides policy, to intercept `is_contiguous`.** ATen's factories
+   make plain TensorImpls. Intercepting would need a patched LibTorch (no vendoring). Lost.
+6. **Leave it to R3/R4.** That is what happened: a discard. Worse, an already-seen count class would have
+   served the wrong template. The owner forbids tolerating discards. Lost.
+
+#### The design
+
+##### Part 1: S9, layout facts are guarded where they are used (the class rule)
+
+**1a. One port of LibTorch's flags**, in src/plan_rules.cpp (namespace foxburrow::plan, declared in
+include/foxburrow/plan_rules.hpp next to `Layout`):
+
+```cpp
+struct LayoutFacts {
+    bool contiguous = false;               // c10 compute_contiguous
+    bool channels_last_contiguous = false; // rank 4 (compute_channels_last_contiguous_2d)
+    bool channels_last_3d_contiguous = false; // rank 5
+    bool channels_last = false;            // strides like channels-last (rank 4/5, c10 is_channels_last_strides_*)
+    bool channels_last_3d = false;
+    bool non_overlapping_and_dense = false; // c10 compute_non_overlapping_and_dense (+ the rank shortcuts)
+    c10::MemoryFormat suggested() const;   // c10 suggest_memory_format for a strided tensor
+};
+using Decide = function_ref<bool(const Dim&, Relation, const Dim&)>;
+LayoutFacts layout_facts(const Layout& l, Decide decide);
+```
+
+- The body follows TensorImpl.h:2719-2765 and Contiguity.h line for line: the same order of tests, the same
+  size-1 skips (through `is_one`-equivalent `decide(size, EQ, 1)` for a symbolic size, plain for a constant),
+  the same `numel == 0` short-cut (a constant 0 only: S3), and the same sort of dimensions by stride for
+  non-overlapping-and-dense. Every stride or size comparison goes through `decide`, never `traced_value()`, so
+  each one that the pool cannot prove becomes a guard. A structural layout (contiguous_strides,
+  dense_strides_in_order) gives identical interned expressions, so `prove` returns True and no guard is made
+  (plan_dim.cpp:134).
+- The comment on top lists the LibTorch 2.13 lines it ports. When LibTorch is upgraded, those lines are
+  re-read (the same convention as A2's Linear.cpp citations).
+
+**1b. Settled and unsettled layouts.** `LayoutEntry` (plan_trace.cpp:67-70) gains `bool settled`.
+- In `end_operator` (:331-372), an output whose storage was allocated by this operator (the
+  `frame.pending` hit at :356-369) is **settled** when every symbolic size is proven ≠ 1
+  (`pool.prove({size, 1, NE}) == True`; plain symbols are, by S3). Otherwise it is unsettled.
+- Every other output (a view or an alias of existing storage) is **unsettled**. The R1 fallback
+  `constant_layout` is settled (constants).
+- `bind_input` (:470-477): unsettled, so the first use evaluates the declared layout (cheap, and nothing to
+  guard for a dense one). `explain_internal` (:488-499): settled by the same rule as a fresh output.
+  `set_layout` (:486): unsettled.
+
+**1c. Where facts are evaluated** (each evaluation records guards, runs the R1 facts check, then marks the
+entry settled, so it happens once per tensor):
+- `on_begin` (plan_trace.cpp:259-292), for a frame that is NOT Owned (Owner or Transparent: the outermost call
+  of a composite, whose own body may branch on flags, as `aten::to` does), touches a Meta tensor, and is not a
+  **view rule**: for each tensor input whose entry is unsettled. View rules compute their result from the
+  input's Dims and read no flag. They are registered with a new `RuleKind::View` (the table, plan_rules.cpp:1069,
+  gets `viewed({...}, fn)`, otherwise as `ruled`): narrow, slice, select, as_strided, unfold, split, chunk, view,
+  _unsafe_view, reshape (its copy decision is already symbolic, S4), flatten, squeeze, unsqueeze, transpose, t,
+  permute, expand, expand_as, detach, alias. `rule_kind` callers treat View as Ruled for ownership.
+  `apply_rule` accepts both.
+- `fb::finish_trace`: for each unsettled output (a stage output's layout is read by its consumer:
+  copy_stage_tensor/input_layout).
+- `fb::is_contiguous(t, format)`, the new `fb::suggest_memory_format(t)` and a new
+  `fb::is_non_overlapping_and_dense(t)`: always (settled or not), from `layout_facts`. The return value is the
+  fact's traced value, so it equals LibTorch's by the R1 facts check.
+- The guards are recorded under `AskingRule(op_name, false)` (plan_trace.cpp:654-657), with the consuming
+  operator's name. A refusal then reads e.g. "variant 2: guard 31 does not hold at rule aten::_to_copy". Model
+  code's fb:: queries record the caller's code location, as `compare` does today.
+
+**1d. R1 facts check.** At each evaluation, the facts at the traced numbers must equal the TensorImpl's:
+`t.is_contiguous()`, `t.is_contiguous(ChannelsLast)` (rank 4), `t.is_contiguous(ChannelsLast3d)` (rank 5),
+`t.is_non_overlapping_and_dense()` and `t.suggest_memory_format()`. A difference calls
+`state->fail("R1: layout facts of <op> input <i> differ from LibTorch's: <fact> rule <x> LibTorch <y>")`, so no
+template is made (never a silent fallback). This proves the port on every trace, the way R1 proves every shape
+rule. The contiguous rule's "copy decision differs from LibTorch's" check (plan_rules.cpp:760) folds into this
+check: the rule takes `facts.contiguous` (or the channels-last facts for those formats) and fails the same way
+if it disagrees with `aliases`.
+
+**1e. Why this covers the whole class** (written into §4 of the unified design as S9, replacing S3's sentence
+"Broadcasting, squeezing and contiguity then cannot change behaviour", which is false for sub-extent views).
+LibTorch's layout-dependent branches read only the cached flags and the strides. The strides are layout
+formulas already. The flags are functions of (sizes, strides) that can differ between two bindings of one
+template only for an unsettled layout. Any branch on a flag (in model code, in a header such as
+`Tensor::contiguous`, or in a kernel) changes the program only through some later operator, or through the
+stage's output. At the first such use S9 pins every flag of that tensor, so the variant applies only where
+every flag, and with it every branch, is the same. What escapes is a flag read whose result reaches neither
+an operator nor an output. That is a pure host decision about a tensor never used again, and S1 already
+refuses raw flag queries in traced sources.
+
+**1f. Exposed sites today** (each covered by S9 with no code change; listed for the audit and the test):
+realesrgan.cpp:334 (this incident; Part 2 also removes it); ltx_vae.cpp:371 (tile window narrow then
+contiguous), :445/:447/:463/:503 (temporal windows: `window_end` equals T for a single or last window);
+ltx_dit.cpp:94; h3_vdn.cpp:340; tiled_vae.cpp:82-93 (canvas narrows into copy_ and add_); the contiguous
+rule's channels-last path; `_to_copy`/`clone`/`empty_like` through clone_like/like_factory; topk's dense flag
+(plan_access.cpp:314); linear (plan_access.cpp:555/569); unet.cpp:188/:746; moss_dit.cpp:54; the area stand-in
+(plan_access.cpp:537). Image preprocessing crops (pipeline.cpp:126-173, anima_image.cpp, ltx_pipeline.cpp:819,
+minimax_h3_pipeline.cpp:269) use request-constant sizes (no symbols), so S9 is a no-op there.
+
+##### Part 2: the uniform RRDB program (realesrgan.cpp:300-334)
+- `out_padded` is replaced by `canvas = fb::empty({B, C, H*scale, W*scale},
+  img.options().dtype(caller_dtype))`, contiguous, the output's own size and dtype (as Real-ESRGAN's
+  `tile_process`).
+- Each cell's core copy is clipped to the image. Per axis, the core length is
+  `last ? (side - (count - 1) * core) * scale : core * scale`, using the `TileStep::last` flag that
+  plan_tile_groups' cells already carry (plan_access.cpp:955-970). For a single axis it is `side * scale`
+  (`count` = 1). The source `narrow(out, 0..)` takes the same length. `copy_` converts fp16 to the caller dtype
+  in place (the same per-element conversion as `.to()`, so bit-identical output), with no temporary.
+- The function returns `canvas`. The final narrow/contiguous/to is deleted. The untiled path (:295-298) is
+  unchanged.
+- Effects: the program no longer depends on divisibility (one variant serves all sizes of a key, with no S9
+  guard at the crop). The end-of-forward peak drops from compute canvas + crop copy + caller-dtype output
+  (6 + 6 + 12 bytes per output pixel at fp32 callers) to the caller-dtype canvas (12), and for fp16 callers
+  from 12 to 6. The loop-phase holding rises by the difference between the canvases (fp32 callers only). The
+  plan computes all of this from shapes, as always.
+- plan_tile_groups' contract ("a group's allocations follow its length, never its tiles' positions",
+  plan_access.cpp:996-999) still holds, because the clipped copies allocate nothing. The `upscaler_resource_plans`
+  trace (upscaler_cache.cpp:483-512) runs the same function, so plan and run stay one code path. Its trailing
+  `output.contiguous()` stand-in for the encoder (:506) is unchanged.
+
+##### Part 3: R3 division entries see exactness (plan_template.cpp:2077-2082, plan_cache.cpp:376-455)
+- `Signature::division_zero` (plan_template.hpp:277) becomes `division_class`: 2 bits per node.
+  - Bit 0: the jump, `dividend mod d == 0` (today's fact).
+  - Bit 1: exactness of the variable part, `(dividend - c) mod d == 0`, where c is the dividend's constant term.
+  The pool's Add node keeps constants as one operand. `ExprPool::constant_term(id)` returns it, or 0; it is
+  computed when compiling and stored per division node in a new `division_offsets_` vector beside
+  `divisions_`.
+  - For `ceildiv(W, d)` = floor((W + d - 1)/d), bit 1 is d | W. For `align_up` it is d | bytes.
+- `VariantState::division_seen` goes from 2 bits to 4 bits per node (one per class value). `r3_missing`
+  (plan_cache.cpp:433-435) asks for the job's class. `note` (:453) records it. The text stays
+  "division entry N". GET /plan's reason stays "R3: a division entry".
+- Store: plan_store.cpp kFormat 7 → 8 ("8: division classes, two facts a node"). Older files fail the format
+  check and are re-traced (plan_store.cpp:166). The store identity hashes /proc/self/exe (:185-195), so a new
+  binary starts afresh anyway. The bump makes the change explicit, and stays correct if design 2.3 lets a
+  store outlive a build. If 2.3 lands in the same build, one bump covers both.
+- Cost: one verifying trace per new class per variant, bounded (≤ 4 classes per node, each filled once). It
+  is measured in test T4.
+
+##### Part 4: documentation in the unified design file (same commit as the code)
+- §4: add S9 (text of 1e). Correct S3's contiguity sentence, S4's "whether contiguous copies" (now: "decided
+  where the copy is dispatched, and its facts guarded where its result is used"), and R3's division entry
+  (two facts).
+- Mark build-progress items 12-16 testset 2 (e) and testset 3 (c) as closed, with this file's evidence lines
+  ((a) closed by 8d38d78b/0ea8fabb and the 07:03:24 checks; (b) closed by A1 and today's checks).
+- Record the 12-18 08:21:52 discard as a C-section item (C3: "a decision LibTorch takes before dispatch
+  (Tensor::contiguous) recorded no guard"), with root cause, fix commits and the T2/T3 evidence.
+- plan-missed-items 2.2 is then marked DESIGNED and rolled in, per the design-agent rule.
+
+#### Step-by-step implementation plan (one build at the end; commit as written)
+1. plan_rules.hpp/.cpp: `LayoutFacts`, `layout_facts`; delete `symbolic_contiguous`; the contiguous rule
+   decides every format from the facts; `RuleKind::View` and `viewed(...)` in the table; `fresh()` comment
+   corrected.
+2. plan_trace.cpp: `LayoutEntry::settled`; settled/unsettled assignment in `end_operator`, `bind_input`,
+   `explain_internal`, `set_layout`; the evaluation in `on_begin` (non-Owned, non-View, Meta-touching frames),
+   under `AskingRule`; the R1 facts check; a `PlanTrace::use_layout_facts(const at::Tensor&)` entry for fb::
+   (one function: evaluate and settle, then return the facts).
+3. plan_access.cpp/.hpp: `fb::is_contiguous` from `use_layout_facts`; new `fb::suggest_memory_format`,
+   `fb::is_non_overlapping_and_dense`; `linear_diverges_on_meta` and the area stand-in use them;
+   `fb::finish_trace` evaluates unsettled outputs.
+4. plan_template.cpp: the guard set in `compile` (hash of (lhs, rhs, rel)); `division_offsets_` and the
+   two-fact class in `evaluate`; plan_template.hpp `division_class`; plan_expr `constant_term`.
+5. plan_cache.cpp: 4-bit `division_seen`; plan_store.cpp kFormat 8 and the reader's size check.
+6. realesrgan.cpp: Part 2.
+7. tools/plan_rules_check.cpp: T1's cases.
+8. The unified design file and the plan file (Part 4).
+9. Sonnet audit of the diff (owner's per-item rule), fix its findings, then the build, then T2-T4 on glucose.
+
+#### Tests (glucose for engine runs; each proves one point; no full set until the milestone)
+- **T0, the one confirming run of the root cause, on the CURRENT build (before any change; for the owner or
+  main session to run).** The incident key is quarantined to exact on this build. So use a fresh key of the
+  same shape: MOSS enhance (the `moss_esrgan` path: fp32 caller, channels_last=0) with RealESRGAN_x2plus,
+  minimum steps, two jobs in order: picture width 768 height 1024, then width 800 height 1056 (longest side in
+  1024-1535: the ladder 512..12, 13 alternatives, all `grid=121` for both).
+  - At 1024x768 the tile divides both sides for {256, 128, 64, 32, 16}; at 1056x800 only for {32, 16}.
+  - The second job must verify ("R3: a symbol's range", since 1056 lies above the verified 1024).
+  - CONFIRMED if: a "template discarded" line whose first difference is `aten::empty_strided` (48HW) against
+    `aten::empty` (24HW), and whose allocation counts differ by exactly 3.
+  - Any other first difference refutes this cause.
+- **T1 (host, seconds): tools/plan_rules_check.** A synthetic trace:
+  canvas `empty({1, 3, ceildiv(H,8)*8, ceildiv(W,8)*8})`, crop by two narrows, raw `.contiguous()`, `.to(kFloat)`.
+  - Traced at H=16, W=24 (alias), evaluate at H=18: refused, "guard … at rule aten::_to_copy".
+  - Traced at 18 (copy), evaluate at 16: refused at rule aten::contiguous.
+  - Plus an exhaustive comparison of `layout_facts` against LibTorch's flags over every sizes/strides pair for
+    ranks 1-5 with sizes {1, 2, 3} and strides drawn from permutations, expansions and narrows (thousands of
+    cases, under a second).
+  - Plus `fb::is_contiguous` on the crop records a guard.
+- **T2 (glucose, after the build): T0's two jobs, then the incident sizes** (width 1024 height 1536, then 1280x1632,
+  then 1808x1152).
+  - Pass: no "template discarded" line.
+  - The second job of each pair answers `template+verify` and passes. With Part 2, no guard is needed at the
+    crop, and the program is the same for all sizes.
+  - GET /api/v1/plan `upscale rrdb discards {}`.
+- **T3 (glucose): S9 without Part 2.** The LTX VAE temporal windows (ltx_vae.cpp:445-503) exercise the
+  window_end = T coincidence. Run one LTX job whose frame count gives a single window, then one with two
+  windows, using the target_plan_p1 LTX entries.
+  - Pass: either a variant answers or "no variant applies … at rule …" (a guard, never a discard).
+  - The R1 facts check never fails ("R1: layout facts" lines: 0).
+- **T4 (glucose): cost.** Every plan trace's `ms`, and GET /plan's guard/evaluation phases (`values_guards`),
+  before and after, over target_sdxl_vae.ini and target_h3_vae.ini.
+  - Bar: trace time within +3%, `values_guards` p50 within +5%.
+  - Record the new "R3: a division entry" counts. They must fall to zero within the run's repeats per key
+    (bounded classes).
+- **Milestone:** the P3 reading window after the build shows 0 discards. Only then does P3 close.
+
+#### Risks
+- **A wrong template served unverified (today's risk, the reason this matters).** Here a tiled alternative's
+  template left out the fp16 crop copy (50 MB at 1632x1280) and changed the pool (36 MB against 610 MB at the
+  parting point). A stage choosing that alternative would be funded short, which the governing law forbids.
+  S9 removes the class, Part 3 makes R3 verify across exactness, and the R1 facts check stops a mistake in the
+  port itself from making templates.
+- **Variant growth from new guards.** Guards appear only for unsettled tensors at real uses, and fail only at
+  real coincidences (a sub-extent equal to its extent, or a derived size equal to 1), where the program truly
+  differs. Each split costs one trace, once per variant, and is persisted. T4 measures it; the RRDB program is
+  made uniform so the busiest exposed family gains none.
+- **Always-true guards the interval analysis cannot prove** (e.g. HW > W). They cost one compare per
+  evaluation and never refuse. They are deduplicated by the new hash set. T4's `values_guards` bound covers
+  them.
+- **Port drift on a LibTorch upgrade.** The R1 facts check fails loudly on the first trace that differs, and no
+  template is made. The port cites its LibTorch lines.
+- **Rollout.** Engine only: no wire or database change, and no bot change. Store format 8 re-traces plans once
+  (as every new binary does already).
+
+#### Owner decisions
+None. Every choice above is technical and settled by the evidence. Making the RRDB program uniform changes
+memory use only for the better, and leaves the output bits unchanged.

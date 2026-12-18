@@ -86,6 +86,21 @@ struct LayoutCell {
     std::shared_ptr<LayoutCell> base;
     bool bases_settled = true;      // no base, or every one of them `settled`
     std::uint32_t bases_in = 0;     // the scope its bases were last walked in
+    // The tensor, while it lives: a base settled through its view is compared with LibTorch's own flags as
+    // an operator's input is (R1), and only a dropped one is settled from the cell alone.
+    std::optional<c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>> tensor;
+
+    LayoutCell() = default;
+    LayoutCell(const LayoutCell&) = delete;
+    LayoutCell& operator=(const LayoutCell&) = delete;
+    // (a long chain of views is let go link by link, not by one destructor calling the next down the stack)
+    ~LayoutCell() {
+        auto next = std::move(base);
+        while (next && next.use_count() == 1) {
+            auto after = std::move(next->base);
+            next = std::move(after);
+        }
+    }
 };
 
 struct LayoutEntry {
@@ -283,9 +298,9 @@ void set_entry(PlanTrace::State& state, const at::Tensor& tensor, Layout layout,
         cell->settled = settled;
     }
     cell->layout = std::move(layout);
-    state.layouts.insert_or_assign(
-        impl, LayoutEntry{c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(tensor.getIntrusivePtr()),
-                          std::move(cell)});
+    const c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl> ref(tensor.getIntrusivePtr());
+    cell->tensor = ref;
+    state.layouts.insert_or_assign(impl, LayoutEntry{ref, std::move(cell)});
     if (state.layouts.size() > 65536 && state.layouts.size() % 65536 == 0) {
         for (auto it = state.layouts.begin(); it != state.layouts.end();) {
             if (it->second.ref.expired()) it = state.layouts.erase(it);
@@ -366,14 +381,20 @@ void settle_bases(PlanTrace::State& state, LayoutCell& cell, std::string_view op
     if (cell.bases_settled || cell.bases_in == state.scope) return;
     bool permanent = true;
     for (auto* base = cell.base.get(); base; base = base->base.get()) {
-        // (no tensor at hand: the facts are not compared with LibTorch's here, as they are where the base
-        // is an operator's own input)
-        if (!settled_here(state, *base)) (void)settle_layout(state, at::Tensor(), *base, op, site);
+        if (!settled_here(state, *base)) {
+            // (a base that still lives is compared with LibTorch's flags; a dropped one has none to compare)
+            at::Tensor live;
+            if (base->tensor)
+                if (auto impl = base->tensor->lock()) live = at::Tensor(std::move(impl));
+            (void)settle_layout(state, live, *base, op, site);
+        }
         permanent = permanent && base->settled;
         if (base->bases_settled) break;
     }
     cell.bases_settled = permanent;
     cell.bases_in = state.scope;
+    // (settled for good: nothing of the chain is ever asked again, and it is let go)
+    if (permanent) cell.base.reset();
 }
 
 void settle_chain(PlanTrace::State& state, const at::Tensor& tensor, LayoutCell& cell, std::string_view op,
@@ -530,11 +551,15 @@ void end_operator(PlanTrace::State* state, const at::RecordFunction& function) {
             }
             set_entry(*state, t, std::move(layout), settled);
             // (a view rule's output: a view of the rule's first input, LayoutCell::base. Not a copy a view
-            // rule made, reshape's of a layout it cannot view: that is new storage, and reads nothing later)
+            // rule made, reshape's of a layout it cannot view, whichever operator inside it allocated: that
+            // is other storage, and reads nothing of the input later. And no base that has nothing left to
+            // ask: one settled for good, with its own bases.)
             if (frame.view && !made_here && !call.inputs.empty() && call.inputs[0].isTensor()) {
                 const auto& source = call.inputs[0].toTensor();
-                const auto* from = source.defined() && source.unsafeGetTensorImpl() != t.unsafeGetTensorImpl()
+                const auto* from = source.defined() && source.unsafeGetTensorImpl() != t.unsafeGetTensorImpl() &&
+                                           source.has_storage() && t.has_storage() && t.is_alias_of(source)
                                        ? find_entry(std::as_const(*state), source) : nullptr;
+                if (from && from->cell->settled && from->cell->bases_settled) from = nullptr;
                 auto* made = from ? find_entry(*state, t) : nullptr;
                 // (never a cell among its own bases: a view rule returning a tensor its input is a view of)
                 bool loops = false;

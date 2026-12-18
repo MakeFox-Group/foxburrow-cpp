@@ -308,13 +308,16 @@ std::set<std::string> linked_files() {
         const auto at = reach.back();
         reach.pop_back();
         if (at != 0 && !objects[at].path.empty()) files.insert(objects[at].path);
-        for (const auto& name : objects[at].needed)
+        for (const auto& name : objects[at].needed) {
+            // (asked for by its name, or, rarely, by a path: then by that path's file name)
+            const auto file = std::filesystem::path(name).filename();
             for (std::size_t o = 0; o < objects.size(); ++o) {
                 if (reached[o]) continue;
-                if (objects[o].soname != name && std::filesystem::path(objects[o].path).filename() != name) continue;
+                if (objects[o].soname != name && std::filesystem::path(objects[o].path).filename() != file) continue;
                 reached[o] = 1;
                 reach.push_back(o);
             }
+        }
     }
     return files;
 }
@@ -501,10 +504,10 @@ struct Listing {
     std::map<std::string, std::uintmax_t> bodies;   // digest -> bytes
     std::uintmax_t bytes = 0;
 };
+// (throws where a directory cannot be listed: half a listing is no count of the store)
 Listing list_store(const std::filesystem::path& dir) {
     Listing l;
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(dir / "k", ec)) {
+    for (const auto& entry : std::filesystem::directory_iterator(dir / "k")) {
         if (entry.path().extension() != ".key") continue;
         std::error_code e2;
         const auto used = std::filesystem::last_write_time(entry.path(), e2);
@@ -512,7 +515,7 @@ Listing list_store(const std::filesystem::path& dir) {
         l.keys.push_back({entry.path(), size_of(entry.path()), used});
         l.bytes += l.keys.back().bytes;
     }
-    for (const auto& entry : std::filesystem::directory_iterator(dir / "v", ec)) {
+    for (const auto& entry : std::filesystem::directory_iterator(dir / "v")) {
         if (entry.path().extension() != ".var") continue;
         const auto bytes = size_of(entry.path());
         l.bodies.emplace(entry.path().stem().string(), bytes);

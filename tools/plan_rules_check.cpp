@@ -1253,6 +1253,9 @@ void check_store_form() {
 //   job does not have.
 // - "nested": each pass runs a loop of its own over its rows. The loop inside the middle body is not reached by
 //   a job with no middle pass: its count is not asked, and its class is "not reached".
+// - "unevaluated": the middle passes alone run a loop whose chunk is a formula of the rows that is zero or
+//   less at every count with no middle pass, so the division counting its passes cannot be evaluated there.
+//   Such a job reads none of it: it is answered, the loop is "not reached" and the division "not evaluated".
 // - "kept": every pass leaves its piece allocated until after the loop (a growing body); the frees after the
 //   loop name the middle's passes as a range, which is empty at a count with no middle pass.
 // And a guard taken inside a middle pass (the slice's narrow) is not asked of a job with no middle pass.
@@ -1261,7 +1264,7 @@ void check_chunk_loops() {
     struct Traced { std::shared_ptr<plan::PlanVariant> variant; std::vector<foxburrow::StageResourcePlan> plans;
                     std::size_t nonzero = 0; };
     constexpr std::int64_t kChunk = 8;
-    enum class Made { Premade, FirstPass, FreedAPassBack, Nested, Kept };
+    enum class Made { Premade, FirstPass, FreedAPassBack, Nested, Kept, Unevaluated };
     const auto trace_at = [](const std::string& name, Made shape, std::int64_t rows_value) {
         Traced out;
         plan::PlanTrace trace("chunks:" + name, 64, false);
@@ -1274,9 +1277,24 @@ void check_chunk_loops() {
             at::Tensor result, held;
             std::vector<at::Tensor> kept;
             if (shape != Made::FirstPass) result = fb::empty({rows, 16}, kF);
+            const std::int64_t passes = (rows_value + kChunk - 1) / kChunk;
+            std::int64_t pass = 0;
             fb::plan_chunks("chunks", rows, Dim(kChunk), [&](const Dim& at, const Dim& count) {
+                const bool middle = pass > 0 && pass + 1 < passes;
+                ++pass;
                 auto part = fb::narrow(x, 0, at, count) * 2.0;
                 if (!result.defined()) result = fb::empty({rows, 16}, kF);
+                if (shape == Made::Unevaluated && middle) {
+                    // (a chunk that is no size at all where there is no middle pass, 16 rows or fewer: the
+                    // division that counts this loop's passes cannot be evaluated there. One pass wherever
+                    // there is a middle pass: the chunk is 8 rows or more.)
+                    fb::plan_chunks("inner", count, (rows - Dim(2 * kChunk)) * Dim(kChunk),
+                                    [&](const Dim& inner_at, const Dim& inner_count) {
+                                        const auto piece = fb::narrow(part, 0, inner_at, inner_count) * 3.0;
+                                        fb::narrow(result, 0, at + inner_at, inner_count).copy_(piece);
+                                    });
+                    return;
+                }
                 if (shape == Made::Nested) {
                     fb::plan_chunks("inner", count, Dim(kChunk / 2), [&](const Dim& inner_at, const Dim& inner_count) {
                         const auto piece = fb::narrow(part, 0, inner_at, inner_count) * 3.0;
@@ -1304,7 +1322,7 @@ void check_chunk_loops() {
     struct Case { std::string name; Made shape; std::int64_t least_traced; std::int64_t least_served; };
     for (const auto& c : {Case{"premade", Made::Premade, 3, 1}, Case{"first pass", Made::FirstPass, 4, 2},
                           Case{"freed a pass back", Made::FreedAPassBack, 4, 3}, Case{"nested", Made::Nested, 3, 1},
-                          Case{"kept", Made::Kept, 3, 1}}) {
+                          Case{"kept", Made::Kept, 3, 1}, Case{"unevaluated", Made::Unevaluated, 4, 1}}) {
         for (const std::int64_t traced_passes : {c.least_traced, std::int64_t{6}}) {
             try {
                 const auto compiled = trace_at(c.name, c.shape, traced_passes * kChunk - 3);
@@ -1339,7 +1357,20 @@ void check_chunk_loops() {
                         if (passes < c.least_served)
                             fail("chunk loops: " + what + " answered below the loop's floor");
                         // (a loop inside the middle body, on a job with no middle pass: not reached)
-                        if (c.shape == Made::Nested && passes <= static_cast<std::int64_t>(loop->head) + loop->tail) {
+                        const bool no_middle = passes <= static_cast<std::int64_t>(loop->head) + loop->tail;
+                        // (a division of the middle's that the job could not evaluate, and does not read:
+                        // its own class, and the job is answered)
+                        if (c.shape == Made::Unevaluated && no_middle) {
+                            no_middle_pass_asked = true;
+                            if (std::count(result.signature.division_class.begin(), result.signature.division_class.end(),
+                                           plan::kDivisionNotEvaluated) == 0)
+                                fail("chunk loops: " + what + ": no division has the class \"not evaluated\", though the "
+                                     "middle's chunk is no size at this job");
+                            if (std::count(result.signature.count_class.begin(), result.signature.count_class.end(),
+                                           plan::kClassNotReached) == 0)
+                                fail("chunk loops: " + what + ": the middle's inner loop has a class, though the job never reaches it");
+                        }
+                        if (c.shape == Made::Nested && no_middle) {
                             no_middle_pass_asked = true;
                             if (std::count(result.signature.count_class.begin(), result.signature.count_class.end(),
                                            plan::kClassNotReached) == 0)
@@ -1353,7 +1384,7 @@ void check_chunk_loops() {
                         if (rows % kChunk) served += " " + std::to_string(passes);
                     }
                 }
-                if (c.shape == Made::Nested && !no_middle_pass_asked)
+                if ((c.shape == Made::Nested || c.shape == Made::Unevaluated) && !no_middle_pass_asked)
                     fail("chunk loops: " + c.name + ": no job without a middle pass was answered, so the inner loop's "
                          "class was never looked at");
                 std::printf("chunk loops: %-18s traced at %lld passes [head %u tail %u floor %lld]: exact at%s\n",
@@ -1439,8 +1470,9 @@ void check_layout_facts() {
     struct Traced { std::shared_ptr<plan::PlanVariant> variant; std::vector<foxburrow::StageResourcePlan> plans;
                     std::size_t nonzero = 0; std::size_t query_guards = 0; };
     // `through_view` 1: the crop's contiguous() is followed by a view, so the first operator sees only a view
-    // of the tensor whose flags were read (its guards come from the view's bases). 2: and the crop is a
-    // temporary, gone before that operator runs.
+    // of the tensor whose flags were read (its guards come from the view's bases). 2: and that tensor is
+    // gone before the operator runs (dropped at the end of its own statement; a temporary of the operator's
+    // statement would live until the operator had run).
     const auto trace_at = [](std::int64_t height, std::int64_t width, int through_view = 0) {
         Traced out;
         plan::PlanTrace trace("crop", 64, false);
@@ -1454,10 +1486,17 @@ void check_layout_facts() {
                                           kF.dtype(at::kHalf));
             const auto crop = fb::narrow(fb::narrow(canvas, 2, 0, h), 3, 0, w);
             // (the raw calls: what S9 has to see through)
-            auto result = through_view == 2
-                              ? fb::narrow(fb::narrow(canvas, 2, 0, h), 3, 0, w).contiguous().transpose(2, 3) + 1.0
-                              : through_view == 1 ? crop.contiguous().transpose(2, 3) + 1.0
-                                                  : crop.contiguous().to(at::kFloat);
+            at::Tensor result;
+            if (through_view == 2) {
+                at::Tensor view;
+                {
+                    const auto read = fb::narrow(fb::narrow(canvas, 2, 0, h), 3, 0, w).contiguous();
+                    view = read.transpose(2, 3);
+                }
+                result = view + 1.0;
+            } else {
+                result = through_view == 1 ? crop.contiguous().transpose(2, 3) + 1.0 : crop.contiguous().to(at::kFloat);
+            }
             const auto before = trace.guards().size();
             (void)fb::is_contiguous(fb::narrow(canvas, 3, 0, w));
             out.query_guards = trace.guards().size() - before;

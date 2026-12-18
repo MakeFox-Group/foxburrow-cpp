@@ -2284,6 +2284,11 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
                     unreadable(program_.sites[op.a].bytes))
                     return result;
         }
+        // (a field with no atom that cannot be read: refused before the operators are prepared and the
+        // program is replayed; one with an atom is looked at after them, below)
+        for (const auto& draft : drafts_)
+            for (const auto& [field, expr] : draft.fields)
+                if (unreadable(expr)) return result;
     }
     for (const auto& d : divisions_) {
         const auto operands = pool_.operands(d);

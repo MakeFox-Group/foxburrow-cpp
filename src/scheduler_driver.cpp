@@ -26,6 +26,8 @@
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/lora_bake.hpp"       // set_bake_thread_budget (bounded CPU bake lane)
 #include "foxburrow/cpu_meter.hpp"
+#include "foxburrow/progress.hpp"        // CancelledSignal
+#include "foxburrow/stage_failure.hpp"
 #include "foxburrow/stage_bus.hpp"       // stage load-context + publish_stage_timing (run_prep_on_cpu)
 #include "foxburrow/sdxl_stage_fusion.hpp"
 #include "foxburrow/broker.hpp"          // §7.10 speculation pre-warm decision
@@ -3237,7 +3239,22 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s,
             spdlog::info("[prep] {} deferred for physical host capacity: {}", s->id(), e.what());
     } catch (const std::exception& e) {
         clear_stage_load_context();
-        spdlog::error("bake-prep stage {} failed: {}", s->op_tag(), e.what());
+        // A prep whose job was withdrawn while it ran (its cancel poll threw CancelledSignal, or it failed
+        // on what the withdrawal took from under it) is not a failure: a prep touches no card, so there is
+        // no card fault to tell apart. Said as what it is; the stage is terminal already.
+        if (dynamic_cast<const CancelledSignal*>(&e) != nullptr
+            || withdrawn_failure(s.get(), e.what()) != WithdrawnFailure::NotWithdrawn) {
+            std::string how = withdrawn_state(*s);
+            if (how == "Failed")
+                if (const auto job = wq.get_job_for_stage(s->id()))
+                    how += ": " + failure_head(job->terminal_snapshot().error);
+            spdlog::info("[prep] stage {} ({}, job {}) ended: its job was withdrawn ({}){}", s->id(), s->op_tag(),
+                         s->job_id(), how,
+                         dynamic_cast<const CancelledSignal*>(&e) != nullptr
+                             ? std::string{} : " with \"" + failure_head(e.what()) + "\"");
+            return;
+        }
+        spdlog::error("bake-prep stage {} ({}, job {}) failed: {}", s->op_tag(), s->id(), s->job_id(), e.what());
         wq.on_stage_failed(s->id(), std::string("bake-prep: ") + e.what());
     }
 }

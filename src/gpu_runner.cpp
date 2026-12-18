@@ -10,6 +10,7 @@
 #include "foxburrow/stage_bus.hpp"      // set/clear_stage_load_context (loading <component> events)
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/scheduler.hpp"
+#include "foxburrow/stage_failure.hpp"
 #include "foxburrow/events.hpp"       // classify_error / ErrorClass::GpuFault (#66 hardware-fault offline)
 #include "foxburrow/model_cache.hpp"  // HostCapacityUnavailable (host pool full mid-stage)
 #include "foxburrow/shared_module_guard.hpp"   // poison_device at the offline gate
@@ -101,46 +102,6 @@ static void throw_armed_test_fault(const Stage& stage) {
 namespace foxburrow {
 
 namespace {
-
-// A failure text from the CUDA runtime or its libraries (cuBLAS, cuDNN, the
-// allocator, the engine's own kernels: native_kernel_residency.cpp prefixes
-// cudaGetErrorString with "native CUDA code"/"native CUDA inventory"), or a
-// sticky context fault. "unknown error" is here: on this
-// fleet it is a transient launch failure, CUDA-class but not sticky
-// (events.hpp is_sticky_gpu_fault says why).
-bool cuda_failure_text(const std::string& m) {
-    return m.find("CUDA error") != std::string::npos
-        || m.find("CUDA_ERROR") != std::string::npos
-        || m.find("cudaError") != std::string::npos
-        || m.find("cudaMalloc") != std::string::npos
-        || m.find("CUBLAS_STATUS") != std::string::npos
-        || m.find("cuBLAS") != std::string::npos
-        || m.find("cuDNN") != std::string::npos
-        || m.find("CUDNN_STATUS") != std::string::npos
-        || m.find("unknown error") != std::string::npos
-        || m.find("native CUDA code ") != std::string::npos
-        || m.find("native CUDA inventory ") != std::string::npos
-        || foxburrow::is_sticky_gpu_fault(m);
-}
-
-// The card's CUDA context is dying: the arena refuses further work
-// (fb::Arena::failed_completion) and the producer-completion path throws this.
-bool dead_card_text(const std::string& m) {
-    return m.find("memory is poisoned (dying context)") != std::string::npos;
-}
-
-// The work's job is no longer wanted: the user cancelled it (Cancelled), or the
-// queue failed it from outside, a torch or a preempt (Failed: work_queue.cpp
-// on_job_failed marks its stages so, and the pins they hold are exactly the
-// memory the kill promised). A composite counts once every member has gone.
-// The stage's cancel poll and the runner's failure path both ask this.
-bool work_withdrawn(const Stage& stage) {
-    const auto members = stage.composite_members();
-    if (!members.empty())
-        return std::all_of(members.begin(), members.end(),
-                           [](const auto& member) { return member->withdrawn(); });
-    return stage.withdrawn();
-}
 
 void fail_execution_members(const std::shared_ptr<Stage>& stage,
                             const std::string& reason) {
@@ -886,35 +847,10 @@ void GpuRunner::loop() {
                     std::weak_ptr<const fb::AllocOwner>(*sp)};
 
 
-                try {
+                {   // (a cancel's cleanup is the loop's: drop_retry_cache)
                     StageOutputFingerprintScope fingerprint_scope(stage, lane_);
                     stage.run(lane_, bus_);
                     _fb_trace.complete();
-                } catch (const foxburrow::CancelledSignal&) {
-                    // RELEASE THE WORKSPACE, KEEP THE MODELS.
-                    //
-                    // clear_input_cache() drops the retry cache, which
-                    // DELIBERATELY retains this stage's input tensors so an OOM
-                    // can re-run in place. On a cancel there is no retry coming,
-                    // so holding them just pins latents and activations that
-                    // nothing will read -- the same call the success path makes
-                    // below, for the same reason.
-                    //
-                    // Everything else unwinds on its own and SHOULD: the VRAM
-                    // reservation is RAII, and the intermediate tensors are
-                    // locals whose blocks return to the caching pool where the
-                    // next job reuses them.
-                    //
-                    // Deliberately NOT touching the component stores. The loaded
-                    // DiT/VAE/text encoder are content-addressed and shared; the
-                    // next job almost certainly wants the very same weights, and
-                    // evicting them here would turn a cancel into a multi-second
-                    // reload penalty for an unrelated job. Cancelling frees the
-                    // WORK, not the MODEL.
-                    const auto members = stage.composite_members();
-                    if (members.empty()) stage.clear_input_cache();
-                    else for (const auto& member : members) member->clear_input_cache();
-                    throw;
                 }
                 // This stage's own reservation is released by the time run()
                 // returns, so what remains is other holders.
@@ -1035,26 +971,35 @@ void GpuRunner::loop() {
         // poisoned-context throws are plain runtime_errors), still says
         // something about the card, so it keeps its own path: the offline
         // gate, the dead-card bounce and the health score need it.
+        // RELEASE THE WORKSPACE, KEEP THE MODELS: what every cancel of running work does, wherever in this
+        // loop it is recognised (the stage's own poll, a withdrawn job's failure taken as its cancel, a
+        // cancel during a retry). The retry cache DELIBERATELY retains the stage's input tensors so an OOM
+        // can re-run in place; on a cancel no retry is coming, so holding them just pins latents and
+        // activations nothing will read (idempotent with WorkQueue::cancel's own clear). Everything else
+        // unwinds by itself and SHOULD: the VRAM reservation is RAII and the intermediates are locals.
+        // Deliberately NOT the component stores: the loaded DiT/VAE/text encoder are content-addressed and
+        // shared, the next job almost certainly wants the same weights, and evicting them would turn a
+        // cancel into a multi-second reload for an unrelated job.
+        const auto drop_retry_cache = [&] {
+            if (!w) return;
+            const auto members = w->composite_members();
+            if (members.empty()) w->clear_input_cache();
+            else for (const auto& member : members) member->clear_input_cache();
+        };
         auto run_and_finish = [&]() {
             try {
                 run_work();
             } catch (const foxburrow::CancelledSignal&) {
                 throw;
-            } catch (const c10::Error&) {
-                throw;
-            } catch (const std::exception& e) {
+            } catch (const std::exception& e) {   // (c10::Error too: a withdrawn job's OOM is one)
                 const std::string what = e.what();
-                if (!w || !work_withdrawn(*w) || cuda_failure_text(what) || dead_card_text(what)
-                    || foxburrow::classify_error(what) == foxburrow::ErrorClass::GpuFault)
-                    throw;
-                spdlog::info("[gpu-{}] stage {} of withdrawn job {} ended with \"{}\" — "
-                             "taken as its cancel", lane_.index(), w->op_tag(), w->job_id(), what);
+                if (withdrawn_failure(w.get(), what) != WithdrawnFailure::Cancel) throw;
+                spdlog::info("[gpu-{}] stage {} of withdrawn job {} ({}) ended with \"{}\": taken as its cancel",
+                             lane_.index(), w->op_tag(), w->job_id(), withdrawn_state(*w), failure_head(what));
                 throw foxburrow::CancelledSignal{};
             }
         };
 
-        // Is a thrown error a CUDA out-of-memory? (c10::OutOfMemoryError, or any
-        // c10::Error whose message carries the allocator's OOM text.)
         // A BYTE-GATE refusal: the arena's throw_oom tags every refusal with
         // its class, and "byte-gate" means the card demonstrably had the
         // bytes (admissible >= ask, driver free beyond the rescue quantum)
@@ -1069,25 +1014,8 @@ void GpuRunner::loop() {
             const std::string m = e.what();
             return m.find("[fb-class=byte-gate]") != std::string::npos;
         };
-        auto is_oom = [](const std::exception& e) {
-            const std::string m = e.what();
-            return m.find("out of memory") != std::string::npos
-                || m.find("CUDA out of memory") != std::string::npos
-                // cuBLAS/cuDNN handle/workspace alloc failures are VRAM pressure
-                // too (the prod cublasCreate flood) — drive them through the
-                // hard-evict-and-retry backstop instead of hard-failing the job.
-                || m.find("CUBLAS_STATUS_ALLOC_FAILED") != std::string::npos
-                || m.find("CUDNN_STATUS_ALLOC_FAILED") != std::string::npos
-                || m.find("cublasCreate") != std::string::npos
-                // NVENC resource failures are VRAM pressure in the FOREIGN
-                // region (sessions/surfaces allocate driver-side, outside the
-                // carve). The backstop's hard-evict + emptyCache returns
-                // stock-held segments to the driver — exactly the pool NVENC
-                // draws from — so the retry genuinely can succeed. This is the
-                // open-path phrasing; the init path says "out of memory" and
-                // is caught by the first pattern.
-                || m.find("out of VRAM headroom") != std::string::npos;
-        };
+        // (c10::OutOfMemoryError, or any error whose message carries an OOM text: is_oom_text)
+        auto is_oom = [](const std::exception& e) { return is_oom_text(e.what()); };
 
         try {
             run_and_finish();
@@ -1102,6 +1030,7 @@ void GpuRunner::loop() {
             // work nobody wants.
             spdlog::info("[gpu-{}] stage CANCELLED mid-run — unwinding, lane released",
                          lane_.index());
+            drop_retry_cache();
             // FALL THROUGH -- do NOT rethrow.
             //
             // There is no outer frame to catch this. The sibling catch(...) below
@@ -1247,7 +1176,34 @@ void GpuRunner::loop() {
             // succeeding on a sibling card (round-7 audit). The offline gate
             // still reads cls_msg, so the bricked card is not re-picked.
             const bool oom_origin = cls_oom;
-            if (is_oom(e) && !card_was_offline) {
+            // WORK WITHDRAWN WHILE THE LADDER RUNS (design 1.3). Nothing below is owed to a job nobody
+            // wants: asked at the top and again before each rung (the inventory and teardown, the in-place
+            // retry, the torch, the requeue and bounce), on the LAST failure's text. Cancel: the failure
+            // is taken as the cancel (cancelled_in_retry: no retry, torch, requeue, failure or health
+            // mark). CardFault: the card itself faulted, so only the card-health tail runs (the error
+            // count, the escalation and the offline gate): the next job must not get a poisoned card.
+            bool withdrawn_fault = false;
+            const auto left_withdrawn = [&]() -> bool {
+                if (cancelled_in_retry || withdrawn_fault) return true;
+                switch (withdrawn_failure(w.get(), cls_msg)) {
+                    case WithdrawnFailure::NotWithdrawn: return false;
+                    case WithdrawnFailure::Cancel:
+                        cancelled_in_retry = true;
+                        spdlog::info("[gpu-{}] stage {} of withdrawn job {} ({}) ended with \"{}\": taken as "
+                                     "its cancel, no recovery run", lane_.index(), w->op_tag(), w->job_id(),
+                                     withdrawn_state(*w), failure_head(cls_msg));
+                        return true;
+                    case WithdrawnFailure::CardFault:
+                        withdrawn_fault = true;
+                        spdlog::warn("[gpu-{}] stage {} of withdrawn job {} ({}) ended with a card fault: no "
+                                     "recovery for the job, the card's health is still judged: {}",
+                                     lane_.index(), w->op_tag(), w->job_id(), withdrawn_state(*w),
+                                     failure_head(cls_msg));
+                        return true;
+                }
+                return false;
+            };
+            if (is_oom(e) && !card_was_offline && !left_withdrawn()) {
                 // THE INVENTORY (owner-requested): every OOM prints what is
                 // actually on the card — named components with sizes, the
                 // unnamed rollup, arena bands, stock, driver — so "that VAE
@@ -1391,7 +1347,9 @@ void GpuRunner::loop() {
                 // cancelled_in_retry (the scope the torch gate shares) and
                 // re-assigned from e2 in both retry handlers below.
                 std::shared_ptr<Stage>* sp = &w;
-                if (sp && *sp
+                if (left_withdrawn()) {
+                    // (withdrawn during the teardown: no retry, and no escalation below)
+                } else if (sp && *sp
                            && (*sp)->oom_attempts() < kStageOomRetryCap) {
                     // The VIDEO OOM timer-drain ladder that lived here is GONE
                     // (card-state machine): image and video never co-reside, so
@@ -1446,7 +1404,8 @@ void GpuRunner::loop() {
             // peers for a fault that is not capacity — maltose dev=8 killed 4
             // peer jobs, dropped 0 MiB, and the post-torch retry failed on
             // 5 MiB. Those go straight to the requeue/reassign exit below.
-            if (!recovered && !cancelled_in_retry && cls_oom && cls_byte_gate && !card_was_offline) {
+            if (!recovered) (void)left_withdrawn();   // before the torch
+            if (!recovered && !cancelled_in_retry && !withdrawn_fault && cls_oom && cls_byte_gate && !card_was_offline) {
                 // HEAD plus the tag, never the tail: the arena's refusal is a
                 // c10::Error whose what() carries the full backtrace AFTER
                 // the tag, so "the last 220 chars" was 220 chars of frame
@@ -1468,7 +1427,7 @@ void GpuRunner::loop() {
                              lane_.index(), m.substr(0, cut),
                              cut < m.size() ? " ..." : "");
             }
-            if (!recovered && !cancelled_in_retry && cls_oom && !cls_byte_gate && !card_was_offline) {
+            if (!recovered && !cancelled_in_retry && !withdrawn_fault && cls_oom && !cls_byte_gate && !card_was_offline) {
                 auto* sp = &w;
                 // Universal R2: a Stage torches with its own progress stamp; an
                 // atomic Job torches with a synthetic stage id + its single
@@ -1547,6 +1506,8 @@ void GpuRunner::loop() {
             // A cancel is not a failure: WorkQueue::cancel already marked the
             // work Cancelled, so terminalising it here would overwrite that with
             // an error the user did not cause.
+            if (!recovered) (void)left_withdrawn();   // before the requeue and the bounce
+            if (cancelled_in_retry) drop_retry_cache();
             if (!recovered && !cancelled_in_retry) {
                 if (!cls_oom) {
                     spdlog::error("[gpu-{}] runner: work failed: {}",
@@ -1674,7 +1635,7 @@ void GpuRunner::loop() {
                 const bool cls_fault = !cls_oom && !cls_dead &&
                     (foxburrow::classify_error(cls_msg) == foxburrow::ErrorClass::GpuFault
                      || foxburrow::is_sticky_gpu_fault(cls_msg));
-                if (oom_origin || cls_oom || cls_dead) {
+                if (!withdrawn_fault && (oom_origin || cls_oom || cls_dead)) {
                     // A DEAD CARD'S STAGE IS NEVER RE-QUEUED LOCALLY. Its
                     // cached inputs are tensors on the dying device, and
                     // take_or_cached on the next card synchronises that
@@ -1732,7 +1693,9 @@ void GpuRunner::loop() {
                         // else: cls_msg stands (fault / terminal), true class.
                     }
                 }
-                if (!requeued) {
+                if (withdrawn_fault) {
+                    drop_retry_cache();   // (the job is gone already: nothing to fail, nothing to re-run)
+                } else if (!requeued) {
                     if (auto* sp = &w) {
                         fail_execution_members(*sp, fail_msg);
                     }

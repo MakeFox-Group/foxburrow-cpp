@@ -490,6 +490,23 @@ Rules for this list (owner, 2026-12-16):
   did.
 - [ ] **P3** Remaining work items 1-6 and 8-14 (section above "Contents"); item 7 is done. Each is crossed off
   there and here when measured.
+  READING 12-17 23:11 local (owner check: logs/plan_snapshots/10.0.2.50.jsonl since build 5c461ff5, 20:36
+  local = 02:36Z, and glucose's [plan] log lines). DISCARDS: 2 in the log since 20:36, both at 21:34-21:35
+  (h3_text_encode, h3_dit_sample: "a ninth variant ... a size is pinned to a value"): E9 and E10, the frozen
+  sizes, fixed and proven by round 39; 0 since, in every snapshot of every op. FAILURES 0. NOT SETTLED, and
+  not judgeable yet: the record holds three windows (02:44-03:29Z, 03:49-04:29Z, 04:39-05:09Z: 46, 40 and 30
+  min), each beginning on a new build, whose store starts empty (§8: per build hash), so each window is first
+  sightings: "no variant yet" is the largest kind in every window (one per new key), then R3 coverage kinds
+  (a symbol's range/values: verification traces as coverage fills), with "no variant applies" falling once
+  E14-class splits are counted. Template answer share at each window's end (answered / (answered + full
+  traces)): sdxl vae_decode 23% -> 32% -> 39%, vae_encode 15/30/25%, denoise_base 11/16/0%, moss ops to
+  43-47% in the last window, ltx text/connect 43-50%, h3 dit 35-40%, h3 vae_decode 11-29%, tagger 99%;
+  sdxl text_encode 0% by design (a key per prompt structure, E8 note). SDXL vae_decode's 290 keys in 30 min are
+  structure, bounded: card 2 x hires 2 x tile rung 16 x batch 2 x local 2 x source.contiguous 2 (at most 512;
+  every job plans one key per tile candidate), so its "no variant yet" count ends when the combinations have
+  been seen; not a defect. Items 3, 4, 5, 8, 9, 11, 12 stay open: their closing reading needs hours of prod
+  traffic on ONE build (traces per hour falling as coverage fills), and every test round on glucose starts a
+  new build. Read again once a build has served prod for 6 h or more without a restart.
 - [x] **P4** INVENTORY (12-17, owner: "write it ALL, every plan, every model, every family, before a single bit
   of code runs again"). Read item by item against the code; what is still UNWRITTEN:
   - [x] **P4a** §12 "Rules, differential": a unit tool running every plan rule (plan_rules.cpp) against

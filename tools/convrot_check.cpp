@@ -105,6 +105,49 @@ int check_one(int64_t M, int64_t K, c10::ScalarType dt, bool fast_path_possible)
     return fails;
 }
 
+// The rows cuBLASLt's int8 GEMM wants (a multiple of 32) are made where the activation is quantised, for every
+// row count alike (plan design E20): the rows past M are zeros, the rows before them are what an unpadded
+// quantisation gives, and a linear over M rows gives, row for row, what a linear over those rows alone gives
+// whether M is a multiple of 32 or not.
+int check_row_pad(int64_t K, c10::ScalarType dt) {
+    constexpr int64_t kAligned = 64, kUnaligned = 65, kOutputs = 96, kAlign = 32;
+    torch::manual_seed(4321 + K);
+    const auto options = torch::TensorOptions().device(torch::kCUDA);
+    const auto x = torch::randn({kUnaligned, K}, options.dtype(torch::kFloat32)).to(dt);
+    int fails = 0;
+    {
+        auto [plain, plain_scale] = foxburrow::int8cr::rotate_and_quantize_rows(x);
+        auto [padded, padded_scale] = foxburrow::int8cr::rotate_and_quantize_rows(x, foxburrow::int8cr::kGroupSize, kAlign);
+        torch::cuda::synchronize();
+        const int64_t rows = padded.size(0);
+        const bool shape = rows == (kUnaligned + kAlign - 1) / kAlign * kAlign && padded_scale.size(0) == kUnaligned;
+        const int64_t differ = shape ? padded.narrow(0, 0, kUnaligned).ne(plain).sum().item<int64_t>() : -1;
+        const int64_t nonzero = shape ? padded.narrow(0, kUnaligned, rows - kUnaligned).ne(0).sum().item<int64_t>() : -1;
+        const int64_t scales = shape ? padded_scale.ne(plain_scale).sum().item<int64_t>() : -1;
+        std::printf("  padded rows     K=%-6lld %-9s  rows=%lld  q-mismatch=%lld  pad-nonzero=%lld  scale-mismatch=%lld\n",
+                    (long long)K, c10::toString(dt), (long long)rows, (long long)differ, (long long)nonzero,
+                    (long long)scales);
+        if (!shape || differ != 0 || nonzero != 0 || scales != 0) fails++;
+    }
+    {
+        const auto weight = torch::randint(-127, 128, {kOutputs, K}, options.dtype(torch::kInt8));
+        const auto weight_scale = torch::rand({kOutputs}, options.dtype(torch::kFloat32)) * 0.01f + 0.001f;
+        const auto whole = foxburrow::int8cr::int8_convrot_linear(x, weight, weight_scale, torch::Tensor{});
+        const auto aligned = foxburrow::int8cr::int8_convrot_linear(x.narrow(0, 0, kAligned).contiguous(), weight,
+                                                                   weight_scale, torch::Tensor{});
+        torch::cuda::synchronize();
+        // (bit for bit: the two are compared as the integers their formats store)
+        const auto bits = [](const torch::Tensor& t) {
+            return t.contiguous().view(t.element_size() == 2 ? torch::kInt16 : torch::kInt32);
+        };
+        const int64_t differ = bits(whole.narrow(0, 0, kAligned)).ne(bits(aligned)).sum().item<int64_t>();
+        std::printf("  linear, 65 rows against its first 64  K=%-6lld %-9s  bit-mismatch=%lld\n", (long long)K,
+                    c10::toString(dt), (long long)differ);
+        if (differ != 0) fails++;
+    }
+    return fails;
+}
+
 }  // namespace
 
 int main() {
@@ -119,6 +162,7 @@ int main() {
         fails += check_one(37, 5120,  dt, true);
         fails += check_one(9,  25600, dt, false);
     }
+    for (c10::ScalarType dt : {c10::ScalarType::BFloat16, c10::ScalarType::Half}) fails += check_row_pad(5120, dt);
     std::printf(fails ? "convrot_check: FAIL (%d)\n" : "convrot_check: OK\n", fails);
     return fails ? 1 : 0;
 }

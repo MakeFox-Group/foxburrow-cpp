@@ -238,5 +238,63 @@ most of those internal things, so we don't need to get picky about them."
   full model (5 of 8 steps), confirmed by a small A/B on glucose (0.33, 0.5, 0.6 on the same sources) before
   it is set.
 
+## Second round of answers (owner 2026-12-18). THIS FILE IS AN ACTION PLAN: nothing below is done yet.
+
+Facts were checked 12-18 against the code, the prod and test databases and the burrows before each was asked.
+
+- **MOSS LoRAs on glucose: DO IT ("fix it and copy it").** Found: prod catalogue 116 MOSS LoRAs; maltose
+  holds 116, sucrose 115, glucose 19 (97 missing). Prod `lora_servers` id 2 (Glucose) has
+  `install_base_dirs` NULL; Sucrose's row has `moss`. Actions: (1) set glucose's row to `moss` (a prod row
+  change, ordered here); (2) copy the missing MOSS LoRA files from maltose's `loras/moss` to glucose's
+  (read from maltose only; never a restart: glucose picks files up live); (3) verify by hash that glucose
+  then holds every catalogue MOSS LoRA, and find sucrose's one missing file. Also to answer in this item:
+  why the install path let glucose fall behind silently (ties to the readiness design above).
+- **8-step MOSS: SET ASIDE** ("we don't use 8-step MOSS. We might consider it later"). No work. For the
+  day it is picked up: `kromoss8step` is the OPD-priming checkpoint merged with a LoRA distilled from
+  another checkpoint (`conf/foxburrow.ini:368`); `mossImage_sft8step` is a pairing the model card does not
+  list; both are on glucose and maltose only, `enabled = 0` on prod.
+- **Default negatives: being discussed** (see the reply of 12-18). Owner: test's default is updated to match
+  prod's, and the relevant embedding names from test's list go back in, now that embeddings and their
+  aliases exist. Found: prod `lazyloli, bad anatomy, bad quality, low quality, signature, watermark,
+  patreon, username, (human)`; test `lazyloli, boring_e621_fluffyrock_v4, deformityv6, easynegative,
+  bad-hands-5, bad anatomy, low quality, signature, logo, watermark`.
+- **Prompt Assist LoRA limits: REMOVE** the instructions that limit the number of LoRAs or their total
+  weight (`conf/moss_assist_prompt.txt:173`, `:181`, and every other line and worked example that states
+  or applies them; every assist prompt file is searched for the same rule). Prompt Assist is edited only
+  for this named change.
+- **Admin queue search timeouts: being discussed** (a text index; see the reply of 12-18).
+- **Repeat "Yes" on an old Animate price question: FINE AS IT IS.** No work.
+- **NuGet packages: UPDATE all where safe without major code rewrites; minor fixes for new versions are
+  fine.** Found 12-18 (`dotnet list package --vulnerable`): SixLabors.ImageSharp 3.1.12 (4 high, 2
+  moderate), System.Text.Json 10.0.0 (2 high), MySqlConnector 2.5.0 (1 moderate). Latest: ImageSharp 4.1.4,
+  System.Text.Json 11.0.1, MySqlConnector 3.0.0 (all major steps). Action: for every package, the newest
+  release that clears its advisories within what the code can take (a patched release of the current major
+  first; a major step only where its changes are minor for us), build with warnings as errors, test on the
+  test bot. Research each package's release notes first.
+- **Output image check override: admins only is CORRECT. Leave it.** No work.
+- **Backups: NOT OURS TO TOUCH** (owner: "you don't fuck with these things. If there's a sysadmin problem,
+  the proper agent will deal with it. If the bot is having trouble because of the backups, the bot is the
+  problem, not the backups."). Two action items instead:
+  1. Find out why the database strains under that load (12-17 20:00: MariaDB's I/O stall averaged 6.5% for
+     five minutes during five parallel ZFS sends and the hourly snapshots; a website query timed out and
+     group menus slowed). The hardware should be more than capable: investigate MariaDB's configuration and
+     the bot's queries (buffer pool, flush settings, what the slow queries were), read-only.
+  2. The bot recovers gracefully from short SQL server outages and delays: every database call path is
+     reviewed for what it does on a timeout or a lost connection (retry where safe, a clear message to the
+     user, never a dropped website connection or a lost job). Duplication search: every place a
+     MySqlException or a command timeout is handled today.
+- **Housekeeping: CLEAN UP.**
+  1. Delete the stray `ithp` at the engine repo root (an untracked 2,647-line copy of one header, 12-16).
+  2. `~/claude-fable`'s old plan files: remove those fully implemented or no longer relevant
+     (design-per-job-lock-2026-11-23, decisions-2026-12-09-assist-build, plan-six-items-2026-11-23,
+     design-lora-tag-blacklist-2026-11-30, moss-prompt-assist-research: each skimmed first);
+     plan-video-models-2026-12-14 stays (below).
+  3. **`docs` in both repositories: an action item of reading and discussing, not done now.** Skim every
+     file, decide what is worth keeping, and remove design plans and documentation that are no longer
+     directly relevant (most have not been touched in three months). The proposal of what goes and what
+     stays is put to the owner before anything is deleted.
+- **Video models plan (`~/claude-fable/plan-video-models-2026-12-14.md`): LEFT as it is.** It is the next
+  major task in the coming days, taken up on the owner's word.
+
 ## Items still to discuss
 Every other item of the source list, in the owner's order.

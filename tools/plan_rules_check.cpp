@@ -234,6 +234,10 @@ std::vector<Case> cases() {
         return {fb::reshape(in({d[0], d[1], d[2]}).transpose(0, 1), {d[1], d[0] * d[2]})}; }});
     c.push_back({"reshape_empty", abc, [](D d) -> T {     // (an empty tensor views: resize strides)
         return {fb::reshape(in({d[0], 0, d[1]}).transpose(0, 2), {d[1] * d[0], 0, 1})}; }});
+    c.push_back({"reshape_empty_rank", abc, [](D d) -> T {   // (rank changes: the resize loop at another rank)
+        return {fb::reshape(in({0, d[0], d[1]}).transpose(0, 2), {d[1] * d[0], 0})}; }});
+    c.push_back({"view_empty", abc, [](D d) -> T {           // (view, not reshape, of an empty tensor)
+        return {fb::view(in({d[0], d[1], 0}), {d[0], 1, d[1], 0})}; }});
     c.push_back({"reshape_empty_same", abc, [](D d) -> T {   // (an empty tensor's unchanged shape: its strides)
         return {fb::reshape(in({d[0], 0, d[1]}).transpose(0, 2), {d[1], 0, d[0]})}; }});
     c.push_back({"expand", abc, [](D d) -> T { return {fb::expand(in({d[0], 1, d[2]}), {d[0], d[1], d[2]})}; }});

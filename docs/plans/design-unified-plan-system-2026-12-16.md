@@ -11,7 +11,7 @@ service. Every discovery is written into this file the moment it is made (owner,
 
 **12-17 ~19:00: owner ordered glucose back into prod; workers id 43 set enabled = 1 (build 43, conf/foxburrow.ini);
 owner reloads the bot. Item 1: owner "just go with it", compares on prod.**
-- [ ] **E7** (FOUND ON PROD 12-17 19:39, glucose's first hour back) h3_dit_sample at 768x1344 (second pass, VDN
+- [x] **E7** (FOUND ON PROD 12-17 19:39, glucose's first hour back) h3_dit_sample at 768x1344 (second pass, VDN
   attention): "template discarded: R2: allocation 742 (21823488 bytes) made by aten::empty inside aten::matmul is
   no output's storage". H3 VDN's batched matmuls on a transposed operand (readout = q @ state^T and kin) take
   _matmul_impl's batched path, whose reshape of the expanded operand cannot view and copies: a temporary inside
@@ -25,6 +25,18 @@ owner reloads the bot. Item 1: owner "just go with it", compares on prod.**
   aten::mv and aten::dot. plan_rules_check: every branch a case (matmul_4d_t is the prod failure), plus
   check_matmul_reference (the decomposition's output layout against LibTorch's own matmul on CPU tensors, whose
   _matmul_impl is CUDA's). Calls with an operand requiring grad keep LibTorch's matmul (its rule; R2 refuses).
+  E7 FOLLOW-UPS (audits 65-67): no Meta kernel for aten::dot in stock LibTorch: dot_meta (CUDA dot_cuda's checks,
+  one 0-D output; 3d142d79); the fold's a.t() operand and transposed-copy output dropped (reachable only through
+  requires_grad, which keeps LibTorch's matmul; dd549491); view_strides lacked ATen computeStride's empty-tensor
+  branch (TensorUtils.cpp:337-359: an empty tensor always views; 1dc48b90); cases for the vector bmm path, the
+  fold with b larger, the empty fold, empty reshape/view at other ranks. plan_rules_check PASSED (214 cases,
+  5,107 comparisons, 432 against LibTorch's matmul). Glucose restarted on 1dc48b90 at 20:01 (owner 12-17: free to
+  restart glucose while it serves prod). E7 CLOSED.
+  PROD HOUR 1 (glucose, 19:30-20:10, build 43): 1 discard (E7, fixed), 0 other [error] lines; every other op went
+  from full traces to template answers with none discarded: h3 (dit 2 template / 9 trace, vae 2/6, image encode
+  5/1), moss (dit 3/7, vae 4/6), ltx (text encode 30/4, vae 12/32), sdxl (vae_decode 155/661, vae_encode 32/300,
+  denoise_base 4/31), upscale rrdb 2/4. The tagger: 5,040 answers, p99 0.048 ms. Coverage fills per key as R3
+  designs it; read on from logs/plan_snapshots/10.0.2.50.jsonl.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

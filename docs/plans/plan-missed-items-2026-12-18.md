@@ -363,6 +363,14 @@ Work is engine-first within a tier so one build and one test round cover as much
   Confirming run T0 owed BEFORE the code: two MOSS enhance jobs, RealESRGAN_x2plus, 768x1024 then 800x1056;
   confirmed if the second discards naming aten::empty_strided (48·H·W) against aten::empty (24·H·W), 3
   allocations apart.
+  - **T0 RUN 12-18 10:13 (glucose, build 1ef234eb, tools/testset/round42_rrdb_t0.ini): CONFIRMED.** Both
+    cards discarded the 13-alternative key at 800x1056: "first differing allocation 18732: 40550400 bytes by
+    aten::empty_strided = 48HW against 20275200 by aten::empty = 24HW; 36478 allocations against 36482".
+    The counts are 4 apart, not 3: the variant that answered was variant 1 of 2, made earlier today at
+    another size (the 768x1024 job itself was refused by "guard 25 at rule aten::contiguous" and traced
+    variant 2), so the number of crops that alias in it and copy at 800x1056 is its own. The first
+    difference is the one predicted. The key is exact-only on this build from here; the fix is Part 2
+    (written, da4da1ec) and S9.
 - 2.2c (the steps as first written) (owner 12-18: "if you know about a defect, fixing it MUST be part of the todo
   plan"): the upscale rrdb template discard above. Steps: (1) root cause from the design agent's file
   (`design-discards-2026-12-18.md`, rolled in here when it lands); (2) the fix written, for the whole class

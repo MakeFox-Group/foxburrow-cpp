@@ -325,14 +325,13 @@ std::string compare_plans(const std::vector<StageResourcePlan>& templated, const
         if (a.operator_invocations != b.operator_invocations)
             return where + "operator_invocations" + A + std::to_string(a.operator_invocations) + B +
                    std::to_string(b.operator_invocations);
-        const auto scale = std::max({1.0, std::abs(a.compute_operations), std::abs(b.compute_operations)});
-        if (std::abs(a.compute_operations - b.compute_operations) > 1e-9 * scale)
+        if (work_differs(a.compute_operations, b.compute_operations))
             return where + "compute_operations" + A + std::to_string(a.compute_operations) + B +
                    std::to_string(b.compute_operations);
         if (a.once_operator_invocations != b.once_operator_invocations)
             return where + "once_operator_invocations" + A + std::to_string(a.once_operator_invocations) + B +
                    std::to_string(b.once_operator_invocations);
-        if (std::abs(a.once_compute_operations - b.once_compute_operations) > 1e-9 * scale)
+        if (work_differs(a.once_compute_operations, b.once_compute_operations))
             return where + "once_compute_operations" + A + std::to_string(a.once_compute_operations) + B +
                    std::to_string(b.once_compute_operations);
         if (a.convolution_plans.size() != b.convolution_plans.size() || a.attention_plans.size() != b.attention_plans.size() ||
@@ -1248,17 +1247,56 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                     //  for a difference the trace-to-variant step made)
                     const auto& td = used->drafts();
                     const auto& vd = traced.variant->drafts();
+                    // (each work field R4 compares, where it differs: the value, then the baseline in brackets)
+                    const auto field = [](std::string_view name, double a, double a_base, double t,
+                                          std::optional<double> v, double v_base) {
+                        return fmt::format("{} template {:.0f} [{:.0f}], trace {:.0f}, the trace's variant {} [{:.0f}]",
+                                           name, a, a_base, t, v ? fmt::format("{:.0f}", *v) : std::string("n/a"),
+                                           v_base);
+                    };
                     for (std::size_t k = 0; k < answer->size() && k < traced.plans.size() && k < 4; ++k) {
-                        const auto a = (*answer)[k].compute_operations, t = traced.plans[k].compute_operations;
-                        if (a == t) continue;
-                        replays += fmt::format(
-                            "{}alternative {} compute: template {:.0f} (baseline {:.0f}), trace {:.0f}, the trace's "
-                            "variant {:.0f} (baseline {:.0f})",
-                            replays.empty() ? "" : "; ", k, a,
-                            k < td.size() ? td[k].plan.compute_operations - td[k].traced_use_compute : 0.0, t,
-                            k < retraced.plans.size() ? retraced.plans[k].compute_operations : 0.0,
-                            k < vd.size() ? vd[k].plan.compute_operations - vd[k].traced_use_compute : 0.0);
+                        const auto& a = (*answer)[k];
+                        const auto& t = traced.plans[k];
+                        const PlanDraft* ad = k < td.size() ? &td[k] : nullptr;
+                        const PlanDraft* vdk = k < vd.size() ? &vd[k] : nullptr;
+                        const StageResourcePlan* v = retraced.applies && k < retraced.plans.size() ? &retraced.plans[k]
+                                                                                                    : nullptr;
+                        std::string parts;
+                        const auto add = [&](std::string text) { parts += (parts.empty() ? "" : ", ") + std::move(text); };
+                        if (a.operator_invocations != t.operator_invocations)
+                            add(field("invocations", static_cast<double>(a.operator_invocations),
+                                      ad ? static_cast<double>(ad->plan.operator_invocations) -
+                                               static_cast<double>(ad->traced_use_invocations) : 0.0,
+                                      static_cast<double>(t.operator_invocations),
+                                      v ? std::optional<double>(static_cast<double>(v->operator_invocations)) : std::nullopt,
+                                      vdk ? static_cast<double>(vdk->plan.operator_invocations) -
+                                                static_cast<double>(vdk->traced_use_invocations) : 0.0));
+                        if (work_differs(a.compute_operations, t.compute_operations))
+                            add(field("compute", a.compute_operations,
+                                      ad ? ad->plan.compute_operations - ad->traced_use_compute : 0.0,
+                                      t.compute_operations,
+                                      v ? std::optional<double>(v->compute_operations) : std::nullopt,
+                                      vdk ? vdk->plan.compute_operations - vdk->traced_use_compute : 0.0));
+                        if (a.once_operator_invocations != t.once_operator_invocations)
+                            add(field("once invocations", static_cast<double>(a.once_operator_invocations),
+                                      ad ? static_cast<double>(ad->plan.once_operator_invocations) -
+                                               static_cast<double>(ad->traced_once_use_invocations) : 0.0,
+                                      static_cast<double>(t.once_operator_invocations),
+                                      v ? std::optional<double>(static_cast<double>(v->once_operator_invocations))
+                                        : std::nullopt,
+                                      vdk ? static_cast<double>(vdk->plan.once_operator_invocations) -
+                                                static_cast<double>(vdk->traced_once_use_invocations) : 0.0));
+                        if (work_differs(a.once_compute_operations, t.once_compute_operations))
+                            add(field("once compute", a.once_compute_operations,
+                                      ad ? ad->plan.once_compute_operations - ad->traced_once_use_compute : 0.0,
+                                      t.once_compute_operations,
+                                      v ? std::optional<double>(v->once_compute_operations) : std::nullopt,
+                                      vdk ? vdk->plan.once_compute_operations - vdk->traced_once_use_compute : 0.0));
+                        if (!parts.empty())
+                            replays += fmt::format("{}alternative {}: {}", replays.empty() ? "" : "; ", k, parts);
                     }
+                    // (bounded: the reason is logged and kept in the store)
+                    if (replays.size() > 2000) replays = replays.substr(0, 2000) + "...";
                 } catch (const std::exception& e) {
                     replays = std::string("the replays could not be compared: ") + e.what();
                 }

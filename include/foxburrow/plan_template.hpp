@@ -172,6 +172,13 @@ struct ReplayAllocation {
 // after which their pools differ, said with each side's maker. Empty when they agree.
 std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAllocation>& a_record,
                              const PlanVariant& b, const std::vector<ReplayAllocation>& b_record);
+// R4's tolerance for work (compute operations, a double sum): equal within 1e-9 of the larger. One rule for
+// compare_plans and the diagnoses that explain its mismatches.
+inline bool work_differs(double a, double b) {
+    const auto scale = std::max({1.0, a < 0 ? -a : a, b < 0 ? -b : b});
+    const auto d = a - b;
+    return (d < 0 ? -d : d) > 1e-9 * scale;
+}
 // One library-operator use's work in an evaluation (PlanVariant::evaluate's `uses`): its kind and evaluated
 // geometry, how many times the loop structure runs it, and the work that adds (executions x the prepared use's).
 struct UseWork {

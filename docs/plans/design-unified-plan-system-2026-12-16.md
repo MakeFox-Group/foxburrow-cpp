@@ -328,6 +328,13 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   query-tile loop's short last tile at token counts not a multiple of 128 (832x1216: 3952 and 988 tokens;
   768x1024 is a multiple, though, and also mismatched); a compile-size baseline. The error ratio between the two
   sizes, 1.660, against the token-count ratio squared, 1.654, points at an attention-like quadratic term.
+  AUDIT 89 (12-18, Sonnet; 9736f6b2): no HIGH. Fixed before round 43 ran (its build stopped again): (MEDIUM)
+  the per-alternative report fired on any inexact compute and never on invocations or the once-a-stage part:
+  it now reports each work field R4 compares (invocations, compute, once invocations, once compute) where R4's
+  own rule says it differs, each with its baseline; R4's tolerance is one function, work_differs
+  (plan_template.hpp), used by compare_plans, diagnose_use_work and the report; (LOW) a trace variant that does
+  not apply prints "n/a", not 0; (LOW) the diagnosis is bounded at 2,000 characters (it is logged and stored
+  with the discard); <cmath> dropped where nothing uses it.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

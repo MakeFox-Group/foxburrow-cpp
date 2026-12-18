@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <functional>
 #include <limits>
 #include <map>
@@ -1961,8 +1960,7 @@ std::string diagnose_use_work(std::vector<UseWork> a, std::vector<UseWork> b) {
             ++j;
         } else {
             // (R4's own tolerance: a difference it passes is not listed)
-            const auto scale = std::max({1.0, std::abs(ma[i].compute), std::abs(mb[j].compute)});
-            if (ma[i].executions != mb[j].executions || std::abs(ma[i].compute - mb[j].compute) > 1e-9 * scale) {
+            if (ma[i].executions != mb[j].executions || work_differs(ma[i].compute, mb[j].compute)) {
                 if (na++ < 4) only_a += (only_a.empty() ? "" : "; ") + text(ma[i]);
                 if (nb++ < 4) only_b += (only_b.empty() ? "" : "; ") + text(mb[j]);
             }

@@ -81,9 +81,20 @@ a burrow that has the LoRA ready, that is fixed here.
 5. For the record only (no gate): how long a full re-read takes per burrow after the version number is
    raised, since during it those LoRAs do not exist for users.
 
+### Models are treated as LoRAs are (owner 2026-12-18)
+"LoRAs and models should be basically treated the same. We don't want a user waiting on burrow A to hash
+shit if burrow B could have taken the work."
+- Every rule above applies to the model file: a model that is not hashed and ready does not exist. The
+  burrow rejects a job naming it at intake as an unknown model, does not advertise it, and never waits: the
+  dispatcher's five-minute `await_ready` calls (`dispatcher.cpp:1105`, `:1646`) are removed with the LoRA ones.
+- The bot's one availability function answers for models too; assignment only considers burrows that have
+  the model ready, so the work goes to burrow B while burrow A hashes.
+- Duplication search for this item therefore covers every `await_ready` caller and every reader of a
+  burrow's model list in the bot, as well as the LoRA ones.
+
 ### Open with the owner
-- Checkpoints: the same dispatcher wait exists for the model file itself (five minutes,
-  `dispatcher.cpp:1105`, `:1646`). Same treatment in this item, or its own item?
+- The other files a job can name (VAE overrides, upscalers, embeddings, and each family's own components:
+  text encoders, video VAEs): the same rule for all of them, or models and LoRAs only?
 
 ## Items still to discuss
 Every other item of the source list, in the owner's order.

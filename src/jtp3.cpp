@@ -63,8 +63,9 @@ torch::Tensor NaFlexEmbedsImpl::forward(const torch::Tensor& patches,
 {
     // patches: [B, S, 768]  (S = max_seq_len, padded with zeros)
     // patch_coord: [B, S, 2] (y, x); padding is (0, 0).
-    TORCH_CHECK(fb::rank(patches) == 3 && fb::dim(patches, 2) == kJTP3PatchInDim,
-                "NaFlexEmbeds: expected [B, S, 768] patches");
+    if (fb::rank(patches) != 3 || fb::dim(patches, 2) != kJTP3PatchInDim) {
+        throw std::invalid_argument("NaFlexEmbeds: expected [B, S, 768] patches");
+    }
     auto x = proj->forward(patches);   // [B, S, 1152]
     const auto B = fb::raw_size(x, 0);   // (the batch is structure: a host loop over its images)
 

@@ -648,8 +648,13 @@ struct AskingRule {
 void PlanTrace::record_guard(const Guard& guard, const void* site) {
     if (!state_->recording) return;
     const auto id = static_cast<std::uint32_t>(state_->guards.size());
-    const std::string_view rule = asking_rule.empty() ? std::string_view{}
-                                                      : std::string_view(*state_->rule_names.emplace(asking_rule).first);
+    std::string_view rule;
+    if (!asking_rule.empty()) {
+        // (looked up before inserting: a guard inside a rule is common, a new rule name rare)
+        auto it = state_->rule_names.find(std::string(asking_rule));
+        if (it == state_->rule_names.end()) it = state_->rule_names.emplace(asking_rule).first;
+        rule = *it;
+    }
     state_->guards.push_back(GuardRecord{guard, stable_site(site), static_cast<std::uint32_t>(state_->events.size()), site,
                                          rule});
     state_->push(EventKind::Guard, id);

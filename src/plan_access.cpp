@@ -302,8 +302,9 @@ at::Tensor slice(const at::Tensor& t, std::int64_t d, const Dim& start, const Di
 }
 
 std::tuple<at::Tensor, at::Tensor> topk(const at::Tensor& t, const Dim& k, std::int64_t d, bool largest, bool sorted) {
-    // (the contract, on a run and in a plan alike; in a trace a guard, so no template serves past it)
-    if (sorted && !(k <= Dim(4096)))
+    // (the contract, on a card's run and in a plan alike; in a trace a guard, so no template serves past it.
+    // A host tensor's sort makes no card scratch, so it is not bound: the tagger's host top-k, audit 72)
+    if (sorted && !t.is_cpu() && !(k <= Dim(4096)))
         throw std::invalid_argument("fb::topk: a sorted k above 4096 takes LibTorch's full-sort path (cub radix and "
                                     "segmented sorts), whose scratch is not planned");
     if (!t.is_meta()) return at::topk(t, k.traced_value(), d, largest, sorted);

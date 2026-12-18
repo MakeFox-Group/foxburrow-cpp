@@ -355,7 +355,7 @@ std::vector<TagResult> jtp_top_tags(const torch::Tensor& probs,
         throw std::invalid_argument("jtp_top_tags: probs/tags size mismatch");
     }
 
-    auto [values, indices] = fb::topk(p, std::min<int64_t>(top_k, n));
+    auto [values, indices] = fb::topk(p, std::min<int64_t>(top_k, n));   // (host: no 4096 bound on a CPU sort)
     auto v = values.contiguous();
     auto i = indices.to(torch::kLong).contiguous();
 

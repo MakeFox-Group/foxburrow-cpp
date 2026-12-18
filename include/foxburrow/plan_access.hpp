@@ -70,7 +70,8 @@ at::Tensor slice(const at::Tensor& t, std::int64_t d, const Dim& start, const Di
 // torch::topk with its `k` a Dim. Inside a planning scope it records the "topk" operator use: the CUDA kernel's
 // own scratch (the input's dense copy, the multi-block radix select's buffers: PyTorch 2.13 TensorTopK.cu),
 // prepared from the evaluated geometry.
-// A sorted k above 4096 (LibTorch's full-sort path, unplanned) is refused, on a run and in a plan.
+// A sorted k above 4096 on a card (LibTorch's full-sort path, its scratch unplanned) is refused, on a run and in a
+// plan; a host (CPU) tensor's sort makes no card scratch and is not bound.
 std::tuple<at::Tensor, at::Tensor> topk(const at::Tensor& t, const Dim& k, std::int64_t d = -1, bool largest = true,
                                         bool sorted = true);
 at::Tensor empty(const Shape& sizes, const at::TensorOptions& options);

@@ -549,7 +549,13 @@ Bot:
 - 7.6 `docs` in both repositories: skim every file, propose to the owner what goes and what stays, then
   remove what is no longer directly relevant.
 
-- 7.7 Left over from the 11-23 six-item plan (its file removed 12-18; the scheduler redesign items 4b, 4c,
+- 7.7 READ 12-18: (b) CLOSED, already so: a ring that cannot be made is classed as capacity and re-routed
+  (`events.hpp` classify_error names both `block_prefetcher.cpp` messages; a ring entry the arena will not
+  hand out stays a fault, as a guard or an abandoned arena is). (c) CLOSED, already so: the terminal outbox
+  keeps a record only for a session whose hello declares it (`http_server.cpp`, the 11-23 carbohydrate
+  finding). (a) stays OPEN and is done with Tier 3.3 (one hand-back, bot and engine). (d) is the owner's
+  (question list).
+- 7.7 (original text) Left over from the 11-23 six-item plan (its file removed 12-18; the scheduler redesign items 4b, 4c,
   4d stay PARKED in memory `todo-scheduler-redesign`). Each checked against today's code, then fixed or
   closed: (a) the bot accepting a "handed back / unplaceable" from a burrow and placing the job elsewhere
   at once, and the engine handing back a stage it cannot place within seconds (`scheduler.cpp`

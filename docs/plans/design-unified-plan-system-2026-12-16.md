@@ -9,6 +9,8 @@ made for this design is the H3 tiling the owner accepted for a visual A/B (Q-H, 
 6716034f); the trace capture used by the proofs (`plan_trace_dir`, §13.1) is an existing diagnostic, off in
 service. Every discovery is written into this file the moment it is made (owner, 2026-12-16).
 
+**12-17 ~19:00: owner ordered glucose back into prod; workers id 43 set enabled = 1 (build 43, conf/foxburrow.ini);
+owner reloads the bot. Item 1: owner "just go with it", compares on prod.**
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and
@@ -1966,6 +1968,9 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    either. **Measured: no visible quality loss; slight measurable steps at short seams in both splits, in
    different places.** The owner's visual judgement of the stills is what closes Q-H. Not yet recorded:
    the decode's planned peak and time (item 1's last part).
+   *OWNER 12-17 (~19:00): "i cant see video right now, just go with it and I'll compare when it hits prod."*
+   Equal-stride tiling ships; the owner's own comparison on prod output is the visual check. The planned peak
+   and decode time are read from /plan (h3 vae_decode) on prod traffic.
 2. **Evaluation time, measured properly** (Q-F): evalbench extended with loop skipping, real formula
    trees from a trace, guards and arm selection, reported at the 99th percentile; the H3 VAE decode with
    equal-stride tiles included. The bar is 2 ms at p99 (§12).

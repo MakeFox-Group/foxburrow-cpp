@@ -526,7 +526,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     // id (Gpu::set_video_awaited_by; publish_video_keeps adds the verdicts').
     std::unordered_map<int, std::vector<std::string>> awaited;
     std::unordered_map<int, std::vector<std::pair<int, int>>> video_needs;   // videos by drain card
-    std::unordered_set<int> encoding_cards;   // cards a video in its encode holds (Job::weights_done)
+    std::set<std::string> live_videos;   // every video not ended, its encode included (retain_encode_holds)
 
     auto eligible = [&](Gpu& card, const GenerateJob& job) {
         if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
@@ -644,18 +644,10 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             || state == JobState::Cancelled) continue;
         const auto* job = dynamic_cast<const GenerateJob*>(base.get());
         if (!job || !family_is_video(job->family())) continue;
-        // A video in its encode (Job::weights_done) needs no card drained or
-        // kept, but its card's idle NVENC session at its size is the one its
-        // encode borrows and was priced on: kept open until the job ends.
-        if (job->weights_done()) {
-            for (auto* card : gpus.all())
-                if (card->has_job_reservation(job->id(), job->attempt_id())) {
-                    encoding_cards.insert(card->cuda_index());
-                    video_needs[card->cuda_index()].emplace_back(job->params().width / 2 * 2,
-                                                                 job->params().height / 2 * 2);
-                }
-            continue;
-        }
+        live_videos.insert(job_attempt_key(job->id(), job->attempt_id()));
+        // A video in its encode (Job::weights_done) needs no card drained or kept. Its encoder session is
+        // its hold's (Gpu::reserve_encode): an earmarked session is never marked for closing.
+        if (job->weights_done()) continue;
         const auto key = job_attempt_key(job->id(), job->attempt_id());
         live.insert(key);
         // Once execution has established a durable reservation, it is the
@@ -840,14 +832,16 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     // going to work on jobs of a different type"): the card runs stages, none of
     // them video, and no video wants it. Its memory goes back to the arena.
     for (auto* card : gpus.all())
-        if (!card->video_demanded() && !card->video_stages_active() && card->active_stage_count() > 0
-            && !encoding_cards.count(card->cuda_index()))
+        if (!card->video_demanded() && !card->video_stages_active() && card->active_stage_count() > 0)
             (void)close_idle_video_encoders(card->cuda_index());
     // Videos to run on a card close its idle sessions that fit none of them
     // now: each would be replaced at an encode, and its memory is the videos'
     // own stages' meanwhile. One that fits any of them is kept, to be reused.
     for (const auto& [cuda, videos] : video_needs)
         (void)close_idle_video_encoders_fitting_none(cuda, videos);
+    // An encode hold whose video is no longer live is a defect (every way a job ends lets its hold go):
+    // released here and said so, never left to hold a card's encoder.
+    for (auto* card : gpus.all()) card->retain_encode_holds(live_videos);
     {
         std::unordered_map<std::string, VideoCards> published;
         for (const auto& [key, card] : video_drain_card_) published[key].drain = card;

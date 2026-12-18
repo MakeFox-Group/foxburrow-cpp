@@ -671,8 +671,14 @@ public:
                 per_op.erase(found);
             }
         // (keys held with no evaluation or trace since the start: loaded from the disk store, never asked)
-        for (const auto& [name, counted] : per_op)
-            s.ops.push_back({name.first, name.second, {}, {}, {}, {}, {}, counted.first, counted.second, {}});
+        for (const auto& [name, counted] : per_op) {
+            PlanOpStats op;   // (by name: a field added to the struct leaves this as it is)
+            op.family = name.first;
+            op.op = name.second;
+            op.keys = counted.first;
+            op.variants = counted.second;
+            s.ops.push_back(std::move(op));
+        }
         std::ranges::sort(s.ops, {}, [](const PlanOpStats& op) { return std::tie(op.family, op.op); });
         return s;
     }

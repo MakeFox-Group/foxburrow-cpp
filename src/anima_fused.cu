@@ -361,7 +361,7 @@ ModRows mod_rows(const torch::Tensor& value, const torch::Tensor& like) {
     const auto shaped = fb::reshape(rows.keep, {batches, cols});
     const bool strided = fb::stride(shaped, -1) != 1;
     rows.keep = strided ? value.contiguous() : shaped;
-    if (rows.keep.is_meta()) return rows;
+    if (like.is_meta() || rows.keep.is_meta()) return rows;
     const auto width = fb::launch_size(like, -1);
     rows.stride = !strided && fb::launch_size(like, 0) > 1 ? fb::launch_stride(shaped, 0) : width;
     rows.data = rows.keep.const_data_ptr();

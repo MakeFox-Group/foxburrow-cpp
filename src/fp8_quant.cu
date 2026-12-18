@@ -409,10 +409,12 @@ __global__ void ln_quant_kernel(const __half* __restrict__ x, const __half* __re
 DynQuant layer_norm_dynamic(const at::Tensor& x, const at::Tensor& gamma, const at::Tensor& beta, double eps) {
     TORCH_CHECK(x.scalar_type() == at::kHalf && x.is_contiguous() && x.dim() >= 1, "fp8 LayerNorm: contiguous fp16 input");
     // (sizes as Dims: formulas inside a PlanTrace, the geometry's bounds guards)
-    const auto dim_c = fb::dim(x, -1), dim_rows = fb::leading_rows(x);
-    TORCH_CHECK(dim_c > 0 && mod(dim_c, 8) == 0 && dim_c <= kLnMaxVec * 256 && dim_rows > 0, "fp8 LayerNorm: rows of 8k <= 2048 halves");
+    const auto dim_c = fb::dim(x, -1);
+    TORCH_CHECK(dim_c > 0 && mod(dim_c, 8) == 0 && dim_c <= kLnMaxVec * 256, "fp8 LayerNorm: rows of 8k <= 2048 halves");
+    const auto dim_rows = fb::leading_rows(x);   // (after the width check: it divides by the width)
+    TORCH_CHECK(dim_rows > 0, "fp8 LayerNorm: rows of 8k <= 2048 halves");
     for (const auto* p : {&gamma, &beta})
-        TORCH_CHECK(p->defined() && p->scalar_type() == at::kHalf && p->numel() == dim_c && p->is_contiguous() &&
+        TORCH_CHECK(p->defined() && p->scalar_type() == at::kHalf && fb::weight_numel(*p) == dim_c && p->is_contiguous() &&
                         p->device() == x.device(),
                     "fp8 LayerNorm: fp16 affine parameters of the row's width");
     const auto f32 = x.options().dtype(at::kFloat);
@@ -545,11 +547,13 @@ __global__ void rows_s8_kernel(const __half* __restrict__ x, const __half* __res
 DynQuant rows_s8(const at::Tensor& x, const at::Tensor* gamma, const at::Tensor* beta, double eps) {
     TORCH_CHECK(x.scalar_type() == at::kHalf && x.is_contiguous() && x.dim() >= 1, "s8 rows: contiguous fp16 input");
     // (sizes as Dims: formulas inside a PlanTrace, the geometry's bounds guards)
-    const auto dim_c = fb::dim(x, -1), dim_rows = fb::leading_rows(x);
-    TORCH_CHECK(dim_c > 0 && mod(dim_c, 8) == 0 && dim_c <= kLnMaxVec * 256 && dim_rows > 0, "s8 rows: rows of 8k <= 2048 halves");
+    const auto dim_c = fb::dim(x, -1);
+    TORCH_CHECK(dim_c > 0 && mod(dim_c, 8) == 0 && dim_c <= kLnMaxVec * 256, "s8 rows: rows of 8k <= 2048 halves");
+    const auto dim_rows = fb::leading_rows(x);   // (after the width check: it divides by the width)
+    TORCH_CHECK(dim_rows > 0, "s8 rows: rows of 8k <= 2048 halves");
     if (gamma)
         for (const auto* p : {gamma, beta})
-            TORCH_CHECK(p->defined() && p->scalar_type() == at::kHalf && p->numel() == dim_c && p->is_contiguous() &&
+            TORCH_CHECK(p->defined() && p->scalar_type() == at::kHalf && fb::weight_numel(*p) == dim_c && p->is_contiguous() &&
                             p->device() == x.device(),
                         "s8 LayerNorm rows: fp16 affine parameters of the row's width");
     // (The LayerNorm form's metadata replay also declares the unfused path's fp16 output, as

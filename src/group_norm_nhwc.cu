@@ -671,14 +671,21 @@ at::Tensor group_norm_nhwc_backward(const at::Tensor& input, const at::Tensor& w
         (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16) &&
         grad.sizes() == input.sizes(),
         "NHWC group norm backward requires the forward's channels-last input and a gradient of its shape");
+    // (the forward's geometry checks, as Dims: inside a PlanTrace each bound is a guard)
+    const auto n = fb::dim(input, 0), c = fb::dim(input, 1), spatial = fb::dim(input, 2) * fb::dim(input, 3);
+    TORCH_CHECK(n > 0 && c > 0 && spatial > 0 && groups > 0 && mod(c, groups) == 0,
+        "invalid NHWC group norm backward geometry");
     const auto upstream = grad.to(input.scalar_type()).contiguous(at::MemoryFormat::ChannelsLast);
     const auto dims = scratch_dims(input, groups);
+    TORCH_CHECK(dims.length <= UINT_MAX && n * groups * dims.tiles <= INT_MAX && n * groups <= INT_MAX &&
+        ceildiv(fb::numel(input), kThreads) <= INT_MAX,
+        "NHWC group norm backward geometry exceeds kernel index range");
     auto partial = fb::empty({dims.n, groups, dims.tiles, 2}, input.options().dtype(at::kFloat));
     auto sums = fb::empty({dims.n, groups, 2}, input.options().dtype(at::kFloat));
     auto output = at::empty_like(input, input.options(), at::MemoryFormat::ChannelsLast);
     if (input.is_meta()) return output;
-    const auto n = fb::launch_size(input, 0), tiles = dims.tiles.value();   // (a real input: constants, no guard)
-    TORCH_CHECK(statistics.numel() == n * groups * 2 && statistics.scalar_type() == at::kFloat,
+    const auto rows = n.value() * groups, tiles = dims.tiles.value();   // (a real input: constants, no guard)
+    TORCH_CHECK(statistics.numel() == rows * 2 && statistics.scalar_type() == at::kFloat,
         "NHWC group norm backward: statistics do not belong to this input");
     c10::cuda::CUDAGuard guard(input.device());
     const bool narrow = fb::launch_numel(input) <= INT_MAX;
@@ -737,7 +744,7 @@ std::pair<at::Tensor, at::Tensor> group_norm_silu_nhwc_fp8(const at::Tensor& inp
         "NHWC group norm geometry exceeds kernel index range");
     for (const auto& parameter : {weight, bias})
         TORCH_CHECK(!parameter.defined() || (parameter.device() == input.device() &&
-            parameter.scalar_type() == input.scalar_type() && parameter.numel() == c &&
+            parameter.scalar_type() == input.scalar_type() && fb::weight_numel(parameter) == c &&
             parameter.is_contiguous()), "invalid NHWC group norm affine parameter");
     const auto floats = input.options().dtype(at::kFloat);
     auto partial = fb::empty({dims.n, groups, dims.tiles, 5}, floats);
@@ -777,7 +784,7 @@ at::Tensor group_norm_nhwc(const at::Tensor& input, const at::Tensor& weight,
         "NHWC group norm geometry exceeds kernel index range");
     for (const auto& parameter : {weight, bias})
         TORCH_CHECK(!parameter.defined() || (parameter.device() == input.device() &&
-            parameter.scalar_type() == input.scalar_type() && parameter.numel() == c &&
+            parameter.scalar_type() == input.scalar_type() && fb::weight_numel(parameter) == c &&
             parameter.is_contiguous()), "invalid NHWC group norm affine parameter");
     auto partial = fb::empty({dims.n, groups, dims.tiles, 3}, input.options().dtype(at::kFloat));
     auto statistics = fb::empty({dims.n, groups, 2}, input.options().dtype(at::kFloat));

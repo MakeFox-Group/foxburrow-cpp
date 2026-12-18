@@ -477,11 +477,11 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
     // A transposed weight is [Kp, Np], padded; the true N is the scale's
     // length and the true K the input's width.
     // (the weight's sizes are constants of the key; the input's features too, pinned)
-    const auto stored = fb::weight_sizes(weight);
+    const auto weight_shape = fb::weight_sizes(weight);
     const int64_t N = weight_transposed
-        ? (fb::weight_numel(weight_scale) > 1 ? fb::weight_numel(weight_scale) : stored[1])
-        : stored[0];
-    const int64_t K = weight_transposed ? fb::raw_size(input, -1) : stored[1];
+        ? (fb::weight_numel(weight_scale) > 1 ? fb::weight_numel(weight_scale) : weight_shape[1])
+        : weight_shape[0];
+    const int64_t K = weight_transposed ? fb::raw_size(input, -1) : weight_shape[1];
     TORCH_CHECK(!weight_transposed ||
                 (weight.size(0) == ((K + 7) / 8) * 8 && weight.size(1) == ((N + 7) / 8) * 8),
                 "int8-convrot: transposed weight ", weight.size(0), "x", weight.size(1),

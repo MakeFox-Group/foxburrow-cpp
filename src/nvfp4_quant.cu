@@ -263,6 +263,7 @@ __global__ void dequantize_weight_kernel(const uint8_t* packed,
 }
 at::Tensor dequantize_cuda(const at::Tensor& packed, const at::Tensor& scale,
     float global, std::int64_t width, bool blocked) {
+    TORCH_CHECK(fb::rank(packed) == 2, "NVFP4 dequantization requires its exact packed layout");
     if (packed.is_meta())
         return at::empty({fb::weight_sizes(packed)[0], width}, packed.options().dtype(at::kBFloat16));   // (a weight's)
     TORCH_CHECK(packed.is_cuda() && packed.dim() == 2 && packed.scalar_type() == at::kByte &&

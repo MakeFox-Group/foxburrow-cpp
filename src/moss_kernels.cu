@@ -279,6 +279,7 @@ void with_float_type(c10::ScalarType type, const char* who, F&& body) {
 torch::Tensor causal_conv_silu(const torch::Tensor& x, const torch::Tensor& weight) {
     TORCH_CHECK(x.dim() == 2 && x.scalar_type() == torch::kBFloat16 && x.stride(1) == 1,
                 "causal_conv_silu: x must be bf16 [T, C] with unit column stride");
+    TORCH_CHECK(fb::rank(weight) >= 1, "causal_conv_silu: the weight must be [C, ...]");
     const auto channels = fb::weight_sizes(weight)[0];   // (a weight's: constants of the key)
     const auto width = fb::weight_numel(weight) / channels;
     TORCH_CHECK(width == 4 && x.size(1) >= channels, "causal_conv_silu: kernel width 4 over the first channels");

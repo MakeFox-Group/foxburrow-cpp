@@ -33,9 +33,8 @@
 namespace foxburrow {
 
 struct BrokerConfig {
-    UrgencyParams urgency;
     ValueCoeffs   value_coeffs;          // §7.2.2/§7.13 code_design value() coefficients (operator-tunable)
-    UrgencyClassConsts urgency_premium = UrgencyClassConsts::premium();   // §U.7 coupled quad
+    UrgencyClassConsts urgency_premium = UrgencyClassConsts::premium();   // §U.7 per-tier figures
     UrgencyClassConsts urgency_free    = UrgencyClassConsts::free();
     double seed_bpms = 5'700.0 / 1000.0 * 1e6;  // ~5.7 GB/s Gen3 ceiling in bytes/ms (placeholder seed)
     double eps_min = 0.001;
@@ -76,38 +75,16 @@ public:
         return argmax_value(candidates, forced);
     }
 
-    // §U code_design UrgencyModel: per-tier coupled-quad two-phase urgency from the job's
-    // wait. tier defaults to Premium until the bot threads it on the claim frame (in-memory,
-    // no DB). Behaviour matches the old compat path (premium forces at the 30s start budget).
     // The forcing budget in effect for a job of `tier`: the bot's own figure when it sent one, else this
-    // daemon's budget for the tier. The one selection urgency() makes, for every reader of the figure.
+    // daemon's budget for the tier. One selection, for every reader of the figure.
     double budget_ms(ServiceTier tier, std::optional<double> budget_override_ms = std::nullopt) const {
         if (budget_override_ms && *budget_override_ms > 0.0) return *budget_override_ms;
-        return (tier == ServiceTier::Free ? cfg_.urgency_free : cfg_.urgency_premium).budget;
+        return consts(tier).budget;
     }
-    Urgency urgency(double wait_ms, ServiceTier tier = ServiceTier::Premium,
+    // A job's urgency from its total waited time (design 1.2: per job; urgency.hpp says what counts).
+    Urgency urgency(double waited_ms, ServiceTier tier = ServiceTier::Premium,
                     std::optional<double> budget_override_ms = std::nullopt) const {
-        // A per-job budget (bot-supplied urgency_budget_ms) overrides this daemon's INI budget for
-        // that tier only, re-deriving k_age so the ramp still lands exactly on the new deadline.
-        // Absent -> the configured per-tier consts, i.e. unchanged legacy behaviour.
-        UrgencyClassConsts prem = cfg_.urgency_premium, freec = cfg_.urgency_free;
-        if (budget_override_ms && *budget_override_ms > 0.0) {
-            if (tier == ServiceTier::Free) { freec.budget = *budget_override_ms; freec = UrgencyClassConsts::derive(freec); }
-            else                           { prem.budget  = *budget_override_ms; prem  = UrgencyClassConsts::derive(prem); }
-        }
-        const UrgencyModel m(prem, freec);          // code_design premium/free coupled-quad consts
-        UrgencyInput in;
-        in.t_admit_ms = 0.0;
-        in.t_tick_ms = wait_ms;               // wait_ms = age (t_tick − t_admit)
-        in.tier = tier;
-        in.phase = Lifecycle::PreStart;
-        in.cutover_warmup_ms = 0.0;           // steady-state placement: no cutover ramp
-        Urgency u;
-        u.force = m.forced(in);
-        u.bonus_ms = m.urgency_ms(in);
-        u.phase = u.force ? UrgencyPhase::Forcing
-                : (wait_ms > 0.0 ? UrgencyPhase::Rising : UrgencyPhase::Slop);
-        return u;
+        return urgency_of(waited_ms, consts(tier), budget_ms(tier, budget_override_ms));
     }
 
     // Record a real model use (drives heat + keeper top-N).
@@ -257,21 +234,17 @@ public:
     RetentionHeat& heat() { return heat_; }
     const BrokerConfig& config() const { return cfg_; }
 
-    // SLA force budgets: the accrued-wait (ms) at which a premium/free job forces placement (overriding
-    // the burrow's load-optimisation). INI-tunable (scheduler.urgency_*_budget_ms), applied once at
-    // startup. derive() re-solves k_age = (forcing_floor − urgency0)/budget so the ramp stays consistent.
+    // The forcing budgets: the waited time (ms) at which a premium / free job is forced (overriding the
+    // burrow's load optimisation). From the INI (scheduler.urgency_*_budget_ms), applied once at startup.
     void set_urgency_budgets(double premium_budget_ms, double free_budget_ms) {
-        if (premium_budget_ms > 0.0) {
-            cfg_.urgency_premium.budget = premium_budget_ms;
-            cfg_.urgency_premium = UrgencyClassConsts::derive(cfg_.urgency_premium);
-        }
-        if (free_budget_ms > 0.0) {
-            cfg_.urgency_free.budget = free_budget_ms;
-            cfg_.urgency_free = UrgencyClassConsts::derive(cfg_.urgency_free);
-        }
+        if (premium_budget_ms > 0.0) cfg_.urgency_premium.budget = premium_budget_ms;
+        if (free_budget_ms > 0.0) cfg_.urgency_free.budget = free_budget_ms;
     }
 
 private:
+    const UrgencyClassConsts& consts(ServiceTier tier) const {
+        return tier == ServiceTier::Free ? cfg_.urgency_free : cfg_.urgency_premium;
+    }
     BrokerConfig cfg_;
     std::mutex mu_;
     std::unordered_map<int, SwitchBandwidthLedger> ledgers_;   // per PCIe switch

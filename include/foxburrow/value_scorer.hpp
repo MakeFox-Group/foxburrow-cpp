@@ -67,21 +67,12 @@ inline ValuePick argmax_value(const std::vector<ValueCandidate>& cands, bool for
     return best;
 }
 
-// Per-JOB value for cross-job LOOSE-priority ordering: the best feasible
-// placement value plus the job's two-phase urgency bonus. A job with no feasible
-// candidate has −inf value (it is not schedulable this round).
-inline double job_value_ms(const std::vector<ValueCandidate>& cands, const Urgency& u) {
-    const ValuePick p = argmax_value(cands, u.force);
-    if (!p.found) return -std::numeric_limits<double>::infinity();
-    return p.value_ms + u.bonus_ms;
-}
-
 // ---- code_design [value-scorer] 8-term value() (ValueCoeffs, §7.2.1 canonical) ----
 // total = A·urgency + B·affinity + C_eff·speed + protect − D·setup − E·transfer
 //         − F·spill_self − H·reload_ext   (signed-ms, higher=better).
 // The caller (score_and_pick rewrite) computes the per-(S,G) term inputs from
 // EvictionPlanner (setup/reload_ext), MeasurementStore (speed), PCIe (transfer),
-// the level-D spill (spill_self), UrgencyModel (urgency), and keeper state (protect).
+// the level-D spill (spill_self), the job's urgency (stage_urgency), and keeper state (protect).
 struct ValueCoeffs {
     double A = 1.0;   // urgency (numeraire, NOT tunable — §7.2.2)
     double B = 0.6;   // affinity

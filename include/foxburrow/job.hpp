@@ -118,9 +118,9 @@ public:
     JobKind          kind()         const { return kind_; }
     SchedulingClass  sched_class()  const { return sched_class_; }
 
-    // §U.7 service tier (premium/free) — drives the urgency coupled-quad (premium
-    // forces @30s, free @300s). Bot sets it from the user access level on submit;
-    // defaults Premium (in-memory, no DB). Orthogonal to kind, so settable like pinned_gpu.
+    // §U.7 service tier (premium/free): selects the job's urgency figures and, when the bot sent no budget
+    // of its own, this daemon's forcing budget for the tier. The bot sets it from the user's access level
+    // on the claim; defaults Premium. Orthogonal to kind, so settable like pinned_gpu.
     ServiceTier      service_tier() const { return scheduling_snapshot().tier; }
 
     // The "primary model" the scheduler uses for routing / residency

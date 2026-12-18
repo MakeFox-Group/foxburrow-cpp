@@ -4187,6 +4187,9 @@ std::string get_or(const RequestParams& q, const std::string& k, std::string def
     auto it = q.find(k); return it == q.end() ? def : it->second;
 }
 
+// A claim's scheduling fields, one reader for every kind: the tier, the job's forcing budget (0 or absent:
+// this daemon's for the tier) and what the job had already waited at the bot (`queued_ms_ago`, the wait
+// clock's starting figure: design 1.2).
 void read_scheduling_fields(const RequestParams& q, foxburrow::Job& job, foxburrow::ServiceTier default_tier) {
     const auto tier = get_or<std::string>(q, "tier", default_tier == foxburrow::ServiceTier::Free ? "free" : "premium");
     job.set_service_tier(tier == "free" ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);

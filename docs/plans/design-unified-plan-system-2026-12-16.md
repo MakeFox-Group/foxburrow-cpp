@@ -574,6 +574,8 @@ Rules for this list (owner, 2026-12-16):
   vae_decode 340 -> 114, moss_vae_decode 26 -> 4). NOT SETTLED, and found why: E15 (R3 coverage that could never
   fill: unread family sizes and a size constant in practice). Items 3, 4, 5, 8, 9, 11, 12 stay open; this
   window is ended by E15's build, and the closing reading moves to a 6-hour window on E15's build.
+  WINDOW OPEN 12-18 01:21 local: glucose runs 0f849b9d (E15; plan_rules_check PASSED), fresh store; not to
+  be rebuilt or restarted until the closing reading (6 h or more) unless a defect is found.
 - [x] **P4** INVENTORY (12-17, owner: "write it ALL, every plan, every model, every family, before a single bit
   of code runs again"). Read item by item against the code; what is still UNWRITTEN:
   - [x] **P4a** §12 "Rules, differential": a unit tool running every plan rule (plan_rules.cpp) against

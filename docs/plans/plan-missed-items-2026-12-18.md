@@ -220,7 +220,10 @@ most of those internal things, so we don't need to get picky about them."
   bot may still hold the row in memory until its catalogue next reloads; no burrow has the file, so it
   cannot be used. Cause, for the work list: a LoRA the TEST bot installs on a shared burrow is registered by
   the PROD bot within seconds (both bots watch the same burrows): to be designed out.
-- **Distilled-MOSS enhance strength: research recorded below, awaiting the owner's choice.**
+- **MOSS enhance strength: SETTLED (owner 12-18: "go with 0.6 for MOSS, distilled or not").** The distilled
+  branch's hires/enhance denoise becomes 0.6, through the one constant the full model uses
+  (`MossEnhanceDenoise`), so there is one figure. Its CFG stays 1 (a distilled model runs guidance-free);
+  the full model's enhance stays CFG 2. Research and the code as found:
   Code today: a distilled (8-step) MOSS model's hires/enhance pass keeps denoise 0.33
   (`FoxGenerate.cs:2664`; `FoxQueue.cs:2384-2396` sets only steps, CFG 1, Euler), while a full MOSS model's
   enhance was raised to 0.6 at CFG 2 (`FoxQueue.cs:2419-2426`; owner 12-15) because 0.33 of 12 steps was

@@ -143,10 +143,9 @@ void safetensors_write(const std::filesystem::path& path,
             f.write(reinterpret_cast<const char*>(len), 8);
             f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
             for (const auto& [name, host] : flat) {
-                (void)name;
                 f.write(reinterpret_cast<const char*>(host.const_data_ptr()),
                         static_cast<std::streamsize>(host.nbytes()));
-                if (!f) throw std::runtime_error("short write of tensor " + name);
+                if (!f) throw std::runtime_error("short write of tensor " + *name);
             }
         }, durable);
     } catch (const std::exception& e) {

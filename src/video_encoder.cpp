@@ -1165,12 +1165,13 @@ struct VideoEncoderPool {
     // them, never the caller.
     static std::size_t close_idle(int device, const std::vector<std::pair<int, int>>& videos) noexcept;
     static bool shutdown() noexcept;
+    // (the earmark's release wakes it too, under the pool's mutex as every caller is)
+    static void wake_closer_locked(int device);
 private:
     static Impl* open(const VideoEncodeParams& params, int device);
     // `listed`: the session is still in `sessions` (the closer's): it leaves
     // the list only once its close has ended.
     static bool close(Impl* session, bool listed = false) noexcept;
-    static void wake_closer_locked(int device);
     static void run_closer(int device) noexcept;
 };
 

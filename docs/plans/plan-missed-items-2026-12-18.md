@@ -660,6 +660,13 @@ Each is answered with a recommendation where there is one; none holds any work t
   dispatcher's duplicate lookup and its copy of the type map removed; glucose's two sections removed from
   its INI. To prove after the build: glucose's boot with no [type-*] section, and an eviction pass in the
   log that takes a bake before a clean checkpoint and leaves the VAE.
+  Audit (12-18): one MEDIUM (an embedded VAE shares the type and took 2.0 on the host), two LOW, two NIT;
+  all fixed in bf5882f1 and the commit after: the weight is asked of the model (`ModelBase::evict_priority()`,
+  VaeModel answers 1.0 for an embedded VAE), the pool's lookup callback removed, a section without the key
+  no longer resets a type, the figure a named constant. Second audit owed with the next batch.
+- 6.3 WRITTEN 12-18 (engine bf5882f1, not built): the Z-Image / Flux2 hires size goes through
+  `hires_ratio_size(…, 16)` (nearest 16, as Anima and MOSS; it was floor-16), held inside the 8192 edge.
+- `[training] pool_trace` / `pool_trace_mib` (the TEMPORARY 10-13 diagnostic) removed from glucose's INI 12-18.
 - Glucose's `urgency_premium_budget_ms = 12000` / `urgency_free_budget_ms = 180000` RESTORED 12-18 (owner:
   "If those values for the budgets were in the prod burrows, they should remain in glucose"; sucrose has
   both). The earlier "DONE: removed" entry above is undone.
@@ -670,7 +677,7 @@ Each is answered with a recommendation where there is one; none holds any work t
 - Trace settings: `[defaults] thermal_trace` (a CSV of each card's temperature and power, written
   continuously: logs/gpu_thermal.csv, 4.5 MB) and `[training] pool_trace = true`, `pool_trace_mib = 600`
   (marked TEMPORARY 2026-10-13 in the file: logs the call stack of every memory pool growth of 600 MiB or
-  more). Sucrose still has `urgency_premium_budget_ms = 12000` and `urgency_free_budget_ms = 180000`, maltose
+  more; removed 12-18). Sucrose still has `urgency_premium_budget_ms = 12000` and `urgency_free_budget_ms = 180000`, maltose
   `urgency_free_budget_ms = 180000`: prod burrows, not touched (owner's to order).
 
 ## Bot work of 12-18 not under a numbered item

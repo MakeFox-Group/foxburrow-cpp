@@ -56,7 +56,8 @@ public:
     // bag, so it charges real RAM and can be evicted without taking the UNet
     // beside it. It used to hard-return 0 because the bag was the only owner.
     //
-    double      evict_priority() const noexcept { return evict_priority_; }
+    // (ModelBase's: the figure its owner gave it, a bake's for a baked variant, on the host as on a card)
+    double      evict_priority() const noexcept override { return evict_priority_; }
 
     const std::string& label() const noexcept { return label_; }
     c10::ScalarType    dtype() const noexcept { return dtype_; }

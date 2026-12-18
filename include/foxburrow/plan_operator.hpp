@@ -53,6 +53,10 @@ using UseContext = std::function<std::int64_t()>;
 // Registered once per kind at startup (install_* functions of each operator).
 void register_operator_kind(const std::string& kind, UsePreparer preparer, UseContext context = {});
 bool operator_kind_registered(const std::string& kind);
+// A registered kind's preparer replaced (its prepared uses forgotten), the one it had returned: a host tool's
+// stand-in for a library operator it cannot prepare out of the daemon (no managed arena on the card), put back
+// by the same call after. Throws for a kind not registered.
+UsePreparer replace_operator_preparer(const std::string& kind, UsePreparer preparer);
 
 // The cache: the prepared operator for (kind, card, geometry, flags).
 std::shared_ptr<const PreparedUse> prepare_use(const std::string& kind, int cuda_index,

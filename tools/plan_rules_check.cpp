@@ -34,6 +34,7 @@
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/plan_expr.hpp"
+#include "foxburrow/plan_operator.hpp"
 #include "foxburrow/plan_template.hpp"
 #include "foxburrow/plan_trace.hpp"
 #include "foxburrow/sampler.hpp"
@@ -765,8 +766,38 @@ void check_safety() {
     // with r a formula of the latent): the convolution use must take the weight's sizes as the trace knows them.
     // As constants, the template traced at n = 8 prepares a 17-tap convolution at every n, and its answer at
     // n = 20 differs from the trace's (compute, and the cuDNN geometry the run would not find). Traced at 8 and
-    // at 20, each template must pass R4 against a fresh trace at the other's size (compute equal to 1e-9).
+    // at 20, each template must pass R4 against a fresh trace at the other's size, and its compute must be the
+    // convolution's own, 2 x n x 8 x (2n + 1) (a stride-1 unpadded [1,1,3n,8] by [1,1,2n+1,1]). The real
+    // preparer needs the daemon's managed arena, which this host tool has none of (plan_eval_bench): a stand-in
+    // reads the use's geometry as prepare_convolution_use does and answers its output and compute from it,
+    // touching no card.
     {
+        struct StandIn {
+            plan::UsePreparer previous;
+            StandIn() {
+                previous = plan::replace_operator_preparer("convolution", [](int, std::span<const std::int64_t> g,
+                                                                             std::span<const std::int64_t> f) {
+                    // geometry [rank, input sizes, strides, offset, weight sizes, strides, offset]; flags
+                    // [transposed, groups, ..., stride, padding, dilation, output padding] (one per spatial axis)
+                    const auto rank = static_cast<std::size_t>(g[0]), dims = rank - 2;
+                    const auto groups = f[1];
+                    double output = static_cast<double>(g[1]) * static_cast<double>(g[2 + 2 * rank]), kernel = 1;
+                    for (std::size_t d = 0; d < dims; ++d) {
+                        const auto in = g[3 + d], k = g[4 + 2 * rank + d];
+                        const auto stride = f[6 + d], pad = f[6 + dims + d], dilation = f[6 + 2 * dims + d];
+                        const auto side = (in + 2 * pad - dilation * (k - 1) - 1) / stride + 1;
+                        if (side <= 0) throw std::invalid_argument("stand-in convolution: empty output");
+                        output *= static_cast<double>(side);
+                        kernel *= static_cast<double>(k);
+                    }
+                    plan::PreparedUse use;
+                    use.invocations = 1;
+                    use.compute_operations = 2.0 * output * static_cast<double>(g[2] / groups) * kernel;
+                    return use;
+                });
+            }
+            ~StandIn() { plan::replace_operator_preparer("convolution", std::move(previous)); }
+        } stand_in;
         struct Traced { std::shared_ptr<plan::PlanVariant> variant; std::vector<foxburrow::StageResourcePlan> plans;
                         std::size_t nonzero = 0; };
         const auto traced = [](std::int64_t value) {
@@ -796,6 +827,7 @@ void check_safety() {
                 ++checks;
                 const auto t = traced(at);
                 const auto answer = t.variant->evaluate(std::span<const std::int64_t>(&asked, 1), 0);
+                const auto expected = 2.0 * static_cast<double>(asked * 8 * (2 * asked + 1));
                 if (!answer.applies) {
                     fail("safety: the computed-weight convolution traced at " + std::to_string(at) + " refused n = " +
                          std::to_string(asked) + " (" + answer.reason + ")");
@@ -807,6 +839,11 @@ void check_safety() {
                     !d.empty())
                     fail("safety: the computed-weight convolution traced at " + std::to_string(at) + " answered n = " +
                          std::to_string(asked) + " unlike its trace: " + d);
+                else if (answer.plans.empty() || plan::work_differs(answer.plans.front().compute_operations, expected))
+                    fail("safety: the computed-weight convolution traced at " + std::to_string(at) + " answered n = " +
+                         std::to_string(asked) + " with compute " +
+                         std::to_string(answer.plans.empty() ? 0.0 : answer.plans.front().compute_operations) +
+                         ", the convolution's is " + std::to_string(expected) + " (its weight taken as a constant?)");
             } catch (const std::exception& e) {
                 fail(std::string("safety: the computed-weight convolution case threw: ") + e.what());
             }

@@ -375,7 +375,17 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   by explain_internal (a wrong one fails the trace, never a wrong template); prepare_convolution_use reads the
   same geometry order. (LOW) No regression test covered a computed weight: plan_rules_check's safety section
   gains case (e), a convolution with a 2n + 1-tap weight made by fb::arange and fb::view, traced at 8 and at
-  20, each template's answer at the other size checked by R4 against a fresh trace (cuDNN prepared on card 0).
+  20, each template's answer at the other size checked by R4 against a fresh trace and its compute against
+  the convolution's own, 2 x n x 8 x (2n + 1) (pre-fix, the template at 8 asked 20 convolves 60 rows with 17
+  taps: 44 rows, refused). AUDIT 93 (12-18, Sonnet; ea3d6451): (HIGH) as first written the case could never
+  run: real cuDNN preparation needs the daemon's carved arena (prepare_convolution throws without it), which a
+  host tool beside the service must not carve; it would also have opened a CUDA context on card 0 beside
+  foxburrowd. Fixed: plan_operator gains replace_operator_preparer (a registered kind's preparer swapped,
+  its prepared uses forgotten, the old one returned), and the case swaps the convolution's for a stand-in that
+  reads the use's geometry as prepare_convolution_use does and answers output and compute from it on the host,
+  restored when the case ends. No card is touched; the tool stays host-only. The analytic compute check names
+  a constant weight as the cause, apart from other failures. (plan_eval_bench registers its stand-ins for
+  kinds it never installs, so it needs no swap.)
   (LOW, no change) the store's kFormat is not bumped: a variant from before the fix is never served, because
   the store is keyed by the build hash (the binary's path, size, mtime and inode, and the CUDA and cuDNN
   versions) and drops other builds' directories at start. (NIT, kept) a small Layout copy per use.

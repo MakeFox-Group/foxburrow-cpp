@@ -65,6 +65,16 @@ void register_operator_kind(const std::string& kind, UsePreparer preparer, UseCo
     slot->context = std::move(context);
 }
 
+UsePreparer replace_operator_preparer(const std::string& kind, UsePreparer preparer) {
+    std::lock_guard lock(registry_mutex);
+    const auto it = registry().find(kind);
+    if (it == registry().end() || !it->second) throw std::logic_error("plan: operator kind " + kind + " not registered");
+    auto& slot = *it->second;
+    std::swap(slot.preparer, preparer);
+    slot.prepared = decltype(slot.prepared){kEntriesPerKind};   // (no answer of the other preparer serves)
+    return preparer;
+}
+
 bool operator_kind_registered(const std::string& kind) {
     std::lock_guard lock(registry_mutex);
     return registry().count(kind) != 0;

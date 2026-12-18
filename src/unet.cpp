@@ -90,7 +90,7 @@ struct ResBlockImpl : torch::nn::Module {
 
     torch::nn::Sequential in_layers{nullptr};      // [GN, SiLU, Conv3x3]
     torch::nn::Sequential emb_layers{nullptr};     // [SiLU, Linear]
-    torch::nn::Sequential out_layers{nullptr};     // [GN, SiLU, Identity (Dropout placeholder), Conv3x3]
+    torch::nn::Sequential out_layers{nullptr};     // [GN, SiLU, Identity (ldm's Dropout(0)), Conv3x3]
     foxburrow::nn::Conv2d skip_connection{nullptr};    // present only if in != out
     bool has_skip_;
 };

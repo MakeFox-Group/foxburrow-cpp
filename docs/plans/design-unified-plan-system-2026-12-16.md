@@ -274,10 +274,11 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   becomes torch::nn::Identity: no parameters, so the state-dict names and indices are unchanged; inference loses
   a dispatch; the trace records nothing. Not a dropout rule: no engine code calls dropout at a nonzero rate in
   inference (training's rank and module dropout are its own masks, train_state.cpp), and an unused rule is
-  dead code. TEST: tools/testset/fb_round41_regional.jsonl (round 42), 11 SDXL jobs: ADDCOL, ADDROW,
-  ADDBASE+ADDCOL and ADDCOMM at base and hires, a 2x2 grid with a ratio, ADDBASE and ADDCOMM and per-region
-  negatives (the grid's to_out merge path) at base and hires, and latent mode (a UNet forward per region): every
-  regional path, so any further unruled operator on one shows in the same round.
+  dead code. TEST: tools/testset/fb_round41_regional.jsonl (round 42), 12 SDXL jobs: ADDCOL, ADDROW,
+  ADDBASE+ADDCOL and ADDCOMM at base and hires; a 2x2 grid with a ratio, ADDBASE, ADDCOMM and per-region
+  negatives (the per-region unconditional branch, the base blend, unaligned column spans) at base and hires;
+  latent mode (a UNet forward per region) at base, and at hires with ADDBASE and per-region negatives whose
+  negative carries ADDCOMM. The regional paths the parser and sdxl_generate_impl have, each at least once.
   AUDIT 86 (12-18, Sonnet; 57feda18): no code defect (state-dict names and indices unchanged, no DropoutImpl
   casts, LoRA maps and the trainer untouched, p = 0 dropout identical to Identity in value, aliasing and
   autograd; qwenimage_vae's run_seq skips any other module; no other dropout on a planned path). Fixed: (HIGH,
@@ -286,6 +287,12 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   grid, ratio, ADDBASE+ADDCOMM, regional-negative and latent-mode cases added (the round stopped before its
   testset and run again); (LOW) qwenimage_vae's and unet.cpp's comments still naming Dropout; (NIT) the dead
   DropoutImpl exclusion in tools/plan_size_check/size_reads.query.
+  AUDIT 87 (12-18, Sonnet; 022c2082): no defect; all 11 jobs traced to more than one region and their paths.
+  Fixed: the coverage claim (latent at hires, latent with ADDBASE and per-region negatives, ADDCOMM in a
+  negative were not run): a twelfth job covers them, added before round 42's testset read the file; the
+  "grid's to_out merge path" wording (the merge runs on every attention-mode regional job); size_reads.query's
+  comment still exempting Dropout; unet.cpp's member comment. The comment edits follow round 42's build and
+  change no behaviour.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

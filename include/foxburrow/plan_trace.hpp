@@ -14,10 +14,12 @@
 
 #include "foxburrow/plan_dim.hpp"
 
+#include <c10/core/MemoryFormat.h>
 #include <c10/core/ScalarType.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -47,6 +49,38 @@ Layout constant_layout(const at::Tensor& tensor);
 Shape contiguous_strides(const Shape& sizes);
 // Dense strides for `sizes` in the dimension order of `order` (order[0] the innermost dimension).
 Shape dense_strides_in_order(const Shape& sizes, const std::vector<std::size_t>& order);
+
+// S9: the layout flags LibTorch caches on a tensor and branches on, in model code, in header code (Tensor::
+// contiguous returns the tensor itself or dispatches a copy BEFORE any operator runs, so a trace sees no
+// decision there) and inside kernels (_to_copy's empty_strided or empty, TensorIterator's output order).
+// They are functions of the sizes and strides. This is the one port of them, with every comparison asked
+// through `decide`, so each one the analyzer cannot prove is a guard: a variant then applies only where
+// every flag, and with it every branch taken on one, is what its trace had.
+// The port follows LibTorch 2.13 line for line (re-read these when LibTorch is upgraded):
+//   c10/core/TensorImpl.h:2719-2765 _refresh_contiguous and :2690-2716, its short-circuit wrappers;
+//   c10/core/Contiguity.h _compute_contiguous, _compute_channels_last_contiguous_2d / _3d,
+//   _compute_non_overlapping_and_dense; c10/core/MemoryFormat.h is_channels_last_strides_2d_s4 / _3d_s5;
+//   ATen/core/TensorBase.h suggest_memory_format.
+// The trace checks it against the tensor's own flags wherever it is evaluated (R1).
+struct LayoutFacts {
+    bool contiguous = false;
+    bool channels_last_contiguous = false;      // rank 4 and 5
+    bool channels_last_3d_contiguous = false;   // rank 5
+    bool channels_last = false;                 // strides like channels-last (rank 4 and 5)
+    bool channels_last_3d = false;              // rank 5
+    bool non_overlapping_and_dense = false;
+    c10::MemoryFormat suggested() const {
+        return channels_last ? c10::MemoryFormat::ChannelsLast
+                             : channels_last_3d ? c10::MemoryFormat::ChannelsLast3d : c10::MemoryFormat::Contiguous;
+    }
+    bool is_contiguous(c10::MemoryFormat format) const {
+        return format == c10::MemoryFormat::ChannelsLast ? channels_last_contiguous
+               : format == c10::MemoryFormat::ChannelsLast3d ? channels_last_3d_contiguous : contiguous;
+    }
+};
+// `decide(a, rel, b)`: whether a REL b at the trace's numbers, recorded as a guard unless it is always so.
+using Decide = std::function<bool(const Dim&, Relation, const Dim&)>;
+LayoutFacts layout_facts(const Layout& layout, const Decide& decide);
 // Storage bytes a layout spans: item * (offset + 1 + sum((size - 1) * stride)); 0 when a size is 0.
 Dim storage_bytes(const Layout& layout, std::size_t item_size);
 
@@ -172,6 +206,13 @@ public:
     // A temporary an operator makes inside itself (no output: convolution's normalised input copy), whose
     // layout the operator knows: its allocation is explained by that layout's span (R2 checks the number).
     void explain_internal(const at::Tensor& tensor, Layout layout);
+    // S9: the tensor's layout flags from its layout's formulas, guarded and checked against LibTorch's (the
+    // guards named `query`, a string of static storage: the fb:: query that asks). nullopt for a tensor this
+    // trace has no layout for (its own flags are constants) or while it is not recording.
+    std::optional<LayoutFacts> use_layout_facts(const at::Tensor& tensor, const char* query);
+    // S9 for a stage output (finish_trace): its consumer reads its layout, so its flags are pinned if they
+    // could differ.
+    void settle_output(const at::Tensor& tensor);
 
     // Library operator uses (§5.3, §5.5). Workspaces made between begin and end belong to the use.
     std::uint32_t begin_use(std::string kind, Shape geometry, std::vector<std::int64_t> flags,

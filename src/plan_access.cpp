@@ -125,13 +125,25 @@ Dim storage_offset(const at::Tensor& t) {
 std::int64_t raw_size(const at::Tensor& t, std::int64_t i) { return dim(t, i).value(); }
 
 std::int64_t rank(const at::Tensor& t) { return t.dim(); }
+// S9: in a trace the answer comes from the layout's formulas, every comparison in it a guard (the strides
+// against the sizes, and whether each size is 1), so a variant serves only where the answer is the same; it
+// is checked against the tensor's own flag there (R1). (It guarded only "is each size 1" before, and so
+// missed every strided view: to-do plan 2.2c.)
 bool is_contiguous(const at::Tensor& t, at::MemoryFormat format) {
-    // Contiguity ignores the strides of size-1 dimensions, so whether each symbolic size is 1 is part of the
-    // answer: compared (a guard; a plain symbol is never 1 by S3 and records nothing).
-    if (PlanTrace::active())
-        for (std::int64_t i = 0; i < t.dim(); ++i)
-            if (const auto d = dim(t, i); d.is_symbolic()) (void)(d == Dim(1));
+    if (auto* trace = PlanTrace::active())
+        if (const auto facts = trace->use_layout_facts(t, "fb::is_contiguous")) return facts->is_contiguous(format);
     return t.is_contiguous(format);
+}
+at::MemoryFormat suggest_memory_format(const at::Tensor& t) {
+    if (auto* trace = PlanTrace::active())
+        if (const auto facts = trace->use_layout_facts(t, "fb::suggest_memory_format")) return facts->suggested();
+    return t.suggest_memory_format();
+}
+bool is_non_overlapping_and_dense(const at::Tensor& t) {
+    if (auto* trace = PlanTrace::active())
+        if (const auto facts = trace->use_layout_facts(t, "fb::is_non_overlapping_and_dense"))
+            return facts->non_overlapping_and_dense;
+    return t.is_non_overlapping_and_dense();
 }
 std::string sizes_text(const at::Tensor& t) { return c10::str(t.sizes()); }
 at::Tensor gemm_rows(const at::Tensor& t, const Dim& columns) {
@@ -534,7 +546,7 @@ at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string
             Shape out = fb::shape(t);
             out[out.size() - 2] = size[0];
             out[out.size() - 1] = size[1];
-            return fb::empty(out, t.options().memory_format(t.suggest_memory_format()));
+            return fb::empty(out, t.options().memory_format(fb::suggest_memory_format(t)));
         }
         return at::adaptive_avg_pool2d(t, values);
     }
@@ -552,7 +564,7 @@ bool bias_fusable(const at::Tensor& bias) {
 
 bool linear_diverges_on_meta(const at::Tensor& input, const at::Tensor& bias) {
     // The branch where LibTorch adds the bias after at::matmul: CUDA in place (add_), Meta out of place.
-    return bias.defined() && input.dim() != 2 && !(bias_fusable(bias) && input.is_contiguous());
+    return bias.defined() && input.dim() != 2 && !(bias_fusable(bias) && fb::is_contiguous(input));
 }
 
 bool matmul_diverges_on_meta(const at::Tensor& a, const at::Tensor& b) {
@@ -846,6 +858,8 @@ void plan_region(const std::string& name, const std::function<void()>& body) {
 
 Dim output_bytes(const std::vector<at::Tensor>& outputs) {
     auto* trace = PlanTrace::active();
+    // (S9: a stage output's layout is read by whatever takes it next, outside this trace)
+    if (trace) for (const auto& t : outputs) trace->settle_output(t);
     std::unordered_set<const c10::StorageImpl*> seen;
     Dim total(0);
     for (const auto& t : outputs) {

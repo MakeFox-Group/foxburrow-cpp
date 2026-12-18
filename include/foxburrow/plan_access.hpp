@@ -59,6 +59,9 @@ inline std::int64_t launch_numel(const at::Tensor& t) { require_launch_tensor(t)
 // Whether the tensor is contiguous (in `format`). Contiguity ignores size-1 dimensions' strides, so inside a
 // trace each symbolic size's "is it 1" is guarded (a plain symbol never is, S3: no guard).
 bool is_contiguous(const at::Tensor& t, at::MemoryFormat format = at::MemoryFormat::Contiguous);
+// The other layout flags traced code may branch on (S9: guarded in a trace, as is_contiguous).
+at::MemoryFormat suggest_memory_format(const at::Tensor& t);
+bool is_non_overlapping_and_dense(const at::Tensor& t);
 // The sizes as text, for messages only (decides nothing).
 std::string sizes_text(const at::Tensor& t);
 // The rank: structure, never a symbol (an input's rank is in its key, PlanRequest::tensor), so no guard.

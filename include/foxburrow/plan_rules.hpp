@@ -28,6 +28,8 @@ struct RuleUnsupported : std::runtime_error {
 
 enum class RuleKind : std::uint8_t {
     Ruled,          // has its own rule; operators nested inside it are not ruled again
+    View,           // Ruled, and its result is a view computed from its input's sizes and strides alone: it
+                    // reads none of the input's layout flags (S9: its inputs' facts are not asked for)
     Transparent,    // a composite whose decomposition reads ranks and dtypes only: its nested operators are ruled
     Unknown,        // no rule: the trace makes no template
 };

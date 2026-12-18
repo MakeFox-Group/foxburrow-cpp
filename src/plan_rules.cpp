@@ -48,9 +48,10 @@ std::vector<std::size_t> order_of(const at::Tensor& t) {
 
 // A fresh output with `sizes`, laid out the way LibTorch laid out `actual` (R1 checks the result).
 // The dimension ORDER is read from LibTorch's output, not modelled: TensorIterator orders by the inputs'
-// strides, which follow from the inputs' layouts (the same at every binding of one template under S3),
-// and the memory-format kernels by the suggested format. A choice that did depend on a size value would be
-// frozen without a guard; R3's verification against full traces is what catches that (audit 2026-12-16).
+// strides, and the memory-format kernels by the inputs' suggested format. Both follow from the inputs'
+// layout flags, and those are pinned for the template by S9: an input whose flags could differ at another
+// binding has them guarded when its consumer begins (plan_trace.cpp settle_layout), so the order read here
+// is the order at every binding the variant serves.
 Layout fresh(const Shape& sizes, const at::Tensor& actual) {
     if (static_cast<std::int64_t>(sizes.size()) != actual.dim())
         throw RuleUnsupported("fresh output rank differs from LibTorch's");
@@ -733,32 +734,23 @@ void stack(RuleCall& call) {
     call.result = {fresh(out, out_tensor(call))};
 }
 
-// contiguous: an alias when the layout is already contiguous (decided on Dims), else a copy.
-bool symbolic_contiguous(RuleCall& call, const Layout& l) {
-    Dim expected(1);
-    for (std::size_t k = l.sizes.size(); k-- > 0;) {
-        if (is_one(call, l.sizes[k])) continue;
-        if (call.decide(l.strides[k], Relation::NE, expected)) return false;
-        expected = expected * l.sizes[k];
-    }
-    return true;
-}
-
+// contiguous: an alias when the layout is already contiguous in the format asked for (decided on Dims, the
+// one port: layout_facts), else a copy.
 void contiguous(RuleCall& call) {
     const auto& in = call.layout(0);
     const auto& actual = out_tensor(call);
     const bool aliases = actual.unsafeGetTensorImpl() == call.tensor(0).unsafeGetTensorImpl();
     const auto format = call.input_count() > 1 && call.inputs[1].isInt()
                             ? static_cast<c10::MemoryFormat>(call.integer(1)) : c10::MemoryFormat::Contiguous;
-    if (format != c10::MemoryFormat::Contiguous) {
-        // channels-last and preserve: the result's order is LibTorch's; whether it copied is read from it
-        // and must agree with the layouts' order (R1 then checks every stride).
-        call.result = {aliases ? in : fresh(in.sizes, actual)};
-        return;
-    }
-    const bool is_contiguous = symbolic_contiguous(call, in);
-    if (is_contiguous != aliases) throw RuleUnsupported("contiguous's copy decision differs from LibTorch's");
-    call.result = {aliases ? in : contiguous_layout(in.sizes)};
+    if (format != c10::MemoryFormat::Contiguous && format != c10::MemoryFormat::ChannelsLast &&
+        format != c10::MemoryFormat::ChannelsLast3d)
+        throw RuleUnsupported("contiguous to a memory format that is no layout");
+    const auto facts = layout_facts(in, [&](const Dim& a, Relation rel, const Dim& b) { return call.decide(a, rel, b); });
+    if (facts.is_contiguous(format) != aliases)
+        throw RuleUnsupported("contiguous's copy decision differs from LibTorch's");
+    // (a copy to channels-last: its dimension order is LibTorch's output's; R1 checks every stride)
+    call.result = {aliases ? in : format == c10::MemoryFormat::Contiguous ? contiguous_layout(in.sizes)
+                                                                           : fresh(in.sizes, actual)};
 }
 
 void clone_like(RuleCall& call) { call.result = {fresh(call.layout(0).sizes, out_tensor(call))}; }
@@ -1071,6 +1063,11 @@ const std::unordered_map<std::string_view, Entry>& table() {
         const auto ruled = [&](std::initializer_list<const char*> names, RuleFn fn) {
             for (const auto* n : names) m[n] = Entry{RuleKind::Ruled, fn};
         };
+        // (a view computed from the input's sizes and strides alone: S9 does not ask for its input's facts.
+        // reshape is one: whether it copies is decided on the Dims, by its own rule)
+        const auto viewed = [&](std::initializer_list<const char*> names, RuleFn fn) {
+            for (const auto* n : names) m[n] = Entry{RuleKind::View, fn};
+        };
         const auto transparent = [&](std::initializer_list<const char*> names) {
             for (const auto* n : names) m[n] = Entry{RuleKind::Transparent, nullptr};
         };
@@ -1108,23 +1105,23 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::outer"}, outer);
         ruled({"aten::linear"}, linear);
         ruled({"aten::matmul"}, matmul);
-        ruled({"aten::view"}, view);
-        ruled({"aten::_unsafe_view"}, unsafe_view);
-        ruled({"aten::reshape"}, reshape);
-        ruled({"aten::flatten"}, flatten);
-        ruled({"aten::squeeze"}, squeeze);
-        ruled({"aten::unsqueeze"}, unsqueeze);
-        ruled({"aten::transpose", "aten::t"}, transpose);
-        ruled({"aten::permute"}, permute);
-        ruled({"aten::expand"}, expand);
-        ruled({"aten::expand_as"}, expand_as);
-        ruled({"aten::slice"}, slice);
-        ruled({"aten::narrow"}, narrow);
-        ruled({"aten::select"}, select);
-        ruled({"aten::as_strided"}, as_strided);
-        ruled({"aten::unfold"}, unfold);
-        ruled({"aten::split"}, split);
-        ruled({"aten::chunk"}, chunk);
+        viewed({"aten::view"}, view);
+        viewed({"aten::_unsafe_view"}, unsafe_view);
+        viewed({"aten::reshape"}, reshape);
+        viewed({"aten::flatten"}, flatten);
+        viewed({"aten::squeeze"}, squeeze);
+        viewed({"aten::unsqueeze"}, unsqueeze);
+        viewed({"aten::transpose", "aten::t"}, transpose);
+        viewed({"aten::permute"}, permute);
+        viewed({"aten::expand"}, expand);
+        viewed({"aten::expand_as"}, expand_as);
+        viewed({"aten::slice"}, slice);
+        viewed({"aten::narrow"}, narrow);
+        viewed({"aten::select"}, select);
+        viewed({"aten::as_strided"}, as_strided);
+        viewed({"aten::unfold"}, unfold);
+        viewed({"aten::split"}, split);
+        viewed({"aten::chunk"}, chunk);
         ruled({"aten::cat"}, cat);
         ruled({"aten::stack"}, stack);
         ruled({"aten::contiguous"}, contiguous);
@@ -1152,7 +1149,8 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::native_layer_norm"}, native_layer_norm);
         ruled({"aten::native_group_norm"}, native_group_norm);
         ruled({"aten::meshgrid"}, meshgrid);
-        ruled({"aten::detach", "detach", "aten::index_copy_"}, alias_self);
+        viewed({"aten::detach", "detach", "aten::alias"}, alias_self);
+        ruled({"aten::index_copy_"}, alias_self);
         ruled({"aten::resize_"}, [](RuleCall& call) {
             // the grown storage is a fresh allocation spanning the new contiguous layout
             const auto sizes = call.shape_argument(1);
@@ -1178,6 +1176,86 @@ const std::unordered_map<std::string_view, Entry>& table() {
 
 }  // namespace
 
+LayoutFacts layout_facts(const Layout& l, const Decide& decide) {
+    const auto rank = l.sizes.size();
+    if (l.strides.size() != rank) throw RuleUnsupported("a layout's strides are not its rank");
+    const auto is = [&](const Dim& a, Relation rel, const Dim& b) { return decide(a, rel, b); };
+    // Contiguity.h _compute_contiguous and the channels-last forms: the dimensions from the innermost out,
+    // a dimension of size 1 skipped, each stride the product of the sizes inside it.
+    const auto dense_in = [&](std::initializer_list<std::size_t> order) {
+        Dim expected(1);
+        for (const auto d : order) {
+            if (is(l.sizes[d], Relation::EQ, Dim(1))) continue;
+            if (is(l.strides[d], Relation::NE, expected)) return false;
+            expected = expected * l.sizes[d];
+        }
+        return true;
+    };
+    // MemoryFormat.h is_channels_last_strides_2d_s4 / _3d_s5.
+    const auto strides_like = [&](std::initializer_list<std::size_t> order) {
+        Dim least(0);
+        if (is(l.strides[1], Relation::EQ, Dim(0))) return false;
+        for (const auto d : order) {
+            if (is(l.sizes[d], Relation::EQ, Dim(0))) return false;
+            if (is(l.strides[d], Relation::LT, least)) return false;
+            if (d == 0 && is(least, Relation::EQ, l.strides[1])) return false;
+            least = l.strides[d];
+            if (is(l.sizes[d], Relation::GT, Dim(1))) least = least * l.sizes[d];
+        }
+        return true;
+    };
+    // Contiguity.h _compute_non_overlapping_and_dense.
+    const auto non_overlapping_and_dense = [&] {
+        if (rank == 1) return is(l.sizes[0], Relation::LT, Dim(2)) || is(l.strides[0], Relation::EQ, Dim(1));
+        std::vector<std::size_t> order(rank);
+        std::iota(order.begin(), order.end(), 0);
+        // (by stride, the dimensions of size 0 and 1 last; the comparisons are decisions as any other: a
+        // binding where they all hold sorts the same way)
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            if (is(l.sizes[a], Relation::LT, Dim(2))) return false;
+            if (is(l.sizes[b], Relation::LT, Dim(2))) return true;
+            return is(l.strides[a], Relation::LT, l.strides[b]);
+        });
+        Dim required(1);
+        for (const auto d : order) {
+            if (is(l.sizes[d], Relation::LT, Dim(2))) return true;
+            if (is(l.strides[d], Relation::NE, required)) return false;
+            required = required * l.sizes[d];
+        }
+        return true;
+    };
+    LayoutFacts f;
+    // (_compute_contiguous: no elements is contiguous)
+    bool empty = false;
+    for (std::size_t d = 0; d < rank && !empty; ++d) empty = is(l.sizes[d], Relation::EQ, Dim(0));
+    if (empty) {
+        f.contiguous = true;
+    } else {
+        Dim expected(1);
+        f.contiguous = true;
+        for (std::size_t d = rank; d-- > 0 && f.contiguous;) {
+            if (is(l.sizes[d], Relation::EQ, Dim(1))) continue;
+            if (is(l.strides[d], Relation::NE, expected)) f.contiguous = false;
+            else expected = expected * l.sizes[d];
+        }
+    }
+    // TensorImpl.h _refresh_contiguous, with its short-circuits in its order.
+    if (rank == 4) {
+        f.channels_last_contiguous = dense_in({1, 3, 2, 0});
+        f.channels_last = strides_like({1, 3, 2, 0});
+        f.non_overlapping_and_dense = f.contiguous || f.channels_last_contiguous || non_overlapping_and_dense();
+    } else if (rank == 5) {
+        // (_compute_channels_last_contiguous_2d is false at every rank but 4; is_channels_last_strides_2d too)
+        f.channels_last_3d_contiguous = !f.channels_last_contiguous && dense_in({1, 4, 3, 2, 0});
+        f.channels_last_3d = !f.channels_last && strides_like({1, 4, 3, 2, 0});
+        f.non_overlapping_and_dense = f.contiguous || f.channels_last_contiguous || f.channels_last_3d_contiguous ||
+                                      non_overlapping_and_dense();
+    } else {
+        f.non_overlapping_and_dense = f.contiguous || non_overlapping_and_dense();
+    }
+    return f;
+}
+
 RuleKind rule_kind(std::string_view op) {
     const auto& t = table();
     const auto it = t.find(op);
@@ -1187,7 +1265,7 @@ RuleKind rule_kind(std::string_view op) {
 void apply_rule(RuleCall& call) {
     const auto& t = table();
     const auto it = t.find(call.op);
-    if (it == t.end() || it->second.kind != RuleKind::Ruled || !it->second.fn)
+    if (it == t.end() || (it->second.kind != RuleKind::Ruled && it->second.kind != RuleKind::View) || !it->second.fn)
         throw RuleUnsupported("no rule");
     it->second.fn(call);
 }

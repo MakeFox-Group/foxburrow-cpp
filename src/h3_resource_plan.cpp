@@ -232,11 +232,10 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         {
             // Each axis's tile count is structure, from the latent's own sides as the decoder reads them (decode,
             // decode_tiles: the latent's sides times vae_ratio; the windows are the config's, never read from the
-            // file). Under five tiles a loop is too short to fold into head, middle and tail (plan_template.cpp
-            // decide); with two rows or more each column's stashed tail is freed in the next row, outside the
-            // columns loop, which pins it (bound_free) at any count. Every stored h3_vae_decode template on glucose
-            // (12-17) is exact by tile count; as one key the counts multiplied past the 8 variants it holds
-            // (design E14). (A single row's columns loop could fold from five columns; keyed, it is exact.)
+            // file). MEASURED, not derived: every stored h3_vae_decode template on glucose (12-17) is exact by tile
+            // count up to 4 tiles ("head 3 no middle" at 4), and with two rows or more each column's stashed tail
+            // is freed in the next row, outside the columns loop, which pins it (plan_template.cpp bound_free) at
+            // any count. As one key the counts multiplied past the 8 variants it holds (design E14).
             const MinimaxH3VaeConfig windows;
             const auto& latent = inputs.front();
             if (fb::rank(latent) != 5) throw std::logic_error("H3 video decode latent must be [B, C, T, H, W]");
@@ -244,7 +243,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             const auto pixels_w = fb::raw_size(latent, 4) * windows.vae_ratio;
             // (the trace decides its windows from the canvas symbols: they must be the latent's sides, or the key
             //  and the plan would disagree on tiling)
-            if (pixels_h <= 0 || pixels_w <= 0 || pixels_h != geometry.height || pixels_w != geometry.width)
+            if (pixels_h != geometry.height || pixels_w != geometry.width)   // (snap_canvas: never under 32)
                 throw std::logic_error("H3 video decode latent " + std::to_string(pixels_w) + "x" +
                                        std::to_string(pixels_h) + " px is not the canvas " +
                                        std::to_string(geometry.width) + "x" + std::to_string(geometry.height));

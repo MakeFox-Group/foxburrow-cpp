@@ -944,13 +944,14 @@ void finish_simulation(foxburrow::plan::PlanDraft& draft, std::uint64_t body_ser
 namespace {
 // Tile i of an axis (every size in it a formula of the extent). Its start, at the traced count N, is i * stride
 // either way; as a formula it is counted from the front (the constant i * stride) or from the end
-// ((count - (N - i)) * stride), whichever narrow bounds hold at more counts: the front form's hold at counts of
-// i + 2 and more, the end form's at N - i and more, so the end form for i > (N - 2) / 2 (from 3 tiles, the tile
-// before the last: (count - 2) * stride; with 2 it is the first tile, start 0 at every count). A position feeds only a narrow, whose bounds are a precondition
-// (it throws where they fail) and choose no path, so either form is sound; the choice only decides which other
-// counts a variant serves. As the constant (N - 2) * stride the tail's bounds held at N and above only: a variant
-// traced at 4 tiles refused 3 (round 39, h3_vae_decode "guard 20 does not hold at rule aten::narrow"). The same
-// rule serves a tile group's cells (plan_tile_groups). Middle passes' bounds are not kept as guards at all
+// ((count - (N - i)) * stride), whichever narrow bounds hold at more counts: the front form's hold at counts
+// of i + 2 and more, the end form's at N - i and more, so the end form for i > (N - 2) / 2 (from 3 tiles, the
+// tile before the last: (count - 2) * stride; with 2 it is the first tile, start 0 at every count). A
+// position feeds only a narrow, whose bounds are a precondition (it throws where they fail) and choose no
+// path, so either form is sound; the choice only decides which other counts a variant serves. As the
+// constant (N - 2) * stride the tail's bounds held at N and above only: a variant traced at 4 tiles refused
+// 3 (round 39, h3_vae_decode "guard 20 does not hold at rule aten::narrow"). The same rule serves a tile
+// group's cells (plan_tile_groups). Middle passes' bounds are not kept as guards at all
 // (plan_template.cpp in_folded_middle).
 TileStep axis_step(const foxburrow::TileAxis& axis, std::int64_t i) {
     if (axis.single) return TileStep{0, true, true, axis.start(0, true), axis.length(), Dim(0), Dim(0)};

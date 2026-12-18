@@ -127,7 +127,7 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   ok, 0 errors, 0 discards. h3_dit_sample and h3_text_encode answer new sizes and prompt lengths by
   template+verify; no stored guard compares a formula with a traced constant. The two refusals left were not
   frozen sizes: E13 and E14. E9, E10, E11, E12 CLOSED.
-- [ ] **E13** (FOUND 12-17 reading round 39's refusals: "guard 0 does not hold at foxburrowd+0x10fe261"
+- [x] **E13** (FOUND 12-17 reading round 39's refusals: "guard 0 does not hold at foxburrowd+0x10fe261"
   resolved by addr2line to the unfold rule, the VAE's guards to VmmSpace::init and a string helper). CAUSE:
   code_location printed the address less dladdr's dli_fbase, which is where the module's first segment is
   mapped (0x400000 for foxburrowd, a non-PIE EXEC), not its load bias, so every printed site was 0x400000
@@ -136,14 +136,15 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   the fix, text encode's guard 0 is `piece.0.ids.0 <= 64` at nvfp4_w4a16.cu:343, the W4A16 GEMM's skinny-M
   kernel choice: a real decision, two variants by design. stable_site (the branch identity) is unchanged in
   meaning (still one number per site per build).
-- [ ] **E14** (FOUND 12-17, round 39: h3_vae_decode at 704x416 "guard 20 does not hold at rule aten::narrow",
+- [x] **E14** (FOUND 12-17, round 39: h3_vae_decode at 704x416 "guard 20 does not hold at rule aten::narrow",
   `28 <= latent.3`). Every tiled decode's template split by tile count (SDXL's stored vae_decode variants
   too: `16 <= source.3`, a third tile's start). CAUSES, three: (1) a rule's bounds precondition recorded in
   each middle pass carries that pass's constant start (i * stride), true only at counts that reach pass i,
   though the template folds every middle pass into one body (and the passes plan_repeat skips record no
   guards at all); (2) the tail's start was the constant (N-2) * stride of the traced count N, so its bounds
-  held at N and above only; (3) under five tiles a tile loop is too short to fold (decide needs head + tail +
-  2 passes, head and tail at least 1), so counts 2 to 4 are exact loops, and H3's two nested axes multiply: prod's 19 decode sizes on
+  held at N and above only; (3) tile loops are exact up to 4 tiles (MEASURED: every stored h3_vae_decode
+  template, "head 3 no middle" at 4 tiles; decide folds h + t + 2 <= passes, and H3's passes differ at
+  both ends), and H3's two nested axes multiply: prod's 19 decode sizes on
   glucose give 8 (rows, columns) classes, all canvases up to the single-pass cap 15, past the 8 variants a key
   holds (the ninth discards the template). PRECEDENT: PyTorch's symbolic shapes separate a guard (selects a
   specialisation; a broken one recompiles) from a check that only validates (torch._check, deferred to a
@@ -182,6 +183,16 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   last always" claim (at 2 tiles it is the first, start 0) and E14's stale "under four tiles" / "at any
   count" text; (NIT) the key now refuses a latent whose sides x vae_ratio are not the canvas the trace's
   window decision reads, or a zero side.
+  AUDIT 80 (12-17, Sonnet; 40bd5a0f): no defect in the check (geometry is geometry_for, the full canvas, for
+  one-pass and two-pass alike; only H3VaeDecodeStage reaches it, always with the real latent; a throw fails
+  the job visibly after 3 replay attempts, never silently). Fixed: "head and tail at least 1" was a measured
+  property, not decide's rule (the text now says measured); the redundant zero-side test; comment wrapping.
+  E13, E14 PROVEN (round 40, glucose on 40bd5a0f, plan_rules_check PASSED, 7/7 ok, 0 errors, 0 discards):
+  h3_vae_decode 704x416 trace then 832x448 template+verify (2x4 rows x columns), 512x608 then 544x544 (3x3),
+  768x768 then 736x736 (4x4), 768x512 first of its own. Guard locations now name the right code: the one
+  other refusal, h3_dit_sample at 768x768 "guard 39 at foxburrowd+0x128f008", resolves to
+  H3MLPImpl::forward, `rows <= 8192` (the 8192-row chunking: one pass or the chunk loop), a real decision,
+  two variants by design. E13, E14 CLOSED.
   PROOF owed: round 40 (fb_round40_h3tiles): pairs sharing tile counts, 704x416/832x448 (4x2 columns x
   rows), 512x608/544x544 (3x3), 768x768/736x736 (4x4), and 768x512 (4x3): the second of each pair answers
   template+verify; plan_rules_check.

@@ -670,6 +670,17 @@ Rules for this list (owner, 2026-12-16):
   live out of the loop (Rau 1994, above; Lam 1988: live-out values are taken from the epilogue's copies).
   To verify live: round 35 adds an Euler job at two step counts of one size (the second answered by the first's
   variant).
+  AUDIT 61 (Sonnet, e8e3a4bb): no HIGH. Fixed (388cb8cd): count class 5 lumped every skipping middle: now 4 (too
+  short to settle at any period), 5 (some periods may skip), 6 (every period up to 4 may skip a whole period),
+  read from settle_window, one function the replay and the classifier share; the class bits changed meaning, so
+  the store format is 5 (a store is also per build hash, so an old one is never read: belt and braces); decide()
+  searched twice when no tail was needed; the re-decide's bound described as it is (4 rounds a loop position at
+  most; a need is never lowered and holds for every instance at its position; one that cannot be met falls back
+  and pins, as before); the check now sweeps every count from the least served to 48 and 80 (exact each), adds
+  "escape 4" (tail 4, every count) and "escape 5" (stays pinned), and reports no follow-on failure after a
+  refusal; the step count is read by one function (sampler_steps) in the twelve samplers and the fused batch.
+  The mutation runs of audit 60 were by hand (not a harness): recorded as such. compare_plans compares compute
+  operations at 1e-9 relative (doubles), the byte fields exactly.
 
 - [x] **A5** (build 119cb18f, 12-17 02:08, targeted sets plan_p1 25/25, h3_vae 2/2, sdxl_vae 12/12; 201
   execution-fit lines, 0 overdrafts) Open from that run, each investigated before the next build:

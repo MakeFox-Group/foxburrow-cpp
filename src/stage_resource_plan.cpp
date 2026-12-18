@@ -286,6 +286,12 @@ void DeferredPlanChecks::run(const std::function<void()>& replay) {
 std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const std::string& op,
     const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const ModelPlanShape& shape,
     const ModelPlanBuilder& builder, bool memoize) {
+    return plan::plan_stage(shared_model_request(family, op, prepared, card, shape, builder, memoize));
+}
+
+plan::PlanRequest shared_model_request(std::string_view family, const std::string& op,
+    const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const ModelPlanShape& shape,
+    ModelPlanBuilder builder, bool memoize) {
     if (!prepared) throw std::logic_error("a standalone model's plan requires its prepared model");
     const auto key = prepared->key();
     const auto master = prepared->plan_master();
@@ -317,24 +323,26 @@ std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const
     // stored: such a model was traced again after every restart.) The key's flag keeps its meaning.
     request.templated = true;
     request.key.flag("sized_by_symbols", symbols && !request.symbols.empty());
-    std::deque<StageResourcePlan> traced;   // (the drafts' plans, alive until plan_stage returns)
-    request.trace = [&](std::span<const plan::Dim> values) {
+    // (the drafts' plans, the request's own, alive with it: several requests may be traced at once)
+    request.trace = [builder = std::move(builder), sizes, workspace,
+                     traced = std::make_shared<std::deque<StageResourcePlan>>()](std::span<const plan::Dim> values) {
+        traced->clear();   // (each trace of the request from nothing)
         std::vector<plan::Dim> dims;
         for (const auto& size : sizes) dims.push_back(size.in(values));
-        auto built = builder(workspace, dims, traced);
+        auto built = builder(workspace, dims, *traced);
         for (auto& draft : built) {
             draft.plan.prepared_models.clear();
             draft.plan.retained_components.clear();
         }
         return built;
     };
-    request.finish = [&](std::vector<StageResourcePlan>& plans) {
+    request.finish = [prepared, key](std::vector<StageResourcePlan>& plans) {
         for (auto& plan : plans) {
             plan.prepared_models = {prepared};
             plan.retained_components = {key};
         }
     };
-    return plan::plan_stage(request);
+    return request;
 }
 
 namespace {

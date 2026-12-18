@@ -1,3 +1,4 @@
+#include "foxburrow/plan_cache.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
@@ -408,9 +409,10 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
     const int scale = 4 / unshuffle;
     const auto b = shape[0], h = shape[2], w = shape[3];
     // The alternatives: each tile candidate (the override, else untiled then tile_ladder's edges) with its
-    // tile-batch halvings. Structure, from the request's sizes: keyed as a list (design §11, upscaler), with
-    // each candidate's grid structure (tiled; each axis one tile or many), which the forward's guards decide:
-    // one key, one variant.
+    // tile-batch halvings. Structure, from the request's sizes: each candidate is its own request (its tile,
+    // its batch and its grid structure -- tiled; each axis one tile or many -- in its key, which the forward's
+    // guards decide), planned at once (plan::plan_each): sizes whose ladders differ share every candidate
+    // they have in common.
     std::vector<std::pair<int, int>> candidates;   // (tile, tile batch)
     std::vector<std::int64_t> structure;   // per candidate: tiled, single row/column, full row/column margin, tall, wide bits
     {
@@ -442,18 +444,18 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
     }
     // The picture's sides are the template's symbols (their residue mod the unshuffle factor fixed: the
     // net pads to it); the rest are key counts.
-    ModelPlanShape sizes{{"batch", b}, {"height", h, unshuffle}, {"width", w, unshuffle},
-                         {"dtype", static_cast<std::int64_t>(caller_dtype)}, {"tile_pad", tile_pad},
-                         {"max_tile_batch", max_tile_batch}, {"tile_override", tile_override},
-                         {"channels_last", channels_last},
-                         {"alternatives", static_cast<std::int64_t>(candidates.size())}};
-    for (std::size_t i = 0; i < candidates.size(); ++i) {
-        sizes.push_back({"alternative." + std::to_string(i) + ".tile", candidates[i].first});
-        sizes.push_back({"alternative." + std::to_string(i) + ".batch", candidates[i].second});
-        sizes.push_back({"alternative." + std::to_string(i) + ".grid", structure[i]});
-    }
-    return shared_model_plans("upscale", "rrdb", prepared, card, sizes,
-        [&](std::size_t limit, std::span<const plan::Dim> dims, std::deque<StageResourcePlan>& traced) {
+    // (the batch limit and the override only choose the candidates: neither is in a candidate's key)
+    std::vector<plan::PlanRequest> requests;
+    requests.reserve(candidates.size());
+    for (std::size_t alternative = 0; alternative < candidates.size(); ++alternative) {
+      const auto [tile, tile_batch] = candidates[alternative];
+      const bool tiled = structure[alternative] & 1;   // (keyed: the grid's structure, never a guard in the trace)
+      const ModelPlanShape sizes{{"batch", b}, {"height", h, unshuffle}, {"width", w, unshuffle},
+                                 {"dtype", static_cast<std::int64_t>(caller_dtype)}, {"tile_pad", tile_pad},
+                                 {"channels_last", channels_last}, {"tile", tile}, {"tile_batch", tile_batch},
+                                 {"grid", structure[alternative]}};
+      requests.push_back(shared_model_request("upscale", "rrdb", prepared, card, sizes,
+        [=, &card](std::size_t limit, std::span<const plan::Dim> dims, std::deque<StageResourcePlan>& traced) {
         torch::NoGradGuard no_grad;
         RRDBNet shape_model{nullptr};
         std::size_t resident = 0;
@@ -480,13 +482,11 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
         const auto input = fb::empty({dims[0], 3, dims[1], dims[2]},
                                      at::TensorOptions().dtype(caller_dtype).device(at::kMeta));
         std::vector<plan::PlanDraft> alternatives;
-        for (std::size_t alternative = 0; alternative < candidates.size(); ++alternative) {
-            const auto [tile, tile_batch] = candidates[alternative];
+        {
             auto& plan = traced.emplace_back();
             plan.representation = "rrdb-fp16";
             plan.resident_weights_bytes = resident;
             plan.initial_h2d_bytes = weights->bytes();
-            const bool tiled = structure[alternative] & 1;   // (keyed: the grid's structure, never a guard here)
             plan.tile_width = tiled ? tile : 0;
             plan.tile_height = tiled ? tile : 0;
             plan.tile_batch = tile_batch;
@@ -511,7 +511,12 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
             alternatives.push_back(std::move(draft));
         }
         return alternatives;
-    });
+      }));
+    }
+    std::vector<StageResourcePlan> plans;
+    for (auto& answer : plan::plan_each(requests))
+        plans.insert(plans.end(), std::make_move_iterator(answer.begin()), std::make_move_iterator(answer.end()));
+    return plans;
 }
 
 }  // namespace foxburrow

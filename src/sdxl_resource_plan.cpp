@@ -240,8 +240,8 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     // One request per (tile, batch) candidate, each owning what its trace writes; what they share of this
     // call (the prepared weights, the job's request, the settings read above) none of them changes.
     std::vector<plan::PlanRequest> requests;
-    for (const int tile : tiles) {
-        for (int batch = tile ? max_tile_batch : 1;; batch = std::max(1, batch / 2)) {
+    {
+        for (const auto [tile, batch] : tile_candidates(tiles, max_tile_batch)) {
             plan::PlanRequest plan_request{plan::PlanKey("sdxl", encode ? "vae_encode" : "vae_decode",
                                                           card.cuda_index(), workspace)};
             auto& key = plan_request.key;
@@ -358,7 +358,6 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 return drafts;
             };
             requests.push_back(std::move(plan_request));
-            if (batch == 1) break;
         }
     }
     std::vector<StageResourcePlan> alternatives;

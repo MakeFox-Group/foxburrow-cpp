@@ -391,7 +391,7 @@ std::size_t streaming_ring_bytes(const std::vector<StreamingLayoutPlan>& layouts
 void stream_blocks(StageResourcePlan& plan, int depth, std::vector<StreamingLayoutPlan> layouts,
                    std::size_t block_storage, std::size_t block_upload);
 class ModelBase;
-namespace plan { struct PlanDraft; }
+namespace plan { struct PlanDraft; struct PlanRequest; }
 // A standalone model's size: a template's symbol when `modulus` > 0 (PlanRequest::size: its residue mod
 // `modulus` fixed, for the guards a model takes on it), else a key count (structure, or a size the model's code
 // is not on Dims for).
@@ -416,6 +416,12 @@ using ModelPlanBuilder = std::function<std::vector<plan::PlanDraft>(
 std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const std::string& op,
     const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const ModelPlanShape& shape,
     const ModelPlanBuilder& builder, bool memoize = true);
+// shared_model_plans' request, for a model that asks several at once (plan::plan_each: the upscaler's tiling
+// candidates). It owns everything its trace and finish change (the deque `builder` traces into, a copy of
+// `builder`); `builder` may read only what no other request changes.
+plan::PlanRequest shared_model_request(std::string_view family, const std::string& op,
+    const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const ModelPlanShape& shape,
+    ModelPlanBuilder builder, bool memoize = true);
 
 struct StagePlanSelection {
     StageResourcePlan plan;

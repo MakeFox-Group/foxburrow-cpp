@@ -19,6 +19,7 @@
 #include "foxburrow/ready_pool.hpp"
 #include "foxburrow/owned_tasks.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -34,6 +35,7 @@
 #include <vector>
 
 namespace foxburrow {
+namespace plan { class PlanTaskGroup; }
 class ModelPool;
 class ModelBase;
 class Job;
@@ -283,12 +285,24 @@ private:
         std::unordered_map<StageId, std::string> failed;     // fails with this error
         std::unordered_map<StageId, std::unordered_set<int>> given_up;   // cards (cuda) it is not placed on
     };
+    // What a plan task is for, in the order the workers take them (each class first in, first out):
+    //  Fanout      part of a build a worker is already running (plan::plan_each): its asker waits for it
+    //  Placement   a ready stage's replay on a card that takes the job, and a composite's build: placement
+    //              waits for these
+    //  Ahead       a stage replayed before its turn (a training job's next segment): a saving, nothing waits
+    //  Background  a ready stage's replay on a card that refuses the job now (PlanBuild::background_failed)
+    //  Probe       a key verified at a size no job has asked yet
+    // A class after Placement never takes the last free plan thread (may_run_locked), so a replay placement
+    // waits for always finds one. The class is the task's, never the job's: an admin's job has none of its own.
+    enum class PlanTaskClass : std::uint8_t { Fanout, Placement, Ahead, Background, Probe };
+    static constexpr std::size_t kPlanTaskClasses = 5;
     struct PlanTask {
         std::shared_ptr<Stage> stage;
         int lane = -1;
         std::vector<torch::Tensor> inputs;
-        bool ahead = false;   // a training job's next segment, replayed while the current one runs
-        bool background = false;   // asked while its card refused the job (PlanBuild::background_failed)
+        PlanTaskClass klass = PlanTaskClass::Placement;
+        // (Fanout: the group this worker helps with; no stage, no PlanBuild)
+        std::shared_ptr<plan::PlanTaskGroup> group{};
         std::uint64_t id = 0; // unique; see PlanBuild::task_of
         // A composite's build (build_detached): no PlanBuild; its answers land in the plan cache and its book
         // in composite_books_, where the next placement pass reads them. The key (composite_key) it is
@@ -317,8 +331,21 @@ private:
     std::unordered_map<std::string, std::shared_ptr<const PlanBook>> composite_books_;
     // Starts one plan worker if the limit allows (plan_mu_ held; tick thread). False when one cannot start.
     bool start_plan_worker_locked(std::size_t limit);
-    // A background replay is queued and may run now (plan_mu_ held): plan_limit_.
-    bool background_may_run_locked() const;
+    // A task of `klass` may start now (plan_mu_ held; asked by a worker that counts itself idle): always for
+    // what a build or placement waits for, else only while one more busy worker leaves a thread under plan_limit_.
+    bool may_run_locked(PlanTaskClass klass) const;
+    // The first class with a task queued that may start now, if any (plan_mu_ held).
+    std::optional<PlanTaskClass> runnable_locked() const;
+    // The tasks queued that a build or placement waits for (plan_mu_ held): a thread is started for each.
+    std::size_t waited_for_queued_locked() const {
+        return plan_queue(PlanTaskClass::Fanout).size() + plan_queue(PlanTaskClass::Placement).size();
+    }
+    std::deque<PlanTask>& plan_queue(PlanTaskClass klass) { return plan_queues_[static_cast<std::size_t>(klass)]; }
+    const std::deque<PlanTask>& plan_queue(PlanTaskClass klass) const {
+        return plan_queues_[static_cast<std::size_t>(klass)];
+    }
+    // plan::plan_each's group, queued for up to `helpers` workers (any plan worker thread).
+    void submit_plan_group(std::shared_ptr<plan::PlanTaskGroup> group, std::size_t helpers);
     std::uint64_t            plan_task_serial_ = 0;   // under plan_mu_
     std::mutex               plan_mu_;        // a leaf: nothing else is taken under it
     std::condition_variable  plan_cv_;        // the workers: a task is queued, or stop
@@ -327,13 +354,10 @@ private:
     // The cards each pooled stage has been queued for (tick thread only), so
     // that a tick decides what to queue without holding plan_mu_.
     std::unordered_map<StageId, std::unordered_set<int>> plan_asked_;
-    std::deque<PlanTask>     plan_queue_;
-    // Replays on cards that refused the job when asked (PlanTask::background): a worker takes one only when
-    // plan_queue_ is empty, so no replay placement waits for is ever queued behind one, in this pass or a later
-    // one. Moved to plan_queue_ by the pass that finds its card taking the job.
-    std::deque<PlanTask>     plan_background_queue_;
-    // The thread limit the last pass set (under plan_mu_): a background replay starts only while one more busy
-    // worker leaves a thread under it, for the replays placement waits for.
+    // One queue ordered by class, then first in first out (PlanTaskClass). A Background replay is moved to
+    // Placement by the pass that finds its card taking the job.
+    std::array<std::deque<PlanTask>, kPlanTaskClasses> plan_queues_;
+    // The thread limit the last pass set (under plan_mu_): may_run_locked.
     std::size_t              plan_limit_ = 2;
     // The workers: started by the tick when a replay would otherwise wait for
     // a thread, gone again after half a minute without work (a thread that

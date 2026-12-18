@@ -12,6 +12,7 @@
 #include "foxburrow/text_embedder.hpp"   // text_embed_forwards / text_embed_padded_tokens
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/stage_decomposer.hpp"
+#include "foxburrow/plan_cache.hpp"       // plan_each's fan-out: the plan workers are its pool
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/train_job.hpp"         // set_ahead_plan_replay: a training segment replayed ahead
 #include "foxburrow/torch.hpp"             // R2 accept-path terminal
@@ -103,6 +104,10 @@ void SchedulerDriver::start() {
     if (thread_.joinable()) return;
     if (stop_.load(std::memory_order_acquire))
         throw std::logic_error("scheduler driver cannot restart after stop");
+    // (a build's requests planned at once on the plan workers: plan::plan_each)
+    plan::install_plan_fanout({[this](std::shared_ptr<plan::PlanTaskGroup> group, std::size_t helpers) {
+        submit_plan_group(std::move(group), helpers);
+    }});
     auto wake_now = [this](const auto&) { wake(); };
     sub_job_submitted_ = events_.subscribe<JobSubmitted>(wake_now);
     sub_stage_ready_   = events_.subscribe<StageReady>(wake_now);
@@ -182,13 +187,14 @@ void SchedulerDriver::stop() {
     // (Joined like the runners below: a replay cannot be interrupted, and the
     // cards it plans on outlive this join only if it is waited for.)
     {
-        std::deque<PlanTask> dropped;
+        // (no build hands the workers a group from here on; one handed over already is finished by its
+        // asker, which runs every task no worker took: PlanTaskGroup)
+        plan::install_plan_fanout({});
+        std::array<std::deque<PlanTask>, kPlanTaskClasses> dropped;
         {
             std::lock_guard lock(plan_mu_);
             plan_stop_ = true;
-            dropped.swap(plan_queue_);
-            for (auto& task : plan_background_queue_) dropped.push_back(std::move(task));
-            plan_background_queue_.clear();
+            dropped.swap(plan_queues_);
         }
         plan_cv_.notify_all();
         plan_workers_.join();
@@ -1198,7 +1204,9 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 captures_settling = true;
     }
     // Queues the replays `stage` still lacks, on the cards it may be placed on.
-    const auto ask = [&](const std::shared_ptr<Stage>& stage, const std::shared_ptr<Job>& owner, bool ahead) {
+    const auto ask = [&](const std::shared_ptr<Stage>& stage, const std::shared_ptr<Job>& owner,
+                         PlanTaskClass klass) {
+        const bool ahead = klass == PlanTaskClass::Ahead;
         const auto pin = owner->pinned_gpu();
         // A replay made ahead that did not succeed is not made ahead again;
         // once the stage is ready it is asked for like any other, with the
@@ -1248,6 +1256,9 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 continue;
             }
             const bool accepts = plan_card_accepts(card, *stage, *owner);
+            // (a replay ahead is a saving on a card that takes the job; a card that refuses it is asked in
+            // the background once the stage is ready, as any)
+            if (ahead && !accepts) continue;
             (accepts ? accepting : refusing)[stage->id()].insert(cuda);
             const auto failed_behind = background_failed.find(stage->id());
             const bool failed_in_background = failed_behind != background_failed.end() && failed_behind->second.count(cuda);
@@ -1262,8 +1273,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 try { inputs = stage->retained_inputs(bus_); } catch (...) { unfinished.insert(stage->id()); break; }
             }
             asked.insert(cuda);
-            PlanTask task{stage, lane, *inputs, ahead};
-            task.background = !accepts;
+            PlanTask task{stage, lane, *inputs, accepts ? klass : PlanTaskClass::Background};
             tasks.push_back(std::move(task));
         }
     };
@@ -1274,7 +1284,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         if (item.status != ClaimStatus::Pooled || stage->state() != StageState::Ready) continue;
         const auto owner = wq.get_job_for_stage(stage->id());
         if (!owner || terminal_job(owner)) continue;
-        ask(stage, owner, /*ahead=*/false);
+        ask(stage, owner, PlanTaskClass::Placement);
     }
     // THE NEXT TRAINING SEGMENT IS REPLAYED WHILE THE CURRENT ONE RUNS. A
     // segment's replay is seconds (it replays an optimiser step for every
@@ -1333,7 +1343,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         if (plan_asked_.count(next->id())) pooled.insert(next->id());
         if (!underway && !(state_exists && !segments_begun)) continue;
         pooled.insert(next->id());
-        ask(next, job, /*ahead=*/true);
+        ask(next, job, PlanTaskClass::Ahead);
     }
     std::erase_if(plan_asked_, [&](const auto& entry) { return !pooled.count(entry.first); });
 
@@ -1353,7 +1363,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         auto& task = tasks[index];
         const auto id = task.stage->id();
         // A replay never waits for a thread while one may still be started.
-        if (plan_queue_.size() >= available && plan_threads_ < limit) {
+        if (waited_for_queued_locked() >= available && plan_threads_ < limit) {
             if (start_plan_worker_locked(limit)) {
                 ++available;
             } else {
@@ -1379,17 +1389,18 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         build.cards[task_cuda] = false;
         // (a replay made ahead takes seconds and nothing is waiting for it:
         // this pass does not give it the moment below)
-        if (!task.ahead && !task.background) queued.push_back(id);
-        (task.background ? plan_background_queue_ : plan_queue_).push_back(std::move(task));
+        if (task.klass == PlanTaskClass::Placement) queued.push_back(id);
+        const auto klass = task.klass;
+        plan_queue(klass).push_back(std::move(task));
     }
     // A background replay still queued whose card now takes the job: placement waits for it from this pass
     // (waits_for), so it is an ordinary replay now, in the ordinary queue, its throw counted as any.
-    std::erase_if(plan_background_queue_, [&](PlanTask& task) {
+    std::erase_if(plan_queue(PlanTaskClass::Background), [&](PlanTask& task) {
         const auto found = accepting.find(task.stage->id());
         if (found == accepting.end() || !found->second.count(gpus.lane(task.lane).card().cuda_index())) return false;
-        task.background = false;
+        task.klass = PlanTaskClass::Placement;
         queued.push_back(task.stage->id());
-        plan_queue_.push_back(std::move(task));
+        plan_queue(PlanTaskClass::Placement).push_back(std::move(task));
         return true;
     });
     for (const auto& [id, cuda] : taken_up)
@@ -1402,11 +1413,11 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         }
     // (a composite's build queued by placement, build_detached, waits for a worker no task above started)
     // (a replay never waits for a thread while one may still be started: the promoted ones too)
-    while (plan_queue_.size() > available && plan_threads_ < limit && start_plan_worker_locked(limit))
+    while (waited_for_queued_locked() > available && plan_threads_ < limit && start_plan_worker_locked(limit))
         ++available;
-    // (not for background replays the gate holds now: such a worker would only wait out its idle time)
-    const bool queued_any = !plan_queue_.empty() || !plan_background_queue_.empty();
-    if ((!plan_queue_.empty() || background_may_run_locked()) && plan_idle_ == 0 && plan_threads_ < limit)
+    // (not for tasks the gate holds now: such a worker would only wait out its idle time)
+    const bool queued_any = std::ranges::any_of(plan_queues_, [](const auto& queue) { return !queue.empty(); });
+    if (runnable_locked() && plan_idle_ == 0 && plan_threads_ < limit)
         (void)start_plan_worker_locked(limit);
     if (!tasks.empty() || queued_any) plan_cv_.notify_all();
     // What placement waits for: a stage's replays on the cards that take it now (a card that refuses it is
@@ -1492,10 +1503,40 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     return status;
 }
 
-bool SchedulerDriver::background_may_run_locked() const {
-    // (every busy worker counts, ordinary or background, the one asking being idle: one more busy still leaves
-    // a thread under the limit for an ordinary replay)
-    return !plan_background_queue_.empty() && plan_threads_ - plan_idle_ + 1 < plan_limit_;
+bool SchedulerDriver::may_run_locked(PlanTaskClass klass) const {
+    if (klass <= PlanTaskClass::Placement) return true;
+    // (every busy worker counts, whatever it runs, the one asking being idle: one more busy still leaves a
+    // thread under the limit for a replay placement waits for)
+    return plan_threads_ - plan_idle_ + 1 < plan_limit_;
+}
+
+std::optional<SchedulerDriver::PlanTaskClass> SchedulerDriver::runnable_locked() const {
+    for (std::size_t index = 0; index < kPlanTaskClasses; ++index) {
+        const auto klass = static_cast<PlanTaskClass>(index);
+        if (!plan_queues_[index].empty() && may_run_locked(klass)) return klass;
+    }
+    return std::nullopt;
+}
+
+void SchedulerDriver::submit_plan_group(std::shared_ptr<plan::PlanTaskGroup> group, std::size_t helpers) {
+    if (!group || !helpers) return;
+    bool idle = false;
+    {
+        std::lock_guard lock(plan_mu_);
+        if (plan_stop_) return;   // (its asker runs every task itself)
+        for (std::size_t helper = 0; helper < helpers; ++helper) {
+            PlanTask task;
+            task.klass = PlanTaskClass::Fanout;
+            task.group = group;
+            plan_queue(PlanTaskClass::Fanout).push_back(std::move(task));
+        }
+        idle = plan_idle_ > 0;
+    }
+    plan_cv_.notify_all();
+    // (only the tick starts workers: with none idle it is asked for a pass, which starts one for each task
+    // a build waits for while the limit allows. The asker has begun on its group meanwhile; a worker that
+    // comes to a group with nothing left to start drops it.)
+    if (!idle) wake();
 }
 
 bool SchedulerDriver::start_plan_worker_locked(std::size_t limit) {
@@ -1535,7 +1576,7 @@ void SchedulerDriver::build_detached(std::shared_ptr<Stage> composite, std::vect
         task.inputs = std::move(inputs);
         task.detached = std::move(key);
         task.members = std::move(members);
-        plan_queue_.push_back(std::move(task));
+        plan_queue(PlanTaskClass::Placement).push_back(std::move(task));
     }
     plan_cv_.notify_one();
     wake();   // (the tick starts a worker when none is idle)
@@ -1569,25 +1610,34 @@ void SchedulerDriver::plan_worker() {
     std::unique_lock lock(plan_mu_);
     for (;;) {
         ++plan_idle_;
-        // (idle again, one busy fewer: a background replay the gate held may start now. This worker asks
-        // itself below; a peer is woken for any more, and asks once this one has taken its own.)
-        if (background_may_run_locked()) plan_cv_.notify_one();
+        // (idle again, one busy fewer: a task the gate held may start now. This worker asks itself below; a
+        // peer is woken for any more, and asks once this one has taken its own.)
+        if (runnable_locked()) plan_cv_.notify_one();
         const bool work = plan_cv_.wait_for(lock, kPlanWorkerIdle,
-            [this] { return plan_stop_ || !plan_queue_.empty() || background_may_run_locked(); });
+            [this] { return plan_stop_ || runnable_locked(); });
         --plan_idle_;
-        if (plan_stop_ || !work) {
+        const auto klass = plan_stop_ || !work ? std::nullopt : runnable_locked();
+        if (!klass) {
             --plan_threads_;
             return;
         }
-        // (a background replay only when no other waits, and never on the last worker free for one:
-        // plan_background_queue_, background_may_run_locked; a worker finishing any replay asks again itself)
-        const bool ran_background = plan_queue_.empty();
-        auto& from = ran_background ? plan_background_queue_ : plan_queue_;
+        // (the first class with a task that may start: one after Placement only when none before it waits, and
+        // never on the last worker free for those; a worker finishing any task asks again itself)
+        auto& from = plan_queue(*klass);
         auto task = std::move(from.front());
         from.pop_front();
         // (more the gate allows: the next idle worker, so the wakes chain as wide as it allows)
-        if (ran_background && background_may_run_locked()) plan_cv_.notify_one();
+        if (*klass > PlanTaskClass::Placement && runnable_locked()) plan_cv_.notify_one();
         lock.unlock();
+        if (task.klass == PlanTaskClass::Fanout) {
+            // A build's requests (plan::plan_each): this worker answers those not yet started, each under
+            // its asker's context. Nothing to report: the asker waits on the group itself.
+            const auto group = std::move(task.group);
+            task = {};
+            if (group) group->work(true);
+            lock.lock();
+            continue;
+        }
         if (!task.detached.empty()) {
             // A composite's build (build_detached): its answers into the plan cache, its book kept for the
             // composites of its key, both read by the next placement pass. Only for members all still ready, on
@@ -1665,7 +1715,9 @@ void SchedulerDriver::plan_worker() {
         // queued: on one that has stopped answering it would never end)
         const bool card_online =
             Gpus::instance().lane(task.lane).card().power_status() == Gpu::Power::Online;
-        const bool wanted = (state == StageState::Ready || (task.ahead && state == StageState::Pending))
+        const bool task_ahead = task.klass == PlanTaskClass::Ahead;
+        const bool task_background = task.klass == PlanTaskClass::Background;
+        const bool wanted = (state == StageState::Ready || (task_ahead && state == StageState::Pending))
             && owner && !terminal_job(owner) && card_online;
         // (a shared plan's check due on this replay is made after the stage's
         // build is reported below, not before it: see DeferredPlanChecks)
@@ -1673,7 +1725,7 @@ void SchedulerDriver::plan_worker() {
         if (wanted) {
             // (a replay made ahead decides nothing that lasts: see
             // set_ahead_plan_replay)
-            set_ahead_plan_replay(task.ahead);
+            set_ahead_plan_replay(task_ahead);
             // (this thread may spend a rebuild checking a cached plan: see plan_cache.hpp)
             const PlanWorkerScope worker;
             try {
@@ -1683,7 +1735,7 @@ void SchedulerDriver::plan_worker() {
                 // before the stage could be planned. It is not "built": left
                 // so, nothing would ask again at the stage's turn, and the
                 // whole replay would run then on the scheduler's own thread.)
-                if (task.ahead && plans.empty()) failure = "no plan could be made ahead yet";
+                if (task_ahead && plans.empty()) failure = "no plan could be made ahead yet";
             } catch (const std::exception& error) {
                 failure = error.what();
             } catch (...) {
@@ -1696,9 +1748,7 @@ void SchedulerDriver::plan_worker() {
         if (elapsed > 250.0 || !failure.empty())
             spdlog::info("[plan-build] stage={} op={} cuda={} elapsed_ms={:.0f}{}{}", id, op, cuda, elapsed,
                          failure.empty() ? "" : " failed: ", failure);
-        structure.log(id, op, cuda, owner ? owner->id() : std::string("-"), task.ahead, elapsed, task.inputs);
-        const bool task_ahead = task.ahead;
-        const bool task_background = task.background;
+        structure.log(id, op, cuda, owner ? owner->id() : std::string("-"), task_ahead, elapsed, task.inputs);
         const auto task_id = task.id;
         // (kept for the checks' replay, which repeats this one)
         std::shared_ptr<Stage> check_stage;

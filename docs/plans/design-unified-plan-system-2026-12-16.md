@@ -511,7 +511,7 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
     last). NIT, AUDIT 98's "the job takes the unskipped answer": only where there is one, as above.
   AUDIT 100 (Sonnet, 0df776d6): NO findings. Build fix 1ef234eb (the unasked ops' stats row built by field
   name: the new settle field had broken its positional list; found by the compiler).
-  **E19 PROVEN 12-18 06:50-07:40, glucose, build 1ef234eb (fresh build hash, every key cold), settle passes
+  **E19 PROVEN 12-18 06:50-07:10, glucose, build 1ef234eb (fresh build hash, every key cold), settle passes
   A, B, C (fb_settle_{a,b,c}, 66 jobs each): 198 of 198 jobs passed, 0 discards, 0 failures. Settle check:
   498 + 865 + 935 = 2,298 unskipped replays, 0 differences, 0 refusals, 0 errors (p99 per op 0.2-30 ms; SDXL
   VAE decode 5 ms, denoise_base 19 ms, the upscaler 30 ms).** sdxl/denoise_base full traces per pass: 104

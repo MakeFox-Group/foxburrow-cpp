@@ -685,8 +685,9 @@ at::Tensor group_norm_nhwc_backward(const at::Tensor& input, const at::Tensor& w
             parameter.scalar_type() == input.scalar_type() && fb::weight_numel(parameter) == c &&
             parameter.is_contiguous()), "invalid NHWC group norm backward affine parameter");
     // (the statistics against this input, a plan's trace included: a formula's guard there)
-    TORCH_CHECK(fb::numel(statistics) == n * groups * 2 && statistics.scalar_type() == at::kFloat,
-        "NHWC group norm backward: statistics do not belong to this input");
+    TORCH_CHECK(statistics.defined() && statistics.device() == input.device() && statistics.is_contiguous() &&
+        fb::numel(statistics) == n * groups * 2 && statistics.scalar_type() == at::kFloat,
+        "NHWC group norm backward: statistics do not belong to this input (dense fp32 [N, groups, 2] on its card)");
     auto partial = fb::empty({dims.n, groups, dims.tiles, 2}, input.options().dtype(at::kFloat));
     auto sums = fb::empty({dims.n, groups, 2}, input.options().dtype(at::kFloat));
     auto output = at::empty_like(input, input.options(), at::MemoryFormat::ChannelsLast);

@@ -2153,7 +2153,7 @@ std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAlloc
 
 EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, int cuda_index,
                                        std::vector<ReplayAllocation>* record, std::vector<UseWork>* uses,
-                                       bool settle) const {
+                                       bool settle, bool coverage_only) const {
     EvaluationResult result;
     auto phase_start = std::chrono::steady_clock::now();
     const auto phase_end = [&](std::size_t phase) {
@@ -2320,6 +2320,10 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         result.signature.division_class.push_back(static_cast<std::uint8_t>((multiple(dividend) ? 1 : 0) | (whole ? 2 : 0)));
     }
     phase_end(0);
+    if (coverage_only) {
+        result.applies = true;   // (so far: an operator's kernel choice may still refuse it, evaluate proper)
+        return result;
+    }
     // Library operators for the evaluated geometries.
     std::vector<std::shared_ptr<const PreparedUse>> prepared(program_.uses.size());
     std::vector<std::vector<std::size_t>> workspaces(program_.uses.size());

@@ -1148,6 +1148,9 @@ int main(int argc, char** argv) {
                 foxburrow::configure_native_code_table(cdir.empty() ? std::filesystem::path{} : cdir / "native_code.tsv");
                 // Each card model's measured stage compute (placement's runtime per card).
                 foxburrow::configure_compute_fits(cdir.empty() ? std::filesystem::path{} : cdir / "compute_fits.tsv");
+                // The sizes jobs ask of each templated op (plan_cache.hpp: what coverage probes trace first).
+                foxburrow::plan::configure_binding_history(
+                    cdir.empty() ? std::filesystem::path{} : cdir / "plan_bindings.tsv");
                 // Plan templates, per build (plan_store.hpp).
                 foxburrow::plan::store::configure(cdir, ini.caches.plan_disk_cache_gib);
             }

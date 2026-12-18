@@ -7,6 +7,7 @@
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/lru_map.hpp"
+#include "foxburrow/measurement_table.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_operator.hpp"
 #include "foxburrow/plan_store.hpp"
@@ -25,6 +26,8 @@
 #include <bit>
 #include <cerrno>
 #include <chrono>
+#include <filesystem>
+#include <charconv>
 #include <cmath>
 #include <exception>
 #include <functional>
@@ -689,6 +692,19 @@ public:
         std::lock_guard lock(mu_);
         ++ahead_[op][std::string(what)];
     }
+    // Coverage probes' fates, per stage op (count_probe); under mu_.
+    std::map<std::string, std::map<std::string, std::uint64_t>> probes_;
+    void count_probe(const std::string& op, std::string_view what) {
+        std::lock_guard lock(mu_);
+        ++probes_[op][std::string(what)];
+    }
+    // The entry of a key some request has asked for (never made here, never read from the store): would_trace.
+    std::shared_ptr<TemplateEntry> known_entry(const std::string& key) {
+        std::lock_guard lock(mu_);
+        if (auto* e = templates_.find(key)) return *e;
+        if (const auto it = held_.find(key); it != held_.end()) return it->second.lock();
+        return nullptr;
+    }
 
     // One of plan_each's requests on a plan worker, by the thread that answered it.
     void count_fanout(const PlanRequest& request, bool pooled) {
@@ -717,6 +733,7 @@ public:
                                  mean(record.replay_cycled, record.phase_count)});
             for (const auto& [op, counts] : forecasts_) s.forecasts.push_back({op, counts.first, counts.second});
             for (const auto& [op, counts] : ahead_) s.ahead.push_back({op, {counts.begin(), counts.end()}});
+            for (const auto& [op, counts] : probes_) s.probes.push_back({op, {counts.begin(), counts.end()}});
             s.keys = templates_.size();
             s.memo_entries = memo_.size() + untemplated_memo_.size() + stage_memo_.size();
             entries.reserve(templates_.size());
@@ -922,6 +939,61 @@ std::string templated_memo_key(const PlanRequest& request, const std::vector<Var
     return text;
 }
 
+// ---- the binding history (plan_bindings.tsv: configure_binding_history) ------------------------------------
+// Line: binding \t 1 \t family \t op \t symbol names (,) \t values (,) \t count \t UTC seconds last seen.
+// Appended when a tuple is first seen and each time its count reaches a power of two (so the file grows with
+// the logarithm of the uses); read whole at start, a later line winning, and rewritten compacted.
+struct BindingHistory {
+    struct Seen {
+        std::uint64_t count = 0;
+        std::int64_t last = 0;
+    };
+    std::mutex mu;
+    std::filesystem::path file;
+    // (family \t op \t names) -> values -> seen
+    std::map<std::string, std::map<std::vector<std::int64_t>, Seen>> seen;
+    static BindingHistory& instance() {
+        static BindingHistory history;
+        return history;
+    }
+    static std::string joined(const std::vector<std::string>& names) {
+        std::string text;
+        for (const auto& name : names) text += (text.empty() ? "" : ",") + name;
+        return text;
+    }
+    static std::string joined(const std::vector<std::int64_t>& values) {
+        std::string text;
+        for (const auto value : values) text += (text.empty() ? "" : ",") + std::to_string(value);
+        return text;
+    }
+    static std::vector<std::string> line(const std::string& family, const std::string& op, const std::string& names,
+                                         const std::vector<std::int64_t>& values, const Seen& seen) {
+        return {"binding", "1", family, op, names, joined(values), std::to_string(seen.count),
+                std::to_string(seen.last)};
+    }
+};
+
+void note_bindings(const PlanRequest& request) {
+    std::vector<std::string> names;
+    for (const auto& symbol : request.symbols) names.push_back(symbol.name);
+    const auto joined = BindingHistory::joined(names);
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    auto& history = BindingHistory::instance();
+    std::lock_guard lock(history.mu);
+    auto& seen = history.seen[request.key.family() + "\t" + request.key.op() + "\t" + joined][request.bindings];
+    ++seen.count;
+    seen.last = now;
+    // (under the lock: the file's lines in the order of the counts; rare, a line per doubling)
+    if (std::has_single_bit(seen.count))
+        measurement_table::append(history.file,
+                                  BindingHistory::line(request.key.family(), request.key.op(), joined,
+                                                       request.bindings, seen),
+                                  "plan binding history");
+}
+
+thread_local const PlanProbe* active_probe = nullptr;
+
 // What the answer is, for a book that records it (PlanBook::Answer): the exact tier's by default.
 struct AnswerKind {
     std::uint64_t generation = 0;
@@ -932,9 +1004,20 @@ struct AnswerKind {
 std::vector<StageResourcePlan> finished(const PlanRequest& request, std::vector<StageResourcePlan> plans,
                                         AnswerKind answer = {}) {
     // (a plan worker's build keeps what it was answered, before this request's finish: PlanBook)
-    if (auto* book = PlanBookRecording::current())
-        book->answers.insert_or_assign(memo_key_of(request),
-                                       PlanBook::Answer{plans, answer.generation, answer.traced, answer.unshared});
+    if (auto* book = PlanBookRecording::current()) {
+        PlanBook::Answer kept{plans, answer.generation, answer.traced, answer.unshared};
+        // (what a coverage probe may ask again at other sizes: a shared, templated key every size of which
+        //  is the request's own)
+        if (request.templated && !request.per_stage && request.memoize && !answer.unshared &&
+            !request.symbols.empty() && request.input_symbols.empty()) {
+            kept.probe_key = request.key.text();
+            kept.family = request.key.family();
+            kept.op = request.key.op();
+            for (const auto& symbol : request.symbols) kept.symbols.push_back(symbol.name);
+            kept.bindings = request.bindings;
+        }
+        book->answers.insert_or_assign(memo_key_of(request), std::move(kept));
+    }
     if (request.finish) request.finish(plans);
     return plans;
 }
@@ -998,6 +1081,98 @@ void check_forecast(const std::string& stage_id, int slot, const at::Tensor& ten
 }
 
 void count_ahead(const std::string& stage_op, std::string_view what) { Cache::instance().count_ahead(stage_op, what); }
+void count_probe(const std::string& stage_op, std::string_view what) { Cache::instance().count_probe(stage_op, what); }
+
+PlanProbeScope::PlanProbeScope(const PlanProbe* probe) : previous_(active_probe) { active_probe = probe; }
+PlanProbeScope::~PlanProbeScope() { active_probe = previous_; }
+const PlanProbe* PlanProbeScope::current() { return active_probe; }
+
+std::optional<std::string> would_trace(const std::string& key, std::span<const std::int64_t> bindings) {
+    const auto entry = Cache::instance().known_entry(key);
+    if (!entry) return "no variant yet";
+    std::vector<VariantState> variants;
+    {
+        std::lock_guard lock(entry->mu);
+        if (entry->exact_only) return std::nullopt;
+        variants = entry->variants;
+    }
+    std::string reason = "no variant yet";
+    for (std::size_t i = 0; i < variants.size(); ++i) {
+        const auto& state = variants[i];
+        // (not this key's symbols: no job of it has these sizes, and no probe)
+        if (state.variant->pool().symbols().size() != bindings.size()) return std::nullopt;
+        std::string why;
+        try {
+            const auto covered = state.variant->evaluate(bindings, -1, nullptr, nullptr, true, true);
+            why = !covered.applies ? covered.reason : r3_missing(state, covered.signature, bindings, state.variant->pool());
+        } catch (const std::exception& e) {
+            why = std::string("variant not used: ") + e.what();
+        }
+        if (why.empty()) return std::nullopt;
+        if (i == 0) reason = "variant 1: " + why.substr(0, 120);
+    }
+    return reason;
+}
+
+void configure_binding_history(const std::filesystem::path& file) {
+    auto& history = BindingHistory::instance();
+    std::lock_guard lock(history.mu);
+    history.file = file;
+    history.seen.clear();
+    const auto numbers = [](const std::string& text) -> std::optional<std::vector<std::int64_t>> {
+        std::vector<std::int64_t> values;
+        std::size_t at = 0;
+        while (at <= text.size()) {
+            const auto end = std::min(text.find(',', at), text.size());
+            std::int64_t value = 0;
+            const auto parsed = std::from_chars(text.data() + at, text.data() + end, value);
+            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + end) return std::nullopt;
+            values.push_back(value);
+            at = end + 1;
+        }
+        return values;
+    };
+    std::size_t lines = 0;
+    for (const auto& fields : measurement_table::read(file)) {
+        ++lines;
+        if (fields.size() != 8 || fields[0] != "binding" || fields[1] != "1") continue;
+        const auto values = numbers(fields[5]);
+        const auto count = numbers(fields[6]);
+        const auto last = numbers(fields[7]);
+        if (!values || !count || count->size() != 1 || count->front() <= 0 || !last || last->size() != 1) continue;
+        // (a later line wins: the same tuple at a higher count)
+        history.seen[fields[2] + "\t" + fields[3] + "\t" + fields[4]][*values] =
+            {static_cast<std::uint64_t>(count->front()), last->front()};
+    }
+    std::vector<std::vector<std::string>> compacted;
+    for (const auto& [name, tuples] : history.seen) {
+        const auto first = name.find('\t');
+        const auto second = name.find('\t', first + 1);
+        for (const auto& [values, seen] : tuples)
+            compacted.push_back(BindingHistory::line(name.substr(0, first), name.substr(first + 1, second - first - 1),
+                                                     name.substr(second + 1), values, seen));
+    }
+    if (lines > compacted.size()) (void)measurement_table::rewrite(file, compacted, "plan binding history");
+}
+
+std::vector<std::vector<std::int64_t>> binding_history(const std::string& family, const std::string& op,
+                                                       const std::vector<std::string>& symbols) {
+    auto& history = BindingHistory::instance();
+    std::vector<std::pair<std::vector<std::int64_t>, BindingHistory::Seen>> tuples;
+    {
+        std::lock_guard lock(history.mu);
+        const auto found = history.seen.find(family + "\t" + op + "\t" + BindingHistory::joined(symbols));
+        if (found == history.seen.end()) return {};
+        tuples.assign(found->second.begin(), found->second.end());
+    }
+    std::ranges::sort(tuples, [](const auto& a, const auto& b) {
+        return a.second.count != b.second.count ? a.second.count > b.second.count : a.second.last > b.second.last;
+    });
+    std::vector<std::vector<std::int64_t>> values;
+    values.reserve(tuples.size());
+    for (auto& tuple : tuples) values.push_back(std::move(tuple.first));
+    return values;
+}
 
 PlanCacheStats plan_cache_stats() { return Cache::instance().stats(); }
 
@@ -1009,6 +1184,23 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     if (request.bindings.size() != request.symbols.size())
         throw std::logic_error("plan: " + request.key.op() + " binds " + std::to_string(request.bindings.size()) +
                                " values to " + std::to_string(request.symbols.size()) + " symbols");
+    // A coverage probe's request (PlanProbeScope): one of the keys the stage's own build asked, at exactly the
+    // probe's sizes, none of them an input's; never remembered (a probe's answers would only push out the
+    // plans jobs reuse), and no use of its key (the periodic check counts jobs).
+    const auto* const probe = PlanProbeScope::current();
+    if (probe) {
+        if (std::ranges::find(probe->keys, key) == probe->keys.end()) throw PlanProbeRefused("key_differs");
+        if (!request.input_symbols.empty()) throw PlanProbeRefused("inputs_follow_symbols");
+        bool same = request.symbols.size() == probe->symbols.size() && request.bindings == probe->bindings;
+        for (std::size_t k = 0; same && k < request.symbols.size(); ++k)
+            same = request.symbols[k].name == probe->symbols[k];
+        if (!same) throw PlanProbeRefused("bindings_differ");
+        if (request.memoize) {
+            auto unremembered = request;
+            unremembered.memoize = false;
+            return plan_stage(unremembered);
+        }
+    }
     // (a template answer's evaluation time -- every variant tried, preparation excluded: the `answered` figure
     //  the 2 ms bar judges -- beside the stage's whole planning time, which includes operator preparation and
     //  any verification trace)
@@ -1060,6 +1252,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
         exact = exact || entry->exact_only;
     }
+    // (a probe covers templates: an exact trace it would throw away covers nothing)
+    if (probe && exact) throw PlanProbeRefused("exact_tier");
     if (exact) {
         if (PlanNoTraceScope::active()) {
             // (no trace here and no check: a remembered exact plan, or none yet)
@@ -1156,6 +1350,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     // is noted and run when the scope replays (DeferredPlanChecks); a replay's use is not counted again.
     std::uint64_t generation;
     bool check_due = false;
+    bool asked_by_a_job = false;   // (a plan worker's build of a job's stage: not placement's reads, not a probe)
     std::string answer_key;   // (the memo's key for this tier's answers: templated_memo_key)
     {
         std::lock_guard lock(entry->mu);
@@ -1164,8 +1359,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         auto* deferred = DeferredPlanChecks::current();
         if (deferred && deferred->running()) {
             check_due = deferred->take(memo_key, generation);
-        } else {
+        } else if (!probe) {
             ++entry->uses;
+            asked_by_a_job = PlanWorkerScope::active() && !PlanNoTraceScope::active();
             if (!entry->checking && entry->uses >= entry->next_check && PlanWorkerScope::active()) {
                 const std::weak_ptr<TemplateEntry> weak = entry;
                 const bool noted = deferred && deferred->note(memo_key, generation, [weak] {
@@ -1179,6 +1375,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             }
         }
     }
+    // (the sizes jobs ask of this op: what its coverage probes trace first, binding_history)
+    if (asked_by_a_job && !request.per_stage && request.memoize && !request.symbols.empty()) note_bindings(request);
     const auto end_check = [&] {   // (with the entry locked)
         if (!check_due) return;
         entry->checking = false;
@@ -1692,6 +1890,7 @@ std::shared_ptr<const PlanFanout> fanout;   // under fanout_mu
 //   plan_access.cpp current_arrival                       PlanInputArrival::Carried: the asker's stage boundary
 //   train_stages.cpp replaying_ahead                      set_ahead_plan_replay
 //   stage_resource_plan.cpp plan_ahead                    PlanAheadScope
+//   plan_cache.cpp active_probe                           PlanProbeScope
 //   vmm_space.cpp DeviceClaim::active_, the CUDA context  its own claim, attach and guard on the request's card
 //
 //  ITS OWN, MERGED AFTER (the asker's would be written by several threads):
@@ -1727,6 +1926,7 @@ struct PlanThreadContext {
     at::ThreadLocalState torch{};
     bool ahead = ahead_plan_replay();
     bool from_forecast = PlanAheadScope::active();   // (planned from phantom inputs: no device memory)
+    const PlanProbe* probe = PlanProbeScope::current();   // (a coverage probe's requests: checked as its own)
     const fb::PlanInputArrival* arrival = fb::PlanInputArrival::current();
     DeferredPlanChecks* checks = DeferredPlanChecks::current();
     bool structure = PlanStructureScope::current() != nullptr;
@@ -1752,6 +1952,7 @@ void answer_pooled(const PlanRequest& request, const PlanThreadContext& context,
         ~Ahead() { set_ahead_plan_replay(false); }   // (a plan worker between tasks: never ahead)
     } const ahead(context.ahead);
     const PlanAheadScope from_forecast(context.from_forecast);
+    const PlanProbeScope probing(context.probe);
     const int cuda = request.key.cuda_index();
     auto* arena = fb::FbCudaAllocator::instance().arena(cuda);
     TORCH_CHECK(arena, "plan: a request planned on a pool thread requires a managed physical device");

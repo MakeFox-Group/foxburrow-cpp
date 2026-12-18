@@ -260,6 +260,13 @@ struct PlanBook {
         std::uint64_t generation = 0;   // the template's generation; 0 for the exact tier's
         bool traced = false;            // a full trace's answer (the exact tier's are)
         bool unshared = false;          // the key was unshared: the answer is its own build's trace
+        // A templated key whose sizes are all the request's own (no input follows a symbol): what a coverage
+        // probe can ask again at other sizes (PlanProbe). Its key text, and the request's symbol names and
+        // values; empty for every other answer.
+        std::string probe_key{};
+        std::string family{}, op{};
+        std::vector<std::string> symbols{};
+        std::vector<std::int64_t> bindings{};
     };
     std::unordered_map<std::string, Answer> answers;
 };

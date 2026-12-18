@@ -234,9 +234,13 @@ public:
     // `record`, when given, receives every allocation the replay makes (ReplayAllocation).
     // `settle` false: every loop pass is replayed, none skipped by the settle extrapolation (Replay::skip): the
     // answer the skipping one must equal (the settle check, E19: PlanCache asks it of a fresh answer that skipped).
+    // `coverage_only`: stops before any operator is prepared: `applies` (its guards and loop counts hold) and
+    // the signature (R3's entries) only, no plans; `cuda_index` is not read. What PlanCache asks to learn
+    // whether a job of these bindings would be traced (plan::would_trace).
     EvaluationResult evaluate(std::span<const std::int64_t> bindings, int cuda_index,
                               std::vector<ReplayAllocation>* record = nullptr,
-                              std::vector<UseWork>* uses = nullptr, bool settle = true) const;
+                              std::vector<UseWork>* uses = nullptr, bool settle = true,
+                              bool coverage_only = false) const;
 
     const ExprPool& pool() const noexcept { return pool_; }
     const Program& program() const noexcept { return program_; }

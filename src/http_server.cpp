@@ -8095,6 +8095,9 @@ void handle_one_request(
                 // (stages planned ahead of their inputs, per stage op: what became of each)
                 j["ahead"] = nlohmann::json::array();
                 for (const auto& a : stats.ahead) j["ahead"].push_back({{"op", a.op}, {"outcomes", counts(a.outcomes)}});
+                // (coverage probes, per stage op: what became of each)
+                j["probes"] = nlohmann::json::array();
+                for (const auto& p : stats.probes) j["probes"].push_back({{"op", p.op}, {"outcomes", counts(p.outcomes)}});
                 j["forecasts"] = nlohmann::json::array();
                 for (const auto& f : stats.forecasts)
                     j["forecasts"].push_back({{"op", f.op}, {"checks", f.checks}, {"misses", f.misses}});

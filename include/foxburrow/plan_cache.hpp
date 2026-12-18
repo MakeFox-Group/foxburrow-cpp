@@ -23,6 +23,8 @@
 #include <set>
 #include <span>
 #include <string>
+#include <optional>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -168,6 +170,51 @@ std::vector<Dim> dims_of(const std::vector<PlanSize>& sizes, std::span<const Dim
 
 std::vector<StageResourcePlan> plan_stage(const PlanRequest& request);
 
+// ---- coverage probes (plan 2.4 C) -----------------------------------------------------------------------------
+// A stage's sampling pass cannot be planned ahead of its inputs (its producer is over in a moment), so the
+// sizes a key has not verified yet are traced while a job of that key runs: each a plan build of the same
+// stage at sizes this burrow has served before (the binding history), by a plan worker, at the lowest class.
+// A probe is an ordinary plan_stage call (evaluation, verification trace, R4, discards): what a real job of
+// those sizes would get. No template is served unverified and no size is guessed.
+struct PlanProbe {
+    std::vector<std::string> keys;        // the template keys the stage's own build asked: a probe asks no other
+    std::vector<std::string> symbols;     // their symbol names, in order
+    std::vector<std::int64_t> bindings;   // the sizes probed, in that order
+};
+// A probe that was not made, with the counted reason: "key_differs" (the stage's planner asked another key at
+// the probe's sizes: they are not the same key), "bindings_differ" (it did not plan the probe's sizes),
+// "inputs_follow_symbols" (an input's size is a symbol: there is no input of the probed size).
+struct PlanProbeRefused : std::runtime_error {
+    explicit PlanProbeRefused(const std::string& why) : std::runtime_error(why) {}
+};
+// While alive, this thread's plan_stage calls are `probe`'s: each is checked against it (PlanProbeRefused),
+// is never remembered, and counts as no use of its key.
+class PlanProbeScope {
+public:
+    explicit PlanProbeScope(const PlanProbe* probe);
+    ~PlanProbeScope();
+    PlanProbeScope(const PlanProbeScope&) = delete;
+    PlanProbeScope& operator=(const PlanProbeScope&) = delete;
+    static const PlanProbe* current();
+private:
+    const PlanProbe* previous_;
+};
+// Why a job of `key` (a template key's text) at `bindings` would run a full trace now ("no variant yet", a
+// guard, an R3 entry: plan_stage's own reasons), or nothing when a variant's guards and R3 pass. No operator
+// is prepared. A key served by exact traces only is never probed: nothing.
+std::optional<std::string> would_trace(const std::string& key, std::span<const std::int64_t> bindings);
+// The binding history (<cache dir>/plan_bindings.tsv): the sizes this burrow's jobs have asked of each
+// (family, op, symbol names), with their counts. It does not depend on the build, so a new build, cold in the
+// plan store, still knows which sizes to cover first. Sizes only: no user text.
+void configure_binding_history(const std::filesystem::path& file);
+// The history's sizes for (family, op, symbols), most asked first, then most recent.
+std::vector<std::vector<std::int64_t>> binding_history(const std::string& family, const std::string& op,
+                                                       const std::vector<std::string>& symbols);
+// One coverage probe's fate, per stage op (GET /plan `probes`): "queued", "traced" (it ran a full trace),
+// "covered" (covered by the time it ran), "dropped" (its job ended, its card went, a training capture), or
+// a PlanProbeRefused reason, or "failed".
+void count_probe(const std::string& stage_op, std::string_view what);
+
 // Several whole plan_stage calls run as one group: by the thread that asked (which starts on them at once and
 // alone can finish the group, so it never waits on a pool that is full) and by any plan-pool thread that takes
 // the group meanwhile. A thread only ever runs tasks of the group it was handed: one that helped by running
@@ -291,6 +338,7 @@ struct PlanCacheStats {
     std::vector<PlanOpStats> ops;   // (GET /plan)
     std::vector<PlanForecastStats> forecasts;   // (per stage op that published under a plan with planned outputs)
     std::vector<PlanAheadStats> ahead;           // (per stage op considered for planning ahead of its inputs)
+    std::vector<PlanAheadStats> probes;          // (per stage op: its coverage probes' fates, count_probe)
 };
 // One stage considered for planning ahead of its inputs (SchedulerDriver), counted per stage op: `what` is
 // "asked" (queued), "built" (its build ended with plans), or why not: "producer_not_placed",

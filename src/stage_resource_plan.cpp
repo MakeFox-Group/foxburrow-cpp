@@ -829,7 +829,8 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     int copy_lane,
     const std::unordered_set<std::uint64_t>& protected_tokens,
     bool consider_peer_completion, const ComponentDemandSnapshot* demand,
-    const std::string& stage_id, const UpcomingComponentUses* upcoming_given) {
+    const std::string& stage_id, const UpcomingComponentUses* upcoming_given,
+    const std::shared_ptr<const std::string>& credited_execution) {
     auto* arena = fb::FbCudaAllocator::instance().arena(card.cuda_index());
     if (!arena) return std::nullopt;
     StagePlanSelection best;
@@ -970,6 +971,8 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
         const double compute_cost = stage_compute_cost_ms(card, plan);
         const auto transferred = plan.h2d_bytes();
         std::vector<std::shared_ptr<const std::string>> completed;
+        // (a claim already held FOR these plans -- an encode's hold -- is not counted against them)
+        if (credited_execution) completed.push_back(credited_execution);
         for (std::size_t future = 0; future <= peers.size(); ++future) {
             const double wait = future ? peers[future - 1].remaining_ms : 0.0;
             if (future) completed.push_back(peers[future - 1].execution);

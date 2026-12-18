@@ -686,6 +686,9 @@ PlacementDecision Scheduler::place(const Stage& stage,
         s.wait_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - waiting_since).count();
     s.plans_for = [&stage, &inputs, &plans](const Gpu& card) -> std::vector<StageResourcePlan> {
+        // (an encode held on this card is placed by the plan its hold will commit)
+        if (!stage.uses_model_weights())
+            if (const auto held = card.encode_hold_plan(stage.id())) return {*held->plan};
         if (plans.ready && !plans.ready(card.cuda_index())) return {};   // (not built for this card yet)
         if (!plans.missed) return stage.resource_plans_for_inputs(card, inputs);
         try {
@@ -913,6 +916,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                                    WorkQueue::instance().upcoming_component_uses(card, sch.stage_id));
     }
     const auto upcoming_for_evict = [&](const Gpu& card) { return &upcoming_evict.at(card.cuda_index()); };
+    // An encode held on the card is priced against a card that already holds its room: the hold's own claim
+    // is not counted against the hold's own plan (select_stage_resource_plan's credited execution).
+    const auto encode_hold_execution = [&](const Gpu& card) -> std::shared_ptr<const std::string> {
+        if (!sch.stage || sch.stage->uses_model_weights()) return nullptr;
+        const auto held = card.encode_hold_plan(sch.stage_id);
+        return held ? held->execution : nullptr;
+    };
     std::unordered_map<int, std::optional<StagePlanSelection>> selected_plans;
     // Each lane's alternatives as its card offers them (before the streamed
     // gate), built once for this decision: the selection, the structural test
@@ -946,7 +956,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 selected = select_stage_resource_plan(card, plans,
                                                       gpus.lane(lane).split_slot(), {}, false,
                                                       sch.component_demand.get(), sch.stage_id,
-                                                      upcoming_for_evict(card));
+                                                      upcoming_for_evict(card), encode_hold_execution(card));
             }
             found = selected_plans.emplace(lane, std::move(selected)).first;
         }
@@ -1092,7 +1102,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op_tag, gpus.lane(lane).split_slot(),
                                         sch.component_demand.get(), plans, upcoming_for_evict(card), true, sch.stage);
                     results[index] = select_stage_resource_plan(card, plans, gpus.lane(lane).split_slot(), {}, false,
-                        sch.component_demand.get(), sch.stage_id, upcoming_for_evict(card));
+                        sch.component_demand.get(), sch.stage_id, upcoming_for_evict(card),
+                        encode_hold_execution(card));
                 } catch (...) { failures[index] = std::current_exception(); }
             };
             for (std::size_t index = 1; index < candidates.size(); ++index)

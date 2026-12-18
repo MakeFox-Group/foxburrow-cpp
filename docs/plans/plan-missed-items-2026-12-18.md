@@ -372,8 +372,9 @@ Work is engine-first within a tier so one build and one test round cover as much
   next update): MOSS enhance denoise 0.6, distilled or not, one constant.
 - 5.2 DONE 12-18 (bot e911f85c; audited clean; the file is re-read when it changes, live on the test bot;
   prod gets it with its next update): Prompt Assist: the LoRA count and total-weight instructions removed.
-- 5.3 WRITTEN 12-18 (bot e5e900fc; built on the test bot; audit and the message check through Arden
-  running): wait estimates removed; the queue messages' wording unchanged.
+- 5.3 DONE on test 12-18 (bot e5e900fc, leftovers 1a723056; Arden: the status message reads
+  "⏳ Adding to queue..." with no estimate and the picture arrived; audit: only leftovers, removed; prod
+  gets it at the owner's next bot update): wait estimates removed; the queue messages' wording unchanged.
 - 5.4 DONE 12-18: one default negative on both databases:
   `lazyloli, boring_e621_fluffyrock_v4, deformityv6, easynegative, bad-hands-5, bad anatomy, bad quality,
   low quality, signature, watermark, patreon, username, (human)`.
@@ -597,6 +598,20 @@ Bot, embedding removal (2762d583), with Tier 5.4:
   price question; the output image check override (admins only); SDXL text encode's plans; the "5 s" figure;
   capped periodic checks (it was E19); novaFurryXL_V120's file (a false alarm); prod LoRA 40352 (removed
   12-18); backups (not ours).
+
+## Bot work of 12-18 not under a numbered item
+
+- Embedding removal and the negative-LoRA merge (findings B1, B3, B4, C1-C4): WRITTEN through bot
+  611c9ffa, 491d7c94 (third audit's findings), 1a723056 (fourth audit's); fifth audit running. The
+  removal shapes are proven by audit hand-traces only: no run can show the wire text (the engine does not log
+  prompts, by rule).
+- Telegram command menu (owner report 12-18, "many commands are missing"): cause is b8a8530c (12-11, the
+  interface rework), which cut the menu to the 8 commands with a menuPosition; prod has had it since its
+  12-14 22:13 pull. WRITTEN 1a723056: every top-level command that is not hidden or admin-only and has a
+  description (43), the eight first. On the test bot; Arden reading the menu; prod at the owner's update.
+- Owner decisions the force-budget design leaves (see its section): (1) does the bot's own queue time count
+  toward the 12 s (recommended: yes); (2) the bot's built-in premium budget default is 120 s, not 12 s, and
+  overrides the burrow's: prod's settings row to be read at step 0.
 
 # DESIGNS (each written by a design agent 12-18 and rolled in here; the agent's own file is deleted)
 

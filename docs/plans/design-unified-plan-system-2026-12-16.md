@@ -773,6 +773,25 @@ Rules for this list (owner, 2026-12-16):
   symbol (source.2) and the range of its unread width and height (E15's rule) are verified; each such
   verifying trace costs about 10 ms (log: ms=9.9-14.3), so a job pays about 0.25 s of planning while its keys
   fill, and coverage persists in the store (item 10's first-day cost). Pass C, a third draw, measures the trend.
+  PASS C (05:52-06:15 local, 66 jobs, the corrected fixture): 66/66 passed, DISCARDS 0, FAILURES 0. Over the
+  three passes (198 prod-shaped jobs, every family glucose serves): no discard in any op, so correctness on prod
+  shapes is proven (R4 found no template answer under its trace). Settling, A -> B -> C full traces: sdxl
+  vae_decode 1,683 -> 1,213 -> 917 (share 47 -> 53 -> 60%), vae_encode 171 -> 183 -> 165, ltx_dit_sample 4 -> 2
+  -> 0 (100%), ltx_vae_decode "no variant applies" 8 -> 0 -> 0 (only coverage left), MOSS 10 -> 8 -> 12 traces
+  on a key count that grew 8 -> 12. sdxl denoise_base 104 -> 65 -> 65 is NOT yet settled, and the cause is
+  measured, not guessed: its key count keeps growing (25 -> 49 -> 55 -> 67 keys, 31 -> 123 variants: model x
+  sampler x card x alternative), and the commonest reason is the step count, a read symbol (sigma tensors and
+  the step loop's count), which R3 asks verified at min(8, legal) values per key: "symbol steps verified at N
+  of 8" 53 and "steps outside its verified range" 24 of the last 140 denoise plans, then division entries 22.
+  Prod's steps concentrate on 20/30/50 (item 10), so a key reaches 8 step values only over many jobs. Nearly
+  every template answer is still verified (outcome template+verify 100 of 140; unverified template 4,
+  periodic check 4), so a verifying trace (about 1.3 s for denoise, 10 ms for vae_decode) is the per-job cost
+  while keys fill. That cost is bounded per key and persisted in the store, but the store is keyed by the build
+  hash, so each rollout begins the fill again (item 10's first-day counts are per build).
+  Items 3, 4, 5, 8, 9, 11, 12: correctness closed (0 discards on prod shapes at every size, length, token count
+  and step count drawn); settling shown for every op but sdxl denoise_base and hires, whose keys are still
+  filling. They close when glucose's prod record (closing reading, 09:55 local) shows denoise traces falling
+  per job as the keys fill.
   READING 12-18 03:10 local (owner check; snapshots 07:39Z-09:09Z, build 44b2bae4). DISCARDS 6: E16 (sdxl
   denoise regional prompts, aten::dropout), found, fixed, the window ended by its build. FAILURES 6 (the same).
   E15 effective: ltx_text_encode 19 -> 0 traces/h, share 57 -> 100% (positive.embedding.1 gone from every

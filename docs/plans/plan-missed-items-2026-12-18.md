@@ -586,10 +586,11 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 ### each writes ONE design file and does no work; when an agent finishes, its design is rolled into THIS
 ### file and its own file is deleted)
 - 1.1 (with audit findings A1-A5): DESIGNED 12-18, rolled in below ("DESIGN 1.1: encode memory reserved before the next job is admitted (with audit findings A1-A5)").
-- 1.2 (with 1.3 and 8.1): running, `design-force-budget-per-job-2026-12-18.md`.
+- 1.2 (with 1.3 and 8.1): DESIGNED 12-18, rolled in below ("DESIGN 1.2 with 1.3 and 8.1: force budget per job, a withdrawn job charges nothing, the sdxl_load cancel line").
 - 2.3 (with 2.5's stored-variant defect): running, `design-plan-store-all-plans-2026-12-18.md`.
 - 2.4: running, `design-cold-plan-cost-2026-12-18.md`.
-- Queued, in order: 3.1-3.4 (one agent); 2.2; 5.5; 5.6; 8.4; 9.1; 9.2. (5.3 needed no design: owner 12-18.)
+- 3.1-3.4: running, `design-readiness-2026-12-18.md`.
+- Queued, in order: 2.2; 5.5; 5.6; 8.4; 9.1; 9.2. (5.3 needed no design: owner 12-18.)
 
 ### No work (decided)
 - MOSS sampler menu (F.41); the Animate button on small pictures (F.43); repeat "Yes" on an old Animate
@@ -1266,3 +1267,678 @@ None. Every choice above is technical and follows the owner's 12-16 ruling and t
 behaviour the owner may notice: when a video cannot take its hold (its card's NVENC session still busy with
 the previous video's encode), it does not overlap and keeps its card until its encode is done, logged as
 `[encode-hold] action=refused`.
+
+## DESIGN 1.2 with 1.3 and 8.1: force budget per job, a withdrawn job charges nothing, the sdxl_load cancel line
+
+### Design: the force budget counted per job, waiting time only (plan items 1.2, 1.3, 8.1), 2026-12-18
+
+This design includes searching every bit of code for duplication and correcting it.
+
+STATUS: DESIGN COMPLETE, NOTHING BUILT. Items: 1.2 (list D.33b), 1.3 (list H), 8.1 of
+`docs/plans/plan-missed-items-2026-12-18.md`. Engine `/home/makefoxbot/dev/foxburrow-cpp` at 79e067f7, bot
+`/home/makefoxbot/dev/bot` as of 2026-12-18. Line numbers are from those trees.
+
+#### Summary
+
+- Today a stage's patience is counted from when THAT stage became ready (`scheduler.cpp:600-633`), so a job
+  of n stages can wait n budgets in total without ever being forced. The owner ruled the budget is per JOB,
+  total waiting only, running never counts ("It should be 12 total seconds").
+- The design gives every job one wait clock (`JobWaitClock`), shared by all its stages and moved only by
+  stage state transitions: it runs while the job has a stage Ready and none Assigned or Running, and never
+  otherwise. It starts at the bot's figure for time already waited (`queued_ms_ago`), survives requeues and
+  card moves (a requeued stage simply becomes Ready again), and freezes when the job ends.
+- The scheduler reads one function (`stage_urgency`) in both places that read urgency today. Force works as it
+  does now (sorted first, heat ignored, F1 time-to-progress pick, never refused while a card is feasible),
+  but it is now monotone per job: once the job's waiting reaches its budget, every later stage is forced.
+- The engine reports the attempt's waiting (`waited_ms`) on every terminal frame. The bot subtracts the time
+  an earlier attempt spent being served, so its FORCED band and the `queued_ms_ago` it sends count waiting
+  only. One bot function builds the scheduling fields for every claim kind; video and training lacked them.
+- 1.3: a withdrawn job's failure (out of memory included) is its cancel. It gets no ladder, no eviction, no
+  torch, no requeue and no health charge. Only a genuine card fault keeps the card's own fault path. 8.1:
+  a withdrawn prep stage logs at info, naming its job, not at ERROR.
+
+#### What the code does today
+
+##### The urgency clock (item 1.2)
+
+- `src/scheduler.cpp:600-606` `own_waiting_since`: a stage that follows others (inputs, `after` edges, or
+  `wait_restarted()`) counts from `Stage::ready_since()`. A root stage counts from `job.timings().enqueued_at`,
+  which `Job::set_enqueued_ms_ago` (`job.cpp:237-240`) back-dates by the bot's `queued_ms_ago`.
+- `src/scheduler.cpp:608-633` `stage_waiting_since`: a composite (SDXL cohort, text-embed batch) takes its
+  earliest live member's anchor.
+- `Stage::ready_since_` is set by the first Ready (`stage_dag.cpp:31-39`). `Stage::restart_wait()`
+  (`stage_dag.cpp:25-28`) resets it on an OOM requeue (`work_queue.cpp:824`). The result is per-stage
+  patience, the 12-15 fix ("it shouldn't count UNTIL it actually GETS TO that stage", `scheduler.hpp:211-215`).
+- The same wait is computed twice, separately:
+  - `Scheduler::place` (`scheduler.cpp:684-687`) puts it in `Schedulable::wait_ms`, and `score_and_pick`
+    turns it into urgency (`scheduler.cpp:1435`) with `stage.service_tier()` and `stage.urgency_budget_ms()`,
+    which are copies stamped onto stages (`job.cpp:1301-1302`, `work_queue.cpp:270-271`,
+    `train_stages.cpp:5720-5721`).
+  - The driver's sort (`scheduler_driver.cpp:2453-2462`) computes it again from the job's tier and budget.
+- The composite wrappers copy the tier (`stage_decomposers.cpp:985`, `job.cpp:859`) but not the budget. So a
+  cohort's placement falls back to the INI budget (`scheduler.cpp:676` reads nullopt), while the driver's
+  sort uses the member job's bot budget. The two disagree.
+- What urgency does (`urgency.hpp`, `broker.hpp:82-107`): pressure rises linearly to `forcing_floor` exactly
+  at the budget. `force` is the same as waited >= budget. Forced placement:
+  1. is sorted first in the pass, after encodes and priority jobs (`scheduler_driver.cpp:2463`);
+  2. runs `argmax_value` with `forced=true`, so heat is ignored (`scheduler.cpp:1453-1464`);
+  3. is re-picked by the F0-F4 forced ladder on F1 time-to-progress (`scheduler.cpp:1479-1515`);
+  4. is never refused while any card is feasible (the "FORCING CONSTRAINT").
+  Before forcing, `bonus_ms` ranks the sort, and `wait_ms` forgives a card's layout dwell over a fixed
+  `kLayoutStarveMs = 30000` (`scheduler.cpp:475, 506-518`).
+- Budgets: the bot sends `urgency_budget_ms` on image claims only (`FoxBurrowWorker.cs:6366`). It comes from
+  `UrgencyPremiumBudgetMs`/`UrgencyFreeBudgetMs`, compiled defaults 120000/180000 (`FoxSettings.cs:220-221`).
+  The test DB has no row (read 12-18), so the test bot runs premium at 120 s. The engine INI's
+  `urgency_premium_budget_ms = 12000`, `urgency_free_budget_ms = 180000` (`conf/foxburrow.ini:668-676`)
+  apply only to a job without the field. Video claims (`BuildVideoParams`, `FoxBurrowWorker.cs:6219-6330`)
+  and training claims (`FoxLoraTraining.ClaimParameters`) send neither `urgency_budget_ms` nor
+  `queued_ms_ago`. Glucose's log shows forces at 12.5-25 s waits on prod traffic (12-16 20:19
+  `ltx_text_encode urgent (waited 12522ms)`), so prod's settings row is very likely 12000. Step 0 confirms it.
+- The bot's own clock: `DateQueued` is stamped on first entry and on unpause, and restamped when the slow lane
+  ends (`FoxQueue.cs:426-445`). It is kept on a requeue after a failure (`FoxQueue.cs:1178-1182`, `:4312`;
+  PLAN.md Q4: the user keeps their slot). It is restamped in memory by a bot restart (`EnqueueOldItems`,
+  `FoxQueue.cs:1749`). It drives `queued_ms_ago` (three copies: `FoxBurrowWorker.cs:6375`, `:6878`, `:6898`)
+  and the FORCED band (`FoxQueue.Dispatch.cs:52`). On a retry it counts the failed attempt's running time as
+  waiting.
+- Telemetry: `JobDone.queue_ms` (`work_queue.cpp:1097-1119`, `events.hpp:442`) is "submit to first stage
+  start", sent as `queue_ms` on the done job_event (`http_server.cpp:8502, 8873`). The bot reads it nowhere
+  (grep of `src/makefoxsrv` 12-18).
+
+##### A withdrawn job's failure (item 1.3)
+
+- `gpu_runner.cpp:1033-1053` `run_and_finish` (engine 73b329cd..ca2a78b4, 12-15) turns a non-c10
+  `std::exception` on withdrawn work into `CancelledSignal`. It rethrows every `c10::Error` first. A CUDA OOM
+  (`c10::OutOfMemoryError` from the arena, `cuda_allocator.cpp:612-619`) is a `c10::Error`, so a withdrawn
+  job's OOM still runs the whole ladder at `gpu_runner.cpp:1175-1797`:
+  1. the VRAM inventory and the hard teardown that unloads every unpinned tenant on the card (`:1250-1373`);
+  2. the in-place retries (`:1395-1436`);
+  3. the R2 torch, which kills peer jobs (`:1471-1547`);
+  4. the requeue or capacity bounce (`:1650-1736`);
+  5. `record_error()` (`:1740`) and `record_execution_failure` (`:1765`).
+  `work_withdrawn` (`gpu_runner.cpp:137-143`) is asked once, before the ladder, and never again, so a cancel
+  that lands during the ladder still lets it torch and requeue.
+- `work_withdrawn` covers Cancelled (the bot's cancel) and Failed (the job failed elsewhere, or a torch or
+  preempt killed it).
+
+##### The ERROR line for a cancelled prep (item 8.1)
+
+- Found on glucose:
+  ```
+  [13:56:49.764] [info] [cancel] received for job 35364998 — marked Cancelled, ...
+  [13:56:51.664] [error] bake-prep stage sdxl_load failed: stage cancelled
+  ```
+- The bot's `cancel` frame (`FoxBurrowWorker.cs:5749`) marks the job Cancelled while its SDXL load runs on a
+  CPU lane. That frame comes from the user's cancel, from `FinishErrorAsync` abandoning an attempt
+  (`FoxQueue.cs:3641`), or from a worker removed during promotion (`FoxBurrowWorker.cs:7100`).
+  `PreparedSdxlModel::prepare` (`prepared_sdxl_model.cpp:185-189`) or `Dispatcher` `require_live`
+  (`dispatcher.cpp:1079-1083`) throws `CancelledSignal` ("stage cancelled"). `run_prep_on_cpu`'s
+  `catch (const std::exception&)` (`scheduler_driver.cpp:3246-3250`) logs it at ERROR, without the job id,
+  and calls `on_stage_failed`, which does nothing for a terminal stage (`work_queue.cpp:864-871`).
+- The same text also appears for a job that turned Failed because another of its stages failed; that
+  failure is logged where it happens. On maltose the 259 lines have the same shape. Their causes are
+  attributable once the new line names the job (test T6).
+
+#### Owner rulings that bind this item
+
+- "Yes, your suggestion is good on item 7. It should be 12 total seconds." (owner, 2026-12-18 13:10, session
+  63c5b533). The suggestion it accepted (13:08): "count per job, but only time spent actually waiting, never
+  time spent running. That keeps the 12-15 fix and closes the gap, so '12 seconds' means what a premium user
+  would expect it to mean." Recorded in the plan (`plan-missed-items-2026-12-18.md:148-155`): "A job's waiting
+  time is the sum of the time its stages spent ready and unplaced, never the time a stage spent running ...
+  A stage is forced when its job's total waiting reaches the budget (premium 12 s, free 180 s). Research pass
+  (web and code: how the escalation reads the wait, fused cohorts, requeues)".
+- 12-16: "it shouldn't count UNTIL it actually GETS TO that stage" (`scheduler.hpp:211`): the 12-15 incident
+  (an LTX decode charged its DiT's 57 s run as waiting) must not come back.
+- 1.3: "If a job is being cancelled we don't really care what happens to it. The card should just be cleaned
+  up and returned to normal ops." (plan `:198-201`).
+- 8.1: "a cancelled stage is not an error. Find what cancels it and log it for what it is" (plan `:481-482`).
+- Hold budget, 2026-09-03 (memory `scheduler-owner-rulings`): "~8s TOTAL per job lifetime, never per
+  appearance; cumulative ledger, re-arms cannot extend it". This is the same principle, ruled before.
+- No waiting after acceptance, and residency never prevents work (memory `no-waiting-after-acceptance`):
+  forcing is the mechanism by which a waiting job overrides retention. Admin jobs get no scheduling
+  privilege (`admin-no-scheduling-privilege`): the clock and the budget are the same for admins; only the
+  tier (premium or free) and the bot-sent budget differ.
+- Free slow lane (`free-slow-lane-design`): its hold is deliberate and is not the fleet keeping the user
+  waiting. Today it never reaches the engine (`DateQueued` is restamped at release). That stays.
+- One job per lane and video exclusivity (`job-control-one-job-per-lane`, REQUIREMENTS 33, 37): force never
+  overrides them. The "feasible" set is still gated.
+- Scheduler redesign PARKED (`todo-scheduler-redesign`): this stays inside today's scheduler. No fleet
+  timeline, no cross-burrow move.
+- Slow jobs are bugs (`slow-jobs-are-bugs`); seconds count (`seconds-count-always-forward`).
+- REQUIREMENTS 19 (telemetry separates waiting from computation), 25 (no env tunables), 26 (replace obsolete
+  code completely). The brief: no silent fallback, no magic values, unused code removed.
+
+#### Research
+
+- **Aging** ([Wikipedia: Aging (scheduling)](https://en.wikipedia.org/wiki/Aging_(scheduling))): "Aging is
+  used to gradually increase the priority of a task, based on its waiting time in the ready queue." The
+  measure is time in the ready queue, not time since arrival. That is the definition used here, applied to
+  the job.
+- **Least slack time / laxity** ([Wikipedia: Least slack time
+  scheduling](https://en.wikipedia.org/wiki/Least_slack_time_scheduling)): laxity is the deadline minus the
+  remaining computation. Running reduces remaining work, so it does not consume slack the way waiting does.
+  This supports "running never counts": only waiting consumes the budget. A full LST scheduler would need
+  each job's remaining work predicted across cards, which is the parked fleet-timeline redesign. It is not
+  adopted.
+- **Cumulative versus per-step deadlines**, "Tokens in the Bank" ([arXiv
+  2612.10091](https://arxiv.org/abs/2612.10091), Dec 2026): per-step deadlines measured from the previous
+  step "discard the slack a request accumulates", and a running cumulative schedule from the start keeps
+  it. Our per-stage clock fails the same way in the other direction: each stage gets a fresh budget, so the
+  job's lateness is forgotten at every stage boundary. A per-job cumulative ledger fixes it.
+- **vLLM metrics** ([v1 metrics design](https://docs.vllm.ai/en/v0.9.2/design/v1/metrics.html)): the queue
+  interval is "between QUEUED and most recent SCHEDULED", and a preempted request goes back to WAITING. Read
+  that way, the queue interval includes running time before a preemption. Our owner's rule is stricter, so
+  the requirement wins: an attempt's or stage's running time before a requeue is never waiting.
+- **Kubernetes** (KEP-3521, [Pod Scheduling Readiness](https://www.kubernetes.dev/resources/keps/3521/)):
+  `pod_scheduling_sli_duration_seconds` "excludes the time spent during PreEnqueue", where scheduling gates
+  hold the pod. A deliberate hold is not counted against the scheduling SLI. Our slow lane is the same case.
+  The scheduling queue's activeQ, backoffQ and unschedulable pool ([scheduling
+  framework](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/)) keep a pod's
+  attempts as one queued item across retries: one clock per item, not per attempt.
+- **Clockwork** (OSDI 2020, [paper](https://www.usenix.org/conference/osdi20/presentation/gujarati)) and
+  **Shepherd** (NSDI 2023, [paper](https://www.usenix.org/conference/nsdi23/presentation/zhang-hong)): both
+  hold a deadline per request from arrival and act on predicted execution times. Shepherd shows that
+  preemption is needed for guaranteed goodput. Both give one deadline per request, not per operator. Neither
+  excludes service time from the deadline, because a request there is one execution. Our jobs are DAGs of
+  stages that run minutes apart, and the owner excludes running, so their absolute deadline is not adopted.
+  Their per-request (here per-job) granularity is adopted.
+- **Multi-stage pipelines** (InferLine, [arXiv 1812.01776](https://arxiv.org/pdf/1812.01776v1.pdf)): an
+  end-to-end SLO is planned over the whole pipeline, and per-stage budgets are a provisioning tool, not the
+  user's promise. Here the user's promise is end to end (per job), which matches the ruling.
+- **Fork-join accounting** (reasoning, standard in queueing): a job's response time splits into time with at
+  least one task in service and time with none. Splitting "waiting" this way never counts a second
+  concurrent wait twice, and never counts waiting that overlaps the job's own service. That is the
+  definition chosen below.
+
+Where these and the requirements differ: the requirement wins. Running never counts, even though vLLM's
+interval and Clockwork's deadline include it. Bot queue time counts, as K8s counts the queue but not gates.
+
+#### The duplication search
+
+Searched in both repositories: every computation of a job or stage wait, every urgency or budget read,
+every place the bot computes a wait or sends one, and every withdrawn or cancel classification on the
+failure paths.
+
+| # | Found (file:line) | What the design does |
+|---|---|---|
+| D1 | `scheduler.cpp:600-633` `own_waiting_since`, `stage_waiting_since`; `scheduler.hpp:211-215` | Replaced by `stage_urgency` (one function, per-job clock) |
+| D2 | Wait and urgency computed twice: `scheduler.cpp:684-687` + `:1435`, and `scheduler_driver.cpp:2453-2462` | Both call `stage_urgency`; the driver computes keys once per pass, not per comparison |
+| D3 | Tier and budget copied onto stages: `stage.hpp:107-111, 428-429`; `job.cpp:1301-1302`; `work_queue.cpp:270-271`; `train_stages.cpp:5720-5721`; `stage_decomposers.cpp:985`; `job.cpp:859` | Copies deleted; `stage_urgency` reads the owning job's `scheduling_snapshot()` (fixes the cohort budget mismatch) |
+| D4 | `Stage::ready_since_`, `restarted_`, `restart_wait()`, `wait_restarted()`: `stage.hpp:290-299, 438-439`; `stage_dag.cpp:25-40`; `work_queue.cpp:824` | Deleted; the clock gets the transitions instead |
+| D5 | `JobTimings::enqueued_at`, `Job::set_enqueued_ms_ago`: `job.hpp:101-104, 222-226`; `job.cpp:100-102, 237-240`; comments `work_queue.cpp:118-121, 136` | Deleted; `JobWaitClock::set_waited_before` |
+| D6 | Claim field parsing in three copies: `http_server.cpp:2467-2476` (WS generate), `:3325-3334` (train/other kinds), `:6958-6960` (REST, tier only) | One helper `read_scheduling_fields(q, job, default_tier)` used by all three |
+| D7 | `JobDone.queue_ms`/`exec_ms` (`events.hpp:442`, `work_queue.cpp:1097-1119, 1143-1148`), `[rtt]` line | Replaced by the clock's figures: queue = waited here, exec = served |
+| D8 | Two urgency models in `urgency.hpp`: `UrgencyParams`, `two_phase_urgency`, `urgency_premium()`, `urgency_free()` (`:25-59`), `BrokerConfig::urgency` (`broker.hpp:35`), plus unused `UrgencyClassConsts::k_soft`, `UrgencyModel::force_imminent`, `UrgencyInput` fields and `Lifecycle::InFlight/Reclaim`, `job_value_ms` (`value_scorer.hpp:73`) | Deleted (no caller: grep 12-18; re-grep before deleting) |
+| D9 | At-rest refusal budget reads the premium budget by calling `urgency(refused_ms, Premium).force` (`scheduler.cpp:1617`); stale comment `:1589-1596` | `refused_ms >= broker_instance().config().urgency_premium.budget`, comment fixed; it stays a per-stage refusal clock (another purpose, kept) |
+| D10 | Layout dwell forgiveness on fixed `kLayoutStarveMs = 30000` (`scheduler.cpp:475, 506-518`) | Forgiven by the job's own urgency fraction, so it is fully forgiven when the job is forced |
+| D11 | `[starving]` 20 s log in two copies (`scheduler_driver.cpp:2971-2979`, `:3086-3093`) | One helper `log_starving(item, stage, reason_text)`, adding the job's waited and budget |
+| D12 | Withdrawn tests: `gpu_runner.cpp:1047-1048` (once, non-c10 only), none in the ladder; prep path none (`scheduler_driver.cpp:3246`) | One classifier `withdrawn_failure()` in `gpu_runner.cpp`, also used by the prep path |
+| D13 | Bot `queued_ms_ago` in three copies (`FoxBurrowWorker.cs:6375, 6878, 6898`), missing for video and training; `urgency_budget_ms` in three (`:6366, 6877, 6897`); `tier` in four (`:6268, 6355, 6896`, `FoxLLMTextEmbeddings.cs:229`) | One `ApplySchedulingFields(params, q, now)` in `SendClaim`, for every kind |
+| D14 | Bot wait-as-age: `FoxQueue.Dispatch.cs:52` (FORCED band), `FoxQueue.cs:5082` (monitor `WaitOf`) | `FoxQueue.WaitedMs(now)` |
+| D15 | Stale budget comments: `FoxSettings.cs:212-221`; `FoxBurrowWorker.cs:6358-6366` ("until foxburrow-cpp honours"); `urgency.hpp:5-9, 79-82`; `broker.hpp:80-81`; `job.hpp:120-123`; `http_server.cpp:2467-2468, 3323`; `conf/foxburrow.ini:668-676` | Rewritten to the per-job rule |
+
+Similar clocks found and deliberately kept, because each serves a different purpose:
+- `ReadyPool` `enqueued_at` (`ready_pool.hpp:31, 62, 232`): the staleness reaper and the cohort window
+  (`scheduler_driver.cpp:2686`).
+- `at_rest_refused_ms` (D9).
+- The stall watchdog on `submitted_at`.
+- The bot's `WaitingSince` (the "Took" line, `FoxQueue.cs:258-260`), `FoxColdWait.HeldMs` (its own backstop),
+  `FoxPlacement`'s judged-unplaceable clock, and the position score `GetDispatchScore`
+  (`FoxQueueScheduler.cs:773`, queue position by `DateQueued`, Q4 slot).
+None of these decides forcing.
+
+#### Alternatives considered and why each lost
+
+1. **Sum each stage's Ready time (literal "sum").** Two stages ready at once (an SDXL text encode beside its
+   CPU load, LTX image and text encodes) would count each second twice, so 12 s of budget would run out in
+   6 s of the user's time. Also, a stage ready behind its own job's running stage (a video's second encoder
+   waiting for the one lane its job holds) would count the job's own running as waiting. That is the 12-15
+   failure in a new form. Lost.
+2. **Union of Ready intervals (any stage ready).** No double counting, but it still counts waits that
+   overlap the job's own service (case above). Lost to the chosen rule, which is the union minus the time
+   the job is being served.
+3. **Keep per-stage clocks and add a per-job cap.** Two clocks for one promise, and the per-stage one is
+   the defect. Lost.
+4. **Absolute deadline from arrival (Clockwork style).** Counts running, against the ruling. Lost.
+5. **The bot shifts `DateQueued` forward by served time instead of a separate figure.** One field, but it
+   moves a retried job back in FIFO, against PLAN.md Q4 ("re-queue on worker failure must NOT punish the
+   user with a back-of-line position", `FoxQueue.cs:1178-1182`). Lost. Ordering stays on `DateQueued`.
+6. **Persist the bot's served time in a new column.** Not needed: the figure is relative to the in-memory
+   `DateQueued` anchor, which a bot restart restamps (`EnqueueOldItems`). Both reset together, so a column
+   would store a figure whose anchor is gone. Lost (and it would need a prod schema step).
+7. **Clock ticks while stage is Ready, even while plans build.** Chosen, not lost. Counting plan building
+   as waiting is right for the user's promise; item 2.4 removes the cold cost.
+8. **For 1.3, skip the ladder for withdrawn work even on card faults.** A sticky context or hardware fault
+   is the card's state, not the job's. Ignoring it leaves a poisoned card online for the next job, the
+   opposite of "returned to normal ops". Lost. Faults keep the offline gate, but no retry or requeue.
+
+#### The design
+
+##### 1. Definition of waiting (engine)
+
+A job is WAITING at an instant if and only if:
+- at least one of its admitted stages is Ready (inputs satisfied, not yet claimed by a GPU lane or a CPU
+  prep lane), or the job is submitted and not yet decomposed; and
+- none of its stages is Assigned or Running (GPU or CPU).
+
+Its waited time is the bot's figure for time already waited before this claim (`queued_ms_ago`, W0) plus
+the measure of the WAITING instants since submit, frozen when the job turns terminal.
+
+What counts, and why:
+- **Queued before admission.** Two parts:
+  - In the bot: through W0. The free slow lane never reaches the engine; `DateQueued` restarts at release.
+  - Submit to decomposition: an admission token, below.
+- **A ready stage not yet claimed**, for any cause: no lane free, the job-control lane gates, video
+  exclusivity, a busy-card "wait rather than stream" (`scheduler.cpp:191-291`), plans still building, an SDXL
+  cohort window, a priority job holding lanes.
+- **A stage requeued after an OOM, a refusal or a rolled-back claim.** It is Ready again, so it counts
+  again. The run before the requeue does not.
+- **A prep (CPU load) Ready behind a full load lane or a host-memory deferral**, when no stage of its job is
+  being served.
+
+What never counts:
+- A stage Running or Assigned, GPU or CPU: running, loading its own model, baking, encoding.
+- A stage Pending on its own job's earlier stage. If that earlier stage runs, the job is served. If it is
+  itself Ready, its wait is counted once.
+- Any instant at which some stage of the job is being served, even with another ready. The job is
+  progressing; that wait starts counting the moment service stops.
+- The bot's slow-lane hold and any pause or content-warning hold (bot side, `DateQueued` null or restamped).
+
+Sequential pipelines (all families today, apart from the parallel encoders) get exactly "the sum of the
+time its stages spent ready and unplaced", as the plan says. Where stages overlap, the rule gives the
+user's own waiting time, which is what "12 total seconds" promises.
+
+##### 2. `JobWaitClock` (engine; new file pair `include/foxburrow/job_wait_clock.hpp`, `src/job_wait_clock.cpp`)
+
+```cpp
+class JobWaitClock {
+public:
+    using clock = std::chrono::steady_clock;
+    explicit JobWaitClock(clock::time_point submitted);      // starts WAITING: one admission token
+    void set_waited_before(std::chrono::milliseconds w0);    // at submit, before the job is published
+    void on_transition(StageState from, StageState to, clock::time_point now);
+    void admitted(clock::time_point now);                    // after admit_stage_dag readied the roots
+    void freeze(clock::time_point now);                      // job terminal; idempotent
+    std::chrono::milliseconds waited(clock::time_point now) const;       // W0 + here
+    std::chrono::milliseconds waited_here(clock::time_point now) const;  // this attempt, W0 excluded
+    std::chrono::milliseconds served(clock::time_point now) const;       // Assigned/Running union, this attempt
+private:
+    void settle_locked(clock::time_point now);   // close/open intervals when the predicate flips
+    mutable std::mutex mu_;                      // leaf lock: calls nothing while held
+    int ready_ = 1;                              // the admission token counts as one ready unit
+    int serving_ = 0;
+    bool frozen_ = false;
+    clock::time_point since_;                    // start of the current waiting or serving interval
+    clock::duration waited_{}, served_{};
+    std::chrono::milliseconds before_{0};
+};
+```
+
+- **The state predicate** `waiting = !frozen_ && ready_ > 0 && serving_ == 0`, and `serving = !frozen_ &&
+  serving_ > 0`. Each mutator first adds `now - since_` to the interval that was open (`waited_` or
+  `served_`), applies its change, then sets `since_ = now`. Readers add the open interval without mutating.
+  `now` is a parameter, so the logic is testable with a fake clock (test T1). Production passes
+  `steady_clock::now()`.
+- **`on_transition(from, to)`.** `ready_ += (to == Ready) - (from == Ready)`, `serving_ += is_serving(to) -
+  is_serving(from)`, where serving means Assigned or Running. A negative count is a logic error: it throws
+  `std::logic_error` in the transition's caller, which the runner and driver nets log. That can only
+  happen through a bug; the counts are exact by construction (one call per successful CAS).
+- **Freeze.** `freeze` closes the open interval and makes every later call a no-op, so lingering stage
+  records (kept for metadata TTL) never move a finished job's figure.
+- **Ownership.** `Job` owns `std::shared_ptr<JobWaitClock> wait_clock_`, made in the `Job` constructor from
+  `submitted_at`. `Stage` holds a copy (`std::shared_ptr<JobWaitClock> wait_clock_`), so a stage record that
+  outlives the job's map entry stays safe.
+
+##### 3. Wiring the transitions
+
+- **`Stage::set_state`** (`stage_dag.cpp:31-50`). After the successful `compare_exchange_weak(cur, s)`, if
+  `wait_clock_` is set, call `wait_clock_->on_transition(cur, s, steady_clock::now())`. This is the only
+  place stage state changes: grep finds no other write of `state_`, and all 85 `Stage` subclasses inherit
+  it. The `ready_since_` CAS block is deleted (D4).
+- **`Stage::attach_wait_clock(std::shared_ptr<JobWaitClock>)`.** Throws `std::logic_error` unless the
+  stage is Pending, so a stage can never join a clock mid-life with a count the clock did not see.
+  `WorkQueue::admit_stage_dag` (`work_queue.cpp:257-334`) attaches the job's clock to every stage before
+  the root-marking loop (`:327-333`), then calls `job.wait_clock().admitted(now)` after the roots are Ready.
+  `admit_stage_dag` is the only admission path; training segments come through `decompose`
+  (`train_stages.cpp:5717-5723`).
+- **Composite wrappers** (`SdxlDenoiseComposite`, `TextEmbedComposite`) get no clock. Their members carry
+  their own jobs' clocks and move through `assign_stage_cohort` and `start_stage_cohort`, which use member
+  `set_state`. A wrapper's own Ready and Running therefore never double-count, and an abandoned wrapper can
+  never leave a clock running.
+- **`Job::set_state`** to Done, Failed or Cancelled calls `wait_clock_->freeze(now)`. Decomposition failure
+  (`scheduler_driver.cpp:383-385` → `on_job_failed`) freezes through the same door, so the admission token
+  never leaks.
+- **Refloat** (a re-submit of a live job id, `work_queue.cpp:127-148`): the original job and its clock
+  survive; the fresh job and its clock are dropped. The old comment about not re-anchoring `enqueued_at`
+  goes with D5. Nothing needs re-anchoring, because the clock lives on the surviving job.
+- **OOM requeue** (`WorkQueue::requeue_stage`): Running → Ready through `set_state`. The run stops counting
+  as served and the wait resumes. `restart_wait()` is deleted. Moving to another card is just this: the
+  stage was Ready, then Assigned on the new lane. A card going offline cancels the stages and the bot
+  re-claims; that is a new attempt with a new W0 (section 6).
+
+##### 4. The scheduler reads it
+
+```cpp
+struct StageUrgency {
+    Urgency urgency;        // force, bonus_ms, phase: from the broker
+    double  waited_ms = 0;  // the governing job's waited()
+    double  budget_ms = 0;  // its effective budget (bot's, else this daemon's tier budget)
+    std::string job_id;     // the job whose clock governs (a composite's most urgent member's)
+};
+StageUrgency stage_urgency(const Stage& stage, const Job& job, std::chrono::steady_clock::time_point now);
+```
+
+- This is declared in `scheduler.hpp` and replaces `stage_waiting_since` (D1). A plain stage uses
+  `job.wait_clock().waited(now)` and `job.scheduling_snapshot()`'s tier and budget, through `Broker::urgency`.
+  A composite computes this for each live member by its own current job (`get_job_for_stage`, as today).
+  `force` is the OR of the members', and `bonus_ms` and `waited_ms` take the members' maximum; `job_id` and
+  `budget_ms` are the member that forces first (the largest `waited_ms / budget_ms`).
+- `Broker` gets `double budget_ms(ServiceTier, std::optional<double> override) const`. It is the same
+  selection `urgency()` makes today, factored out so that the log, the layout dwell and D9 read the same
+  figure.
+- **`Schedulable`.** `wait_ms`, `tier` and `urgency_budget_ms` are replaced by `StageUrgency urgency`.
+  `score_and_pick` uses `sch.urgency.urgency` and no longer recomputes it (D2).
+  `layout_dwell_penalty_ms(gpu, fam, const StageUrgency&)` forgives by `1 - min(1, waited/budget)`
+  (D10; `kLayoutStarveMs` deleted). The `[force]` line prints `job=<id> waited=<ms> of budget=<ms>`.
+- **The driver's sort.** Before `stable_sort`, it builds one key per pending item: (encode, priority,
+  force, bonus + waited), from `stage_urgency(..., now)` with one `now` for the pass. It then sorts on the
+  keys. Today `get_job_for_stage` and `Broker::urgency` run inside the comparator, O(n log n) times per pass.
+- **Budget spent, once per job.** The first time a job's `stage_urgency` reports `force`, the scheduler logs
+  one info line: `[urgency] job=<id> spent its budget: waited <w> ms of <b> ms (tier <t>; stage <op>)`. The
+  latch is an `std::atomic<bool>` on the clock (`exchange(true)`), so concurrent passes cannot log twice.
+  This is the evidence line for tests and for the slow-job monitor.
+
+##### 5. What force does when the budget is spent
+
+Force is unchanged in kind. It changes in that it is now monotone per job, because the clock never runs
+backward:
+1. The job's stages sort first in every pass, after finished-video encodes and priority jobs, as today.
+2. `value()` ignores heat (retention yields: `no-waiting-after-acceptance`).
+3. The forced ladder picks the card with the least F1 time to progress (eviction + transfer + queue + its
+   own run; the 12-15 fix keeps the slower card from winning).
+4. A stage is never refused while any card is feasible.
+5. The layout dwell is fully forgiven.
+
+Every later stage of the job is forced from the moment it is Ready.
+
+Force still never overrides the lane gates, video exclusivity, family slots, bans or the tagger seat. Those
+define "feasible". Taking a lane another job holds would break REQUIREMENTS 33 and 37 and the job-control
+rule. A job past its budget that still finds no feasible card stays Ready, and its clock keeps running. The
+`[starving]` line then shows the job's waited time and budget. Handing such a job back to the bot is item
+7.7(a). This clock gives that item its measure, and nothing here pre-empts its design.
+
+##### 6. Reporting and the bot's view
+
+**Engine to bot.**
+- Every terminal delivery carries `waited_ms`: this attempt's `waited_here()` at freeze, an integer, W0
+  excluded. It goes on:
+  - the `result_ready` meta in all three cases, ok, failed and cancelled (`http_server.cpp:2147-2195`);
+  - the terminal `job_event` frames: done through `frame_for`, failed in the hand-built frame
+    (`:8916-8925`), and cancelled;
+  - the terminal outbox record (`TerminalRecord`, `:364-368`, and its serialisation).
+- `job_event`'s `queue_ms` and `exec_ms` become `waited_ms` and `served_ms` (D7). No reader exists in the
+  bot, so the rename is free. The `[rtt]` line prints `waited=` and `served=` from the clock, which meets
+  REQUIREMENTS 19 better than "submit to first start".
+
+**Bot** (`src/makefoxsrv/cs`). The figure is relative to `DateQueued`:
+- `FoxQueue` gets `private long _servedMs` ("time since `DateQueued` that this job spent with a burrow
+  serving it rather than waiting"), plus the current attempt's `_attemptEpoch`, `_attemptSentAt` and
+  `_attemptWaitedMs` (long?).
+- The `DateQueued` setter (`FoxQueue.cs:242-251`) resets `_servedMs = 0` on every assignment. Every
+  assignment is a new anchor: a fresh enqueue, an unpause, the end of the slow lane, the restart restamp. A
+  requeue that keeps the slot does not assign. No persistence is needed: the anchor is restamped in memory
+  by a restart, so both reset together (alternative 6).
+- `internal long WaitedMs(DateTime now) => DateQueued is DateTime d ? Math.Max(0, (long)(now -
+  d).TotalMilliseconds - _servedMs) : 0;`
+- `internal void NoteAttemptSent(Epoch epoch, DateTime now)` is called in `SendClaim`
+  (`FoxBurrowWorker.cs:6642`) as the envelope is built. `internal void NoteAttemptWaited(Epoch epoch, long
+  ms)` is called wherever a terminal for this job arrives with a matching epoch: `OnResultReady` (reads
+  `epoch_gen`/`epoch_seq` and `waited_ms`), the terminal outbox handler (`FoxBurrowWorker.cs:4681-4800`) and
+  the failed `job_event`.
+- In `FinishErrorAsync`, on the requeue branch, just before `Enqueue(this, preserveQueuePosition: true)`
+  (`FoxQueue.cs:4312`):
+  1. `span = now - _attemptSentAt`.
+  2. If `_attemptWaitedMs` is known, add `max(0, span - waited)` to `_servedMs`.
+  3. If not (a burrow lost mid-attempt, an old engine), add nothing, so the whole attempt counts as waiting
+     (today's behaviour, never fewer forces). Log one line, not silently: `[wait] job <id> attempt <epoch>:
+     no waited_ms from burrow <n>; its <span> ms counted as waiting`.
+  4. Clear the attempt fields.
+- **One scheduling-fields function** (D13), `ApplySchedulingFields(JsonObject p, FoxQueue q, DateTime now)`,
+  is called in `SendClaim` for every kind after `paramsObj` is built:
+  - `tier`: today's rule, premium or free by access level. TRAIN keeps "free", the engine's default today.
+  - `urgency_budget_ms`: by tier from `UrgencyPremiumBudgetMs`/`UrgencyFreeBudgetMs`; for TRAIN, the
+    training budgets `DispatchBudgets()` already defines (`FoxQueue.Dispatch.cs:21-25`), so engine and bot
+    use one figure. An embed that a reply waits on keeps 1, as today, set by the caller before the call; the
+    function does not overwrite a budget already present.
+  - `queued_ms_ago = q.WaitedMs(now)`. The wire name is kept: old engines read it as "already waited",
+    which it is.
+  The three inline copies and `FoxLLMTextEmbeddings.cs:229`'s tier go; video and training gain the fields.
+- `DispatchRank` (`FoxQueue.Dispatch.cs:52`) and the monitor's `WaitOf` (`FoxQueue.cs:5082`) use
+  `WaitedMs(now)`. Ordering (`ThenBy(DateQueued)`) and the position score stay on `DateQueued` (Q4).
+- **`FoxPlacement`**: unchanged. It reads no wait clock (grep 12-18). Its eligibility rules do not depend on
+  urgency.
+- **Free slow lane**: unchanged. The hold sets `DateQueued` null and the release stamps it, so the hold is
+  never in `WaitedMs` and never reaches the engine.
+- **Budget defaults**: `FoxSettings.cs` defaults become 12000 (premium) and 180000 (free), the owner's stated
+  figures, after step 0 confirms prod's row. The stale comments go (D15).
+
+##### 7. Item 1.3: a withdrawn job's failure (engine, `src/gpu_runner.cpp`)
+
+A classifier, beside `work_withdrawn`:
+
+```cpp
+enum class WithdrawnFailure { NotWithdrawn, Cancel, CardFault };
+WithdrawnFailure withdrawn_failure(const Stage* work, const std::string& what) {
+    if (!work || !work_withdrawn(*work)) return WithdrawnFailure::NotWithdrawn;
+    if (dead_card_text(what) || foxburrow::is_sticky_gpu_fault(what)
+        || foxburrow::classify_error(what) == foxburrow::ErrorClass::GpuFault
+        || (cuda_failure_text(what) && !is_oom_text(what)))
+        return WithdrawnFailure::CardFault;
+    return WithdrawnFailure::Cancel;   // OOM, byte-gate, capacity, validation, preparation unwound, anything else
+}
+```
+
+- **OOM text.** `is_oom` (`:1073-1092`) becomes the free function `is_oom_text(const std::string&)` used by
+  both. `CUBLAS_STATUS_ALLOC_FAILED` and `CUDNN_STATUS_ALLOC_FAILED` are OOM-class and match
+  `cuda_failure_text` too, so the `!is_oom_text` clause keeps them as Cancel.
+- **`run_and_finish`** catches `c10::Error` and `std::exception` alike (one handler on `std::exception`;
+  `c10::Error` derives from it). `NotWithdrawn` rethrows. `Cancel` logs `[gpu-N] stage <op> of withdrawn job
+  <id> (<Cancelled|Failed>) ended with "<head of text>": taken as its cancel` at info, then throws
+  `CancelledSignal`. `CardFault` rethrows to the fault path with the flag below. The head is cut at the
+  first newline, so a c10 backtrace never lands in an info line.
+- **The ladder's catch** computes `withdrawn_now()` (a lambda over `withdrawn_failure(w, cls_msg)`) at the
+  top and again before each rung:
+  1. before the inventory and hard teardown;
+  2. before the in-place retry;
+  3. before the torch request;
+  4. before the requeue and capacity bounce.
+  `Cancel` at any check sets `cancelled_in_retry = true` and leaves the ladder. That makes the existing
+  gates skip the torch and the terminal block, so there is no requeue, no `fail_execution_members`, no
+  `record_error`, no `record_execution_failure` and no torch. The original catch already proves this flag
+  safe (`:1550`).
+- **A withdrawn `CardFault`** skips the inventory, the teardown, the retries, the torch and the requeue. It
+  runs only the card-health tail: `record_error()`, `record_execution_failure(cls_msg)` and the offline gate
+  (`:1740-1797`). The card did fault, and the next job must not get a poisoned card. That is what "returned
+  to normal ops" requires.
+- **Clean up.** The outer `catch (const CancelledSignal&)` (`:1094-1121`) clears the stage's or members'
+  input caches (`clear_input_cache`, idempotent with `WorkQueue::cancel`'s own at `work_queue.cpp:247`). A
+  cancel converted after the inner run's handler (`:893-918`) otherwise keeps its retry cache until reap.
+  The claim, the lane and the torch grant are released by the per-iteration tail, as today.
+- Behaviour for live (not withdrawn) jobs is unchanged.
+
+##### 8. Item 8.1: a withdrawn prep logs as what it is (`src/scheduler_driver.cpp` `run_prep_on_cpu`)
+
+- A new `catch (const CancelledSignal&)` comes before `catch (const std::exception& e)` (`:3246`). It logs at
+  info: `[prep] stage <id> (<op>, job <job>) ended: its job was withdrawn (<state>)`. Here `<state>` is
+  `Cancelled` (the bot's cancel frame), or `Failed: <job error head>` when another stage's failure ended the
+  job. It does not call `on_stage_failed`, which is a no-op on a terminal stage anyway.
+- In the `std::exception` handler, `withdrawn_failure(s.get(), e.what()) != NotWithdrawn` logs the same
+  info line with the text, because a prep touches no card. Otherwise it keeps the ERROR line, now with the
+  stage id and job id: `bake-prep stage <op> (<id>, job <job>) failed: <text>`.
+- `withdrawn_failure` and `work_withdrawn` move from `gpu_runner.cpp`'s anonymous namespace to
+  `include/foxburrow/stage_failure.hpp` / `src/stage_failure.cpp`, with `cuda_failure_text`,
+  `dead_card_text` and `is_oom_text`, so both callers share one copy.
+
+##### 9. Locking and ordering
+
+- **Lock order.** `JobWaitClock::mu_` is a leaf. It is taken inside `Stage::set_state` (which callers invoke
+  with or without `WorkQueue::mu_`), inside `Job::set_state` (under `Job::mu_` or not), and by readers in
+  `place()` and the driver's key build. It calls nothing while held, so it adds no edge to any lock order.
+- **Stage CAS versus clock update.** The stage CAS and the clock update are two steps. A reader between them
+  sees the clock a few microseconds behind the stage. That is harmless: the figure is read for a decision
+  that tolerates far more, and the counts are exact once both steps finish.
+- **Composite readers.** `stage_urgency` on a composite takes each member's job via `get_job_for_stage`
+  (`WorkQueue::mu_`), then that job's clock. That is the same order as today's `stage_waiting_since`.
+
+##### 10. Wire compatibility during a rollout
+
+| Engine | Bot | Result |
+|---|---|---|
+| new | old | `queued_ms_ago` = `DateQueued` age, as today: W0 counts an earlier attempt's run (retries only). `waited_ms` is ignored (`TryGetProperty`). Video and training claims still use the INI budget. Correct otherwise. |
+| old | new | `waited_ms` is absent, so the bot logs and counts the attempt as waiting (today's behaviour). Video and training claims gain `urgency_budget_ms` and `queued_ms_ago`, which old engines already read: video gets the bot's budget and W0, as images do today. |
+| new | new | Full design. |
+
+Rollout order: the engine on glucose first, then the bot on test, then the fleet and the prod bot on the
+owner's order (prod rules unchanged).
+
+#### Step-by-step implementation plan
+
+0. **Read-only checks, main session.**
+   - (a) Prod settings rows `UrgencyPremiumBudgetMs` and `UrgencyFreeBudgetMs` (one indexed `SELECT` by
+     key). If premium is 12000, set the bot defaults to match. If it differs, the owner's "12 seconds" stands
+     against the row: tell the owner, and set the defaults to 12000/180000 anyway.
+   - (b) Re-grep every symbol D8 deletes.
+   - (c) Re-read the lines cited here; they may have moved.
+1. **Engine, the clock.** `job_wait_clock.hpp/.cpp` (CMake source list); `Job` member and accessor;
+   `Job::set_state` freeze; `Stage::attach_wait_clock` and the `set_state` hook; delete D4 and D5;
+   `admit_stage_dag` attach plus `admitted()`; `read_scheduling_fields` (D6) calling `set_waited_before`.
+2. **Engine, the readers.** `StageUrgency` and `stage_urgency`; `Broker::budget_ms`; `Schedulable` change;
+   `score_and_pick`; `layout_dwell_penalty_ms`; the `[force]` and `[urgency]` lines; the driver key build;
+   D3 deletions; D9; D11.
+3. **Engine, reporting.** `waited_ms` on result_ready, the terminal job_events and the outbox record;
+   `JobDone`'s `waited_ms` and `served_ms` (D7); the `[rtt]` line.
+4. **Engine, 1.3 and 8.1.** `stage_failure.hpp/.cpp`; `run_and_finish`; the ladder's re-checks and the
+   withdrawn card-fault branch; the outer cancel cleanup; `run_prep_on_cpu`.
+5. **Engine, dead code and comments.** D8, D15 (engine side), `conf/foxburrow.ini:668-676` comment: "per
+   job, total waiting time; running never counts".
+6. **Engine tests** T1 and T2 (the `tests/wait_clock_check.cpp` tool), then a code audit. Commit and push
+   each step as written (repo rule); build once, when 1-6 are complete.
+7. **Bot.** `FoxQueue` fields, setter reset, `WaitedMs`, `NoteAttemptSent`, `NoteAttemptWaited`, the
+   `FinishErrorAsync` step; `ApplySchedulingFields` and the deletions (D13); D14; the defaults and D15. Build
+   with warnings as errors; audit.
+8. **Glucose and test-bot tests** T3-T8, per the testing rules (targeted; one testset at the end of the
+   tier).
+9. **Plan file.** Mark items 1.2, 1.3 and 8.1 with their commits; record T6's attribution of maltose's
+   lines.
+
+#### Tests
+
+Each test proves one point. The engine tests run on glucose with its daemon on the new build (deployed per
+the project's restart rules); the bot tests run on the test bot through Arden.
+
+- **T1, clock logic** (`tests/wait_clock_check.cpp`, fake `now`, under a second). Each case asserts
+  `waited_here` and `served` to the millisecond:
+  - (a) A sequential 3-stage job: Ready 2 s, Running 5 s, Ready 3 s, Running 4 s, Ready 1 s, Running 1 s.
+    Expect waited 6 s, served 10 s.
+  - (b) Two stages Ready together for 4 s: waited 4 s, not 8 s.
+  - (c) A stage Ready while its sibling Runs for 5 s, then Ready alone for 2 s: waited 2 s.
+  - (d) An OOM requeue (Running → Ready → Assigned → Running): the second Ready counts, the run does not.
+  - (e) A claim rollback (Ready → Assigned → Ready): continuous waiting, minus the Assigned instant.
+  - (f) Freeze: later transitions change nothing.
+  - (g) The admission token: submit at 0, `admitted()` at 0.3 s with a root Ready: waited counts from 0.
+  - (h) W0 = 7 s: `waited` = 7 s + here, `waited_here` excludes it.
+  - (i) A negative count throws.
+- **T2, failure classifier** (same tool). Each case gives a text and the stage state (live, or withdrawn
+  Cancelled or Failed) and expects one answer:
+  - the arena OOM text with `[fb-class=capacity]` and with `[fb-class=byte-gate]`;
+  - `CUBLAS_STATUS_ALLOC_FAILED`;
+  - `CUDA error: an illegal memory access`;
+  - the dead-card text;
+  - a sticky-fault text;
+  - `SDXL GPU execution preceded CPU preparation`;
+  - a TORCH_CHECK argument text.
+  Expected: live gives NotWithdrawn; withdrawn gives Cancel for the OOM, capacity, validation and
+  preparation texts, and CardFault for the illegal access, dead-card and sticky texts.
+- **T3, per-job budget on glucose** (premium, budget 12000). Steps:
+  1. Pin a long job to the 5080 (one lane), for example an LTX video at its largest resident size via
+     `?gpu=1`.
+  2. At once submit two premium SDXL hires jobs pinned to `gpu=1`.
+  Expected: the second SDXL job logs `[urgency] job=<id> spent its budget` with waited ≈ 12 s, counted
+  across its stages, not from one stage's ready time. Every stage after that logs a forced placement:
+  `[force]` when the pick differs from `value()`, otherwise the `[urgency]` line's stage. Its `[rtt]` line
+  shows `waited` equal to the sum of its stages' waits within 100 ms. Failure: either job's waited exceeding
+  12 s without the `[urgency]` line.
+- **T4, running never counts.** A single LTX job (or H3 5 s) on an otherwise idle glucose. Expected: no
+  `[urgency]` line although rtt is well above 12 s; `[rtt] waited` = submit-to-first-claim plus plan builds
+  only (a few hundred ms warm). This is the 12-15 regression check.
+- **T5, 1.3 reproduction** (the maltose 12-15 shape). Steps:
+  1. Through Arden, an SDXL Enhance on glucose.
+  2. Press Cancel within the first second of its hires VAE encode, when `[gpu-N] stage sdxl_hires_encode`
+     starts in the log.
+  Expected: the log shows `taken as its cancel` or `stage CANCELLED mid-run`; no `runner: work failed`, no
+  `OOM on stage` ladder lines, no `torch`, no `taking GPU offline`, and every card's `health`, `healthy` and
+  `health_reason` in `GET http://127.0.0.1:15888/api/v1/status` the same before and after.
+  (`Gpu::error_count()`, `gpu.hpp:139`, is not exposed by any endpoint, as grep shows, so the evidence is
+  the absent ladder lines plus the health fields.) Repeat 3 times. An OOM on withdrawn work is covered by T2: an OOM cannot be
+  induced on demand without fault injection, which prod-serving burrows forbid.
+- **T6, 8.1.** Through Arden, an SDXL job with an uncached LoRA, cancelled within a second of submit, while
+  the `sdxl_load` prep runs. Expected: `[prep] stage ... (sdxl_load, job <id>) ended: its job was withdrawn
+  (Cancelled)` at info, no ERROR line. Then (main session, read-only) count maltose's 259 old lines against
+  the `[cancel] received for job` line just before each. That records how many were the bot's cancels; the
+  rest are Failed jobs, whose cause is the job's own failure line.
+- **T7, bot waiting and served time.** On the test bot (with a test-DB settings row of 12000 if step 0 sets
+  no default):
+  - (a) A job that fails once on glucose and is requeued. Induce it without fault injection: submit
+    a job naming a LoRA hash the burrow does not have, which is refused and requeued (Tier 3.3 territory;
+    use whatever refusal is requeueable at the time). The bot log shows the attempt's waited and served,
+    and the next claim's `queued_ms_ago` (logged at debug by `ApplySchedulingFields`) equals
+    `WaitedMs` = bot queue time plus the attempt's waited, not plus its run.
+  - (b) A video claim now carries `urgency_budget_ms` and `queued_ms_ago` (the engine's submit log line
+    prints W0 and budget).
+  - (c) A slow-lane job: `queued_ms_ago` counts from release.
+- **T8, end of tier.** The canonical testset once, at the tier's milestone (memory
+  `targeted-tests-not-full-testset`). Expected: no new failures, and `[urgency]` lines only on jobs that
+  waited 12 s.
+
+#### Risks
+
+- **More jobs forced on prod.** Jobs that today wait several sub-12 s stretches will now force. Forced
+  placement ignores heat and may evict a warm model, so reloads may rise. That is the owner's ruling; F1
+  includes the job's own run, so it does not pick the slower card. Detection: count `[urgency] spent` lines
+  per hour per burrow and reloads (`reserve evict` lines) for a day before and after on glucose.
+- **The bot's W0 makes jobs arrive already forced** when the fleet was full for 12 s. That is true today for
+  images (the current anchor is the same `DateQueued` age), so it is not new. Video and training gain it
+  with the new bot. See owner decision 1.
+- **A counting bug leaves a clock running** and forces everything for that job. Prevented by: one hook at
+  the one state-change site, Pending-only attach, no clock on wrappers, freeze at terminal, and the
+  negative-count throw. T1 covers every transition shape. Detection: the `[urgency]` line shows waited and
+  budget per job, so an absurd waited is visible at once.
+- **Composite budget change.** Cohorts now use each member job's budget. Today they use the INI budget
+  through the missing copy. On prod both are probably 12 s; on the test bot the cohort forced at 12 s and
+  now forces at the member's budget. Step 0 aligns the figures.
+- **Layout dwell for free jobs** is now forgiven at 180 s instead of 30 s, so free work flips card layouts
+  less. Premium work is forgiven at 12 s instead of 30 s, so it flips more. That is consistent with the
+  tier promises; if flips are measured to rise, that is evidence for the scheduler redesign, which is
+  parked.
+- **1.3 hides a real fault.** Prevented: CUDA-class, sticky, GpuFault and dead-card texts are CardFault and
+  keep the offline gate. T2 proves the table.
+- **1.3 leaves memory pinned after a converted cancel.** Prevented by the outer handler's
+  `clear_input_cache`. The arena guards are RAII, as today.
+- **Mixed versions** (section 10). The worst case is today's behaviour.
+- **The bot's attempt fields race a late terminal for an older attempt.** Prevented: `NoteAttemptWaited`
+  matches the epoch. A mismatched epoch is ignored, with a debug line.
+
+#### Owner decisions
+
+1. **Does time a job waits in the bot's queue, before a burrow has it, count toward its 12 s?**
+   - Recommendation: yes. It is the user's waiting, it is what the engine counts today through
+     `queued_ms_ago`, and the bot's FORCED band already counts it.
+   - Evidence: the ruling says "12 total seconds" of waiting, and K8s counts queue time while excluding only
+     deliberate holds, which the slow lane already is here.
+   - The other reading ("ready and unplaced" stages only) would let a job wait in the bot, then 12 s more in
+     the burrow.
+   - The design is built for yes. No would mean the bot sends `queued_ms_ago = 0` (one line in
+     `ApplySchedulingFields`).
+2. **The budget figure on prod.** The bot's compiled default is 120 s premium, while the owner and the
+   engine's INI say 12 s. Step 0 reads prod's settings row. The design sets the default to the owner's
+   12 s, and the owner is told if the row differs.

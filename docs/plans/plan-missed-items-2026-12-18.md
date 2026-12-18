@@ -353,8 +353,10 @@ Work is engine-first within a tier so one build and one test round cover as much
 - 3.3 The accepted-job race: what the bot does with an "unknown LoRA/model" rejection, fixed if it fails
   without a refund or without trying a burrow that has it.
 - 3.4 A LoRA the TEST bot installs on a shared burrow is registered by the PROD bot: designed out.
-- 3.5 IN PROGRESS 12-18 (copy and hash check running; the prod install row is set after the hashes pass;
-  sucrose's missing file is 60aeb616...9a4b, copied in the same run): MOSS LoRAs on glucose: install row set to `moss`, the 97 files copied from maltose, verified by hash;
+- 3.5 DONE 12-18: 97 files copied from maltose to glucose's `loras/moss`, 0 hash mismatches; prod
+  `lora_servers` id 2 `install_base_dirs` set to `moss`; sucrose given its missing file (60aeb616...9a4b,
+  hash verified). Glucose advertises 117 MOSS LoRAs, sucrose 116. Glucose's LoRA disk: 25 GiB free (92%
+  used). Was: MOSS LoRAs on glucose: install row set to `moss`, the 97 files copied from maltose, verified by hash;
   sucrose's one missing file found (operational; can be done as soon as the owner says go).
 
 ### Tier 4: audits and tests owed (cheap; audits run in the background beside other tiers)
@@ -365,8 +367,9 @@ Work is engine-first within a tier so one build and one test round cover as much
 - 4.3 The offline config comparison promised 12-14 (A.5).
 
 ### Tier 5: bot behaviour changes the owner settled
-- 5.1 WRITTEN 12-18 (bot e911f85c, b8bbeffc; built, test bot restarted, audited clean; the test through
-  Arden on mossImage_sft8step is running): MOSS enhance denoise 0.6, distilled or not, one constant.
+- 5.1 DONE 12-18 on test (bot e911f85c, b8bbeffc; audited clean; test job 990011679, an Enhance on
+  mossImage_sft8step through Arden: 8 steps, denoise 0.60 on both fields, FINISHED; prod gets it with its
+  next update): MOSS enhance denoise 0.6, distilled or not, one constant.
 - 5.2 DONE 12-18 (bot e911f85c; audited clean; the file is re-read when it changes, live on the test bot;
   prod gets it with its next update): Prompt Assist: the LoRA count and total-weight instructions removed.
 - 5.3 Wait estimates removed; the queue messages' wording unchanged.

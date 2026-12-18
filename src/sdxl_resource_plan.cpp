@@ -42,6 +42,7 @@
 #include <array>
 #include <bit>
 #include <deque>
+#include <mutex>
 #include <optional>
 #include <atomic>
 #include <charconv>
@@ -211,25 +212,34 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     const auto layout_hash = sdxl_vae_layout(prepared);
     if (!encode && (!latent.defined() || fb::weight_sizes(latent) != Shape{1, 4, height / 8, width / 8}))
         throw std::logic_error("VAE decode planning requires the actual latent geometry");
-    // The VAE module and its constants, made once per call and only when some candidate is traced.
-    std::optional<SdxlVaeShape> shape;
-    std::size_t maximum_block = 0;
-    const auto model_shape = [&]() -> SdxlVaeShape& {
-        if (!shape) {
+    // The VAE module and its constants, made once per call and only when some candidate is traced. The
+    // candidates are planned at once (plan::plan_each), so the first trace to ask makes it, the others wait
+    // for it, and all read it after: nothing of it changes once made (a forward on Meta reads the module).
+    struct SharedShape {
+        std::once_flag made;
+        std::optional<SdxlVaeShape> shape;
+        std::size_t maximum_block = 0;
+    };
+    const auto shared = std::make_shared<SharedShape>();
+    const auto model_shape = [&prepared, encode, shared]() -> const SdxlVaeShape& {
+        std::call_once(shared->made, [&] {
             // (the model's layout: constant work of the key's weights, never the trace or its pool. Built in
-            // the first candidate's trace, its allocations counted in that trace alone: two traces of one key
+            // the first candidate's trace, its allocations counted in no trace: two traces of one key
             // differed by them, 496 nonzero allocations, and R4 discarded twelve templates, glucose 12-16)
             const plan::PlanTracePause untraced;
             const MetaAllocationTracePause unpooled;
-            shape.emplace(make_sdxl_vae_shape(prepared, encode));
-            for (const auto& [prefix, block] : shape->model->stream_blocks(encode)) {
+            shared->shape.emplace(make_sdxl_vae_shape(prepared, encode));
+            for (const auto& [prefix, block] : shared->shape->model->stream_blocks(encode)) {
                 (void)prefix;
-                maximum_block = std::max(maximum_block, module_layout(*block, prepared.vae_dtype).bytes);
+                shared->maximum_block =
+                    std::max(shared->maximum_block, module_layout(*block, prepared.vae_dtype).bytes);
             }
-        }
-        return *shape;
+        });
+        return *shared->shape;
     };
-    std::vector<StageResourcePlan> alternatives;
+    // One request per (tile, batch) candidate, each owning what its trace writes; what they share of this
+    // call (the prepared weights, the job's request, the settings read above) none of them changes.
+    std::vector<plan::PlanRequest> requests;
     for (const int tile : tiles) {
         for (int batch = tile ? max_tile_batch : 1;; batch = std::max(1, batch / 2)) {
             plan::PlanRequest plan_request{plan::PlanKey("sdxl", encode ? "vae_encode" : "vae_decode",
@@ -268,15 +278,23 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             plan_request.templated = true;
             plan_request.alignment = 512;
             plan_request.graph_pool = true;
-            plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
+            plan_request.finish = [&components](std::vector<StageResourcePlan>& plans) {
                 for (auto& plan : plans) {
                     plan.retained_components = components;
                     if (plan.streamed) for (auto& k : plan.retained_components) k = sdxl_vae_streamed_key(k);
                 }
             };
-            StageResourcePlan plan;   // (alive until the trace returns: draft_of)
-            plan_request.trace = [&](std::span<const plan::Dim> symbols) {
-                auto& vae = model_shape();
+            // (the plan the trace's operators are recorded against: the request's own, alive with it: draft_of)
+            const auto traced_plan = std::make_shared<StageResourcePlan>();
+            plan_request.trace = [&prepared, &card, &request, model_shape, shared, traced_plan, source, source_sizes,
+                                  inpaint_box_sizes, width_size, height_size, tile, batch, encode, overlap,
+                                  source_prepared_pixels, workspace, streamed, depths](
+                                     std::span<const plan::Dim> symbols) {
+                const auto& vae = model_shape();
+                auto model = vae.model;   // (the holder: the one module, which a forward only reads)
+                auto& plan = *traced_plan;
+                plan = StageResourcePlan{};   // (each trace of the request from nothing)
+                const auto maximum_block = shared->maximum_block;
                 plan.representation = std::string("sdxl-vae-") + (encode ? "encode-" : "decode-")
                     + std::to_string(static_cast<int>(prepared.vae_dtype));
                 plan.tile_width = plan.tile_height = tile;
@@ -294,10 +312,10 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                         ? source_meta().to(prepared.inference_dtype)
                         : sdxl_hires_encode_pixels(fb::empty({height_size.in(symbols), width_size.in(symbols), 3},
                               at::TensorOptions().device(at::kMeta).dtype(at::kByte)), at::kMeta, prepared.inference_dtype);
-                    output = sdxl_vae_encode_tensor(vae.model, input, prepared.inference_dtype, tile, overlap, batch);
+                    output = sdxl_vae_encode_tensor(model, input, prepared.inference_dtype, tile, overlap, batch);
                 } else {
                     const auto external = source_meta();
-                    const auto image = sdxl_vae_decode_tensor(vae.model, external.to(prepared.inference_dtype),
+                    const auto image = sdxl_vae_decode_tensor(model, external.to(prepared.inference_dtype),
                                                               tile, overlap, batch);
                     std::optional<InpaintBox> box;
                     if (inpaint_box_sizes) {
@@ -339,12 +357,14 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 }
                 return drafts;
             };
-            auto plans = plan::plan_stage(plan_request);
-            alternatives.insert(alternatives.end(), std::make_move_iterator(plans.begin()),
-                                std::make_move_iterator(plans.end()));
+            requests.push_back(std::move(plan_request));
             if (batch == 1) break;
         }
     }
+    std::vector<StageResourcePlan> alternatives;
+    for (auto& plans : plan::plan_each(requests))
+        alternatives.insert(alternatives.end(), std::make_move_iterator(plans.begin()),
+                            std::make_move_iterator(plans.end()));
     return alternatives;
 }
 

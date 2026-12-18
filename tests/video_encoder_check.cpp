@@ -1,6 +1,7 @@
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
+#include "foxburrow/pinned_staging.hpp"
 #include <boost/property_tree/ini_parser.hpp>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -205,6 +206,17 @@ int main(int argc, char** argv) {
             std::size_t free_bytes = 0, total_bytes = 0;
             require(cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess, "cannot measure boot capacity");
             arena->seal_boot_budget(std::min(total_bytes, free_bytes + arena->space_stats().physical));
+        }
+        // As the daemon's boot: the staging rings the encode's frames cross through, one ring a card.
+        {
+            std::vector<int> device_nodes;
+            for (int device : devices) {
+                if (static_cast<std::size_t>(device) >= device_nodes.size())
+                    device_nodes.resize(static_cast<std::size_t>(device) + 1, -1);
+                device_nodes[static_cast<std::size_t>(device)] = 0;
+            }
+            foxburrow::PinnedStagingRing::instance().configure(2, std::size_t(32) << 20, 1, std::size_t(8) << 20);
+            foxburrow::PinnedStagingRing::instance().preallocate(device_nodes);
         }
         std::vector<std::future<void>> runs;
         for (int device : devices) for (int lane = 0; lane < lanes; ++lane)

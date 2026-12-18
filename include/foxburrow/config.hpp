@@ -217,6 +217,14 @@ struct CachesConfig {
     // no merge, and survives a restart.
     int moss_bake_disk_cache_gib = -1;
 
+    // [caches] plan_disk_cache_gib — the plan templates kept on disk (plan_store.hpp), in [dirs] cache/plans:
+    // -1 off (templates in memory only, traced again after every restart), 0 no limit, N GiB. The least
+    // recently used keys are removed past the cap. ON at 4 GiB when the key is absent, unlike its two
+    // siblings: the store was on with no cap before it had a budget (a burrow with no key must not lose
+    // its templates at an update), and it is small: glucose's test traffic made 0.32 GiB in this form in
+    // 83 minutes (1.75 GiB in the form before it), so 4 GiB holds about twelve times that. Read at startup.
+    int plan_disk_cache_gib = 4;
+
     // ---- Baked-LoRA (SDXL) — LoRAs are always baked into the checkpoint. ----
     // Evict priority of a resident BAKED checkpoint variant (clean = 1.0). Lower
     // = evicted first; baked variants are single-user/single-prompt, low reuse

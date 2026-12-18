@@ -51,6 +51,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <set>
@@ -1239,6 +1240,134 @@ void check_chunk_loops() {
     }
 }
 
+// S9 (to-do plan 2.2c). Three points:
+// - the port: plan::layout_facts gives, for every sizes and strides tried (ranks 1 to 5; sizes 0 to 3; strides
+//   of permutations, expansions, narrows and arbitrary ones), the flags LibTorch caches on the tensor;
+// - a crop that is the whole canvas at one size and a strided view at another (the upscaler's old crop:
+//   `.contiguous()` returns the tensor itself or copies, decided in LibTorch's header before any operator
+//   runs): a variant traced at either refuses the other by a guard, and serves its own kind exactly;
+// - fb::is_contiguous on a strided view records a guard.
+void check_layout_facts() {
+    using plan::Dim;
+    {
+        const auto plain = [](const Dim& a, plan::Relation rel, const Dim& b) { return plan::compare(a, b, rel, nullptr); };
+        const auto base = at::empty({1 << 16}, at::TensorOptions().dtype(at::kByte));
+        std::size_t tried = 0, wrong = 0;
+        const auto check = [&](const at::Tensor& t) {
+            ++tried;
+            const auto f = plan::layout_facts(plan::constant_layout(t), plain);
+            const auto* impl = t.unsafeGetTensorImpl();
+            const bool same = f.contiguous == t.is_contiguous() &&
+                              f.channels_last_contiguous == t.is_contiguous(at::MemoryFormat::ChannelsLast) &&
+                              f.channels_last_3d_contiguous == t.is_contiguous(at::MemoryFormat::ChannelsLast3d) &&
+                              f.channels_last == impl->is_strides_like_channels_last() &&
+                              f.channels_last_3d == impl->is_strides_like_channels_last_3d() &&
+                              f.non_overlapping_and_dense == t.is_non_overlapping_and_dense() &&
+                              f.suggested() == t.suggest_memory_format();
+            if (same) return;
+            if (++wrong <= 5)
+                fail("layout facts: sizes " + sizes_text(t.sizes()) + " strides " + sizes_text(t.strides()) +
+                     " differ from LibTorch's flags");
+        };
+        // Every sizes in {1, 2, 3}^rank, as LibTorch lays it out and in every dimension order; then each
+        // with one dimension narrowed and one expanded.
+        for (std::int64_t rank = 1; rank <= 5; ++rank) {
+            std::int64_t combinations = 1;
+            for (std::int64_t d = 0; d < rank; ++d) combinations *= 3;
+            for (std::int64_t c = 0; c < combinations; ++c) {
+                std::vector<std::int64_t> sizes(static_cast<std::size_t>(rank));
+                for (std::int64_t d = 0, rest = c; d < rank; ++d, rest /= 3) sizes[static_cast<std::size_t>(d)] = 1 + rest % 3;
+                std::int64_t count = 1;
+                for (const auto v : sizes) count *= v;
+                const auto dense = base.narrow(0, 0, count).view(sizes);
+                std::vector<std::int64_t> order(static_cast<std::size_t>(rank));
+                std::iota(order.begin(), order.end(), 0);
+                do {
+                    const auto t = dense.permute(order);
+                    check(t);
+                    for (std::int64_t d = 0; d < rank; ++d) {
+                        if (t.size(d) > 1) check(t.narrow(d, 0, t.size(d) - 1));
+                        if (t.size(d) > 1) check(t.narrow(d, 1, 1));
+                        if (t.size(d) == 1) {
+                            auto wide = t.sizes().vec();
+                            wide[static_cast<std::size_t>(d)] = 3;
+                            check(t.expand(wide));
+                        }
+                    }
+                } while (std::next_permutation(order.begin(), order.end()));
+            }
+        }
+        // Arbitrary strides, sizes 0 to 3.
+        const std::int64_t strides_tried[] = {0, 1, 2, 3, 4, 6, 8, 9, 12, 18, 24, 27, 36, 54, 81, 108, 162, 243};
+        for (int trial = 0; trial < 400000; ++trial) {
+            const auto rank = pick(1, 5);
+            std::vector<std::int64_t> sizes, strides;
+            for (std::int64_t d = 0; d < rank; ++d) {
+                sizes.push_back(pick(0, 9) == 0 ? 0 : pick(1, 3));
+                strides.push_back(strides_tried[pick(0, static_cast<std::int64_t>(std::size(strides_tried)) - 1)]);
+            }
+            check(base.as_strided(sizes, strides));
+        }
+        std::printf("layout facts: %zu layouts against LibTorch's flags, %zu differ\n", tried, wrong);
+    }
+    struct Traced { std::shared_ptr<plan::PlanVariant> variant; std::vector<foxburrow::StageResourcePlan> plans;
+                    std::size_t nonzero = 0; std::size_t query_guards = 0; };
+    const auto trace_at = [](std::int64_t height, std::int64_t width) {
+        Traced out;
+        plan::PlanTrace trace("crop", 64, false);
+        const auto h = trace.declare({"height", 2, 4096}, height);
+        const auto w = trace.declare({"width", 2, 4096}, width);
+        foxburrow::StageResourcePlan plan;
+        std::vector<plan::PlanDraft> drafts{fb::draft_of(plan)};
+        {
+            foxburrow::MetaAllocationTraceScope scope(64, true);
+            const auto canvas = fb::empty({1, 3, plan::ceildiv(h, Dim(8)) * 8, plan::ceildiv(w, Dim(8)) * 8},
+                                          kF.dtype(at::kHalf));
+            const auto crop = fb::narrow(fb::narrow(canvas, 2, 0, h), 3, 0, w);
+            auto result = crop.contiguous().to(at::kFloat);   // (the raw calls: what S9 has to see through)
+            const auto before = trace.guards().size();
+            (void)fb::is_contiguous(fb::narrow(canvas, 3, 0, w));
+            out.query_guards = trace.guards().size() - before;
+            fb::finish_trace(drafts.front(), scope, {result});
+        }
+        trace.finish();
+        if (!trace.failure().empty()) throw std::runtime_error("the crop's trace failed: " + trace.failure());
+        out.nonzero = trace.skipped_nonzero();
+        for (const auto& a : trace.allocations()) out.nonzero += a.asked > 0 ? 1 : 0;
+        out.plans.push_back(drafts.front().plan);
+        out.variant = plan::PlanVariant::compile(trace, std::move(drafts));
+        return out;
+    };
+    try {
+        struct Ask { std::int64_t traced_h, traced_w, h, w; bool serves; };
+        for (const auto& ask : {Ask{16, 24, 32, 48, true}, Ask{16, 24, 18, 24, false}, Ask{16, 24, 16, 28, false},
+                                Ask{18, 28, 20, 36, true}, Ask{18, 28, 16, 24, false}, Ask{18, 24, 16, 24, false}}) {
+            const auto compiled = trace_at(ask.traced_h, ask.traced_w);
+            const std::int64_t bindings[2] = {ask.h, ask.w};
+            const auto result = compiled.variant->evaluate(bindings, -1);
+            const auto what = "layout facts: the crop traced at " + std::to_string(ask.traced_h) + "x" +
+                              std::to_string(ask.traced_w) + ", asked at " + std::to_string(ask.h) + "x" +
+                              std::to_string(ask.w);
+            if (!ask.serves) {
+                if (result.applies) fail(what + " was answered: no guard holds the crop's layout");
+                else if (!result.failed_guard) fail(what + " was refused, but not by a guard: " + result.reason);
+                else std::printf("%s: refused by %s\n", what.c_str(),
+                                 compiled.variant->guard_text(*result.failed_guard).c_str());
+                continue;
+            }
+            if (!result.applies) { fail(what + " refused: " + result.reason); continue; }
+            const auto fresh = trace_at(ask.h, ask.w);
+            const auto differs = plan::compare_plans(result.plans, fresh.plans, result.nonzero_allocations, fresh.nonzero,
+                                                     plan::PlanComparison{"replay", "trace", 0});
+            if (!differs.empty()) fail(what + ": " + differs);
+        }
+        // (a narrow along the last axis is strided whenever it is shorter than the canvas: a decision)
+        if (trace_at(18, 28).query_guards == 0) fail("layout facts: fb::is_contiguous on a strided view recorded no guard");
+    } catch (const std::exception& e) {
+        fail(std::string("layout facts: ") + e.what());
+    }
+}
+
 void check_matmul_reference(int trials) {
     int compared = 0;
     for (const auto& k : cases()) {
@@ -1320,6 +1449,7 @@ int main(int argc, char** argv) {
             check_safety();
             check_step_loops();
             check_chunk_loops();
+            check_layout_facts();
         }
     } catch (const std::exception& e) {
         fail(std::string("the check itself threw: ") + e.what());

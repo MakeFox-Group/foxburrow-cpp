@@ -680,13 +680,18 @@ at::Tensor group_norm_nhwc_backward(const at::Tensor& input, const at::Tensor& w
     TORCH_CHECK(dims.length <= UINT_MAX && n * groups * dims.tiles <= INT_MAX && n * groups <= INT_MAX &&
         ceildiv(fb::numel(input), kThreads) <= INT_MAX,
         "NHWC group norm backward geometry exceeds kernel index range");
+    for (const auto& parameter : {weight, bias})
+        TORCH_CHECK(!parameter.defined() || (parameter.device() == input.device() &&
+            parameter.scalar_type() == input.scalar_type() && fb::weight_numel(parameter) == c &&
+            parameter.is_contiguous()), "invalid NHWC group norm backward affine parameter");
+    // (the statistics against this input, a plan's trace included: a formula's guard there)
+    TORCH_CHECK(fb::numel(statistics) == n * groups * 2 && statistics.scalar_type() == at::kFloat,
+        "NHWC group norm backward: statistics do not belong to this input");
     auto partial = fb::empty({dims.n, groups, dims.tiles, 2}, input.options().dtype(at::kFloat));
     auto sums = fb::empty({dims.n, groups, 2}, input.options().dtype(at::kFloat));
     auto output = at::empty_like(input, input.options(), at::MemoryFormat::ChannelsLast);
     if (input.is_meta()) return output;
-    const auto rows = n.value() * groups, tiles = dims.tiles.value();   // (a real input: constants, no guard)
-    TORCH_CHECK(statistics.numel() == rows * 2 && statistics.scalar_type() == at::kFloat,
-        "NHWC group norm backward: statistics do not belong to this input");
+    const auto tiles = dims.tiles.value();   // (a real input: a constant, no guard)
     c10::cuda::CUDAGuard guard(input.device());
     const bool narrow = fb::launch_numel(input) <= INT_MAX;
     if (input.scalar_type() == at::kHalf) {

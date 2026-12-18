@@ -35,9 +35,11 @@
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/plan_expr.hpp"
 #include "foxburrow/plan_operator.hpp"
+#include "foxburrow/plan_store.hpp"
 #include "foxburrow/plan_template.hpp"
 #include "foxburrow/plan_trace.hpp"
 #include "foxburrow/sampler.hpp"
+#include "foxburrow/varint.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/record_function.h>
@@ -49,6 +51,7 @@
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -1140,6 +1143,101 @@ std::string sizes_text(c10::IntArrayRef s) {
     return out + "]";
 }
 
+// The store's form (to-do plan 2.3): a variant written and read back is the same variant. Its encoding
+// encodes again to the same bytes (every stored field), it reads the same symbols (the stage-input flag of a
+// site is stored: 2.5b), and it answers the same at `bindings`.
+void check_round_trip(const plan::PlanVariant& variant, std::span<const std::int64_t> bindings, const std::string& what) {
+    try {
+        const auto bytes = plan::store::encode_variant(variant);
+        const auto back = plan::store::decode_variant(bytes);
+        if (plan::store::encode_variant(*back) != bytes) fail("round trip: " + what + " encodes differently once read back");
+        for (const bool evaluated : {false, true})
+            if (back->read_symbols(evaluated) != variant.read_symbols(evaluated))
+                fail("round trip: " + what + " reads other symbols once read back");
+        const auto a = variant.evaluate(bindings, -1), b = back->evaluate(bindings, -1);
+        if (a.applies != b.applies) { fail("round trip: " + what + " applies differently once read back"); return; }
+        if (!a.applies) return;
+        const auto differs = plan::compare_plans(a.plans, b.plans, a.nonzero_allocations, b.nonzero_allocations,
+                                                 plan::PlanComparison{"compiled", "read back", 0});
+        if (!differs.empty()) fail("round trip: " + what + ": " + differs);
+    } catch (const std::exception& e) {
+        fail("round trip: " + what + ": " + e.what());
+    }
+}
+
+// The store's fields and frames: varints at their boundaries, and each kind of damage refused with its own
+// message; then a variant one of whose symbols is read only as a stage input's own storage (2.5b: the flag
+// that says so was not stored, so a variant read back counted the symbol as read).
+void check_store_form() {
+    using foxburrow::get_varint;
+    using foxburrow::get_zigzag;
+    for (const std::uint64_t v : {std::uint64_t{0}, std::uint64_t{127}, std::uint64_t{128}, std::uint64_t{1} << 63,
+                                  ~std::uint64_t{0}}) {
+        std::string bytes;
+        foxburrow::put_varint(bytes, v);
+        std::size_t at = 0;
+        if (get_varint(bytes, at) != v || at != bytes.size()) fail("store form: varint " + std::to_string(v));
+    }
+    for (const std::int64_t v : {std::int64_t{0}, std::int64_t{-1}, std::int64_t{63}, std::int64_t{-64}, std::int64_t{64},
+                                 std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max()}) {
+        std::string bytes;
+        foxburrow::put_zigzag(bytes, v);
+        std::size_t at = 0;
+        if (get_zigzag(bytes, at) != v || at != bytes.size()) fail("store form: zigzag " + std::to_string(v));
+    }
+    const auto refused = [](const char* what, const std::string& expected, const std::function<void()>& run) {
+        try {
+            run();
+            fail(std::string("store form: ") + what + " was accepted");
+        } catch (const std::exception& e) {
+            if (std::string(e.what()).find(expected) == std::string::npos)
+                fail(std::string("store form: ") + what + " refused as \"" + e.what() + "\", not \"" + expected + "\"");
+        }
+    };
+    refused("a truncated varint", "truncated varint", [] { std::size_t at = 0; (void)get_varint(std::string("\x80\x80", 2), at); });
+    refused("an 11-byte varint", "longer than 10 bytes", [] {
+        std::size_t at = 0;
+        (void)get_varint(std::string(9, '\x80') + std::string("\x81\x01", 2), at);
+    });
+    refused("a varint past 64 bits", "overflows 64 bits", [] {
+        std::size_t at = 0;
+        (void)get_varint(std::string(9, '\x80') + std::string("\x02", 1), at);
+    });
+    const std::string payload = "a payload of the plan store";
+    const auto framed = plan::store::frame("FBPV", payload);
+    if (plan::store::unframe("FBPV", framed) != payload) fail("store form: a frame does not read back");
+    refused("a flipped payload byte", "checksum", [&] { auto f = framed; f[24] ^= 1; (void)plan::store::unframe("FBPV", f); });
+    refused("another kind's magic", "not a FBPK file", [&] { (void)plan::store::unframe("FBPK", framed); });
+    refused("a cut file", "length", [&] { (void)plan::store::unframe("FBPV", framed.substr(0, framed.size() - 1)); });
+    refused("another format", "format", [&] { auto f = framed; f[4] ^= 1; (void)plan::store::unframe("FBPV", f); });
+    try {
+        plan::PlanTrace trace("input", 64, false);
+        const auto rows = trace.declare({"rows", 2, 4096}, 48);
+        const auto seen = trace.declare({"seen", 2, 4096}, 24);
+        foxburrow::StageResourcePlan plan;
+        std::vector<plan::PlanDraft> drafts{fb::draft_of(plan)};
+        {
+            foxburrow::MetaAllocationTraceScope scope(64, true);
+            // (`seen` sizes the input's own storage and nothing the trace does with it)
+            const auto input = fb::meta_input(at::empty({24, 4}, at::TensorOptions().dtype(at::kFloat)), {seen, plan::Dim(4)});
+            auto result = fb::empty({rows, 4}, kF) * 2.0;
+            (void)input;
+            fb::finish_trace(drafts.front(), scope, {result});
+        }
+        trace.finish();
+        if (!trace.failure().empty()) throw std::runtime_error("the trace failed: " + trace.failure());
+        const auto variant = plan::PlanVariant::compile(trace, std::move(drafts));
+        const auto read = variant->read_symbols(false);
+        if (read.size() != 2 || !read[0] || read[1])
+            fail("store form: the input case reads rows=" + std::to_string(read.size() > 0 && read[0]) + " seen=" +
+                 std::to_string(read.size() > 1 && read[1]) + ", expected rows read and seen unread");
+        const std::int64_t bindings[2] = {48, 24};
+        check_round_trip(*variant, bindings, "a variant with a stage input's storage");
+    } catch (const std::exception& e) {
+        fail(std::string("store form: the input case: ") + e.what());
+    }
+}
+
 // fb::matmul's Meta decomposition against LibTorch's matmul: at random bindings of every matmul case, the
 // output's sizes, strides and offset on Meta (the decomposition) equal LibTorch's on CPU tensors.
 // 5. Chunk loops (E20): an fb::plan_chunks loop runs few passes (H3's run 1 to 6), so a template made at one
@@ -1203,6 +1301,10 @@ void check_chunk_loops() {
                 if (!loop) { fail("chunk loops: " + c.name + " compiled no chunks loop"); continue; }
                 if (!loop->has_middle) { fail("chunk loops: " + c.name + " has no middle at " +
                                               std::to_string(traced_passes) + " passes"); continue; }
+                for (const std::int64_t passes : {std::int64_t{1}, traced_passes, std::int64_t{8}}) {
+                    const std::int64_t bindings[1] = {passes * kChunk - 3};
+                    check_round_trip(*compiled.variant, bindings, "chunk loop " + c.name + " at " + std::to_string(passes) + " passes");
+                }
                 std::string served;
                 for (std::int64_t passes = 1; passes <= 8; ++passes) {
                     for (const std::int64_t rows : {passes * kChunk - 3, passes * kChunk}) {
@@ -1344,6 +1446,7 @@ void check_layout_facts() {
                                 Ask{18, 28, 20, 36, true}, Ask{18, 28, 16, 24, false}, Ask{18, 24, 16, 24, false}}) {
             const auto compiled = trace_at(ask.traced_h, ask.traced_w);
             const std::int64_t bindings[2] = {ask.h, ask.w};
+            check_round_trip(*compiled.variant, bindings, "the crop at " + std::to_string(ask.h) + "x" + std::to_string(ask.w));
             const auto result = compiled.variant->evaluate(bindings, -1);
             const auto what = "layout facts: the crop traced at " + std::to_string(ask.traced_h) + "x" +
                               std::to_string(ask.traced_w) + ", asked at " + std::to_string(ask.h) + "x" +
@@ -1450,6 +1553,7 @@ int main(int argc, char** argv) {
             check_step_loops();
             check_chunk_loops();
             check_layout_facts();
+            check_store_form();
         }
     } catch (const std::exception& e) {
         fail(std::string("the check itself threw: ") + e.what());

@@ -4392,30 +4392,25 @@ correct key reuses every plan after its first build. Today every segment rebuild
 ---
 
 ## 8. Kept on disk
-- **Where:** `<cache dir>/plans/<build hash>/`. A running process holds an advisory lock (`flock`) on its
-  directory's lock file for its lifetime. At startup every other directory under `<cache dir>/plans/` whose
-  lock can be taken is removed, so a second process sharing the cache directory (a dev build beside the
-  service) never loses its files.
-- **The build hash** is ONE SHA-256 over the burrow binary, every file mapped into the process (from
-  /proc/self/maps: path, size, modification time, inode) and the CUDA runtime, cuDNN, cuBLASLt and driver
-  versions. It is computed once at startup and kept for the whole run.
-- **Files:** per key, `<key digest>.tpl` (its templates and their verification state) and
-  `<key digest>.exact` (its exact-tier plans that have been reused at least once).
-- **Format:** a header (magic `FBPL`, format version, payload length), the payload, and the payload's
-  SHA-256. The payload is length-prefixed fields in the canonical little-endian encoding `ContentDigest`
-  already uses:
-  - the key's text (compared on load: a digest collision is detected, not trusted);
-  - the symbols (name, bounds, modulus, residue);
-  - the expression nodes in dependency order;
-  - the bodies (events, repeat regions, operator uses);
-  - the alternatives' drafts; the guards; R3's state per template and per arm (entries passed, verified
-    values per symbol) and the memo generation.
-- **Writes** go to a temp file, then rename. A file that fails its length, checksum or version is ignored and
-  rewritten.
-- **Read** lazily, the first time a key is asked for. A loaded template keeps its verification state and gets
-  the periodic checks.
-- Prepared library operators are not stored: they hold live library objects and cost at most ~0.1 s per
-  model per process.
+REPLACED 12-18 (to-do plan `plan-missed-items-2026-12-18.md`, "DESIGN 2.3", §2-§8 there; the header comment of
+`include/foxburrow/plan_store.hpp` is the short form). In brief:
+- **Where:** `<[dirs] cache>/plans/<build id>/`, with `k/<sha256(key text)>.key` (a key's text, its
+  exact-only verdict, and per variant the name of its body and its R3 state; small, rewritten as verification
+  grows) and `v/<sha256(body)>.var` (a variant's body, written once, named by its contents). A process holds
+  a shared lock on its directory; another build's directory whose lock can be taken is removed at startup.
+- **The build id** is a SHA-256 over the ELF build ids of every ELF file mapped at startup (their paths
+  too), the CUDA runtime, driver API, cuDNN and cuBLASLt versions and the kernel driver's version line. No
+  file times or inodes.
+- **Format 8:** magic (`FBPK`, `FBPV`), format, payload length, payload (varints; zigzag for signed;
+  doubles 8 bytes), the payload's SHA-256. A file failing any check is logged with its consequence, removed,
+  and what it held is traced again.
+- **Budget:** `[caches] plan_disk_cache_gib` (on at 4 GiB when absent; -1 off; 0 no limit). Past it the least
+  recently used keys are removed, then every body no key names.
+- **Not stored:** anything per job (a traced plan carrying components, transfers or prepared models is
+  refused where it would enter the cache: `plans_of`), library operators (prepared again from the evaluated
+  geometry), and exact-tier plans (no compiled program to prepare operators from; the earlier text promised a
+  `.exact` file, which was never built and is withdrawn). A model with no symbol is a template and is stored.
+- **Read** lazily, the first time a key is asked for; a load is a use for the budget.
 
 ---
 

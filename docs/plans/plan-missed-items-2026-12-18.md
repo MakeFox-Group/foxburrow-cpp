@@ -713,6 +713,22 @@ Bot, embedding removal (2762d583), with Tier 5.4:
   `try_claim_stage`. Owed: the audit, one build, glucose restart, tests T1-T7 of DESIGN 1.1.
 - 1.2 (with 1.3 and 8.1): DESIGNED 12-18, rolled in below ("DESIGN 1.2 with 1.3 and 8.1: force budget per job, a withdrawn job charges nothing, the sdxl_load cancel line").
 - 2.3 (with 2.5's stored-variant defect): DESIGNED 12-18, rolled in below ("DESIGN 2.3 with 2.5's stored-variant defect: every plan kept on disk, the store's own defects").
+  - 2.3 / 2.5b WRITTEN 12-18 (engine 89c06207 shared helpers, c91fcff1 the store, plus the budget key and
+    the tests in tools/plan_rules_check.cpp: check_round_trip, check_store_form). Steps 1-10 done. Differences
+    from the design, each on purpose:
+    (1) `[caches] plan_disk_cache_gib` is ON at 4 GiB when the key is absent (the design had absent = off, as
+    its two siblings). The store is on with no cap today on every burrow; absent = off would have switched
+    it off on sucrose and maltose at the next rollout, whose INIs I may not edit, and "every plan kept on
+    disk" is the item. -1 still switches it off, and the startup line says which.
+    (2) The build id counts ELF files only (the binary and its libraries). The design hashed every mapped
+    regular file with no build id whole: a mapped model or locale file is no part of the build, and which
+    data files are mapped at that moment is chance, so the id would have changed between starts.
+    (3) A key file names its bodies by the 64-character hex digest, not 32 raw bytes (a few bytes a variant;
+    the name is then the file's name as written).
+    (4) The sweep gives each key file its share of the bodies it names and repeats until the store fits,
+    through the shared reap_oldest_used.
+    (5) A load holds gc.lock shared, so a sweep in this process cannot remove a key's bodies under a reader.
+    OWED: the audit, the build, T1-T8 (T3/T6 need no INI edit on glucose: the default is on).
 - 2.4: DESIGNED 12-18, rolled in below ("DESIGN 2.4: cold plan cost (alternatives in parallel, next stage planned ahead, coverage probes, plan queue classes)").
 - 3.1-3.4: DESIGNED 12-18, rolled in below ("DESIGN 3.1-3.4: readiness (one ready path, one advertised list, no waits, one availability function, test/prod isolation)").
 - 2.2 (with the 12-18 upscale discard): DESIGNED 12-18, rolled in below ("DESIGN 2.2: the template discards (a and b already fixed; c: layout facts rule S9, uniform RRDB tiling, R3 divisibility)").

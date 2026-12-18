@@ -31,7 +31,7 @@ inline std::uint64_t get_varint(std::string_view in, std::size_t& at) {
         if (at >= in.size()) throw std::runtime_error("truncated varint");
         const auto b = static_cast<unsigned char>(in[at++]);
         // (the tenth byte holds bit 63 alone)
-        if (byte == 9 && b > 1) throw std::runtime_error("varint overflows 64 bits");
+        if (byte == 9 && (b & 0x7f) > 1) throw std::runtime_error("varint overflows 64 bits");
         value |= static_cast<std::uint64_t>(b & 0x7f) << (7 * byte);
         if (!(b & 0x80)) return value;
     }

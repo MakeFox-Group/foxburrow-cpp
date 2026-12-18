@@ -205,6 +205,7 @@ public:
     ExprPool pool_;
     Program program_;
     std::vector<Guard> guards_;
+    std::vector<std::string> guard_where_;   // (parallel to guards_: guard_where)
     std::vector<PlanDraft> drafts_;
     std::vector<ExprId> divisions_;
     std::size_t traced_nonzero_ = 0;
@@ -234,6 +235,9 @@ public:
     const std::vector<std::int64_t>& loop_reach() const noexcept { return loop_reach_; }
     // A guard as text: "lhs rel rhs" (a failed evaluation's failed_guard).
     std::string guard_text(std::size_t guard) const;
+    // Where the guard was taken: "<module>+0x<offset>" of the asking code (addr2line -e <module> <offset>
+    // names the source line), empty when unknown. Diagnostics only; decides nothing.
+    const std::string& guard_where(std::size_t guard) const;
 };
 
 struct TemplateUnsupported : std::runtime_error {

@@ -101,10 +101,15 @@ struct OperatorUse {
     bool once = false;                       // made in a plan::OnceWorkScope (once a stage, not a forward)
 };
 
+// "<module file name>+0x<offset>" of a code address (addr2line -e <module> <offset> names its source line),
+// empty when unknown: diagnostics (PlanVariant::guard_where).
+std::string code_location(const void* site);
+
 struct GuardRecord {
     Guard guard;
     std::uint64_t site = 0;              // the code that asked, stable across runs (branch identity, §5.2a)
     std::uint32_t event = 0;             // its position in the event list
+    const void* address = nullptr;       // the asking code's return address (this process only: where())
 };
 
 struct RepeatRecord {

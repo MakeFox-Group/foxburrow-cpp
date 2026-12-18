@@ -1018,8 +1018,11 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             }
             if (!r.applies) {
                 // (the first two refusals, for the outcome line's reason)
-                if (i < 2) refusals += fmt::format("{}variant {}: {}", refusals.empty() ? "" : "; ", i + 1,
-                                                   r.reason.substr(0, 120));
+                // (a failed guard with the code that took it: plan_eval_bench --guards prints its text)
+                if (i < 2) refusals += fmt::format("{}variant {}: {}{}", refusals.empty() ? "" : "; ", i + 1,
+                                                   r.reason.substr(0, 120),
+                                                   r.failed_guard ? " at " + variants[i].variant->guard_where(*r.failed_guard)
+                                                                  : std::string());
                 continue;
             }
             const auto preparing = operator_preparation_ms() - prepared_before;

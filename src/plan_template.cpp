@@ -953,7 +953,10 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
                                                          v->pool_.to_string(g.guard.rhs));
             case Truth::Unknown: break;
         }
-        if (std::find(v->guards_.begin(), v->guards_.end(), g.guard) == v->guards_.end()) v->guards_.push_back(g.guard);
+        if (std::find(v->guards_.begin(), v->guards_.end(), g.guard) == v->guards_.end()) {
+            v->guards_.push_back(g.guard);
+            v->guard_where_.push_back(code_location(g.address));
+        }
     }
     Compiler compiler(trace, *v);
     compiler.run();
@@ -1105,6 +1108,11 @@ void PlanVariant::index() {
         }
     };
     place(0, 0);
+}
+
+const std::string& PlanVariant::guard_where(std::size_t guard) const {
+    static const std::string unknown;
+    return guard < guard_where_.size() ? guard_where_[guard] : unknown;
 }
 
 std::string PlanVariant::guard_text(std::size_t guard) const {

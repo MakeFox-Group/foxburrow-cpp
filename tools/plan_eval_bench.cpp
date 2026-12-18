@@ -149,7 +149,7 @@ int main(int argc, char** argv) {
                 const auto& v = *state.variants[vi].variant;
                 std::printf("  variant %zu: %zu guards\n", vi + 1, v.guards().size());
                 for (std::size_t g = 0; g < v.guards().size(); ++g)
-                    std::printf("    guard %zu: %s\n", g, v.guard_text(g).c_str());
+                    std::printf("    guard %zu: %s  [%s]\n", g, v.guard_text(g).c_str(), v.guard_where(g).c_str());
                 const auto& verified = state.variants[vi].verified;
                 for (std::size_t sy = 0; sy < verified.size(); ++sy) {
                     std::string values;

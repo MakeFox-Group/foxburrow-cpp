@@ -31,7 +31,7 @@ namespace foxburrow::plan::store {
 namespace {
 
 // (4: once-a-stage work, design B17; 6: count classes 4-8, one a settle period that may skip, 16-bit seen sets)
-constexpr std::uint32_t kFormat = 6;
+constexpr std::uint32_t kFormat = 7;   // (7: each guard's code location)
 
 // ---- canonical little-endian fields ----------------------------------------------------------------------------
 
@@ -338,6 +338,7 @@ std::string encode_variant(const PlanVariant& v) {
     w.list(p.trace_use_site, [&](std::uint32_t s) { w.u64(s); });
     w.list(p.sims, [&](const TraceBody& b) { w.u64(b.serial); w.u64(b.alignment); w.u64(b.capture); });
     w.list(v.guards(), [&](const Guard& g) { w.u64(g.lhs); w.u64(g.rhs); w.u64(static_cast<std::uint64_t>(g.rel)); });
+    w.list(v.guards(), [&](const Guard& g) { w.str(v.guard_where(static_cast<std::size_t>(&g - v.guards().data()))); });
     w.list(v.drafts(), [&](const PlanDraft& d) {
         write_plan(w, d.plan);
         w.list(d.fields, [&](const std::pair<PlanField, ExprId>& f) { w.u64(static_cast<std::uint64_t>(f.first)); w.u64(f.second); });
@@ -434,6 +435,8 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
         g.rel = static_cast<Relation>(rel);
         v->guards_.push_back(g);
     });
+    r.list([&] { v->guard_where_.push_back(r.str()); });
+    if (v->guard_where_.size() != v->guards_.size()) throw std::runtime_error("plan store: guard locations");
     r.list([&] {
         PlanDraft d;
         d.plan = read_plan(r);

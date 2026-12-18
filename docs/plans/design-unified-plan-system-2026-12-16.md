@@ -2191,7 +2191,7 @@ held-out shapes. Correctness never rests on that: every template answer at an un
 full and compared (R3, R4; proven by plan_rules_check safety (d), item 13), so a poor prediction costs a trace,
 never a wrong plan. What those items measure is therefore the verification cost and the discard rate, and the
 daemon counts exactly that per op on real traffic (GET /plan: `full_traces` and `discards` by kind, answered
-p50/p99/max: items 2 and 10). The record: tools/testset/plan_paths/plan_snapshot.sh (in tmux `plansnap`) appends
+p50/p99/max: items 2 and 10). The record: tools/testset/plan_paths/plan_snapshot.sh (a background task; never a tmux session, owner 12-17) appends
 glucose's /plan every 10 minutes to logs/plan_snapshots/10.0.2.50.jsonl. Each item closes when that record (glucose
 now, the fleet after the owner's rollout) shows its op's discards at zero and its full traces settling as R3's
 coverage fills; a discard is a defect fixed at once (as E1's addmm_ was). Offline captures (plan_trace_dir needs a

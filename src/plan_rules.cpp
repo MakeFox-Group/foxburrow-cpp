@@ -376,6 +376,19 @@ std::optional<Shape> view_strides(RuleCall& call, const Shape& old_sizes, const 
                                   const Shape& new_sizes) {
     Shape new_strides(new_sizes.size(), Dim(1));
     if (old_sizes.empty()) return Shape(new_sizes.size(), Dim(1));
+    // An empty tensor always views (TensorUtils.cpp:337-359 at cf30153c): its own strides when the shape is
+    // unchanged, otherwise the strides a resize would give, each later size taken as at least 1.
+    if (call.decide(product(old_sizes), Relation::EQ, Dim(0))) {
+        bool same = old_sizes.size() == new_sizes.size();
+        for (std::size_t k = 0; same && k < old_sizes.size(); ++k)
+            same = call.decide(old_sizes[k], Relation::EQ, new_sizes[k]);
+        if (same) return old_strides;
+        for (auto view_d = static_cast<std::int64_t>(new_sizes.size()) - 2; view_d >= 0; --view_d) {
+            const auto d = static_cast<std::size_t>(view_d);
+            new_strides[d] = max(new_sizes[d + 1], Dim(1)) * new_strides[d + 1];
+        }
+        return new_strides;
+    }
     auto view_d = static_cast<std::int64_t>(new_sizes.size()) - 1;
     Dim chunk_base_stride = old_strides.back();
     Dim tensor_numel(1), view_numel(1);

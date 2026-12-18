@@ -232,6 +232,10 @@ std::vector<Case> cases() {
     c.push_back({"view", abc, [](D d) -> T { return {fb::view(in({d[0], d[1], d[2]}), {d[0] * d[1], d[2]})}; }});
     c.push_back({"reshape_t", abc, [](D d) -> T {
         return {fb::reshape(in({d[0], d[1], d[2]}).transpose(0, 1), {d[1], d[0] * d[2]})}; }});
+    c.push_back({"reshape_empty", abc, [](D d) -> T {     // (an empty tensor views: resize strides)
+        return {fb::reshape(in({d[0], 0, d[1]}).transpose(0, 2), {d[1] * d[0], 0, 1})}; }});
+    c.push_back({"reshape_empty_same", abc, [](D d) -> T {   // (an empty tensor's unchanged shape: its strides)
+        return {fb::reshape(in({d[0], 0, d[1]}).transpose(0, 2), {d[1], 0, d[0]})}; }});
     c.push_back({"expand", abc, [](D d) -> T { return {fb::expand(in({d[0], 1, d[2]}), {d[0], d[1], d[2]})}; }});
     c.push_back({"unflatten", abc, [](D d) -> T { return {fb::unflatten(in({d[0] * d[1], d[2]}), 0, {d[0], d[1]})}; }});
     c.push_back({"repeat", abc, [](D d) -> T { return {fb::repeat(in({d[0], d[2]}), {d[1], 2})}; }});

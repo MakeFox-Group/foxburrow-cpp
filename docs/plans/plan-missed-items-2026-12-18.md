@@ -150,7 +150,8 @@ most of those internal things, so we don't need to get picky about them."
     stage. SETTLED (owner 2026-12-18: "It should be 12 total seconds"): the budget is per JOB. A job's
     waiting time is the sum of the time its stages spent ready and unplaced, never the time a stage spent
     running (which keeps the 12-15 fix: an LTX decode charged its DiT's 57 s run as waiting). A stage is
-    forced when its job's total waiting reaches the budget (premium 12 s, free 180 s). Research pass (web
+    forced when its job's total waiting reaches the budget the bot sends (premium 120 s, free 180 s: see the
+    12-18 correction at the head of DESIGN 1.2). Research pass (web
     and code: how the escalation reads the wait, fused cohorts, requeues) before the code is written.
 - **Cold plan cost (list C.14): HIGHER on the list (owner: "if there's a better way, it MUST do it the best
   way").** A stage's verification traces of its independent alternatives run together on the plan pool's
@@ -617,31 +618,20 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 Each is answered with a recommendation where there is one; none holds any work that does not depend on it.
 
 1. Force budget (design 1.2): does time in the bot's own queue, before any burrow has the job, count toward
-   the 12 s / 180 s? Recommended: yes.
-2. Force budget: the bot's built-in premium default is 120 s and overrides the burrow's 12 s; the design sets
-   the default to 12 s / 180 s. READ 12-18: prod's `settings` table has NO row for `UrgencyPremiumBudgetMs` or
-   `UrgencyFreeBudgetMs` (nor has test), so prod's bot sends its built-in 120 s for premium wherever it
-   sends a budget; the 12.5-25 s forces in glucose's log are then not from a 12 s row and are to be
-   explained when 1.2 is built. ORIGIN of the two figures (traced 12-18): 120 s is the engine's compiled
-   default since 8177e9d3 (06-25, "no premium > 2 min"), copied into the bot's FoxSettings by f98e9bed
-   (07-18) when the SLA moved to the bot; 12 s is `urgency_premium_budget_ms = 12000` in glucose's own
-   conf/foxburrow.ini (not in git) and the owner's 12-18 statement "It should be 12 total seconds". A job
-   the bot claims carries the bot's 120 s (http_server.cpp:2476), so the ini's 12 s reaches only jobs sent
-   with no budget (the testset's). Question: is premium's budget 12 s (the burrow's figure, the owner's stated
-   one) on prod from the moment the bot default changes?
-3. Plan store (design 2.3): the value of `[caches] plan_disk_cache_gib` per burrow. Recommended: 4 on every
+   the budget (120 s premium, 180 s free)? Recommended: yes.
+2. Plan store (design 2.3): the value of `[caches] plan_disk_cache_gib` per burrow. Recommended: 4 on every
    burrow.
-4. Plan store: maltose's plan store moved out of the hourly-snapshotted dataset (a sysadmin change, the
+3. Plan store: maltose's plan store moved out of the hourly-snapshotted dataset (a sysadmin change, the
    owner's or the sysadmin agent's to make). Recommended: yes.
-5. Bot LoRA finding B2: when Prompt Assist's rewrite leaves out a LoRA that a chosen style carries, is it put
+4. Bot LoRA finding B2: when Prompt Assist's rewrite leaves out a LoRA that a chosen style carries, is it put
    back?
-6. The eleven Prompt Assist decisions of 12-09 never shown to the owner (item 7.8), each checked against the
+5. The eleven Prompt Assist decisions of 12-09 never shown to the owner (item 7.8), each checked against the
    code first.
-7. The plan build's behaviour-change list (item 0.2 / C.21): to be read by the owner, not a question unless
+6. The plan build's behaviour-change list (item 0.2 / C.21): to be read by the owner, not a question unless
    one of them is unwanted.
-8. Telegram command menu: the full list is restored on the test bot (bot 1a723056, 36 commands in a private
+7. Telegram command menu: the full list is restored on the test bot (bot 1a723056, 36 commands in a private
    chat, 34 in a group, the eight tap commands first). Keep it, or the short menu?
-9. Encode reservation (design 1.1): no decision; one behaviour to know: when a card's single NVENC session is
+8. Encode reservation (design 1.1): no decision; one behaviour to know: when a card's single NVENC session is
    still busy with the previous video's encode, the next video does not overlap and keeps its card.
 (Further questions are added here as each remaining design comes in.)
 
@@ -656,8 +646,7 @@ Each is answered with a recommendation where there is one; none holds any work t
   12-14 22:13 pull. WRITTEN 1a723056: every top-level command that is not hidden or admin-only and has a
   description (36 in a private chat, 34 in a group; the audit listed them), the eight first. On the test bot; Arden reading the menu; prod at the owner's update.
 - Owner decisions the force-budget design leaves (see its section): (1) does the bot's own queue time count
-  toward the 12 s (recommended: yes); (2) the bot's built-in premium budget default is 120 s, not 12 s, and
-  overrides the burrow's: prod's settings row to be read at step 0.
+  toward the budget (recommended: yes). (Its second, the budget figure, is settled: see DESIGN 1.2's head.)
 
 # DESIGNS (each written by a design agent 12-18 and rolled in here; the agent's own file is deleted)
 
@@ -1331,6 +1320,21 @@ the previous video's encode), it does not overlap and keeps its card until its e
 
 ## DESIGN 1.2 with 1.3 and 8.1: force budget per job, a withdrawn job charges nothing, the sdxl_load cancel line
 
+**CORRECTION, OWNER 12-18 (binds over every "12 s" / "12000" below):** the budget figures are NOT changed by
+this item. Premium 120 s and free 180 s, the bot's FoxSettings defaults (f98e9bed, 07-18; the engine's own
+compiled premium default since 8177e9d3, 06-25), are correct as written and stay. The "12 s" in this design
+came from `urgency_premium_budget_ms = 12000` in glucose's conf/foxburrow.ini, a stage-level tuning value
+that reaches only jobs sent with no budget (the bot sends its own with every claim); I quoted it to the
+owner as the premium budget, and the "12 total seconds" answer was to that misquote. So: the step that sets
+the bot defaults to 12000 is STRUCK; step 0 (read prod's row) is done (no row on prod or test: the defaults
+apply); tests T3 and T7 use the budget the test bot sends, or a test-DB row set low for the test only and
+removed after; every "12 s" in the risks reads "the budget". What this item still does: the wait clock is
+per JOB (total waiting, never running), one function sets tier, budget and queued_ms_ago on every claim
+kind, and 1.3 and 8.1 as designed. Still to explain when it is built: glucose's log shows stages marked
+urgent after about 12.5 s of waiting (`ltx_text_encode urgent (waited 12522ms)`); whether those were jobs
+with no budget (the testsets) is to be read from the log before the code is written.
+
+
 ### Design: the force budget counted per job, waiting time only (plan items 1.2, 1.3, 8.1), 2026-12-18
 
 This design includes searching every bit of code for duplication and correcting it.
@@ -1446,7 +1450,8 @@ STATUS: DESIGN COMPLETE, NOTHING BUILT. Items: 1.2 (list D.33b), 1.3 (list H), 8
   time spent running. That keeps the 12-15 fix and closes the gap, so '12 seconds' means what a premium user
   would expect it to mean." Recorded in the plan (`plan-missed-items-2026-12-18.md:148-155`): "A job's waiting
   time is the sum of the time its stages spent ready and unplaced, never the time a stage spent running ...
-  A stage is forced when its job's total waiting reaches the budget (premium 12 s, free 180 s). Research pass
+  A stage is forced when its job's total waiting reaches the budget the bot sends (premium 120 s, free 180 s: see the
+    12-18 correction at the head of DESIGN 1.2). Research pass
   (web and code: how the escalation reads the wait, fused cohorts, requeues)".
 - 12-16: "it shouldn't count UNTIL it actually GETS TO that stage" (`scheduler.hpp:211`): the 12-15 incident
   (an LTX decode charged its DiT's 57 s run as waiting) must not come back.

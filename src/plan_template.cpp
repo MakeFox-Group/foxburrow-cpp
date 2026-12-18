@@ -266,7 +266,7 @@ public:
         // among its last 4 made what is freed after the loop (a step loop's result) is decided again with that
         // pass in its tail -- a tail pass is fixed from the end, so the free names it at any count -- and every
         // free bounded again. Each round grows some position's need (each at most 4) or is the last, so this
-        // ends within 4 rounds a loop position (nested loops: more than 4 in all). A need is never lowered, and
+        // ends within 4 rounds for each loop position (nested loops: more than 4 in all). A need is never lowered, and
         // one instance's need holds for every loop at its position (a need that cannot be met falls back to the
         // least tail and pins, as before the escape tail).
         for (;;) {
@@ -1869,17 +1869,19 @@ private:
 };
 
 // R3's class of a loop's count (Signature::count_class): 0 (no pass), 1, 2, 3 (each its own), 4 (four or more)
-// for a loop without a middle; with one, by the replay paths its middle allows (settle_window): 4, too short to
-// settle at any period (every middle pass replayed); 5, long enough for some periods to skip and not all; 6,
-// long enough for every period up to kSettlePeriods to skip a whole period. Each path verified by a full trace
-// before it is trusted (whether a loop settles is the data's: a class says what may happen, not what does).
+// for a loop without a middle; with one, 4 plus how many settle periods may skip a whole period at its middle's
+// length (period P may once the middle holds settle_window(reach, P) + P passes): 4, none (every middle pass
+// replayed), up to 4 + kSettlePeriods = 8, every period. Each replay path verified by a full trace before it is
+// trusted (whether a loop settles, and at which period, is the data's: a class says what may happen).
 std::int64_t count_class(std::int64_t n, const ProgramLoop& loop, std::int64_t reach) {
     if (n <= 0) return 0;
     if (n < 4) return n;
     if (!loop.has_middle) return 4;
     const auto middle = n - static_cast<std::int64_t>(loop.head) - static_cast<std::int64_t>(loop.tail);
-    if (middle <= settle_window(reach, 1)) return 4;
-    return middle < settle_window(reach, kSettlePeriods) + kSettlePeriods ? 5 : 6;
+    std::int64_t periods = 0;
+    for (std::int64_t period = 1; period <= kSettlePeriods; ++period)
+        periods += middle >= settle_window(reach, period) + period ? 1 : 0;
+    return 4 + periods;
 }
 
 }  // namespace

@@ -30,7 +30,8 @@ namespace foxburrow::plan::store {
 
 namespace {
 
-constexpr std::uint32_t kFormat = 5;   // (4: once-a-stage work, design B17; 5: count classes 4-6 by replay path, e8e3a4bb)
+// (4: once-a-stage work, design B17; 6: count classes 4-8, one a settle period that may skip, 16-bit seen sets)
+constexpr std::uint32_t kFormat = 6;
 
 // ---- canonical little-endian fields ----------------------------------------------------------------------------
 
@@ -254,7 +255,7 @@ void write_now(const std::string& key, const StoredKey& state) {
     for (const auto* v : kept) {
         w.str(encoded(v->variant));
         w.list(v->division_seen, [&](std::uint8_t b) { w.u64(b); });
-        w.list(v->class_seen, [&](std::uint8_t b) { w.u64(b); });
+        w.list(v->class_seen, [&](std::uint16_t b) { w.u64(b); });
         w.u64(v->verified.size());
         for (const auto& s : v->verified) {
             w.u64(s.size());
@@ -604,7 +605,7 @@ std::pair<std::string, StoredKey> read_file(const std::filesystem::path& path) {
         StoredVariant v;
         v.variant = decode_variant(r.str());
         r.list([&] { v.division_seen.push_back(static_cast<std::uint8_t>(r.u64())); });
-        r.list([&] { v.class_seen.push_back(static_cast<std::uint8_t>(r.u64())); });
+        r.list([&] { v.class_seen.push_back(static_cast<std::uint16_t>(r.u64())); });
         r.list([&] {
             std::set<std::int64_t> s;
             r.list([&] { s.insert(r.i64()); });

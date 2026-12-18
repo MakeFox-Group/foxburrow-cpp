@@ -243,8 +243,8 @@ struct TemplateUnsupported : std::runtime_error {
 // R3's signature of one evaluation: the entries the job exhibits (§4).
 struct Signature {
     std::vector<std::uint8_t> division_zero;   // per division node: 1 when the dividend is a multiple
-    // per loop: 1, 2, 3, 4 (four or more; with a middle, too short to settle), 5 (some settle periods may skip),
-    // 6 (every period may skip): plan_template.cpp count_class
+    // per loop: 1, 2, 3, 4 (four or more; with a middle, 4 plus the settle periods that may skip, up to 8):
+    // plan_template.cpp count_class
     std::vector<std::uint8_t> count_class;
 };
 

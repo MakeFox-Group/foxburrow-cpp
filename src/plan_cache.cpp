@@ -360,7 +360,7 @@ std::int64_t legal_values(const SymbolInfo& s) {
 struct VariantState {
     std::shared_ptr<const PlanVariant> variant;
     std::vector<std::uint8_t> division_seen;   // bit 0: a multiple seen; bit 1: a non-multiple seen
-    std::vector<std::uint8_t> class_seen;      // bit c: count class c seen
+    std::vector<std::uint16_t> class_seen;     // bit c: count class c seen (classes 0-8)
     std::vector<std::set<std::int64_t>> verified;
 };
 
@@ -403,7 +403,8 @@ void r3_pass(VariantState& s, const Signature& sig, std::span<const std::int64_t
     s.class_seen.resize(sig.count_class.size(), 0);
     s.verified.resize(bindings.size());
     for (std::size_t d = 0; d < sig.division_zero.size(); ++d) s.division_seen[d] |= sig.division_zero[d] ? 1 : 2;
-    for (std::size_t l = 0; l < sig.count_class.size(); ++l) s.class_seen[l] |= static_cast<std::uint8_t>(1u << sig.count_class[l]);
+    for (std::size_t l = 0; l < sig.count_class.size(); ++l)
+        s.class_seen[l] |= static_cast<std::uint16_t>(1u << sig.count_class[l]);
     for (std::size_t k = 0; k < bindings.size(); ++k) s.verified[k].insert(bindings[k]);
 }
 
@@ -803,11 +804,14 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     //  any verification trace)
     double evaluation_ms = -1;
     std::size_t evaluated_variant = 0, evaluated_of = 0;   // (the answering variant, of those tried in order)
+    // (why a full trace ran: its kind, with R3's missing entry or the variants' refusals; on the outcome line)
+    std::string trace_reason;
     const auto log = [&](std::string_view outcome) {
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-        const auto evaluated = evaluation_ms >= 0 ? fmt::format(" eval_ms={:.3f} variant={}/{}", evaluation_ms,
-                                                                evaluated_variant + 1, evaluated_of)
-                                                  : std::string();
+        auto evaluated = evaluation_ms >= 0 ? fmt::format(" eval_ms={:.3f} variant={}/{}", evaluation_ms,
+                                                          evaluated_variant + 1, evaluated_of)
+                                            : std::string();
+        if (!trace_reason.empty()) evaluated += fmt::format(" reason=\"{}\"", trace_reason);
         // (a sweep's answers, never remembered, are its caller's to summarise: the tagger seat's thousands)
         // (a template evaluation over the 2 ms bar is said, whatever the stage's whole time)
         if ((outcome == "memo" || outcome == "template" || outcome == "exact-memo" || outcome == "book" ||
@@ -857,6 +861,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
         if (cache.unshared(memo_key)) {
             cache.count_trace(request, "exact: an unshared key");
+            trace_reason = "exact: an unshared key";
             auto own = exact_trace(request);
             log("exact-unshared");
             return finished(request, std::move(own), AnswerKind{.unshared = true});
@@ -874,6 +879,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             }
             const auto started = std::chrono::steady_clock::now();
             cache.count_trace(request, "exact: a new binding");
+            trace_reason = "exact: a new binding";
             auto built = exact_trace(request);
             Memo memo{0, built, 0, true};
             if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(1)) memo.next_check = kCheckInterval;
@@ -906,6 +912,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             std::optional<std::vector<StageResourcePlan>> fresh;
             try {
                 cache.count_trace(request, "exact: periodic check");
+                trace_reason = "exact: periodic check";
                 fresh = exact_trace(request);
             } catch (const std::exception& e) {
                 // (the check is not the caller's business: its failure keeps the remembered plan)
@@ -986,6 +993,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         return finished(request, std::move(*answer), AnswerKind{generation, answer_traced});
     }
     std::size_t variants_seen = 0;
+    std::string refusals;   // (the variants' first two refusals: the outcome line's reason)
     if (!answer) {
         std::vector<VariantState> variants;
         {
@@ -1007,7 +1015,12 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                              request.key.op(), request.key.cuda_index(), request.detail, i, e.what());
                 continue;
             }
-            if (!r.applies) continue;
+            if (!r.applies) {
+                // (the first two refusals, for the outcome line's reason)
+                if (i < 2) refusals += fmt::format("{}variant {}: {}", refusals.empty() ? "" : "; ", i + 1,
+                                                   r.reason.substr(0, 120));
+                continue;
+            }
             const auto preparing = operator_preparation_ms() - prepared_before;
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - evaluating)
                                 .count() - preparing;
@@ -1075,6 +1088,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 : verify_reason.starts_with("symbol ") ? std::string("R3: a symbol's values")
                 : !verify_reason.empty() ? verify_reason.substr(0, std::min(verify_reason.find(':'), std::size_t{48}))
                 : std::string("periodic check");
+        trace_reason = !verify_reason.empty() ? trace_kind + ": " + verify_reason
+                     : !answer && !refusals.empty() ? trace_kind + ": " + refusals
+                     : trace_kind;
         std::shared_ptr<const Traced> traced_ptr;
         try {
             traced_ptr = std::make_shared<const Traced>(

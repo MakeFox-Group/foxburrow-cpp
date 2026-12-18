@@ -448,8 +448,7 @@ std::int64_t sampler_steps(const torch::Tensor& sigmas) { return fb::raw_size(si
 // reach) and stores them once, and a template's replay runs middle passes until the pool settles (three
 // periods of a cycle up to 4 passes long: plan_template.cpp kSettlePeriods) and counts the rest, so evaluating
 // a 30-step job's plan costs about what a 10-step one's does. Outside a trace it is a plain loop. (The same in
-// flow_match_sampler.cpp, LTX's, H3's and the
-// fused SDXL batch's.)
+// flow_match_sampler.cpp, LTX's, H3's and the fused SDXL batch's.)
 
 // Deterministic Euler — faithful port of k-diffusion's `sample_euler`
 // (k_diffusion/sampling.py:117-135), Algorithm 2 of Karras et al. (2022).
@@ -609,6 +608,7 @@ torch::Tensor sample_er_sde_rf(
     torch::Tensor old_denoised, old_denoised_d;
     // (the step loop: a plan repeat, see "Step loops" above)
     fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
+        // (progress + cancel poll, like every other sampler)
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         auto denoised = denoise(x, s[i]);
         const int stage_used = std::min<int>(max_stage, static_cast<int>(i) + 1);
@@ -666,6 +666,7 @@ torch::Tensor sample_lcm_rf(
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     // (the step loop: a plan repeat, see "Step loops" above)
     fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
+        // (progress + cancel poll, like every other sampler)
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double s = sig_cpu[i].item<double>(), s_next = sig_cpu[i + 1].item<double>();
         x = denoise(x, s);

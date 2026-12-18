@@ -1224,7 +1224,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         sigmas = sigmas.slice(0, start_idx, total).contiguous();
         spdlog::info("img2img: sigma start_idx={}/{} → {} sigmas, {} denoise steps, "
                      "sigma_start={:.3f}",
-                     start_idx, total - 1, fb::raw_size(sigmas, 0), fb::raw_size(sigmas, 0) - 1,
+                     start_idx, total - 1, fb::raw_size(sigmas, 0), sampler_steps(sigmas),
                      sigmas[0].item<double>());
 
         // 7. Latent mask (Forge latmask): BICUBIC to the latent grid, clamped to
@@ -1439,7 +1439,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     // fires a job_event so WS subscribers get the update without
     // polling.
     int progress_step = 0;
-    int progress_total = static_cast<int>(fb::raw_size(sigmas, 0)) - 1;   // audit: non-const so the hires pass can reset it (was overshooting >100%)
+    // (non-const: the hires pass resets it, so progress never overshoots 100%)
+    int progress_total = static_cast<int>(sampler_steps(sigmas));
 
     // Active conditioning selection for the advanced (scheduling/AND) path.
     // Re-pointed for the hires pass. `active_sigmas` maps a sampler sigma to a
@@ -1772,7 +1773,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         const double sigma_start = sigmas_hr[0].item<double>();
         spdlog::info("hires-fix: sigma_start={:.3f} (idx {}/{}), {} sigmas → {} denoise steps",
                      sigma_start, start_idx, total - 1,
-                     fb::raw_size(sigmas_hr, 0), fb::raw_size(sigmas_hr, 0) - 1);
+                     fb::raw_size(sigmas_hr, 0), sampler_steps(sigmas_hr));
 
         // 2b) INPAINT + HIRES: rebuild the keep-mask and init_latent at the HIRES latent
         //     grid. Both were built ONCE at the base latent res and are captured by the
@@ -1905,7 +1906,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // pass's values, so progress_step overshot progress_total and the bar pinned >100% for the
         // whole hires refinement.
         progress_step  = 0;
-        progress_total = static_cast<int>(fb::raw_size(sigmas_hr, 0)) - 1;
+        progress_total = static_cast<int>(sampler_steps(sigmas_hr));
 
         // 6) Re-sample from the noised hires latent through the truncated schedule.
         //    Hires-fix uses the same sampler the user picked for the base pass.

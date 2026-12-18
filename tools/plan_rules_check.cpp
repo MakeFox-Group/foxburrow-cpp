@@ -47,8 +47,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
-#include <map>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <random>
@@ -712,13 +712,16 @@ void check_safety() {
 // 4. Step loops (Remaining work 9, Q-D; A4): every sampler's step loop is an fb::plan_repeat whose settled middle
 // passes the replay skips, so a template's evaluation costs the same at 80 steps as at 40. Each stage is traced on
 // Meta into a graph pool (as the UNet's forwards are) with the step count a symbol (PlanRepeatCount, as
-// sdxl_resource_plan binds it), compiled at 40 steps and evaluated at 40, 41 and 80; each answer must equal a fresh
-// trace at that count exactly (compare_plans, 0 bytes over), the 80-step replay must skip passes and cost at most
-// 1.1x the 40-step one. Beside the samplers (stand-in denoiser), loops built to settle into cycles (DECISION
-// PERIODIC SETTLE): a ping-pong (a free slot half again the result's size: the best fit alternates, period 2, as
-// SDXL DPM++ 2M's did on glucose, round 34), the same with an allocation kept by every pass (live rises each
-// pass: copies from the pass of each phase), a rotation through three slots (period 3), and a ping-pong nested
-// in an outer step loop; each must skip by cycles (replay_cycled).
+// sdxl_resource_plan binds it), compiled at 40 steps and evaluated at every count from the least its step loop
+// serves to 48, and at 80; each answer must equal a fresh trace at that count exactly (compare_plans, 0 bytes
+// over), the 80-step replay must skip passes and cost at most 1.1x the 40-step one. Beside the samplers (stand-in
+// denoiser), loops built to settle into cycles (DECISION PERIODIC SETTLE): a ping-pong (a free slot half again the
+// result's size: the best fit alternates, period 2, as SDXL DPM++ 2M's did on glucose, round 34), the same with
+// an allocation kept by every pass (live rises each pass: copies from the pass of each phase), a rotation through
+// three slots (period 3), and a ping-pong nested in an outer step loop; each must skip by cycles (replay_cycled).
+// And loops whose last passes' results are freed after them (DECISION ESCAPE TAIL): "escape 4" must be decided
+// again with a tail of 4 (its natural tail is 0) and serve every count; "escape 5" (an escaping pass past the
+// tail's reach) must keep its middle and stay pinned to its traced count, exact there.
 
 void check_step_loops() {
     using foxburrow::Sampler;
@@ -746,9 +749,10 @@ void check_step_loops() {
         return out;
     };
     // (a stage's step count, read the way the samplers read theirs: the loop takes the bound symbol)
-    // (`cycles`: must skip by cycles; `pinned`: must serve its traced count only)
+    // (`cycles`: must skip by cycles; `tail`: the step loop's tail it must be decided with, when set; `pinned`:
+    //  must keep a middle and serve its traced count only)
     struct StepStage { std::string name; std::function<at::Tensor(const at::Tensor&, std::int64_t)> run; bool cycles;
-                       bool pinned = false; };
+                       std::int64_t tail = -1; bool pinned = false; };
     std::vector<StepStage> stages;
     for (const auto sampler : {Sampler::EulerA, Sampler::Euler, Sampler::Heun, Sampler::DPMPP_2M,
                                Sampler::DPMPP_2M_SDE, Sampler::DPMPP_SDE, Sampler::DPMPP_2S_A, Sampler::UniPC,
@@ -822,7 +826,7 @@ void check_step_loops() {
             auto out = y * 2.0;
             ring.clear();
             return out;
-        }, false, keep > 4});
+        }, false, keep > 4 ? -1 : keep, keep > 4});
     for (const auto& st : stages) {
         try {
             const Stage traced40 = [&](const at::Tensor& x) { return st.run(x, 40); };
@@ -835,6 +839,15 @@ void check_step_loops() {
                          " tail " + std::to_string(loop.tail) + " reach " +
                          std::to_string(compiled.variant->loop_reach().at(l)) + "]";
             }
+            for (const auto& loop : compiled.variant->program().loops) {
+                if (loop.name != "sampler_steps") continue;
+                if (st.tail >= 0 && static_cast<std::int64_t>(loop.tail) != st.tail)
+                    fail("step loops: " + st.name + " decided with tail " + std::to_string(loop.tail) + ", not " +
+                         std::to_string(st.tail));
+                // (a middle, yet its traced count only: pinned by a free, not by a loop that never repeats)
+                if (st.pinned && (!loop.has_middle || loop.count_lo != 40 || loop.count_hi != 40))
+                    fail("step loops: " + st.name + " is not pinned with a middle");
+            }
             if (st.pinned) {
                 // (refused past its traced count, exact at it)
                 for (const std::int64_t count : {40, 41}) {
@@ -843,6 +856,10 @@ void check_step_loops() {
                     if (result.applies != (count == 40))
                         fail("step loops: " + st.name + (count == 40 ? " refused its traced count: " + result.reason
                                                                      : std::string(" served 41 steps; it must pin")));
+                    if (count != 40 || !result.applies) continue;
+                    const auto differs = plan::compare_plans(result.plans, compiled.plans, result.nonzero_allocations,
+                                                             compiled.nonzero, plan::PlanComparison{"replay", "trace", 0});
+                    if (!differs.empty()) fail("step loops: " + st.name + " at 40 steps: " + differs);
                 }
                 std::printf("step loops: %-16s pinned to its traced count%s\n", st.name.c_str(), loops.c_str());
                 continue;
@@ -870,14 +887,17 @@ void check_step_loops() {
                     fail("step loops: " + st.name + " at " + std::to_string(count) + " steps: " + differs);
                 answered.emplace(count, std::move(result));
             }
-            if (!answered.count(40) || !answered.count(80)) continue;   // (refusals failed above)
+            // (40 and 80 are always asked: least <= 40, 80 appended; a refusal of either failed above)
+            if (!answered.count(40) || !answered.count(80)) continue;
             const auto& at40 = answered.at(40);
             const auto& at80 = answered.at(80);
             std::printf("step loops: %-16s replay ops %6llu at 40, %6llu at 80, skipped %llu, by cycles %llu at 80; "
-                        "exact at %lld-48 and 80%s\n", st.name.c_str(), static_cast<unsigned long long>(at40.replay_ops),
+                        "exact at %lld-48 and 80%s\n", st.name.c_str(),
+                        static_cast<unsigned long long>(at40.replay_ops),
                         static_cast<unsigned long long>(at80.replay_ops),
                         static_cast<unsigned long long>(at80.replay_skipped),
-                        static_cast<unsigned long long>(at80.replay_cycled), static_cast<long long>(least), loops.c_str());
+                        static_cast<unsigned long long>(at80.replay_cycled), static_cast<long long>(least),
+                        loops.c_str());
             if (at80.replay_skipped == 0) fail("step loops: " + st.name + " skipped no pass at 80 steps");
             if (static_cast<double>(at80.replay_ops) > 1.1 * static_cast<double>(at40.replay_ops))
                 fail("step loops: " + st.name + "'s replay grows with the steps (" + std::to_string(at40.replay_ops) +

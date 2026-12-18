@@ -27,7 +27,7 @@ namespace foxburrow::plan::store {
 struct StoredVariant {
     std::shared_ptr<const PlanVariant> variant;
     std::vector<std::uint8_t> division_seen;
-    std::vector<std::uint8_t> class_seen;
+    std::vector<std::uint16_t> class_seen;
     std::vector<std::set<std::int64_t>> verified;
 };
 struct StoredKey {

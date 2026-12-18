@@ -165,13 +165,11 @@ struct PoolConfig {
     bool                   is_default = false;
 };
 
-// [type-<name>] overrides. Aging is per-TYPE and independent of which pool a
-// type lives in, so LoRAs can sit beside their checkpoints for locality and
-// still age out on their own curve -- which is what you want, since a 200 MiB
-// LoRA re-requested thousands of times a week should not be evicted on the same
-// schedule as a 6.7 GiB checkpoint.
+// [type-<name>] overrides of one burrow. A type's eviction weight is independent of which pool it lives
+// in; the tuned figure of every type is in the code (ModelCache::evict_priority_for), and a section here
+// replaces it on this burrow only.
 struct TypePolicy {
-    double evict_priority = 1.0;    // <1 = evicted first. A type with no section takes ModelCache::policy_for's tuned figure, not this
+    std::optional<double> evict_priority;   // <1 = evicted first; unset = the code's tuned figure (ModelCache::evict_priority_for)
     // (`max_age_min` DELETED. It was parsed here and shipped in the example —
     //  and set in a live INI — with NO reader anywhere, so the per-type age cap
     //  was a no-op. Deleted rather than implemented: an absolute wall-clock cap

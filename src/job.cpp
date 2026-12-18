@@ -1237,15 +1237,14 @@ GenerateJob::GenerateJob(JobId id, JobKind kind, SchedulingClass scheduling,
         // already rejects an out-of-range width*hires with a 400; this guards
         // any other construction path. 8192 leaves every legitimate Z-Image
         // hires size unchanged.
+        // The size is the one hires formula's (pipeline.cpp hires_ratio_size, the nearest 16 here as the
+        // nearest 64 for SDXL and 16 for Anima and MOSS), then held inside the edge limit on the grid.
         constexpr int kMaxEdge = 8192;
-        auto round16 = [](int d, double up) {
-            const double scaled = std::min(static_cast<double>(d) * up,
-                                           static_cast<double>(kMaxEdge));
-            const int s = static_cast<int>(scaled + 0.5);
-            return std::max(16, (s / 16) * 16);
-        };
-        params_.width  = round16(params_.width,  params_.hires_upscale);
-        params_.height = round16(params_.height, params_.hires_upscale);
+        params_.width = std::clamp(params_.width, 1, kMaxEdge);
+        params_.height = std::clamp(params_.height, 1, kMaxEdge);
+        const auto [width, height] = hires_ratio_size(params_, 16);
+        params_.width = std::clamp(width, 16, kMaxEdge);
+        params_.height = std::clamp(height, 16, kMaxEdge);
     }
 }
 

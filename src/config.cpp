@@ -755,7 +755,7 @@ void validate_numeric_ranges(const Config& c) {
     };
     nonnegative("[caches] sdxl_baked_evict_priority", c.caches.sdxl_baked_evict_priority);
     for (const auto& [type, policy] : c.caches.type_policy)
-        nonnegative("[type-" + type + "] evict_priority", policy.evict_priority);
+        if (policy.evict_priority) nonnegative("[type-" + type + "] evict_priority", *policy.evict_priority);
     float_range("[sdxl] fp8_act_headroom", c.sdxl.fp8_act_headroom, true);
     float_range("[anima] fp8_act_headroom", c.anima.fp8_act_headroom, true);
     auto cache_ranges = [&](const std::string& section, const auto& config) {
@@ -925,7 +925,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
                                      tname + "'");
         }
         TypePolicy tp;
-        tp.evict_priority = get_or<double>(*sptr, "evict_priority", tp.evict_priority);
+        if (sptr->values.count("evict_priority")) tp.evict_priority = get_or<double>(*sptr, "evict_priority", 1.0);
         c.caches.type_policy[tname] = tp;
     }
     // NO POOLS IS FATAL, HERE, AT PARSE.

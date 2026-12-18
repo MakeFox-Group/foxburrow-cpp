@@ -396,9 +396,6 @@ public:
         const std::function<void(const std::shared_ptr<ModelBase>&)>& fn) const;
 
     // Per-type eviction priority, supplied by ModelCache from [type-<name>].
-    // <1 is evicted first. Kept as a callback rather than a copy of the policy
-    // map so there is one source of truth for it.
-    void set_priority_lookup(std::function<double(ModelType)> f);
 
 private:
     friend class ModelCache;
@@ -494,7 +491,6 @@ private:
     std::unordered_map<const void*, HostAllocation>& allocations_;
     OnEvict     on_evict_;
     OnInsert    on_insert_;
-    std::function<double(ModelType)> priority_of_;
     std::function<int(const ContentKey&)> wanted_of_;
 
     // Per-key produce latch. Deliberately NOT the pool mutex: a slow cold
@@ -526,7 +522,7 @@ public:
     // upscaler, a bgremover, a VLM or a tagger, and does not separate a
     // checkpoint from its LoRAs.
     [[nodiscard]] ModelPool& pool_for(ModelType);
-    [[nodiscard]] TypePolicy policy_for(ModelType) const;
+    [[nodiscard]] double evict_priority_for(ModelType) const;
 
     [[nodiscard]] std::size_t host_bytes_total() const;
     [[nodiscard]] std::vector<ModelPool*> pools();
@@ -558,6 +554,7 @@ private:
     std::unordered_map<std::string, ModelPool*> by_type_;   // ModelType::name()
     std::unordered_map<std::string, TypePolicy> policy_;
     double baked_evict_priority_ = 0.10;   // [caches] sdxl_baked_evict_priority: a bake's and a LoRA master's weight
+    static constexpr double kStandaloneVaeEvictPriority = 2.0;   // the one VAE file every checkpoint shares
 };
 
 }  // namespace foxburrow

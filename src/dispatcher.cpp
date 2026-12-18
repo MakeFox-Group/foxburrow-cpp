@@ -1542,7 +1542,7 @@ void Dispatcher::wire_pool_eviction() {
     // i.e. exactly the pre-map single scan — so this is inert until the bot ranks.
     for (auto* pool : ModelCache::system().pools())
         pool->set_wanted_lookup([this](const ContentKey& k) { return warmer_->wanted_rank(k); });
-    // (a type's eviction weight is the pools' own: ModelCache::policy_for, installed by ModelCache::init)
+    // (a type's eviction weight is the pools' own: each model's evict_priority(), from ModelCache::evict_priority_for)
 }
 
 PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {

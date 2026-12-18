@@ -84,10 +84,6 @@ void ModelPool::set_on_evict(OnEvict cb) {
     on_evict_ = std::move(cb);
 }
 
-void ModelPool::set_priority_lookup(std::function<double(ModelType)> f) {
-    std::lock_guard lk(mu_);
-    priority_of_ = std::move(f);
-}
 
 void ModelPool::set_wanted_lookup(std::function<int(const ContentKey&)> f) {
     std::lock_guard lk(mu_);
@@ -337,7 +333,7 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
                 (keep && key == *keep)) return;
             if (forecast && host_preparation_scope->protect_ && host_preparation_scope->protect_(key)) return;
             const auto rank = pool->wanted_of_ ? pool->wanted_of_(key) : 0;
-            const auto priority = pool->priority_of_ ? pool->priority_of_(entry.model->type()) : 1.0;
+            const auto priority = entry.model->evict_priority();
             const auto restore = std::log2(1.0 + static_cast<double>(entry.model->host_bytes()) /
                                                    double(64ull << 20));
             candidates.push_back({pool, key, {pool->forever_, !over_target,
@@ -941,9 +937,6 @@ void ModelCache::init(const CachesConfig& cfg) {
     mc->ledger_ = std::make_shared<ModelPool::HostLedger>(total);
     for (const auto& pc : cfg.pools) {
         auto p = std::unique_ptr<ModelPool>(new ModelPool(pc.id, pc.size_bytes, pc.forever, mc->ledger_));
-        p->set_priority_lookup([raw = mc.get()](ModelType t) {
-            return raw->policy_for(t).evict_priority;
-        });
         for (const auto& t : pc.types) mc->by_type_[t.name()] = p.get();
         spdlog::info("cache pool '{}': {:.0f} GiB retention target{}, {} type(s)",
                      pc.id, pc.size_bytes / 1073741824.0,
@@ -973,23 +966,29 @@ ModelPool& ModelCache::pool_for(ModelType t) {
 }
 
 // THE eviction weight of a type (evict_to_fit_ sorts by weight x age: below 1 goes first, above 1 last).
-// A [type-<name>] section overrides it; without one the type takes the figure tuned here, the same on
+// A [type-<name>] section with the key overrides it; without one the type takes the figure tuned here, the same on
 // every burrow (owner 2026-12-18: the defaults are in the code, not in one burrow's INI):
 //   * a bake and the LoRA masters it is built from: [caches] sdxl_baked_evict_priority (0.10). A baked
 //     variant is one user's, used about three times in its life; at a clean checkpoint's weight each new
 //     bake displaced a clean base the cache map then read back (maltose 2026-09-21: 36 evict/re-admit
 //     cycles in 10 minutes, every LoRA job 20-45 s waiting for room). LoRA masters live as briefly as the
 //     bakes built from them (owner 2026-09-23).
-//   * the standalone VAE: 2.0. One ~161 MiB file serves every checkpoint of its family and is the cheapest
+//   * the standalone VAE: kStandaloneVaeEvictPriority (2.0). One ~161 MiB file serves every checkpoint of
+//     its family and is the cheapest
 //     resident to read back, so at weight 1 a ranking by bytes freed per reload cost takes the most-shared
 //     object first and reloads it on nearly every job (glucose ran 2.00 from its INI; model_type.hpp).
+//     A checkpoint's embedded VAE has the same type and is one checkpoint's own: VaeModel answers 1.0 for it.
 //   * everything else: 1.0.
-TypePolicy ModelCache::policy_for(ModelType t) const {
-    if (auto it = policy_.find(t.name()); it != policy_.end()) return it->second;
-    TypePolicy tuned;
-    if (t.role == ModelRole::Bake || t.role == ModelRole::Lora) tuned.evict_priority = baked_evict_priority_;
-    else if (t.role == ModelRole::Vae) tuned.evict_priority = 2.0;
-    return tuned;
+double ModelCache::evict_priority_for(ModelType t) const {
+    if (auto it = policy_.find(t.name()); it != policy_.end() && it->second.evict_priority)
+        return *it->second.evict_priority;
+    if (t.role == ModelRole::Bake || t.role == ModelRole::Lora) return baked_evict_priority_;
+    return t.role == ModelRole::Vae ? kStandaloneVaeEvictPriority : 1.0;
+}
+
+// (a pool of a tool that never brought the cache system up holds its models at the plain weight)
+double ModelBase::evict_priority() const {
+    return ModelCache::initialised() ? ModelCache::system().evict_priority_for(type()) : 1.0;
 }
 
 std::size_t ModelCache::host_bytes_total() const {

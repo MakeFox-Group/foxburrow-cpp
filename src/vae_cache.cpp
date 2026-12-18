@@ -113,6 +113,13 @@ public:
 
     [[nodiscard]] bool streamed() const noexcept override { return streamed_; }
     [[nodiscard]] bool needs_private_copy() const noexcept override { return streamed_; }
+    // Only the standalone form takes the type's figure: it is the one file every checkpoint of the family
+    // shares. An embedded VAE is one checkpoint's own component and ages as any other, though both carry
+    // the "sdxl-vae" type.
+    double evict_priority() const override {
+        return std::string_view(subkind_) == "standalone" ? ModelBase::evict_priority() : 1.0;
+    }
+
     std::size_t host_bytes() const noexcept override {
         const auto m = this->master();
         return m ? m->bytes() : 0;
@@ -199,24 +206,10 @@ protected:
             re.payload = key().hash;
             re.tenant = tenant;
             re.copy_lane = copy_lane;
-            // KEEP-BIAS for the standalone override VAE, from [type-sdxl-vae].
-            //
-            // It is a FLEET CONSTANT: one ~161 MiB sdxl-vae-fp16-fix that [vae]
-            // sdxl forces for every checkpoint. It is also the smallest and
-            // cheapest-to-reload resident (~41 ms), so a planner ranking by
-            // bytes-freed-per-reload-cost picks it FIRST — measured on Glucose
-            // at 108 reloads across 125 jobs, and in prod at 1384 loads / 218
-            // GiB of the same file in 110 minutes. Evicting the single most
-            // shared object on the card is exactly backwards; >1.0 lengthens
-            // its effective lifetime so it is reached LAST.
-            //
-            // Only the standalone form gets this. The embedded VAE is one
-            // checkpoint's own component and should age normally, but both
-            // share the "sdxl-vae" ModelType, so the subkind is what selects.
-            re.evict_priority =
-                (std::string_view(subkind_) == "standalone")
-                    ? ModelCache::system().policy_for(key().type()).evict_priority
-                    : 1.0;
+            // The same weight on the card as on the host (evict_priority below; measured before the
+            // standalone VAE had its own: 108 reloads across 125 jobs on glucose, and in prod 1384 loads /
+            // 218 GiB of the one file in 110 minutes).
+            re.evict_priority = evict_priority();
             // DECLINE on the INNER module's refcount, not the outer handle.
             // VAE callers retain only the AutoencoderKL holder out of the copy,
             // so the outer shared_ptr is always unique and the generic

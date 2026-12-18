@@ -304,6 +304,11 @@ public:
     // pageable, and there is no per-model pinned allocation at all.)
     [[nodiscard]] virtual std::size_t host_bytes() const noexcept = 0;
 
+    // This model's eviction weight, on the host and on a card alike (below 1 = evicted first, above 1 =
+    // last): its type's (ModelCache::evict_priority_for). A model that is not what its type's figure is
+    // tuned for says so here (a checkpoint's embedded VAE shares the standalone VAE's type).
+    [[nodiscard]] virtual double evict_priority() const;
+
     // Does this model BLOCK-STREAM its weights rather than hold them all
     // resident? (LTX DiT, Wan, Flux2/Z-Image DiT + Qwen3.)
     //

@@ -192,7 +192,9 @@ public:
     // NVENC encode: Stage::uses_model_weights). The job then holds no card's lane,
     // video slot or main-lane slot, so the next job starts while it encodes
     // (owner, 2026-12-16: start the next job once the weights are no longer in
-    // use). Set once by WorkQueue::on_stage_complete; never cleared.
+    // use). Set once, by Gpu::reserve_encode at the mark (WorkQueue::on_stage_complete), only when the
+    // encode's session and memory are held; never cleared. Enforced at the claim: Gpu::try_claim_stage
+    // refuses, loudly, a weighted stage of such a job.
     bool             weights_done() const noexcept { return weights_done_.load(std::memory_order_acquire); }
     void             mark_weights_done() noexcept { weights_done_.store(true, std::memory_order_release); }
 

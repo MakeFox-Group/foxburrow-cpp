@@ -8,12 +8,69 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <chrono>
+#include <optional>
 #include <sstream>
+#include <thread>
 
 namespace {
 void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
+// What the scheduler gives an encode before it runs (Gpu::take_encode_hold_): the card's encoder session,
+// by earmark, and the encode's memory, as an execution claim; the encode then runs inside that execution.
+// Lanes of one card share its sessions: an earmark refused because another lane holds the session is asked
+// again, as the scheduler's next pass would, for up to two minutes.
+class HeldEncode {
+public:
+    HeldEncode(int device, int width, int height, int frames, const std::string& name)
+        : arena_(fb::FbCudaAllocator::instance().arena(device)),
+          owner_(std::make_shared<const std::string>(name)) {
+        require(arena_, "encoder check has no arena for its card");
+        std::string reason;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+        for (;;) {
+            if (const auto earmark = foxburrow::earmark_video_encoder(device, width, height, *owner_, reason)) {
+                earmark_ = earmark->id;
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("no NVENC earmark for " + name + ": " + reason);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        try {
+            foxburrow::StageResourcePlan plan;
+            {
+                // (the plan reads this execution's earmark: a reused session brings no new external bytes)
+                const fb::ExecutionScope planning(owner_);
+                plan = foxburrow::video_encoder_resource_plan(
+                    {torch::empty({frames, height, width, 3}, torch::kUInt8)}, device);
+            }
+            // (the check's own clips and churn are allocated inside the execution too: three clips' worth)
+            const auto clips = static_cast<std::size_t>(frames) * height * width * 3 * 3;
+            if (!arena_->claim_execution_settled(owner_, fb::VmmSpace::ExecutionBudget{{plan.durable_bytes(),
+                    plan.workspace_bytes() + clips, plan.external_bytes}}, {}))
+                throw std::runtime_error("no room for " + name);
+            scope_.emplace(owner_);
+        } catch (...) {
+            foxburrow::release_video_encoder_earmark(earmark_);
+            arena_->release_execution(*owner_);
+            throw;
+        }
+    }
+    ~HeldEncode() {
+        scope_.reset();
+        foxburrow::release_video_encoder_earmark(earmark_);   // (leased by the session: nothing left to release)
+        arena_->release_execution(*owner_);
+    }
+    HeldEncode(const HeldEncode&) = delete;
+    HeldEncode& operator=(const HeldEncode&) = delete;
+private:
+    fb::Arena* arena_;
+    std::shared_ptr<const std::string> owner_;
+    std::uint64_t earmark_ = 0;
+    std::optional<fb::ExecutionScope> scope_;
+};
 void write_bytes(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
     file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -34,6 +91,17 @@ void run(int device, int lane, const boost::property_tree::ptree& config) {
     fb::LifetimeScope lifetime(fb::Lifetime::Job);
     const foxburrow::VideoEncodeParams params{
         width, height, config.get<int>("video.fps"), 1, config.get<int>("video.cq")};
+    const auto held_name = [&](int round, const char* part) {
+        return "video_encoder_check:cuda" + std::to_string(device) + ":lane" + std::to_string(lane) + ":round"
+            + std::to_string(round) + ":" + part;
+    };
+    // An encode with no earmark is refused: nothing reaches the card's encoder outside a hold.
+    {
+        bool refused = false;
+        try { foxburrow::VideoEncoderSession unheld(params, device); }
+        catch (const std::exception&) { refused = true; }
+        require(refused, "a session was opened with no earmark");
+    }
     for (int round = 0; round < rounds; ++round) {
         std::vector<std::uint8_t> expected(static_cast<std::size_t>(count) * height * width * 3);
         for (int frame = 0; frame < count; ++frame)
@@ -50,11 +118,13 @@ void run(int device, int lane, const boost::property_tree::ptree& config) {
         // Destroy with outstanding frames, then immediately open another session.
         // Teardown must drain the abandoned session before releasing its surfaces.
         {
+            const HeldEncode held(device, width, height, count, held_name(round, "cancelled"));
             foxburrow::VideoEncoderSession cancelled(params, device);
             c10::cuda::CUDAStreamGuard producer_guard(producer_stream);
             cancelled.submit(cpu.narrow(0, 0, 2).to(torch::Device(torch::kCUDA, device)));
         }
         {
+            const HeldEncode held(device, width, height, count, held_name(round, "constant"));
             foxburrow::VideoEncoderSession constant(params, device);
             auto flat = torch::full({2, height, width, 3}, 128,
                 torch::TensorOptions().device(torch::Device(torch::kCUDA, device)).dtype(torch::kUInt8));
@@ -68,6 +138,7 @@ void run(int device, int lane, const boost::property_tree::ptree& config) {
             }
             require(refused, "constant clip disguised by mixed representations was accepted");
         }
+        const HeldEncode held(device, width, height, count, held_name(round, "encode"));
         foxburrow::VideoEncoderSession session(params, device);
         for (int begin = 0, part = 0; begin < count; begin += chunk, ++part) {
             c10::cuda::CUDAStreamGuard producer_guard(part % 2 ? encoder_stream : producer_stream);

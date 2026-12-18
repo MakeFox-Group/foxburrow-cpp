@@ -2548,9 +2548,10 @@ int main(int argc, char** argv) {
         ini.scheduler.cpu_load_slots);
     // NVENC limits per card: sessions are opened at each video's size when
     // needed, not here (video_encoder.hpp), and charged to the card's arena
-    // while open. Whole-job video reservations survive the synchronous encode
-    // and session retirement, so the session count is capped by physical-card
-    // video concurrency, not the number of image lanes.
+    // while open. A card's session count is also how many jobs may be in their
+    // encode on it at once: every encode runs under a hold that earmarks one of
+    // the card's sessions before its memory is claimed (Gpu::reserve_encode),
+    // and the earmark refuses beyond the count.
     if (foxburrow::nvenc_available()) {
         std::vector<std::pair<int, int>> encoder_cards;
         std::size_t encoder_lanes = 0;

@@ -2446,7 +2446,8 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         auto rank = [&](const auto& item) {
             const auto job = wq.get_job_for_stage(item.stage->id());
             if (!job) return std::tuple{false, false, false, 0.0};
-            const bool encode = job->weights_done() && !item.stage->uses_model_weights();
+            // (held at the mark or not: one whose hold could not be taken then takes it at its claim)
+            const bool encode = !item.stage->uses_model_weights();
             auto anchor = stage_waiting_since(*item.stage, *job);
             if (anchor.time_since_epoch().count() == 0) anchor = item.enqueued_at;
             const auto wait = std::chrono::duration<double, std::milli>(now - anchor).count();

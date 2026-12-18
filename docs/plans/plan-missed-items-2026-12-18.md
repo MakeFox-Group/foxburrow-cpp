@@ -428,7 +428,8 @@ Engine:
 - 6.1 The bake's non-finite warning silent for weights the family never reads.
 - 6.2 `/loras/classify` parsed off the connection thread (D.27).
 - 6.3 `job.cpp:1241` hires size through the one formula (D.28).
-- 6.4 `Job::weights_done` cleared on a requeue (D.29).
+- 6.4 REPLACED 12-18 by DESIGN 1.1's check (c92bd84b): the flag is never cleared, and `Gpu::try_claim_stage`
+  throws for a weighted stage of a weights-done job, which fails that stage loudly (D.29).
 - 6.5 `gemma3_encoder.cpp:166` argument check not classed as a card fault (D.30).
 - 6.6 `ltx_pipeline.cpp:443` stock-cache emptying revisited (D.31).
 - 6.7 `moss_distill_space()` follows its file; LTX step-cache settings in the INI; `restart_wait()` state
@@ -616,8 +617,15 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 ### each writes ONE design file and does no work; when an agent finishes, its design is rolled into THIS
 ### file and its own file is deleted)
 - 1.1 (with audit findings A1-A5): DESIGNED 12-18, rolled in below ("DESIGN 1.1: encode memory reserved before the next job is admitted (with audit findings A1-A5)").
-- 1.1: IN PROGRESS 12-18 (written and pushed: step 1 6283d255, step 2 748631e6, step 3 0fbd1bc9, step 4 9e45a8ec;
-  steps 5-13 owed; no build until all are written and audited).
+- 1.1: WRITTEN 12-18, steps 1-11, not yet built or audited (6283d255, 748631e6, 0fbd1bc9, 9e45a8ec, 6938231f,
+  c92bd84b, 0daaee1c, 76d5b1b5, 9be98040 and the commit that follows them: the encoder check, the comments).
+  Departures from the design text, each deliberate: `job_attempt_key` is in gpu.hpp (job.hpp includes gpu.hpp);
+  `reserve_encode` takes the job as a shared pointer (stage_allowed_on wants one); `encode_hold_plan` returns
+  a shared plan and the execution (gpu.hpp does not see StageResourcePlan whole); `release_job_reservation` and
+  `mark_job_reservation_terminal` are one function (`end_job_reservation_`); a hold in a row for another stage
+  of the same job is released as a defect ("superseded") in place of blocking the card's one session; every
+  encode is ranked first in the pass, held at the mark or not. 6.4 is replaced by the weighted-stage check in
+  `try_claim_stage`. Owed: the audit, one build, glucose restart, tests T1-T7 of DESIGN 1.1.
 - 1.2 (with 1.3 and 8.1): DESIGNED 12-18, rolled in below ("DESIGN 1.2 with 1.3 and 8.1: force budget per job, a withdrawn job charges nothing, the sdxl_load cancel line").
 - 2.3 (with 2.5's stored-variant defect): DESIGNED 12-18, rolled in below ("DESIGN 2.3 with 2.5's stored-variant defect: every plan kept on disk, the store's own defects").
 - 2.4: DESIGNED 12-18, rolled in below ("DESIGN 2.4: cold plan cost (alternatives in parallel, next stage planned ahead, coverage probes, plan queue classes)").

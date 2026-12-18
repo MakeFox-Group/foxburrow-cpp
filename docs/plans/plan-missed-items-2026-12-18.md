@@ -481,7 +481,15 @@ Engine:
 - 6.7 `moss_distill_space()` follows its file; LTX step-cache settings in the INI; `restart_wait()` state
   check; the tagger cache's static; the CCCL path (D.32).
 Bot:
-- 6.8 `ResendResultAsync` re-uploading on every press, and slow mode (F.44).
+- 6.8 WRITTEN 12-18 (bot a4aa791f; its audit is running; the bot build is running). A result sent again
+  becomes the job's message (`SetMessageID`), so a later press on the old message finds a result message
+  with a later id and gives it the buttons, or answers it, with no upload; one resend of a job at a time
+  (a keyed gate); where the chat takes no message (a flood wait, a group's slow mode) the resend waits
+  in the chat's pending notices (`FoxTelegram.SendWhenTakenAsync`: a notice whose message its poster
+  makes) and uploads only when it is posted. No new string, no schema change, no callback change.
+  TEST owed (Arden, test bot): a press on a result older than the test bot's addressable window, twice
+  (one upload, the second press edits the resent message); the same in a slow-mode group.
+  `ResendResultAsync` re-uploading on every press, and slow mode (F.44).
 - 6.9 WRITTEN 12-18 (bot, awaiting build and audit): the liveness stamp's attempt check (F.45b); the frame's
   attempt is parsed once for its three readers.
 - 6.10 (WRITTEN 12-18, bot 3c3c60a2: one `FoxTelegram.SendReplyOrPlainAsync` for the two reply-or-plain

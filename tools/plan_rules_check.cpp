@@ -283,6 +283,15 @@ std::vector<Case> cases() {
         return {fb::matmul(in({2, d[0], d[1], d[2]}), in({2, d[0], d[2], d[1]}))}; }});
     c.push_back({"matmul_bcast", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1], d[2]}), in({1, d[2], 3}))}; }});
     c.push_back({"matmul_1d", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1]}), in({d[1]}))}; }});
+    // H3's ER-SDE/LCM denoiser row (minimax_h3_pipeline.cpp h3_integrate_latents): video and audio packed into
+    // one row and split again at the video's numel, every size a formula (E9: the split read plainly froze it).
+    c.push_back({"packed_row_split", abc, [](D d) -> T {
+        auto v = in({d[0], d[1], d[2]});
+        auto a = in({d[2], d[1]});
+        const auto vs = fb::shape(v), as = fb::shape(a);
+        const auto vn = fb::numel(v), an = fb::numel(a);
+        auto packed = at::cat({fb::reshape(v, {1, vn}), fb::reshape(a, {1, an})}, 1);
+        return {fb::reshape(fb::narrow(packed, 1, 0, vn), vs), fb::reshape(fb::narrow(packed, 1, vn, an), as)}; }});
     // The text embedder's unit vectors (text_embedder.cpp): linalg_vector_norm over the last dim, kept (aten::norm,
     // CUDA's thin wrapper over it, has no rule: every engine norm calls linalg_vector_norm; E8, 12-17).
     c.push_back({"l2_normalize", abc, [](D d) -> T {

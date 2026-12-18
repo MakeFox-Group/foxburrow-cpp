@@ -1272,6 +1272,16 @@ public:
                          const std::vector<VmmSpace::SharedAllocation>& resources) {
         return !failed_completion() && space_.claim_execution(std::move(owner), budget, resources);
     }
+    // claim_execution, and when it is refused once more after everything the refusal's evictions freed
+    // behind CUDA fences has settled: the one way a claim is asked for (a stage's, the tagger's seat, a
+    // transfer's normalising copy, an encode hold). Waiting for the driver's maintenance tick instead
+    // would leave an accepted stage idle after its room was arranged.
+    bool claim_execution_settled(const std::shared_ptr<const std::string>& owner, VmmSpace::ExecutionBudget budget,
+                                 const std::vector<VmmSpace::SharedAllocation>& resources) {
+        if (claim_execution(owner, budget, resources)) return true;
+        (void)settle_wait_all();
+        return claim_execution(owner, budget, resources);
+    }
     [[nodiscard]] VmmSpace::ExecutionProjection project_execution(VmmSpace::ExecutionBudget budget,
         const std::vector<VmmSpace::SharedAllocation>& resources,
         const std::vector<std::shared_ptr<const std::string>>& completed = {}) const {

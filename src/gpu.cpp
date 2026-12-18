@@ -1453,15 +1453,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                     break;
                 }
             }
-            if (!arena()->claim_execution(execution, budget, shared)) {
-                // Eviction releases behind CUDA fences. Settle once and retry
-                // this exact commitment now; sleeping until the driver's
-                // five-second maintenance tick adds pure latency and leaves an
-                // accepted stage idle after its required space was arranged.
-                (void)arena()->settle_wait_all();
-                if (!arena()->claim_execution(execution, budget, shared))
-                    continue;
-            }
+            if (!arena()->claim_execution_settled(execution, budget, shared)) continue;
             stage.commit_resource_plan(cuda_index(), std::move(plan));
             std::vector<JobReservation> established_reservations;
             {
@@ -2098,13 +2090,7 @@ bool Gpu::claim_tagger_seat(fb::VmmSpace::ExecutionBudget budget, bool sized) {
         }
         // Outside the card's admission lock: the claim may evict idle
         // residents to make its room (VmmSpace::claim_execution's reclaim).
-        claimed = space->claim_execution(execution, budget, {});
-        if (!claimed) {
-            // Eviction releases behind CUDA fences: settle once and ask again,
-            // as a stage's claim does.
-            (void)space->settle_wait_all();
-            claimed = space->claim_execution(execution, budget, {});
-        }
+        claimed = space->claim_execution_settled(execution, budget, {});
     } catch (const std::exception& error) {
         claimed = false;
         spdlog::error("[tagger] cuda={} the claim of tagger '{}' its seat threw: {}", cuda_index_,

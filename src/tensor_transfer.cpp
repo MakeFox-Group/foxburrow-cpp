@@ -62,11 +62,8 @@ torch::Tensor copy_stage_tensor(const torch::Tensor& input, torch::Device destin
                 std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
             const auto bytes = aligned_device_tensor_bytes(input.nbytes());
             fb::VmmSpace::ExecutionBudget budget{{0, bytes, 0}};
-            if (!source_arena->claim_execution(normalization_owner, budget, {})) {
-                (void)source_arena->settle_wait_all();
-                TORCH_CHECK(source_arena->claim_execution(normalization_owner, budget, {}),
-                            "source card cannot fund strided cross-card transfer normalization");
-            }
+            TORCH_CHECK(source_arena->claim_execution_settled(normalization_owner, budget, {}),
+                        "source card cannot fund strided cross-card transfer normalization");
             fb::ExecutionScope execution(normalization_owner);
             fb::LifetimeScope lifetime(fb::Lifetime::Workspace);
             source = input.contiguous();

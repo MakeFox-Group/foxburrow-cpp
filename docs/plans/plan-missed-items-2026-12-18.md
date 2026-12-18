@@ -347,7 +347,20 @@ Work is engine-first within a tier so one build and one test round cover as much
   standard deviation is under 0.002 (the old bound; exact constants are 0) with the old error text, so the
   stage fails and the job runs again. Reset where a pooled session is set up for its next clip. Test: the
   check tool's "constant clip disguised by mixed representations" case, and one ordinary video on glucose
-  (its `[video-stats]` line back in the log). Owed: audit, build, test.
+  (its `[video-stats]` line back in the log).
+  - **AUDITED 12-18 (Sonnet on 1acedf14): no HIGH; 2 MEDIUM, 4 LOW, 3 NIT; all FIXED in the next commit.**
+    MEDIUM: the per-chunk totals tensor was an allocation the encode's plan did not name (0 bytes planned
+    for uint8 chunks): the two totals are now ONE 16-byte tensor a clip, made at its first chunk, added to
+    on the card by every chunk, read ONCE by `finish()` (no read-back a chunk: the uint8 path keeps no
+    sync), dropped at finish / retire / the next clip's setup, and `video_encoder_resource_plan` counts it
+    for every dtype. MEDIUM: "the job runs again" was not true: a failed encode fails the stage and the
+    job (gpu_runner requeues only memory and card faults; what follows is the bot's, which has no case for
+    this text): comments, log and error text now say "is not delivered". LOW: samples are no longer
+    clamped (the conversion clamps Y/Cb/Cr, not R/G/B: a clip varying only above 1.0 is not flat when
+    encoded); each block folds its threads' totals and adds once (was two atomics a thread), up to 1024
+    blocks; judged over the whole clip, which is the form 3d7f2d49 left (the first form judged a chunk);
+    the totals' stream is ordered before finish's read.
+  - Owed: build, the check tool, one video on glucose.
 
 ### Tier 2: high (plan system correctness and cost)
 - 2.1 Every "accepted" audit finding checked against today's code and fixed where still valid (list C.23,

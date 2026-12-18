@@ -29,7 +29,6 @@
 #include "foxburrow/fp8_quant.hpp"
 #include "foxburrow/size_class.hpp"
 #include <climits>
-#include <cmath>
 
 #include <cassert>
 #include <cuda_runtime.h>
@@ -56,6 +55,7 @@
 #include <atomic>
 #include <limits>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -1075,9 +1075,12 @@ struct VideoEncoderSession::Impl : fb::VmmSpace::DeferredRelease {
     std::size_t pending_count = 0;
     int next_buffer = 0;
     std::int64_t frame_index = 0;
-    // The clip's moments so far, every sample as the encoder shows it (normalised, clamped to [0,1]): what
-    // finish() judges a clip of one flat colour by.
-    double clip_sum = 0.0, clip_squares = 0.0, clip_samples = 0.0;
+    // The clip's moments so far (sum and sum of squares of every normalised sample, two doubles on the card;
+    // made at the clip's first chunk, read once by finish(), gone when the clip is): what finish() judges a
+    // clip of one flat colour by. `clip_moments_stream` is the stream its last kernel ran on.
+    torch::Tensor clip_moments;
+    std::optional<c10::cuda::CUDAStream> clip_moments_stream;
+    std::int64_t clip_samples = 0;
     bool initialized = false;
     bool eos_sent = false;
     bool eos_attempted = false;
@@ -1409,12 +1412,14 @@ void VideoEncoderSession::Impl::begin_job(const VideoEncodeParams& params) {
                  + std::to_string(p.fps_den) + " fps");
     eos_sent = false; eos_attempted = false; finished = false;
     frame_index = 0; next_buffer = 0; pending_head = 0;
-    clip_sum = 0.0; clip_squares = 0.0; clip_samples = 0.0;
+    clip_moments = torch::Tensor{}; clip_moments_stream.reset(); clip_samples = 0;
     audio_pcm.clear(); audio_rate = 0; audio_channels = 0;
     muxer = std::make_unique<Muxer>(w, h);
 }
 
 bool VideoEncoderSession::Impl::retire_job() noexcept {
+    // (a clip given up before finish(): its moments go with it, inside the stage that made them)
+    clip_moments = torch::Tensor{}; clip_moments_stream.reset(); clip_samples = 0;
     if (!owned) return false;
     try {
         const c10::cuda::CUDAGuard guard(device_index);
@@ -1861,7 +1866,12 @@ StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& 
     StageResourcePlan plan; plan.representation = "nvenc-h264";
     // (the frames it holds: Stage::resource_plans_for_inputs adds every input, retained on the card or copied
     // to it, as for every stage; counted here too, they were counted twice)
-    plan.activation_bytes = frames.scalar_type() == torch::kUInt8 ? 0 : aligned_device_tensor_bytes(sizeof(std::int32_t));
+    // (the clip's two moment totals, held from the first chunk to finish(); beside them, a float chunk's
+    // non-finite flag)
+    plan.activation_bytes = aligned_device_tensor_bytes(2 * sizeof(double));
+    if (frames.scalar_type() != torch::kUInt8)
+        plan.activation_bytes = checked_resource_add(plan.activation_bytes,
+                                                     aligned_device_tensor_bytes(sizeof(std::int32_t)));
     if (!frames.is_contiguous()) plan.activation_bytes = checked_resource_add(plan.activation_bytes,
         aligned_device_tensor_bytes(frames.nbytes()));
     // set_audio() transfers a possibly strided CUDA waveform to CPU. ATen may
@@ -2137,19 +2147,19 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
     }
     // The clip's moments, for finish()'s refusal of a clip of one flat colour (owner incident 2026-08-11: an
     // all-green clip was delivered). One kernel over the chunk where it lies, on the stream that made it, as
-    // the non-finite check above; no copy of the chunk is made. Chunks of different representations add on
-    // one scale, so a constant clip sent as uint8 and as float is still seen constant.
+    // the non-finite check above: no copy of the chunk, and nothing read back here (finish() reads the two
+    // totals once). Chunks of different representations add on one scale, so a constant clip sent as uint8
+    // and as float is still seen constant.
     {
-        auto moments = torch::zeros({2}, src.options().dtype(torch::kFloat64));
-        const auto samples = static_cast<std::size_t>(src.numel());
-        const int launched = rgb_moments_launch(src.const_data_ptr(), dtype, samples, moments.data_ptr<double>(),
-                                                at::cuda::getCurrentCUDAStream(device_index).stream());
+        if (!clip_moments.defined()) clip_moments = torch::zeros({2}, src.options().dtype(torch::kFloat64));
+        const auto samples = src.numel();
+        const int launched = rgb_moments_launch(src.const_data_ptr(), dtype, static_cast<std::size_t>(samples),
+                                                clip_moments.data_ptr<double>(), current.stream());
         if (launched != 0)
             throw std::runtime_error("video_encoder: rgb_moments launch failed: " +
                 std::string(cudaGetErrorString(static_cast<cudaError_t>(launched))));
-        clip_sum += transfer_prepared_scalar<double>(moments.select(0, 0));
-        clip_squares += transfer_prepared_scalar<double>(moments.select(0, 1));
-        clip_samples += static_cast<double>(samples);
+        clip_moments_stream = current;
+        clip_samples += samples;
     }
 
     const std::size_t elem_size = src.element_size();
@@ -2270,19 +2280,35 @@ std::vector<std::uint8_t> VideoEncoderSession::Impl::finish() {
     if (frame_index == 0) throw std::runtime_error("video_encoder: finish() with no frames submitted");
 
     // A clip of one flat colour is never a render (a degenerate latent, or the conversion of garbage): the
-    // encode fails, so the job runs again and nothing broken is delivered. Judged once, over the whole clip.
+    // encode fails, and with it the stage and the job, so nothing broken is delivered (the engine does not
+    // run the job again: what follows a failed job is the bot's). Judged once, over the whole clip, as
+    // 3d7f2d49 left it.
     {
-        const double mean = clip_samples > 0.0 ? clip_sum / clip_samples : 0.0;
-        const double deviation =
-            clip_samples > 0.0 ? std::sqrt(std::max(0.0, clip_squares / clip_samples - mean * mean)) : 0.0;
+        double sum = 0.0, squares = 0.0;
+        if (clip_moments.defined()) {
+            const c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(device_index));
+            // (the totals are read on this thread's stream: after the last kernel that added to them)
+            const auto reading = at::cuda::getCurrentCUDAStream(device_index);
+            if (clip_moments_stream && clip_moments_stream->stream() != reading.stream()) {
+                at::cuda::CUDAEvent added;
+                added.record(*clip_moments_stream);
+                added.block(reading);
+            }
+            const auto totals = transfer_prepared_tensor(clip_moments, torch::Device(torch::kCPU));
+            sum = totals[0].item<double>();
+            squares = totals[1].item<double>();
+            clip_moments = torch::Tensor{}; clip_moments_stream.reset();
+        }
+        const double samples = static_cast<double>(clip_samples);
+        const double mean = clip_samples > 0 ? sum / samples : 0.0;
+        const double deviation = clip_samples > 0 ? std::sqrt(std::max(0.0, squares / samples - mean * mean)) : 0.0;
         spdlog::info("[video-stats] clip samples={} mean={:.4f} std={:.4f} normalized",
                      static_cast<long long>(clip_samples), mean, deviation);
         if (!(deviation >= kLeastClipDeviation)) {
             spdlog::error("[tripwire] DEGENERATE VIDEO OUTPUT on cuda:{}: mean={:.4f} std={:.6f}, a constant clip; "
-                          "failing the encode so the job runs again and it is not delivered",
-                          device_index, mean, deviation);
-            throw std::runtime_error("degenerate video output (constant frames): failing the stage so the job "
-                                     "runs again and a broken clip is not delivered");
+                          "failing the encode so it is not delivered", device_index, mean, deviation);
+            throw std::runtime_error("degenerate video output (constant frames): the encode is failed so a broken "
+                                     "clip is not delivered");
         }
     }
 

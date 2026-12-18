@@ -142,25 +142,41 @@ __global__ void rgb_to_nv12_kernel(const T* __restrict__ src,
     uv[1] = clamp_u8(bt709_cr(ar, ag, ab), 16.0f, 240.0f);
 }
 
-// A chunk's moments, as the encoder will show it: every sample normalised and clamped to [0,1], its sum and its
-// sum of squares added into `state[0]` and `state[1]`. One strided pass, no scratch memory: each thread sums its
-// own samples in double and adds its two totals once.
+// A chunk's moments: every sample normalised (uint8 over 255, floats as they are), its sum and its sum of
+// squares added into `state[0]` and `state[1]`. One strided pass with no scratch memory on the card: each thread
+// sums its own samples in double, the block folds its threads' totals in shared memory, and one thread of the
+// block adds the two totals to `state`.
 template <typename T>
 __global__ void rgb_moments_kernel(const T* __restrict__ src, std::size_t count, double* state) {
+    __shared__ double sums[256];
+    __shared__ double squares[256];
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-    double sum = 0.0, squares = 0.0;
+    double sum = 0.0, square = 0.0;
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
-        const double v = static_cast<double>(fminf(fmaxf(Loader<T>::load(src, i), 0.0f), 1.0f));
+        const double v = static_cast<double>(Loader<T>::load(src, i));
         sum += v;
-        squares += v * v;
+        square += v * v;
     }
-    atomicAdd(&state[0], sum);
-    atomicAdd(&state[1], squares);
+    sums[threadIdx.x] = sum;
+    squares[threadIdx.x] = square;
+    __syncthreads();
+    for (unsigned half = blockDim.x / 2; half > 0; half /= 2) {
+        if (threadIdx.x < half) {
+            sums[threadIdx.x] += sums[threadIdx.x + half];
+            squares[threadIdx.x] += squares[threadIdx.x + half];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        atomicAdd(&state[0], sums[0]);
+        atomicAdd(&state[1], squares[0]);
+    }
 }
 
 template <typename T>
 cudaError_t dispatch_moments(const void* src, std::size_t count, double* state, cudaStream_t stream) {
-    constexpr unsigned kThreads = 256, kMostBlocks = 64;
+    // (256 threads a block, a power of two as the fold needs, and the shared arrays' size)
+    constexpr unsigned kThreads = 256, kMostBlocks = 1024;
     const std::size_t wanted = (count + kThreads - 1) / kThreads;
     const unsigned blocks = static_cast<unsigned>(wanted < 1 ? 1 : (wanted > kMostBlocks ? kMostBlocks : wanted));
     rgb_moments_kernel<T><<<blocks, kThreads, 0, stream>>>(static_cast<const T*>(src), count, state);
@@ -233,8 +249,8 @@ int rgb_to_nv12_launch(const void* src,
     return static_cast<int>(err);
 }
 
-// Add a chunk's sum and sum of squares (samples normalised and clamped to [0,1], as rgb_to_nv12 reads them) into
-// `state`, two doubles on the chunk's card. `count` is every sample of the chunk, whatever its layout.
+// Add a chunk's sum and sum of squares (samples normalised: uint8 over 255, floats as they are) into `state`,
+// two doubles on the chunk's card. `count` is every sample of the chunk, whatever its layout.
 int rgb_moments_launch(const void* src, int dtype, std::size_t count, double* state, cudaStream_t stream) {
     cudaError_t err;
     switch (dtype) {

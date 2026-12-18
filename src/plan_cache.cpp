@@ -1184,11 +1184,12 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         try {
             const auto full = used->evaluate(request.bindings, request.key.cuda_index(), nullptr, nullptr, false);
             refused = !full.applies;
-            settle_diff = refused ? "the unskipped replay does not apply: " + full.reason
-                                  : compare_plans(*answer, full.plans, answer_nonzero, full.nonzero_allocations,
-                                                  PlanComparison{"skipping replay", "unskipped replay",
-                                                                 kTemplateToleranceBytes});
-            if (!refused && !settle_diff.empty()) unskipped = full.plans;
+            auto diff = refused ? "the unskipped replay does not apply: " + full.reason
+                                : compare_plans(*answer, full.plans, answer_nonzero, full.nonzero_allocations,
+                                                PlanComparison{"skipping replay", "unskipped replay",
+                                                               kTemplateToleranceBytes});
+            if (!refused && !diff.empty()) unskipped = full.plans;
+            settle_diff = std::move(diff);   // (set last: a throw above leaves no verdict, only `threw`)
         } catch (const std::exception& e) {
             threw = e.what();
         }
@@ -1221,7 +1222,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 : verify_reason.starts_with("loop count class") ? std::string("R3: a loop count class")
                 : verify_reason.ends_with("outside its verified range") ? std::string("R3: a symbol's range")
                 : verify_reason.starts_with("symbol ") ? std::string("R3: a symbol's values")
-                : verify_reason.starts_with("settle check") ? std::string("settle check")
+                : verify_reason.starts_with("settle check:") ? std::string("settle check")
+                : verify_reason.starts_with("settle check could not replay") ? std::string("settle check could not replay")
                 : !verify_reason.empty() ? verify_reason.substr(0, std::min(verify_reason.find(':'), std::size_t{48}))
                 : std::string("periodic check");
         trace_reason = !verify_reason.empty() ? trace_kind + ": " + verify_reason
@@ -1253,15 +1255,13 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                     served_generation = entry->generation;
                 }
             }
-            if (!answer) throw;
             // (a check or verification that could not trace leaves the job its template answer; after a settle
             //  check that differed, the unskipped replay's: every pass run, no extrapolation; after one whose
-            //  unskipped replay did not apply there is none, and the answer served is unverified: said so)
+            //  unskipped replay did not apply there is no answer to trust, as where no variant answered: the
+            //  trace's failure is the job's)
             if (unskipped) answer = std::move(unskipped);
-            else if (!settle_diff.empty())
-                spdlog::error("[plan] family={} op={} cuda={} {}: serving the settle extrapolation's answer unverified "
-                              "(its unskipped replay did not apply and the full trace failed)", request.key.family(),
-                              request.key.op(), request.key.cuda_index(), request.detail);
+            else if (!settle_diff.empty()) answer.reset();
+            if (!answer) throw;
             spdlog::warn("[plan] family={} op={} cuda={} {}: the full trace for {} failed: {}", request.key.family(),
                          request.key.op(), request.key.cuda_index(), request.detail,
                          check_due ? "the periodic check" : "verification", e.what());
@@ -1408,8 +1408,11 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         } else if (answer) {
             const auto& diff = r4_diff;
             if (!diff.empty()) {
-                discard_template(*entry, request, (settle_only ? "settle check: " : check_due ? "periodic check: "
-                                                                                              : "verification: ") + diff +
+                // (a settle disagreement is named as one, R4's own difference beside it when the trace differs too)
+                discard_template(*entry, request, (!settle_diff.empty() ? "settle check: " + settle_diff +
+                                                                              (settle_only ? "" : "; and against the trace: ")
+                                                   : check_due ? "periodic check: " : "verification: ") +
+                                                      (settle_only ? "" : diff) +
                                                       (replays.empty() ? "" : " [replays: " + replays + "]"));
             } else if (used && used_index < entry->variants.size() && entry->variants[used_index].variant == used) {
                 r3_pass(entry->variants[used_index], used_signature, request.bindings);

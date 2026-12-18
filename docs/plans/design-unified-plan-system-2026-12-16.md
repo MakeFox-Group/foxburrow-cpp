@@ -499,6 +499,16 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
     (the discard's line is the one; it carries the difference and the passes skipped).
   - NIT, the settle time included operator preparation: FIXED (subtracted, as `answered` does; the comparison
     is outside the clock). NIT, the counters' comment: FIXED (differences and refusals discard; errors do not).
+  AUDIT 99 (Sonnet, 68c48324: no CRITICAL, HIGH or MEDIUM; declarations, locks, generations, keying verified),
+  every finding fixed:
+  - LOW, a settle disagreement the trace also differed from was discarded as "verification": FIXED (any
+    settle disagreement is named "settle check", R4's own difference appended "; and against the trace: ...").
+  - LOW, where the unskipped replay did not apply AND the full trace failed, the job was served the skipping
+    answer just found untrustworthy: FIXED (no answer is served: the trace's failure is the job's, as where no
+    variant answers; where the unskipped replay gave an answer, that one is served). LOW, a thrown replay's
+    trace was counted with the proven disagreements: FIXED (kind "settle check could not replay", apart).
+  - NIT, a throw while copying the unskipped answer left both a verdict and an error: FIXED (the verdict is set
+    last). NIT, AUDIT 98's "the job takes the unskipped answer": only where there is one, as above.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

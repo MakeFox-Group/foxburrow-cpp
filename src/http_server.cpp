@@ -8044,6 +8044,7 @@ void handle_one_request(
                 j["memo_hits"] = stats.memo_hits;
                 j["settle_checks"] = stats.settle_checks;
                 j["settle_differences"] = stats.settle_differences;
+                j["settle_refusals"] = stats.settle_refusals;
                 j["exact_hits"] = stats.exact_hits;
                 j["failures"] = stats.failures;
                 const auto quantiles = [](const foxburrow::plan::PlanEvaluationQuantiles& q) {
@@ -8060,6 +8061,7 @@ void handle_one_request(
                     j["ops"].push_back({{"family", t.family}, {"op", t.op},
                                         {"answered", quantiles(t.answered)}, {"unanswered", quantiles(t.unanswered)},
                                         {"preparation", quantiles(t.preparation)},
+                                        {"settle", quantiles(t.settle)},
                                         {"full_traces", counts(t.full_traces)}, {"discards", counts(t.discards)},
                                         {"keys", t.keys}, {"variants", t.variants},
                                         {"phase_mean_ms", {{"values_guards", t.phase_mean_ms[0]},

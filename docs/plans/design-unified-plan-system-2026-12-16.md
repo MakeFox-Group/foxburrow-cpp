@@ -462,6 +462,29 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
     NIT: the check order changed the reason kinds GET /plan counts: FIXED (range first, as before E19).
     NIT: E19's mark and the "8 values" history: the history lines are dated records of what was true then
     and stay; the rule's statement (§4 R3) is current.
+  AUDIT 97 (Sonnet, e9971d2c + b4f34779: no CRITICAL or HIGH; the settle gate traced end to end and correct;
+  the folded-middle claim judged sound), every finding fixed:
+  - MEDIUM, a settle difference that R4 then passed kept the variant, so every later value of its range repeated
+    the unskipped replay, a full trace and the error: FIXED. A variant whose skipping and unskipped replays
+    differ is DISCARDED after the trace whatever R4 says (settle_diff joins r4_diff: "the variant's skipping and
+    unskipped replays differ (settle check)"): such a template is a defect whichever replay the trace sides
+    with, the key goes to the exact tier as for any R4 failure, and the discard is the one loud record.
+  - MEDIUM, the unskipped replay was untimed and its cost unbounded: FIXED as measured, not capped: it is timed
+    into its own per-op histogram (GET /plan ops[].settle, beside answered/preparation) so its real cost on
+    prod-shaped work is read from the settle passes; a cap would serve an unchecked extrapolation, which is the
+    thing the check exists to stop. Its cost is the loop's own passes replayed (no trace, no preparation).
+  - LOW, after an unskipped replay that refused or threw, a failed full trace still served the extrapolated
+    answer silently: FIXED (logged at error: "serving the settle extrapolation's answer unverified"; the variant
+    is discarded on the trace path as above; counted settle_refusals, apart from settle_differences: the NIT).
+  - LOW, the rules check proved agreement but not that a skip was being compared: FIXED (each sampler counts the
+    step counts whose answer skipped passes and were compared with the unskipped replay; none fails the check).
+    A forced-wrong-skip negative case is NOT added: it needs a fault switch inside Replay, a test-only path in
+    production code; the check's detection is compare_plans, which safety (d) and (e) already prove catches
+    a wrong answer in both directions.
+  - LOW, with settle off the history was still captured every middle pass: FIXED (not captured; the list
+    compaction capture's walk did is kept, compact(depth)).
+  - LOW, the tagger sweep's comment kept the 8-value reasoning and spread(2,2) queued one grid twice: FIXED.
+  - NIT, compare_plans's doc comment was separated from it by the R3 block: FIXED (the R3 block moved above).
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

@@ -1075,6 +1075,7 @@ void check_step_loops() {
             for (auto c = least; c <= 48; ++c) counts.push_back(c);
             counts.push_back(80);
             std::map<std::int64_t, plan::EvaluationResult> answered;
+            std::size_t settle_compared = 0;
             for (const auto count : counts) {
                 const std::int64_t bindings[2] = {32, count};
                 auto result = compiled.variant->evaluate(bindings, -1);
@@ -1098,19 +1099,22 @@ void check_step_loops() {
                                                                  plan::PlanComparison{"skipping", "unskipped", 0});
                          !settle.empty())
                     fail("step loops: " + st.name + " at " + std::to_string(count) + " steps, settle check: " + settle);
+                else if (result.replay_skipped > 0)
+                    ++settle_compared;   // (a skip compared with a run: the counts the settle check says something at)
                 answered.emplace(count, std::move(result));
             }
             // (40 and 80 are always asked: least <= 40, 80 appended; a refusal of either failed above)
             if (!answered.count(40) || !answered.count(80)) continue;
             const auto& at40 = answered.at(40);
             const auto& at80 = answered.at(80);
+            if (settle_compared == 0) fail("step loops: " + st.name + ": the settle check compared no skipping answer");
             std::printf("step loops: %-16s replay ops %6llu at 40, %6llu at 80, skipped %llu, by cycles %llu at 80; "
-                        "exact at %lld-48 and 80%s\n", st.name.c_str(),
+                        "exact at %lld-48 and 80, settle check at %zu counts%s\n", st.name.c_str(),
                         static_cast<unsigned long long>(at40.replay_ops),
                         static_cast<unsigned long long>(at80.replay_ops),
                         static_cast<unsigned long long>(at80.replay_skipped),
                         static_cast<unsigned long long>(at80.replay_cycled), static_cast<long long>(least),
-                        loops.c_str());
+                        settle_compared, loops.c_str());
             if (at80.replay_skipped == 0) fail("step loops: " + st.name + " skipped no pass at 80 steps");
             if (static_cast<double>(at80.replay_ops) > 1.1 * static_cast<double>(at40.replay_ops))
                 fail("step loops: " + st.name + "'s replay grows with the steps (" + std::to_string(at40.replay_ops) +

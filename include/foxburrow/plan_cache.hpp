@@ -166,9 +166,6 @@ struct PlanComparison { const char* first; const char* second; std::uint64_t ove
 inline constexpr PlanComparison kTemplateComparison{"template", "trace", kTemplateToleranceBytes};
 // The exact tier's check: a remembered plan against a fresh trace of the same key (any amount over is safe).
 inline constexpr PlanComparison kExactComparison{"remembered", "fresh", UINT64_MAX};
-// R4 (§4) and the exact tier's check: `templated` against `traced`. Empty when they agree: every byte field
-// never under and at most `how.over_bytes` over, every other field equal, the same alternatives, the same
-// library operator counts, and the same number of nonzero allocations. Otherwise the first difference, named.
 // R3's symbol rule (§4 R3, E19): empty when `binding` is covered by `seen`, the values R4 agreed at (a value
 // verified itself, or one inside the verified range once kR3Values distinct values are verified, fewer when the
 // symbol has fewer legal values); else the reason, naming an unread symbol as such. One rule for every symbol.
@@ -177,6 +174,9 @@ std::int64_t r3_values_needed(const SymbolInfo& symbol);
 std::string r3_symbol_missing(const std::set<std::int64_t>& seen, std::int64_t binding, const SymbolInfo& symbol,
                               bool read);
 
+// R4 (§4) and the exact tier's check: `templated` against `traced`. Empty when they agree: every byte field
+// never under and at most `how.over_bytes` over, every other field equal, the same alternatives, the same
+// library operator counts, and the same number of nonzero allocations. Otherwise the first difference, named.
 std::string compare_plans(const std::vector<StageResourcePlan>& templated,
                           const std::vector<StageResourcePlan>& traced,
                           std::size_t templated_nonzero, std::size_t traced_nonzero,
@@ -204,6 +204,7 @@ struct PlanOpStats {
     PlanEvaluationQuantiles answered, unanswered;
     PlanEvaluationQuantiles preparation;   // (operators prepared for a new geometry during those evaluations,
                                            //  excluded from both: execution needs them, and they are cached)
+    PlanEvaluationQuantiles settle;        // (the settle check's unskipped replays, E19: apart from `answered`)
     std::vector<std::pair<std::string, std::uint64_t>> full_traces, discards;   // (reason, count)
     std::size_t keys = 0, variants = 0;   // (the template keys of this op the cache holds now, their variants)
     // (the answering variant's evaluation by phase, mean ms: values and guards, library uses without their
@@ -219,8 +220,9 @@ struct PlanOpStats {
 struct PlanCacheStats {
     std::size_t keys = 0, variants = 0, exact_keys = 0, memo_entries = 0;
     std::uint64_t traces = 0, evaluations = 0, memo_hits = 0, exact_hits = 0, failures = 0;
-    // The settle check (E19): fresh answers that skipped passes, replayed unskipped; and those that differed.
-    std::uint64_t settle_checks = 0, settle_differences = 0;
+    // The settle check (E19): fresh answers that skipped passes, replayed unskipped; those whose unskipped
+    // replay differed, and those whose unskipped replay did not apply or threw (each discards its variant).
+    std::uint64_t settle_checks = 0, settle_differences = 0, settle_refusals = 0;
     std::vector<PlanOpStats> ops;   // (GET /plan)
 };
 PlanCacheStats plan_cache_stats();

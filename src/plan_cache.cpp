@@ -609,7 +609,7 @@ public:
         PlanEvaluationQuantiles quantiles() const { return {count, quantile(0.5), quantile(0.99), max_ms}; }
     };
     struct OpRecord {
-        EvaluationHistogram answered, unanswered, preparation;
+        EvaluationHistogram answered, unanswered, preparation, settle;
         std::map<std::string, std::uint64_t> full_traces, discards;   // (reason, count)
         std::array<double, 4> phase_total{};   // (the answering variant's evaluation by phase, summed)
         std::uint64_t phase_count = 0;
@@ -642,7 +642,7 @@ public:
             s = stats_;
             for (const auto& [name, record] : op_records_)
                 s.ops.push_back({name.first, name.second, record.answered.quantiles(), record.unanswered.quantiles(),
-                                 record.preparation.quantiles(),
+                                 record.preparation.quantiles(), record.settle.quantiles(),
                                  {record.full_traces.begin(), record.full_traces.end()},
                                  {record.discards.begin(), record.discards.end()}, 0, 0,   // (keys, variants: below)
                                  phase_means(record), mean(record.replay_bodies, record.phase_count),
@@ -1168,29 +1168,39 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     // the fit's answer at that value is otherwise checked only by the periodic check: this checks it at every
     // value's first answer (once per memo key: later uses take the memo), with no trace. A difference asks for
     // the full trace below, whose R4 then discards the variant (the trace and the unskipped replay agree) or
-    // finds the trace's answer differs too (either way, the template is not served unproven).
+    // finds the trace's answer differs too. Either way the variant is discarded after the trace (settle_diff joins
+    // R4's verdict below): a template whose two replays disagree is a defect whichever the trace sides with, and
+    // kept it would repeat this check, a trace and this error at every new value of its range.
     std::optional<std::vector<StageResourcePlan>> unskipped;   // (a differing settle check's every-pass answer)
+    std::string settle_diff;
     if (answer && used && verify_reason.empty() && !check_due && answer_skipped > 0) {
+        const auto settling = std::chrono::steady_clock::now();
+        bool refused = false;
         try {
             const auto full = used->evaluate(request.bindings, request.key.cuda_index(), nullptr, nullptr, false);
-            const auto diff = !full.applies ? "the unskipped replay does not apply: " + full.reason
-                                            : compare_plans(*answer, full.plans, answer_nonzero, full.nonzero_allocations,
-                                                            PlanComparison{"skipping replay", "unskipped replay",
-                                                                           kTemplateToleranceBytes});
-            {
-                std::lock_guard lock(cache.mu_);
-                ++cache.stats_.settle_checks;
-                if (!diff.empty()) ++cache.stats_.settle_differences;
-            }
-            if (!diff.empty()) {
-                verify_reason = "settle check: " + diff;
-                if (full.applies) unskipped = full.plans;
-                spdlog::error("[plan] family={} op={} cuda={} {}: the settle extrapolation's answer differs from the "
-                              "unskipped replay ({} passes skipped): {}", request.key.family(), request.key.op(),
-                              request.key.cuda_index(), request.detail, answer_skipped, bounded_text(diff, 400));
-            }
+            refused = !full.applies;
+            settle_diff = refused ? "the unskipped replay does not apply: " + full.reason
+                                  : compare_plans(*answer, full.plans, answer_nonzero, full.nonzero_allocations,
+                                                  PlanComparison{"skipping replay", "unskipped replay",
+                                                                 kTemplateToleranceBytes});
+            if (!refused && !settle_diff.empty()) unskipped = full.plans;
         } catch (const std::exception& e) {
-            verify_reason = std::string("settle check could not replay: ") + e.what();
+            refused = true;
+            settle_diff = std::string("the unskipped replay threw: ") + e.what();
+        }
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - settling).count();
+        {
+            std::lock_guard lock(cache.mu_);
+            ++cache.stats_.settle_checks;
+            if (refused) ++cache.stats_.settle_refusals;
+            else if (!settle_diff.empty()) ++cache.stats_.settle_differences;
+            cache.op_records_[{request.key.family(), request.key.op()}].settle.add(ms);
+        }
+        if (!settle_diff.empty()) {
+            verify_reason = "settle check: " + settle_diff;
+            spdlog::error("[plan] family={} op={} cuda={} {}: the settle extrapolation's answer ({} passes skipped) is "
+                          "not the unskipped replay's: {}", request.key.family(), request.key.op(),
+                          request.key.cuda_index(), request.detail, answer_skipped, bounded_text(settle_diff, 400));
         }
     }
     if (!answer || !verify_reason.empty() || check_due) {
@@ -1229,8 +1239,13 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             }
             if (!answer) throw;
             // (a check or verification that could not trace leaves the job its template answer; after a settle
-            //  check that differed, the unskipped replay's: every pass run, no extrapolation)
+            //  check that differed, the unskipped replay's: every pass run, no extrapolation; after one whose
+            //  unskipped replay refused or threw, there is none, and the answer served is unverified: said so)
             if (unskipped) answer = std::move(unskipped);
+            else if (!settle_diff.empty())
+                spdlog::error("[plan] family={} op={} cuda={} {}: serving the settle extrapolation's answer unverified "
+                              "(its unskipped replay failed and so did the full trace)", request.key.family(),
+                              request.key.op(), request.key.cuda_index(), request.detail);
             spdlog::warn("[plan] family={} op={} cuda={} {}: the full trace for {} failed: {}", request.key.family(),
                          request.key.op(), request.key.cuda_index(), request.detail,
                          check_due ? "the periodic check" : "verification", e.what());
@@ -1276,6 +1291,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         std::string r4_diff, replays;
         try {
             if (answer) r4_diff = compare_plans(*answer, traced.plans, answer_nonzero, traced.nonzero);
+            // (the settle check's disagreement discards the variant as R4's does, the trace answering the job)
+            if (r4_diff.empty() && !settle_diff.empty())
+                r4_diff = "the variant's skipping and unskipped replays differ (settle check): " + settle_diff;
             bool still_current = false;
             if (!r4_diff.empty() && used && traced.variant) {
                 std::lock_guard lock(entry->mu);

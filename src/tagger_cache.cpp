@@ -897,20 +897,23 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
         // and a value lies inside the verified range (E19), so the two extremes cover every value between, and
         // every symbol of every key is covered after a handful of full traces. A side of 1 is
         // a key count, not a symbol (PlanRequest::size, S3), so the grids are three keys: one row (the width a
-        // symbol), one column (the height), and both sides 2 or more (both symbols). Each is spread with the
-        // other side at its least: 1 for the first two, 2 for the third (whose sides reach maxseq / 2). In
-        // rows-then-columns order every new side lay past the range verified so far, and in the third key a
-        // row of 2 held its height at one value seen while the width ran, so every grid of rows 2 to 9 traced
-        // (1,402 traces of R3's values check, 268 of its range, in a 5,044-grid sweep: 12-17). The set of
-        // grids, the seat (each field's largest over every grid) and the largest grid (ties by rank) are
-        // unchanged.
+        // symbol), one column (the height), and both sides 2 or more (both symbols). Each key's extremes are
+        // taken with the other side at its least: 1 for the first two, 2 for the third (whose sides reach
+        // maxseq / 2). The order is what this buys: swept rows-then-columns with nothing first, every new side
+        // lies past the range verified so far and is traced in full (measured 12-17, before any spread: 1,670
+        // full traces in a 5,044-grid sweep). The set of grids, the seat (each field's largest over every grid)
+        // and the largest grid (ties by rank) are unchanged: only the order is.
         std::vector<std::pair<int, int>> first;
         const auto spread = [&](int least, int other) {
             const int most = std::min(side, kJTP3MaxSeqLen / other);
             if (most < least) return;
+            // (each grid once: least == other names one grid both ways, and least == most one value)
+            const auto add = [&](std::pair<int, int> grid) {
+                if (std::find(first.begin(), first.end(), grid) == first.end()) first.push_back(grid);
+            };
             for (const int value : {least, most}) {
-                first.emplace_back(value, other);
-                first.emplace_back(other, value);
+                add({value, other});
+                add({other, value});
             }
         };
         spread(2, 1);

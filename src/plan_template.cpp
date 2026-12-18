@@ -1664,10 +1664,12 @@ private:
             }
             const auto nonzero_before = nonzero;
             run_pass(node, depth);
-            if (middle) {
+            if (middle && settle_) {   // (the history only settling reads: none without it)
                 history.push_back(capture(depth, pass, head, slots_before, loop));
                 history.back().nonzero = nonzero - nonzero_before;
                 if (history.size() > window) history.erase(history.begin());
+            } else if (middle) {
+                compact(depth);   // (what capture's walk also does: the loop's list holds live keys only)
             }
             for (std::size_t k = 0; k < sims_.size(); ++k) {
                 const auto w = windows_[k].back();

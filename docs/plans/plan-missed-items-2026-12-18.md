@@ -350,6 +350,11 @@ Work is engine-first within a tier so one build and one test round cover as much
 - 2.2a, 2.2b CLOSED 12-18 by the design's reading (to be re-read by me before it is called DONE): (a) fixed
   by 8d38d78b / 0ea8fabb, periodic checks at 1024x680 tile=0 passed on both cards 07:03:24; (b) fixed by A1,
   template+verify and template+check passed since 06:50, no "no output's storage" line.
+- 2.2d OPEN 12-18 09:21 (design file E20): `h3_dit_sample`'s template was discarded on glucose at 09:06 at
+  its ninth variant: three owned loops' pass-count classes (`h3_qkv_owned`, `sage3_heads_owned`, `h3_head`)
+  and guard 40 each split the key into variants, and their product passes the limit of 8. To read: what value
+  drives those pass counts, why a new pass count makes a variant and not a class inside one, what guard 40
+  compares. Fix with the next build, before the P3 window is restarted.
 - 2.2c ROOT CAUSE FOUND 12-18 (DESIGN 2.2 below): `Tensor::contiguous()` aliases or copies before any
   operator is dispatched, so the trace holds no guard; the RRDB crop aliases only when the tile divides both
   sides. Fix designed: rule S9 (`plan::layout_facts`, layout flags guarded at first use and checked against

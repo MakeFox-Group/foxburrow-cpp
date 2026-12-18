@@ -521,6 +521,33 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   with no variant yet, 5 periodic checks, 4 no variant applies. sdxl/vae_decode: 1,525, 429, 450 traces, share
   50%, 73%, 73%. Those remaining kinds fall as a key's sizes are seen: P3's readings, on prod-shaped traffic.
 
+- [ ] **E20** (FOUND 12-18 09:21 local, P3 reading on build 1ef234eb, up since 06:50; OPEN, cause not yet
+  read) **h3/h3_dit_sample: template discarded at its ninth variant.** Log, 09:06:04, cuda:0, 576x576, job
+  35597875: "template discarded, the key is served by exact traces: a ninth variant (the limit is 8): a size is
+  pinned to a value"; the trace's reason "no variant applies: variant 1: guard 40 does not hold at
+  foxburrowd+0x150f7af; variant 2: guard 40 does not hold at (the same site)". The key went 3 variants (07:25)
+  -> 4 (07:42, guard 40) -> 5 (07:48, "loop sage3_heads_owned runs 1 passes; its bodies serve 2" and "loop
+  h3_qkv_owned runs 3 passes; its bodies serve 4 or more") -> 6 (08:31, guard 40 again) -> 8 (08:57 and 09:01,
+  the same two loops and "loop h3_head runs 3 passes; its bodies serve 4 or more"), then the ninth. One key
+  serves the sizes 544x544, 576x576, 448x640, 512x608, 416x608, 384x640, 448x672; the SAME size (576x576)
+  meets different pass counts of the owned loops on different jobs, so the split is not by picture size alone
+  (text length or frame count, to be read). What is to be read before any fix: which value drives the pass
+  counts of `h3_qkv_owned`, `sage3_heads_owned`, `h3_head`; why a pass count outside a variant's body classes
+  makes a NEW VARIANT (the product of three loops' classes and guard 40 passes 8) where the SDXL step loop
+  adds a class inside one variant ("R3: a loop count class"); what guard 40 at foxburrowd+0x150f7af compares.
+  Since the discard the key is served by exact traces (196-473 ms each, 6 in 7 minutes). The job ran. Fix owed
+  with the next build; the 06:50 window is void for h3_dit_sample as for rrdb.
+- **P3 READING 12-18 09:21 local (build 1ef234eb, 06:50-09:19, prod-shaped traffic on glucose):** settle
+  checks 3,677, differences 0, refusals 0, errors 0. Traces 6,774; evaluations 13,812; keys 1,514; variants
+  2,074. Discards: rrdb 2 (the 08:21 event on both cards; root cause and fix in the to-do plan, 2.2c) and
+  h3_dit_sample 1 (E20). No other op has a discard. Template answers against full traces, by op: vae_decode
+  6,574 answered (R3 range 1,646, division 308, loop class 232, no variant applies 278); vae_encode 1,177;
+  denoise_base 168 (no variant applies 64); denoise_hires 22 against 94 "no variant yet"; text_encode 32
+  against 122 "no variant yet" and 30 periodic checks; moss_dit_sample 76 (no variant yet 86, range 68);
+  moss_vae_decode 84 (no variant yet 106); ltx_vae_decode 102 (no variant applies 54); tagger 5,040 answered
+  on 8 traces. Items 3, 4, 5, 8, 9, 11, 12 stay open: two ops discarded in the window, and "no variant yet"
+  still leads on the SDXL hires and MOSS ops, so traces have not settled.
+
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

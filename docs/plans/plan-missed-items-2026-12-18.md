@@ -539,7 +539,7 @@ Bot:
 
 ### Tier 7: unused code and housekeeping
 - 7.1 WRITTEN 12-18 (7f93683e; audited clean; the engine build is held until P3's 13:03 closing reading): remove `UseTotals`, LTX `stream_depth` and `stream_path_`, the rules check's dead `valid` field (E.34-36).
-- 7.2 (the design text naming `evalbench.cpp`: DONE 12-18, 0e8d334c; the rest open) Design text naming files that do not exist; prove.py wording; tools calling `Tensor::norm` (E.39).
+- 7.2 WRITTEN 12-18 (the design text naming `evalbench.cpp`: 0e8d334c; the three tools' `Tensor::norm` calls are `at::linalg_vector_norm` as the engine's are: to compile with the tools round; prove.py's two messages read 12-18 and say what the code does, `folded_groups(5)` and "parts under 5 sizes are not judged": closed). Was: design text naming files that do not exist; prove.py wording; tools calling `Tensor::norm` (E.39).
 - 7.3 DONE 12-18: my prod monitor no longer reports user-limit notices or admin queue-search timeouts (E.40).
 - 7.4 DONE 12-18 (7f93683e): `ithp` deleted; `__pycache__` ignored (E.37).
 - 7.5 DONE 12-18: `~/claude-fable`'s old plan files. Removed: design-per-job-lock (built: `FoxQueue.LockJobAsync`),

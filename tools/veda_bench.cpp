@@ -85,7 +85,7 @@ torch::Tensor dense_sage(const torch::Tensor& q, const torch::Tensor& k, const t
 
 double relative_error(const torch::Tensor& got, const torch::Tensor& want) {
     const auto g = got.to(torch::kFloat32), w = want.to(torch::kFloat32);
-    return (g - w).norm().item<double>() / std::max(w.norm().item<double>(), 1e-20);
+    return at::linalg_vector_norm(g - w).item<double>() / std::max(at::linalg_vector_norm(w).item<double>(), 1e-20);
 }
 
 }  // namespace

@@ -112,7 +112,7 @@ int main() {
     const auto linear = [&](const Adapter& adapter, const at::Tensor& input, const at::Tensor& base_out) {
         return foxburrow::train::apply_linear_adapter(adapter, input, base_out, weight, bias);
     };
-    const auto magnitude = [&] { return weight.norm(2, std::vector<std::int64_t>{1}) * 1.1; };
+    const auto magnitude = [&] { return at::linalg_vector_norm(weight, 2, at::IntArrayRef{1}) * 1.1; };
     bool ok = true;
 
     {

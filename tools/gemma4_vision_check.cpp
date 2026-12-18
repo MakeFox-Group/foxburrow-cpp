@@ -43,7 +43,7 @@ torch::Tensor read_f32(const std::filesystem::path& path, std::vector<std::int64
 // ||a - ref|| / ||ref||, and the lowest per-row cosine similarity.
 std::pair<double, double> error(const torch::Tensor& a, const torch::Tensor& ref) {
     const auto af = a.to(torch::kCPU, torch::kFloat32), rf = ref.to(torch::kCPU, torch::kFloat32);
-    const double rel = (af - rf).norm().item<double>() / rf.norm().item<double>();
+    const double rel = at::linalg_vector_norm(af - rf).item<double>() / at::linalg_vector_norm(rf).item<double>();
     const double cos = torch::cosine_similarity(af, rf, 1).min().item<double>();
     return {rel, cos};
 }

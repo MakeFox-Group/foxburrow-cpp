@@ -15,6 +15,8 @@
 #include "foxburrow/pool_simulation.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
+#include <mutex>
+#include <atomic>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -96,8 +98,9 @@ struct ProgramSite {               // one allocation of a body
     // The operator that made it in the trace compiled ("aten::conv2d", a use's kind): for diagnostics only,
     // never stored (a variant read from the store has none).
     std::string maker{};
-    // A stage input's own storage (fb::meta_input): read_symbols does not count its size as a read. Known
-    // only right after compiling (never stored), where C2 asks.
+    // A stage input's own storage (fb::meta_input): read_symbols does not count its size as a read. Stored
+    // with the variant (it was not: a variant read from the store then counted such a symbol as read, wrote
+    // its value into the memo key where a fresh one writes `*`, and so missed the memo after every restart).
     bool input = false;
 };
 
@@ -234,8 +237,23 @@ public:
     // R3's entries (§4): the division nodes and loops whose facts a job's signature records.
     const std::vector<ExprId>& division_nodes() const noexcept { return divisions_; }
 
-    // Serialisation support (§8).
+    // Serialisation support (plan_store.hpp).
     PlanVariant() = default;
+    // The store's name for this variant's body, the SHA-256 of its encoding: set once, by the reader that
+    // decoded it or by the writer that first encoded it (a variant never changes once compiled, so its
+    // body is written once and its key's later saves name it). Null until then.
+    const std::string* stored_digest() const noexcept {
+        return digest_set_.load(std::memory_order_acquire) ? &digest_ : nullptr;
+    }
+    void set_stored_digest(std::string digest) const {
+        std::call_once(digest_once_, [&] {
+            digest_ = std::move(digest);
+            digest_set_.store(true, std::memory_order_release);
+        });
+    }
+    mutable std::once_flag digest_once_;
+    mutable std::string digest_;
+    mutable std::atomic<bool> digest_set_{false};
     ExprPool pool_;
     Program program_;
     std::vector<Guard> guards_;

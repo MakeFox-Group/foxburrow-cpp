@@ -1,7 +1,7 @@
 // plan_eval_bench — a stored template's evaluation time, alone (design-unified-plan-system-2026-12-16.md
 // §12's 2 ms bar), out of the daemon: no other job's trace on the CPU, the same file a job's evaluation reads.
 //
-//   plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] <file.tpl | directory>...
+//   plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] <k/file.key | store directory>...
 //
 // Each variant of each file is evaluated at bindings drawn from its own verified values (R3's sets: the i-th
 // binding takes each symbol's i-th verified value, the last one when a symbol has fewer), R times each. The
@@ -91,14 +91,17 @@ int main(int argc, char** argv) {
         else if (arg == "--guards") guards = true;
         else if (arg == "--idle" && i + 1 < argc) idle_ms = std::max(0, std::atoi(argv[++i]));
         else if (std::filesystem::is_directory(arg)) {
-            for (const auto& entry : std::filesystem::directory_iterator(arg))
-                if (entry.path().extension() == ".tpl") files.push_back(entry.path());
+            // (a store's build directory, or its k/ directory of key files)
+            const auto keys = std::filesystem::is_directory(std::filesystem::path(arg) / "k") ? std::filesystem::path(arg) / "k"
+                                                                                               : std::filesystem::path(arg);
+            for (const auto& entry : std::filesystem::directory_iterator(keys))
+                if (entry.path().extension() == ".key") files.push_back(entry.path());
         } else {
             files.emplace_back(arg);
         }
     }
     if (files.empty()) {
-        std::fprintf(stderr, "usage: plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] <file.tpl | directory>...\n");
+        std::fprintf(stderr, "usage: plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] <k/file.key | store directory>...\n");
         return 2;
     }
     std::sort(files.begin(), files.end());

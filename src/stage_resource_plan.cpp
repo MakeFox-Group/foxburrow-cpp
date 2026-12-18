@@ -305,8 +305,12 @@ std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const
         request.detail += (request.detail.empty() ? "" : " ") + size.name + "=" + std::to_string(size.value);
     }
     // (a size of 0 or 1 is a key count even when asked as a symbol: PlanRequest::size)
-    request.templated = symbols && !request.symbols.empty();
-    request.key.flag("sized_by_symbols", request.templated);
+    // Always a template, with no symbol too (a model whose sizes are all key counts: birefnet): a compiled
+    // trace answered by evaluation, its operators prepared again from its uses, and kept on disk, as the
+    // SDXL text encoder's is. (Exact-tier plans have no program to prepare operators from and are not
+    // stored: such a model was traced again after every restart.) The key's flag keeps its meaning.
+    request.templated = true;
+    request.key.flag("sized_by_symbols", symbols && !request.symbols.empty());
     std::deque<StageResourcePlan> traced;   // (the drafts' plans, alive until plan_stage returns)
     request.trace = [&](std::span<const plan::Dim> values) {
         std::vector<plan::Dim> dims;

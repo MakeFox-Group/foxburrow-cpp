@@ -1149,7 +1149,7 @@ int main(int argc, char** argv) {
                 // Each card model's measured stage compute (placement's runtime per card).
                 foxburrow::configure_compute_fits(cdir.empty() ? std::filesystem::path{} : cdir / "compute_fits.tsv");
                 // Plan templates, per build (plan_store.hpp).
-                foxburrow::plan::store::configure(cdir);
+                foxburrow::plan::store::configure(cdir, ini.caches.plan_disk_cache_gib);
             }
             rt.anima.cfg_interval_enabled   = ini.anima.cfg_interval;
             rt.anima.fbcache_enabled        = ini.anima.fbcache;

@@ -1,12 +1,15 @@
 #include "foxburrow/plan_store.hpp"
 
 #include "foxburrow/content_digest.hpp"
+#include "foxburrow/file_publish.hpp"
+#include "foxburrow/varint.hpp"
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 #include <cudnn.h>
 #include <spdlog/spdlog.h>
 
+#include <elf.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -21,6 +24,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -33,15 +38,24 @@ namespace {
 // (4: once-a-stage work, design B17; 6: count classes 4-8, one a settle period that may skip, 16-bit seen sets)
 constexpr std::uint32_t kFormat = 8;   // (8: where each guard and loop runs, why each variant was made, two facts a division)
 
-// ---- canonical little-endian fields ----------------------------------------------------------------------------
+// ---- fields: varints (signed ones zigzag), doubles as 8 little-endian bytes ---------------------------------
+// (fixed 8-byte integers made the store 5.45 times larger: nearly every field is a small index)
+
+void put_fixed64(std::string& out, std::uint64_t v) {
+    for (int i = 0; i < 8; ++i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
+}
+std::uint64_t get_fixed64(std::string_view in, std::size_t at) {
+    if (in.size() < 8 || at > in.size() - 8) throw std::runtime_error("plan store: truncated");
+    std::uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= static_cast<std::uint64_t>(static_cast<unsigned char>(in[at + i])) << (8 * i);
+    return v;
+}
 
 class Writer {
 public:
-    void u64(std::uint64_t v) {
-        for (int i = 0; i < 8; ++i) out_.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
-    }
-    void i64(std::int64_t v) { u64(static_cast<std::uint64_t>(v)); }
-    void f64(double v) { u64(std::bit_cast<std::uint64_t>(v)); }
+    void u64(std::uint64_t v) { put_varint(out_, v); }
+    void i64(std::int64_t v) { put_zigzag(out_, v); }
+    void f64(double v) { put_fixed64(out_, std::bit_cast<std::uint64_t>(v)); }
     void str(std::string_view s) {
         u64(s.size());
         out_.append(s);
@@ -60,27 +74,34 @@ class Reader {
 public:
     explicit Reader(std::string_view in) : in_(in) {}
     std::uint64_t u64() {
-        if (in_.size() - at_ < 8) throw std::runtime_error("plan store: truncated");
-        std::uint64_t v = 0;
-        for (int i = 0; i < 8; ++i) v |= static_cast<std::uint64_t>(static_cast<unsigned char>(in_[at_ + i])) << (8 * i);
-        at_ += 8;
-        return v;
+        try {
+            return get_varint(in_, at_);
+        } catch (const std::runtime_error& e) {
+            throw std::runtime_error(std::string("plan store: ") + e.what());
+        }
     }
-    std::int64_t i64() { return static_cast<std::int64_t>(u64()); }
-    double f64() { return std::bit_cast<double>(u64()); }
+    std::int64_t i64() {
+        const auto v = u64();
+        return static_cast<std::int64_t>(v >> 1) ^ -static_cast<std::int64_t>(v & 1);
+    }
+    double f64() {
+        const auto v = get_fixed64(in_, at_);
+        at_ += 8;
+        return std::bit_cast<double>(v);
+    }
     std::uint32_t u32() {
         const auto v = u64();
         if (v > 0xffffffffu) throw std::runtime_error("plan store: a 32-bit field out of range");
         return static_cast<std::uint32_t>(v);
     }
+    // (an element is a byte at least, so a count past the bytes left is no count)
     std::size_t count() {
         const auto n = u64();
-        if (n > in_.size()) throw std::runtime_error("plan store: a count beyond the payload");
+        if (n > in_.size() - at_) throw std::runtime_error("plan store: a count beyond the payload");
         return static_cast<std::size_t>(n);
     }
     std::string str() {
         const auto n = count();
-        if (in_.size() - at_ < n) throw std::runtime_error("plan store: truncated string");
         std::string s(in_.substr(at_, n));
         at_ += n;
         return s;
@@ -97,10 +118,6 @@ private:
 };
 
 // ---- plans ---------------------------------------------------------------------------------------------------
-
-bool storable(const StageResourcePlan& p) {
-    return p.retained_components.empty() && p.component_transfers.empty() && p.prepared_models.empty();
-}
 
 void write_run_when(Writer& w, const RunWhen& when) {
     w.list(when, [&](const std::pair<std::uint32_t, std::int64_t>& need) { w.u64(need.first); w.i64(need.second); });
@@ -148,10 +165,13 @@ StageResourcePlan read_plan(Reader& r) {
 
 // ---- files -----------------------------------------------------------------------------------------------------
 
+constexpr std::string_view kKeyMagic = "FBPK", kBodyMagic = "FBPV";
+constexpr std::string_view kTag = "plan-store";
+
 // (never destroyed, like writer_state: the detached writer reads them while statics are torn down)
 std::mutex& mu = *new std::mutex;
 std::filesystem::path& directory = *new std::filesystem::path;   // empty: memory only
-std::string& hash = *new std::string;
+std::uintmax_t budget_bytes = 0;                                 // 0: no limit (under mu)
 int lock_fd = -1;
 
 std::string sha256(std::string_view bytes) {
@@ -160,49 +180,115 @@ std::string sha256(std::string_view bytes) {
     return d.finish();
 }
 
-std::string key_digest(const std::string& key) { return sha256(key); }
-
-std::string frame(const std::string& payload) {
-    Writer w;
-    w.bytes() = "FBPL";
-    w.u64(kFormat);
-    w.u64(payload.size());
-    w.bytes() += payload;
-    w.bytes() += sha256(payload);
-    return std::move(w.bytes());
+std::filesystem::path store_directory() {
+    std::lock_guard lock(mu);
+    return directory;
+}
+std::filesystem::path key_path(const std::filesystem::path& dir, const std::string& key) {
+    return dir / "k" / (sha256(key) + ".key");
+}
+std::filesystem::path body_path(const std::filesystem::path& dir, const std::string& digest) {
+    return dir / "v" / (digest + ".var");
 }
 
-std::optional<std::string> unframe(const std::string& file) {
-    if (file.size() < 4 + 16 + 64 || file.compare(0, 4, "FBPL") != 0) return std::nullopt;
-    Reader r(std::string_view(file).substr(4, 16));
-    if (r.u64() != kFormat) return std::nullopt;
-    const auto length = r.u64();
-    if (file.size() != 4 + 16 + length + 64) return std::nullopt;
-    std::string payload = file.substr(20, length);
-    if (sha256(payload) != file.substr(20 + length)) return std::nullopt;
-    return payload;
-}
-
-std::string compute_build_hash() {
-    ContentDigest d;
-    d.field("foxburrow-plan-build-v1");
-    std::error_code ec;
-    d.field(std::filesystem::read_symlink("/proc/self/exe", ec).string());
-    std::ifstream maps("/proc/self/maps");
-    std::map<std::string, int> files;
-    for (std::string line; std::getline(maps, line);) {
-        const auto slash = line.find('/');
-        if (slash != std::string::npos) files.emplace(line.substr(slash), 0);
+// gc.lock, held for the object's life: shared by a writer around a body-and-key pair and by a load, exclusive
+// by a sweep, so a sweep sees every body either named by a published key file or orphaned, and no load
+// reads a key whose bodies are being removed. (flock is per open description: two threads of one process
+// exclude each other as two processes do.)
+class GcLock {
+public:
+    GcLock(const std::filesystem::path& dir, int operation) {
+        fd_ = ::open((dir / "gc.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd_ >= 0 && ::flock(fd_, operation) != 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
     }
-    files.emplace(std::filesystem::read_symlink("/proc/self/exe", ec).string(), 0);
-    for (const auto& [path, unused] : files) {
+    ~GcLock() { if (fd_ >= 0) ::close(fd_); }
+    GcLock(const GcLock&) = delete;
+    GcLock& operator=(const GcLock&) = delete;
+    bool held() const noexcept { return fd_ >= 0; }
+private:
+    int fd_ = -1;
+};
+
+std::string read_whole(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot be read");
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    return std::move(buffer).str();
+}
+
+// ---- the build id ------------------------------------------------------------------------------------------------
+
+// An ELF file's NT_GNU_BUILD_ID note (the linker's hash of the file's contents), read from its program
+// headers with plain reads. nullopt: not an ELF file. An empty string: an ELF file with no such note.
+std::optional<std::string> elf_build_id(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    Elf64_Ehdr header{};
+    if (!in.read(reinterpret_cast<char*>(&header), sizeof(header)) || std::memcmp(header.e_ident, ELFMAG, SELFMAG) != 0)
+        return std::nullopt;
+    if (header.e_ident[EI_CLASS] != ELFCLASS64 || header.e_phentsize != sizeof(Elf64_Phdr)) return std::string{};
+    for (std::uint32_t i = 0; i < header.e_phnum; ++i) {
+        Elf64_Phdr segment{};
+        in.clear();
+        in.seekg(static_cast<std::streamoff>(header.e_phoff + std::uint64_t{i} * sizeof(Elf64_Phdr)));
+        if (!in.read(reinterpret_cast<char*>(&segment), sizeof(segment))) return std::string{};
+        if (segment.p_type != PT_NOTE || segment.p_filesz > (std::uint64_t{1} << 20)) continue;
+        std::string notes(segment.p_filesz, '\0');
+        in.seekg(static_cast<std::streamoff>(segment.p_offset));
+        if (!in.read(notes.data(), static_cast<std::streamsize>(notes.size()))) continue;
+        const auto align = [&](std::size_t n) { return (n + 3) & ~std::size_t{3}; };
+        for (std::size_t at = 0; at + sizeof(Elf64_Nhdr) <= notes.size();) {
+            Elf64_Nhdr note{};
+            std::memcpy(&note, notes.data() + at, sizeof(note));
+            const auto name_at = at + sizeof(note);
+            const auto desc_at = name_at + align(note.n_namesz);
+            if (desc_at > notes.size() || note.n_descsz > notes.size() - desc_at) break;
+            if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4 && std::memcmp(notes.data() + name_at, "GNU", 4) == 0)
+                return notes.substr(desc_at, note.n_descsz);
+            at = desc_at + align(note.n_descsz);
+        }
+    }
+    return std::string{};
+}
+
+std::string compute_build_id() {
+    ContentDigest d;
+    d.field("foxburrow-plan-build-v2");
+    std::error_code ec;
+    std::set<std::string> files;
+    {
+        std::ifstream maps("/proc/self/maps");
+        for (std::string line; std::getline(maps, line);) {
+            const auto slash = line.find('/');
+            if (slash != std::string::npos) files.insert(line.substr(slash));
+        }
+    }
+    const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec).string();
+    if (!exe.empty()) files.insert(exe);
+    // Code only: the ELF files (the binary and its libraries). A data file that happens to be mapped (a
+    // model, a locale archive) is no part of the build, and which are mapped at this moment is chance.
+    std::size_t counted = 0, without = 0;
+    for (const auto& path : files) {
         struct stat st{};
-        if (::stat(path.c_str(), &st) != 0) continue;
+        if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        const auto id = elf_build_id(path);
+        if (!id) continue;
         d.field(path);
-        d.integer(static_cast<std::uint64_t>(st.st_size));
-        d.integer(static_cast<std::uint64_t>(st.st_mtim.tv_sec));
-        d.integer(static_cast<std::uint64_t>(st.st_mtim.tv_nsec));
-        d.integer(static_cast<std::uint64_t>(st.st_ino));
+        ++counted;
+        if (!id->empty()) {
+            d.field(*id);
+            continue;
+        }
+        // (no build id note: the file's bytes are its identity)
+        ++without;
+        std::ifstream in(path, std::ios::binary);
+        std::string block(1 << 20, '\0');
+        while (in.read(block.data(), static_cast<std::streamsize>(block.size())) || in.gcount() > 0)
+            d.bytes(block.data(), static_cast<std::size_t>(in.gcount()));
+        spdlog::info("[plan-store] {} has no build id: its contents are hashed into the build id", path);
     }
     int runtime = 0, driver = 0;
     cudaRuntimeGetVersion(&runtime);
@@ -211,8 +297,121 @@ std::string compute_build_hash() {
     d.integer(static_cast<std::uint64_t>(driver));
     d.integer(static_cast<std::uint64_t>(cudnnGetVersion()));
     d.integer(static_cast<std::uint64_t>(cublasLtGetVersion()));
-    return d.finish();
+    // (the kernel driver's full version: an update inside one CUDA API version is another build)
+    std::string kernel_driver;
+    {
+        std::ifstream version("/proc/driver/nvidia/version");
+        std::getline(version, kernel_driver);
+    }
+    d.field(kernel_driver);
+    auto id = d.finish();
+    spdlog::info("[plan-store] build id {} ({} files, {} without a build id)", id.substr(0, 16), counted, without);
+    return id;
 }
+
+// ---- a key file's payload ------------------------------------------------------------------------------------
+
+struct VariantRecord {
+    std::string digest;   // the body's name (hex)
+    std::vector<std::uint8_t> division_seen;
+    std::vector<std::uint16_t> class_seen;
+    std::string created_by;
+    std::vector<std::set<std::int64_t>> verified;
+};
+struct KeyRecord {
+    std::string key;
+    bool exact_only = false;
+    std::string reason;
+    std::vector<VariantRecord> variants;
+};
+
+std::string encode_key(const KeyRecord& k) {
+    Writer w;
+    w.str(k.key);
+    w.u64(k.exact_only);
+    w.str(k.reason);
+    w.list(k.variants, [&](const VariantRecord& v) {
+        w.str(v.digest);
+        w.list(v.division_seen, [&](std::uint8_t b) { w.u64(b); });
+        w.list(v.class_seen, [&](std::uint16_t b) { w.u64(b); });
+        w.str(v.created_by);
+        // (each set ascending: its first value, then the gaps)
+        w.list(v.verified, [&](const std::set<std::int64_t>& s) {
+            w.u64(s.size());
+            std::int64_t last = 0;
+            bool first = true;
+            for (const auto x : s) {
+                if (first) w.i64(x);
+                else w.u64(static_cast<std::uint64_t>(x) - static_cast<std::uint64_t>(last));
+                first = false;
+                last = x;
+            }
+        });
+    });
+    return std::move(w.bytes());
+}
+
+KeyRecord decode_key(std::string_view payload) {
+    Reader r(payload);
+    KeyRecord k;
+    k.key = r.str();
+    k.exact_only = r.u64() != 0;
+    k.reason = r.str();
+    r.list([&] {
+        VariantRecord v;
+        v.digest = r.str();
+        if (v.digest.size() != 64 || v.digest.find_first_not_of("0123456789abcdef") != std::string::npos)
+            throw std::runtime_error("a variant's name is not a digest");
+        r.list([&] { v.division_seen.push_back(static_cast<std::uint8_t>(r.u64())); });
+        r.list([&] { v.class_seen.push_back(static_cast<std::uint16_t>(r.u64())); });
+        v.created_by = r.str();
+        r.list([&] {
+            std::set<std::int64_t> s;
+            const auto n = r.count();
+            std::int64_t last = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto value = i == 0 ? r.i64() : static_cast<std::int64_t>(static_cast<std::uint64_t>(last) + r.u64());
+                if (i > 0 && value <= last) throw std::runtime_error("a verified set is not ascending");
+                s.insert(s.end(), value);
+                last = value;
+            }
+            v.verified.push_back(std::move(s));
+        });
+        // (four classes a node: a bit past them is no state this build wrote)
+        if (std::any_of(v.division_seen.begin(), v.division_seen.end(), [](std::uint8_t b) { return b > 15; }))
+            throw std::runtime_error("verification state holds a division class that does not exist");
+        k.variants.push_back(std::move(v));
+    });
+    if (!r.done()) throw std::runtime_error("trailing bytes");
+    return k;
+}
+
+KeyRecord read_key_record(const std::filesystem::path& path) { return decode_key(unframe(kKeyMagic, read_whole(path))); }
+
+// A body by its name, checked (frame, checksum, name, decode) and given its digest.
+std::shared_ptr<PlanVariant> read_body(const std::filesystem::path& dir, const std::string& digest) {
+    const auto payload = unframe(kBodyMagic, read_whole(body_path(dir, digest)));
+    if (sha256(payload) != digest) throw std::runtime_error("its name is not its contents' digest");
+    auto variant = decode_variant(payload);
+    variant->set_stored_digest(digest);
+    return variant;
+}
+
+StoredVariant stored_variant(VariantRecord&& record, std::shared_ptr<PlanVariant> variant) {
+    if (record.division_seen.size() != variant->division_nodes().size() ||
+        record.class_seen.size() != variant->program().loops.size() ||
+        record.verified.size() != variant->pool().symbols().size())
+        throw std::runtime_error("verification state does not fit its variant");
+    StoredVariant v;
+    v.variant = std::move(variant);
+    v.division_seen = std::move(record.division_seen);
+    v.class_seen = std::move(record.class_seen);
+    v.verified = std::move(record.verified);
+    v.created_by = std::move(record.created_by);
+    return v;
+}
+
+// ---- the writer, the budget and the sweep ---------------------------------------------------------------------
 
 // The background writer: the latest state per key. (Never destroyed: the detached writer may still be
 // waiting on them while static objects are torn down at exit.)
@@ -220,97 +419,235 @@ struct WriterState {
     std::mutex mu;
     std::condition_variable cv;
     std::map<std::string, StoredKey> pending;
+    bool boot_sweep = false;   // configure asks for one: the first thing the writer does
     bool started = false;
 };
 WriterState& writer_state() {
     static auto* state = new WriterState;
     return *state;
 }
+// (the writer thread's own: the store's apparent bytes, from a scan at its start and each write since)
+std::uintmax_t store_bytes = 0;
 
-// A variant's encoding, made once: a variant never changes after it is compiled, but its key is saved again
-// at every verification it gains (R3's seen values), and re-encoding every variant each time was 230 ms of
-// the writer's CPU over 16 SDXL jobs (perf, glucose 12-17). Only the writer thread calls this. An entry
-// whose variant is gone is pruned when the cache outgrows twice what it held after the last prune.
-const std::string& encoded(const std::shared_ptr<const PlanVariant>& v) {
-    // (never destroyed, like writer_state: the detached writer may run while statics are torn down)
-    static auto& cache =
-        *new std::unordered_map<const PlanVariant*, std::pair<std::weak_ptr<const PlanVariant>, std::string>>;
-    static std::size_t prune_at = 64;
-    if (const auto it = cache.find(v.get()); it != cache.end() && it->second.first.lock() == v) return it->second.second;
-    if (cache.size() >= prune_at) {
-        std::erase_if(cache, [](const auto& e) { return e.second.first.expired(); });
-        prune_at = std::max<std::size_t>(64, cache.size() * 2);
+std::uintmax_t size_of(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto n = std::filesystem::file_size(path, ec);
+    return ec ? 0 : n;
+}
+
+struct Listing {
+    std::vector<UsedFile> keys;
+    std::map<std::string, std::uintmax_t> bodies;   // digest -> bytes
+    std::uintmax_t bytes = 0;
+};
+Listing list_store(const std::filesystem::path& dir) {
+    Listing l;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(dir / "k", ec)) {
+        if (entry.path().extension() != ".key") continue;
+        std::error_code e2;
+        const auto used = std::filesystem::last_write_time(entry.path(), e2);
+        if (e2) continue;
+        l.keys.push_back({entry.path(), size_of(entry.path()), used});
+        l.bytes += l.keys.back().bytes;
     }
-    auto& slot = cache[v.get()];   // (a freed variant's address reused: replaced here)
-    slot = {v, encode_variant(*v)};
-    return slot.second;
+    for (const auto& entry : std::filesystem::directory_iterator(dir / "v", ec)) {
+        if (entry.path().extension() != ".var") continue;
+        const auto bytes = size_of(entry.path());
+        l.bodies.emplace(entry.path().stem().string(), bytes);
+        l.bytes += bytes;
+    }
+    return l;
+}
+
+// The store brought under `cap` (0: no limit), then every body no key names removed. Under gc.lock
+// exclusive; `wait`: whether to wait for it (the boot sweep does not: another process using the directory
+// leaves the sweep to whoever next passes the cap).
+void sweep(const std::filesystem::path& dir, std::uintmax_t cap, bool wait) {
+    const GcLock lock(dir, wait ? LOCK_EX : LOCK_EX | LOCK_NB);
+    if (!lock.held()) {
+        if (wait) spdlog::warn("[plan-store] cannot lock {} for a sweep: nothing is removed", (dir / "gc.lock").string());
+        store_bytes = list_store(dir).bytes;
+        return;
+    }
+    for (;;) {
+        auto listing = list_store(dir);
+        // Each key file's bodies. One that does not read is removed with a line (its bodies then count as
+        // unnamed): a load would have removed it the same way.
+        std::map<std::string, std::vector<std::string>> named;   // key file -> its bodies
+        std::map<std::string, std::size_t> references;
+        for (auto it = listing.keys.begin(); it != listing.keys.end();) {
+            try {
+                auto& bodies = named[it->path.string()];
+                for (const auto& v : read_key_record(it->path).variants) bodies.push_back(v.digest);
+                for (const auto& digest : bodies) ++references[digest];
+                ++it;
+            } catch (const std::exception& e) {
+                spdlog::warn("[plan-store] {} ignored ({}): removed; its key is traced again when next asked",
+                             it->path.string(), e.what());
+                std::error_code rm;
+                std::filesystem::remove(it->path, rm);
+                named.erase(it->path.string());
+                listing.bytes -= it->bytes;
+                it = listing.keys.erase(it);
+            }
+        }
+        // Bodies no key names: written before a crash cut their key's write, or left by a removed key.
+        std::size_t orphans = 0;
+        std::uintmax_t orphan_bytes = 0;
+        for (const auto& [digest, bytes] : listing.bodies) {
+            if (references.count(digest)) continue;
+            std::error_code rm;
+            if (!std::filesystem::remove(body_path(dir, digest), rm) || rm) continue;
+            ++orphans;
+            orphan_bytes += bytes;
+        }
+        if (orphans)
+            spdlog::info("[plan-store] removed {} variant bod{} no key names ({} MiB)", orphans, orphans == 1 ? "y" : "ies",
+                         orphan_bytes >> 20);
+        listing.bytes -= orphan_bytes;
+        store_bytes = listing.bytes;
+        if (cap == 0 || listing.bytes <= cap) return;
+        // Past the cap: the least recently used keys go, each counted with its share of the bodies it names
+        // (a body two keys name is half each's), so the shares sum to the store. Removing a key frees its
+        // share only when the body's other keys go too: so again, until the store fits.
+        for (auto& key : listing.keys)
+            for (const auto& digest : named[key.path.string()])
+                if (const auto body = listing.bodies.find(digest); body != listing.bodies.end())
+                    key.bytes += body->second / references[digest];
+        if (reap_oldest_used(std::move(listing.keys), cap, kTag).empty()) {
+            spdlog::warn("[plan-store] {} is {} MiB, over its {} MiB budget, and no key file could be removed",
+                         dir.string(), listing.bytes >> 20, cap >> 20);
+            return;
+        }
+    }
 }
 
 void write_now(const std::string& key, const StoredKey& state) {
     std::filesystem::path dir;
+    std::uintmax_t cap = 0;
     {
         std::lock_guard lock(mu);
         dir = directory;
+        cap = budget_bytes;
     }
     if (dir.empty()) return;
-    Writer w;
-    w.str(key);
-    w.u64(state.exact_only);
-    w.str(state.reason);
-    std::vector<const StoredVariant*> kept;
-    for (const auto& v : state.variants) {
-        bool ok = true;
-        for (const auto& d : v.variant->drafts()) ok = ok && storable(d.plan);
-        if (ok) kept.push_back(&v);
-    }
-    w.u64(kept.size());
-    for (const auto* v : kept) {
-        w.str(encoded(v->variant));
-        w.list(v->division_seen, [&](std::uint8_t b) { w.u64(b); });
-        w.list(v->class_seen, [&](std::uint16_t b) { w.u64(b); });
-        w.str(v->created_by);
-        w.u64(v->verified.size());
-        for (const auto& s : v->verified) {
-            w.u64(s.size());
-            for (const auto x : s) w.i64(x);
+    const auto target = key_path(dir, key);
+    try {
+        const GcLock lock(dir, LOCK_SH);
+        if (!lock.held()) throw std::runtime_error("cannot lock " + (dir / "gc.lock").string());
+        KeyRecord record;
+        record.key = key;
+        record.exact_only = state.exact_only;
+        record.reason = state.reason;
+        for (const auto& v : state.variants) {
+            // The body, once: a variant never changes after it is compiled, so its encoding is made, named
+            // and written the first time its key is saved, and dropped (a key is saved again at every
+            // verification it gains; keeping every encoding for that was 1.75 GB of host memory).
+            std::optional<std::string> payload;
+            if (!v.variant->stored_digest()) {
+                payload = encode_variant(*v.variant);
+                v.variant->set_stored_digest(sha256(*payload));
+            }
+            const auto& digest = *v.variant->stored_digest();
+            const auto body = body_path(dir, digest);
+            std::error_code missing;
+            if (!std::filesystem::exists(body, missing)) {
+                // (a variant read from the store whose body a sweep has since removed is encoded again: the
+                // same bytes, the same name)
+                if (!payload) payload = encode_variant(*v.variant);
+                const auto bytes = frame(kBodyMagic, *payload);
+                publish_file(body, [&](std::ostream& out) { out.write(bytes.data(), static_cast<std::streamsize>(bytes.size())); },
+                             false);
+                store_bytes += bytes.size();
+            }
+            record.variants.push_back(VariantRecord{digest, v.division_seen, v.class_seen, v.created_by, v.verified});
         }
+        const auto bytes = frame(kKeyMagic, encode_key(record));
+        const auto before = size_of(target);
+        // (not forced to disk: a crash leaves the old file or one whose checksum fails, and either costs a
+        // trace, never a wrong plan; every payload byte is under the checksum, a body under its name too)
+        publish_file(target, [&](std::ostream& out) { out.write(bytes.data(), static_cast<std::streamsize>(bytes.size())); }, false);
+        store_bytes += bytes.size();
+        store_bytes -= std::min(store_bytes, before);
+        spdlog::debug("[plan-store] wrote {} ({} bytes, {} variants)", target.filename().string(), bytes.size(),
+                      record.variants.size());
+    } catch (const std::exception& e) {
+        spdlog::warn("[plan-store] writing {} failed ({}): the template stays in memory and is written again at "
+                     "its next change", target.string(), e.what());
+        return;
     }
-    const auto bytes = frame(w.bytes());
-    const auto target = dir / (key_digest(key) + ".tpl");
-    const auto temp = dir / (key_digest(key) + ".tpl.tmp");
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        if (!out) {
-            spdlog::warn("[plan-store] writing {} failed", temp.string());
-            return;
-        }
-    }
-    std::error_code ec;
-    std::filesystem::rename(temp, target, ec);
-    if (ec) spdlog::warn("[plan-store] renaming {} failed: {}", temp.string(), ec.message());
+    if (cap != 0 && store_bytes > cap) sweep(dir, cap, true);
 }
 
 void writer() {
     auto& w = writer_state();
     for (;;) {
         std::pair<std::string, StoredKey> job;
+        bool boot = false;
         {
             std::unique_lock lock(w.mu);
-            w.cv.wait(lock, [&] { return !w.pending.empty(); });
-            auto it = w.pending.begin();
-            job = {it->first, std::move(it->second)};
-            w.pending.erase(it);
+            w.cv.wait(lock, [&] { return w.boot_sweep || !w.pending.empty(); });
+            if (w.boot_sweep) {
+                boot = true;
+                w.boot_sweep = false;
+            } else {
+                auto it = w.pending.begin();
+                job = {it->first, std::move(it->second)};
+                w.pending.erase(it);
+            }
         }
         try {
-            write_now(job.first, job.second);
+            if (boot) {
+                std::filesystem::path dir;
+                std::uintmax_t cap = 0;
+                {
+                    std::lock_guard lock(mu);
+                    dir = directory;
+                    cap = budget_bytes;
+                }
+                if (!dir.empty()) sweep(dir, cap, false);
+            } else {
+                write_now(job.first, job.second);
+            }
         } catch (const std::exception& e) {
-            spdlog::warn("[plan-store] saving a template failed: {}", e.what());
+            spdlog::warn("[plan-store] {} failed: {}", boot ? "the startup sweep" : "saving a template", e.what());
         }
     }
 }
 
+void wake_writer(WriterState& w) {
+    if (!w.started) {
+        w.started = true;
+        std::thread(writer).detach();
+    }
+    w.cv.notify_one();
+}
+
 }  // namespace
+
+std::string frame(std::string_view magic, const std::string& payload) {
+    if (magic.size() != 4) throw std::logic_error("plan store: a frame's magic is 4 characters");
+    std::string out(magic);
+    put_fixed64(out, kFormat);
+    put_fixed64(out, payload.size());
+    out += payload;
+    out += sha256(payload);
+    return out;
+}
+
+std::string unframe(std::string_view magic, const std::string& file) {
+    constexpr std::size_t kHead = 4 + 16, kDigest = 64;
+    if (file.size() < kHead + kDigest) throw std::runtime_error("shorter than a frame");
+    if (file.compare(0, 4, magic) != 0) throw std::runtime_error("not a " + std::string(magic) + " file");
+    if (const auto format = get_fixed64(file, 4); format != kFormat)
+        throw std::runtime_error("format " + std::to_string(format) + ", this build reads " + std::to_string(kFormat));
+    const auto length = get_fixed64(file, 12);
+    if (length != file.size() - kHead - kDigest) throw std::runtime_error("its length field is not its length");
+    std::string payload = file.substr(kHead, length);
+    if (sha256(payload) != std::string_view(file).substr(kHead + length)) throw std::runtime_error("checksum");
+    return payload;
+}
 
 // ---- variants ----------------------------------------------------------------------------------------------------
 
@@ -327,7 +664,7 @@ std::string encode_variant(const PlanVariant& v) {
     w.list(p.bodies, [&](const std::vector<ProgramOp>& body) {
         w.list(body, [&](const ProgramOp& op) { w.u64(static_cast<std::uint64_t>(op.kind)); w.u64(op.a); });
     });
-    w.list(p.sites, [&](const ProgramSite& s) { w.u64(s.bytes); w.u64(s.sim); w.u64(s.use); w.u64(s.workspace); });
+    w.list(p.sites, [&](const ProgramSite& s) { w.u64(s.bytes); w.u64(s.sim); w.u64(s.use); w.u64(s.workspace); w.u64(s.input); });
     w.list(p.refs, [&](const ProgramRef& r) {
         w.u64(r.shared);
         w.u64(r.ordinal);
@@ -409,7 +746,15 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
         });
         p.bodies.push_back(std::move(body));
     });
-    r.list([&] { ProgramSite s; s.bytes = r.u32(); s.sim = r.u32(); s.use = r.u32(); s.workspace = r.u32(); p.sites.push_back(s); });
+    r.list([&] {
+        ProgramSite s;
+        s.bytes = r.u32(); s.sim = r.u32(); s.use = r.u32(); s.workspace = r.u32();
+        const auto input = r.u64();
+        // (a stage input's storage is an allocation, never an operator's workspace)
+        if (input > 1 || (input && s.use != kNoIndex)) throw std::runtime_error("plan store: a site's input flag");
+        s.input = input != 0;
+        p.sites.push_back(s);
+    });
     r.list([&] {
         ProgramRef ref;
         ref.shared = r.u32();
@@ -564,24 +909,27 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
 
 // ---- configuration, load and save ----------------------------------------------------------------------------------
 
-void configure(const std::filesystem::path& cache_directory) {
-    std::lock_guard lock(mu);
-    hash = compute_build_hash();
-    if (cache_directory.empty()) return;
-    const auto root = cache_directory / "plans";
-    const auto dir = root / hash;
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-        spdlog::warn("[plan-store] cannot create {}: {}; templates are kept in memory only", dir.string(), ec.message());
+void configure(const std::filesystem::path& cache_directory, int budget_gib) {
+    if (cache_directory.empty() || budget_gib < 0) {
+        spdlog::info("[plan-store] DISABLED ({}): templates are kept in memory only and traced again after a restart",
+                     cache_directory.empty() ? "[dirs] cache unset" : "[caches] plan_disk_cache_gib = -1");
         return;
     }
+    const auto root = cache_directory / "plans";
+    const auto dir = root / compute_build_id();
+    const auto off = [&](const std::string& why) {
+        spdlog::warn("[plan-store] DISABLED ({}): templates are kept in memory only and traced again after a restart", why);
+    };
+    std::error_code ec;
+    std::filesystem::create_directories(dir / "k", ec);
+    if (!ec) std::filesystem::create_directories(dir / "v", ec);
+    if (ec) return off("cannot create " + dir.string() + ": " + ec.message());
+    std::lock_guard lock(mu);
     lock_fd = ::open((dir / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lock_fd < 0 || ::flock(lock_fd, LOCK_SH) != 0) {
-        spdlog::warn("[plan-store] cannot lock {}; templates are kept in memory only", dir.string());
         if (lock_fd >= 0) ::close(lock_fd);
         lock_fd = -1;
-        return;
+        return off("cannot lock " + dir.string());
     }
     // Every other build's directory whose lock can be taken (no process holds it) is removed.
     for (const auto& other : std::filesystem::directory_iterator(root, ec)) {
@@ -596,85 +944,87 @@ void configure(const std::filesystem::path& cache_directory) {
         }
         ::close(fd);
     }
+    // Writes a crash cut short (publish_file's temps), unless their writer lives.
+    remove_stale_temps(dir / "k", "", kTag);
+    remove_stale_temps(dir / "v", "", kTag);
     directory = dir;
-    spdlog::info("[plan-store] templates kept in {}", dir.string());
-}
-
-const std::string& build_hash() {
-    std::lock_guard lock(mu);
-    if (hash.empty()) hash = compute_build_hash();
-    return hash;
+    budget_bytes = static_cast<std::uintmax_t>(budget_gib) << 30;
+    spdlog::info("[plan-store] templates kept in {} ({})", dir.string(),
+                 budget_gib == 0 ? std::string("no limit") : "up to " + std::to_string(budget_gib) + " GiB, least recently used removed");
+    // The startup sweep (the store's size, bodies no key names, the budget), on the writer thread: startup
+    // does not wait for it.
+    auto& w = writer_state();
+    std::lock_guard writer_lock(w.mu);
+    w.boot_sweep = true;
+    wake_writer(w);
 }
 
 std::optional<StoredKey> load(const std::string& key) {
-    std::filesystem::path dir;
-    {
-        std::lock_guard lock(mu);
-        dir = directory;
-    }
+    const auto dir = store_directory();
     if (dir.empty()) return std::nullopt;
-    const auto path = dir / (key_digest(key) + ".tpl");
-    std::error_code missing;
-    if (!std::filesystem::exists(path, missing)) return std::nullopt;   // (an error here reads as no file, as the open did)
-    try {
-        auto [stored_key, state] = read_file(path);
-        if (stored_key != key) throw std::runtime_error("another key with the same digest");
-        return std::move(state);
-    } catch (const std::exception& e) {
-        spdlog::warn("[plan-store] {} ignored ({}): it will be rewritten", path.string(), e.what());
-        return std::nullopt;
+    const auto path = key_path(dir, key);
+    StoredKey state;
+    bool dropped = false;
+    {
+        const GcLock lock(dir, LOCK_SH);
+        std::error_code missing;
+        if (!std::filesystem::exists(path, missing)) return std::nullopt;   // (an error here reads as no file, as the open did)
+        KeyRecord record;
+        try {
+            record = read_key_record(path);
+            if (record.key != key) throw std::runtime_error("another key with the same digest");
+        } catch (const std::exception& e) {
+            spdlog::warn("[plan-store] {} ignored ({}): removed; its key is traced again", path.string(), e.what());
+            std::error_code rm;
+            std::filesystem::remove(path, rm);
+            return std::nullopt;
+        }
+        state.exact_only = record.exact_only;
+        state.reason = std::move(record.reason);
+        for (auto& v : record.variants) {
+            const auto digest = v.digest;
+            try {
+                state.variants.push_back(stored_variant(std::move(v), read_body(dir, digest)));
+            } catch (const std::exception& e) {
+                spdlog::warn("[plan-store] variant {} of {} ignored ({}): removed; that variant is traced again",
+                             digest.substr(0, 16), path.string(), e.what());
+                std::error_code rm;
+                std::filesystem::remove(body_path(dir, digest), rm);
+                dropped = true;
+            }
+        }
+        // (a use: the budget removes the least recently used keys)
+        std::error_code touched;
+        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), touched);
     }
+    // The key file written again at once without what was dropped, so it names only bodies that exist.
+    if (dropped) save(key, state);
+    return state;
 }
 
 std::pair<std::string, StoredKey> read_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot be read");
-    std::stringstream buffer;
-    buffer << in.rdbuf();
-    const auto payload = unframe(buffer.str());
-    if (!payload) throw std::runtime_error("bad header, length or checksum");
-    Reader r(*payload);
-    auto key = r.str();
+    auto record = read_key_record(path);
+    const auto dir = path.parent_path().parent_path();
     StoredKey state;
-    state.exact_only = r.u64();
-    state.reason = r.str();
-    r.list([&] {
-        StoredVariant v;
-        v.variant = decode_variant(r.str());
-        r.list([&] { v.division_seen.push_back(static_cast<std::uint8_t>(r.u64())); });
-        r.list([&] { v.class_seen.push_back(static_cast<std::uint16_t>(r.u64())); });
-        v.created_by = r.str();
-        r.list([&] {
-            std::set<std::int64_t> s;
-            r.list([&] { s.insert(r.i64()); });
-            v.verified.push_back(std::move(s));
-        });
-        // (four classes a node: a bit past them is no state this build wrote)
-        if (std::any_of(v.division_seen.begin(), v.division_seen.end(), [](std::uint8_t b) { return b > 15; }))
-            throw std::runtime_error("verification state holds a division class that does not exist");
-        if (v.division_seen.size() != v.variant->division_nodes().size() ||
-            v.class_seen.size() != v.variant->program().loops.size() ||
-            v.verified.size() != v.variant->pool().symbols().size())
-            throw std::runtime_error("verification state does not fit its variant");
-        state.variants.push_back(std::move(v));
-    });
-    if (!r.done()) throw std::runtime_error("trailing bytes");
-    return {std::move(key), std::move(state)};
+    state.exact_only = record.exact_only;
+    state.reason = std::move(record.reason);
+    for (auto& v : record.variants) {
+        const auto digest = v.digest;
+        try {
+            state.variants.push_back(stored_variant(std::move(v), read_body(dir, digest)));
+        } catch (const std::exception& e) {
+            throw std::runtime_error("variant " + digest.substr(0, 16) + ": " + e.what());
+        }
+    }
+    return {std::move(record.key), std::move(state)};
 }
 
 void save(const std::string& key, StoredKey state) {
-    {
-        std::lock_guard lock(mu);
-        if (directory.empty()) return;
-    }
+    if (store_directory().empty()) return;
     auto& w = writer_state();
     std::lock_guard lock(w.mu);
     w.pending.insert_or_assign(key, std::move(state));
-    if (!w.started) {
-        w.started = true;
-        std::thread(writer).detach();
-    }
-    w.cv.notify_one();
+    wake_writer(w);
 }
 
 }  // namespace foxburrow::plan::store

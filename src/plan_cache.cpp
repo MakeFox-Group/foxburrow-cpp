@@ -708,14 +708,21 @@ std::string bindings_text(const std::vector<std::int64_t>& bindings) {
     return s;
 }
 
-std::vector<StageResourcePlan> plans_of(const std::vector<PlanDraft>& drafts) {
+// `per_stage`: PlanRequest::per_stage (a training stage's plans are its own, remembered for that stage alone).
+std::vector<StageResourcePlan> plans_of(const std::vector<PlanDraft>& drafts, bool per_stage) {
     std::vector<StageResourcePlan> plans;
     plans.reserve(drafts.size());
     for (const auto& d : drafts) {
-        // (a remembered plan is shared by every job of its key and outlives them: host owners ride each job's
-        // plans, attached by finish or the caller, never the memo's)
-        if (!d.plan.prepared_models.empty())
-            throw std::logic_error("plan: a traced plan carries host owners (" + d.plan.representation + ")");
+        // A remembered plan is shared by every job of its key, outlives them, and is kept on disk: nothing of
+        // one job may be in it. The components a job retains, its component transfers and its host owners
+        // are attached to each job's own copy after the cache (the families' `finish`; plan_stage for the
+        // transfers). The one place they could enter a shared plan is here, so here it is refused, loudly:
+        // a programming fault, never a plan quietly kept in memory only (plan_store's old `storable`).
+        if (!d.plan.prepared_models.empty() ||
+            (!per_stage && (!d.plan.retained_components.empty() || !d.plan.component_transfers.empty())))
+            throw std::logic_error("plan: a traced plan carries per-job parts (" + d.plan.representation +
+                                   "): retained components / component transfers / prepared models; they are "
+                                   "attached in finish");
         plans.push_back(d.plan);
     }
     return plans;
@@ -734,7 +741,7 @@ Traced template_trace(const PlanRequest& request) {
         trace.finish();
         for (const auto& a : trace.allocations()) out.nonzero += a.asked > 0 ? 1 : 0;
         out.nonzero += trace.skipped_nonzero();   // (the settled passes fb::plan_repeat skipped)
-        out.plans = plans_of(drafts);
+        out.plans = plans_of(drafts, request.per_stage);
         try {
             out.variant = PlanVariant::compile(trace, std::move(drafts));
             // C2: an input's declared sizes the template never reads (its own storage aside) mean the trace
@@ -767,7 +774,7 @@ Traced template_trace(const PlanRequest& request) {
 std::vector<StageResourcePlan> exact_trace(const PlanRequest& request) {
     std::vector<Dim> symbols;
     for (const auto b : request.bindings) symbols.emplace_back(b);
-    return plans_of(request.trace(symbols));
+    return plans_of(request.trace(symbols), request.per_stage);
 }
 
 // The entry's state, kept on disk (written in the background). Called with the entry locked.

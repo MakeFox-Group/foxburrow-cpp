@@ -1,15 +1,34 @@
 #pragma once
 
-// Templates kept on disk (design-unified-plan-system-2026-12-16.md §8).
+// Templates kept on disk (to-do plan 2026-12-18, "DESIGN 2.3").
 //
-// <cache dir>/plans/<build hash>/<key digest>.tpl: a key's variants with their verification state (R3), or
-// its exact-only verdict. The build hash is one SHA-256 over the binary, every file mapped into the process
-// (path, size, modification time, inode) and the CUDA runtime, driver, cuDNN and cuBLASLt versions, made
-// once at startup. A running process holds a flock on its directory's lock file; at startup every other
-// build directory whose lock can be taken is removed (a dev build beside the service keeps its files).
-// Files: magic FBPL, format version, payload length, payload (canonical little-endian fields), the
-// payload's SHA-256; written to a temp file and renamed; one that fails a check is ignored and rewritten.
-// Library operators are never stored: they are prepared again from the evaluated geometry.
+// <[dirs] cache>/plans/<build id>/
+//   k/<sha256(key text)>.key   a KEY FILE: the key's text, its exact-only verdict, and per variant the name of
+//                              its body and its verification state (R3). Small; rewritten as verification grows.
+//   v/<sha256(body)>.var       a VARIANT BODY: one compiled variant, written once and never again, named by
+//                              the SHA-256 of its payload (two keys with the same program share one body).
+//   lock                       held shared by every process using the directory; a build directory whose lock
+//                              can be taken is another build's leftover and is removed at startup.
+//   gc.lock                    shared around a body-and-key write and around a load; exclusive for a sweep.
+// Both kinds: a 4-byte magic (FBPK, FBPV), the format number and the payload length (8 bytes each), the
+// payload (varints; signed values zigzag; doubles 8 bytes), the payload's SHA-256. A file that fails any
+// check is logged with its consequence, removed, and what it held is traced again: never a wrong plan.
+//
+// The BUILD ID names the directory: a SHA-256 over the ELF build ids of every ELF file mapped into the
+// process at startup (the binary and every library; a file with no build id note is hashed whole and
+// named in the log), their paths, the CUDA runtime, driver API, cuDNN and cuBLASLt versions, and the
+// kernel driver's version line. File times and inodes are not part of it: the same bytes keep the store,
+// other bytes under the same name do not.
+//
+// What is stored: every template's variants and state, and a discarded template's verdict. Nothing per job
+// is ever in a variant (components, transfers and prepared models are attached after the cache:
+// plan_cache.cpp plans_of refuses a trace that carries one). Library operators are never stored: they are
+// prepared again from the evaluated geometry, for the asking card. Exact-tier plans are not stored (they
+// have no compiled program to prepare operators from).
+//
+// The budget ([caches] plan_disk_cache_gib): past it the least recently used keys are removed (a load or a
+// write is a use), then every body no key names. A removed key is written again at its next change if it is
+// still in memory, traced again otherwise; both are logged.
 
 #include "foxburrow/plan_template.hpp"
 
@@ -37,22 +56,25 @@ struct StoredKey {
     std::vector<StoredVariant> variants;
 };
 
-// Once at startup (empty: templates are kept in memory only).
-void configure(const std::filesystem::path& cache_directory);
-const std::string& build_hash();
+// Once at startup. `budget_gib`: [caches] plan_disk_cache_gib (-1 off, 0 no limit, N GiB). An empty
+// directory or -1: templates are kept in memory only, said in the log.
+void configure(const std::filesystem::path& cache_directory, int budget_gib);
 
 // The key's stored state, read the first time the key is asked for.
 std::optional<StoredKey> load(const std::string& key);
-// Written in the background (the latest state per key wins). A variant whose drafts hold per-job parts
-// (components, prepared models) is not stored.
+// Written in the background (the latest state per key wins).
 void save(const std::string& key, StoredKey state);
 
-// One stored file: its key and state (load's reading, without the directory or the digest check). Throws
-// naming what does not read. (Also plan_eval_bench's.)
+// One key file (k/<digest>.key) with the bodies it names (beside it, in ../v): its key and state. Throws
+// naming what does not read, a body included. (plan_eval_bench's reader; load is the one that repairs.)
 std::pair<std::string, StoredKey> read_file(const std::filesystem::path& path);
 
-// For tests: the serialised form of one variant, and back.
+// The serialised form of one variant, and back (a body's payload; also the tests' round trip).
 std::string encode_variant(const PlanVariant& variant);
 std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes);
+// A file's frame around a payload, and back (the tests'): `magic` is 4 characters. unframe throws naming
+// what is wrong (magic, format, length, checksum).
+std::string frame(std::string_view magic, const std::string& payload);
+std::string unframe(std::string_view magic, const std::string& file);
 
 }  // namespace foxburrow::plan::store

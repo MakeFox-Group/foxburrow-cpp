@@ -145,7 +145,11 @@ most of those internal things, so we don't need to get picky about them."
     before the next job is admitted (audit 12-16, F5).
   - Total wait: each stage's patience is counted from when THAT stage became ready
     (`scheduler.cpp:601-631`, own_waiting_since), so a job of several stages can wait its budget once per
-    stage. Whether the budget is per stage or per job: being discussed with the owner.
+    stage. SETTLED (owner 2026-12-18: "It should be 12 total seconds"): the budget is per JOB. A job's
+    waiting time is the sum of the time its stages spent ready and unplaced, never the time a stage spent
+    running (which keeps the 12-15 fix: an LTX decode charged its DiT's 57 s run as waiting). A stage is
+    forced when its job's total waiting reaches the budget (premium 12 s, free 180 s). Research pass (web
+    and code: how the escalation reads the wait, fused cohorts, requeues) before the code is written.
 - **Cold plan cost (list C.14): HIGHER on the list (owner: "if there's a better way, it MUST do it the best
   way").** A stage's verification traces of its independent alternatives run together on the plan pool's
   threads instead of one after another, and the next stage of a running job is planned ahead from its

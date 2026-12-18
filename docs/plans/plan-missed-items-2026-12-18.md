@@ -625,7 +625,7 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 - 2.2 (with the 12-18 upscale discard): DESIGNED 12-18, rolled in below ("DESIGN 2.2: the template discards (a and b already fixed; c: layout facts rule S9, uniform RRDB tiling, R3 divisibility)").
 - 5.5: DESIGNED 12-18, rolled in below ("DESIGN 5.5: late claim reply (cancel by attempt, engine fence, claim deadline, reconcile by attempt)").
 - 5.6: DESIGNED 12-18, rolled in below ("DESIGN 5.6: NuGet and the .NET runtime (advisories, .NET 10, ImageSharp licence, unused references)").
-- 8.4: running, `design-engine-log-rotation-2026-12-18.md`.
+- 8.4: DESIGNED 12-18, rolled in below ("DESIGN 8.4: engine log rotation (SegmentSink, stdout and stderr follow, kept history by size, one log reader)").
 - 9.1: running, `design-unified-loader-2026-12-18.md`.
 - 9.2: running, `design-typed-values-2026-12-18.md`. (5.3 needed no design: owner 12-18.)
 
@@ -693,6 +693,15 @@ Each is answered with a recommendation where there is one; none holds any work t
     keep for now; its own item if PayPal announces an end date.
 22. NuGet: the admin GUI moves to .NET 10 and Websocket.Client 5.5.1, which only the owner can build and
     check, on Windows. Recommended: after the bot's move.
+23. Log rotation (design 8.4): the existing huge logs (maltose 39.9 GB, glucose 27.6 GB; sucrose and
+    carbohydrate not measured). The new engine only renames an old log aside; it never deletes it. Recommended
+    operator step, by the owner or on order: keep the last 14 days (`tail -c`), compress that, delete the rest.
+24. Log rotation: kept history, `[server] log_keep_gib`, default 8 on every burrow (about 21 days on maltose,
+    17-50 on glucose; 16 would give about 6 weeks on maltose). Recommended: 8.
+25. Log rotation: the `StandardOutput=append:` lines are removed from the burrows' systemd units (the engine
+    opens its own log). A change on prod machines. Recommended: yes, with the binary's staggered rollout.
+26. Log rotation: no compression in the engine (glucose's ZFS already compresses this log about 12x);
+    maltose's filesystem is to be read (`findmnt`, read-only) before question 24 is settled. Recommended: none.
 (Further questions are added here as each remaining design comes in.)
 
 ## Glucose config overrides (owner 12-18: "If glucose has weird stuff in its config, like overrides for budgets and such, remove them")
@@ -6393,3 +6402,552 @@ the next batch. Each batch is a separate master state the owner can deploy.
    outside "without major code rewrites". Recommendation: a separate item if PayPal announces the end of the v2
    Orders API used by the old SDK.
 5. **admingui** retarget to net10.0-windows: the owner builds and checks it on Windows (batch F).
+
+## DESIGN 8.4: engine log rotation (SegmentSink, stdout and stderr follow, kept history by size, one log reader)
+
+### Design 8.4: the engine's log, rotated by size, with a kept history, searchable by run (2026-12-18)
+
+This design includes searching every bit of code for duplication and correcting it.
+
+#### Summary
+
+- Today the engine never opens a log file. spdlog's default logger writes each line to stdout and flushes it. systemd
+  redirects stdout and stderr with `StandardOutput=append:` to one file per burrow, and nothing ever rotates it.
+  Glucose's file is 27.6 GB, about 178 M lines, owned by root, holding many runs. Maltose's is 39.9 GB.
+- Eleven readers in the tools assume that file is one append-only file whose byte offsets never reset. Three of them
+  are near-copies of one "log window" routine. Two refuse a rotated window, and the others would silently read
+  the wrong bytes.
+- The design: the engine owns its log. It uses its own spdlog sink, `SegmentSink`, which writes size-bounded
+  segment files named by run and sequence, for example `logs/foxburrowd-20261218T125009Z-0001.log`. Every process
+  start begins a new segment. The sink points fds 1 and 2 at the live segment with `dup2`, so library output, CUDA,
+  libtorch warnings and the crash handler's raw writes rotate with it.
+- A relative symlink `logs/foxburrowd.log` always names the live segment. Closed segments are never renamed again.
+  The oldest closed segments are deleted to a byte budget (`[server] log_keep_gib`, default 8). The segment size is
+  derived from the budget (budget / 32).
+- One Python reader module replaces the three window copies and every ad-hoc offset reader. It follows a window
+  across rotations by segment name and fails loudly if a segment it needs was already deleted.
+- The legacy giant files are not touched by the engine except by one rename. Deleting or compressing them is an
+  owner decision.
+
+#### What the code does today
+
+##### Logger setup (engine)
+- No sink is configured. spdlog's registry creates the default logger as `stdout_color_mt`
+  (`build/_deps/spdlog-src/include/spdlog/details/registry-inl.h:43-45`). The ansicolor sink calls `fflush` after
+  every message (`sinks/ansicolor_sink-inl.h:62,68`). So today every line reaches the file through one `write(2)`
+  before `spdlog::info` returns. That per-line durability against a crash must be kept.
+- Pattern: `src/main.cpp:303`, `"[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] %v"`. The time is local, and the full date was added
+  because "the log appends across runs" (comment at `main.cpp:301-302`). Colour codes are off because stdout is not
+  a tty.
+- Level: `[server] log_level` (`config.hpp:71`, `config.cpp:789-796`), applied at `main.cpp:910`.
+- The CUDA driver log callback holds `spdlog::default_logger()` for the process lifetime
+  (`main.cpp:915-930`, `cuLogsRegisterCallback`). It keeps a `shared_ptr` to the default logger *object*. The design
+  therefore must replace the default logger's sinks *in place*, or install the new logger before this point.
+  Installing it earlier is what the design does.
+- spdlog is vendored at v1.15.3 through FetchContent (`CMakeLists.txt:286-309`). The distro also ships 1.15.3, which
+  is not used.
+- `tools/gemma4_forward_check.cpp:53` sets its own stderr logger. That is a standalone tool and is unaffected.
+
+##### Who chooses the path
+- The path is chosen only by systemd. On glucose, `/etc/systemd/system/foxburrow.service` has
+  `StandardOutput=append:/home/makefoxbot/dev/foxburrow-cpp/logs/foxburrowd.log`, and the same for StandardError.
+  The repository template `conf/foxburrow.service.in:20-22` has the same lines.
+- systemd opens the file as root with `O_APPEND` (systemd >= 240; see Research R7). That is why glucose's file is
+  `root root 644`. The engine, running as makefoxbot, **cannot write to that file itself**.
+- Per host (`docs/OPERATIONS.md:31-37`, memory `burrow-live-log-paths`): glucose
+  `~/dev/foxburrow-cpp/logs/`, maltose `/usr/foxburrow/logs/`, sucrose and carbohydrate `~/foxburrow-cpp/logs/`.
+  On every host this is `<WorkingDirectory>/logs/`. The template documents WorkingDirectory as load-bearing for
+  `data/profiles` and the crash log (`foxburrow.service.in:15-16`).
+- journald gets nothing today: both streams go to the file.
+
+##### Other writers to the same file
+- `fd 2` (stderr) gets several kinds of output:
+  - libtorch `TORCH_WARN` lines such as `[W... OperatorEntry.cpp:N] Warning: ...` (87 in the last 300 MB on glucose);
+  - the terminate handler and the fatal-signal handler (`main.cpp:699-746`, `crash_context.hpp:88-93`), which use
+    raw `write(STDERR_FILENO)` and `backtrace_symbols_fd`;
+  - glibc abort text;
+  - sage3 `printf` (`src/sage/sage3/api.cu`, `cuda_utils.h`).
+- Multi-line spdlog messages, such as c10::Error texts carrying `frame #N:` backtraces, are one spdlog call each.
+  That matters: a rotation can never split one of them across files.
+- `foxburrowd.crash.log` in the working directory (`main.cpp:759`, `crash_context.hpp:74-86`) is a second,
+  append-only, never-rotated file that gets a copy of every crash report. It is 1.48 MB on glucose after months of
+  use. Its stated reason is "launched as `foxburrowd | tee`, which captures stdout only", which is obsolete under
+  systemd.
+- The engine has no child processes (`fork`/`popen`/`system` do not appear in `src/`).
+
+##### Sizes and growth (measured 2026-12-18, read-only)
+- Glucose: 27,619,534,754 bytes apparent and 2.1 GB on disk. The dataset is `rpool/makefox/development`, zstd-3,
+  about 12.6x on this file. The dataset is 93% full, with 25 GB free.
+- Glucose growth: the first 12-15 line is 614 MB before the end and the first 12-17 line is 223 MB before the end,
+  so about 160-180 MB/day on current traffic. The plan measured 27 MB in 83 min under a soak, about 470 MB/day
+  (plan M3, `plan-missed-items:2196`).
+- Maltose: 2.94 GB on 09-13 (`OPERATIONS.md:124-125`) and 39.9 GB on about 12-16, so **about 385 MB/day** averaged
+  over 95 days.
+- Lines carry dates only since the pattern change. The head of glucose's file reads `[11:42:15.520]`, with no date
+  (memory `foxburrow-log-is-multi-run`).
+
+##### Every reader
+
+| Reader | How it reads | What rotation breaks |
+| --- | --- | --- |
+| `tools/testset/run_testset.py:573-606` | Opens the path, keeps the fd, `seek(0,2)`, records inode and offset, reads the fd to EOF at the end, and checks inode equality and size > offset | A rotation during a run makes the check fail loudly ("telemetry window is invalid"), so the run is wasted. With the fd kept, the read itself gets the old segment only. |
+| `tools/testset/run_lifecycle.py:251-301` | `stat` before, reopens the path at the end, `seek(before.st_size)`, and fails if the inode changed or the file shrank | Fails loudly. It would read the new file from the old offset if the inode check were absent. |
+| `tools/testset/run_recovery.py:177-216` | The same as lifecycle (a copy) | The same |
+| `tools/testset/warm_h2d.py:27,69-80` | The path, `getsize`, `seek(off)` | **Silent**: it reads the new segment from an old offset (nothing, or the wrong bytes) |
+| `tools/testset/h3_modes_bench.py:41,83-91` | The same as warm_h2d (a copy) | **Silent** |
+| `tools/llm/burst_check.py:62-133` | The path given as an argument, the size as a mark, a 4 KiB "head" check, inode and size compared | Detects and refuses ("ROTATED or truncated") |
+| `tools/llm/workload_driver.py:602,679-681` | `--log`: the size, then `seek` | **Silent** |
+| `tools/llm/block_test.sh:13,24,38` | `wc -l` line marks, then `tail -n +L` | **Silent** (line numbers apply to the new file) |
+| `tools/llm/post_matrix.sh:23` and `workload_matrix.sh:24` | Pass `logs/foxburrowd.log` to the above | Inherit the same breakage |
+| `bin/window_verdict.sh:6` | Defaults to `ls -t ~/dev/tmp/run*.log` (dead: those files were last written 08-10), then greps the whole file | Already broken today. It should grade one run. |
+| `bin/restart_burrow.sh` | Launches with `> ~/dev/tmp/run<N>.log` | Dead: it uses `pkill`, `--config foxburrow.ini` (moved to `conf/` 08-19) and a bypassed systemd. Its last commit was 08-10. |
+| `scripts/audit/lib_common.sh:91-92` and `tests/*.sh` | `$FOXBURROW_LOG` or `/tmp/foxd.log` | Dead (05-26). The daemon now aborts at boot on any `FOXBURROW_*` env var (`main.cpp:273-291`), so the env-var input is against the rules. |
+| Humans and agents | `grep`/`tail` on the path; "cut to the last `Gpus: lane #0`" (memory `foxburrow-log-is-multi-run`) | `tail -F` follows a symlink retarget (R8). Whole-file grep becomes per-segment. Run scoping becomes a file name. |
+
+- The bot repository has no reader of burrow logs (grep of `/home/makefoxbot/dev/bot`). Its `FoxLog.LogRotator`
+  (`FoxLog.cs:584-652`) rotates a *database table*, and its file log `../logs/output.txt` (`FoxLog.cs:516`) is
+  carbohydrate's sysadmin item 7.7(d). Neither is reusable C++.
+- No HTTP endpoint serves or tails the engine log (grep of `src/http_server.cpp`).
+
+#### Owner rulings that bind this item
+- "NO ENV VARS ... INI tunes ONLY!" (memory `no-env-var-tunables`; REQUIREMENTS 25). `FOXBURROW_LOG` is named there
+  as grandfathered, but `main.cpp:286` now refuses every `FOXBURROW_*` variable, so the script-side use is removed
+  too.
+- "We never fall back silently when something fails, EVER." (memory `never-fall-back-silently`, 11-25)
+- A setting that matches its default needs no INI line (task brief; the `get_or` convention in `config.cpp`).
+- "Same model files on all burrows" (memory `same-models-all-burrows`) and REQUIREMENTS: the same behaviour
+  everywhere. The template unit is the one unit.
+- Nothing memory-only (memory `never-memory-only-storage`).
+- Remote machines are read-only (REQUIREMENTS 27): the design touches no prod log. The prod files are an operator step
+  and an owner decision.
+- "Replace obsolete code completely" (REQUIREMENTS 26) and "remove unused functions" (memory): the three window
+  copies, the dead launcher and the dead audit env var all go.
+- The plan item itself (`plan-missed-items:538-540`): "Rotation by size with a kept history, in the engine's logger".
+- Production CPUs are slower (REQUIREMENTS 30): nothing in the logging hot path may add work per line.
+
+#### Research
+- R1. spdlog v1.15.3 `rotating_file_sink`, read from the vendored source
+  (`build/_deps/spdlog-src/include/spdlog/sinks/rotating_file_sink-inl.h`; upstream
+  https://github.com/gabime/spdlog/blob/v1.15.3/include/spdlog/sinks/rotating_file_sink-inl.h). Its rotation:
+  - It renames `log -> log.1 -> ... -> log.N` on every rotation. Every closed file's name changes every time, so no
+    reader can name a segment stably.
+  - **When a rename fails it sleeps 100 ms under the sink mutex** (every logging thread stalls), retries once, then
+    **truncates the live file** (`file_helper_.reopen(true)`) and throws. That throw goes to the logger's error
+    handler, which prints to stderr. Result: silent data loss.
+  - It writes through its own `FILE*`, so stderr writers (libtorch, the crash handler, CUDA) would keep writing into
+    the systemd-opened file, which never rotates.
+  - It does not flush per line unless `flush_on` is set.
+  - `rotate_on_open` renames the previous run's file instead of starting a new file.
+  - `max_files` counts files beyond the base. 0 means the history is truncated away, not "unlimited" (see the source
+    loop; a third-party explainer contradicts the Rust port's docs, and the source settles it).
+  - Known issue: "failed renaming ... permission denied" https://github.com/gabime/spdlog/issues/3091. A full disk
+    led to the "rotate only if real size > 0" change, issue #2261 cited in the source comment
+    (https://github.com/gabime/spdlog/issues/2261).
+- R2. spdlog `daily_file_sink` and `hourly_file_sink` (same source tree): they rotate by time only. A log storm still
+  produces one unbounded file, and `max_files` counts days, not bytes. Rejected: the item asks for size.
+- R3. logrotate `copytruncate` loses the lines written between the copy and the truncate. This is documented in
+  Red Hat KB https://access.redhat.com/solutions/646903, analysed at
+  https://incoherency.co.uk/blog/stories/logrotate-copytruncate-race-condition.html, and in the Fedora devel thread
+  https://lists.fedoraproject.org/pipermail/devel/2013-June/184530.html. Grafana's Promtail docs recommend
+  rename-and-create for loss-free scraping: https://grafana.com/docs/loki/next/send-data/promtail/logrotation/.
+- R4. journald: messages beyond `RateLimitBurst` (default 10000 per 30 s per service) are **discarded**, and only a
+  count is logged: https://man.archlinux.org/man/journald.conf.5. A burrow log storm (the plan's `spam-1142.log`,
+  74 MB) would lose lines. Maltose's journal was "unavailable to the SSH user" (`OPERATIONS.md:118-119`). Rejected as
+  the primary store; the design uses it only for the few lines before the sink opens.
+- R5. PostgreSQL's `logging_collector` is the closest production precedent: the server itself captures stderr and
+  rotates by `log_rotation_size` and `log_rotation_age`, and it "is designed to never lose messages"
+  (https://www.postgresql.org/docs/17/static/runtime-config-logging.html). The design follows that model: the daemon
+  owns rotation and captures its own stderr. It avoids PostgreSQL's extra collector process by using `dup2` within
+  the process.
+- R6. POSIX `dup2` atomically closes and replaces the target descriptor, so a concurrent `write(2)` on fd 2 lands
+  wholly in the old file or the new one: https://pubs.opengroup.org/onlinepubs/9799919799/functions/dup2.html.
+  `O_APPEND` makes each `write` an atomic seek-to-end-and-write, so threads sharing the fd never interleave inside one
+  write: https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html.
+- R7. systemd `StandardOutput=append:` opens the file `O_WRONLY|O_APPEND` as the manager (root), since systemd 240:
+  https://lists.freedesktop.org/archives/systemd-devel/2019-September/043386.html and the patch
+  https://git.centos.org/rpms/systemd/blob/c8/f/SOURCES/0373-Add-support-for-opening-files-for-appending.patch.
+  The process cannot reopen it, and after an external rename systemd's fd keeps writing to the renamed file.
+- R8. GNU `tail -F` (`--follow=name --retry`) re-opens when the name comes to refer to a different file, which
+  covers a symlink retarget: https://www.gnu.org/software/coreutils/manual/html_node/tail-invocation.html.
+- Where research and the project disagree: common practice is to name rotated files `x.log.1`, and the shift scheme
+  is what most tools expect. The project's readers need stable names (window tracking, run scoping), so the
+  requirements win and names are never shifted.
+
+#### The duplication search
+- Log-window readers (offset captured, read the remainder): three near-identical copies in run_testset, run_lifecycle
+  and run_recovery, two more in warm_h2d and h3_modes_bench (`log_size` + `restores_since`/`slice_since`, copied),
+  one in burst_check, one in workload_driver, and line-number marks in block_test.sh. **All are replaced by one
+  module `tools/testset/daemon_log.py`** (below). Its CLI serves the shell scripts.
+- Live-log path resolution: four hard-coded `logs/foxburrowd.log` (warm_h2d, h3_modes_bench, post_matrix,
+  block_test), 56 testset INIs with `daemon_log = ../../logs/foxburrowd.log`, `lib_common.sh`'s env var, and
+  `window_verdict.sh`'s `run*.log`. The INIs keep their key: it now names the symlink, which the module resolves.
+  The other forms are converted to the module's default path. The two `acceptance-*.log` INIs
+  (`release_*`/`round*` pinned to fixed historical files) remain valid inputs (a plain file is accepted by the
+  module as a one-segment log).
+- Oldest-first reaping to a byte budget: `WeightDiskCache::reap` (`weight_disk_cache.cpp:187-217`) is the only one.
+  Design 2.3 (D2, `plan-missed-items:2294-2297`) already turns it into `reap_oldest_used(entries, budget, tag)` in
+  `include/foxburrow/file_publish.hpp`. **The log's retention calls that same function.** If 8.4 is built before
+  2.3's D2, 8.4 builds that function exactly as D2 specifies and 2.3 then reuses it. The log needs one difference
+  from the cache: the reaper's logging must not happen inside the log sink's lock. `reap_oldest_used` therefore
+  returns the list of removed entries and logs nothing itself; each caller logs the result. WeightDiskCache logs its
+  two existing lines from the returned list, unchanged in wording.
+- Owned-files-only scan: `WeightDiskCache::scan_entries` (`:69-87`) matches its own prefix and extension so that it
+  never deletes a neighbour's files. The log scanner follows the same rule (name pattern below) and never touches
+  `acceptance-*.log`, `gpu_thermal.csv`, `plan_snapshots/` or any other file in `logs/`.
+- Append-open helpers: `crash::open_crash_log` (`crash_context.hpp:83-86`, `O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC`)
+  and the new segment open use the same flags. The segment open adds `O_EXCL` and a log line, so they share no code
+  beyond the flags. Writing a helper for one `open(2)` call would add indirection without removing anything, so none
+  is written.
+- A second permanent crash file: `foxburrowd.crash.log` duplicates crash reports that now land in the segment through
+  fd 2. It is **kept**, with its rationale rewritten, because it is the one record of crashes that outlives log
+  retention, and it is tiny. It moves into the log directory, so that one setting governs all of the engine's logs.
+- GiB-budget INI parse: `[caches] *_disk_cache_gib` (`config.cpp:1067-1086`, D3 helper `parse_disk_cache_gib`)
+  uses "absent = off". The log budget cannot be off (a log with no history bound is the defect), so it uses a plain
+  `get_or<int>` with default 8 and the same GiB-to-bytes conversion. The convention difference is deliberate, and
+  the INI example documents it.
+- Bot: nothing to unify (see Every reader).
+
+#### Alternatives considered and why each lost
+1. **spdlog `rotating_file_sink`** (the item's starting hint). It loses for five reasons, all in R1:
+   - rename-failure truncation (silent loss) and a 100 ms sleep under the logging mutex;
+   - shifted names, which defeat window tracking and run scoping;
+   - stderr writers miss rotation, which leaves two logs;
+   - no per-line flush by default;
+   - "rotation on open" renames instead of starting a run file.
+
+   Wrapping it would still need the dup2 and naming work, which is the whole of the custom sink.
+2. **`daily_file_sink`**: rotates by time, not size (R2).
+3. **External logrotate with copytruncate**: loses lines (R3). It needs per-host config outside the repository
+   (a sysadmin item, as for carbohydrate's 7.7(d)). It checks size only when its timer fires, so a storm overshoots.
+4. **logrotate rename + SIGHUP reopen**: possible only if the engine owns the path. It still needs a timer per host
+   and a signal handler, and it has the same overshoot. The engine's own size check at each write is strictly better
+   and needs nothing outside the repository.
+5. **journald as the store**: rate-limit drops (R4), shared and capped storage, a different read tool, multi-line
+   splitting, and no access for the SSH user on maltose. It also loses the testset's byte windows.
+6. **Engine compression of closed segments (zstd)**:
+   - Glucose's and sucrose's ZFS already compresses this text about 12x for free.
+   - Readers would need `zstdcat`, and grep costs CPU on slower prod CPUs.
+   - A reader holding an fd on a segment being replaced by its `.zst` would lose its place.
+
+   The budget counts apparent bytes, which is what a reader pays, so compression would not change the
+   history-to-read-cost ratio. Rejected. (Owner decision 4 covers maltose's filesystem.)
+7. **Rename-the-current-file scheme** (write `foxburrowd.log`, rename it to a dated name at rotation). A reader of
+   the path is fine, but the live file's name differs from its final name, so the reader module would need two
+   names for one segment. The legacy regular file at that path also collides. Writing directly to the final name
+   plus a symlink is simpler for every reader.
+
+#### The design
+
+##### 1. Files and names
+- Directory: `[server] log_dir` (string, default `logs`, relative to the working directory, the same convention as
+  `data/profiles` at `main.cpp:308`). The boot line prints the absolute path. The directory is created if missing
+  (`create_directories`). Failing to create it or write to it is fatal at boot (below).
+- Segment name: `foxburrowd-<RUN>-<SEQ>.log`.
+  - `RUN` is the process start time in UTC, `YYYYmmddTHHMMSSZ`, taken once in `main`.
+  - `SEQ` is a 4-digit decimal starting at `0001` and growing by one per rotation in this run.
+  - If a run ever passed 9999 segments (2.5 TB at the default), the field widens: the reader parses it as an
+    integer, not a fixed width.
+  - UTC makes names sort strictly in time order across daylight-saving changes. Line times stay local, as today.
+    Each segment's first line states the UTC offset so the two can be related (see 3).
+- Regular expression owned by the engine and the reader alike: `^foxburrowd-(\d{8}T\d{6}Z)-(\d{4,})\.log$`. Files
+  not matching it are never read as segments by the reader, never counted, and never deleted.
+- Live pointer: `<log_dir>/foxburrowd.log` is a **relative** symlink to the live segment's file name, so it stays valid
+  if the tree is moved.
+  - It is retargeted atomically: `symlinkat(target, dirfd, ".foxburrowd.log.<pid>.tmp")`, then
+    `renameat(".foxburrowd.log.<pid>.tmp", "foxburrowd.log")`.
+  - A stale `.foxburrowd.log.<pid>.tmp` from a dead pid is removed at boot. The rule is the same as
+    `weight_disk_cache.cpp:132-151`: kill(pid,0) fails with ESRCH.
+- Crash log: `<log_dir>/foxburrowd.crash.log` (moved from the working directory). It is never rotated and never
+  reaped. The comment at `crash_context.hpp:74-80` and `main.cpp:754-758` is rewritten: the reason is now that the
+  file outlives log retention.
+- Collision: the segment is opened with `O_EXCL`. EEXIST on `-0001` means two daemons started in the same second on
+  one log directory, which is itself a fault. The process exits 2 with "log segment X already exists: another
+  foxburrowd started in this second on this log directory". EEXIST on a later `SEQ` cannot happen within a run.
+
+##### 2. `SegmentSink` (new `include/foxburrow/log_sink.hpp`, `src/log_sink.cpp`)
+- Class `foxburrow::log::SegmentSink final : public spdlog::sinks::sink`. It derives from `sink` directly, not from
+  `base_sink`, because `base_sink::log` is final and holds the lock across `sink_it_`. This class must release its
+  lock before reaping and before logging about a rotation.
+- Members:
+  - `std::mutex mu_`;
+  - `std::unique_ptr<spdlog::formatter> formatter_`;
+  - `int dirfd_` (an `O_DIRECTORY|O_CLOEXEC` fd of log_dir, so every `*at()` call is immune to a cwd change);
+  - `std::string run_`; `unsigned seq_`;
+  - `std::uint64_t segment_bytes_` (bytes written to the live segment, counted, never `fstat`ed per line);
+  - `std::uint64_t segment_cap_`; `std::uint64_t keep_bytes_`;
+  - `std::atomic<std::uint64_t> lost_lines_`, `lost_bytes_`; `int last_errno_`;
+  - `std::atomic<bool> reap_due_`.
+- **The live segment's only descriptors are fds 1 and 2.** The sink writes with `::write(STDOUT_FILENO, ...)`, looping
+  on short writes and EINTR. This keeps today's guarantee (one `write(2)` per line, in the kernel before the call
+  returns, no user-space buffer to lose in a crash). Every raw writer to fd 2 rotates for free.
+- `log(msg)`:
+  1. Lock, then format into a local `memory_buf_t` with the one `formatter_`. The formatter is not thread-safe, and
+     spdlog's own `base_sink` formats under its lock in the same way, so the cost is unchanged from today.
+  2. If `segment_bytes_ > 0 && segment_bytes_ + size > segment_cap_`, call `rotate_locked_()`. One message is
+     never split, so a segment can exceed the cap by at most one message.
+  3. `write` the buffer. On success, `segment_bytes_ += size`. On failure (ENOSPC, EIO), `lost_lines_++`,
+     `lost_bytes_ += size`, `last_errno_ = errno`.
+  4. On the first success after a loss, write one line first (formatted directly, not through spdlog):
+     `[log] N line(s), M bytes lost before this line: <strerror>`. Then the counters are reported and kept. They are
+     cumulative and shown in status (see 6), so a loss is never silent.
+  5. Unlock. If `reap_due_.exchange(false)`, call `reap_()`, which is outside the lock and may log.
+- `flush()`: a no-op. Every line is already in the kernel. Durability against power loss is not promised today
+  either; `fsync` per line would cost a disk round trip per line on prod.
+- `rotate_locked_()`:
+  1. `seq_ + 1`. `openat(dirfd_, name, O_WRONLY|O_CREAT|O_EXCL|O_APPEND|O_CLOEXEC, 0644)`.
+  2. On failure: no rotation. The sink keeps writing to the current segment (it can still exceed the cap) and counts
+     a rotation failure. The first line of each failed attempt says
+     `[log] cannot open next segment X: <strerror>; writing on in Y`. Attempts are retried only when another cap's
+     worth has been written, so a full disk does not cost an `openat` per line.
+
+     This is not a silent fallback: the line is written, and status shows `rotation_failures`. The only alternative,
+     dropping lines, is worse.
+  3. Write the segment header (see 3) to the new fd. Then `dup2(newfd, 1)` and `dup2(newfd, 2)`, and close `newfd`.
+  4. Retarget the symlink. If that fails, write a `[log] warning` line into the new segment and count it in status.
+     The segment is still correct, and only `tail -F` users would lag.
+  5. Write a footer to the *old* segment before the dup2 (step 3 is ordered after this): `[log] segment continues
+     in <new name>`. Then `segment_bytes_ = header size` and `reap_due_ = true`.
+
+  A concurrent raw `write(2)` on fd 2 by another thread lands wholly in the old or the new file (R6). Lines from
+  libtorch or the crash handler are never torn by rotation.
+- `reap_()`:
+  1. Scan `dirfd_` for the pattern, excluding the live segment by name. The entries are path, bytes (`fstatat`
+     `st_size`, apparent bytes) and mtime.
+  2. Call `reap_oldest_used(entries, keep_bytes_ - live segment bytes, "log")`. It sorts by mtime, which for closed
+     segments is their close time, oldest first.
+  3. For each removed entry, `spdlog::info("[log] removed {} ({} MiB, oldest; kept {} MiB of {} MiB)")`.
+
+  `unlink` of a large file can take milliseconds on ext4, which is why reaping runs outside the lock: no logging
+  thread waits for it. Two threads cannot reap at once (the `exchange`). A reap that races a reader is safe because a
+  reader holding an fd keeps the inode alive (the same reasoning as `weight_disk_cache.cpp:187-190`).
+- Budget arithmetic:
+  - `keep_bytes_ = log_keep_gib << 30`.
+  - `segment_cap_ = keep_bytes_ / 32`, which is 256 MiB at the default.
+  - **Why /32:** deletion then removes 1/32 (about 3%) of the history at a time, the history stays between 31/32 and
+    32/32 of the budget, and the cap scales with the budget instead of being a second guessed number. 256 MiB greps in
+    about 0.3 s from cache, which bounds the cost of "read the newest segment".
+  - `log_keep_gib = 0` means no limit (the explicit "keep everything", as the caches use) and no reaping. The budget
+    then gives no segment size, so the cap is the default budget's 256 MiB; the INI comment states this. Negative
+    values are rejected by name at parse.
+- Per-line cost against today: one `write(2)` per line, the same as now, plus an uncontended mutex. The old
+  ansicolor sink also held a mutex. No regression on prod CPUs.
+
+##### 3. Segment header and run identity
+- The first line of every segment, written by the sink with the normal pattern:
+  `[...] [info] [log] segment <SEQ> of run <RUN> pid=<pid> host=<hostname> exe=<path> exe_mtime=<UTC>
+  utc_offset=<+hh:mm> previous=<name or none> log_keep_gib=<n> segment_cap_mib=<n>`.
+- The binary carries no git hash. `plan_store.cpp:174` `compute_build_hash()` calls CUDA and reads
+  `/proc/self/maps`, so it is unusable before CUDA initialises and too heavy for a per-segment header. The header
+  therefore identifies the binary by `readlink /proc/self/exe` plus that file's mtime (one `stat`), which is what an
+  operator needs to tell builds apart. No build value is invented. Design 2.3's D5 (`build_hash()` leaves the header)
+  is unaffected.
+- At boot, after opening `-0001`, one line reports the kept history: total bytes kept, the oldest segment's name, and
+  so the time span covered. That makes "how many days do we keep" observable on every burrow without reading any file.
+- Searching by run: `ls logs/foxburrowd-<RUN>-*` is one run. The current run is the symlink's `RUN`. Searching by time:
+  segment names give start times in UTC, and lines carry full dates. The "cut to the last `Gpus: lane #0`" recipe is
+  no longer needed. Memory `foxburrow-log-is-multi-run` is updated by the main session after the build (memory is
+  not this design's to write).
+
+##### 4. Boot order (`src/main.cpp`)
+1. The env-var refusal stays first (`:270-291`). Its one line goes to the inherited stderr, which is the journal
+   under the new unit. That is acceptable: the process exits 2 at once.
+2. **The argv parse moves up** from `:801-841` to directly after the env check. It is pure (no library state). This
+   gives `config_path` early.
+3. `foxburrow::log::open(config_path, start_time)` reads `[server] log_dir` and `log_keep_gib` with a new
+   `load_log_config(path)` in `config.cpp`. That function uses the same `parse_ini`/`find_section`/`get_or` path and
+   a shared `parse_log_keys(section, ServerConfig&)` that `load_config_from_ini` also calls, so the keys are parsed in
+   one place. Then:
+   - **Legacy handling:** if `<log_dir>/foxburrowd.log` exists and is not a symlink, it is renamed with
+     `renameat` to `foxburrowd-legacy-<its mtime UTC>.log`. That name is outside the segment pattern, so it is never
+     reaped and never read as a segment. A warning is logged with its size. Rename is O(1), and a root-owned file can
+     be renamed in a makefoxbot-owned directory without the sticky bit (glucose: `logs/` is `makefoxbot 755`). If
+     the rename fails (EACCES on another host's layout), the daemon exits 2 with the reason: it never deletes it and
+     never writes beside it.
+   - Open `-0001`, write the header, `dup2` onto 1 and 2, retarget the symlink, and open the crash log in log_dir.
+   - Build the logger: `spdlog::set_default_logger(std::make_shared<spdlog::logger>("", sink))`, then apply the
+     pattern (moved here from `:303`) and the level. This happens before `main.cpp:915`, so the CUDA driver callback
+     captures the new logger.
+   - Any failure here (directory not creatable or not writable, open failure, dup2 failure) exits 2 with one
+     stderr line. **There is no fallback to stdout.**
+4. `main.cpp:759` (`open_crash_log("foxburrowd.crash.log")`) is replaced by the step above.
+5. The rest is unchanged, except that `main.cpp:910` (`set_level`) is deleted. Step 3 already set the level from
+   `load_log_config`, so the level is applied in one place, early enough that the boot lines honour it.
+   `log_level`'s parse moves into the shared `parse_log_keys` along with the two new keys.
+- Shutdown: nothing to do. The fds close at exit. Static-destruction writes to fd 2 still land in the segment.
+
+##### 5. Settings (`include/foxburrow/config.hpp` `ServerConfig`, `src/config.cpp`)
+- `std::string log_dir = "logs";`, `int log_keep_gib = 8;`, each with a comment.
+- Validation by name: empty `log_dir` is rejected; `log_keep_gib < 0` is rejected.
+- Not reloadable live: read once at start, the same as the disk caches (`plan-missed-items:2492-2493`).
+- `conf/foxburrow.ini.example` `[server]`: both keys are documented, commented out, with their defaults. No burrow's
+  INI needs a line, so the same behaviour holds everywhere by default.
+
+##### 6. Status
+- `status_snapshot_json` (`src/http_server.cpp:3608`) gains a `log` object: `dir` (absolute), `run`, `segment`,
+  `segment_bytes`, `kept_bytes`, `keep_bytes`, `segments`, `lost_lines`, `lost_bytes`, `rotation_failures`,
+  `symlink_failures`. The values are read from the sink's atomics. `kept_bytes`/`segments` come from the last reap
+  scan, not a scan per status call.
+- The bot ignores unknown status keys today (it reads named fields). This is additive and safe in any rollout order.
+
+##### 7. The unit file (`conf/foxburrow.service.in`, and each host's installed unit)
+- Delete the two `StandardOutput=append:`/`StandardError=append:` lines and their comment. The systemd default
+  (journal) then receives only the few pre-sink lines (step 4.1) and any failure to open the log.
+- Rewrite the WorkingDirectory comment to name the log directory.
+- If a host keeps the old lines, the design still works: systemd opens the symlink's target (the previous run's last
+  segment) and the pre-sink lines land there. That is harmless but mislabelled, so the unit change is part of every
+  host's rollout (owner decision 3, because prod units are remote changes).
+
+##### 8. The reader module `tools/testset/daemon_log.py` (replaces every reader's own code)
+- `resolve(path)` accepts:
+  - the symlink: the live segment's directory is the log directory;
+  - a segment file;
+  - a legacy or plain file such as `acceptance-*.log`, treated as a one-segment log with no successors.
+- `Mark = (directory, segment_name, offset, fd)`. `mark(path)` opens the live segment through the symlink, keeps the
+  fd open, and records `offset = fstat size`. Keeping the fd means the marked segment cannot vanish under the reader
+  even if reaped.
+- `read_since(mark) -> str`:
+  1. Read the marked fd from the offset to its EOF.
+  2. List segments matching the pattern, sorted by (RUN, int(SEQ)), whose sort key is greater than the mark's.
+  3. Read each whole, in order, up to and including the current symlink target.
+
+  If any segment between the mark's and the current one is **missing** (reaped), it raises `WindowLost` naming the
+  missing segments: the window is invalid, loudly. A window that crosses a restart crosses runs. That is correct for
+  the testset (it reads "everything appended since the mark") and is visible because the header lines are in the
+  text.
+- `current_run(path) -> str`: every segment of the symlink's RUN, concatenated. This is `window_verdict`'s input.
+- CLI for shell scripts:
+  - `python3 tools/testset/daemon_log.py mark [path]` prints a mark token `segment:offset`;
+  - `... since <token> [path]` prints the text;
+  - `... run [path]` prints the current run.
+
+  The default path is `<repo>/logs/foxburrowd.log`, found relative to the module file, never from an env var.
+- Converted callers (each loses its own copy):
+  - `run_testset.py:573-606`: mark at start, `read_since` at end. `valid_log` becomes "no `WindowLost` and the window
+    is non-empty". The inode check is deleted, because rotation is now normal.
+  - `run_lifecycle.py:251-301` and `run_recovery.py:177-216`: the same, and their inode/size checks are deleted.
+  - `warm_h2d.py` and `h3_modes_bench.py`: `log_size`/`restores_since`/`slice_since` are deleted and replaced by
+    mark/read_since.
+  - `tools/llm/burst_check.py:62-133`: the mark replaces the size and 4 KiB head check. The "ROTATED" message becomes
+    the `WindowLost` message.
+  - `tools/llm/workload_driver.py:602,679-681`: `--log` takes the path, and mark/read_since are used.
+  - `tools/llm/block_test.sh:24,38`: `wc -l`/`tail -n +` are replaced by the CLI `mark`/`since`.
+  - `bin/window_verdict.sh:6`: the default input becomes `daemon_log.py run`. An explicit file argument still works.
+  - `scripts/audit/lib_common.sh:91-92` and the audit tests: `daemon_log` returns the default symlink path, and the
+    `FOXBURROW_LOG` variable is deleted along with its mention in `scripts/audit/README.md:59` and the allow-list in
+    `tests/test_14_1_ini_runtime.sh:6`.
+- `bin/restart_burrow.sh` is deleted (dead, against the pkill rule, wrong config path, bypasses systemd). Its
+  references in `docs/redesign/BURROW_ENGINE_PLAN.md:72` get a one-line note that the burrow is restarted with
+  `systemctl restart foxburrow`.
+
+##### 9. What happens at each edge
+- Reader holding an offset at rotation: the old segment is never renamed or truncated, so the offset stays valid.
+  The module continues into the next segment by name.
+- A crash mid-line: at most the one `write(2)` in progress is affected, the same as today.
+- A crash mid-rotation:
+  - before the dup2, the new empty or header-only segment exists and the old one is complete;
+  - after it, the symlink may still name the old segment until the next start, whose boot retargets it.
+
+  The reader sorts by name, not by the symlink, except to find the end. If the symlink lags, the module reads up to
+  the newest segment of the newest run. The design specifies this: the end is the greatest segment by sort key, and
+  the symlink is only the default entry point.
+- Disk full: lines are counted as lost and reported when writing works again, and reaping still frees old segments.
+  The engine never deletes anything outside its pattern.
+- Clock stepping backwards: names come from the start time and a sequence, not from the clock at rotation, so the
+  order within a run is unaffected. Across runs, a start after a backwards step could sort before the previous run.
+  Reaping uses mtime and might then delete the newer run's closed segment first. This is accepted: chrony runs on
+  every host (`/etc/logrotate.d/chrony` exists on glucose), and the effect is bounded to one segment.
+- Multi-threaded logging: one mutex around rotate+write. Raw fd-2 writers do not take it, and dup2 atomicity covers
+  them (R6).
+
+#### Step-by-step implementation plan
+1. `config.hpp`/`config.cpp`: add `log_dir` and `log_keep_gib`, the shared `parse_log_keys`, and
+   `load_log_config(path)`, with validation by name. Document them in `conf/foxburrow.ini.example`.
+2. `file_publish.hpp`/`.cpp`: `reap_oldest_used(entries, budget, tag) -> std::vector<Entry>` (removed entries), as
+   design 2.3 D2 defines it but returning instead of logging. Convert `WeightDiskCache::reap` to call it and log the
+   same two lines. If 2.3 has already built it, change only its return or logging as described.
+3. `log_sink.hpp`/`log_sink.cpp`: `SegmentSink` and `foxburrow::log::open(...)`, `status_json()`. Each item is in
+   section 2 (names, rotation, symlink, legacy rename, header, reap, loss counters).
+4. `main.cpp`:
+   - move the argv parse up;
+   - call `log::open` after the env check;
+   - delete `:303` (the pattern moves into `log::open`), `:759` (crash-log open moves) and `:910` (the level is set
+     once in `log::open`);
+   - rewrite the crash-log comments at `:754-758` and `crash_context.hpp:74-80`.
+5. `http_server.cpp:3608`: the `log` status object.
+6. `conf/foxburrow.service.in`: delete the append lines and rewrite the comments.
+7. `tools/testset/daemon_log.py` and the conversions of section 8. Delete `bin/restart_burrow.sh` and the audit
+   env var.
+8. Docs: `docs/OPERATIONS.md:31-37` "Live log" column becomes `<dir>/logs/foxburrowd.log (symlink to the live
+   segment)`, plus a paragraph on segments, runs and the budget. `tools/testset/README.md`'s log-window text is
+   updated.
+9. Commit each step as written (repository rules). There is one build at the end, then the tests below, then an
+   adversarial audit of the diff.
+10. Glucose's installed unit: remove the append lines (a local change, authorized), `daemon-reload`, restart.
+    Prod hosts: owner decisions 1-3.
+
+#### Tests (glucose only; each proves one point, seconds to minutes)
+- T1, boot (about 1 min, the ordinary restart after the build):
+  - expected: `logs/foxburrowd.log` is a symlink to `foxburrowd-<RUN>-0001.log`;
+  - the old 27.6 GB file is renamed to `foxburrowd-legacy-<mtime>.log` with a warning line;
+  - the header line is present;
+  - `/proc/<pid>/fd/1` and `fd/2` point at the segment;
+  - `GET /api/v1/status` shows `log.run`, `segment`, and `lost_lines 0`.
+- T2, rotation under load, with a small budget (about 2 min):
+  - setup: a test INI copy with `log_keep_gib = 1` (32 MiB segments) and `log_level = debug`; run
+    `tools/testset/run_testset.py --config tools/testset/<an existing short ini> --filter upscale` (10 jobs);
+  - expected: several segments; each closed one ends with "continues in" and is at most cap + one message; the next
+    begins with a header naming the previous; the run passes with a valid window spanning rotations;
+  - restore the INI afterwards and restart.
+- T3, reaping: in the same run, once more than 32 segments exist, the oldest are removed with `[log] removed` lines.
+  Total apparent bytes of pattern files are at most the budget plus one segment. The legacy file, `acceptance-*.log`,
+  `gpu_thermal.csv` and `plan_snapshots/` are untouched (`ls -la` before and after).
+- T4, stderr rotates: a libtorch `[W ...]` warning appears in the live segment after a rotation, checked with
+  `grep -c '^\[W'` across segments. If none occurs naturally, use the crash path below.
+- T5, lost window is loud: mark, then delete by hand (`rm` of one literal segment path) a segment after the mark on
+  the test copy. `daemon_log.py since` raises `WindowLost` naming it.
+- T6, crash report placement: read from the next natural crash, never injected (no fault injection on serving
+  burrows; glucose serves prod traffic). Instead, `foxburrowd --config <ini with an invalid key>` run by hand in the
+  scratchpad copy exits 2, and its config error is in a new run's segment, not in the journal.
+  `journalctl -u foxburrow` shows only pre-sink lines.
+- T7, no hot-path cost: compare per-stage timing lines of the T2 run with the previous testset run of the same
+  filter. Expected: no difference beyond run-to-run noise. The sink does one `write(2)` per line, as before.
+- At the end, the canonical testset runs once (the milestone run). Its window spans at least one rotation at the
+  default budget only if the run writes more than 256 MiB. That is not required; T2 proved the crossing.
+
+#### Risks
+- **Legacy rename on a prod host fails** (different ownership or sticky directory): the daemon refuses to start, with
+  the reason in the journal. Prevented by owner decision 1's operator step, done before the new binary starts.
+  Detected at once (the burrow does not come up; prod redirects traffic).
+- **Old unit left on a host**: the pre-sink lines append to the previous run's last segment. Harmless, and listed in
+  the rollout.
+- **Tools outside the repository** reading the old path (memory snippets, ad-hoc `grep` of `logs/foxburrowd.log`):
+  the symlink keeps them working for the live segment. Whole-history greps now need `logs/foxburrowd-*.log`. The
+  memory note update covers agents.
+- **Disk**: on glucose (93% full) the budget is bounded at 8 GiB apparent, which is less than 1 GiB on disk at zstd-3.
+  The 27.6 GB legacy file remains until decision 1.
+- **History shorter than wanted**: at maltose's 385 MB/day, 8 GiB keeps about 21 days, and glucose keeps 17-50 days.
+  The boot line reports the span, so a burrow whose span is short is visible. Decision 2 is the knob.
+- **A segment open failing repeatedly** (EMFILE, permissions changed underneath): the sink writes on in the old
+  segment, with a line and a status counter each cap's worth. That is never silent.
+
+#### Owner decisions
+1. **The existing huge files on the prod burrows** (maltose 39.9 GB, sucrose and carbohydrate unmeasured) and
+   glucose's 27.6 GB.
+   - The engine only renames the file to `foxburrowd-legacy-<mtime>.log`, outside the budget, so nothing is lost
+     and nothing is reaped. The operator step per host, done by hand while the old daemon still runs or just before
+     the new one starts: `mv logs/foxburrowd.log logs/foxburrowd-legacy-$(date -u +%Y%m%dT%H%M%SZ).log`.
+   - The question is what then happens to that file: (a) delete it; (b) keep its last N GB (`tail -c`) and delete the
+     rest; (c) compress it with `zstd -19 --rm` at idle priority (`nice -n19 ionice -c3`); (d) keep it as is.
+   - **Recommended: (b) with N = the last 14 days' worth (about 5.4 GB on maltose), then (c) on that tail.** The
+     older content is the multi-run, undated part the plan already closed as unrecoverable
+     (`plan-missed-items:521-524`). Its reading cost is the stated problem.
+   - Every step is a remote change, done only on the owner's order.
+2. **`log_keep_gib` default.** Recommended **8** on every burrow, with no INI line anywhere: about 21 days on
+   maltose's measured rate and 17-50 on glucose's, with 256 MiB segments. The alternative is 16, for about 6 weeks
+   on maltose.
+3. **Removing the `append:` lines from prod units** (a remote change). Recommended: yes, in the same rollout as the
+   binary, staggered glucose -> sucrose -> maltose (memory `prod-ops-directives`).
+4. **Maltose's filesystem compression.** If maltose's `/usr/foxburrow` is not on a compressing filesystem, the 8 GiB
+   budget costs 8 GiB of disk there. Recommended: no engine compression (alternative 6). The main session should
+   read `findmnt -T /usr/foxburrow` on maltose (read-only) before decision 2, and if the disk is tight choose a
+   smaller budget rather than compression.

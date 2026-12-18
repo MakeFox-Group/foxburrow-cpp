@@ -563,6 +563,19 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   moss_vae_decode 84 (no variant yet 106); ltx_vae_decode 102 (no variant applies 54); tagger 5,040 answered
   on 8 traces. Items 3, 4, 5, 8, 9, 11, 12 stay open: two ops discarded in the window, and "no variant yet"
   still leads on the SDXL hires and MOSS ops, so traces have not settled.
+- **P3 CLOSING READING 12-18 14:20 local (build 1ef234eb, 06:50-14:20; the window's last, the next build
+  replaces it):** settle checks 14,058, differences 0, refusals 0, errors 0. Traces 15,432; evaluations
+  32,549. DISCARDS 8, on four ops, each a defect already found whose fix is written and waits for the build:
+  "a ninth variant" on h3_dit_sample 1, ltx_dit_sample 1 (14:13, 1176x776x73), ltx_vae_decode 2 (14:06,
+  1312x1568x121, both cards): E20; "verification" on rrdb 4: S9 (to-do plan 2.2c). No other op discarded.
+  Answered against full traces: sdxl vae_decode 19,640 / 8,494, vae_encode 4,420 / 2,073, denoise_base
+  287 / 660, denoise_hires 84 / 338, text_encode 143 / 461; moss_dit_sample 247 / 398, moss_vae_decode
+  243 / 477, moss_text_encode 250 / 410, moss_init_latent 234 / 348; ltx_vae_decode 448 / 704,
+  ltx_text_encode 177 / 33, ltx_connect 176 / 32; h3_text_encode 153 / 61, h3_dit_sample 67 / 158; tagger
+  5,040 / 8; rrdb 185 / 154. NOT CLOSED: items 3, 4, 5, 8, 9, 11, 12 stay open (four ops discarded; full
+  traces still outnumber answers on the SDXL denoise and text ops and on every MOSS op). The window starts
+  again on the build that carries E20, S9 and the plan store (2.3: variants then survive restarts, which is
+  what lets traces settle across builds' restarts of one build).
 
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;

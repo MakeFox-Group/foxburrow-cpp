@@ -1576,7 +1576,9 @@ Rules for this list (owner, 2026-12-16):
   family on templates), the trainer's previews. Noted: a streamed stack's last `lookahead` passes issue
   no prefetch, so a depth over 4 (the tail's limit) compiles that stack exact; the replay's inline six
   levels hold today's deepest nesting (steps > UNet blocks > transformer blocks > chunks).
-  OPEN (12-17, owner asked): the SDXL denoise TRACE cost. Round 8, Glucose: a trace at 2-4 steps takes
+  CLOSED as a marker (owner 12-18: a trace's own cost is fine as it is; what remains is the cold cost on
+  the job's path, the OPEN item below, now plan-missed-items-2026-12-18.md item 2.4). 12-17, owner asked:
+  the SDXL denoise TRACE cost. Round 8, Glucose: a trace at 2-4 steps takes
   150-200 ms; at 25 steps 1.17-1.40 s, and every template+verify answer at 25 steps the same (1.16-1.38 s,
   16 sizes x 2 cards), because both record all 25 steps (Kept). The old planner: 9,133 s over 101,576
   builds on Sucrose (about 90 ms each; one forward, and paid on every job). The new cost is paid per key
@@ -2466,7 +2468,7 @@ work" at the end of this section.
     not exist and a scalar argument never sets a shape (§6 takes sizes only from shape arguments); its
     `ScalarValue` type keeps it out of shapes at compile time (S1), with R3 as the backstop.
 - **Q-F Evaluation time.** Does evaluating a template and replaying its simulation take at most 2 ms (§12)?
-  **Measured, as a bound on the replay's cost, not yet the evaluator's** (tools/testset/plan_paths/evalbench.cpp,
+  **Measured, as a bound on the replay's cost, not yet the evaluator's** (tools/testset/plan_paths/evalbench.cpp, since deleted,
   Glucose, -O2, median of 20; every allocation's size from a synthetic formula of the same shape,
   `K x ceil(h/8) x ceil(w/8)`, then the allocator replayed over the WHOLE event list, no loop skipped):
 
@@ -3405,7 +3407,7 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   KEPT: bound_free's "middle frees head at distance >= recorded middle" pin. With skips the recorded middle
   is short, so some loops pin and their key goes exact. That is the safe answer, because the skipped
   passes' frees cannot be checked.
-- 12-16 18:36 OPEN: glucose's SIGTERM hung for the full 600 s stop timeout. SchedulerDriver::stop joined
+- 12-16 18:36 FIXED (both faults, below): glucose's SIGTERM hung for the full 600 s stop timeout. SchedulerDriver::stop joined
   the tick thread, which was inside Scheduler::place -> score_and_pick -> Stage::resource_plans_for_inputs
   -> upscaler_resource_plans -> rrdbnet_tiled_forward, a template trace running every tile group (the old
   binary, before a56eafcd). Two faults: (1) fixed by a56eafcd (traces skip settled passes); (2) FIXED:

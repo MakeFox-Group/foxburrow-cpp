@@ -369,7 +369,13 @@ Work is engine-first within a tier so one build and one test round cover as much
     the caller's current stream. ANSWERED: the variance's rounding error is about 1e-16 of the mean squared,
     so it reaches the 4e-6 bound only at sample values near 2e5, which are no pixels; `workspace_bytes()`
     includes `activation_bytes` (checked).
-  - Owed: build, the check tool, one video on glucose.
+  - **BUILT AND TESTED 12-18 15:37 (glucose on the build of 6340cb6d + the check's fix):
+    `video_encoder_check` PASSED** (exit 0, about 2 s with glucose stopped 17 s): 8 flat clips refused
+    ("DEGENERATE VIDEO OUTPUT ... std=0.000000, a constant clip"), the varied clips encoded
+    (`[video-stats] ... std=0.2174`), the earmark cases of 1.1 T1 in it, the pool closed and 0 sessions
+    left. The tool's own faults fixed on the way: its arena (256 to 1024 MiB), the staging rings, the pool
+    closed before exit (it hung in the encoder library's exit handler) and before the session count.
+    **1.1 T1 PASSED** with it. Owed: one prod video's `[video-stats]` line on glucose (to read).
 
 ### Tier 2: high (plan system correctness and cost)
 - 2.1 Every "accepted" audit finding checked against today's code and fixed where still valid (list C.23,

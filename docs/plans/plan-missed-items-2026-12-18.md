@@ -440,6 +440,39 @@ Work is engine-first within a tier so one build and one test round cover as much
   discard; (5) the P3 reading window restarted on the fixed build, since this discard voids the current one.
 - 2.3 Plans with retained components, transfers or prepared models kept on disk (C.17).
 - 2.4 Cold plan cost: alternatives verified in parallel, the next stage planned ahead (C.14).
+  - **2.4 IN PROGRESS 12-18 (DESIGN 2.4 below; nothing built yet).** WRITTEN, steps 1 to 4:
+    - step 1 (55d582cf): `plan::plan_each`, `PlanTaskGroup`, `install_plan_fanout`; the asker's thread
+      context carried to a pool thread, every `thread_local` of the engine classified in the comment above
+      `PlanThreadContext` (plan_cache.cpp); `DeferredPlanChecks` locked; a pool thread's book and structure
+      records merged in request order; the comparison under `plan_trace_dir`; `fanout_tasks` /
+      `fanout_inline` per op in GET /plan. Found on the way: the asker's operator observer rides
+      `at::ThreadLocalState`, so a pool thread's `PlanStructureScope` adds none (`Carried`), else every
+      operator would be counted twice. `preparation_ms` is read only as a difference inside one call: not
+      merged (the design asked for it; nothing reads it across calls).
+    - step 2 (9b80b6e8): `PlanTaskClass` and one class-ordered queue; `may_run_locked`; the plan workers
+      are the fan-out's pool (`submit_plan_group`). A replay AHEAD is asked only on a card that takes the
+      job (it was queued in the background otherwise, as ahead and background at once: two meanings one
+      class cannot hold; a training segment's card always takes it).
+    - step 3 (3a to 3e): SDXL VAE, SDXL UNet (one request per query tile, key count
+      `attention_query_tile`), LTX VAE decode, MOSS and Anima (one request per (tile, batch); `vae_tiles` /
+      `vae_tile.N` and `ImageTemplate::tiles` deleted; `tile_candidates` the one batch ladder,
+      `TileCandidate`), the upscaler (`shared_model_request`; `alternatives` list keying, `max_tile_batch`
+      and `tile_override` out of the key: they only choose candidates). NOT as the design said, each for a
+      reason: (a) the SDXL tiled-attention alternative was offered only where it needs less workspace than
+      the native one, decided INSIDE the one trace on plain numbers (a branch no template guard showed);
+      now decided per job from the native answer's attention plans, outside both traces, so each request
+      always has the same alternatives. Cost to MEASURE in T2: the tiled request is now always planned
+      (in parallel), where a dominated one was skipped. (b) MOSS's and Anima's builders keep a loop over
+      a candidate list, for the size sweeps (`stage_decomposers.cpp:2509, 3186`) and training
+      (`component_plans`), which take every candidate's plans as they are; a plan request traces its one
+      candidate (`only`). (c) H3's VAE decode has one request: left on `plan_stage` (plan_each with one
+      request is the same call). (d) Z-Image and Flux2 (exact tier, sizes in the key) are not in the
+      design's list and are unchanged.
+    - step 4: one trace flight per card model and bindings; a waiting card's plans are the new variant
+      evaluated on its own device when that agrees with the trace, else its own trace; outcome
+      `trace-shared` in the log.
+    - OWED: steps 5 to 8 (planned outputs, the forecast check, phantoms and ahead asks, probes), step 9's
+      measurement, the audit of steps 1 to 4 (running), one build, T1 to T8.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

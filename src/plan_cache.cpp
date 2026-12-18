@@ -1314,9 +1314,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                     // (bounded: the reason is logged and kept in the store)
                     work = bounded_text(std::move(work), 700);
                     // (at most 3 x 703 bytes and two separators: about 2.1 KB)
-                    for (const auto* part : {&uses, &work})
-                        if (!part->empty()) replays += (replays.empty() ? "" : "; ") + *part;
-                    replays = bytes + (!bytes.empty() && !replays.empty() ? "; " : "") + replays;
+                    for (const std::string& part : {bytes, uses, work})
+                        if (!part.empty()) replays += (replays.empty() ? "" : "; ") + part;
                 } catch (const std::exception& e) {
                     replays = bounded_text(std::string("the replays could not be compared: ") + e.what(), 400);
                 }

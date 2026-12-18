@@ -634,8 +634,14 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 - 5.5: DESIGNED 12-18, rolled in below ("DESIGN 5.5: late claim reply (cancel by attempt, engine fence, claim deadline, reconcile by attempt)").
 - 5.6: DESIGNED 12-18, rolled in below ("DESIGN 5.6: NuGet and the .NET runtime (advisories, .NET 10, ImageSharp licence, unused references)").
 - 8.4: DESIGNED 12-18, rolled in below ("DESIGN 8.4: engine log rotation (SegmentSink, stdout and stderr follow, kept history by size, one log reader)").
-- 9.1: running, `design-unified-loader-2026-12-18.md`.
-- 9.2: running, `design-typed-values-2026-12-18.md`. (5.3 needed no design: owner 12-18.)
+- 9.1: DESIGNED 12-18, rolled in below ("DESIGN 9.1: the unified loader (one Model<> materialise, LoadSpec and LoadRecipe, the six caches removed)").
+- 9.2: running, `design-typed-values-2026-12-18.md`.
+- 2.2d (E20, the H3 ninth variant): running, `design-h3-ninth-variant-2026-12-18.md`.
+- Bot commit 3d4cb149 AUDITED 12-18: no LoRA is ever stripped, the loop ends on every input; one MEDIUM
+  (`(emb: 1.2)` leaves `(1.2)`), six LOW (`(- emb)` -> `()`; `(emb,)` -> `()`; `emb :3` eats the `:3`
+  emoticon; debris from `emb:style`, `emb : b`, `(emb -)`; the menu lists aliases separately where
+  /commands groups them; `weighed` unset after a group removal), three NIT (full-width punctuation, BREAK,
+  an empty description would fail the whole menu call). ALL TO FIX (owed, next bot batch). (5.3 needed no design: owner 12-18.)
 
 ### No work (decided)
 - MOSS sampler menu (F.41); the Animate button on small pictures (F.43); repeat "Yes" on an old Animate
@@ -710,6 +716,12 @@ Each is answered with a recommendation where there is one; none holds any work t
     opens its own log). A change on prod machines. Recommended: yes, with the binary's staggered rollout.
 26. Log rotation: no compression in the engine (glucose's ZFS already compresses this log about 12x);
     maltose's filesystem is to be read (`findmnt`, read-only) before question 24 is settled. Recommended: none.
+27. Unified loader (design 9.1): H3's text encoder, video VAE and audio VAE are weighted 0.4, 0.5 and 0.35 for
+    eviction on the card but 1.0 on the host today. Recommended: keep the three figures as named defaults in
+    the code, applied on host and card alike (what the H3 card has always run with), overridable by
+    `[type-*]`; switching to 1.0 would change H3's eviction order with no measurement behind it. (This bears
+    on the owner's 12-18 ruling that eviction weights are code defaults.) The loader cannot start before
+    readiness E1 and E3 are written.
 (Further questions are added here as each remaining design comes in.)
 
 ## Glucose config overrides (owner 12-18: "If glucose has weird stuff in its config, like overrides for budgets and such, remove them")
@@ -6959,3 +6971,633 @@ This design includes searching every bit of code for duplication and correcting 
    budget costs 8 GiB of disk there. Recommended: no engine compression (alternative 6). The main session should
    read `findmnt -T /usr/foxburrow` on maltose (read-only) before decision 2, and if the disk is tight choose a
    smaller budget rather than compression.
+
+## DESIGN 9.1: the unified loader (one Model<> materialise, LoadSpec and LoadRecipe, the six caches removed)
+
+### Design: the unified loader (action plan 9.1, list A.1), 2026-12-18
+
+This design includes searching every bit of code for duplication and correcting it.
+
+Status: COMPLETE (design only; nothing in it is implemented). Engine HEAD 47ec6422. It depends on DESIGN 3.1-3.4
+(readiness) steps E1 and E3 being written first; section D.7 says exactly what it takes from them and the one
+field it adds to E1.
+
+#### Summary
+
+- Today ten classes each write their own device load: `ComponentModel` (24 call sites through 20 function-static
+  `ComponentStore` instances), `VaeModel`, `UpscalerModel`, `BgremoverModel`, `EmbedderModel`,
+  `TextEmbedderModel`, `TaggerModel`, `ClipModel<L/G>`, `UnetModel`. Beside them sit six process-singleton caches
+  (`global_*_cache()`, function statics) with five copies of the same disk listing, pin set, `is_warm`,
+  "find my prepared master in the plan" loop and `pin_model`, and the tagger's seat records in a function static.
+- The ten device loads agree on the skeleton and disagree on the details, and three of the disagreements are
+  defects: the upscaler and the tagger publish no writer fence; the card's eviction weight differs from the host's
+  for every `ComponentModel` and every auxiliary model (only `VaeModel` asks `evict_priority()` on the card); the
+  VAE, CLIP and UNet feed the PCIe bandwidth ledger build-inclusive times that `ComponentModel` documents as wrong.
+- The design makes `Model<Module>` (model_base.hpp) THE loader: one `materialise` written once, driven by a typed
+  `LoadSpec` and a `LoadRecipe<Module>` whose hooks exist only where kinds truly differ (master production, module
+  shape, pour, per-card finish, a card-capability check). Every subclass above is deleted; `ComponentStore`, the six
+  caches and their singletons are deleted; one set of free functions (`model_loader.hpp`) is the door.
+- Files come only from the readiness registry (a Ready `ModelEntry`: its sha256 is the identity, no hashing on the
+  job path); policy pins live on `Gpu`; the tagger seat keeps its own state machine and moves its records into `Gpu`.
+
+#### What the code does today
+
+##### The shared core that already exists (kept, generalised)
+
+- `include/foxburrow/model_base.hpp`
+  - `DeviceCopy` `:105-257`: module, resident bytes, Form Full/Streamed, ledger token, mutation guard, applied LoRA
+    signature, weight-tear stamp, `fresh`, handoff lease.
+  - `ModelBase` `:266-430`: identity (`ContentKey`), `host_bytes()`, `evict_priority()` `:310` (added 12-18),
+    `streamed()`, `plan_master()`, `needs_private_copy()`, `for_each_host_alloc`, the five device-residency virtuals,
+    warmth (`touch`, `access_count`, `idle_s`).
+  - `HostOnlyModel` `:447-462`: masters with no device copy.
+  - `Model<Module>` `:636-1056`: copies per `ResidencySlot{card, lane}`, `copy_on` with per-slot single flight
+    (`ensure_locked_` `:949-1032`, `loading_` set + `loading_cv_`), stale-token re-materialise (`:988-998`),
+    `drop_copy` / `drop_copy_slot_idx` that decline while loading, handed off or adopted (`:680-694`, `:816-842`),
+    `install_master_once` (`:743-752`, lock order `master_build_mu_ -> master_mu_`), `try_copy_on`, `copies_on`.
+    `materialise(Gpu&)` is pure virtual (`:854`): each subclass writes it.
+- `include/foxburrow/model_cache.hpp` / `src/model_cache.cpp`: `ModelPool` (per-key single-flight
+  `get_or_produce` / `get_or_prepare` with `Preparation` funding `:144-150`, `:311-330`; host domain ledger;
+  `evict_to_fit_`, `emergency_release`, `reap_dead`, `trim_to_budget`; `producing`, `producing_keys`; wanted lookup;
+  on_insert/on_evict) and `ModelCache` (`system()` singleton, `pool_for(ModelType)`, `evict_priority_for` `:982-987`,
+  `find`). `ModelBase::evict_priority()` `src/model_cache.cpp:990-992` returns the type's figure.
+- `include/foxburrow/residency.hpp:59-99` `ComponentTenancy` (label, family STRING, subkind STRING, tenant,
+  payload, copy_lane, bytes, evict_priority, pinned_by_policy, unload hook returning "bytes gone").
+
+##### The ten device loaders (each one's own `materialise`)
+
+| Loader (file:line) | Master: produced how | Identity (ContentKey) | Device pour | Row (`register_model`) |
+|---|---|---|---|---|
+| `ComponentModel` `component_model.hpp:77-646`, materialise `:210-564` | caller's `HostFn` (read from file, streamed) or D2H capture of the cold `LoadFn` result when a `BuildFn` is given (`:406-410`); else none | `ComponentStore::key_for` `:868-884`: caller's `ComponentPayloadHash`, else `content_tag(src)` (a job-path hash), + dtype + subkind string; ref subkind `Unknown` | `builder_` + `restore_module_from_host` (restore path) or the caller's `LoadFn` | family/subkind strings from the caller, tenant `component_tenant + ":payload=hex" + lane`, `evict_priority_` from the CALLER (H3 0.4/0.5/0.35, others 1.0), `drop_copy_slot_idx` |
+| `VaeModel` `vae_cache.cpp:103-235` | given (`prepared`, the funded inference-dtype bag) | `vae_residency_payload` `:31-36` over checkpoint vae_payload / `component_payload` / `content_tag()+":vae"` (`:265-274`) + streamed variant `:39-42` | streamed bind to meta + `stream_host`, or `load_module_from_weights` | family "vae", `evict_priority()` (the ONLY aux loader that asks it), writer fence, `drop_copy_slot_idx` |
+| `UpscalerModel` `upscaler_cache.cpp:32-203` | `produce_host_master(Preparation&)` `:52-102`: `.pth` geometry inspect, one funded peak, fp16 channels-last slab | `payload_hash_of(file_content_identity(path).sha256 + ":rrdbnet:fp16:channels-last")` `:281-283` (not `component_representation_hash`) | `load_into` `:142-157` | family "upscaler", NO writer fence, NO evict_priority (1.0 on the card), `pinned_by_policy` predicate, `drop_copy_idx` |
+| `BgremoverModel` `bgremover_cache.cpp:31-147` | `produce_host_master` `:50-79` (safetensors `materialize_ready` to dtype) | `component_representation_hash(payload_hash_of(content_tag()), dtype, "birefnet")` `:238` | `restore_module_from_host` | family "bgremover", fence, no evict_priority, pin predicate, `drop_copy_idx` |
+| `EmbedderModel` `embedder_cache.cpp:39-125` | `produce_host_master` `:48-76` + encoder identity digest | same formula, "gemma4_vision" `:246` | restore | family "embedder", fence, no evict_priority, pin predicate |
+| `TextEmbedderModel` `text_embedder.cpp:183-317` | `produce_host_master` `:201-258`: tokenizer sidecar, INT8 ConvRot detection, identity | same formula, int8 or bf16 tag `:526-528` | restore + `hold_int8_transposed` finish; int8-tensor-core card check `:268-269` | family "embedder" (SAME string as the vision tower), fence, pin predicate |
+| `TaggerModel` `tagger_cache.cpp:292-344` | in the constructor: blueprint (PILOT2 / JTP-3 / Hydra 3.5) built from the file, parameters retained as master | `payload_hash_of(content_tag + ":" + tags.json sha)` `:367-368` | `Tagger::restore` | family "tagger", NO writer fence, `ComponentLoadScope(LOAD_CHECKPOINT, stage_model_or(label))` `:319` (wrong stage kind), `drop_copy_idx` |
+| `ClipModel<L/G>` `sdxl_components.cpp:75-180` | given (checkpoint slice) | checkpoint component payload (+ streamed variant) | streamed bind or `load_module_from_weights` | family "sdxl", fence, caller's evict_priority (bake 0.10) |
+| `UnetModel` `sdxl_components.cpp:1015-1175` | given (representation) or block manifest | `unet_content_key` (payload + bake sig + dtype) | own fill (`begin_weight_fill`, `load_into`), fp8 expand finish on non-fp8 cards | family "sdxl", fence, caller's evict_priority |
+
+Also `Model<>` subclasses that are not device loaders: `PreparedFileModel` `src/safetensors.cpp:54-67` derives
+`Model<SafetensorsFile>` and throws in `materialise` (a second spelling of `HostOnlyModel`); `LoraMasterModel`,
+`PreparedLoraFactors`, the `HostOnlyModel` family (`SdxlCheckpointModel`, `PreparedMossWeights`,
+`PreparedAnimaWeights`, `KvHostSegment`, `LtxPreparedTextModel`, `LtxPreparedImageModel`, `AnimaBoxModel`,
+`AnimaImageModel`) are host masters and stay as they are.
+
+##### The six caches around the auxiliary loaders (process singletons, function statics)
+
+`global_vae_cache` `vae_cache.cpp:330`, `global_upscaler_cache` `upscaler_cache.cpp:382`,
+`global_bgremover_cache` `bgremover_cache.cpp:322`, `global_embedder_cache` `embedder_cache.cpp:303`,
+`global_text_embedder_cache` `text_embedder.cpp:588`, `global_tagger_cache` `tagger_cache.cpp:467`. Each holds:
+
+- file discovery: `set_dirs`/`dirs`/`available_names`/`resolve` (walks the directory on every call, no hash):
+  `upscaler_cache.cpp:219-254`, `tagger_cache.cpp:210-290`, `bgremover_cache.cpp:157-199`,
+  `embedder_cache.cpp:133-219`, `text_embedder.cpp:324-500`;
+- the empty-name default, three different rules: "RealESRGAN_x2plus" else first (`upscaler_cache.cpp:260-265`),
+  "JTP-3" else first (`tagger_cache.cpp:357-362`), first (bgremover, embedder, text embedder);
+- `prepare(name)`: resolve, identity, `pool_for(type).get_or_produce/get_or_prepare`;
+- `is_warm(name)`: four of them read `prepared_keys_` (the key last prepared, so a name never prepared since boot is
+  cold), the upscaler's re-derives the key from `known_file_content_identity` (`:297-320`);
+- `get(name, device)`: the same loop over `StageResourcePlanScope::current()->prepared_models`
+  (`bgremover_cache.cpp:276-288`, `embedder_cache.cpp:276-286`, `text_embedder.cpp:561-571`,
+  `tagger_cache.cpp:424-440`, `upscaler_cache.cpp:322-346`, which instead FALLS BACK to `prepare()` outside a plan
+  scope: a silent cold disk read on a GPU thread);
+- pins: a `pinned_` set of "name|device", `pin_model` (insert, then walk the residency snapshot matching
+  `family == "<string>" && label == name`), `is_pinned`, and a pin predicate captured into each master;
+- `VAECache` instead holds `key_index_` (a pointer-identity index for `has_entry`) and the `[vae]` dtypes.
+
+Unused today: `UpscalerCache::has`, `UpscalerCache::get`, `BgremoverCache::bytes_on_device`,
+`TaggerCache::bytes_on_device`, `is_pinned` of upscaler/bgremover/embedder/text embedder outside their own pin
+predicates, and the whole of `include/foxburrow/device_module_cache.hpp` (382 lines, included by nothing).
+
+##### The tagger's seat
+
+`Gpu` holds the seat state machine (`TaggerSeat` `gpu.hpp:294`, `claim_tagger_seat` `:327`, guarded by
+`stage_claim_mu_` `:1063`). `src/tagger_cache.cpp` holds the rest: `SeatRecord` `:754-761` in the function static
+`seat_records()` `:768-771` under `seat_mutex` `:762`; `failed_sizings` `:776`; `tagger_seat_budget` `:822-944`
+(sweeps every token grid through `shared_model_plans`); `tagger_seat_plan`, `tagger_seat_sized_for`;
+`load_seated_tagger` `:958-1035` (copy_on under the seat's execution scope, one largest forward, then
+`loaded = true`); `unload_seated_tagger` `:1044-1093` (matches rows by `family == "tagger" && label == name`,
+releases the policy pin, `unload_model`, re-pins on decline; a namespace-static `decline_said` map);
+`release_tagger_seats` `:813-820` called from main's teardown. `SchedulerDriver::size_tagger_seat` /
+`seat_taggers` (`scheduler_driver.cpp:1817-2140`) call `global_tagger_cache().prepare(card.tagger_model())`.
+
+##### Plan hooks
+
+Every auxiliary kind already plans through ONE function, `shared_model_plans` (`stage_resource_plan.hpp:395`,
+`src/stage_resource_plan.cpp:280`): `upscaler_resource_plans` `upscaler_cache.cpp:387-470`,
+`bgremover_resource_plan` `bgremover_resource_plan.cpp:19`, `embedder_resource_plan` `embedder_cache.cpp:157-192`,
+`text_embedder_resource_plan` `text_embedder.cpp:415-478`, `tagger_grid_plan` `tagger_cache.cpp:716-735`. They read
+the master through `ModelBase::plan_master()` / `Model<>::master()`. Nothing to unify there; the hooks keep their
+signatures and lose their `dynamic_pointer_cast<XxxModel>`.
+
+##### Readiness and advertising
+
+Covered in DESIGN 3.1-3.4 ("Engine: how a file becomes usable", duplication table rows 3-9): the five
+`available_names()` listings and the VAE `content_tag` feed `build_ops_advertisement`, `ws_push_inventory`,
+`model_groups_for`, `/taggers` `/bgremovers` `/upscalers` (`http_server.cpp:8074-8140`), `embed_local.cpp:19`,
+`http_server.cpp:555`, `:1516`, `:1542`, `:1949`, `:6233`, `dispatcher.cpp:2334-2340`, `:3312`, `:3729-3747`.
+That design moves all of them onto registry kinds and `ReadyInventory`.
+
+##### Error handling and threads today
+
+- `prepare()` runs on CPU preparation lanes (the `*_load` prep stages in `job.cpp` and `stage_decomposers.cpp`) and,
+  for taggers, on the tagger lane / a startup `std::async` (`scheduler_driver.cpp:1996-2000`); each throws
+  `std::logic_error` inside a GPU execution scope. Disk reads are bounded by `model_loader_gate` (explicitly in the
+  upscaler `:289`; through `ModelSource::read` -> `safetensors.cpp:178` for the others).
+- `materialise` runs on the GPU runner thread holding the stage claim, or on the tagger lane thread
+  (`load_seated_tagger`). A throw rolls back the slot (`model_base.hpp:1015-1022`).
+- `Dispatcher::warm_pinned_models` (`dispatcher.cpp:296-345`) swallows every listing failure with
+  `try { ... } catch (...) {}` (`:302-307`): a silent fallback.
+
+##### Callers, and what each needs
+
+| Caller (file:line) | Needs |
+|---|---|
+| `sdxl_component_owner.cpp:637`, `:641` (`get` / `get_embedded`) | VAE device copy (module, token, label) from a prepared bag |
+| `dispatcher.cpp:702` (`has_entry`) | "is this VAE resident on card X" for the handoff picker |
+| `dispatcher.cpp:1127`, `main.cpp:1718` | the `[vae]` dtypes |
+| `upscale_op.cpp:42`, `sdxl_helpers.cpp:107`, `anima_pipeline.cpp:1553`, `moss_pipeline.cpp:2412` (`get_slot`) | RRDB net + token + tenant on a card, from the stage's prepared master |
+| `stage_decomposers.cpp:332`, `:356`, `:370`; `job.cpp:1045`, `:1051` | upscaler `prepare`, `is_warm` |
+| `image_ops.cpp:31`, `:58`; `job.cpp:540`, `:709` | tagger / bgremover / tower / text embedder device copy from the plan |
+| `job.cpp:393`, `:399`, `:455`, `:461`, `:573`, `:595`, `:946`, `:955` | `is_warm` + `prepare` per kind |
+| `scheduler_driver.cpp:1821`, `:1940`, `:1996`, `:2134` | tagger `prepare` for the seat |
+| `dispatcher.cpp:160-238` | `set_dirs`, listings, per-card `pin_model` routing |
+| `dispatcher.cpp:296-345`, `:357-380` | warm pinned/preload aux sources, `pinned_taggers` |
+| `http_server.cpp:8078-8140` | lists + `is_pinned` + `resident_bytes_for("<family string>")` |
+| 24 `*_cache().get(...)` sites (anima 2, diffusion_text_model 1, flux2 2, image_ops 2, job 2, ltx 5, h3 4, moss 3, sdxl_component_owner 1, zimage 2) | `ComponentStore::get` / `resident_copy` / `drop` |
+
+#### Owner rulings that bind this item
+
+- 12-16 (transcript chunk008 :2400; `plan-builds-loader-2026-12-16.md` item 2): "The seven loaders not on the shared
+  loader > For the sake of minimizing tech debt, they should be unified to one resource that does all the work. THE
+  RESOURCE MUST BE BUILT TO BE THE FULLY FEATURED, COMPLETE AND PERFECT, BEST VERSION OF ALL EXISTING LOADERS." 2c:
+  "move all seven outliers onto it, and move the families already on ComponentModel too, so exactly one loader
+  remains." The 2a table lists the features to carry: host-master capture (D2H), VMM tenancy, evict priority,
+  streaming and prefetch depth, keep sets, load billing (ComponentLoadScope), LoRA paths, refresh_loader; LoRA bake
+  and per-architecture fp8 (SDXL); the upscaler's per-card PinPredicate and its Preparation-funded master; the
+  tagger seat and its standing reservation.
+- 12-18 (plan, "Priorities"): "Unified loader (list A.1): agreed and important, LOW on the to-do list. Designed
+  together with the readiness system above (one identity and one state per file)." Item 3: "that item is how a ready
+  file is LOADED; this one is how a file BECOMES ready ... They share the registry's identity of a file (its content
+  hash)".
+- 12-18 (plan 6.7): "the tagger cache's function static CLOSED as its own item: the four other caches are the same
+  singleton, and all six go with the unified loader (9.1)".
+- 12-18 (plan 6.15): eviction weights: "one function, `ModelCache::policy_for` ... (owner 12-18: 'these sound like
+  reasonable defaults that should be written into the code')"; "the weight is asked of the model
+  (`ModelBase::evict_priority()`)".
+- REQUIREMENTS 40 (tagger): "Its weights and workspace are loaded on startup for every card marked tagging"; "It
+  must still be aware of the memory being used by the tagger, and it must be aware that it can never have it";
+  "We will not ship shit temporary fixes."
+- REQUIREMENTS 9 (one authoritative accounting), 13 (no host-wide serialisation), 14 (ownership through async), 15
+  (reuse by exact contents), 16 (no disk rereads), 17 (cold disk loading must not occupy a GPU lane), 26 (replace
+  obsolete code completely).
+- Memory: `research-fully-reuse-existing` ("PREFER TO REDESIGN SOMETHING THAT MULTIPLE THINGS CAN USE"; 12-09:
+  "generally abstracted functions on existing classes. Avoid creating new classes"), `remove-unused-functions`,
+  `never-fall-back-silently`, `no-guessed-sizes-in-admission`, `retention-doctrine-no-ordered-pins` (policy pins
+  only on utility cards and taggers), `tagger-is-its-own-entity`, `no-waiting-after-acceptance`.
+
+#### Research
+
+| Source | What it gives this design |
+|---|---|
+| NVIDIA Triton, Model Management: https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/model_management.html | One repository, one load/unload path for every backend; a model that fails to load is "UNAVAILABLE" and gets no traffic; a reload that fails leaves the current version serving; unload lets in-flight requests finish while new ones fail. Taken: one door for every kind; a failed materialise publishes nothing (already `ensure_locked_`'s rollback); drop declines while a holder is in flight (already `drop_copy`). Not taken: Triton's polling of the repository; files are found by the readiness registry. |
+| ComfyUI `comfy/model_management.py`: https://raw.githubusercontent.com/comfyanonymous/ComfyUI/master/comfy/model_management.py | ONE `LoadedModel` wrapper and one `load_models_gpu` / `free_memory` for every model type (UNet, CLIP, VAE, upscalers, ControlNets), victims chosen in one place by one key (offloaded memory, refcount, size). Confirms the shape: a single loaded-model record type whose weight in eviction is one figure, not one per caller. Where it differs (it measures free VRAM with the driver; it adds a 1.1x margin) our requirements win: bytes come from the arena's own accounting and the plan (REQUIREMENTS 8, 9). |
+| llama.cpp server router mode (`--models-max`, LRU unload): https://deepwiki.com/ggml-org/llama.cpp/6.3-router-mode-and-model-management and issue https://github.com/ggml-org/llama.cpp/issues/20137 | A recent single-door model manager; the issue reports concurrent requests bypassing the cap because the LRU unload runs outside the mutex. Lesson kept: the check and the commit must be one step (our per-slot latch and the pool's per-key latch already are; the design keeps every check-then-act inside them and adds none outside). |
+| vLLM sleep mode: https://docs.vllm.ai/en/latest/features/sleep_mode/ | Level 1 offloads weights to host RAM and wakes the same model by an H2D restore. Same idea as our host master + `restore_module_from_host`: a VRAM eviction costs an H2D, not a disk read. Confirms making the host master the normal source of every device load (today four families still cold-load through `LoadFn`). |
+| TorchServe Management API: https://docs.pytorch.org/serve/management_api.html | Register / scale / unregister per model through one API over one model store. Supports a single typed door; nothing more taken (its workers are processes). |
+| PipeSwitch (OSDI '20): https://www.usenix.org/conference/osdi20/presentation/bai | Splits a model switch into cleaning, initialisation, memory allocation and PCIe transmission, and pipelines transmission. Taken: the loader times build, allocation and transfer separately and feeds only the transfer to the bandwidth ledger (`ComponentModel`'s restore path already does; VAE, CLIP, UNet do not). |
+| Clockwork (OSDI '20): https://www.usenix.org/conference/osdi20/presentation/gujarati | Predictability from owning all GPU memory and preloading weights into host RAM; workspace precomputed. Supports: one loader that always charges the arena under one tenant and lifetime, and plans computed from shapes (already `shared_model_plans`). |
+| ServerlessLLM (OSDI '24): https://www.usenix.org/conference/osdi24/presentation/fu | Multi-tier checkpoint loading with a cost model per tier. Supports pricing reloads from the tier the master is in (host hit = H2D only), which is REQUIREMENTS 3; the loader's job is to report the tier honestly (`freshly_materialised`, the restore log line, the broker sample). |
+
+Where they disagree with the requirements: Triton and llama.cpp load on demand from a repository; here a job never
+waits for a file (readiness design E5) and VRAM is never prewarmed speculatively (REQUIREMENTS 17), so the door
+loads only for a committed stage or the tagger seat.
+
+#### The duplication search
+
+Searched: every `public Model<`, `public HostOnlyModel`, `public ModelBase` (src, include); every
+`register_model(`; every `ComponentStore<`; every `global_*_cache()`; every `available_names`, `resolve`,
+`pin_model`, `is_pinned`, `is_warm`, `prepared_keys_`, `bytes_on_device`; every `family == "` on residency rows;
+every `evict_priority` argument; every `component_tenant(`; every `publish_writer_fence`; every
+`broker_instance().add_switch_sample`; every `ComponentLoadScope(`; every `model_loader_gate()`. Bot repository:
+no loader code (it sees only the advertised lists, which DESIGN 3.1-3.4 covers).
+
+| # | Duplicate (file:line) | Design |
+|---|---|---|
+| 1 | Ten `materialise` bodies (table above) | ONE `Model<Module>::materialise` (D.2); subclasses deleted |
+| 2 | Six singleton caches + their listings, `resolve`, empty-name defaults | DELETED; registry kinds (readiness E1) + `ModelRegistry::default_ready(kind)` (D.7) |
+| 3 | Five `pinned_` sets, pin predicates, `pin_model` loops, `is_pinned`; dispatcher's per-card routing `dispatcher.cpp:197-238` | ONE `Gpu::policy_pinned(label)` (D.5) |
+| 4 | Five `is_warm` (`prepared_keys_` x4, `known_file_content_identity` x1) | ONE `prepared_is_warm(const LoadRequest&)` (D.4) |
+| 5 | Six "find the prepared master in the plan" loops (+ the upscaler's silent `prepare()` fallback) | ONE `prepared_from_plan(ModelSubkind, label)` that throws when absent (D.4) |
+| 6 | Five `produce_host_master` bodies that walk a module's parameters and `materialize_ready` each tensor (`bgremover_cache.cpp:64-77`, `embedder_cache.cpp:57-66`, `text_embedder.cpp:223-236`, `tagger_cache.cpp:296-306`, `component_model.hpp:59-74` `capture_file_to_host`) | ONE `master_from_file(const SafetensorsFile&, Module& shape, dtype rule)` in `weights.hpp`, beside `capture_module_to_host`; `capture_file_to_host` folds into it |
+| 7 | 20 function-static `ComponentStore` instances (`flux2_pipeline.cpp:124-140`, `minimax_h3_pipeline.cpp:59-69`, `ltx_pipeline.cpp:391-408`, `moss_pipeline.cpp:1569-1571`, `anima_pipeline.cpp:278-284`, `zimage_pipeline.cpp:170-220`) existing only to remember a subkind string | DELETED; the subkind is typed in the key (`ModelSubkind`), so `find` needs no memory (D.4) |
+| 8 | Three tenant formulas (`component_model.hpp:259-260`, `vae_cache.cpp:176-178` / `sdxl_components.cpp:103-105` / `:1037-1039`, aux `component_tenant(label, "x")`) and the upscaler slot re-deriving its tenant (`upscaler_cache.cpp:345`) | ONE formula in `materialise`; `DeviceCopy::tenant()` carries it to every reader |
+| 9 | Three unload hooks (`drop_copy_idx` vs `drop_copy_slot_idx`) | ONE: `drop_copy_slot_idx(idx, copy_lane)` (lane -1 is the shared copy) |
+| 10 | Two eviction weights per model: host `evict_priority()` vs card `re.evict_priority` (caller's figure in `ComponentModel` and SDXL; absent, so 1.0, in five aux loaders) | ONE: the row takes `evict_priority()` (D.6); `ComponentStore::get`'s `evict_priority` parameter and the H3 literals deleted |
+| 11 | Broker bandwidth samples: restore-only pure H2D (`component_model.hpp:496-503`) vs build-inclusive (`vae_cache.cpp:192-200`, `sdxl_components.cpp:132-140`, `:1129-1137`) | ONE sample, transfer time only (D.2 step 8) |
+| 12 | `ComponentLoadScope` kinds: substring inference on the subkind (`component_model.hpp:276-279`), `LOAD_CHECKPOINT` for the tagger, `stage_model_or(label)` in four (the VAE's comment `vae_cache.cpp:154-158` says LOAD rows name the component) | ONE typed `StageKind` per `LoadSpec`, label direct |
+| 13 | Residency rows matched by family STRING (`upscaler_cache.cpp:365`, `:378`, `bgremover_cache.cpp:297`, `:314`, `tagger_cache.cpp:447`, `:458`, `:1063`, `embedder_cache.cpp:295`, `text_embedder.cpp:580` (same "embedder" string for two kinds), `scheduler_driver.cpp:442`, `http_server.cpp:8089`, `:8110`, `:8130`) | `ComponentTenancy::kind` (typed `ModelSubkind`) and `ResidentComponent::kind`; every in-engine match converted; the JSON strings unchanged |
+| 14 | `PreparedFileModel` `safetensors.cpp:54-67` (`Model<SafetensorsFile>` whose materialise throws) | becomes a `HostOnlyModel` |
+| 15 | `device_module_cache.hpp` (382 lines, unused) | DELETED |
+| 16 | `seat_records()` function static, `failed_sizings`, `decline_said` (`tagger_cache.cpp:762-776`, `:1039-1042`) | moved into `Gpu` (D.8) |
+| 17 | Job-path hashing: `ComponentStore::key_for` fallback `content_tag(src)` (`component_model.hpp:873-877`), `VAECache` `source.content_tag()` (`vae_cache.cpp:270`), `file_content_identity` in upscaler/tagger `prepare` | DELETED; identity is the Ready entry's sha256 (D.7; readiness duplication row 9) |
+| 18 | `warm_pinned_models` `try { } catch (...) {}` x5 (`dispatcher.cpp:302-307`) | DELETED with the listings; the Ready inventory cannot throw there |
+| 19 | `UpscalerCache::has/get`, `Bgremover/TaggerCache::bytes_on_device`, four unused `is_pinned` | DELETED (unused) |
+| 20 | `VAECache::key_index_` (a second map from pointer identity to key) | DELETED; `has_entry` takes the ContentKey the caller can compute (D.4) |
+
+Mechanisms checked and found NOT duplicated (kept): `ModelPool` single flight and `Preparation` (one
+implementation for every kind); `Model<>::ensure_locked_` slot latch; `shared_model_plans` (already the one plan
+hook); `restore_module_from_host` / `load_module_from_weights` / `Weights::load_into` (three pour primitives that do
+different things: module walk with conversion, prefix-aware fill, pinned-ring copy; the recipe chooses one);
+`LoraScope` and the mutation guard (SDXL and component LoRA paths both use it).
+
+#### Alternatives considered and why each lost
+
+1. **Keep the subclasses, share a helper for the tail.** Leaves ten `materialise` overrides that can each forget the
+   fence or the weight, which is exactly how three of them did. The owner ordered "exactly one loader remains".
+   Lost.
+2. **A new `ModelLoader` class beside `Model<>` that owns models.** A second owner of masters beside `ModelPool`;
+   the 12-09 rule is "generally abstracted functions on existing classes". Lost: the loader is `Model<Module>`
+   itself, the door is free functions over `ModelPool` and `Gpus`.
+3. **Virtual hooks on a per-kind subclass (template method).** Still one class per kind (ten classes kept), and
+   `ComponentModel`'s per-job loader refresh (`refresh_loader`, LTX's activation reserve) cannot be a virtual. Lost
+   to data hooks (`LoadRecipe`), which are plain values and cover both.
+4. **Type-erase the module (`Model<void>`).** Loses the typed `copy.as<Module>()` checks and the inner-holder
+   refcount test (`adopted_holders_` reads `Module::ptr()`), the decline rule that stops a mid-forward free. Lost.
+5. **Unify the host master too: every kind produced by one function.** Upscaler `.pth` geometry, tagger blueprints,
+   text-embedder tokenizer and INT8 layout, SDXL bake and fp8 representation are genuinely different reads. One
+   producer would be a switch over kinds. Lost: one hook, `produce`, with the common safetensors walk as a library
+   function (duplication row 6).
+6. **Keep the H3 per-call eviction literals at the call sites.** Two answers per model again. Lost (Owner decision 1
+   settles their values; the mechanism is one either way).
+
+#### The design
+
+##### D.1 Types (`include/foxburrow/model_base.hpp`)
+
+```cpp
+// What a loaded model IS, typed. One per kind; every field is a fact of the kind, never of the job.
+struct LoadSpec {
+    ModelFamily   family  = ModelFamily::Unknown;   // pool membership via ModelType::of (unchanged)
+    ModelSubkind  subkind = ModelSubkind::Unknown;  // typed; ComponentStore masters get a real one (D.4)
+    std::string   label;                            // display / row label (file stem, unit name, checkpoint)
+    c10::ScalarType dtype = c10::kHalf;             // the device module's dtype
+    StageKind     load_stage = StageKind::LOAD_CHECKPOINT;   // the LOAD_* row this load bills
+    std::size_t   stream_total_bytes = 0;           // >0: may stream; Form follows the measurement (unchanged rule)
+    bool          private_copy = false;             // one copy per lane (unchanged meaning)
+    bool          policy_pinnable = false;          // a [gpu] `pinned` entry may hold it (tagger, upscaler,
+                                                    // bgremover, embedders: the utility-card exception)
+};
+
+template <class Module> struct LoadRecipe {
+    // REQUIRED. The module's structure on `dev`, no weights (ShapeModuleConstructionScope inside).
+    std::function<void(Module&, torch::Device, c10::ScalarType)> build;
+    // How the master reaches the module. Default (unset): restore_module_from_host. Families that bind a streamed
+    // module to meta tensors, fill by prefix, or use the pinned ring set this.
+    std::function<LoadStats(Module&, const Weights&, torch::Device, c10::ScalarType)> pour;
+    // Cold load straight from the file, for a family with no host master yet (today: the families that pass no
+    // BuildFn/HostFn). Per job: replaced on every request (refresh rule below).
+    std::function<void(Module&, torch::Device, c10::ScalarType, const std::shared_ptr<const Weights>&)> cold_load;
+    // Per card, after the master is captured, never entering it (fp8/nvfp4 quantise, int8 transpose, fp8 expand).
+    std::function<void(Module&, torch::Device, c10::ScalarType)> finish;
+    // Per card, before anything is allocated: throws when this card cannot run the kind (INT8 without int8 tensor
+    // cores). A refusal, never a fallback.
+    std::function<void(const Gpu&)> admit;
+    // Caller-known resident floor (LTX's resident DiT): kept, refreshable, as ComponentModel's min_bytes.
+    std::shared_ptr<std::size_t> min_bytes;
+};
+
+// Facts a kind derives once from its master and its callers read (no subclass needed to hold them).
+struct EmbedderFacts     { std::string identity; };
+struct TextEmbedderFacts { std::shared_ptr<const Qwen3Tokenizer> tokenizer; std::int64_t end_token;
+                           TextEmbedderShape shape; std::string identity; };
+struct TaggerFacts       { std::shared_ptr<Tagger> blueprint; };
+struct UpscalerFacts     { int scale, num_feat, num_block, num_grow_ch; };
+struct SdxlUnetFacts     { SdxlTuning tuning; std::shared_ptr<const HostBlockManifest> blocks; };
+using ModelFacts = std::variant<std::monostate, EmbedderFacts, TextEmbedderFacts, TaggerFacts, UpscalerFacts,
+                                SdxlUnetFacts>;
+```
+
+`Model<Module>` becomes `final` and concrete:
+
+- constructor `Model(ContentKey key, LoadSpec spec, LoadRecipe<Module> recipe, ModelFacts facts = {})`;
+- `streamed()` = `spec.stream_total_bytes > 0`; `needs_private_copy()` = `spec.private_copy` (set-once atomic, as
+  `ComponentModel::set_private_copy`);
+- `alloc_owner_name()` = `component_tenant(spec.label, to_string(spec.subkind))` (one spelling: the residency
+  composition, as ComponentModel and ClipModel already insist);
+- `evict_priority()` stays `ModelBase`'s (type's figure) with the two model-level answers moved into
+  `ModelCache::evict_priority_for` as rules on the KEY, not on a subclass: an embedded VAE (`VaeOverride` subkind
+  whose representation tag is "embedded") answers 1.0; a bake answers through its role (already). So no override
+  remains anywhere;
+- `refresh(const LoadRecipe<Module>& per_job)` replaces `cold_load` and `min_bytes` only, under `load_mu_`
+  (ComponentModel's `refresh_loader` invariant, text kept: build/pour/finish/admit are properties of the content and
+  are never refreshed);
+- `facts()` returns `const ModelFacts&` (immutable after `produce`); `facts_of<T>(const std::shared_ptr<ModelBase>&)`
+  is the one accessor (throws `std::logic_error` naming the key when the kind does not carry `T`).
+
+`DeviceCopy` gains `const std::string& tenant() const` (set by `materialise`, shared by every handout).
+`ComponentTenancy` and `ResidentComponent` gain `ModelSubkind kind`; `family`/`subkind` strings stay for the JSON
+and logs, rendered from one table `residency_strings(ModelSubkind)` (today's exact strings: "upscaler"/"rrdbnet",
+"bgremover"/"birefnet", "embedder"/"gemma4_vision", "embedder"/"qwen3_text_embedder", "tagger"/"pilot2|jtp3",
+"vae"/"standalone|embedded", "sdxl"/"clip_l|clip_g|unet", and each ComponentStore registration's family/subkind),
+so `/vram`, `/taggers` and the status frames are byte-identical.
+
+##### D.2 The one `materialise` (`Model<Module>::materialise`, replacing all ten)
+
+In this order (each step is today's best version, named by where it comes from):
+
+1. `fb::AllocOwnerScope` (all), `fb::LifetimeScope(Weights)` (ComponentModel's reasons `:229-256`).
+2. `recipe.admit(g)` if set (text embedder `:268-269`).
+3. Tenant: `component_tenant(label, to_string(subkind)) + ":payload=" + key().hash.digest.hex()` +
+   (`copy_lane < 0 ? "" : ":lane=N"`), under `fb::WeightTenantScope`. ComponentModel's formula, now for every kind,
+   because it is the only one that cannot collide (two dtypes or a streamed and a resident form of one label are
+   different payloads). Stored on the copy (`DeviceCopy::tenant`) and in the row's `tenant`, so arena slot, row and
+   every reader (the upscaler's corrupt-copy retire, block prefetchers' `stream_tenant`) read the same string.
+4. `ComponentLoadScope(spec.load_stage, spec.label)` (label direct, the VAE's rule).
+5. Host master present? If the kind produces its master in preparation (all aux kinds, VAE, CLIP, UNet) it must be
+   (`std::logic_error` naming the key if not: the prep stage did not run). If the kind has a `HostFn`-style master
+   built on first device use (streamed ComponentStore families), `install_master_once` under a
+   `ComponentLoadScope` opened only when absent (ComponentModel `:263-289`, verbatim).
+6. Pour: `build(module, dev, dtype)` timed as build; `pour` (or `restore_module_from_host`) timed by its own
+   `LoadStats` (`alloc_ms`, `bytes_copied`); current-stream synchronize (never device-wide, ComponentModel
+   `:318-335`). With no master and a `cold_load`: run it, synchronize, and when the kind captures (a `build` exists
+   and no streamed master) D2H-capture the master into the pool's allocator (ComponentModel `:406-410`).
+7. `finish` if set.
+8. Measure: `resident_module_bytes`; the streamed-meta exact zero; the device delta only when the walk sees nothing;
+   the `min_bytes` floor with its log line (ComponentModel `:414-480`, verbatim). Broker sample ONLY when bytes
+   crossed from a host master: `bytes_copied / xfer_ms` where `xfer_ms` excludes build and allocation (the rule of
+   `component_model.hpp:308-350`, now also for VAE, CLIP, UNet, upscaler, bgremover, embedders, tagger). A cold
+   disk load is not sampled.
+9. One log line: `loader: {subkind} '{label}' on {dev} {restored|cold} {MiB} MiB in {ms} ms (build {b}, alloc {a},
+   H2D {x} = {GB/s} [{pct}% of link]) payload={hex12}`; the restore detail of `:373-386` kept in it.
+10. `DeviceCopy(module, measured, stream_total > measured ? Streamed : Full, stream_total)`; tenant set.
+11. `publish_writer_fence(copy.mutation_mu_ptr(), dev)` BEFORE registration (every kind; the upscaler and the tagger
+    gain it). For kinds whose module carries the guard (VAE's `mutation_mu`) the recipe's `build` wires it.
+12. If `g.has_residency()`: `ComponentTenancy{ kind = spec.subkind, family/subkind = residency_strings(...), label,
+    tenant, payload = key().hash, copy_lane, bytes = measured, evict_priority = evict_priority(),
+    pinned_by_policy = spec.policy_pinnable && g.policy_pinned(spec.label),
+    unload = [weak self, idx, copy_lane]{ return !self || self->drop_copy_slot_idx(idx, copy_lane); } }`;
+    `copy.set_token(g.register_model(...))`.
+
+Failure paths: any throw before step 12 leaves nothing registered and the slot rolled back (`ensure_locked_`
+`:1015-1022`); a throw in step 12 cannot happen after `register_model` returns (nothing follows it). A bad master
+(`missing` or `shape_mismatches` non-empty) throws `std::runtime_error` naming the first tensor (today's texts).
+
+##### D.3 Host masters: the one `produce` path
+
+Every kind's master is made in preparation (CPU, `cpu_load` prep lanes, never inside an `ExecutionScope`; the check
+`fb::ExecutionScope::current()` -> `std::logic_error` is in the door, once). The kind supplies
+`std::function<Produced(ModelPool::Preparation&, const LoadRequest&)> produce` returning `{ContentKey, LoadSpec,
+LoadRecipe, ModelFacts, std::shared_ptr<const Weights> master}`:
+
+| Kind | `produce` (moved verbatim from) | Representation tag in the key |
+|---|---|---|
+| Upscaler | `UpscalerModel::produce_host_master` `upscaler_cache.cpp:52-102` (planned peak through `Preparation`) + `UpscalerFacts` | `"rrdbnet:fp16:channels-last"` |
+| Bgremover | `master_from_file` over `BiRefNet()` at dtype | `"birefnet"` + dtype |
+| Vision embedder | `master_from_file` over `Gemma4VisionTower`, bf16, + `EmbedderFacts{vision_encoder_identity}` | `"gemma4_vision"` |
+| Text embedder | tokenizer (sidecar) + end-token check + `master_from_file` + INT8 pairs `text_embedder.cpp:201-258` + facts | `"qwen3_text_embedder[_int8]"` |
+| Tagger | blueprint selection `tagger_cache.cpp:383-397` + retained parameters `:296-306` + `TaggerFacts` | `"tagger"` + dtype, payload includes `tags.json` sha |
+| VAE, CLIP, UNet | the caller passes the funded master it already prepared (`sdxl_component_owner`); `produce` only wraps it | unchanged (`vae_residency_payload`, checkpoint component payloads, `unet_content_key`) |
+| ComponentStore families | no preparation master (they build on first device use through `HostFn`, or capture after `cold_load`) | unchanged (`component_representation_hash(payload, dtype, subkind)`) |
+
+The common safetensors walk is ONE library function in `weights.hpp`:
+
+```cpp
+// Every tensor `shape` names, read from `file` at `dtype_of(name, stored)` (floating -> the target dtype; scales and
+// integer tensors kept), storage retained, finalized. Throws naming the first missing or mis-shaped tensor.
+Weights master_from_file(const SafetensorsFile& file, torch::nn::Module& shape, std::string label,
+                         std::function<c10::ScalarType(const std::string&, c10::ScalarType)> dtype_of);
+```
+
+`capture_file_to_host` (`component_model.hpp:59-74`, a prefix walk without a shape) becomes the overload with a
+prefix and no module, in the same file, so streamed hosts use the same reader.
+
+##### D.4 The door (`include/foxburrow/model_loader.hpp`, free functions; no singleton, no state)
+
+```cpp
+struct LoadRequest {                          // what a caller names
+    ModelSubkind kind;                        // typed
+    const ModelEntry* file = nullptr;         // the Ready registry entry (aux kinds); null for slices of a bag
+    std::string label;                        // the name to display / match a plan
+    c10::ScalarType dtype;
+};
+std::shared_ptr<ModelBase> prepare_model(const LoadRequest&);           // CPU prep: get_or_prepare + produce
+bool prepared_is_warm(const LoadRequest&);                              // pool.get(key) || pool.producing(key)
+std::shared_ptr<ModelBase> prepared_from_plan(ModelSubkind, std::string_view label);   // throws when absent
+template <class Module> struct Loaded { Module module; TenantId token; std::string tenant;
+                                        std::shared_ptr<std::shared_mutex> mu; std::shared_ptr<std::string> sig;
+                                        bool fresh; };
+template <class Module> Loaded<Module> device_copy(const std::shared_ptr<ModelBase>&, Gpu&, int lane_slot = 0);
+// The ComponentStore door, same arguments minus the subkind string and the evict_priority:
+template <class Module> Loaded<Module> component_on(const ComponentPayloadHash&, torch::Device, c10::ScalarType,
+                                                    LoadSpec, LoadRecipe<Module>, int lane_slot = 0);
+template <class Module> DeviceCopy resident_component(const ComponentPayloadHash&, torch::Device,
+                                                      c10::ScalarType, ModelSubkind, int lane_slot = 0);
+void drop_component(const ComponentPayloadHash&, torch::Device, c10::ScalarType, ModelSubkind);
+bool resident_on(const ContentKey&, const Gpu&);                         // VAECache::has_entry's replacement
+```
+
+- `prepare_model`: `ExecutionScope` check; key from the request (`component_representation_hash(payload_hash_of(
+  entry.sha256 [+ ":" + sidecar sha256 in name order]), dtype, tag)`, no file read, no hash); `pool_for(type)
+  .get_or_prepare(key, produce)`; the disk read inside `produce` takes `model_loader_gate` through `ModelSource::read`
+  (the `.pth` path takes it explicitly, as now). A missing `file` for a kind that needs one is `MissingItemError`
+  (readiness E5), never a lookup by directory.
+- `prepared_is_warm`: computes the same key (cheap, the sha is in the entry) and asks the pool; it therefore answers
+  correctly for a name never prepared since boot (today's four `prepared_keys_` say "cold" until the first prepare,
+  which mis-routes the first job's prep onto the `cpu_load` lane).
+- `prepared_from_plan`: one loop over `StageResourcePlanScope::current()->prepared_models` by typed subkind and label
+  (empty label = the single prepared model of that kind); no plan scope or no match is `std::logic_error`. The
+  upscaler's fallback to `prepare()` is deleted (a disk read on a GPU thread, REQUIREMENTS 17). Its four callers
+  (`upscale_op.cpp:42`, `sdxl_helpers.cpp:107`, `anima_pipeline.cpp:1553`, `moss_pipeline.cpp:2412`) run inside GPU
+  stages whose prep stage put the upscaler in `owners` (`stage_decomposers.cpp:332`, `:370`; `job.cpp:1051`);
+  implementation step 6 proves it per caller before the fallback goes (a caller found outside a plan scope gets its
+  prep stage fixed in the same commit, never the fallback kept).
+- `component_on`: the body of `ComponentStore::get` (`component_model.hpp:682-799`) with the key built from the
+  typed subkind (so the 20 static stores and `remember_slot`/`slot_` go), `refresh(per_job)` on a hit, `copy_on`,
+  `trim_to_budget(&key)`, `touch_model`. The `content_tag(src)` fallback is deleted: an invalid payload throws
+  `std::invalid_argument` (the 24 callers all pass a payload computed from the bag or the Ready entry).
+- Handles returned to the pipelines keep today's shapes (`LoadedVAE`, `UpscalerSlot` and the pipelines' `Loaded`
+  fields) built from `Loaded<Module>`, so no pipeline logic changes beyond the call.
+
+##### D.5 Policy pins (`Gpu`)
+
+`Gpu::set_policy_pins(std::set<std::string> labels)` is called once per card in `main.cpp` beside `mark_tagger`
+(`:2421-2429`), before `warm_pinned_models` and before any runner exists, from `GpuConfig::pinned_models`.
+`Gpu::policy_pinned(std::string_view) const` reads the immutable set without a lock (written before the runner
+threads start; `std::set` is never modified afterwards; the INI reload handler does not reload `pinned`, as today).
+Deleted: the five `pinned_` sets, `PinPredicate`s, `pin_model`, `is_pinned`, the dispatcher routing loop
+`dispatcher.cpp:197-238`. `/taggers` `pinned_on` reads `card.policy_pinned(name)`. A pinned name that is not a
+Ready entry of a `policy_pinnable` kind is warned once at startup by `warm_pinned_models` (today's warning text).
+
+##### D.6 One eviction weight
+
+The row's `evict_priority` is `this->evict_priority()`, which is `ModelCache::evict_priority_for(key)`:
+`[type-*]` section if present, else bake/LoRA = `sdxl_baked_evict_priority`, standalone VAE = 2.0, embedded VAE =
+1.0 (moved from `VaeModel`), the H3 component defaults (Owner decision 1), else 1.0. The function's signature widens
+from `ModelType` to `const ContentKey&` so it can see the subkind and the VAE's tag; callers that ask by type only
+(none outside `ModelBase::evict_priority`, `src/model_cache.cpp:336`) are converted. Deleted: `ComponentStore::get`'s
+`evict_priority` parameter and the 24 call sites' literals; `ClipModel`/`UnetModel`'s `evict_priority_` and the
+three `evp` computations in `sdxl_component_owner.cpp:252`, `:360`, `:456` (the bake answers through its role).
+
+##### D.7 Joining the readiness design (one identity, one state, one ready path)
+
+- The loader never finds files. Every aux `LoadRequest` carries the Ready `ModelEntry` the caller got from the
+  registry (`find_ready(kind, name)`, readiness E1/E3); intake already checked it (`check_job_ready`, E4), so at
+  prep time a missing entry means the file changed after intake: `MissingItemError` (E5), typed, no wait.
+- Identity = the entry's `sha256` (+ sidecars). This needs ONE addition to readiness E1's `ModelEntry::sidecars`:
+  each sidecar records `{path, FileVersion, sha256}`; the registry hashes a sidecar (tags.json, tokenizer.json:
+  kilobytes to a few MiB) in the classify step. The tagger's key keeps the labels' content in it, as today.
+- The empty-name defaults become `ModelRegistry::default_ready(ModelSubkind)` (Upscaler: "RealESRGAN_x2plus" if
+  Ready else the first Ready by name; Tagger: "JTP-3" likewise; others: first Ready by name), called at INTAKE, so
+  the job carries a concrete name and prep cannot resolve to a different file than intake checked.
+- `ReadyInventory` (E3) is the only list; `warm_pinned_models`, `pinned_taggers`, `/taggers` etc. read it.
+
+##### D.8 The tagger's seat and the embedders
+
+- The seat stays a policy of its own: `Gpu`'s `TaggerSeat` state machine, the standing claim in the arena ledger,
+  the seat sweep (`tagger_seat_budget`), the tagger lane. Only its LOADING joins the loader: `load_seated_tagger`
+  gets its device copy from `device_copy<Tagger>(prepared, card)` (so it gains the writer fence and the typed row),
+  `prepared` from `prepare_model({Tagger, find_ready(Tagger, card.tagger_model()), ...})`.
+- The seat's records leave the function static: `struct TaggerSeatRecord { std::string source; std::pair<int,int>
+  largest; std::shared_ptr<const StageResourcePlan> plan; bool loaded; std::string failed_source;
+  steady_clock::time_point decline_said; }` becomes a `Gpu` member guarded by a new leaf `tagger_record_mu_` (never
+  held across any call into the arena, pool, residency or another `Gpu` lock; `stage_claim_mu_` is not used for it
+  because the sweep and the load write it from the tagger lane while claims run). `release_tagger_seats()` becomes
+  `Gpus::release_tagger_records()` at the same point in main's teardown (the 12-17 reason, CUDA still alive, kept).
+- `unload_seated_tagger` matches rows by `kind == ModelSubkind::Tagger && payload == prepared key's hash` instead of
+  `family == "tagger" && label == name`.
+- Embedders: `embedder_identity(prepared)` = `facts_of<EmbedderFacts>(prepared).identity`;
+  `text_embedder_identity/width/tokens` read `TextEmbedderFacts`. The two embedder kinds share the "embedder" row
+  family string on the wire but differ in `kind`, so the cross-pin by name between them (`text_embedder.cpp:580`
+  vs `embedder_cache.cpp:295`) cannot happen.
+
+##### D.9 Lock order (existing, and what the loader may take)
+
+Existing order, as found (outer first; "leaf" = nothing taken under it):
+1. `stage_claim_mu_` (`gpu.hpp:997`): the arena and the encoder pool are never asked under it (`gpu.cpp:1647`,
+   `gpu.hpp:1006`); claim member standing is read before it (`gpu.hpp:1092`).
+2. Pool: per-key `Latch` (waited on, not held across produce); the host-domain `mu` -> wanted lookup
+   (`model_cache.hpp:200`) and -> warmer `mu_` (`host_warmer.cpp:163`); released around device unloads
+   (`retire_locked_` unlocks at `src/model_cache.cpp:365`, calls `unload_model`, relocks).
+3. Model: `master_build_mu_ -> master_mu_` (`model_base.hpp:737`); `copies_mu_` never held across `materialise`
+   (`:1006`) or `on_copy_dropped` (`:838-840`); `load_mu_` leaf.
+4. Residency `DeviceState::mu` leaf: the unload hook and the arena are called outside it (`residency.cpp:154`,
+   `:219-233`, `:535-543`); residency orders before the arena on the pin path (`cuda_allocator.cpp:256`).
+5. VMM: capture admission -> device driver gate -> space mutex (`vmm_space.hpp:556`, `vmm_space.cpp:2418`).
+6. `seat_mutex` leaf (becomes `tagger_record_mu_`, leaf).
+
+The loader keeps all of it and adds no nesting: `prepare_model` holds no lock of its own (the pool latch is a wait,
+the registry entry is copied out of the registry's shared lock before `produce` runs); `materialise` runs with no
+loader lock held, takes the arena (allocation, under the stage claim's execution scope), the residency row lock
+(inside `register_model`), the broker, never the pool `mu`, never `stage_claim_mu_`; `policy_pinned` takes none;
+`refresh` takes `load_mu_` alone. So no cycle can form through the loader.
+
+##### D.10 Thread model (unchanged in kind, now stated once)
+
+- Preparation: CPU prep lanes and the tagger lane; single flight per key in the pool; disk bounded by the loader gate.
+- Device copy: the GPU runner thread holding the stage's claim (or the tagger lane for the seat); single flight per
+  slot in `Model<>`; different cards and different lanes of a streamed model load concurrently.
+- Eviction: any thread through the residency row's hook (`drop_copy_slot_idx`, declines while loading, handed off or
+  adopted) or the pool's retirement.
+
+##### D.11 What is deleted
+
+`ComponentModel`, `ComponentStore`, `capture_file_to_host` (folded), `VaeModel`, `VAECache` (the `[vae]` dtypes move
+to `DispatcherConfig::vae_standalone_dtype` / `vae_embedded_dtype` and one `vae_dtype(bool standalone,
+optional override)` free function), `UpscalerModel`, `UpscalerCache`, `BgremoverModel`, `BgremoverCache`,
+`EmbedderModel`, `EmbedderCache`, `TextEmbedderModel`, `TextEmbedderCache`, `TaggerModel`, `TaggerCache` (the
+`Tagger` hierarchy, the seat functions and the tagger plans stay, in `tagger_kind.cpp`), `ClipModel`, `ClipStore`, `UnetModel`, `UnetStore`,
+`PreparedFileModel`'s `Model<>` base, `device_module_cache.hpp`, the six `global_*_cache()` and twenty
+`*_cache()` statics, `seat_records()`, `failed_sizings`, `decline_said`, the unused functions of duplication row 19.
+Files: `src/vae_cache.cpp`, `src/upscaler_cache.cpp`, `src/bgremover_cache.cpp`, `src/embedder_cache.cpp` keep only
+their plan functions and kind recipes (renamed `*_kind.cpp`: `vae_kind.cpp`, `upscaler_kind.cpp`, ...; headers
+likewise), `component_model.hpp` is removed (its `ComponentLoadScope` billing and capture live in `model_base.hpp` /
+`model_loader.cpp`).
+
+##### D.12 Compatibility during a rollout
+
+Engine only; no wire format changes (row strings preserved by `residency_strings`; inventory is the readiness
+design's). Aux ContentKey digests change once (upscaler formula aligned with the others; the sha now from the
+registry, same bytes): their masters are re-read once after the restart. Nothing persisted is keyed by them: the plan
+store keys plans by layout and representation (`stage_resource_plan.hpp:393`), the host warmer's loading advert keys
+SDXL checkpoints by label (`host_warmer.cpp:828-834`).
+
+#### Step-by-step implementation plan
+
+Prerequisite: readiness E1 (registry kinds, sidecars with the sha256 field of D.7) and E3 (`ReadyInventory`,
+`find_ready`) written. Each step is one commit, written to compile on its own (the tree is built once at the end,
+per the owner's build rules).
+
+1. `model_base.hpp`: `LoadSpec`, `LoadRecipe`, `ModelFacts`, `facts_of`, `DeviceCopy::tenant`, the one
+   `materialise` as `Model<Module>::load_common_()` (protected, not yet the override), `refresh`. `residency.hpp`:
+   `ComponentTenancy::kind`, `ResidentComponent::kind`, `residency_strings`. `weights.hpp`: `master_from_file`
+   (+ prefix overload). `model_cache`: `evict_priority_for(const ContentKey&)` with the moved rules.
+   `Gpu::set_policy_pins` / `policy_pinned`; main sets them. Delete `device_module_cache.hpp`.
+2. `model_loader.hpp/.cpp`: the door (D.4). `PreparedFileModel` -> `HostOnlyModel`.
+3. ComponentStore families: `component_on` / `resident_component` / `drop_component`; convert the 24 sites (typed
+   subkind per registration: `LtxGemma`, `LtxConnector` x2 distinct subkinds (add `LtxAudioConnector = 93`, a new
+   number, never reused), `LtxDit`, `LtxTae`/video VAE, `H3Text`, `H3Dit`, `H3VideoVae`, `H3AudioVae`, `MossText`,
+   `MossDit`, `MossVae`, `AnimaDit`, `AnimaVae`, `ZImageS3Dit`, `ZImageVae`, `ZImageQwen3`/`Flux2Qwen3`/
+   `AnimaQwen3` for `qwen_module_cache` by family, `Flux2Dit`, `Flux2Vae`, and the diffusion_text_model/job/image_ops
+   users); delete the evict literals, the 20 statics, `ComponentModel`, `ComponentStore`.
+4. Upscaler kind; callers (`stage_decomposers`, `job.cpp`, the four `get_slot` sites with `UpscalerSlot` from
+   `Loaded`, tenant from the copy); delete `UpscalerModel`/`UpscalerCache`.
+5. Bgremover, vision embedder, text embedder kinds (three commits); callers; delete their classes.
+6. Prove the `prepared_from_plan` callers (D.4) by reading each call path to its prep stage; record the trace in the
+   commit message; fix any prep stage that does not put the model in `owners`.
+7. Tagger kind; seat records into `Gpu`; `load_seated_tagger`/`unload_seated_tagger` converted; scheduler driver and
+   `/taggers` converted; delete `TaggerModel`/`TaggerCache`, the statics.
+8. VAE kind (standalone, embedded, streamed); `sdxl_component_owner` converted; `has_entry` -> `resident_on(key)` at
+   `dispatcher.cpp:702`; `[vae]` dtypes into `DispatcherConfig`; delete `VaeModel`/`VAECache`.
+9. CLIP kind (L, G; streamed binding as `pour`); delete `ClipModel`/`ClipStore`.
+10. UNet kind (fill through `begin_weight_fill` + `load_into` as `pour`; block manifest from `SdxlUnetFacts`; fp8
+    expand as `finish`); delete `UnetModel`/`UnetStore`.
+11. Make `materialise` the final override (`load_common_` renamed), remove the pure virtual; every residency
+    `family == "..."` match converted to `kind` (duplication row 13); `warm_pinned_models` and `pinned_taggers` on
+    `ReadyInventory`; delete the rest of D.11.
+12. Duplication re-search (the greps of the search section) on the finished tree; record the result here.
+13. Audit (Sonnet, background, all commits); fix every finding; then the one build and the tests below.
+
+#### Tests (glucose; each proves one point; minutes)
+
+Run through the real daemon and the testset runner / test bot, read the log and `GET /vram`, `GET /api/v1/status`.
+
+| # | What | Pass |
+|---|---|---|
+| T1 | Boot: tagger seat on the tagging card | `[tagger] seat cuda=N ... grids sized` then loaded; `/taggers` `pinned_on` lists the card; the row's `kind` is Tagger, `pinned_by_policy` true |
+| T2 | One job of each kind: tag, bgremove, upscale, vision embed, text embed, SDXL with standalone VAE and hires, Anima, MOSS, LTX, H3 5 s | every job FINISHED; one `loader:` line per first load with the typed subkind; no `std::logic_error` |
+| T3 | Reload from host master: SDXL A, B, A on one card (A's UNet/CLIP/VAE evicted by B) | A's second load logs `restored` with an H2D rate and build/alloc split; no disk read for A |
+| T4 | One eviction weight | for every row in `/vram`, `evict_priority` equals the model's `evict_priority()` printed at registration (standalone VAE 2.0, bake 0.10, embedded VAE 1.0, H3 per Owner decision 1) |
+| T5 | Upscaler writer fence | two hires jobs started together on two lanes of the 5090 with a cold upscaler: both images correct (inspect full res), no "corrupt copy" retire |
+| T6 | Not ready, never a wait | a job naming an upscaler that is not on disk: refused at intake at once, `missing` lists it; no prep-time wait |
+| T7 | Cold-start key | first upscale after a restart: `prepared_is_warm` false only until the master is pooled; the second job's prep does not take the `cpu_load` slot |
+| T8 | Load times | LOAD_* rows per kind against the last week's medians in glucose's log: none slower by more than 5% |
+| T9 | Milestone | the canonical testset once, unchanged |
+
+#### Risks
+
+- **Tenant strings change for VAE, CLIP, UNet and aux kinds** (payload suffix). A reader that recomputes a tenant
+  instead of reading the row would miss its slot (the "unpin found NO slot" class). Prevented: `DeviceCopy::tenant`
+  is the only source; step 12's grep lists every `component_tenant(` outside the loader (today:
+  `sdxl_checkpoint_loader.cpp:248-259` names Weights bags, not slots; `upscaler_cache.hpp:31` comment); detected by
+  T2/T3 (`unpin found NO slot` lines must be zero).
+- **Eviction ranking shifts** where the card's weight changes: H3 components (Owner decision 1), and nothing else
+  in practice (aux types default 1.0 on both sides). Detected by T4 and the H3 run in T2.
+- **SDXL UNet/CLIP conversion** touches fp8 promote, the block manifest and per-lane streamed copies: converted last
+  (steps 9-10), after every other kind, with T3 and the SDXL parallel-lane test of T5's shape run on both cards.
+- **ComponentStore subkinds** become typed: a wrong mapping would put two components on one key. Prevented: the key
+  collision check of `component_model.hpp:750-758` is kept in `component_on` (`dynamic_pointer_cast` to
+  `Model<Module>` must succeed), LTX's two connectors get distinct subkinds.
+- **Seat records in `Gpu`**: teardown order. Kept: released explicitly at the same teardown point as today.
+- **A prep stage that did not own its model** (D.4's deleted upscaler fallback) would now fail the stage instead of
+  reading from disk on the GPU thread; step 6 finds any such path before the build.
+
+#### Owner decisions
+
+1. **H3's per-component eviction weights (text encoder 0.4, video VAE 0.5, audio VAE 0.35, today passed only on
+   the card, `minimax_h3_pipeline.cpp:456`, `:643`, `:733`; the host uses 1.0 for all three).** Recommended: keep the
+   three figures as named defaults in `ModelCache::evict_priority_for` (beside the standalone VAE's 2.0), applied on
+   the host and the card alike, overridable by `[type-*]` as every default is. Evidence: they are the only weights
+   the H3 card has been running with since they were written; dropping them to 1.0 would change which H3 component
+   leaves first under pressure on the 5090 with no measurement behind it. The design is written for this.

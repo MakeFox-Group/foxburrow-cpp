@@ -37,7 +37,7 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   5/1), moss (dit 3/7, vae 4/6), ltx (text encode 30/4, vae 12/32), sdxl (vae_decode 155/661, vae_encode 32/300,
   denoise_base 4/31), upscale rrdb 2/4. The tagger: 5,040 answers, p99 0.048 ms. Coverage fills per key as R3
   designs it; read on from logs/plan_snapshots/10.0.2.50.jsonl.
-- [ ] **E8** (FOUND 12-17 20:32, round 38b: the owner ordered every prod kind proven on glucose, and glucose had
+- [x] **E8** (FOUND 12-17 20:32, round 38b: the owner ordered every prod kind proven on glucose, and glucose had
   never served EMBED or BGREMOVE: the embedders copied from maltose, sha256-verified, [dirs] embedders added) every
   qwen3_text template discarded: "operator aten::norm has no shape rule" (text_embedder.cpp's unit vectors). CUDA's
   aten::norm is a thin wrapper: norm_out = at::linalg_vector_norm_out (ReduceOps.cpp:1558-1588 at cf30153c, its own
@@ -47,6 +47,11 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   l2_normalize. Round 38 otherwise: 19/19 gemma4 vision embeds (6 sizes), bgremove (7 prod sizes, one exact plan
   as designed), upscale (6 prod sizes): 0 errors, 0 discards; the 18 text embeds first failed on the TEST HARNESS
   (it attached an image to every embed; fixed), then passed 18/18 with the discard above.
+  PROVEN (round 38c, glucose on 5c461ff5, plan_rules_check 216 cases / 5157 comparisons PASSED): 18/18 text
+  embeds, 0 errors, qwen3_text 23 template+verify, 11 traces (first shapes), 0 discards. Audit 68: no defects;
+  its nit (the check case's placement) fixed bbe1c97c; tools' Tensor::norm calls are real-tensor checks, not plans.
+  Training (Anima and SDXL, runs 308/309 on the test bot, 12 pictures, 1 epoch) started 12-17 ~20:50 to prove
+  the training path on this build.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

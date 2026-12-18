@@ -1142,7 +1142,7 @@ std::string PlanVariant::guard_text(std::size_t guard) const {
     return pool_.to_string(g.lhs) + " " + relation_name(g.rel) + " " + pool_.to_string(g.rhs);
 }
 
-std::vector<bool> PlanVariant::read_symbols() const {
+std::vector<bool> PlanVariant::read_symbols(bool evaluated) const {
     std::vector<bool> seen(pool_.size(), false), read(pool_.symbols().size(), false);
     std::vector<ExprId> stack;
     const auto root = [&](ExprId e) { if (e != kNoExpr) stack.push_back(e); };
@@ -1151,6 +1151,7 @@ std::vector<bool> PlanVariant::read_symbols() const {
     for (const auto& u : program_.uses) for (const auto e : u.geometry) root(e);
     for (const auto& draft : drafts_) for (const auto& [field, e] : draft.fields) root(e);
     for (const auto& g : guards_) { root(g.lhs); root(g.rhs); }
+    if (evaluated) for (const auto d : divisions_) root(d);
     while (!stack.empty()) {
         const auto e = stack.back();
         stack.pop_back();

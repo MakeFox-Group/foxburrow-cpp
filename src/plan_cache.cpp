@@ -362,11 +362,13 @@ struct VariantState {
     std::vector<std::uint8_t> division_seen;   // bit 0: a multiple seen; bit 1: a non-multiple seen
     std::vector<std::uint16_t> class_seen;     // bit c: count class c seen (classes 0-8)
     std::vector<std::set<std::int64_t>> verified;
-    std::vector<bool> read;                    // per symbol: the variant reads it (PlanVariant::read_symbols)
+    // per symbol: an evaluation of the variant reads it (PlanVariant::read_symbols(true)); shared, as the variants
+    // are copied out of the entry on every evaluation
+    std::shared_ptr<const std::vector<bool>> read;
 };
 VariantState variant_state(std::shared_ptr<const PlanVariant> variant, std::vector<std::uint8_t> division_seen = {},
                            std::vector<std::uint16_t> class_seen = {}, std::vector<std::set<std::int64_t>> verified = {}) {
-    auto read = variant->read_symbols();
+    auto read = std::make_shared<const std::vector<bool>>(variant->read_symbols(true));
     return VariantState{std::move(variant), std::move(division_seen), std::move(class_seen), std::move(verified),
                         std::move(read)};
 }
@@ -396,12 +398,16 @@ std::string r3_missing(const VariantState& s, const Signature& sig, std::span<co
     const auto& symbols = pool.symbols();
     for (std::size_t k = 0; k < bindings.size(); ++k) {
         const auto& seen = s.verified.at(k);
-        if (!s.read.at(k)) {
+        if (!s.read->at(k)) {
             // A size the variant never reads (a family size another op of the family reads: the image templates
             // declare one set for every op): its plans cannot move with it. Two verified values (R4 agreeing at
             // both) are the "second value" that would catch a dependence the expressions missed (§4 R3, what
-            // remains); no range and no eighth value, which would trace every new prompt length forever.
+            // remains), and the verified range as for any symbol (a value past it is traced: a dependence the
+            // expressions missed is not trusted to extrapolate); no eighth value, which would trace every new
+            // prompt length inside the range forever.
             if (seen.contains(bindings[k])) continue;
+            if (seen.empty() || bindings[k] < *seen.begin() || bindings[k] > *seen.rbegin())
+                return "symbol " + symbols[k].name + " (unread) outside its verified range";
             const auto need = std::min<std::int64_t>(2, legal_values(symbols[k]));
             if (static_cast<std::int64_t>(seen.size()) < need)
                 return "symbol " + symbols[k].name + " (unread) verified at " + std::to_string(seen.size()) +
@@ -774,19 +780,30 @@ std::string memo_key_of(const PlanRequest& request) {
            bindings_text(request.bindings);
 }
 
-// The templated tier's memo key (the entry locked): memo_key_of with each symbol that no variant reads, and that
-// every variant has verified at its two values (r3_missing's unread rule), written "*". A variant that does not read
-// a symbol answers the same at every value of it, guards included; a variant added later that reads it brings the
-// value back into the key (variants are only removed by a discard, which retires the generation).
+// The templated tier's memo key (the entry locked): memo_key_of with each symbol that no variant reads, that every
+// variant has verified at its two values, and whose value lies inside every variant's verified range (r3_missing's
+// unread rule, so a memo hit never answers where R3 would trace), written "*". A variant that does not read a
+// symbol answers the same at every value of it, guards included; a variant added later that reads it brings the
+// value back into the key (variants are only removed by a discard, which retires the generation). A variant whose
+// symbol count is not the request's (a stored variant of another declaration) stars nothing.
 std::string templated_memo_key(const PlanRequest& request, const std::vector<VariantState>& variants) {
     if (variants.empty()) return memo_key_of(request);
     std::string text = request.key.text() + "cuda=" + std::to_string(request.key.cuda_index()) + ";|";
     for (std::size_t k = 0; k < request.bindings.size(); ++k) {
         const auto need = std::min<std::int64_t>(2, legal_values(request.symbols[k]));
+        const auto b = request.bindings[k];
         bool unread = true;
-        for (const auto& v : variants)
-            unread = unread && !v.read.at(k) && static_cast<std::int64_t>(v.verified.at(k).size()) >= need;
-        text += (unread ? std::string("*") : std::to_string(request.bindings[k])) + ",";
+        for (const auto& v : variants) {
+            if (!unread) break;
+            if (!v.read || v.read->size() != request.bindings.size() || v.verified.size() != request.bindings.size()) {
+                unread = false;
+                break;
+            }
+            const auto& seen = v.verified[k];
+            unread = !(*v.read)[k] && static_cast<std::int64_t>(seen.size()) >= need && b >= *seen.begin() &&
+                     b <= *seen.rbegin();
+        }
+        text += (unread ? std::string("*") : std::to_string(b)) + ",";
     }
     return text;
 }
@@ -1232,6 +1249,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
         std::lock_guard lock(entry->mu);
         end_check();
+        bool added = false;   // (this trace's variant joined the entry)
         if (entry->generation != generation || entry->exact_only) {
             // (discarded meanwhile)
         } else if (answer) {
@@ -1256,15 +1274,23 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             auto state = variant_state(traced.variant);
             r3_pass(state, fresh.signature, request.bindings);
             entry->variants.push_back(std::move(state));
+            added = true;
             persist(*entry, key);
         }
         if (request.memoize) {
             cache.remember(memo_key, Memo{entry->generation, traced.plans, traced.nonzero, true});
-            // (where unread symbols left the key, the variant's answer, which R4 just passed, serves their every
-            //  value: the trace's own is this binding's alone)
-            if (answer_key != memo_key && answer && r4_diff.empty() && entry->generation == generation &&
-                !entry->exact_only)
-                cache.remember(answer_key, Memo{generation, *answer, answer_nonzero, false});
+            // Where unread symbols leave the key (recomputed: this trace's verification may have just starred one),
+            // the variant's answer serves their every value: the one R4 just passed, or a new variant's own
+            // (its self-check passed). The trace's plans are this binding's alone.
+            if (entry->generation == generation && !entry->exact_only) {
+                const auto shared_key = templated_memo_key(request, entry->variants);
+                if (shared_key != memo_key) {
+                    if (answer && r4_diff.empty())
+                        cache.remember(shared_key, Memo{generation, *answer, answer_nonzero, false});
+                    else if (added)
+                        cache.remember(shared_key, Memo{generation, fresh.plans, fresh.nonzero_allocations, false});
+                }
+            }
         }
         log(answer ? (check_due ? "template+check" : "template+verify") : "trace");
         return finished(request, traced.plans, AnswerKind{entry->generation, true});

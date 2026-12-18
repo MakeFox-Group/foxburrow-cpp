@@ -195,7 +195,10 @@ public:
     // Per symbol: whether anything the template consumes reads it (an allocation's size, a repeat count, an
     // operator's geometry, a plan field, a guard kept), a stage input's own storage aside (made at the
     // input's sizes, it does not read them). A symbol it never reads is one its plans do not depend on.
-    std::vector<bool> read_symbols() const;
+    // `evaluated`: also what an evaluation reads without consuming it (the division nodes, whose facts are R3's
+    // entries and whose domain can refuse the variant): the set R3 and the memo key treat as read. C2 asks
+    // without it, so an input's size reached only by such a node is still refused.
+    std::vector<bool> read_symbols(bool evaluated = false) const;
 
     // R3's entries (§4): the division nodes and loops whose facts a job's signature records.
     const std::vector<ExprId>& division_nodes() const noexcept { return divisions_; }

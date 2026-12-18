@@ -231,7 +231,7 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   answers the same at all its values, guards included, and a later variant reading it brings the value back
   (variants leave only by a discard, which retires the generation). A full trace's own plans stay under the
   job's full key; the variant's answer, R4 just passed, goes under the shared key. ltx_resource_plan.cpp: a
-  prompt at the floor keys its padded length (key flag `positive.padded`/`negative.padded`, the length a key
+  prompt at the floor keys its padded length (tensor()'s keyed dimension: the length a key
   count, S3); a longer prompt keeps it a symbol under its own key, so the floor's jobs never share R3 state with
   the rare long prompts (with (b) alone, one long prompt would put the length at two values and send every
   floor job back to verifying until 8 lengths).
@@ -239,6 +239,18 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   `mark_dynamic` only where values vary; https://docs.pytorch.org/docs/main/compile/dynamic_shapes_core_concepts.html),
   and its guards cover only the symbols the graph reads; the memo key's "*" is the same rule applied to an
   answer cache.
+  AUDIT 83 (12-18, Sonnet; 0f849b9d): no HIGH. Fixed: (MEDIUM) an unread symbol trusted on two values could be
+  answered past what was verified: it now also keeps the verified range (a value past it is traced; no eighth
+  value), and the memo stars a symbol only when the binding lies inside every variant's verified range, so a memo
+  hit never answers where R3 would trace; (LOW) the shared key is recomputed after the trace's verification, and
+  a new variant's own answer (self-check passed) is stored under it too, so the next job at an unread value hits;
+  (LOW) templated_memo_key stars nothing for a variant whose symbol count is not the request's (no .at() throw
+  under the entry lock); (LOW) read_symbols(evaluated) also roots the division nodes (an evaluation reads them:
+  R3's entries, a domain that refuses) for R3 and the memo key, C2 keeping the consumed set; (NIT) the read set
+  shared, not copied with every variants snapshot; the LTX key flag dropped (tensor() already writes a keyed
+  size as a count and a symbol as a choice). Kept: ProgramSite::input is not stored, so a reloaded variant counts
+  an input's storage as a read (conservative: more verification, never less); a dependence through a plain
+  number is S1's to refuse (raw_size records a guard, which reads the symbol), the periodic check behind it.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

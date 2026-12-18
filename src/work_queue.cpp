@@ -2,6 +2,7 @@
 
 #include "foxburrow/family_traits.hpp"   // defining-stage rule for lane occupancy
 #include "foxburrow/stage.hpp"
+#include "foxburrow/job_wait_clock.hpp"
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/lane.hpp"
 #include "foxburrow/gpu.hpp"
@@ -115,12 +116,10 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
         // to reap_stalled (Queued), and a later bot 'cancel' silently Cancelled it -> withdraw-on-terminal
         // yanked the pooled head stage forever (the leave-and-never-return). Refuse the demotion: if the
         // existing entry is NON-TERMINAL and its DAG is ALREADY admitted, DROP the fresh job and keep the
-        // original intact (home pin, stages, pooled head, and its already-correct enqueued_at clock all
+        // original intact (home pin, stages, pooled head, and its wait clock all
         // survive). The original stays Running so reap_stalled's 300s self-heal still bounds it and the bot
-        // can no longer silently cancel it. We deliberately do NOT re-anchor enqueued_at/tier onto the live
-        // job: those fields are non-atomic (job.hpp) and the driver reads timings().enqueued_at lock-free
-        // (scheduler.cpp), so mutating them from this WS thread would be a data race — and the original
-        // already carries the correct clock. register_submitter re-pointed result delivery to the
+        // can no longer silently cancel it. Nothing is re-anchored: the wait clock lives on the surviving job
+        // (JobWaitClock), and the fresh job's goes with it. register_submitter re-pointed result delivery to the
         // reclaiming session before this call, so dropping is safe. The locked state()+install in one
         // critical section is TOCTOU-safe: reap_stalled/cancel/on_stage_failed all flip state under mu_, so
         // a just-terminated original is observed terminal here and falls through to a normal install.
@@ -132,8 +131,8 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
             // DAG was admitted (stages_by_job_ populated), so a duplicate submit that arrived BEFORE
             // decomposition — OR any re-submit of an ATOMIC job, which never decomposes and so never
             // gets a stages_by_job_ entry at all — fell through and OVERWROTE the live job with a fresh
-            // Queued shell. That double-published JobSubmitted/DemandUpdated and reset the timing clock
-            // (enqueued_at) the urgency order depends on. Dedup on the stable job id alone: if an entry
+            // Queued shell. That double-published JobSubmitted/DemandUpdated and reset the wait clock
+            // the urgency order depends on. Dedup on the stable job id alone: if an entry
             // for this id is still LIVE (non-terminal), drop the fresh job and keep the original intact,
             // regardless of whether it has decomposed yet. (A terminal id falls through to a normal
             // install — true id-reuse after completion is still allowed.)
@@ -270,6 +269,7 @@ bool WorkQueue::admit_stage_dag(const Job& expected_attempt,
         stage->set_service_tier(scheduling.tier);
         stage->set_urgency_budget_ms(scheduling.urgency_budget_ms);
         stage->set_attempt_id(expected_attempt.attempt_id());
+        stage->attach_wait_clock(jit->second->wait_clock_ptr());
     }
     // Position is the DAG-local identity. The immutable attempt ID prevents
     // aliasing after retention cleanup erases admit_gen_: a cancelled runner
@@ -332,6 +332,8 @@ bool WorkQueue::admit_stage_dag(const Job& expected_attempt,
             if (bus_) bus_->publish(StageReady{s->id(), s->job_id()});
         }
     }
+    // (decomposed, its roots Ready: the wait from here is its stages')
+    jit->second->wait_clock().admitted(std::chrono::steady_clock::now());
     return true;
 }
 
@@ -869,7 +871,7 @@ bool WorkQueue::requeue_stage(const StageId& id) {
         // exec_gpu is cleared so a downstream consumer doesn't get charged
         // peer-PCIe locality to the card we just offlined, and so stage_exec_gpu
         // can't name a dead GPU.
-        st.restart_wait();
+        // (Running -> Ready: its run stops counting as served and its job's wait resumes, JobWaitClock)
         st.set_state(StageState::Ready);
         it->second.exec_gpu = -1;
         bus = bus_;

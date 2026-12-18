@@ -41,6 +41,8 @@ namespace foxburrow {
 using StageId = std::string;
 using OpTag   = std::string;
 
+class JobWaitClock;
+
 enum class StageState : std::uint8_t {
     Pending   = 0,   // waiting on inputs
     Ready     = 1,   // inputs satisfied; eligible for placement
@@ -287,156 +289,16 @@ public:
     // stage to a LIVE state must check the result and skip the now-moot work:
     // a stage can be cancelled or reaped after the runner dequeued it.
     bool        set_state(StageState s);
-    // When the stage first became Ready (its inputs all there): epoch for none
-    // yet. A claim rolled back to Ready, or a prep deferred for host memory,
-    // keeps it -- it has waited since then.
-    // A run given back to the pool (WorkQueue::requeue_stage, after an OOM): its
-    // wait starts again now, its run no waiting -- a job's first stages too.
-    void restart_wait();
-    bool wait_restarted() const { return restarted_.load(std::memory_order_acquire); }
-    std::chrono::steady_clock::time_point ready_since() const {
-        return std::chrono::steady_clock::time_point(
-            std::chrono::steady_clock::duration(ready_since_.load(std::memory_order_acquire)));
-    }
-    double      progress_pct()  const { return progress_.load(std::memory_order_acquire); }
-    void        set_progress(double pct);
-    std::string error_message() const;
-    void        set_error(std::string msg);
-
-    // Prepare outputs and return; the executor verifies completion before
-    // WorkQueue commits Done and promotes consumers. Throw on failure.
-    // Finalizers defer their payload here rather than publishing job success.
-    void set_job_result(JobResult result);
-    std::unique_ptr<JobResult> take_job_result();
-
-    virtual void run(Lane& lane, foxburrow::StageBus& bus) = 0;
-
-    // ── Per-stage OOM retry ───────────────────────────────────────────────────
-    // A retriable stage takes its inputs via take_or_cached(), which caches each
-    // taken tensor. On an OOM the runner hard-evicts the card and re-runs the SAME
-    // stage in place — take_or_cached then returns the cached inputs instead of
-    // re-taking a now-consumed bus slot, so we retry just this stage on a cleared
-    // card rather than failing the whole job and re-running every producer stage.
-    // DEFAULT TRUE (owner ruling: no job can be non-retryable). Every stage in
-    // the tree consumes bus inputs exclusively through take_or_cached() — a
-    // stage may only override to false if it has a consume-once side effect it
-    // provably cannot cache, and the build tripwire (no direct bus.take in run
-    // bodies, tools/testset/check_no_bus_take.sh) exists to keep that set
-    // empty.
-    virtual bool retriable() const { return true; }
-    int  oom_attempts() const { return oom_attempts_; }
-    void note_oom_attempt() { ++oom_attempts_; }
-    // Fresh in-place budget on each cross-card requeue (RT-1): without this,
-    // a stage whose budget was spent on card A reached the torch as the FIRST
-    // action on card B — evict->retry->torch inverted into evict->torch. The
-    // futility stamp still progresses via requeue_count_, so the torch
-    // loop-guard is unaffected.
-    void reset_oom_attempts() { oom_attempts_ = 0; }
-
-    // ── Cross-card re-queue budget (unrecoverable OOM) ────────────────────────
-    // When in-place retry is exhausted the runner returns the stage to the READY
-    // pool instead of cascade-failing the job, so a HEALTHY card can run it while
-    // the OOMing card is offlined locally. Bounded: a stage whose working set
-    // genuinely exceeds every card would otherwise walk the fleet, offlining card
-    // after card. On exhaustion the runner falls back to on_stage_failed and the
-    // job fails out to the bot exactly as before.
-    static constexpr int kMaxRequeues = 2;
-    int  requeue_count() const { return requeue_count_; }
-    void note_requeue() { ++requeue_count_; }
-
-    // CUDA ordinals that already failed this stage with an unrecoverable OOM.
-    // The re-queue above only works if the retry lands somewhere ELSE, and
-    // nothing made that true: place() re-scores from scratch, and the card that
-    // just OOM'd is the WARMEST card in the fleet for this stage — it loaded the
-    // model moments ago — so warm_bonus pulled the retry straight back onto it.
-    // Both attempts then died on the same starved card within seconds and the
-    // whole job bounced to the bot, re-admitted as a new generation, and reloaded
-    // every component again. Prod showed one job burning five generations and
-    // seventeen repeats of a single 6 s CLIP-G load, all of it billed to the user
-    // as GPU time.
-    //
-    // Recorded per stage object, so it lives exactly as long as one generation's
-    // retry budget. Advisory only: the driver drops the exclusion when it would
-    // leave nowhere to run (see scheduler_driver's ready-stage placement).
-    //
-    // LOCKED, and returned BY VALUE. The write happens on the gpu_runner thread
-    // inside the OOM handler; the read happens on the scheduler-driver thread
-    // while placing ready stages. Those are different threads with no lock in
-    // common on this path, and a std::set being rebalanced under a concurrent
-    // iteration is a torn tree in a daemon that runs for weeks. Its own mutex
-    // rather than mu_: that one guards error_, and an insert has no business
-    // queueing behind an error-string read.
-    std::set<int> oom_devices() const {
-        std::lock_guard lk(oom_mu_);
-        return oom_devices_;
-    }
-    void note_oom_device(int cuda_index) {
-        std::lock_guard lk(oom_mu_);
-        oom_devices_.insert(cuda_index);
-    }
-    void clear_input_cache();   // release cached inputs — runner calls this on success
-    // Snapshot actual bus/cache storage without consuming it. Retains storage
-    // across the admission transaction; retry cache entries override bus inputs.
-    virtual std::vector<torch::Tensor> retained_inputs(const StageBus& bus) const;
-    void set_host_preparation(std::shared_ptr<PreparedHostStorage> storage);
-    std::shared_ptr<PreparedHostStorage> retain_host_preparation() const;
-    // A physical composite retains every original stage's immutable host
-    // preparation through the shared completion barrier.  The scalar helper
-    // remains the storage interface for ordinary DAG stages.
-    virtual std::vector<std::shared_ptr<PreparedHostStorage>>
-    retain_host_preparations() const;
-    // Admission may bind the exact retained inputs used for a physical
-    // composite's claim. Ordinary stages consume through their authored bus
-    // edges and ignore this hook.
-    virtual void bind_execution_inputs(std::vector<torch::Tensor>) {}
-    // Physical composites defer member-local terminal publication until the
-    // runner has emitted timing for every member. Shared execution failures
-    // still throw and use the ordinary fanout path.
-    virtual std::vector<std::pair<StageId, std::string>>
-    take_execution_member_failures() { return {}; }
-    void clear_host_preparation();
-
-protected:
-    void declare_input(OutputRef ref);
-    void declare_after(OutputRef ref);   // control-only ordering dep (no tensor moved)
-    void declare_after(const std::vector<OutputRef>& refs);   // each of them
-    // A preparation stage for `target`: after the job's root (index 0) and
-    // after everything `target` itself waits for (its inputs and after-edges),
-    // so it prepares no earlier than its target could otherwise start.
-    void declare_after_target(const Stage& target);
-    void declare_output(OutputDecl decl);
-    void record_running_bytes(std::size_t b) { current_bytes_.store(b); }
-
-    // Take input `input_idx` from the bus, caching it so a post-OOM in-place re-run
-    // reuses it instead of re-taking a consumed bus slot (see retriable()). First call
-    // takes + caches; subsequent calls return the cache. Retriable stages use this in
-    // place of a direct bus.take(); non-retriable stages need not.
-    torch::Tensor take_or_cached(foxburrow::StageBus& bus, int input_idx, torch::Device dev);
-
-private:
-    mutable std::mutex transfer_demand_mu_;
-    mutable std::string transfer_demand_key_;
-    mutable std::vector<ComponentTransferDemand> transfer_demand_cache_;
-    mutable std::unordered_map<int, std::vector<ComponentTransferDemand>> known_transfer_demands_;
-    // Written and consumed by this stage's executor only.
-    std::unique_ptr<JobResult> job_result_;
-    StageId         id_;
-    JobId           job_id_;
-    std::uint64_t   attempt_id_ = 0;
-    OpTag           op_tag_;
-    SchedulingClass sched_class_;
-    ServiceTier     service_tier_ = ServiceTier::Premium;
-    std::optional<double> urgency_budget_ms_{};   // §U.7 from parent job
-    ModelRef        model_;
-    std::shared_ptr<const StageModelIdentity> model_identity_;
+    // Joins the stage to its job's wait clock (WorkQueue::admit_stage_dag): every transition from then on
+    // is told to it. Only while Pending: a stage never joins a clock that did not see where it stands.
+    void attach_wait_clock(std::shared_ptr<JobWaitClock> clock);
 
     std::vector<OutputRef>  inputs_;
     std::vector<OutputRef>  after_;     // control-only ordering deps — gated on producer Done, no bus take
     std::vector<OutputDecl> outputs_;
 
     std::atomic<StageState> state_{StageState::Pending};
-    std::atomic<std::chrono::steady_clock::rep> ready_since_{0};   // (ready_since)
-    std::atomic<bool> restarted_{false};                           // (restart_wait)
+    std::shared_ptr<JobWaitClock> wait_clock_;   // (attach_wait_clock; set before the stage is published)
     std::atomic<double>     progress_{0.0};
     std::atomic<std::size_t> current_bytes_{0};
     mutable std::mutex plan_mu_;

@@ -1,4 +1,5 @@
 #include "foxburrow/job.hpp"
+#include "foxburrow/job_wait_clock.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/model_cache.hpp"
@@ -96,10 +97,7 @@ std::string next_result_secret() {
 Job::Job(JobId id, JobKind kind, SchedulingClass sc)
     : id_(std::move(id)), attempt_id_(next_job_attempt()), kind_(kind), sched_class_(sc) {
     timings_.submitted_at = std::chrono::steady_clock::now();
-    // SLA wait anchor defaults to the submit time (no back-date). The claim handler overrides it via
-    // set_enqueued_ms_ago() when the bot supplies queued_ms_ago, so an un-back-dated job behaves exactly
-    // as before (wait measured from submit).
-    timings_.enqueued_at = timings_.submitted_at;
+    wait_clock_ = std::make_shared<JobWaitClock>(timings_.submitted_at);
 }
 
 Job::~Job() {
@@ -164,6 +162,7 @@ bool Job::set_state(JobState s) {
     // Releasing the final reference can free GiB of host storage. Do that
     // outside mu_, after the terminal transition prevents new holds.
     if (s == JobState::Done || s == JobState::Failed || s == JobState::Cancelled) {
+        wait_clock_->freeze(std::chrono::steady_clock::now());
         terminal_cv_.notify_all();
         if (Gpus::initialised()) Gpus::instance().mark_job_reservations_terminal(id_, attempt_id_);
     }
@@ -209,6 +208,7 @@ bool Job::fail(std::string error) {
         error_ = std::move(error);
         transition_locked_(JobState::Failed, released);
     }
+    wait_clock_->freeze(std::chrono::steady_clock::now());
     terminal_cv_.notify_all();
     if (Gpus::initialised()) Gpus::instance().mark_job_reservations_terminal(id_, attempt_id_);
     return true;
@@ -232,11 +232,6 @@ Job::SchedulingSnapshot Job::scheduling_snapshot() const {
 JobTimings Job::timings() const {
     std::lock_guard lk(mu_);
     return timings_;
-}
-
-void Job::set_enqueued_ms_ago(std::int64_t ms) {
-    std::lock_guard lk(mu_);
-    timings_.enqueued_at = timings_.submitted_at - std::chrono::milliseconds(ms < 0 ? 0 : ms);
 }
 
 void Job::set_progress(double pct) {

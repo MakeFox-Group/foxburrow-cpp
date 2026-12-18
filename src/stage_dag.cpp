@@ -1,4 +1,5 @@
 #include "foxburrow/stage.hpp"
+#include "foxburrow/job_wait_clock.hpp"
 #include "foxburrow/tensor_transfer.hpp"
 #include "foxburrow/job.hpp"
 
@@ -22,21 +23,15 @@ std::unique_ptr<JobResult> Stage::take_job_result() {
     return std::move(job_result_);
 }
 
-void Stage::restart_wait() {
-    ready_since_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
-    restarted_.store(true, std::memory_order_release);
+void Stage::attach_wait_clock(std::shared_ptr<JobWaitClock> clock) {
+    if (state_.load(std::memory_order_acquire) != StageState::Pending)
+        throw std::logic_error("a stage joins its job's wait clock only while Pending");
+    wait_clock_ = std::move(clock);
 }
 
 bool Stage::set_state(StageState s) {
     // Cancellation and completion compete for one terminal transition.
     StageState cur = state_.load(std::memory_order_acquire);
-    // (its first Ready, written before Ready is published, so nobody sees the
-    // stage Ready without it)
-    if (s == StageState::Ready) {
-        std::chrono::steady_clock::rep unset = 0;
-        (void)ready_since_.compare_exchange_strong(unset,
-            std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_acq_rel);
-    }
     for (;;) {
         if (cur == StageState::Done || cur == StageState::Failed
             || cur == StageState::Cancelled)
@@ -44,6 +39,9 @@ bool Stage::set_state(StageState s) {
         if (state_.compare_exchange_weak(cur, s,
                                          std::memory_order_acq_rel,
                                          std::memory_order_acquire)) {
+            // The job's wait clock is told every transition, here and nowhere else (the one place a
+            // stage's state changes).
+            if (wait_clock_) wait_clock_->on_transition(cur, s, std::chrono::steady_clock::now());
             return true;
         }
     }

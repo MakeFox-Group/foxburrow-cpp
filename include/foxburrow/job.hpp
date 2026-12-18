@@ -95,13 +95,10 @@ struct JobResult {
     std::string               secret;
 };
 
+class JobWaitClock;
+
 struct JobTimings {
     std::chrono::steady_clock::time_point submitted_at{};
-    // SLA wait anchor: when the job entered its (bot-side) queue, projected onto THIS daemon's
-    // monotonic clock by back-dating submitted_at with the bot's queued_ms_ago. The scheduler measures
-    // urgency wait from here so it survives lease-reclaims; submitted_at stays the per-claim submit time
-    // for the stall watchdog (back-dating THAT would force-fail a long-queued job the instant it claims).
-    std::chrono::steady_clock::time_point enqueued_at{};
     std::chrono::steady_clock::time_point assigned_at{};
     std::chrono::steady_clock::time_point started_at{};
     std::chrono::steady_clock::time_point completed_at{};
@@ -221,11 +218,11 @@ public:
     int              home_gpu()    const { return scheduling_snapshot().home_gpu; }
     void             set_home_gpu(int g) { std::lock_guard lk(mu_); home_gpu_ = g; }
     JobTimings       timings()      const;
-    // SLA wait anchor: the bot sends queued_ms_ago (ms since the job entered its queue, preserved across
-    // reclaims). Back-date enqueued_at off submitted_at so the scheduler's wait grows from the ORIGINAL
-    // queue time across every reclaim, instead of resetting on each per-claim submit. Negative/garbage
-    // clamps to "no wait" (enqueued_at == submitted_at).
-    void set_enqueued_ms_ago(std::int64_t ms);
+    // The job's wait clock (job_wait_clock.hpp): its total waiting time, what the force budget is counted
+    // against. Made with the job; told the bot's "already waited" at the claim and every stage transition
+    // after; frozen at the terminal door.
+    JobWaitClock&    wait_clock() const noexcept { return *wait_clock_; }
+    const std::shared_ptr<JobWaitClock>& wait_clock_ptr() const noexcept { return wait_clock_; }
 
     // HOST-CACHE HOLDS. A job keeps the pool's OWN handle (the SdxlCheckpointModel
     // master, never the inner Checkpoint pointer) to every checkpoint bag it
@@ -307,6 +304,7 @@ private:
     std::atomic<bool>     weights_done_{false};   // (weights_done())
     int                   home_gpu_ = -1;
     JobTimings            timings_{};
+    std::shared_ptr<JobWaitClock> wait_clock_;   // (never null; its own lock)
     std::string           error_;
     JobResult             result_;
     std::vector<std::shared_ptr<void>> holds_;   // host-cache holds, see add_hold

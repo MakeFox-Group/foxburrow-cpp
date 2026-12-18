@@ -1,3 +1,4 @@
+#include "foxburrow/job_wait_clock.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/gpu_runner.hpp"   // arm_test_fault (POST /admin/test_fault)
 #include "foxburrow/http_server.hpp"
@@ -1372,6 +1373,13 @@ template <> double      get_or(const RequestParams&,
 template <> bool        get_or(const RequestParams&,
                                const std::string&, bool);
 
+// The scheduling fields every claim and request carries, read in one place: the service tier (absent: the
+// kind's default), the bot's forcing budget (absent or 0: this daemon's budget for the tier) and what the
+// job had already waited before this claim (the bot's queued_ms_ago; absent: nothing). The force budget
+// is counted against the job's total waiting time (JobWaitClock), which starts from that figure.
+void read_scheduling_fields(const RequestParams& q, foxburrow::Job& job, foxburrow::ServiceTier default_tier);
+
+
 // The size a generate renders, per side, as the pixel pre-checks price it --
 // each family's own sizing, as GenerateJob and the pipelines apply it:
 //   SDXL      the base rounded to 8 (job.cpp), the hires pass to 64 of that
@@ -2456,16 +2464,7 @@ void ws_handle_submit(WSSession& session,
     // overprovision, hard-reject on a full lane) was DELETED with the pull/claim
     // redesign — the burrow drives placement now, so this path just enqueues and the
     // lane keys it minted became dead computation. Removed.
-    // §U.7 service tier (premium/free) from the bot's claim frame — drives the urgency
-    // coupled-quad (premium forces @30s, free @300s). Absent => Premium (in-memory, no DB).
-    job->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
-                          ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
-    // SLA wait anchor: back-date enqueued_at by the bot's queued_ms_ago (ms since the job entered its
-    // queue, preserved across reclaims) so urgency wait is measured from the ORIGINAL queue-entry and
-    // survives lease-reclaims. Absent (old bot) => 0 => enqueued_at stays == submitted_at (prior behaviour).
-    job->set_enqueued_ms_ago(get_or<std::int64_t>(q, "queued_ms_ago", 0));
-    // §U.7 bot-owned SLA ceiling; 0/absent keeps this daemon's per-tier INI budget.
-    job->set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
+    read_scheduling_fields(q, *job, foxburrow::ServiceTier::Premium);
     // (Job::priority: first at the next stage boundary)
     job->set_priority(is_priority_request(q));
     if (const auto held = refused_for_training(dispatcher, *job); !held.empty())
@@ -3312,18 +3311,10 @@ void ws_handle_claim(WSSession& session,
         }
     }
 
-    // §U.7 service tier (premium/free) from the bot's claim frame — drives the urgency
-    // coupled-quad (premium forces @30s, free @300s). Absent => Premium (in-memory, no DB).
-    // A training job defaults to Free: it never forces placement ahead of
-    // interactive work unless the bot says so.
-    job->set_service_tier(get_or<std::string>(q, "tier", kind_str == "train" ? "free" : "premium") == "free"
-                          ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
-    // SLA wait anchor: back-date enqueued_at by the bot's queued_ms_ago (ms since the job entered its
-    // queue, preserved across reclaims) so urgency wait is measured from the ORIGINAL queue-entry and
-    // survives lease-reclaims. Absent (old bot) => 0 => enqueued_at stays == submitted_at (prior behaviour).
-    job->set_enqueued_ms_ago(get_or<std::int64_t>(q, "queued_ms_ago", 0));
-    // §U.7 bot-owned SLA ceiling; 0/absent keeps this daemon's per-tier INI budget.
-    job->set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
+    // (a training job defaults to Free: it never forces placement ahead of interactive work unless the
+    // bot says so)
+    read_scheduling_fields(q, *job, kind_str == "train" ? foxburrow::ServiceTier::Free
+                                                         : foxburrow::ServiceTier::Premium);
     const std::string id = job->id();
 
     std::lock_guard delivery_lock(job_delivery_mutex(id));
@@ -4184,6 +4175,13 @@ T get_or(const RequestParams& q, const std::string& k, T def);
 template <>
 std::string get_or(const RequestParams& q, const std::string& k, std::string def) {
     auto it = q.find(k); return it == q.end() ? def : it->second;
+}
+
+void read_scheduling_fields(const RequestParams& q, foxburrow::Job& job, foxburrow::ServiceTier default_tier) {
+    const auto tier = get_or<std::string>(q, "tier", default_tier == foxburrow::ServiceTier::Free ? "free" : "premium");
+    job.set_service_tier(tier == "free" ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
+    job.set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
+    job.wait_clock().set_waited_before(std::chrono::milliseconds(get_or<std::int64_t>(q, "queued_ms_ago", 0)));
 }
 template <>
 int get_or(const RequestParams& q, const std::string& k, int def) {
@@ -6947,9 +6945,7 @@ void handle_one_request(
                                 std::chrono::steady_clock::now()
                                 + std::chrono::milliseconds(
                                     std::clamp(get_or<int>(q, "wait_timeout", 60000), 1, 120000));
-                            // §U.7 service tier from the REST request (premium/free); absent => Premium.
-                            j->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
-                                ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
+                            read_scheduling_fields(q, *j, foxburrow::ServiceTier::Premium);
                             // (the same refusal as a claim or a pushed submit gets)
                             if (const auto held = refused_for_training(dispatcher, *j); !held.empty()) {
                                 http::response<http::string_body> r{
@@ -7212,9 +7208,7 @@ void handle_one_request(
                                 }
                                 rest_job->set_pinned_gpu(gpu_pin);
                             }
-                            // §U.7 service tier from the REST request (premium/free); absent => Premium.
-                            rest_job->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
-                                ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
+                            read_scheduling_fields(q, *rest_job, foxburrow::ServiceTier::Premium);
                             write_result(rest_job);
                             if (ec || !req.keep_alive()) break;
                             continue;

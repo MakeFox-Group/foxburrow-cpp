@@ -112,8 +112,15 @@ work to a burrow that doesn't have ALL components ready."
   file BECOMES ready and is advertised. They share the registry's identity of a file (its content hash), and
   are designed together so there is one identity and one state per file.
 
-### Open with the owner
-- The split above (burrow answers for a model's fixed parts, bot for what the request names): agreed?
+### Who checks what: SETTLED (owner 2026-12-18)
+"Don't make the bot check the detailed things, that's fine. Realistically we don't allow users to change
+most of those internal things, so we don't need to get picky about them."
+- The BOT checks only what a user can choose: the model and each LoRA (and each embedding the prompt names,
+  which users also choose; to confirm in the code pass which of these the bot can see per burrow today).
+- Everything else (VAEs, upscalers, text encoders, video and audio parts, and any other internal file) is
+  the BURROW's: folded into whether it advertises the model or the capability at all. The bot gets no new
+  lists for them and makes no per-part check.
+- The burrow's intake still tests the whole job and rejects at once when any part is not ready.
 
 ## Items still to discuss
 Every other item of the source list, in the owner's order.

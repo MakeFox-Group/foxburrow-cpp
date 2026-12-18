@@ -222,8 +222,9 @@ int main(int argc, char** argv) {
         for (int device : devices) for (int lane = 0; lane < lanes; ++lane)
             runs.push_back(std::async(std::launch::async, [&, device, lane] { run(device, lane, config); }));
         for (auto& result : runs) result.get();
-        require(foxburrow::nvenc_sessions_in_use() == 0, "encoder sessions leaked or quarantined");
+        // (the pool keeps its sessions open between clips: closed first, then none may be left)
         require(foxburrow::shutdown_video_encoder_pool(), "the encoder pool did not shut down");
+        require(foxburrow::nvenc_sessions_in_use() == 0, "encoder sessions leaked or quarantined");
         std::cout << "encoder submission/teardown checks: PASS; decoded-frame validation still required\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

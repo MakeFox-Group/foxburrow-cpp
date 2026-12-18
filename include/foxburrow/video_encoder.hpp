@@ -18,6 +18,8 @@
 #include "foxburrow/stage_resource_plan.hpp"
 
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -50,6 +52,21 @@ std::size_t close_idle_video_encoders_fitting_none(int device,
 // native resources remain quarantined and library exit handlers cannot run.
 bool shutdown_video_encoder_pool() noexcept;
 StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& inputs, int device);
+
+// A card's NVENC session promised to one encode (its execution owner) until that encode leases it or the
+// promise is released. reuse: an idle open session at least the video's size, its surfaces already
+// charged; otherwise a session slot to open at exactly the video's size (replacing an idle smaller one at
+// the card's count when `replaces`).
+struct NvencEarmark {
+    std::uint64_t id = 0;
+    int device = -1, width = 0, height = 0;
+    bool reuse = false, replaces = false;
+};
+// Earmarks a session for `execution` (the hold's owner name) or says why none can be: every session of
+// the card is leased or earmarked (count reached), or the video exceeds the card's NVENC cap. Never blocks.
+std::optional<NvencEarmark> earmark_video_encoder(int device, int width, int height,
+                                                  const std::string& execution, std::string& reason);
+void release_video_encoder_earmark(std::uint64_t id) noexcept;   // idempotent
 
 struct VideoEncodeParams {
     int width = 0;

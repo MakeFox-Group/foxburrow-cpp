@@ -1003,6 +1003,10 @@ struct VideoEncoderSession::Impl : fb::VmmSpace::DeferredRelease {
     // promise; never leased again, only closed (marked closing, and no video cancels that mark).
     // Under the pool's mutex.
     bool discard = false;
+    // The earmark that holds it (VideoEncoderPool::earmarks): promised to one encode, as the session it
+    // will lease or as the idle one it will close to open its own. Neither closed nor taken by another
+    // video meanwhile. Under the pool's mutex.
+    std::uint64_t earmark = 0;
     std::atomic<bool> healthy{true};
     // The arena's standing charge for what the driver allocated for this
     // session beyond its input surfaces (VmmSpace::charge_standing), given back
@@ -1104,6 +1108,10 @@ private:
 // allocations take beyond its input surfaces is charged to the arena while it
 // lives (VmmSpace::charge_standing) and given back when it is closed:
 // close_idle_video_encoders, when the card goes to other work.
+// EVERY ENCODE COMES THROUGH AN EARMARK (design 1.1, 2026-12-18): the card promises the session (or the
+// slot to open one) to the encode's execution before the encode's memory is claimed, so the number of
+// jobs in their encode on a card is its session count and none waits for a session inside its claim.
+// acquire leases what the earmark of the current execution names; there is no other way in.
 struct VideoEncoderPool {
     using Impl = VideoEncoderSession::Impl;
     struct Limits { int max_width = 0, max_height = 0, count = 0, opening = 0; };
@@ -1118,13 +1126,36 @@ struct VideoEncoderPool {
     // shutdown once `stopping` is set.
     std::map<int, bool> closer_running;   // by device
     std::condition_variable closed_cv;
+    struct Earmark {
+        int device = -1;
+        std::string execution;      // the hold's owner name (fb::ExecutionScope::current() at acquire)
+        Impl* session = nullptr;    // reuse: the idle session it will lease
+        Impl* replaced = nullptr;   // open at the card's count: the idle smaller session closed first
+        int width = 0, height = 0;
+    };
+    std::map<std::uint64_t, Earmark> earmarks;
+    std::uint64_t next_earmark = 0;
+    // An open session no video and no earmark holds, that its card's closer is not closing.
+    static bool idle_locked_(const Impl* session, int device) {
+        return session->device_index == device && session->healthy.load(std::memory_order_acquire)
+            && !session->leased && !session->tearing_down && !session->earmark;
+    }
+    static bool holds_(const Impl* session, int width, int height) {
+        return session->max_width >= width && session->max_height >= height;
+    }
+    // The earmark `execution` holds on the card, or null.
+    Earmark* earmark_of_locked_(int device, const std::string& execution, std::uint64_t* id = nullptr) {
+        for (auto& [key, earmark] : earmarks)
+            if (earmark.device == device && earmark.execution == execution) {
+                if (id) *id = key;
+                return &earmark;
+            }
+        return nullptr;
+    }
     OwnedTasks closers;
     static VideoEncoderPool& instance() { static auto* pool = new VideoEncoderPool; return *pool; }
-    // Null when the card is at its count only by sessions being closed: the
-    // caller waits for one (await_slot), holding no driver claim, and asks again.
+    // Leases what the current execution's earmark names. Never null, never waits.
     static Impl* acquire(const VideoEncodeParams& params, int device);
-    // Returns once acquire would not return null (or the pool is stopping).
-    static void await_slot(int device);
     static void release(Impl* session) noexcept;
     static void return_completed(Impl* session) noexcept;
     static void initialize(int device, int width, int height, int count);
@@ -1457,79 +1488,35 @@ bool VideoEncoderPool::close(Impl* session, bool listed) noexcept {
     return true;
 }
 
-void VideoEncoderPool::await_slot(int device) {
-    auto& pool = instance();
-    std::unique_lock lock(pool.mutex);
-    pool.closed_cv.wait(lock, [&] {
-        if (pool.stopping) return true;
-        const auto limit = pool.limits.find(device);
-        if (limit == pool.limits.end()) return true;   // (acquire says why)
-        bool closing_here = false;
-        std::size_t open_now = 0;
-        for (const auto* session : pool.sessions) {
-            if (session->device_index != device) continue;
-            ++open_now;
-            if (session->tearing_down) { closing_here = true; continue; }
-            // (an idle one: reused, or closed to make room)
-            if (!session->leased && session->healthy.load(std::memory_order_acquire)) return true;
-        }
-        return !closing_here
-            || open_now + static_cast<std::size_t>(limit->second.opening)
-               < static_cast<std::size_t>(limit->second.count);
-    });
-}
 VideoEncoderPool::Impl* VideoEncoderPool::acquire(const VideoEncodeParams& params, int device) {
     auto& pool = instance();
     Impl* selected = nullptr;
     Impl* replaced = nullptr;
     {
         std::unique_lock lock(pool.mutex);
-        for (;;) {
-            TORCH_CHECK(!pool.stopping, "NVENC pool is shutting down");
-            const auto limit = pool.limits.find(device);
-            TORCH_CHECK(limit != pool.limits.end(), "NVENC is not configured on cuda:", device);
-            TORCH_CHECK(params.width <= limit->second.max_width && params.height <= limit->second.max_height,
-                        "video geometry exceeds the NVENC cap on cuda:", device);
-            // The smallest idle session that holds the video (never one its
-            // card's closer is closing now).
-            for (auto* session : pool.sessions)
-                if (session->device_index == device && session->healthy.load(std::memory_order_acquire)
-                    && !session->leased && !session->tearing_down && !session->discard
-                    && session->max_width >= params.width && session->max_height >= params.height
-                    && (!selected || static_cast<long long>(session->max_width) * session->max_height
-                                     < static_cast<long long>(selected->max_width) * selected->max_height))
-                    selected = session;
-            if (selected) {
-                selected->leased = true;
-                selected->closing = false;   // (wanted again before its close began)
-                break;
-            }
-            // (a session being closed still counts: its NVENC slot and memory
-            // are not given back until its close has ended)
-            const auto open_now = std::count_if(pool.sessions.begin(), pool.sessions.end(),
-                [device](const Impl* session) { return session->device_index == device; });
-            if (open_now + limit->second.opening >= limit->second.count) {
-                // At the card's count: an idle session too small for this video
-                // is closed and one of its size opened in its place.
-                for (auto* session : pool.sessions)
-                    if (session->device_index == device && session->healthy.load(std::memory_order_acquire)
-                        && !session->leased && !session->tearing_down) { replaced = session; break; }
-                if (!replaced) {
-                    // At the count only by sessions being closed: their slots
-                    // come back when those closes end. Not waited for here (the
-                    // caller holds a driver claim): the caller waits, unclaimed
-                    // (await_slot), and asks again.
-                    if (std::any_of(pool.sessions.begin(), pool.sessions.end(), [device](const Impl* session) {
-                            return session->device_index == device && session->tearing_down;
-                        }))
-                        return nullptr;
-                    TORCH_CHECK(false, "NVENC has no free session on cuda:", device);
-                }
+        TORCH_CHECK(!pool.stopping, "NVENC pool is shutting down");
+        const auto limit = pool.limits.find(device);
+        TORCH_CHECK(limit != pool.limits.end(), "NVENC is not configured on cuda:", device);
+        const auto& execution = fb::ExecutionScope::current();
+        std::uint64_t id = 0;
+        auto* earmark = execution ? pool.earmark_of_locked_(device, *execution, &id) : nullptr;
+        TORCH_CHECK(earmark, "NVENC session acquired without an earmark on cuda:", device,
+                    " (every encode is claimed through an encode hold)");
+        TORCH_CHECK(params.width <= earmark->width && params.height <= earmark->height,
+                    "the video is larger than the NVENC session earmarked for it on cuda:", device);
+        if (earmark->session) {
+            selected = earmark->session;
+            selected->earmark = 0;
+            selected->leased = true;
+            selected->closing = false;   // (wanted again before its close began)
+        } else {
+            if ((replaced = earmark->replaced)) {
+                replaced->earmark = 0;
                 std::erase(pool.sessions, replaced);
             }
             ++limit->second.opening;
-            break;
         }
+        pool.earmarks.erase(id);
     }
     if (selected) {
         try { selected->begin_job(params); }
@@ -1619,12 +1606,80 @@ bool VideoEncoderPool::has_idle(int device, int width, int height) {
     auto& pool = instance();
     std::lock_guard lock(pool.mutex);
     // (a marked session counts: a video reuses it and cancels the mark; one
-    // being closed does not)
+    // being closed, or earmarked for another encode, does not)
     for (const auto* session : pool.sessions)
-        if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && !session->leased
-            && !session->tearing_down && !session->discard
-            && session->max_width >= width && session->max_height >= height) return true;
+        if (idle_locked_(session, device) && !session->discard && holds_(session, width, height)) return true;
     return false;
+}
+std::optional<NvencEarmark> earmark_video_encoder(int device, int width, int height, const std::string& execution,
+                                                  std::string& reason) {
+    auto& pool = VideoEncoderPool::instance();
+    std::lock_guard lock(pool.mutex);
+    const auto where = "cuda:" + std::to_string(device);
+    if (pool.stopping) { reason = "the NVENC pool is shutting down"; return std::nullopt; }
+    const auto limit = pool.limits.find(device);
+    if (limit == pool.limits.end()) { reason = "NVENC is not configured on " + where; return std::nullopt; }
+    if (width > limit->second.max_width || height > limit->second.max_height) {
+        reason = "the video exceeds the NVENC cap on " + where;
+        return std::nullopt;
+    }
+    if (pool.earmark_of_locked_(device, execution)) {
+        reason = "the execution already holds an NVENC earmark on " + where;
+        return std::nullopt;
+    }
+    VideoEncoderPool::Earmark made;
+    made.device = device; made.execution = execution; made.width = width; made.height = height;
+    // The smallest idle session that holds the video.
+    for (auto* session : pool.sessions)
+        if (VideoEncoderPool::idle_locked_(session, device) && !session->discard
+            && VideoEncoderPool::holds_(session, width, height)
+            && (!made.session || static_cast<long long>(session->max_width) * session->max_height
+                                 < static_cast<long long>(made.session->max_width) * made.session->max_height))
+            made.session = session;
+    if (!made.session) {
+        // (a session being closed still counts: its NVENC slot and memory are not given back until its
+        // close has ended; an earmark that opens without replacing one takes a slot too)
+        std::size_t taken = static_cast<std::size_t>(limit->second.opening);
+        bool being_closed = false;
+        for (const auto* session : pool.sessions)
+            if (session->device_index == device) { ++taken; being_closed = being_closed || session->tearing_down; }
+        for (const auto& [key, other] : pool.earmarks) {
+            (void)key;
+            if (other.device == device && !other.session && !other.replaced) ++taken;
+        }
+        if (taken >= static_cast<std::size_t>(limit->second.count)) {
+            // At the card's count: an idle session too small for this video is closed and one of its
+            // size opened in its place.
+            for (auto* session : pool.sessions)
+                if (VideoEncoderPool::idle_locked_(session, device)) { made.replaced = session; break; }
+            if (!made.replaced) {
+                reason = "all " + std::to_string(limit->second.count) + " NVENC session(s) of " + where
+                    + (being_closed ? " are leased, earmarked or being closed" : " are leased or earmarked");
+                return std::nullopt;
+            }
+        }
+    }
+    const auto id = ++pool.next_earmark;
+    if (made.session) { made.session->earmark = id; made.session->closing = false; }
+    if (made.replaced) { made.replaced->earmark = id; made.replaced->closing = false; }
+    NvencEarmark result;
+    result.id = id; result.device = device; result.width = width; result.height = height;
+    result.reuse = made.session != nullptr; result.replaces = made.replaced != nullptr;
+    pool.earmarks.emplace(id, std::move(made));
+    return result;
+}
+void release_video_encoder_earmark(std::uint64_t id) noexcept {
+    if (!id) return;
+    auto& pool = VideoEncoderPool::instance();
+    {
+        std::lock_guard lock(pool.mutex);
+        const auto found = pool.earmarks.find(id);
+        if (found == pool.earmarks.end()) return;   // (leased by acquire, or released before)
+        if (found->second.session && found->second.session->earmark == id) found->second.session->earmark = 0;
+        if (found->second.replaced && found->second.replaced->earmark == id) found->second.replaced->earmark = 0;
+        pool.earmarks.erase(found);
+    }
+    pool.closed_cv.notify_all();
 }
 // ONLY MARKED HERE, NEVER CLOSED: the caller is the scheduler, and a close
 // frees the session's frames, which waits for everything queued on its card.
@@ -1638,7 +1693,7 @@ std::size_t VideoEncoderPool::close_idle(int device, const std::vector<std::pair
     std::size_t marked = 0;
     for (auto* session : pool.sessions)
         if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && !session->leased
-            && !session->closing
+            && !session->closing && !session->earmark
             && std::none_of(videos.begin(), videos.end(), [&](const auto& video) {
                    return session->max_width >= video.first && session->max_height >= video.second;
                })) {
@@ -1659,7 +1714,8 @@ void VideoEncoderPool::wake_closer_locked(int device) {
     auto* arena = fb::FbCudaAllocator::instance().arena(device);
     if (!arena || arena->failed_completion()) return;
     if (std::none_of(pool.sessions.begin(), pool.sessions.end(), [device](const Impl* session) {
-            return session->device_index == device && session->closing && !session->leased && !session->tearing_down;
+            return session->device_index == device && session->closing && !session->leased && !session->tearing_down
+                && !session->earmark;
         })) return;
     pool.closer_running[device] = true;
     try {
@@ -1679,7 +1735,7 @@ void VideoEncoderPool::run_closer(int device) noexcept {
             if (!pool.stopping)   // (shutdown closes what is left)
                 for (auto* candidate : pool.sessions)
                     if (candidate->device_index == device && candidate->closing && !candidate->leased
-                        && !candidate->tearing_down) { session = candidate; break; }
+                        && !candidate->tearing_down && !candidate->earmark) { session = candidate; break; }
             if (!session) { pool.closer_running[device] = false; break; }
             session->tearing_down = true;
         }
@@ -1797,7 +1853,19 @@ StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& 
     // No idle session holds this video: one is opened at its size, and the
     // codec's own allocations come with it (measured per million pixels on
     // this card model when a session was opened before: native_measure).
-    if (!VideoEncoderPool::has_idle(device, static_cast<int>(width), static_cast<int>(height)))
+    // Planned inside an encode hold (the execution holds an earmark here), the earmark says which: a
+    // reused session and its surfaces exist and are charged already, so nothing external is new; a
+    // session to open brings its surfaces and its codec. With no earmark (placement's estimate for a
+    // card that holds none) an idle session no other encode is promised counts as reusable.
+    std::optional<bool> earmarked_reuse;
+    if (const auto& execution = fb::ExecutionScope::current()) {
+        auto& pool = VideoEncoderPool::instance();
+        std::lock_guard lock(pool.mutex);
+        if (const auto* earmark = pool.earmark_of_locked_(device, *execution))
+            earmarked_reuse = earmark->session != nullptr;
+    }
+    if (earmarked_reuse && *earmarked_reuse) plan.external_bytes = 0;
+    else if (earmarked_reuse || !VideoEncoderPool::has_idle(device, static_cast<int>(width), static_cast<int>(height)))
         if (const auto per_mpx = native_measure(device, "nvenc_session_bytes_per_mpx"))
             plan.external_bytes = checked_resource_add(plan.external_bytes, static_cast<std::size_t>(
                 *per_mpx * (static_cast<double>(width) * static_cast<double>(height) / 1e6)));
@@ -2223,19 +2291,11 @@ VideoEncoderSession::VideoEncoderSession(const VideoEncodeParams& p, int device_
 
     auto* arena = fb::FbCudaAllocator::instance().arena(device_index);
     if (!arena) throw std::logic_error("NVENC initialization requires a managed physical arena");
-    for (;;) {
-        // A slot held only by a session being closed is waited for HERE, with
-        // no driver claim held: a claim blocks every card's graph captures,
-        // and that close can last a whole decode.
-        VideoEncoderPool::await_slot(device_index);
-        auto driver_claim = arena->driver_claim();
-        if (!driver_claim) throw std::runtime_error("NVENC initialization device is unavailable or capture is active");
-        if (auto* session = VideoEncoderPool::acquire(p, device_index)) {
-            impl_.reset(session);
-            return;
-        }
-        // (null: the slot went to a close begun in between; wait for it again)
-    }
+    // (no wait for a slot: the encode's hold earmarked its session, or the slot to open one, before this
+    // stage was claimed)
+    auto driver_claim = arena->driver_claim();
+    if (!driver_claim) throw std::runtime_error("NVENC initialization device is unavailable or capture is active");
+    impl_.reset(VideoEncoderPool::acquire(p, device_index));
 }
 
 void VideoEncoderSession::ImplDeleter::operator()(Impl* owned) const noexcept {

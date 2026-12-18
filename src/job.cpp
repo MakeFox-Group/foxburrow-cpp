@@ -851,7 +851,6 @@ public:
         for (const auto& member : members_) cohort_id += ":" + member->id();
         set_id(std::move(cohort_id));
         set_attempt_id(members_.front()->attempt_id());
-        set_service_tier(members_.front()->service_tier());
         set_model_identity(members_.front()->model_identity());
         if (!set_state(StageState::Ready)) throw std::logic_error("cannot ready text embed composite");
     }
@@ -1289,8 +1288,6 @@ GenerateJob::decompose(const StageDecomposerCtx& ctx) {
             + std::string(family_to_string(family_)));
     }
     auto stages = pipe->decompose(*this, ctx);
-    for (auto& s : stages) s->set_service_tier(service_tier());   // §U.7 stamp tier onto every stage
-    for (auto& s : stages) s->set_urgency_budget_ms(urgency_budget_ms());   // §U.7 and the SLA ceiling
     return stages;
 }
 

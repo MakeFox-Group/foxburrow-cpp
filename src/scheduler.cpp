@@ -24,6 +24,7 @@
 #include <exception>
 #include <thread>
 #include <limits>
+#include "foxburrow/job_wait_clock.hpp"
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -462,8 +463,8 @@ double weight_load_ms(const Gpu& g, const ModelRef&,
 //   UNDOING the rotation we are about to make, so the dwell is the larger of
 //   the two directions.
 //
-//   STARVATION. The dwell decays with the work's queue age, reaching zero at
-//   kLayoutStarveMs. Without it a steady stream of family-A arrivals would keep
+//   STARVATION. The dwell decays as the work's job spends its forcing budget
+//   (stage_urgency), reaching zero when the job is forced. Without it a steady stream of family-A arrivals would keep
 //   re-arming the dwell and a lone family-B job would never place -- a
 //   correctness bug wearing an optimisation's clothes.
 //
@@ -472,7 +473,6 @@ double weight_load_ms(const Gpu& g, const ModelRef&,
 // tables do not co-fit at all, so there is exactly one feasible layout, nothing
 // for the affinity term to choose between, and the dwell guards a flip that
 // cannot happen. It costs nothing there; it just does not help.
-constexpr double kLayoutStarveMs = 30000.0;   // queue age at which dwell is fully forgiven
 
 struct LayoutCommit {
     ModelFamily                           fam = ModelFamily::Unknown;
@@ -503,7 +503,7 @@ std::size_t foreign_family_bytes(const Gpu& g, ModelFamily fam) {
 // The remaining dwell this card owes its current commitment, in ms, already
 // decayed by queue age. 0 when the card is uncommitted, committed to this same
 // family, or has waited out its dwell.
-double layout_dwell_penalty_ms(int gpu_index, ModelFamily fam, double wait_ms) {
+double layout_dwell_penalty_ms(int gpu_index, ModelFamily fam, const StageUrgency& urgency) {
     std::lock_guard<std::mutex> lk(g_layout_mu);
     auto it = g_layout.find(gpu_index);
     if (it == g_layout.end()) return 0.0;
@@ -512,10 +512,10 @@ double layout_dwell_penalty_ms(int gpu_index, ModelFamily fam, double wait_ms) {
         std::chrono::steady_clock::now() - it->second.at).count();
     const double remaining = it->second.dwell_ms - elapsed;
     if (remaining <= 0.0) return 0.0;
-    const double forgive = wait_ms >= kLayoutStarveMs
-                             ? 0.0
-                             : 1.0 - (wait_ms / kLayoutStarveMs);
-    return remaining * forgive;
+    // (forgiven as the job's budget is spent; wholly when it is forced, or when it has no budget to spend)
+    const double spent = urgency.urgency.force || urgency.budget_ms <= 0.0
+                             ? 1.0 : std::min(1.0, urgency.waited_ms / urgency.budget_ms);
+    return remaining * (1.0 - spent);
 }
 
 // Record that this card is now committed to `fam`. Called only when the winning
@@ -597,39 +597,49 @@ std::string lane_tag(const Gpus& gpus, int lane_index) {
 }  // namespace
 
 namespace {
-// One plain stage's anchor: see stage_waiting_since.
-std::chrono::steady_clock::time_point own_waiting_since(const Stage& stage, const Job& job) {
-    const bool follows = !stage.inputs().empty() || !stage.after().empty() || stage.wait_restarted();
-    const auto ready = stage.ready_since();
-    return follows && ready.time_since_epoch().count() != 0 ? ready : job.timings().enqueued_at;
+StageUrgency job_urgency(const Job& job, std::chrono::steady_clock::time_point now) {
+    StageUrgency out;
+    const auto scheduling = job.scheduling_snapshot();
+    out.waited_ms = static_cast<double>(job.wait_clock().waited(now).count());
+    out.tier = scheduling.tier;
+    out.budget_ms = broker_instance().budget_ms(scheduling.tier, scheduling.urgency_budget_ms);
+    out.urgency = broker_instance().urgency(out.waited_ms, scheduling.tier, scheduling.urgency_budget_ms);
+    out.job_id = job.id();
+    out.clock = job.wait_clock_ptr();
+    return out;
 }
 }
 
-std::chrono::steady_clock::time_point stage_waiting_since(const Stage& stage, const Job& job) {
-    // Counted from the job's enqueue, an LTX decode was charged the DiT's whole
-    // run as waiting -- 57 s where it had waited 14 -- and forced at once onto
-    // the slower card (glucose, 2026-12-15 19:28).
-    // (a fused stage -- an SDXL cohort, a text-embed batch -- declares no inputs
-    // itself: it waits as its longest-waiting live member does, each by its own
-    // job, as a cohort may join several)
+StageUrgency stage_urgency(const Stage& stage, const Job& job, std::chrono::steady_clock::time_point now) {
+    // (a fused stage -- an SDXL cohort, a text-embed batch -- is no job's own: each live member counts by
+    // its own current job, as a cohort may join several)
     const auto members = stage.composite_members();
-    if (!members.empty()) {
-        std::chrono::steady_clock::time_point earliest{};
-        for (const auto& member : members) {
-            if (!member) continue;
-            const auto state = member->state();
-            if (state == StageState::Done || state == StageState::Failed || state == StageState::Cancelled) continue;
-            // (its own current job; a member whose job is gone waits for nothing)
-            const auto owner = WorkQueue::instance().get_job_for_stage(member->id());
-            if (!owner) continue;
-            const auto since = own_waiting_since(*member, *owner);
-            if (since.time_since_epoch().count() != 0
-                && (earliest.time_since_epoch().count() == 0 || since < earliest))
-                earliest = since;
+    std::optional<StageUrgency> governing;
+    double nearest = -1.0, bonus = 0.0;
+    bool force = false;
+    for (const auto& member : members) {
+        if (!member) continue;
+        const auto state = member->state();
+        if (state == StageState::Done || state == StageState::Failed || state == StageState::Cancelled) continue;
+        // (a member whose job is gone waits for nothing)
+        const auto owner = WorkQueue::instance().get_job_for_stage(member->id());
+        if (!owner) continue;
+        auto own = job_urgency(*owner, now);
+        force = force || own.urgency.force;
+        bonus = std::max(bonus, own.urgency.bonus_ms);
+        const double spent = own.budget_ms > 0.0 ? own.waited_ms / own.budget_ms
+                                                 : std::numeric_limits<double>::infinity();
+        if (!governing || spent > nearest) {
+            nearest = spent;
+            governing = std::move(own);
         }
-        if (earliest.time_since_epoch().count() != 0) return earliest;
     }
-    return own_waiting_since(stage, job);
+    if (!governing) return job_urgency(job, now);
+    governing->urgency.force = force;
+    governing->urgency.bonus_ms = bonus;
+    if (force) governing->urgency.phase = UrgencyPhase::Forcing;
+    // (waited_ms and budget_ms are the governing job's own: one job's figures, side by side, in every line)
+    return std::move(*governing);
 }
 
 // §S.3.1 toggle the predicted_free_ms busy-pricing (default off; set from [scheduler] use_predicted_free_ms).
@@ -672,8 +682,6 @@ PlacementDecision Scheduler::place(const Stage& stage,
     // stage for the whole call.
     s.keep_keys_for = [&stage](const Gpu& g) { return stage.keep_set(g); };
     s.sched_class = stage.sched_class();
-    s.tier        = stage.service_tier();
-    s.urgency_budget_ms = stage.urgency_budget_ms();
     // pinned_gpu propagates from the parent Job. The user-facing
     // ?gpu=N query param sets pinned_gpu on the GenerateJob; for
     // composite Jobs, every Stage of that Job inherits the pin so
@@ -681,10 +689,7 @@ PlacementDecision Scheduler::place(const Stage& stage,
     // Retain the admitted owner across scoring; a same-ID retry cannot lend
     // this stage its pin or SLA clock while placement is in progress.
     s.pinned_gpu = scheduling.pinned_gpu;
-    const auto waiting_since = stage_waiting_since(stage, *job);
-    if (waiting_since.time_since_epoch().count() != 0)
-        s.wait_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - waiting_since).count();
+    s.urgency = stage_urgency(stage, *job, std::chrono::steady_clock::now());
     s.plans_for = [&stage, &inputs, &plans](const Gpu& card) -> std::vector<StageResourcePlan> {
         // (an encode held on this card is placed by the plan its hold will commit)
         if (!stage.uses_model_weights())
@@ -1366,8 +1371,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // from the candidate log, and a term that silently moves placements is
         // the hardest kind to diagnose.
         const double layout_pen =
-            layout_dwell_penalty_ms(static_cast<int>(i), sch.model_ref.family,
-                                    sch.wait_ms);
+            layout_dwell_penalty_ms(static_cast<int>(i), sch.model_ref.family, sch.urgency);
 
         // OCCUPYING THE LANE ANOTHER JOB'S QUEUED STAGE WAITS FOR. On a card with
         // one lane, a stage that does not use a resident another job's queued
@@ -1443,7 +1447,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // §7.10.3 value() argMAX over the feasible candidates — THE placement decision:
     // highest value (−switch_cost + heat), ties broken by bridge-spread. The forced
     // ladder below only overrides this when the job waited into the forcing phase.
-    const foxburrow::Urgency urg = foxburrow::broker_instance().urgency(sch.wait_ms, sch.tier, sch.urgency_budget_ms);
+    const foxburrow::Urgency& urg = sch.urgency.urgency;
+    // Said once per job, the first time its budget is found spent: the evidence that a job was forced, and
+    // by how much it had waited.
+    if (urg.force && sch.urgency.clock && sch.urgency.clock->note_budget_spent())
+        spdlog::info("[urgency] job={} spent its budget: waited {:.0f} ms of {:.0f} ms (tier {}; stage {})",
+                     sch.urgency.job_id, sch.urgency.waited_ms, sch.urgency.budget_ms,
+                     sch.urgency.tier == foxburrow::ServiceTier::Free ? "free" : "premium", sch.op_tag);
     // Free-card preference (principle: never evict/reload on a busy card when a
     // card that fits WITHOUT eviction exists — which INCLUDES a card already
     // holding this stage's encoders, fits_free via the payload credit, so this is
@@ -1512,10 +1522,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         for (std::size_t k = 0; k < fcands.size(); ++k) {
             if (fcands[k].gpu_id == fdec.target.gpu_id) {
                 if (fdec.target.gpu_id != best.gpu_index && !sch.quiet)
-                    spdlog::info("[force] {} urgent (waited {:.0f}ms) → forced onto "
+                    spdlog::info("[force] {} job={} waited={:.0f}ms of budget={:.0f}ms → forced onto "
                                  "{} (was {}) — ext={:.0f}ms self={:.0f}ms "
                                  "resident={:.0f}ms run={:.0f}ms",
-                                 sch.op_tag, sch.wait_ms,
+                                 sch.op_tag, sch.urgency.job_id, sch.urgency.waited_ms, sch.urgency.budget_ms,
                                  lane_tag(gpus, fdec.target.gpu_id),
                                  lane_tag(gpus, best.gpu_index),
                                  fcands[k].externality, fcands[k].spill_self_ms,
@@ -1598,10 +1608,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // 2048x2048 hires denoise, five minutes a time).
         //
         // The budget is counted from this stage's first such refusal. (The
-        // stage's own urgency counts from when its JOB was queued: a hires
-        // denoise is often forcing the moment it is ready, and would have been
-        // refused for good by the first pass that found the card still holding
-        // a free not yet fenced off.) The premium budget for every tier
+        // stage's own urgency is its JOB's total wait: a hires denoise is often
+        // forced the moment it is ready, and would have been refused for good
+        // by the first pass that found the card still holding a free not yet
+        // fenced off.) The premium budget for every tier
         // ([scheduler] urgency_premium_budget_ms): it is there to outlast what
         // a card at rest lets go by itself, which is seconds, not to rank the
         // job.
@@ -1625,7 +1635,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         if (only_at_rest) {
             const double refused_ms = at_rest_refused_ms(sch.stage_id);
             if (!every_lane_offered
-                || !foxburrow::broker_instance().urgency(refused_ms, foxburrow::ServiceTier::Premium).force)
+                || refused_ms < foxburrow::broker_instance().budget_ms(foxburrow::ServiceTier::Premium))
                 return RejectReason{account, /*transient=*/true, /*at_rest_only=*/true};
             return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(at_rest_lane).card().cuda_index())
                                 + (offline_candidate

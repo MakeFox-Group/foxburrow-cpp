@@ -11,6 +11,7 @@
 #include "foxburrow/model.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/stage.hpp"
+#include "foxburrow/urgency.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -27,6 +28,23 @@ namespace foxburrow {
 // Lightweight non-owning view used by the scoring core. Built by
 // place(Job&) and place(Stage&); their construction is the only
 // difference between the two paths.
+// A stage's urgency (design 1.2): its job's total waiting time (JobWaitClock: the bot's already-waited
+// plus every instant here at which a stage of the job was Ready and none was Assigned or Running) against
+// the job's forcing budget. Per JOB, never per stage, and it never runs backward: a job forced once is
+// forced at every later stage from the moment that stage is Ready.
+struct StageUrgency {
+    Urgency urgency;                       // force, bonus_ms, phase: from the broker
+    double waited_ms = 0.0;                // the governing job's waited time
+    double budget_ms = 0.0;                // its budget in effect (the bot's, else this daemon's for its tier)
+    ServiceTier tier = ServiceTier::Premium;
+    std::string job_id;                    // the job whose clock governs (a composite's: the member nearest its budget)
+    std::shared_ptr<JobWaitClock> clock;   // that job's clock (the once-per-job "[urgency]" line)
+};
+// A plain stage: its job's. A fused stage (an SDXL cohort, a text-embed batch): each live member by its
+// own current job; forced if any member is, bonus and waited their maximum, the governing job the one
+// nearest (or furthest past) its budget.
+StageUrgency stage_urgency(const Stage& stage, const Job& job, std::chrono::steady_clock::time_point now);
+
 struct Schedulable {
     // Temporarily excluded lanes, including rejected physical-card claims.
     std::set<int>   blocked_gpus{};
@@ -53,8 +71,6 @@ struct Schedulable {
     OpTag           op_tag;
     ModelRef        model_ref;
     SchedulingClass sched_class = SchedulingClass::Generate;
-    ServiceTier     tier = ServiceTier::Premium;   // §U.7 premium/free → urgency coupled-quad
-    std::optional<double> urgency_budget_ms{};   // §U.7 bot-supplied SLA ceiling (nullopt -> INI)
     std::function<std::vector<StageResourcePlan>(const Gpu&)> plans_for{};
     std::shared_ptr<const ComponentDemandSnapshot> component_demand;
     std::string stage_id;
@@ -62,11 +78,10 @@ struct Schedulable {
     const Stage* stage = nullptr;
     // Component keys for model restrictions and exact resident-content scoring.
     std::function<std::vector<ContentKey>(const Gpu&)> keep_keys_for{};
-    // How long this work has waited since submit (ms). Drives two-phase urgency:
-    // once it crosses the forcing threshold the placement MUST NOT reject if any
-    // GPU is feasible (§ forcing constraint), and picks the argmin-externality
-    // feasible card via the forced ladder.
-    double          wait_ms = 0.0;
+    // The urgency of this work: its job's total waiting time against its job's budget (stage_urgency).
+    // Once the budget is spent the placement MUST NOT reject if any GPU is feasible (§ forcing
+    // constraint), and picks the argmin-externality feasible card via the forced ladder.
+    StageUrgency    urgency;
     // Output pixels of this work's resolution (width*height at the stage's
     // working res; for hires the upscaled res). Drives the per-card fit gate
     // so a generate is never forced onto a GPU too small to hold it. 0 = not a
@@ -208,11 +223,6 @@ public:
     PlacementDecision score_and_pick(const Schedulable& s) const;
 };
 
-// When `stage` began to wait, the clock of its urgency (owner, 2026-12-16: "it
-// shouldn't count UNTIL it actually GETS TO that stage"): a stage that follows
-// others, from when it became ready; a job's first stages, from the job's
-// enqueue (the user's wait, a retry's too). Epoch: unknown.
-std::chrono::steady_clock::time_point stage_waiting_since(const Stage& stage, const Job& job);
 
 // §S.3.1 toggle predicted_free_ms busy-pricing (default off). Set at startup from
 // [scheduler] use_predicted_free_ms; its benefit is measured on the 8-10 GPU fleet.

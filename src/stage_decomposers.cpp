@@ -982,7 +982,6 @@ public:
         for (const auto& member : members_) cohort_id += ":" + member->id();
         set_id(std::move(cohort_id));
         set_attempt_id(members_.front()->attempt_id());
-        set_service_tier(members_.front()->service_tier());
         set_model_identity(members_.front()->model_identity());
         requests_.reserve(members_.size());
         contexts_.reserve(members_.size());

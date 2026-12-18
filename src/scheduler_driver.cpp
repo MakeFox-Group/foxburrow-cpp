@@ -2442,20 +2442,33 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // second that hand a user their video, and a lane its card keeps for it
     // (Gpu::try_claim_stage) until it is claimed -- claimed first, the moment
     // its card has the room.
+    // (each item's key is worked out once for the pass, at one `now`, not at every comparison)
+    using PendingRank = std::tuple<bool, bool, bool, double>;
+    std::unordered_map<const Stage*, PendingRank> pending_rank;
+    pending_rank.reserve(pending.size());
+    for (const auto& item : pending) {
+        const auto job = wq.get_job_for_stage(item.stage->id());
+        if (!job) { pending_rank.emplace(item.stage.get(), PendingRank{false, false, false, 0.0}); continue; }
+        // (held at the mark or not: one whose hold could not be taken then takes it at its claim)
+        const bool encode = !item.stage->uses_model_weights();
+        const auto urgency = stage_urgency(*item.stage, *job, now);
+        pending_rank.emplace(item.stage.get(), PendingRank{encode, job->priority(), urgency.urgency.force,
+                                                           urgency.urgency.bonus_ms + urgency.waited_ms});
+    }
     std::stable_sort(pending.begin(), pending.end(), [&](const auto& a, const auto& b) {
-        auto rank = [&](const auto& item) {
-            const auto job = wq.get_job_for_stage(item.stage->id());
-            if (!job) return std::tuple{false, false, false, 0.0};
-            // (held at the mark or not: one whose hold could not be taken then takes it at its claim)
-            const bool encode = !item.stage->uses_model_weights();
-            auto anchor = stage_waiting_since(*item.stage, *job);
-            if (anchor.time_since_epoch().count() == 0) anchor = item.enqueued_at;
-            const auto wait = std::chrono::duration<double, std::milli>(now - anchor).count();
-            const auto urgency = broker_instance().urgency(wait, job->service_tier(), job->urgency_budget_ms());
-            return std::tuple{encode, job->priority(), urgency.force, urgency.bonus_ms + wait};
-        };
-        return rank(a) > rank(b);
+        return pending_rank.at(a.stage.get()) > pending_rank.at(b.stage.get());
     });
+    // A stage that keeps losing says why, once per 20 s in the pool, with its job's wait against its budget.
+    const auto log_starving = [&](const auto& item, const Stage& stage, const std::string& what) {
+        const auto pooled = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - item.enqueued_at).count();
+        if (pooled < 20 || pooled / 20 == stale_logged_[stage.id()]) return;
+        stale_logged_[stage.id()] = pooled / 20;
+        const auto job = wq.get_job_for_stage(stage.id());
+        const auto urgency = job ? stage_urgency(stage, *job, std::chrono::steady_clock::now()) : StageUrgency{};
+        spdlog::warn("[starving] {} ({}) in the pool {} s; job {} waited {:.0f} ms of budget {:.0f} ms; {}",
+                     stage.id(), stage.op_tag(), pooled, urgency.job_id, urgency.waited_ms, urgency.budget_ms, what);
+    };
     // A priority stage whose plans are still being built is waited for: no
     // other stage is placed this pass on a lane it may run on, so none takes
     // the lane it is about to need (the last replay wakes the next pass).
@@ -2963,15 +2976,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // A stage that keeps losing placement says why, once per
                 // 20 s of waiting: the stale-pool warning above names the
                 // job but not the reason, which is what a starvation needs.
-                if (reason.transient) {
-                    const auto waited = std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::steady_clock::now() - item.enqueued_at).count();
-                    if (waited >= 20 && waited / 20 != stale_logged_[original_stage->id()]) {
-                        stale_logged_[original_stage->id()] = waited / 20;
-                        spdlog::warn("[starving] {} ({}) waited {} s; placement: {}",
-                                     original_stage->id(), original_stage->op_tag(), waited, reason.text);
-                    }
-                }
+                if (reason.transient) log_starving(item, *original_stage, "placement: " + reason.text);
                 break;
             }
             const int lane = placement->gpu_index;
@@ -3078,15 +3083,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                                                Gpus::instance().lane(lane).split_slot(), reason);
             }
             if (!claimed) {
-                {
-                    const auto waited = std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::steady_clock::now() - item.enqueued_at).count();
-                    if (waited >= 20 && waited / 20 != stale_logged_[original_stage->id()]) {
-                        stale_logged_[original_stage->id()] = waited / 20;
-                        spdlog::warn("[starving] {} ({}) waited {} s; claim on {} refused: {}",
-                                     original_stage->id(), original_stage->op_tag(), waited, card.device().str(), reason);
-                    }
-                }
+                log_starving(item, *original_stage, "claim on " + card.device().str() + " refused: " + reason);
                 // Admission and exact memory commitments are physical-card
                 // decisions. Retrying sibling lanes repeats the same refusal
                 // and can starve a different card behind several useless

@@ -5716,10 +5716,6 @@ std::vector<std::shared_ptr<Stage>> TrainJob::decompose(const StageDecomposerCtx
     }
     finals.insert(finals.end(), ready.begin(), ready.end());
     push_host(std::make_shared<TrainExportStage>(ctx.job_id, scheduling, ref(denoiser), finals));
-    for (auto& stage : stages) {
-        stage->set_service_tier(service_tier());
-        stage->set_urgency_budget_ms(urgency_budget_ms());
-    }
     return stages;
 }
 

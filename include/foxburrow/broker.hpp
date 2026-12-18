@@ -79,6 +79,12 @@ public:
     // §U code_design UrgencyModel: per-tier coupled-quad two-phase urgency from the job's
     // wait. tier defaults to Premium until the bot threads it on the claim frame (in-memory,
     // no DB). Behaviour matches the old compat path (premium forces at the 30s start budget).
+    // The forcing budget in effect for a job of `tier`: the bot's own figure when it sent one, else this
+    // daemon's budget for the tier. The one selection urgency() makes, for every reader of the figure.
+    double budget_ms(ServiceTier tier, std::optional<double> budget_override_ms = std::nullopt) const {
+        if (budget_override_ms && *budget_override_ms > 0.0) return *budget_override_ms;
+        return (tier == ServiceTier::Free ? cfg_.urgency_free : cfg_.urgency_premium).budget;
+    }
     Urgency urgency(double wait_ms, ServiceTier tier = ServiceTier::Premium,
                     std::optional<double> budget_override_ms = std::nullopt) const {
         // A per-job budget (bot-supplied urgency_budget_ms) overrides this daemon's INI budget for

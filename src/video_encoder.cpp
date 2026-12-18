@@ -29,6 +29,7 @@
 #include "foxburrow/fp8_quant.hpp"
 #include "foxburrow/size_class.hpp"
 #include <climits>
+#include <cmath>
 
 #include <cassert>
 #include <cuda_runtime.h>
@@ -87,8 +88,12 @@ int rgb_to_nv12_launch(const void* src,
                        void* nv12,
                        std::size_t pitch,
                        cudaStream_t stream);
+int rgb_moments_launch(const void* src, int dtype, std::size_t count, double* state, cudaStream_t stream);
 
 namespace {
+// The least standard deviation (samples in [0,1]) a clip may have and be encoded: below it the clip is one flat
+// colour (exactly constant is 0; the bound also takes a constant under rounding noise).
+constexpr double kLeastClipDeviation = 0.002;
 
 // ---------------------------------------------------------------------------
 // CUDA driver API, resolved at runtime
@@ -1070,6 +1075,9 @@ struct VideoEncoderSession::Impl : fb::VmmSpace::DeferredRelease {
     std::size_t pending_count = 0;
     int next_buffer = 0;
     std::int64_t frame_index = 0;
+    // The clip's moments so far, every sample as the encoder shows it (normalised, clamped to [0,1]): what
+    // finish() judges a clip of one flat colour by.
+    double clip_sum = 0.0, clip_squares = 0.0, clip_samples = 0.0;
     bool initialized = false;
     bool eos_sent = false;
     bool eos_attempted = false;
@@ -1401,6 +1409,7 @@ void VideoEncoderSession::Impl::begin_job(const VideoEncodeParams& params) {
                  + std::to_string(p.fps_den) + " fps");
     eos_sent = false; eos_attempted = false; finished = false;
     frame_index = 0; next_buffer = 0; pending_head = 0;
+    clip_sum = 0.0; clip_squares = 0.0; clip_samples = 0.0;
     audio_pcm.clear(); audio_rate = 0; audio_channels = 0;
     muxer = std::make_unique<Muxer>(w, h);
 }
@@ -2126,6 +2135,22 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
         TORCH_CHECK(transfer_prepared_scalar<int>(first_bad) == INT_MAX,
                     "video encoder input contains non-finite pixels");
     }
+    // The clip's moments, for finish()'s refusal of a clip of one flat colour (owner incident 2026-08-11: an
+    // all-green clip was delivered). One kernel over the chunk where it lies, on the stream that made it, as
+    // the non-finite check above; no copy of the chunk is made. Chunks of different representations add on
+    // one scale, so a constant clip sent as uint8 and as float is still seen constant.
+    {
+        auto moments = torch::zeros({2}, src.options().dtype(torch::kFloat64));
+        const auto samples = static_cast<std::size_t>(src.numel());
+        const int launched = rgb_moments_launch(src.const_data_ptr(), dtype, samples, moments.data_ptr<double>(),
+                                                at::cuda::getCurrentCUDAStream(device_index).stream());
+        if (launched != 0)
+            throw std::runtime_error("video_encoder: rgb_moments launch failed: " +
+                std::string(cudaGetErrorString(static_cast<cudaError_t>(launched))));
+        clip_sum += transfer_prepared_scalar<double>(moments.select(0, 0));
+        clip_squares += transfer_prepared_scalar<double>(moments.select(0, 1));
+        clip_samples += static_cast<double>(samples);
+    }
 
     const std::size_t elem_size = src.element_size();
     const std::size_t frame_elems = static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3u;
@@ -2243,6 +2268,23 @@ std::vector<std::uint8_t> VideoEncoderSession::Impl::finish() {
     if (finished) throw std::runtime_error("video_encoder: finish() called twice on the same session");
     if (!owned || !owned->encoder || !muxer) throw std::runtime_error("video_encoder: finish() on a torn-down session");
     if (frame_index == 0) throw std::runtime_error("video_encoder: finish() with no frames submitted");
+
+    // A clip of one flat colour is never a render (a degenerate latent, or the conversion of garbage): the
+    // encode fails, so the job runs again and nothing broken is delivered. Judged once, over the whole clip.
+    {
+        const double mean = clip_samples > 0.0 ? clip_sum / clip_samples : 0.0;
+        const double deviation =
+            clip_samples > 0.0 ? std::sqrt(std::max(0.0, clip_squares / clip_samples - mean * mean)) : 0.0;
+        spdlog::info("[video-stats] clip samples={} mean={:.4f} std={:.4f} normalized",
+                     static_cast<long long>(clip_samples), mean, deviation);
+        if (!(deviation >= kLeastClipDeviation)) {
+            spdlog::error("[tripwire] DEGENERATE VIDEO OUTPUT on cuda:{}: mean={:.4f} std={:.6f}, a constant clip; "
+                          "failing the encode so the job runs again and it is not delivered",
+                          device_index, mean, deviation);
+            throw std::runtime_error("degenerate video output (constant frames): failing the stage so the job "
+                                     "runs again and a broken clip is not delivered");
+        }
+    }
 
     std::vector<std::uint8_t> mp4;
     {

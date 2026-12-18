@@ -335,6 +335,20 @@ Work is engine-first within a tier so one build and one test round cover as much
 - 1.2 The force budget counted per job, waiting time only (list D.33b).
 - 1.3 A withdrawn job's failure charges the card nothing and runs no failure ladder (list H).
 
+- 1.4 WRITTEN 12-18 (found 12-18 by the revived `video_encoder_check`; NOT built): **a clip of one flat
+  colour is encoded and delivered.** The refusal was added after the owner's incident of 2026-08-11 (an
+  all-green clip delivered; commit 6573201d, "output tripwire WITH TEETH") and REMOVED by the refactor
+  66ccecc9 (2026-09-14), which kept only a non-finite check; docs/VRAM_REDESIGN.md:987 still says constant
+  clips "were correctly rejected", and the check tool still tests it, but the tool had not linked since
+  12-07, so nothing said so. Restored, in the form today's rules ask (the old one copied each chunk to fp32
+  inside the stage: an allocation of the chunk's size no plan names): `rgb_moments_launch` (rgb_to_nv12.cu)
+  sums each chunk's samples and squares where the chunk lies, normalised and clamped as the conversion reads
+  them, into two doubles; `submit` adds them to the session's clip totals; `finish` refuses a clip whose
+  standard deviation is under 0.002 (the old bound; exact constants are 0) with the old error text, so the
+  stage fails and the job runs again. Reset where a pooled session is set up for its next clip. Test: the
+  check tool's "constant clip disguised by mixed representations" case, and one ordinary video on glucose
+  (its `[video-stats]` line back in the log). Owed: audit, build, test.
+
 ### Tier 2: high (plan system correctness and cost)
 - 2.1 Every "accepted" audit finding checked against today's code and fixed where still valid (list C.23,
   and the plan audits' unanswered LOW/NIT items of list G: audits 11, 12, 40, 60 F3, 83 F2, 92, B17, the

@@ -537,6 +537,22 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   adds a class inside one variant ("R3: a loop count class"); what guard 40 at foxburrowd+0x150f7af compares.
   Since the discard the key is served by exact traces (196-473 ms each, 6 in 7 minutes). The job ran. Fix owed
   with the next build; the 06:50 window is void for h3_dit_sample as for rrdb.
+  - **CAUSE (read 12-18; the full reading with file:line, the live store's guards and the research is in the
+    to-do plan, "DESIGN 2.2d (E20)").** No size was pinned: the limit's message guessed wrong. Every split was a
+    real one, by values of the request, and they multiply. (1) The pass counts of the row and head chunk loops
+    (`h3_qkv_owned`, `h3_out_owned`, `h3_rows`, `h3_head`: ceil(rows / 8192); `sage3_heads_owned`: 56 heads over
+    a chunk that follows the sequence length) lie at 1 to 6, inside the counts the compiler made exact (a
+    middle was served from head + tail + 2 passes up, and four of the loops made their output in pass 0, a
+    head pass). (2) Alignment pads that allocated only when the rows were not a multiple: the int8 GEMM's 32
+    rows (guard 40, `int8_convrot.cu`), the FP4 path's 128 tokens, Sage3's key-mean rescale. (3) fb::matmul's
+    size-1 broadcast test on a head chunk of one head. Up to 768 combinations for the one key.
+  - **FIX WRITTEN 12-18 (engine 70342bd0 sources, 86ec7e02 compiler, 440ad838 tests; not yet built).**
+    Sources: a pad that only aligns never decides (the int8 rows are padded where they are quantised, the
+    NVFP4 block scales are made at whole tiles, the FP4 zeroing and the key-mean rescale are unconditional,
+    `pad128` is one allocation); Sage3's head loops multiply by one bmm with no size-1 test; every chunk
+    loop's output is made before its loop (H3 rows, qkv, out, head; LTX feed-forward tokens; LTX VAE tiles);
+    the H3 head always runs in slices. Compiler: see §5.2a's amendment below. Limit: 8 stays, and its message
+    lists what each variant was made for. Awaiting the audit, the build and tests T1-T6 of the to-do plan.
 - **P3 READING 12-18 09:21 local (build 1ef234eb, 06:50-09:19, prod-shaped traffic on glucose):** settle
   checks 3,677, differences 0, refusals 0, errors 0. Traces 6,774; evaluations 13,812; keys 1,514; variants
   2,074. Discards: rrdb 2 (the 08:21 event on both cards; root cause and fix in the to-do plan, 2.2c) and
@@ -3921,7 +3937,10 @@ exactly its bytes at the trace's numbers. An unexplained allocation means no tem
     - for each floor, ceiling or modulo sub-expression `e / d` or `e mod d` in the formulas the job evaluates,
       whether `e mod d` is 0 (the one fact that separates a floor from a ceiling: Q-C's SDXL 27 MiB lesson);
     - for each loop count and tile count, its class: 1, 2, 3 or 4-or-more (first, middle, before-last and
-      last bodies coincide differently at 1, 2 and 3: Q-H, and H3's temporal chunks);
+      last bodies coincide differently at 1, 2 and 3: Q-H, and H3's temporal chunks); with a middle, four or
+      more passes of which none is a middle pass, and of which one is, are each a class of their own (E20:
+      classes 9 and 10 of `count_class`; a loop the job does not reach, inside a middle the job has no pass
+      of, is class 0);
     - for each symbol, whether its value lies inside the range of values already verified (a value below the
       smallest or above the largest verified one is an entry: the template is not trusted to extrapolate).
     The entries are bounded by the template's own expressions (one per condition, division node and count),
@@ -4005,6 +4024,22 @@ The research is plain that a template per code path is the weak form (§2). A te
 
 - **Loops: `fb::plan_repeat(count, body)`**, for a loop whose iterations are identical in shape. The sampling
   loop of every family is one (its count the step count), and so is H3's 8,192-row chunking (§1).
+  - **AMENDED 12-18 (E20): a middle serves every count that has the loop's head and tail.** A middle is still
+    MADE only from a trace with two or more middle passes. Made, it serves counts down to head + tail (it was
+    head + tail + 2), because a loop that runs 1 to 6 passes otherwise makes a variant per count. What a lesser
+    count would get wrong is asked for where it is found: `bound_free` raises the floor for every reference a
+    lesser count could not resolve as traced (a tail pass freeing a middle pass's allocation; a middle pass
+    freeing a head pass's or an outside allocation, which needs that middle pass to exist); a guard taken
+    inside a middle pass is asked only of a job whose count has the pass (`event_scope`: this generalises
+    E14's dropped folded preconditions), and a loop nested in a middle body is not asked for its count on a
+    job with no middle pass. Loop counts are checked before guards, so a count outside the bodies is said as
+    that. R3 holds the line: each new count class is traced in full and compared (R4) before the template
+    answers there. **A loop's output is made before the loop, never by its first pass** (a first pass that
+    allocates what no other does is a head pass, and one more exact count).
+  - **Branch arms are NOT built (decided 12-18, E20).** Whole-trace variants stand in, as before. The splits
+    that arms would have composed were alignment pads, and a pad that only aligns is written so that it
+    never decides (the rule above). Arms stay the recorded mechanism for a future real branch that cannot
+    be written branch-free; a loop count is not an arm, so arms would not have removed E20's loop splits.
   - The body is traced once and stored once, with `count` as a formula. Two kinds are accepted, both
     measured in the traces (Open questions, Q-D): a **balanced** body (live bytes equal before and after a
     pass) and a **growing** body (every pass leaves the same allocations live: a tile's result, a saved
@@ -4162,7 +4197,10 @@ the guards, and the one copy of the live/peak/graph-pool simulation.
 - **Template tier:** key → one template. Each of its regions holds at most 8 stored variants (§5.2a) (PyTorch's own limit for
   specialised versions of one function, §2). A region that would need a 9th logs an error naming it, and that
   key is served by the exact tier. With loops and branches held inside the template this limit is an alarm
-  for a size that got pinned to one value, not a working budget.
+  for a size that got pinned to one value, not a working budget. (12-18, E20: the discard at the limit lists
+  what every variant was made for, `VariantState::created_by`, the refusals of the trace that made it. A
+  frozen size shows as one guard site again and again; a real split shows its loop or its site. The message
+  no longer guesses.)
 - **Exact tier:** key + bindings → the plans of a full concrete trace (today's behaviour, with correct keys).
   It serves training, any key whose template failed S5-S8, and any key past the variant limit.
 - **Memo:** key + bindings → evaluated plans (4,096 entries), so a repeated shape skips even the evaluation.

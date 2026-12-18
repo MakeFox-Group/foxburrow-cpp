@@ -694,6 +694,17 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 - 9.1: DESIGNED 12-18, rolled in below ("DESIGN 9.1: the unified loader (one Model<> materialise, LoadSpec and LoadRecipe, the six caches removed)").
 - 9.2: DESIGNED 12-18, rolled in below ("DESIGN 9.2 (and 6.5b): typed values in place of strings (ErrorReason, one classify_failure, shared enums, StageOp table)").
 - 2.2d (E20, the H3 ninth variant): DESIGNED 12-18, rolled in below ("DESIGN 2.2d (E20): the H3 ninth variant (pads made branch-free, loop outputs allocated before the loop, count classes)").
+  - 2.2d WRITTEN 12-18 (engine 70342bd0, 86ec7e02, 440ad838; design file amended: E20's CAUSE and FIX,
+    §4 R3's classes, §5.2a's loops and the arms decision, §5.6's message). Steps 1-9 of the design done, with
+    these differences, each recorded in the code: `bound_free` also raises a loop's floor for a free a middle
+    pass makes of what is not a middle pass's (found while proving the lowered floor: without it a job with
+    no middle pass would leave such an allocation live); a loop nested in a middle body carries
+    `runs_when` and is not asked for its count on a job with no middle pass; the NVFP4 quantiser makes its
+    block scales at whole tiles itself (`ScaleTiles`), so there is one swizzle and no padded copy;
+    `pad128` is one allocation (a 0-row `at::pad` of a strided input would have copied twice);
+    plan_rules_check's step-loop test now runs from each loop's floor (it started at 8 steps), and a new
+    chunk-loop test covers T1 and T2. OWED before the build: the audit's findings (launched), T3's
+    bit-equality check in a tool, the T4/T5 job files.
 - Bot commit 3d4cb149 AUDITED 12-18: no LoRA is ever stripped, the loop ends on every input; one MEDIUM
   (`(emb: 1.2)` leaves `(1.2)`), six LOW (`(- emb)` -> `()`; `(emb,)` -> `()`; `emb :3` eats the `:3`
   emoticon; debris from `emb:style`, `emb : b`, `(emb -)`; the menu lists aliases separately where

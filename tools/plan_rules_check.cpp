@@ -1238,8 +1238,6 @@ void check_store_form() {
     }
 }
 
-// fb::matmul's Meta decomposition against LibTorch's matmul: at random bindings of every matmul case, the
-// output's sizes, strides and offset on Meta (the decomposition) equal LibTorch's on CPU tensors.
 // 5. Chunk loops (E20): an fb::plan_chunks loop runs few passes (H3's run 1 to 6), so a template made at one
 // count must serve the others, or every count is a variant. A middle is made from two traced middle passes; made,
 // it serves every count that has the loop's head and tail. Three loops, each compiled at the fewest passes that
@@ -1253,13 +1251,17 @@ void check_store_form() {
 //   the fewest at which the middle frees the head's and the tail the middle's as the bodies say. Two passes
 //   are refused, though they have the head and the tail: the tail would free a middle pass's allocation the
 //   job does not have.
+// - "nested": each pass runs a loop of its own over its rows. The loop inside the middle body is not reached by
+//   a job with no middle pass: its count is not asked, and its class is "not reached".
+// - "kept": every pass leaves its piece allocated until after the loop (a growing body); the frees after the
+//   loop name the middle's passes as a range, which is empty at a count with no middle pass.
 // And a guard taken inside a middle pass (the slice's narrow) is not asked of a job with no middle pass.
 void check_chunk_loops() {
     using plan::Dim;
     struct Traced { std::shared_ptr<plan::PlanVariant> variant; std::vector<foxburrow::StageResourcePlan> plans;
                     std::size_t nonzero = 0; };
     constexpr std::int64_t kChunk = 8;
-    enum class Made { Premade, FirstPass, FreedAPassBack };
+    enum class Made { Premade, FirstPass, FreedAPassBack, Nested, Kept };
     const auto trace_at = [](const std::string& name, Made shape, std::int64_t rows_value) {
         Traced out;
         plan::PlanTrace trace("chunks:" + name, 64, false);
@@ -1270,14 +1272,24 @@ void check_chunk_loops() {
             foxburrow::MetaAllocationTraceScope scope(64, true);
             const auto x = fb::empty({rows, 16}, kF);
             at::Tensor result, held;
+            std::vector<at::Tensor> kept;
             if (shape != Made::FirstPass) result = fb::empty({rows, 16}, kF);
             fb::plan_chunks("chunks", rows, Dim(kChunk), [&](const Dim& at, const Dim& count) {
                 auto part = fb::narrow(x, 0, at, count) * 2.0;
                 if (!result.defined()) result = fb::empty({rows, 16}, kF);
+                if (shape == Made::Nested) {
+                    fb::plan_chunks("inner", count, Dim(kChunk / 2), [&](const Dim& inner_at, const Dim& inner_count) {
+                        const auto piece = fb::narrow(part, 0, inner_at, inner_count) * 3.0;
+                        fb::narrow(result, 0, at + inner_at, inner_count).copy_(piece);
+                    });
+                    return;
+                }
                 fb::narrow(result, 0, at, count).copy_(part);
                 if (shape == Made::FreedAPassBack) held = std::move(part);   // (frees the pass before's)
+                else if (shape == Made::Kept) kept.push_back(std::move(part));
             });
             auto last = result * 2.0;
+            kept.clear();
             held = at::Tensor{};
             fb::finish_trace(drafts.front(), scope, {last});
         }
@@ -1291,7 +1303,8 @@ void check_chunk_loops() {
     // (`least_traced`: the fewest passes a trace of it has two middle passes at; `least_served`: its floor)
     struct Case { std::string name; Made shape; std::int64_t least_traced; std::int64_t least_served; };
     for (const auto& c : {Case{"premade", Made::Premade, 3, 1}, Case{"first pass", Made::FirstPass, 4, 2},
-                          Case{"freed a pass back", Made::FreedAPassBack, 4, 3}}) {
+                          Case{"freed a pass back", Made::FreedAPassBack, 4, 3}, Case{"nested", Made::Nested, 3, 1},
+                          Case{"kept", Made::Kept, 3, 1}}) {
         for (const std::int64_t traced_passes : {c.least_traced, std::int64_t{6}}) {
             try {
                 const auto compiled = trace_at(c.name, c.shape, traced_passes * kChunk - 3);
@@ -1324,6 +1337,11 @@ void check_chunk_loops() {
                         }
                         if (passes < c.least_served)
                             fail("chunk loops: " + what + " answered below the loop's floor");
+                        // (a loop inside the middle body, on a job with no middle pass: not reached)
+                        if (c.shape == Made::Nested && passes == 1 &&
+                            std::count(result.signature.count_class.begin(), result.signature.count_class.end(),
+                                       plan::kClassNotReached) == 0)
+                            fail("chunk loops: " + what + ": the middle's inner loop has a class, though the job never reaches it");
                         const auto fresh = trace_at(c.name, c.shape, rows);
                         const auto differs =
                             plan::compare_plans(result.plans, fresh.plans, result.nonzero_allocations, fresh.nonzero,
@@ -1471,6 +1489,8 @@ void check_layout_facts() {
     }
 }
 
+// fb::matmul's Meta decomposition against LibTorch's matmul: at random bindings of every matmul case, the
+// output's sizes, strides and offset on Meta (the decomposition) equal LibTorch's on CPU tensors.
 void check_matmul_reference(int trials) {
     int compared = 0;
     for (const auto& k : cases()) {

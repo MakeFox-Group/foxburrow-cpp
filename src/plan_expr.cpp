@@ -348,6 +348,37 @@ void ExprPool::evaluate(std::span<const std::int64_t> symbol_values, std::vector
     }
 }
 
+void ExprPool::evaluate(std::span<const std::int64_t> symbol_values, std::vector<std::int64_t>& values,
+                        std::span<const ExprId> nodes, std::vector<FailedNode>& failed) const {
+    if (values.size() != nodes_.size()) throw std::logic_error("plan evaluation: values not sized");
+    if (symbol_values.size() != symbols_.size()) throw std::invalid_argument("plan evaluation: symbol count mismatch");
+    for (const auto i : nodes) {
+        const auto& n = nodes_[i];   // (a closure's ids: within the pool)
+        if (n.has_atom) continue;
+        try {
+            values[i] = eval_node(n, args_.data() + n.first, values, symbol_values, {});
+        } catch (const std::domain_error& e) {
+            values[i] = 0;
+            failed.push_back({i, e.what()});
+        } catch (const std::overflow_error& e) {
+            values[i] = 0;
+            failed.push_back({i, e.what()});
+        }
+    }
+}
+
+std::vector<std::uint8_t> ExprPool::depends_on_failed(const std::vector<FailedNode>& failed) const {
+    std::vector<std::uint8_t> tainted(nodes_.size(), 0);
+    for (const auto& f : failed) tainted.at(f.node) = 1;
+    // (a node's operands are made before it: ascending ids reach every reader after what it reads)
+    for (ExprId id = 1; id < nodes_.size(); ++id) {
+        if (tainted[id]) continue;
+        for (const auto operand : operands(id))
+            if (tainted[operand]) { tainted[id] = 1; break; }
+    }
+    return tainted;
+}
+
 void ExprPool::evaluate_atoms(std::span<const std::int64_t> atom_values, std::vector<std::int64_t>& values,
                               std::span<const ExprId> nodes) const {
     if (atom_values.size() != atoms_.size()) throw std::invalid_argument("plan evaluation: atom count mismatch");

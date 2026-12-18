@@ -375,14 +375,12 @@ torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z,
             const auto x0 = plan::min(plan::max(Dim(0), x - halo), width - width_window);
             const auto tile = fb::narrow(fb::narrow(z, 3, y0, height_window), 4, x0, width_window).contiguous();
             const auto decoded = decode(tile, tail_frames);
-            if (decoded.scalar_type() != result.scalar_type() || decoded.size(0) != result.size(0)
-                || decoded.size(1) != result.size(1) || decoded.size(2) != result.size(2))
-                throw std::logic_error("ltx-vae: a window decoded to " + std::to_string(decoded.size(0)) + "x"
-                                       + std::to_string(decoded.size(1)) + "x" + std::to_string(decoded.size(2))
-                                       + " " + c10::toString(decoded.scalar_type()) + ", the result was made as "
-                                       + std::to_string(result.size(0)) + "x" + std::to_string(result.size(1))
-                                       + "x" + std::to_string(result.size(2)) + " "
-                                       + c10::toString(result.scalar_type()));
+            // (the sizes compared as formulas: equal ones are proven, anything else is a guard of the template)
+            if (decoded.scalar_type() != result.scalar_type() || fb::dim(decoded, 0) != fb::dim(result, 0)
+                || fb::dim(decoded, 1) != fb::dim(result, 1) || fb::dim(decoded, 2) != fb::dim(result, 2))
+                throw std::logic_error("ltx-vae: a window decoded to " + fb::sizes_text(decoded) + " "
+                                       + c10::toString(decoded.scalar_type()) + ", the result was made as "
+                                       + fb::sizes_text(result) + " " + c10::toString(result.scalar_type()));
             fb::narrow(fb::narrow(result, 3, y * kSpatialScale, core_h * kSpatialScale),
                        4, x * kSpatialScale, core_w * kSpatialScale)
                 .copy_(fb::narrow(fb::narrow(decoded, 3, (y - y0) * kSpatialScale, core_h * kSpatialScale),

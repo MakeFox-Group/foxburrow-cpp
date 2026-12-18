@@ -312,11 +312,13 @@ struct Signature {
     // a multiple, and never whether d divides W; an align-up likewise). Whether a tile divides a side, or a
     // size is already aligned, is what changes a program; it was no entry before 2.2c.
     std::vector<std::uint8_t> division_class;
-    // per loop: 0 (no pass, or a loop the job does not reach), 1, 2, 3, 4 (four or more; with a middle, 4 plus
-    // the settle periods that may skip, up to 8; 9 and 10, four or more passes with no middle pass and with
-    // one): plan_template.cpp count_class
+    // per loop: 0 (no pass), 1, 2, 3, 4 (four or more; with a middle, 4 plus the settle periods that may
+    // skip, up to 8; 9 and 10, four or more passes with no middle pass and with one): plan_template.cpp
+    // count_class; kClassNotReached for a loop the job does not reach (inside a middle it has no pass of)
     std::vector<std::uint8_t> count_class;
 };
+// (a class of its own: a job that does not reach a loop verifies nothing about that loop running no pass)
+inline constexpr std::uint8_t kClassNotReached = 11;
 
 struct EvaluationResult {
     bool applies = false;

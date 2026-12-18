@@ -121,6 +121,15 @@ public:
     // Overflow, a zero or negative divisor, and a symbol outside its declared bounds or modulus throw.
     void evaluate(std::span<const std::int64_t> symbol_values, std::vector<std::int64_t>& values,
                   std::span<const ExprId> nodes) const;
+    // The same, for a caller that reads only some of the nodes (a template evaluated at a count where part of
+    // its program does not run): a node whose evaluation throws a domain or overflow error gets the value 0
+    // and is listed in `failed` with the error's text, and the rest are evaluated. The caller refuses if
+    // anything it reads depends on a failed node (depends_on_failed).
+    struct FailedNode { ExprId node; std::string why; };
+    void evaluate(std::span<const std::int64_t> symbol_values, std::vector<std::int64_t>& values,
+                  std::span<const ExprId> nodes, std::vector<FailedNode>& failed) const;
+    // Per node: whether it is one of `failed` or reads one, however deep.
+    std::vector<std::uint8_t> depends_on_failed(const std::vector<FailedNode>& failed) const;
     void evaluate_atoms(std::span<const std::int64_t> atom_values, std::vector<std::int64_t>& values,
                         std::span<const ExprId> nodes) const;
     // Every node `roots` read, transitively, ascending (node 0 and kNoExpr left out); `skip` (when given, sized

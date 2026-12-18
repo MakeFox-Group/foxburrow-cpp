@@ -374,7 +374,7 @@ std::int64_t legal_values(const SymbolInfo& s) {
 struct VariantState {
     std::shared_ptr<const PlanVariant> variant;
     std::vector<std::uint8_t> division_seen;   // per division node: bit c set when its class c (Signature) was verified
-    std::vector<std::uint16_t> class_seen;     // bit c: count class c seen (classes 0-10: count_class)
+    std::vector<std::uint16_t> class_seen;     // bit c: count class c seen (classes 0-10: count_class; 11: kClassNotReached)
     std::vector<std::set<std::int64_t>> verified;
     // Why the variant was made: what the variants before it refused the job with ("first" for a key's first).
     // The discard at the variant limit lists these, so it says what the key split on (E20: the limit's old
@@ -389,7 +389,12 @@ VariantState variant_state(std::shared_ptr<const PlanVariant> variant, std::stri
                            std::vector<std::uint8_t> division_seen = {},
                            std::vector<std::uint16_t> class_seen = {}, std::vector<std::set<std::int64_t>> verified = {}) {
     auto read = std::make_shared<const std::vector<bool>>(variant->read_symbols(true));
-    if (created_by.size() > kCreatedByLimit) created_by.resize(kCreatedByLimit);
+    if (created_by.size() > kCreatedByLimit) {
+        created_by.resize(kCreatedByLimit);
+        // (never cut inside a UTF-8 character: a key's detail may hold one)
+        while (!created_by.empty() && (static_cast<unsigned char>(created_by.back()) & 0xC0) == 0x80) created_by.pop_back();
+        if (!created_by.empty() && static_cast<unsigned char>(created_by.back()) >= 0xC0) created_by.pop_back();
+    }
     return VariantState{std::move(variant), std::move(division_seen), std::move(class_seen), std::move(verified),
                         std::move(created_by), std::move(read)};
 }
@@ -1093,6 +1098,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     }
     std::size_t variants_seen = 0;
     std::string refusals;   // (the variants' first two refusals: the outcome line's reason)
+    // Every variant's refusal, the same cause once with the variants that gave it: why a new variant is made
+    // (VariantState::created_by), which the limit's message lists.
+    std::vector<std::pair<std::string, std::vector<std::size_t>>> causes;
     if (!answer) {
         std::vector<VariantState> variants;
         {
@@ -1115,8 +1123,16 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 continue;
             }
             if (!r.applies) {
-                // (the first two refusals, for the outcome line's reason)
                 // (a failed guard with the code that took it: plan_eval_bench --guards prints its text)
+                const auto where = r.failed_guard ? variants[i].variant->guard_where(*r.failed_guard) : std::string();
+                {
+                    // (a guard's number is its variant's own: the site is what two variants share)
+                    auto cause = r.failed_guard && !where.empty() ? "a guard at " + where : r.reason.substr(0, 120);
+                    const auto known = std::find_if(causes.begin(), causes.end(), [&](const auto& c) { return c.first == cause; });
+                    if (known == causes.end()) causes.push_back({std::move(cause), {i + 1}});
+                    else known->second.push_back(i + 1);
+                }
+                // (the first two refusals, for the outcome line's reason)
                 if (i < 2) refusals += fmt::format("{}variant {}: {}{}", refusals.empty() ? "" : "; ", i + 1,
                                                    r.reason.substr(0, 120),
                                                    r.failed_guard && !variants[i].variant->guard_where(*r.failed_guard).empty()
@@ -1444,7 +1460,24 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             // (the variant another job added serves these bindings; its verification follows on later jobs)
         } else if (!fresh_diff.empty()) {
             discard_template(*entry, request, "self-check: " + fresh_diff);
-        } else if (entry->variants.size() >= kMaxVariants) {
+        } else if (const auto made_for = [&] {
+                       // (the newest variants' causes first: what the earlier variants did not already split on;
+                       // cut at a cause's end, never inside one)
+                       std::string text;
+                       for (auto c = causes.rbegin(); c != causes.rend(); ++c) {
+                           std::string who;
+                           for (const auto v : c->second) who += (who.empty() ? "" : ", ") + std::to_string(v);
+                           auto part = fmt::format("{}{} (variant{} {})", text.empty() ? "" : "; ", c->first,
+                                                   c->second.size() == 1 ? "" : "s", who);
+                           if (text.size() + part.size() > kCreatedByLimit) {
+                               if (text.empty()) text = part.substr(0, kCreatedByLimit);
+                               break;
+                           }
+                           text += part;
+                       }
+                       return text.empty() ? std::string("no variant refused it: the variants were made meanwhile") : text;
+                   }();
+                   entry->variants.size() >= kMaxVariants) {
             // (what each variant was made for: a size frozen to a value shows as one guard site again and
             // again, a real split as its loop or its site)
             std::string split;
@@ -1453,10 +1486,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             discard_template(*entry, request,
                              fmt::format("variant {} (the limit is {}); the variants split on: {}; {}: {}",
                                          entry->variants.size() + 1, kMaxVariants, split, entry->variants.size() + 1,
-                                         refusals.substr(0, kCreatedByLimit)));
+                                         made_for));
         } else {
-            auto state = variant_state(traced.variant, entry->variants.empty() ? std::string("first")
-                                                           : refusals.empty() ? std::string("no refusal recorded") : refusals);
+            auto state = variant_state(traced.variant, entry->variants.empty() ? std::string("first") : made_for);
             r3_pass(state, fresh.signature, request.bindings);
             entry->variants.push_back(std::move(state));
             persist(*entry, key);

@@ -2172,33 +2172,49 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     thread_local std::vector<std::int64_t> values_buffer;
     values_buffer.assign(pool_.size(), 0);
     auto& values = values_buffer;
-    // (a domain error: a division a guard protects, at a binding past the guard)
-    const auto evaluate_nodes = [&](const std::vector<ExprId>& nodes) -> bool {
-        try {
-            pool_.evaluate(bindings, values, nodes);
-            return true;
-        } catch (const std::domain_error& e) {
-            result.reason = e.what();
-        } catch (const std::overflow_error& e) {
-            result.reason = e.what();
-        }
-        return false;
+    // A node that cannot be evaluated here (a division by a non-positive value, an overflow: a division a
+    // guard protects, at a binding past the guard) refuses the variant only if the job reads it. A template
+    // holds the expressions of every pass its trace had; at a count with no middle pass the middle's guards,
+    // nested loop counts, allocation sizes and operator geometries are not this job's, and one of them
+    // failing (or an operator of theirs choosing another kernel) must not refuse a count the loop serves
+    // (E20: each such refusal was a variant).
+    std::vector<ExprPool::FailedNode> failed;
+    std::vector<std::uint8_t> tainted;   // (filled only when something failed: rare)
+    const auto evaluate_nodes = [&](const std::vector<ExprId>& nodes) {
+        const auto before = failed.size();
+        pool_.evaluate(bindings, values, nodes, failed);
+        if (failed.size() != before) tainted = pool_.depends_on_failed(failed);
     };
-    if (!evaluate_nodes(guard_nodes_)) return result;
+    // Whether the job reads a failed node through `e`; sets the refusal.
+    const auto unreadable = [&](ExprId e) {
+        if (tainted.empty() || e == kNoExpr || !tainted[e]) return false;
+        result.reason = failed.front().why;
+        return true;
+    };
+    evaluate_nodes(guard_nodes_);
     // (the loops' counts before the guards: a count the bodies do not serve is said as that, not as whichever
     // guard of a pass the job does not have happens to fail. A loop inside a middle the job has no pass of
     // does not run: its count is not asked, and its class is "no pass".)
+    bool unreadable_count = false;   // (a loop this job's path goes through has a count that cannot be evaluated)
     const auto runs = [&](const RunWhen& when) {
         return std::all_of(when.begin(), when.end(), [&](const auto& need) {
+            if (unreadable(program_.loops[need.first].count)) {
+                unreadable_count = true;
+                return false;
+            }
             return values.at(program_.loops[need.first].count) >= need.second;
         });
     };
     for (std::size_t l = 0; l < program_.loops.size(); ++l) {
         const auto& loop = program_.loops[l];
         if (!runs(loop.runs_when)) {
-            result.signature.count_class.push_back(0);
+            if (unreadable_count) return result;
+            // (its own class: "not reached" is not "reached with no pass", which a uniform loop serves and R3
+            // verifies apart)
+            result.signature.count_class.push_back(kClassNotReached);
             continue;
         }
+        if (unreadable(loop.count)) return result;
         const auto n = values.at(loop.count);
         if (n != loop.traced_count && (n < loop.count_lo || n > loop.count_hi)) {
             result.reason = "loop " + loop.name + " runs " + std::to_string(n) + " passes; its bodies serve " +
@@ -2211,14 +2227,52 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     for (std::size_t g = 0; g < guards_.size(); ++g) {
         // (a guard taken in middle passes only is asked of a job that has one of them)
         const auto& scope = guard_scope_[g];
-        if (!scope.empty() && std::none_of(scope.begin(), scope.end(), runs)) continue;
+        if (!scope.empty() && std::none_of(scope.begin(), scope.end(), runs)) {
+            if (unreadable_count) return result;
+            continue;
+        }
+        if (unreadable(guards_[g].lhs) || unreadable(guards_[g].rhs)) return result;
         if (!ExprPool::holds(guards_[g], values)) {
             result.reason = "guard " + std::to_string(g) + " does not hold";   // (its text: guard_text)
             result.failed_guard = g;
             return result;
         }
     }
-    if (!evaluate_nodes(value_nodes_)) return result;
+    evaluate_nodes(value_nodes_);
+    // Executions of each use site: the product of its loops' pass counts -- each body's count, from the root
+    // down its loops (a body belongs to one loop), summed over the bodies holding the use.
+    std::vector<std::uint64_t> body_times(program_.bodies.size(), 0);
+    const std::function<void(std::uint32_t, std::uint64_t)> walk = [&](std::uint32_t body, std::uint64_t times) {
+        body_times.at(body) += times;
+        for (auto i = loop_start_.at(body); i < loop_start_.at(body + 1); ++i) {
+            const auto& loop = program_.loops[body_loops_[i]];
+            const auto n = values.at(loop.count);
+            for (std::uint32_t h = 0; h < loop.head && h < n; ++h) walk(loop.bodies[h], times);
+            if (loop.has_middle) {
+                const auto middle = n - static_cast<std::int64_t>(loop.head) - static_cast<std::int64_t>(loop.tail);
+                if (middle > 0) walk(loop.bodies[loop.head], times * static_cast<std::uint64_t>(middle));
+                for (std::uint32_t t = 0; t < loop.tail; ++t) walk(loop.bodies[loop.head + 1 + t], times);
+            }
+        }
+    };
+    walk(0, 1);
+    std::vector<std::uint64_t> executions(program_.uses.size(), 0);
+    for (std::size_t u = 0; u < program_.uses.size(); ++u)
+        for (auto i = use_body_start_[u]; i < use_body_start_[u + 1]; ++i) executions[u] += body_times[use_bodies_[i]];
+    // What this job reads of the values: the sizes of the allocations in the bodies it runs, the geometries of
+    // the operators it runs (below), its plans' fields.
+    if (!tainted.empty()) {
+        for (std::uint32_t b = 0; b < program_.bodies.size(); ++b) {
+            if (!body_times[b]) continue;
+            for (const auto& op : program_.bodies[b])
+                if (op.kind == ProgramOp::Kind::Alloc && program_.sites[op.a].use == kNoIndex &&
+                    unreadable(program_.sites[op.a].bytes))
+                    return result;
+        }
+        for (const auto& draft : drafts_)
+            for (const auto& [field, expr] : draft.fields)
+                if (unreadable(expr)) return result;
+    }
     for (const auto& d : divisions_) {
         const auto operands = pool_.operands(d);
         const auto dividend = values.at(operands[0]);
@@ -2234,15 +2288,29 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     // Library operators for the evaluated geometries.
     std::vector<std::shared_ptr<const PreparedUse>> prepared(program_.uses.size());
     std::vector<std::vector<std::size_t>> workspaces(program_.uses.size());
+    // (an operator in no body this job runs is not prepared: it has no workspace here, and what kernel it
+    // would choose at a pass the job does not have decides nothing)
+    static const auto not_run = std::make_shared<const PreparedUse>();
+    std::vector<std::uint8_t> wanted(program_.uses.size(), 0);   // per first use: one that shares it runs
+    for (std::size_t u = 0; u < program_.uses.size(); ++u)
+        if (executions[u]) wanted[use_first_[u]] = 1;
     for (std::size_t u = 0; u < program_.uses.size(); ++u) {
         const auto& use = program_.uses[u];
+        if (!executions[u] && !wanted[u]) {
+            prepared[u] = not_run;
+            workspaces[u].assign(use.workspace_count, 0);
+            continue;
+        }
         if (const auto first = use_first_[u]; first != u) {
             // (the same operator at the same geometry as an earlier use: prepared once)
             prepared[u] = prepared[first];
             workspaces[u] = workspaces[first];
         } else {
             boost::container::small_vector<std::int64_t, 16> geometry;
-            for (const auto e : use.geometry) geometry.push_back(values.at(e));
+            for (const auto e : use.geometry) {
+                if (unreadable(e)) return result;
+                geometry.push_back(values.at(e));
+            }
             prepared[u] = prepare_use(use.kind, cuda_index, std::span<const std::int64_t>(geometry.data(), geometry.size()),
                                       use.flags);
             // (a use's nonzero workspaces only: the trace leaves a zero-byte one out of the use, note_workspace)
@@ -2298,26 +2366,6 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         }
     }
     pool_.evaluate_atoms(atom_values, values, atom_nodes_);   // (guards and loop counts are atom-free: atom_free)
-    // Executions of each use site: the product of its loops' pass counts -- each body's count, from the root
-    // down its loops (a body belongs to one loop), summed over the bodies holding the use.
-    std::vector<std::uint64_t> body_times(program_.bodies.size(), 0);
-    const std::function<void(std::uint32_t, std::uint64_t)> walk = [&](std::uint32_t body, std::uint64_t times) {
-        body_times.at(body) += times;
-        for (auto i = loop_start_.at(body); i < loop_start_.at(body + 1); ++i) {
-            const auto& loop = program_.loops[body_loops_[i]];
-            const auto n = values.at(loop.count);
-            for (std::uint32_t h = 0; h < loop.head && h < n; ++h) walk(loop.bodies[h], times);
-            if (loop.has_middle) {
-                const auto middle = n - static_cast<std::int64_t>(loop.head) - static_cast<std::int64_t>(loop.tail);
-                if (middle > 0) walk(loop.bodies[loop.head], times * static_cast<std::uint64_t>(middle));
-                for (std::uint32_t t = 0; t < loop.tail; ++t) walk(loop.bodies[loop.head + 1 + t], times);
-            }
-        }
-    };
-    walk(0, 1);
-    std::vector<std::uint64_t> executions(program_.uses.size(), 0);
-    for (std::size_t u = 0; u < program_.uses.size(); ++u)
-        for (auto i = use_body_start_[u]; i < use_body_start_[u + 1]; ++i) executions[u] += body_times[use_bodies_[i]];
     if (uses)
         for (std::size_t u = 0; u < program_.uses.size(); ++u) {
             UseWork work{program_.uses[u].kind, {}, executions[u],

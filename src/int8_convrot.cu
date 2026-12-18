@@ -372,7 +372,8 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size, int64_t row
     // The rows the GEMM wants (a multiple of `row_align`) are made here, in the one allocation, whatever M
     // is: a pad that only aligns never decides anything (an aligned M and an unaligned one allocate alike,
     // so a plan has no "is M a multiple" branch to split on: plan design E20).
-    auto q     = fb::empty({foxburrow::plan::align_up(dim_m, row_align), dim_k}, xc.options().dtype(torch::kInt8));
+    const auto padded_m = foxburrow::plan::align_up(dim_m, row_align);
+    auto q     = fb::empty({padded_m, dim_k}, xc.options().dtype(torch::kInt8));
     auto scale = fb::empty({dim_m, 1}, xc.options().dtype(torch::kFloat32));
     if (x.is_meta() || dim_m == 0) return {q, scale};
     const int64_t M = dim_m.value();   // (a real input: a constant, no guard)
@@ -381,7 +382,7 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size, int64_t row
     auto stream = at::cuda::getCurrentCUDAStream(xc.device().index());
     // (the pad rows are zeros: they contribute nothing to the products that survive. The kernels below
     // write rows < M only.)
-    if (const int64_t pad_rows = q.size(0) - M; pad_rows > 0)
+    if (const int64_t pad_rows = padded_m.value() - M; pad_rows > 0)
         AT_CUDA_CHECK(cudaMemsetAsync(q.data_ptr<int8_t>() + M * K, 0,
                                       static_cast<std::size_t>(pad_rows) * static_cast<std::size_t>(K), stream));
     const std::size_t smem = static_cast<std::size_t>(K) * sizeof(float);

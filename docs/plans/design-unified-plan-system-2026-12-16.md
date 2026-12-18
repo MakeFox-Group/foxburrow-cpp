@@ -3967,7 +3967,7 @@ exactly its bytes at the trace's numbers. An unexplained allocation means no tem
       last bodies coincide differently at 1, 2 and 3: Q-H, and H3's temporal chunks); with a middle, four or
       more passes of which none is a middle pass, and of which one is, are each a class of their own (E20:
       classes 9 and 10 of `count_class`; a loop the job does not reach, inside a middle the job has no pass
-      of, is class 0);
+      of, is a class of its own, `kClassNotReached`, never "no pass");
     - for each symbol, whether its value lies inside the range of values already verified (a value below the
       smallest or above the largest verified one is an entry: the template is not trusted to extrapolate).
     The entries are bounded by the template's own expressions (one per condition, division node and count),

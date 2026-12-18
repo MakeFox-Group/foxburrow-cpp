@@ -1,3 +1,4 @@
+#include "foxburrow/plan_cache.hpp"
 #include "foxburrow/stage_output_fingerprint.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync

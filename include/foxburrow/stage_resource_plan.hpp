@@ -286,6 +286,26 @@ private:
     const PlanBook* previous_;
 };
 
+// Marks the calling thread as planning a stage AHEAD of its inputs, from its producers' planned outputs
+// (fb::phantom_input: tensors with every property of the inputs and no data). While it is active the
+// device allocator refuses every allocation on this thread (AheadAllocationRefused): planning allocates on
+// Meta only, so an allocation here is a planner reading a phantom's data through an op with no Meta
+// kernel. That makes "no ahead work takes VRAM" enforced, not assumed. Carried to plan_each's pool threads.
+class PlanAheadScope {
+public:
+    explicit PlanAheadScope(bool ahead = true);
+    ~PlanAheadScope();
+    PlanAheadScope(const PlanAheadScope&) = delete;
+    PlanAheadScope& operator=(const PlanAheadScope&) = delete;
+    static bool active();
+private:
+    bool previous_;
+};
+struct AheadAllocationRefused : std::runtime_error {
+    AheadAllocationRefused()
+        : std::runtime_error("a plan made ahead of its inputs asked the device allocator for memory") {}
+};
+
 // Marks the calling thread as a plan-build worker (SchedulerDriver's), which may spend a rebuild checking
 // a cached plan (plan_cache's periodic checks). Every other thread, the scheduler's above all, never does.
 class PlanWorkerScope {

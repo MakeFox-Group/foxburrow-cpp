@@ -220,6 +220,13 @@ PlanWorkerScope::PlanWorkerScope() : previous_(plan_worker) { plan_worker = true
 PlanWorkerScope::~PlanWorkerScope() { plan_worker = previous_; }
 bool PlanWorkerScope::active() { return plan_worker; }
 
+namespace {
+thread_local bool plan_ahead = false;
+}
+PlanAheadScope::PlanAheadScope(bool ahead) : previous_(plan_ahead) { plan_ahead = ahead; }
+PlanAheadScope::~PlanAheadScope() { plan_ahead = previous_; }
+bool PlanAheadScope::active() { return plan_ahead; }
+
 PlanNoTraceScope::PlanNoTraceScope() : previous_(plan_no_trace) { plan_no_trace = true; }
 PlanNoTraceScope::~PlanNoTraceScope() { plan_no_trace = previous_; }
 bool PlanNoTraceScope::active() { return plan_no_trace; }

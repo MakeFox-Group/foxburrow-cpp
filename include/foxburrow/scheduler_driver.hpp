@@ -309,7 +309,13 @@ private:
         // deduplicated by while queued or running, and the members it is built for (none ended, or it is not).
         std::string detached{};
         std::vector<std::shared_ptr<Stage>> members{};
+        // An Ahead build whose inputs hold phantoms (the producers' planned outputs: forecast_inputs): it runs
+        // under PlanAheadScope and warms the plan cache and the stage's book only; whatever it ends with, the
+        // stage is built again, in the ordinary way, when it is ready and its inputs are real.
+        bool forecast = false;
     };
+    // (tick thread only) the pending stages whose reason for not being planned ahead has been counted.
+    std::unordered_set<StageId> ahead_unavailable_noted_;
     // A composite's identity for its builds: its op, card and width (a narrower cohort is another composite).
     static std::string composite_key(const Stage& composite, int cuda, std::size_t width);
     // Queues `composite`'s plan build on card `cuda` for a plan worker (placement found a key unbuilt: it never

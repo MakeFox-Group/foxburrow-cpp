@@ -8092,6 +8092,9 @@ void handle_one_request(
                                                          {"cycled_passes", t.replay_cycled_mean}}}});
                 // (published outputs against their plans' forecasts, per stage op: a miss is a defect of the
                 //  planner's output mapping or layout formulas, never of the job)
+                // (stages planned ahead of their inputs, per stage op: what became of each)
+                j["ahead"] = nlohmann::json::array();
+                for (const auto& a : stats.ahead) j["ahead"].push_back({{"op", a.op}, {"outcomes", counts(a.outcomes)}});
                 j["forecasts"] = nlohmann::json::array();
                 for (const auto& f : stats.forecasts)
                     j["forecasts"].push_back({{"op", f.op}, {"checks", f.checks}, {"misses", f.misses}});

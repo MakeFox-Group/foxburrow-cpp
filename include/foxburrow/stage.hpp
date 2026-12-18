@@ -207,6 +207,11 @@ public:
         std::lock_guard lk(plan_mu_);
         return committed_plan_device_ == cuda_index ? committed_plan_ : nullptr;
     }
+    // The committed plan with its card (null and -1: none), for whoever plans this stage's consumers.
+    std::pair<std::shared_ptr<const StageResourcePlan>, int> committed_resource_plan() const {
+        std::lock_guard lk(plan_mu_);
+        return {committed_plan_, committed_plan_ ? committed_plan_device_ : -1};
+    }
     void clear_resource_plan() const {
         std::lock_guard lk(plan_mu_);
         committed_plan_.reset();

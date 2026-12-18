@@ -276,6 +276,11 @@ struct PlanForecastStats {
     std::uint64_t checks = 0, misses = 0;
 };
 
+struct PlanAheadStats {
+    std::string op;
+    std::vector<std::pair<std::string, std::uint64_t>> outcomes;
+};
+
 struct PlanCacheStats {
     std::size_t keys = 0, variants = 0, exact_keys = 0, memo_entries = 0;
     std::uint64_t traces = 0, evaluations = 0, memo_hits = 0, exact_hits = 0, failures = 0;
@@ -285,7 +290,13 @@ struct PlanCacheStats {
     std::uint64_t settle_checks = 0, settle_differences = 0, settle_refusals = 0, settle_errors = 0;
     std::vector<PlanOpStats> ops;   // (GET /plan)
     std::vector<PlanForecastStats> forecasts;   // (per stage op that published under a plan with planned outputs)
+    std::vector<PlanAheadStats> ahead;           // (per stage op considered for planning ahead of its inputs)
 };
+// One stage considered for planning ahead of its inputs (SchedulerDriver), counted per stage op: `what` is
+// "asked" (queued), "built" (its build ended with plans), or why not: "producer_not_placed",
+// "producer_outputs_undeclared", "no_plan" (the planner returned none: it reads a product that is not on the
+// bus), "allocation_refused" (the planner read a phantom's data: PlanAheadScope), "failed" (it threw).
+void count_ahead(const std::string& stage_op, std::string_view what);
 // A stage's published output against what its running plan planned for that slot (StageResourcePlan::outputs):
 // called by StageBus::publish on the stage's thread. A difference is logged and counted (GET /plan,
 // forecasts); it never changes the job: the published tensor is what it is, and the consumer planned ahead

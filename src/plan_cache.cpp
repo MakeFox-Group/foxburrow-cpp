@@ -683,6 +683,12 @@ public:
         return std::has_single_bit(record.second);
     }
     std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> forecasts_;   // (op: checks, misses; under mu_)
+    // Stages planned ahead of their inputs, per stage op: what became of each (count_ahead); under mu_.
+    std::map<std::string, std::map<std::string, std::uint64_t>> ahead_;
+    void count_ahead(const std::string& op, std::string_view what) {
+        std::lock_guard lock(mu_);
+        ++ahead_[op][std::string(what)];
+    }
 
     // One of plan_each's requests on a plan worker, by the thread that answered it.
     void count_fanout(const PlanRequest& request, bool pooled) {
@@ -710,6 +716,7 @@ public:
                                  mean(record.replay_reused, record.phase_count),
                                  mean(record.replay_cycled, record.phase_count)});
             for (const auto& [op, counts] : forecasts_) s.forecasts.push_back({op, counts.first, counts.second});
+            for (const auto& [op, counts] : ahead_) s.ahead.push_back({op, {counts.begin(), counts.end()}});
             s.keys = templates_.size();
             s.memo_entries = memo_.size() + untemplated_memo_.size() + stage_memo_.size();
             entries.reserve(templates_.size());
@@ -989,6 +996,8 @@ void check_forecast(const std::string& stage_id, int slot, const at::Tensor& ten
         spdlog::warn("[plan] forecast: stage={} op={} slot={} planned={} published={}", stage_id, op, slot,
                      planned_text, published_text);
 }
+
+void count_ahead(const std::string& stage_op, std::string_view what) { Cache::instance().count_ahead(stage_op, what); }
 
 PlanCacheStats plan_cache_stats() { return Cache::instance().stats(); }
 
@@ -1682,6 +1691,7 @@ std::shared_ptr<const PlanFanout> fanout;   // under fanout_mu
 //   stage_resource_plan.cpp deferred_checks               DeferredPlanChecks::Carried: the asker's, locked
 //   plan_access.cpp current_arrival                       PlanInputArrival::Carried: the asker's stage boundary
 //   train_stages.cpp replaying_ahead                      set_ahead_plan_replay
+//   stage_resource_plan.cpp plan_ahead                    PlanAheadScope
 //   vmm_space.cpp DeviceClaim::active_, the CUDA context  its own claim, attach and guard on the request's card
 //
 //  ITS OWN, MERGED AFTER (the asker's would be written by several threads):
@@ -1716,6 +1726,7 @@ std::shared_ptr<const PlanFanout> fanout;   // under fanout_mu
 struct PlanThreadContext {
     at::ThreadLocalState torch{};
     bool ahead = ahead_plan_replay();
+    bool from_forecast = PlanAheadScope::active();   // (planned from phantom inputs: no device memory)
     const fb::PlanInputArrival* arrival = fb::PlanInputArrival::current();
     DeferredPlanChecks* checks = DeferredPlanChecks::current();
     bool structure = PlanStructureScope::current() != nullptr;
@@ -1740,6 +1751,7 @@ void answer_pooled(const PlanRequest& request, const PlanThreadContext& context,
         explicit Ahead(bool ahead) { set_ahead_plan_replay(ahead); }
         ~Ahead() { set_ahead_plan_replay(false); }   // (a plan worker between tasks: never ahead)
     } const ahead(context.ahead);
+    const PlanAheadScope from_forecast(context.from_forecast);
     const int cuda = request.key.cuda_index();
     auto* arena = fb::FbCudaAllocator::instance().arena(cuda);
     TORCH_CHECK(arena, "plan: a request planned on a pool thread requires a managed physical device");

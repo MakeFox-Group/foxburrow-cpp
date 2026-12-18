@@ -12,6 +12,7 @@
 #include "foxburrow/text_embedder.hpp"   // text_embed_forwards / text_embed_padded_tokens
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/stage_decomposer.hpp"
+#include "foxburrow/plan_access.hpp"      // fb::phantom_input: a stage planned ahead of its inputs
 #include "foxburrow/plan_cache.hpp"       // plan_each's fan-out: the plan workers are its pool
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/train_job.hpp"         // set_ahead_plan_replay: a training segment replayed ahead
@@ -1188,6 +1189,24 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         // (a composite's build out on an offline card written off the same way: built again if it comes back)
         if (!offline.empty())
             std::erase_if(detached_builds_, [&](const auto& entry) { return offline.count(entry.second.cuda) > 0; });
+        // A build from phantoms still queued when its stage became ready (its producers ended first): dropped
+        // and forgotten, so the pass below asks for the ordinary build at once. Left queued, placement would
+        // wait for a build that only warms, behind every ordinary replay (PlanTaskClass::Ahead).
+        std::erase_if(plan_queue(PlanTaskClass::Ahead), [&](const PlanTask& task) {
+            if (!task.forecast || !task.stage || task.stage->state() == StageState::Pending) return false;
+            const int cuda = gpus.lane(task.lane).card().cuda_index();
+            if (const auto build = plan_builds_.find(task.stage->id()); build != plan_builds_.end()) {
+                if (const auto mine = build->second.task_of.find(cuda);
+                    mine != build->second.task_of.end() && mine->second == task.id) {
+                    build->second.task_of.erase(mine);
+                    build->second.cards.erase(cuda);
+                    if (build->second.outstanding) --build->second.outstanding;
+                }
+            }
+            if (const auto asked = plan_asked_.find(task.stage->id()); asked != plan_asked_.end())
+                asked->second.erase(cuda);
+            return true;
+        });
     }
     // (stage, card) pairs whose ahead failure has been taken up by an ordinary ask; and whose background
     // failure has (the card takes the job now).
@@ -1204,9 +1223,13 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 captures_settling = true;
     }
     // Queues the replays `stage` still lacks, on the cards it may be placed on.
+    // `forecast` (an Ahead ask of a stage whose producers still run): the inputs it is planned from, with
+    // `phantoms` when any is a producer's planned output and no tensor (forecast_inputs).
     const auto ask = [&](const std::shared_ptr<Stage>& stage, const std::shared_ptr<Job>& owner,
-                         PlanTaskClass klass) {
+                         PlanTaskClass klass, const std::vector<torch::Tensor>* forecast = nullptr,
+                         bool phantoms = false) {
         const bool ahead = klass == PlanTaskClass::Ahead;
+        std::size_t queued_here = 0;
         const auto pin = owner->pinned_gpu();
         // A replay made ahead that did not succeed is not made ahead again;
         // once the stage is ready it is asked for like any other, with the
@@ -1270,12 +1293,16 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             }
             if (asked.count(cuda)) continue;
             if (!inputs) {
-                try { inputs = stage->retained_inputs(bus_); } catch (...) { unfinished.insert(stage->id()); break; }
+                if (forecast) inputs = *forecast;
+                else try { inputs = stage->retained_inputs(bus_); } catch (...) { unfinished.insert(stage->id()); break; }
             }
             asked.insert(cuda);
             PlanTask task{stage, lane, *inputs, accepts ? klass : PlanTaskClass::Background};
+            task.forecast = phantoms;
             tasks.push_back(std::move(task));
+            ++queued_here;
         }
+        return queued_here;
     };
     for (const auto& item : pending) {
         const auto& stage = item.stage;
@@ -1344,6 +1371,73 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         if (!underway && !(state_exists && !segments_begun)) continue;
         pooled.insert(next->id());
         ask(next, job, PlanTaskClass::Ahead);
+    }
+    // THE NEXT STAGE IS PLANNED WHILE ITS PRODUCERS RUN (plan 2.4 B). A stage's plan is keyed on its inputs'
+    // layouts, and asked only when the stage became ready a cold plan (a first key, a new size) was traced
+    // with the job's card idle: 0.4 to 9 s after every sampling stage. A producer's committed plan says what
+    // it will publish (StageResourcePlan::outputs), so the stage is planned from tensors with those
+    // properties and no data (fb::phantom_input) as soon as every producer is running or done. That build
+    // only warms the plan cache and the stage's book (PlanTask::forecast): when the stage is ready it is
+    // built in the ordinary way from its real inputs, a memo hit when the forecast was right, and the trace
+    // it would always have been when not (StageBus::publish checks each forecast: plan::check_forecast).
+    // One level deep: a stage two levels down has no committed producer plan yet.
+    {
+        std::unordered_set<StageId> candidates;
+        for (const auto& job : wq.list_jobs()) {
+            if (job->kind() == JobKind::Train || terminal_job(job)) continue;
+            const auto stages = wq.stages_of(job->id());
+            std::unordered_map<StageId, std::shared_ptr<Stage>> by_id;
+            bool running = false;
+            for (const auto& stage : stages) {
+                if (!stage) continue;
+                by_id.emplace(stage->id(), stage);
+                running = running || stage->state() == StageState::Running;
+            }
+            if (!running) continue;
+            for (const auto& stage : stages) {
+                if (!stage || stage->state() != StageState::Pending || stage->inputs().empty()) continue;
+                // (a tag stage is never planned: it commits its seat's plan)
+                if (stage->sched_class() == SchedulingClass::Train || stage->sched_class() == SchedulingClass::Tag)
+                    continue;
+                // (asked before: kept until the stage is ready, when the Ready loop above takes it over)
+                if (plan_asked_.count(stage->id())) pooled.insert(stage->id());
+                // Every producer running or done, each input the retained tensor when it is published and
+                // its producer's planned output otherwise.
+                std::vector<torch::Tensor> inputs;
+                try { inputs = stage->retained_inputs(bus_); } catch (...) { continue; }
+                bool eligible = inputs.size() == stage->inputs().size(), phantoms = false;
+                std::string_view unavailable;
+                for (std::size_t index = 0; eligible && index < inputs.size(); ++index) {
+                    const auto& ref = stage->inputs()[index];
+                    const auto producer = by_id.find(ref.producer_stage_id);
+                    const auto state = producer == by_id.end() ? StageState::Pending : producer->second->state();
+                    if (state != StageState::Running && state != StageState::Done) { eligible = false; break; }
+                    if (inputs[index].defined() || bus_.published(ref.producer_stage_id, ref.slot)) continue;
+                    const auto [plan, cuda] = producer->second->committed_resource_plan();
+                    if (!plan || cuda < 0) { unavailable = "producer_not_placed"; continue; }
+                    const auto planned = std::ranges::find(plan->outputs, ref.slot, &PlannedOutput::slot);
+                    if (planned == plan->outputs.end()) { unavailable = "producer_outputs_undeclared"; continue; }
+                    // (on the producer's card: where the real input will be, so its arrival decides the
+                    // layout the stage reads exactly as it will for the real one, fb::input_layout)
+                    inputs[index] = fb::phantom_input(*planned, torch::Device(torch::kCUDA,
+                                                                                static_cast<c10::DeviceIndex>(cuda)));
+                    phantoms = true;
+                }
+                if (!eligible) continue;
+                candidates.insert(stage->id());
+                if (!unavailable.empty()) {
+                    // (said once per stage: the stage is asked when it is ready, as it always was)
+                    if (ahead_unavailable_noted_.insert(stage->id()).second)
+                        plan::count_ahead(stage->op_tag(), unavailable);
+                    continue;
+                }
+                // (every input published already: the stage is ready by the next pass, and asked there)
+                if (!phantoms) continue;
+                pooled.insert(stage->id());
+                if (ask(stage, job, PlanTaskClass::Ahead, &inputs, true)) plan::count_ahead(stage->op_tag(), "asked");
+            }
+        }
+        std::erase_if(ahead_unavailable_noted_, [&](const StageId& id) { return !candidates.count(id); });
     }
     std::erase_if(plan_asked_, [&](const auto& entry) { return !pooled.count(entry.first); });
 
@@ -1717,6 +1811,8 @@ void SchedulerDriver::plan_worker() {
             Gpus::instance().lane(task.lane).card().power_status() == Gpu::Power::Online;
         const bool task_ahead = task.klass == PlanTaskClass::Ahead;
         const bool task_background = task.klass == PlanTaskClass::Background;
+        const bool task_forecast = task.forecast;   // (planned from phantom inputs: it only warms)
+        std::string_view forecast_outcome = "built";
         const bool wanted = (state == StageState::Ready || (task_ahead && state == StageState::Pending))
             && owner && !terminal_job(owner) && card_online;
         // (a shared plan's check due on this replay is made after the stage's
@@ -1728,6 +1824,8 @@ void SchedulerDriver::plan_worker() {
             set_ahead_plan_replay(task_ahead);
             // (this thread may spend a rebuild checking a cached plan: see plan_cache.hpp)
             const PlanWorkerScope worker;
+            // (from phantoms: no device memory, PlanAheadScope)
+            const PlanAheadScope from_forecast(task_forecast);
             try {
                 const auto plans = task.stage->resource_plans_for_inputs(
                     Gpus::instance().lane(task.lane).card(), task.inputs);
@@ -1735,13 +1833,22 @@ void SchedulerDriver::plan_worker() {
                 // before the stage could be planned. It is not "built": left
                 // so, nothing would ask again at the stage's turn, and the
                 // whole replay would run then on the scheduler's own thread.)
-                if (task_ahead && plans.empty()) failure = "no plan could be made ahead yet";
+                if (task_ahead && plans.empty()) {
+                    failure = "no plan could be made ahead yet";
+                    forecast_outcome = "no_plan";
+                }
+            } catch (const AheadAllocationRefused& error) {
+                failure = error.what();
+                forecast_outcome = "allocation_refused";
             } catch (const std::exception& error) {
                 failure = error.what();
+                forecast_outcome = "failed";
             } catch (...) {
                 failure = "unknown error";
+                forecast_outcome = "failed";
             }
             set_ahead_plan_replay(false);
+            if (task_forecast) plan::count_ahead(op, forecast_outcome);
         }
         const auto elapsed = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count();
@@ -1773,7 +1880,9 @@ void SchedulerDriver::plan_worker() {
         } else {
             auto& build = found->second;
             build.task_of.erase(mine);
-            if (wanted && failure.empty()) {
+            // (a build from phantoms is never the stage's plan, whatever it ended with: the branch below,
+            // where a replay made ahead is asked again, in the ordinary way, once the stage is ready)
+            if (wanted && failure.empty() && !task_forecast) {
                 build.cards[cuda] = true;
                 build.failures.erase(cuda);
             } else {
@@ -1840,6 +1949,7 @@ void SchedulerDriver::plan_worker() {
                     // (as the replay it repeats: one made ahead decides nothing that lasts)
                     set_ahead_plan_replay(task_ahead);
                     struct AheadEnd { ~AheadEnd() { set_ahead_plan_replay(false); } } ahead_end;
+                    const PlanAheadScope from_forecast(task_forecast);
                     (void)check_stage->resource_plans_for_inputs(
                         Gpus::instance().lane(check_lane).card(), check_inputs);
                 });

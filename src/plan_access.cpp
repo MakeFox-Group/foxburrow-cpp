@@ -958,6 +958,20 @@ void record_outputs(foxburrow::plan::PlanDraft& draft, const std::vector<at::Ten
 }
 }  // namespace
 
+at::Tensor phantom_input(const foxburrow::PlannedOutput& output, at::Device device) {
+    if (output.storage_bytes < 0 || output.storage_offset < 0 || output.sizes.size() != output.strides.size() ||
+        std::ranges::any_of(output.sizes, [](std::int64_t size) { return size < 0; }))
+        throw std::logic_error("plan: a planned output no tensor can have");
+    // (as attention_plan.cpp's metadata tensors: a storage of the bytes with no pointer and no allocator)
+    c10::Storage storage(c10::Storage::use_byte_size_t{}, static_cast<std::size_t>(output.storage_bytes),
+                         c10::DataPtr(nullptr, device), nullptr, false);
+    auto impl = c10::make_intrusive<c10::TensorImpl>(
+        std::move(storage), c10::DispatchKeySet(c10::DispatchKey::Meta),
+        c10::scalarTypeToTypeMeta(static_cast<c10::ScalarType>(output.dtype)));
+    impl->set_sizes_and_strides(output.sizes, output.strides, output.storage_offset);
+    return at::Tensor(std::move(impl));
+}
+
 TraceOutputSlots::TraceOutputSlots(const std::vector<int>* slots) : outer_(trace_output_slots) {
     trace_output_slots = slots;
 }

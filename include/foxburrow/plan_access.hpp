@@ -308,6 +308,11 @@ void plan_tile_groups(const std::string& name, const foxburrow::TileAxis& ys, co
 // then they must be the stage's published outputs in that order, one per slot (else std::logic_error).
 void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAllocationTraceScope& scope,
                   const std::vector<at::Tensor>& outputs);
+// A tensor with every property of the input the bus will hold when its producer ends (device, dtype, sizes,
+// strides, offset, storage bytes) and no data: Meta-dispatched, its storage on `device` with no memory behind
+// it. Any op on it runs a Meta kernel (a data read throws); nothing can launch on the device. What a stage
+// is planned from ahead of its inputs (PlanAheadScope), each number the producer's plan's own.
+at::Tensor phantom_input(const foxburrow::PlannedOutput& output, at::Device device);
 // The bus slots of the outputs this thread's trace finishes with (plan_cache's traces set it around a
 // request's trace; set and read on the tracing thread only). Null or empty: none are recorded.
 class TraceOutputSlots {

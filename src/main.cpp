@@ -1468,7 +1468,6 @@ int main(int argc, char** argv) {
     for (const auto& d : bgremovers_dirs) cfg.bgremover_dirs.emplace_back(d);
     for (const auto& d : embedders_dirs) cfg.embedder_dirs.emplace_back(d);
     cfg.sdxl_baked_evict_priority = ini.caches.sdxl_baked_evict_priority;
-    cfg.type_policy = ini.caches.type_policy;
     if (!vaes_dir.empty()) cfg.vaes_dir = vaes_dir;
     cfg.vae_sdxl_default   = vae_sdxl_default;
     cfg.vae_sd15_default   = vae_sd15_default;

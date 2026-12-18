@@ -135,8 +135,6 @@ public:
 
         // Baked-LoRA (SDXL) knob — mirrored from CachesConfig.
         double sdxl_baked_evict_priority = 0.10;  // baked variant evict priority
-        // [type-<name>] evict_priority overrides, by ModelType::name().
-        std::unordered_map<std::string, TypePolicy> type_policy;
         std::filesystem::path tokenizer_vocab;
         std::filesystem::path tokenizer_merges;
         // Z-Image (Qwen3) tokenizer file. Optional — only required when

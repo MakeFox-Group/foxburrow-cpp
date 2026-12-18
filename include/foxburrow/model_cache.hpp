@@ -557,6 +557,7 @@ private:
     std::vector<std::unique_ptr<ModelPool>> pools_;
     std::unordered_map<std::string, ModelPool*> by_type_;   // ModelType::name()
     std::unordered_map<std::string, TypePolicy> policy_;
+    double baked_evict_priority_ = 0.10;   // [caches] sdxl_baked_evict_priority: a bake's and a LoRA master's weight
 };
 
 }  // namespace foxburrow

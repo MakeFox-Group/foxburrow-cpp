@@ -152,20 +152,13 @@ default  = true
 # forever  = true
 # types    = upscale, bgremove, tag
 #
-# Aging is per-TYPE and independent of pool membership, so LoRAs can sit beside
-# their checkpoints for locality and still age out on their own curve.
-#
-# [type-sdxl-loras]
-# evict_priority = 0.10     # <1 = evicted before checkpoints
-#
-# The standalone override VAE is the case where >1 matters: ONE ~161 MiB file
-# shared by every SDXL checkpoint, and the cheapest resident to reload -- so a
-# planner ranking by bytes-freed-per-reload-cost evicts the most-shared object
-# on the card first and reloads it nearly every job. Applies to the standalone
-# form only; a checkpoint's embedded VAE ages normally.
+# Eviction weight is per-TYPE and independent of pool membership (below 1 = evicted first, above 1 = last).
+# The tuned figures are in the code (ModelCache::policy_for): a bake and a LoRA master take [caches]
+# sdxl_baked_evict_priority (0.10), the standalone VAE 2.0, everything else 1.0. A section here overrides
+# one type on this burrow only; no burrow sets one.
 #
 # [type-sdxl-vae]
-# evict_priority = 2.00     # >1 = evicted last
+# evict_priority = 2.00
 
 [caches]
 # checkpoint_gib / lora_gib / vae_gib / ltx_gib are RETIRED, and declaring any of

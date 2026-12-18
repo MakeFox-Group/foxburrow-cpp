@@ -1542,28 +1542,7 @@ void Dispatcher::wire_pool_eviction() {
     // i.e. exactly the pre-map single scan — so this is inert until the bot ranks.
     for (auto* pool : ModelCache::system().pools())
         pool->set_wanted_lookup([this](const ContentKey& k) { return warmer_->wanted_rank(k); });
-    // EVICTION PRIORITY BY TYPE. [caches] sdxl_baked_evict_priority and every
-    // [type-<name>] evict_priority were parsed and then read by nothing: the
-    // pool's priority_of_ hook was never installed, so a baked LoRA variant
-    // (used ~3 times in its life) and the clean checkpoint the cache map keeps
-    // warm evicted on plain LRU age. In a full shared pool each new bake then
-    // displaced a clean base, the map re-read it from disk, and that displaced
-    // the next (maltose 2026-09-21: 36 evict/re-admit cycles in 10 min,
-    // every LoRA job 20-45 s waiting for room). evict_to_fit_ sorts by
-    // priority x age, so a Bake at 0.10 goes before any clean base, oldest
-    // bake first; [type-*] overrides per type. Applies to every pool a bake
-    // shares with its base (sucrose), independent of a dedicated bake pool.
-    const auto baked_priority = config_.sdxl_baked_evict_priority;
-    const auto type_policy = config_.type_policy;
-    for (auto* pool : ModelCache::system().pools())
-        pool->set_priority_lookup([baked_priority, type_policy](ModelType type) -> double {
-            if (const auto policy = type_policy.find(type.name()); policy != type_policy.end())
-                return policy->second.evict_priority;
-            // LoRA masters live as briefly as the bakes built from them
-            // (owner 2026-09-23): same low retention weight, so a shared pool
-            // drops them before any clean checkpoint.
-            return type.role == ModelRole::Bake || type.role == ModelRole::Lora ? baked_priority : 1.0;
-        });
+    // (a type's eviction weight is the pools' own: ModelCache::policy_for, installed by ModelCache::init)
 }
 
 PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {

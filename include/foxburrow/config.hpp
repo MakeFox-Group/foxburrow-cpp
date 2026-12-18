@@ -171,7 +171,7 @@ struct PoolConfig {
 // LoRA re-requested thousands of times a week should not be evicted on the same
 // schedule as a 6.7 GiB checkpoint.
 struct TypePolicy {
-    double evict_priority = 1.0;    // <1 = evicted first (matches the LoRA convention)
+    double evict_priority = 1.0;    // <1 = evicted first. A type with no section takes ModelCache::policy_for's tuned figure, not this
     // (`max_age_min` DELETED. It was parsed here and shipped in the example —
     //  and set in a live INI — with NO reader anywhere, so the per-type age cap
     //  was a no-op. Deleted rather than implemented: an absolute wall-clock cap

@@ -931,6 +931,7 @@ bool ModelCache::initialised() noexcept { return static_cast<bool>(holder()); }
 void ModelCache::init(const CachesConfig& cfg) {
     auto mc = std::unique_ptr<ModelCache>(new ModelCache());
     mc->policy_ = cfg.type_policy;
+    mc->baked_evict_priority_ = cfg.sdxl_baked_evict_priority;
     std::size_t total = 0;
     for (const auto& pool : cfg.pools) {
         if (!pool.size_bytes) throw std::invalid_argument("host retention target must be positive");
@@ -971,9 +972,24 @@ ModelPool& ModelCache::pool_for(ModelType t) {
     return *it->second;
 }
 
+// THE eviction weight of a type (evict_to_fit_ sorts by weight x age: below 1 goes first, above 1 last).
+// A [type-<name>] section overrides it; without one the type takes the figure tuned here, the same on
+// every burrow (owner 2026-12-18: the defaults are in the code, not in one burrow's INI):
+//   * a bake and the LoRA masters it is built from: [caches] sdxl_baked_evict_priority (0.10). A baked
+//     variant is one user's, used about three times in its life; at a clean checkpoint's weight each new
+//     bake displaced a clean base the cache map then read back (maltose 2026-09-21: 36 evict/re-admit
+//     cycles in 10 minutes, every LoRA job 20-45 s waiting for room). LoRA masters live as briefly as the
+//     bakes built from them (owner 2026-09-23).
+//   * the standalone VAE: 2.0. One ~161 MiB file serves every checkpoint of its family and is the cheapest
+//     resident to read back, so at weight 1 a ranking by bytes freed per reload cost takes the most-shared
+//     object first and reloads it on nearly every job (glucose ran 2.00 from its INI; model_type.hpp).
+//   * everything else: 1.0.
 TypePolicy ModelCache::policy_for(ModelType t) const {
-    auto it = policy_.find(t.name());
-    return it == policy_.end() ? TypePolicy{} : it->second;
+    if (auto it = policy_.find(t.name()); it != policy_.end()) return it->second;
+    TypePolicy tuned;
+    if (t.role == ModelRole::Bake || t.role == ModelRole::Lora) tuned.evict_priority = baked_evict_priority_;
+    else if (t.role == ModelRole::Vae) tuned.evict_priority = 2.0;
+    return tuned;
 }
 
 std::size_t ModelCache::host_bytes_total() const {

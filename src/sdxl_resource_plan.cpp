@@ -622,11 +622,12 @@ void key_sdxl_unet(plan::PlanKey& key, const PreparedSdxlWeights& prepared) {
        .flag("live_fp8_conv_probe", runtime_tuning().sdxl.fp8_conv_probe);
 }
 
-// A denoise plan's UNet alternatives: the shape-only UNet's weights (and their FP8 expansion where the card has
-// no FP8 tensor cores), traced once per query tile (native, then 128 where it needs less library workspace),
-// each resident, or streamed at every depth when the INI opts in (`streamable` plans only: the fused cohort
-// path runs resident). `forward` makes the stage's inputs (before the trace: retained inputs) and returns the
-// traced run (its outputs). One routine for the single denoise planner and the cohort planner.
+// One query tile's alternative of a denoise plan's UNet (0: native attention; 128: tiled queries): the
+// shape-only UNet's weights (and their FP8 expansion where the card has no FP8 tensor cores), traced, resident,
+// or streamed at every depth when the INI opts in (`streamable` plans only: the fused cohort path runs
+// resident). `forward` makes the stage's inputs (before the trace: retained inputs) and returns the traced run
+// (its outputs). `plan` is the request's own, which the trace's operators are recorded against (draft_of). One
+// routine for the single denoise planner and the cohort planner; sdxl_unet_plans asks both tiles.
 struct SdxlUnetOptions {
     int batch_width = 1;
     bool streamable = true;
@@ -634,15 +635,14 @@ struct SdxlUnetOptions {
     StreamingDepths depths;
 };
 using SdxlUnetRun = std::function<std::vector<torch::Tensor>()>;
-std::vector<plan::PlanDraft> sdxl_unet_alternatives(const PreparedSdxlWeights& prepared, const Gpu& card,
-    std::size_t workspace, const SdxlUnetOptions& options, std::array<StageResourcePlan, 2>& traced_plans,
+std::vector<plan::PlanDraft> sdxl_unet_alternative(const PreparedSdxlWeights& prepared, const Gpu& card,
+    std::size_t workspace, const SdxlUnetOptions& options, std::int64_t query_tile, StageResourcePlan& plan,
     const std::function<SdxlUnetRun(SDXLUNet& model)>& forward) {
     const bool force_streamed = options.streamable && options.force_streamed;
     std::vector<plan::PlanDraft> alternatives;
-    for (std::size_t alternative = 0; alternative < traced_plans.size(); ++alternative) {
-        const std::int64_t query_tile = alternative ? 128 : 0;
+    plan = StageResourcePlan{};   // (each trace of the request from nothing)
+    {
         auto model = sdxl_unet_shape(prepared);
-        auto& plan = traced_plans[alternative];
         const auto layout = sdxl_unet_layout(model);
         plan.representation = "sdxl-unet-layout:" + std::to_string(layout.hash)
             + ":attention-tile=" + std::to_string(query_tile)
@@ -731,19 +731,38 @@ std::vector<plan::PlanDraft> sdxl_unet_alternatives(const PreparedSdxlWeights& p
                 alternatives.push_back(std::move(streamed));
             }
         }
-        // The tiled-query alternative only where it needs less library workspace than the native one.
-        if (!query_tile) {
-            const plan::PlanTracePause untraced;
-            const MetaAllocationTracePause descriptors;
-            bool dominated = true;
-            for (const auto& native : plan.attention_plans) {
-                const auto tiled = prepare_attention(card.cuda_index(), native->geometry(), 128);
-                if (tiled->workspace_bytes() < native->workspace_bytes()) { dominated = false; break; }
-            }
-            if (dominated) break;
-        }
     }
     return alternatives;
+}
+
+// A UNet request's plans: its two query-tile alternatives as one request each (the tile a key count), planned
+// at once (plan::plan_each), the native one's first. `trace_of` gives a tile's trace, which records against
+// the plan it is handed (the request's own). The tiled alternative is offered only where it needs less
+// library workspace than the native one: decided here from the native answer's attention plans, per job,
+// so that neither template holds a choice its sizes do not show.
+using SdxlUnetTrace = std::function<std::vector<plan::PlanDraft>(std::span<const plan::Dim>)>;
+std::vector<StageResourcePlan> sdxl_unet_plans(const Gpu& card, const plan::PlanRequest& base,
+    const std::function<SdxlUnetTrace(std::int64_t query_tile,
+                                      const std::shared_ptr<StageResourcePlan>& traced_plan)>& trace_of) {
+    std::vector<plan::PlanRequest> requests;
+    for (const std::int64_t query_tile : {std::int64_t{0}, std::int64_t{128}}) {
+        auto request = base;
+        request.key.count("attention_query_tile", query_tile);
+        request.detail += " attention_tile=" + std::to_string(query_tile);
+        request.trace = trace_of(query_tile, std::make_shared<StageResourcePlan>());
+        requests.push_back(std::move(request));
+    }
+    auto answers = plan::plan_each(requests);
+    auto plans = std::move(answers[0]);
+    if (plans.empty()) return plans;
+    bool dominated = true;
+    for (const auto& native : plans.front().attention_plans) {
+        const auto tiled = prepare_attention(card.cuda_index(), native->geometry(), 128);
+        if (tiled->workspace_bytes() < native->workspace_bytes()) { dominated = false; break; }
+    }
+    if (!dominated)
+        plans.insert(plans.end(), std::make_move_iterator(answers[1].begin()), std::make_move_iterator(answers[1].end()));
+    return plans;
 }
 }  // namespace
 
@@ -856,11 +875,12 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         for (auto& plan : plans)
             plan.retained_components = {plan.streamed ? sdxl_unet_streamed_key(prepared.unet_key) : prepared.unet_key};
     };
-    // Both query-tile alternatives' plan objects live until the trace returns (draft_of).
-    std::array<StageResourcePlan, 2> traced_plans;
-    plan_request.trace = [&](std::span<const plan::Dim> symbols) {
-        return sdxl_unet_alternatives(prepared, card, workspace, {1, true, force_streamed, depths},
-                                      traced_plans, [&](SDXLUNet& model) -> SdxlUnetRun {
+    // (what the traces share of this call none of them changes; each records against its request's own plan)
+    return sdxl_unet_plans(card, plan_request, [&](std::int64_t query_tile,
+                                                    const std::shared_ptr<StageResourcePlan>& traced_plan) {
+      return SdxlUnetTrace([&, query_tile, traced_plan](std::span<const plan::Dim> symbols) {
+        return sdxl_unet_alternative(prepared, card, workspace, {1, true, force_streamed, depths}, query_tile,
+                                     *traced_plan, [&](SDXLUNet& model) -> SdxlUnetRun {
             torch::Tensor input;
             if (!inputs.empty()) input = fb::meta_input(inputs.front(), plan::dims_of(input_sizes, symbols));
             // (the mask at the canvas symbols or the keyed sizes, in a copy of the prepared pixels the trace
@@ -883,8 +903,8 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
                     conditioning, *model_ptr, hires, width, height, input, tokenizer, latent_hw)};
             };
         });
-    };
-    return plan::plan_stage(plan_request);
+      });
+    });
 }
 
 std::vector<StageResourcePlan> sdxl_cohort_resource_plans(const PreparedSdxlWeights& prepared,
@@ -950,11 +970,13 @@ std::vector<StageResourcePlan> sdxl_cohort_resource_plans(const PreparedSdxlWeig
     plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
         for (auto& plan : plans) plan.retained_components = {prepared.unet_key};
     };
-    std::array<StageResourcePlan, 2> traced_plans;   // (alive until the trace returns: draft_of)
-    plan_request.trace = [&](std::span<const plan::Dim> symbols) {
+    // (what the traces share of this call none of them changes; each records against its request's own plan)
+    return sdxl_unet_plans(card, plan_request, [&](std::int64_t query_tile,
+                                                    const std::shared_ptr<StageResourcePlan>& traced_plan) {
+      return SdxlUnetTrace([&, query_tile, traced_plan](std::span<const plan::Dim> symbols) {
         const SdxlUnetOptions options{static_cast<int>(members.size()), false, false, {}};
-        return sdxl_unet_alternatives(prepared, card, workspace, options, traced_plans,
-                                      [&](SDXLUNet& model) -> SdxlUnetRun {
+        return sdxl_unet_alternative(prepared, card, workspace, options, query_tile, *traced_plan,
+                                     [&](SDXLUNet& model) -> SdxlUnetRun {
             std::vector<torch::Tensor> latents;
             plan::Shape latent_hw;
             if (hires) {
@@ -990,8 +1012,8 @@ std::vector<StageResourcePlan> sdxl_cohort_resource_plans(const PreparedSdxlWeig
                 return outputs;
             };
         });
-    };
-    return plan::plan_stage(plan_request);
+      });
+    });
 }
 
 void sdxl_request_pixel_ceiling(std::shared_ptr<const PreparedSdxlWeights> prepared,

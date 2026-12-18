@@ -664,6 +664,13 @@ Each is answered with a recommendation where there is one; none holds any work t
   all fixed in bf5882f1 and the commit after: the weight is asked of the model (`ModelBase::evict_priority()`,
   VaeModel answers 1.0 for an embedded VAE), the pool's lookup callback removed, a section without the key
   no longer resets a type, the figure a named constant. Second audit owed with the next batch.
+- 6.5 WRITTEN 12-18 (engine, the commit after b52f6f01, not built): gemma3_encoder's argument check throws
+  std::invalid_argument. 6.5b OPEN, the same defect everywhere (fix-all rule): 208 other TORCH_CHECK calls in
+  src/ (cuda_allocator 29, nvfp4_native 24, meta_operator_plan 24, video_encoder 18, ltx_pipeline 14,
+  qwen3_encoder 10, flux2_dit 10, ltx_text 9, ...), each to be read: one that checks a caller's argument or
+  an invariant becomes a plain exception; one that reports the device or the library stays. Best done
+  with the error classing rework (item D.26: classing by message text), so the class is carried by the
+  exception's type, not chosen call by call.
 - 6.3 WRITTEN 12-18 (engine bf5882f1, not built): the Z-Image / Flux2 hires size goes through
   `hires_ratio_size(…, 16)` (nearest 16, as Anima and MOSS; it was floor-16), held inside the 8192 edge.
 - `[training] pool_trace` / `pool_trace_mib` (the TEMPORARY 10-13 diagnostic) removed from glucose's INI 12-18.

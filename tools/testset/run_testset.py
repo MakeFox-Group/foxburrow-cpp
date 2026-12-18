@@ -424,7 +424,14 @@ async def run(jobs, cfg, output, run_id, status_records=None, host_records=None)
                     result = {"status": "interrupted", "error": "whole-run deadline or stop request"}
                     cancelled = True
                 except Exception as exc:
-                    result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+                    # (a receive cancelled inside a fragmented message ends in the websocket library's own
+                    # assertion, not CancelledError: under the whole-run stop that is the stop, not the job)
+                    if asyncio.current_task().cancelling():
+                        result = {"status": "interrupted",
+                                  "error": f"whole-run deadline or stop request ({type(exc).__name__}: {exc})"}
+                        cancelled = True
+                    else:
+                        result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
             result.update(index=i, job_id=job_id, kind=job["kind"], model=job.get("model"),
                           case=job.get("_case"), assertions={k: v for k, v in job.items()
                                                            if k.startswith("_")})

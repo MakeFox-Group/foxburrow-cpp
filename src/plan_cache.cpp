@@ -479,6 +479,7 @@ struct Traced {
     std::size_t nonzero = 0;
     std::shared_ptr<PlanVariant> variant;   // null when the trace could not be compiled
     std::string reason;                      // why not
+    int cuda = -1;                           // the card it was traced for: its plans' operators are that device's
 };
 
 enum class MemoKind { Templated, Exact, Stage };
@@ -574,8 +575,10 @@ public:
 
     // One build per key at a time: a caller asking for what another is building waits for it.
     template <class T>
+    // `built` (if given): whether this caller ran `build` itself (else it waited for another's, whose throw is
+    // then rethrown here too).
     T once(std::unordered_map<std::string, std::shared_future<std::shared_ptr<const T>>>& flights,
-           const std::string& key, const std::function<T()>& build) {
+           const std::string& key, const std::function<T()>& build, bool* built = nullptr) {
         std::shared_ptr<std::promise<std::shared_ptr<const T>>> producer;
         std::shared_future<std::shared_ptr<const T>> future;
         {
@@ -587,6 +590,7 @@ public:
                 flights.emplace(key, future);
             }
         }
+        if (built) *built = producer != nullptr;
         if (producer) {
             try {
                 producer->set_value(std::make_shared<const T>(build()));
@@ -761,6 +765,7 @@ Traced template_trace(const PlanRequest& request) {
         std::vector<Dim> symbols;
         for (std::size_t k = 0; k < request.symbols.size(); ++k)
             symbols.push_back(trace.declare(request.symbols[k], request.bindings.at(k)));
+        out.cuda = request.key.cuda_index();
         drafts = request.trace(symbols);
         trace.finish();
         for (const auto& a : trace.allocations()) out.nonzero += a.asked > 0 ? 1 : 0;
@@ -1296,12 +1301,44 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
         trace_reason = bounded_text(std::move(trace_reason), 400);
         std::shared_ptr<const Traced> traced_ptr;
+        // One flight per card MODEL and bindings (the template's key holds the model, not the card): identical
+        // cards asked at the same moment trace once. A card that waited for another's flight takes the variant
+        // and the trace's numbers, which are its own too, but not the plans: those hold operators prepared for
+        // the tracing device. Its plans are the new variant evaluated here, when that agrees with the trace
+        // (the variant's self-check, on this card); with no variant, or one that does not, it traces itself.
+        // A flight that threw proves nothing of the key and nothing for a waiter: each waiter traces itself.
+        std::optional<std::vector<StageResourcePlan>> own_plans;
+        std::size_t own_nonzero = 0;
         try {
-            traced_ptr = std::make_shared<const Traced>(
-                cache.once<Traced>(cache.trace_flights, memo_key, [&] {
-                    cache.count_trace(request, trace_kind);
-                    return template_trace(request);
-                }));
+            const std::function<Traced()> own_trace = [&] {
+                cache.count_trace(request, trace_kind);
+                return template_trace(request);
+            };
+            bool built = false;
+            try {
+                traced_ptr = std::make_shared<const Traced>(
+                    cache.once<Traced>(cache.trace_flights, key + ";" + bindings_text(request.bindings), own_trace,
+                                       &built));
+            } catch (...) {
+                if (built) throw;
+                traced_ptr = std::make_shared<const Traced>(own_trace());
+            }
+            if (traced_ptr->cuda != request.key.cuda_index()) {
+                bool evaluated = false;
+                if (traced_ptr->variant) {
+                    try {
+                        auto here = traced_ptr->variant->evaluate(request.bindings, request.key.cuda_index());
+                        if (here.applies && compare_plans(here.plans, traced_ptr->plans, here.nonzero_allocations,
+                                                          traced_ptr->nonzero).empty()) {
+                            own_plans = std::move(here.plans);
+                            own_nonzero = here.nonzero_allocations;
+                            evaluated = true;
+                        }
+                    } catch (const std::exception&) {   // (its own trace says what is wrong, if anything is)
+                    }
+                }
+                if (!evaluated) traced_ptr = std::make_shared<const Traced>(own_trace());
+            }
         } catch (const std::exception& e) {
             auto served_generation = generation;
             {
@@ -1515,8 +1552,12 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             entry->variants.push_back(std::move(state));
             persist(*entry, key);
         }
+        // (what this card is served: the trace's plans, or where another card traced, the variant's here)
+        const auto& served = own_plans ? *own_plans : traced.plans;
+        const bool served_traced = !own_plans;
         if (request.memoize) {
-            cache.remember(memo_key, Memo{entry->generation, traced.plans, traced.nonzero, true});
+            cache.remember(memo_key, Memo{entry->generation, served, own_plans ? own_nonzero : traced.nonzero,
+                                          served_traced});
             // Where unread symbols leave the key (recomputed: this trace's verification may have just starred one),
             // the variant's answer R4 just passed serves their every value; the trace's plans are this binding's
             // alone. (A new variant has one verified value of each symbol, so it stars nothing a store could serve.)
@@ -1525,8 +1566,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 if (shared_key != memo_key) cache.remember(shared_key, Memo{generation, *answer, answer_nonzero, false});
             }
         }
-        log(answer ? (check_due ? "template+check" : "template+verify") : "trace");
-        return finished(request, traced.plans, AnswerKind{entry->generation, true});
+        log(answer ? (check_due ? "template+check" : "template+verify") : own_plans ? "trace-shared" : "trace");
+        return finished(request, served, AnswerKind{entry->generation, served_traced});
     }
     if (used && request.memoize) cache.remember(answer_key, Memo{generation, *answer, answer_nonzero, false});
     log(used ? "template" : "memo");

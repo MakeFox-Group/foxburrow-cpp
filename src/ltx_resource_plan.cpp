@@ -525,7 +525,10 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         }
         // The decode: each tiling candidate looked up on its own (the tiling in its key), templated on the
         // latent's spatial sizes and the crop (the model code is on Dims; the frames are the key's, as H3's).
-        std::vector<StageResourcePlan> alternatives;
+        // The candidates are planned at once (plan::plan_each): each request owns the plan its trace records
+        // against, and each trace makes its own module from the one master (a forward on a module shared by
+        // several threads is not shown safe for this VAE); what they share of this call none of them changes.
+        std::vector<plan::PlanRequest> requests;
         for (const auto tiling : ltx_vae_tilings(input)) {
             auto tiling_request = plan_request;
             tiling_request.key.count("tile", tiling.tile).count("tail_frames", tiling.frames);
@@ -536,13 +539,26 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
             const auto out_width = tiling_request.size("out_width", geometry.out_width);
             tiling_request.templated = true;
             tiling_request.finish = finish;
-            tiling_request.trace = [&](std::span<const plan::Dim> symbols) {
+            const auto traced_plan = std::make_shared<StageResourcePlan>();
+            tiling_request.trace = [&prepared, &card, &input, dtype, sizes, out_height, out_width, tiling,
+                                    traced_plan](std::span<const plan::Dim> symbols) {
+                std::optional<LtxVaeShape> own;
+                {
+                    // (the weights: constant work of the key's layouts, never the stage's trace or pool)
+                    const plan::PlanTracePause untraced;
+                    const MetaAllocationTracePause unpooled;
+                    own.emplace(ltx_vae_shape(prepared->bundle.vae, dtype));
+                }
+                *traced_plan = StageResourcePlan{};   // (each trace of the request from nothing)
                 const auto meta = fb::meta_input(input, plan::dims_of(sizes, symbols));
-                return std::vector<plan::PlanDraft>{ltx_vae_plan_draft(model(), card, meta, false,
-                    false, out_height.in(symbols), out_width.in(symbols), tiling, traced.emplace_back())};
+                return std::vector<plan::PlanDraft>{ltx_vae_plan_draft(*own, card, meta, false,
+                    false, out_height.in(symbols), out_width.in(symbols), tiling, *traced_plan)};
             };
-            for (auto& plan : plan::plan_stage(tiling_request)) alternatives.push_back(std::move(plan));
+            requests.push_back(std::move(tiling_request));
         }
+        std::vector<StageResourcePlan> alternatives;
+        for (auto& plans : plan::plan_each(requests))
+            for (auto& plan : plans) alternatives.push_back(std::move(plan));
         return alternatives;
     }
     throw std::logic_error("unknown LTX stage resource plan: " + op);

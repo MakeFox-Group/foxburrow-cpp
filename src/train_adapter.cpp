@@ -61,8 +61,8 @@ at::Tensor adapted_weight_norm(const Adapter& adapter, const at::Tensor& weight)
                 + square * (adapter.scale * adapter.scale)).clamp_min_(0.0).sqrt_();
     }
     const auto delta = low_rank(adapter) ? at::mm(adapter.up, adapter.down) : delta_weight(adapter);
-    return (weight.to(at::kFloat) + adapter.scale * delta.to(at::kFloat))
-        .norm(2, std::vector<std::int64_t>{1}, false);
+    return at::linalg_vector_norm(weight.to(at::kFloat) + adapter.scale * delta.to(at::kFloat), 2,
+                                  at::IntArrayRef{1}, false);
 }
 
 // Where a bound adapter tensor sits in the step's flat gradient, or -1.

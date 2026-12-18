@@ -287,6 +287,11 @@ std::vector<Case> cases() {
     // the fold to one mm or mv (either operand the larger), the batched bmm with broadcast batches, and operands
     // whose folding reshape cannot view (a transposed or permuted operand: the copy is the ruled reshape's
     // output). matmul_4d_t is H3 VDN's readout (q @ state^T), whose hidden copy failed R2 on prod (12-17).
+    // The text embedder's unit vectors (text_embedder.cpp): linalg_vector_norm over the last dim, kept (aten::norm,
+    // CUDA's thin wrapper over it, has no rule: every engine norm calls linalg_vector_norm; E8, 12-17).
+    c.push_back({"l2_normalize", abc, [](D d) -> T {
+        auto v = in({d[0], d[1], d[2]});
+        return {v / at::linalg_vector_norm(v, 2, at::IntArrayRef{-1}, true).clamp_min(1e-12)}; }});
     c.push_back({"matmul_dot", abc, [](D d) -> T { return {fb::matmul(in({d[0]}), in({d[0]}))}; }});
     c.push_back({"matmul_vec_mat", abc, [](D d) -> T { return {fb::matmul(in({d[0]}), in({d[0], d[1]}))}; }});
     c.push_back({"matmul_2d_3d", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1]}), in({d[2], d[1], 5}))}; }});

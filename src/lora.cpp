@@ -644,11 +644,11 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
         std::vector<int64_t> ones(static_cast<std::size_t>(WAD.dim()), 1);
         if (ds.size(0) == WAD.size(0)) {
             auto shape = ones; shape[0] = WAD.size(0);
-            auto wn = WAD.reshape({WAD.size(0), -1}).norm(2, 1, true).reshape(shape) + eps;
+            auto wn = at::linalg_vector_norm(WAD.reshape({WAD.size(0), -1}), 2, at::IntArrayRef{1}, true).reshape(shape) + eps;
             return WAD * (ds.reshape(shape) / wn) - Wf;
         }
         auto shape = ones; shape[1] = WAD.size(1);
-        auto wn = WAD.transpose(0, 1).reshape({WAD.size(1), -1}).norm(2, 1, true)
+        auto wn = at::linalg_vector_norm(WAD.transpose(0, 1).reshape({WAD.size(1), -1}), 2, at::IntArrayRef{1}, true)
                       .reshape(shape) + eps;
         return WAD * (ds.reshape(shape) / wn) - Wf;
     };
@@ -864,7 +864,7 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
             if (has(stem + ".alpha")) {
                 const float constraint = host_scalar(stem + ".alpha") * static_cast<float>(out_dim);
                 if (constraint > 0.0f) {
-                    const float norm = Q.norm().item<float>() + 1e-8f;
+                    const float norm = at::linalg_vector_norm(Q).item<float>() + 1e-8f;
                     if (norm > constraint) Q = Q * (constraint / norm);
                 }
             }

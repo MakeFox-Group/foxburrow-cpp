@@ -237,7 +237,7 @@ at::Tensor approximate_rsqrt(const at::Tensor& row, const at::Tensor& col) {
 }
 
 at::Tensor root_mean_square(const at::Tensor& value) {
-    return value.norm() / std::sqrt(static_cast<double>(value.numel()));
+    return at::linalg_vector_norm(value) / std::sqrt(static_cast<double>(value.numel()));
 }
 
 // Adafactor (the transformers implementation, with relative_step and
@@ -409,7 +409,7 @@ void optimizer_step_reference(const TrainOptimizerSpec& spec, DeviceState& devic
     g.nan_to_num_(0.0, 0.0, 0.0);
     g.mul_(hyper.inverse_scale32);
     if (spec.max_grad_norm > 0.0) {
-        const auto norm = g.norm();
+        const auto norm = at::linalg_vector_norm(g);
         g.mul_((spec.max_grad_norm / (norm + 1e-6)).clamp_max(1.0));
     }
     g.mul_(finite);

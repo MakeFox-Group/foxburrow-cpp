@@ -387,7 +387,7 @@ torch::Tensor text_embed(LoadedTextEmbedder& embedder, const torch::Tensor& ids,
     const auto hidden = embedder.model->norm->forward(embedder.model->encode_penultimate(ids));
     const auto rows = fb::arange(fb::dim(ids, 0), last.options());   // (a plan's trace: the batch symbol)
     const auto vectors = hidden.index({rows, last}).to(torch::kFloat32);                // [B, width]
-    const auto length = vectors.norm(2, /*dim=*/{-1}, /*keepdim=*/true).clamp_min(1e-12);
+    const auto length = at::linalg_vector_norm(vectors, 2, at::IntArrayRef{-1}, /*keepdim=*/true).clamp_min(1e-12);
     return vectors.div(length);
 }
 

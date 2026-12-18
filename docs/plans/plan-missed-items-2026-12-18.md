@@ -481,6 +481,17 @@ Engine:
 - 6.7 `moss_distill_space()` follows its file; LTX step-cache settings in the INI; `restart_wait()` state
   check; the tagger cache's static; the CCCL path (D.32).
 Bot:
+- 6.8 AUDITED 12-18 (Sonnet, on a4aa791f / cd64fa7c: no HIGH; 3 MEDIUM, 4 LOW, 2 NIT). FIXED in bot
+  d1433d53 (built, test bot restarted on it): the resent message no longer becomes the job's message. It is
+  recorded in its own table `queue_resends` (qid, msg_id, tele_id, tele_chatid, date_sent; created on TEST;
+  **to create on PROD before the bot update**), so replies and votes on the first message still find the
+  picture and the job (`images_tg_info` and `queue.msg_id` are untouched), and those on the resent one find
+  them through `FoxQueue.IdByResentMessage`; an admin's press records the admin's chat, never the owner's
+  job; the follow-up (`then`) fails to its caller when the result is there at once; presses for different
+  things on one old message each wait (the notice's name carries the purpose). `ReadMessageIDAsync` and
+  `NoteResultMessageAsync` are removed again. Answered, not changed: the pressed old message cannot be
+  redrawn (that is why the result is resent); a follow-up notice raised while its resend drains waits one
+  turn of the chat's pending queue. NIT "a,emb, BREAK b" gives "a,BREAK b": to fix with the next bot change.
 - 6.8 WRITTEN 12-18 (bot a4aa791f; its audit is running; the bot build is running). A result sent again
   becomes the job's message (`SetMessageID`), so a later press on the old message finds a result message
   with a later id and gives it the buttons, or answers it, with no upload; one resend of a job at a time
@@ -740,6 +751,17 @@ Bot, embedding removal (2762d583), with Tier 5.4:
   `try_claim_stage`. Owed: the audit, one build, glucose restart, tests T1-T7 of DESIGN 1.1.
 - 1.2 (with 1.3 and 8.1): DESIGNED 12-18, rolled in below ("DESIGN 1.2 with 1.3 and 8.1: force budget per job, a withdrawn job charges nothing, the sdxl_load cancel line").
 - 2.3 (with 2.5's stored-variant defect): DESIGNED 12-18, rolled in below ("DESIGN 2.3 with 2.5's stored-variant defect: every plan kept on disk, the store's own defects").
+  - **2.3 AUDITED 12-18** (Sonnet: 3 MEDIUM, 6 LOW, NITs; all FIXED in engine c6d54cc6, re-audit running).
+    The build id is now the executable plus its DT_NEEDED closure (what was mapped at the moment of asking
+    differed from start to start, so a build would not have found its own templates); `.fpcache.<pid>.<n>.tmp`
+    is no model file and is swept; a pass a readable count rules out is not refused for an unreadable one
+    (`Runs` No / Yes / Unreadable); atom nodes fail into the same list; division class 4 "not evaluated";
+    a shared body is deleted only when the file itself does not read; the tally survives a failed startup
+    sweep; one UTF-8 trim; key records range-checked; a body hashed once. Kept, with the reason written at
+    the site: `load` waits for a sweep under its entry (shorter than the trace a miss costs).
+  - **2.2c fix audit 12-18** (Sonnet on 420c0bc6: 1 HIGH compile error, 1 MEDIUM dead base, LOWs): FIXED in
+    7ea78a70 (views share their base's layout cell; a fresh non-contiguous output is settled by proof).
+    To read on the first run: whether `pool.prove` discharges the channels-last comparisons.
   - 2.3 / 2.5b WRITTEN 12-18 (engine 89c06207 shared helpers, c91fcff1 the store, plus the budget key and
     the tests in tools/plan_rules_check.cpp: check_round_trip, check_store_form). Steps 1-10 done. Differences
     from the design, each on purpose:

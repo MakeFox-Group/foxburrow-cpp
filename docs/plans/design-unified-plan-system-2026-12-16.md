@@ -222,13 +222,13 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   FIX (written 12-18; as amended by audits 83-84 below): plan_cache.cpp. Each VariantState keeps the variant's
   read_symbols(evaluated) (C2's walk: allocation sizes, loop counts, operator geometry, plan fields, guards; plus
   the division nodes). r3_missing: (a) a symbol the variant never reads needs min(2, legal) verified values and
-  the verified range, no eighth: its plans cannot move with it,
-  and the second value (R4 agreeing at both) is §4's "R3's second value would catch it" for a dependence the
-  expressions missed; (b) a symbol verified at one value only, asked at that value, is a constant of the key in
+  the verified range, no eighth: its plans cannot move with it, and the second value (R4 agreeing at both) is
+  §4's "R3's second value would catch it" for a dependence the expressions missed; (b) a symbol verified at one value only, asked at that value, is a constant of the key in
   practice (S3's own rule: "a value that is always the same is a constant of the key"): every other symbol's
   coverage was verified at that value, so the variant is exactly as verified as one keyed on it, and a second
   value leaves the range and is traced as before. templated_memo_key: the templated tier's memo key writes "*"
-  for a symbol no variant reads once every variant has its two values; a variant that does not read a symbol
+  for a symbol no variant reads once every variant has min(2, legal) values of it and the binding lies inside
+  each one's verified range; a variant that does not read a symbol
   answers the same at all its values, guards included, and a later variant reading it brings the value back
   (variants leave only by a discard, which retires the generation). A full trace's own plans stay under the
   job's full key; the variant's answer, R4 just passed, goes under the shared key. ltx_resource_plan.cpp: a
@@ -254,9 +254,14 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   AUDIT 84 (12-18, Sonnet; c8ba922d): no HIGH/MEDIUM. Fixed (7424a577): (LOW) templated_memo_key tests the set
   non-empty before its range (a symbol with no legal value would have read end()); (LOW) the store of a new
   variant's own answer under the shared key removed (a new variant has one verified value of each symbol, so it
-  stars nothing: the store never served another value, as its comment claimed); (NIT) the unread rule tests the
+  stars nothing but a symbol with a single legal value, which has no other value to serve: the store never
+  served another value, as its comment claimed); (NIT) the unread rule tests the
   value count before the range, so its "verified at 1 of 2" reason is reachable and says what is missing; the
   FIX text above corrected (range kept, the evaluated walk).
+  AUDIT 85 (12-18, Sonnet; 7424a577, 44b2bae4): no HIGH/MEDIUM, no code defect. Fixed (text only): the
+  single-legal-value exception to "a new variant stars nothing"; "two values" written min(2, legal) in the
+  memo key's comment and the FIX text; the FIX text reflowed. Kept: a symbol with no legal value reports the
+  range reason (no such binding reaches here: plan_stage routes it to the exact tier first).
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and
@@ -592,8 +597,10 @@ Rules for this list (owner, 2026-12-16):
   vae_decode 340 -> 114, moss_vae_decode 26 -> 4). NOT SETTLED, and found why: E15 (R3 coverage that could never
   fill: unread family sizes and a size constant in practice). Items 3, 4, 5, 8, 9, 11, 12 stay open; this
   window is ended by E15's build, and the closing reading moves to a 6-hour window on E15's build.
-  WINDOW OPEN 12-18 01:21 local: glucose runs 0f849b9d (E15; plan_rules_check PASSED), fresh store; not to
-  be rebuilt or restarted until the closing reading (6 h or more) unless a defect is found.
+  WINDOW OPEN 12-18 01:33 local (re-opened after audits 83-84; the 01:21 window on 0f849b9d ran 12 min): glucose
+  runs 44b2bae4 (E15 with audits 83-84; plan_rules_check PASSED; audit 85's fixes, 12-18, are text and comments
+  only), fresh store; not to be rebuilt or restarted until the closing reading, due from 12-18 07:35 local,
+  unless a defect is found.
 - [x] **P4** INVENTORY (12-17, owner: "write it ALL, every plan, every model, every family, before a single bit
   of code runs again"). Read item by item against the code; what is still UNWRITTEN:
   - [x] **P4a** §12 "Rules, differential": a unit tool running every plan rule (plan_rules.cpp) against

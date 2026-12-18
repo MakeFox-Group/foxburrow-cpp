@@ -781,7 +781,7 @@ std::string memo_key_of(const PlanRequest& request) {
 }
 
 // The templated tier's memo key (the entry locked): memo_key_of with each symbol that no variant reads, that every
-// variant has verified at its two values, and whose value lies inside every variant's verified range (r3_missing's
+// variant has verified at min(2, legal) values, and whose value lies inside every variant's verified range (r3_missing's
 // unread rule, so a memo hit never answers where R3 would trace), written "*". A variant that does not read a
 // symbol answers the same at every value of it, guards included; a variant added later that reads it brings the
 // value back into the key (variants are only removed by a discard, which retires the generation). A variant whose
@@ -1279,7 +1279,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             cache.remember(memo_key, Memo{entry->generation, traced.plans, traced.nonzero, true});
             // Where unread symbols leave the key (recomputed: this trace's verification may have just starred one),
             // the variant's answer R4 just passed serves their every value; the trace's plans are this binding's
-            // alone. (A new variant has one verified value of each symbol, so it stars nothing.)
+            // alone. (A new variant has one verified value of each symbol, so it stars nothing a store could serve.)
             if (answer && r4_diff.empty() && entry->generation == generation && !entry->exact_only) {
                 const auto shared_key = templated_memo_key(request, entry->variants);
                 if (shared_key != memo_key) cache.remember(shared_key, Memo{generation, *answer, answer_nonzero, false});

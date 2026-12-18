@@ -632,6 +632,15 @@ Bot, embedding removal (2762d583), with Tier 5.4:
   the earlier wait as a claim does (one reader; REST is the same LAN-bound door, and tests set a budget by
   it). The composite-rollback finding (a composite's set_state throwing) cannot occur now: nothing in
   set_state throws.
+- Bot fixes RE-AUDITED 12-18 (d6efd228, 54522b4c, 0662ff85): no HIGH; all FIXED in the bot's next commit
+  ("The job's served time is the burrow's own figure"): MEDIUM, a late result frame of a burrow that lost
+  the job, naming no attempt, was credited to the new attempt (only the burrow that has the job is heard
+  now); LOW, the served time was worked out from the bot's receive clock, which grows while a terminal is
+  shown again (the engine now says `served_ms` on every terminal delivery and progress frame, and the bot
+  keeps the largest figure said: no bot clock); `a, emb,\nb` joined two lines; `a emb, b` gave `a b`;
+  `a BREAK emb BREAK` left a BREAK; the menu's name choice rested on attribute order and case. The removal
+  loop run by itself: 81 cases, 0 differ. NOT changed, recorded: full-width `：（）` are not weights or
+  groups to a burrow either, so they are left as written.
 - 1.2 audit fixes RE-AUDITED 12-18 (3702f5b8, 85b1dc9b): no compile error found, no HIGH or MEDIUM. Six LOW,
   all FIXED in "Wait-clock re-audit": a dead card or sticky fault named below a wrapper's first line was
   taken as a plain cancel (those two are read from the whole text again); the priority-hold loop did not

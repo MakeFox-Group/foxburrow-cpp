@@ -576,6 +576,17 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   traces still outnumber answers on the SDXL denoise and text ops and on every MOSS op). The window starts
   again on the build that carries E20, S9 and the plan store (2.3: variants then survive restarts, which is
   what lets traces settle across builds' restarts of one build).
+- **P3 READING 12-18 15:13 local (THE NEW WINDOW: build 15be21de from 14:33, f16cfbb2 = 68a7783f from 14:45;
+  restarts of that binary at 15:00 and 15:12 for the store's tests):** DISCARDS 0 on every op, in the log
+  and in GET /plan, across prod traffic and four targeted job sets (round42 h3classes, ltxpads, rrdb_t0,
+  rrdb_t2: 14 of 14 jobs ok). Settle checks 147 at 14:59 (differences 0, refusals 0, errors 0) and 286 by
+  15:10 after a restart. The four ops that discarded on 1ef234eb: h3_dit_sample holds 2 variants over the
+  six E20 cases (8 or more before); ltx_dit_sample traced only at new keys or with a named refusal;
+  ltx_vae_decode refused by guards only; rrdb `template+verify variant=1/1` at every size after a dtype's
+  first. The plan store carried 493 keys / 592 variants across the 15:00 restart (same directory; 39
+  `template` and 15 `template+verify` answers of the first 80 plan lines after it). NOT CLOSED: forty
+  minutes and three restarts are no window; items 3, 4, 5, 8, 9, 11, 12 stay open until hours of prod
+  traffic on this build show 0 discards and full traces falling per hour.
 
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;

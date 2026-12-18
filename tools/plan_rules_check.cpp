@@ -400,7 +400,7 @@ void check_rules(int trials, const std::string& only) {
         if (!only.empty() && k.name.find(only) == std::string::npos) continue;
         ++cases_run;
         std::vector<std::int64_t> a;
-        for (int draw = 0; draw < 1000 && (a.empty() || (k.valid && !k.valid(a))); ++draw) {
+        for (int draw = 0; draw < 1000 && (draw == 0 || (k.valid && !k.valid(a))); ++draw) {
             a.clear();
             for (const auto& s : k.symbols) a.push_back(pick(s.lo, s.hi));
         }
@@ -513,7 +513,7 @@ void check_rules(int trials, const std::string& only) {
         // (a rule that pins its sizes, or guards every other binding away, would otherwise pass unseen)
         if (case_compared == 0) fail(k.name + ": no binding compared (every one refused by a guard)");
     }
-    std::printf("rules: %d cases, %d comparisons, %d skipped (guards)\n", cases_run, compared, skipped);
+    std::printf("rules: %d cases, %d comparisons, %d skipped (a guard or the case's precondition)\n", cases_run, compared, skipped);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1357,7 +1357,8 @@ void check_chunk_loops() {
                                           std::to_string(rows) + " rows, " + std::to_string(passes) + " passes";
                         if (!result.applies) {
                             if (passes >= c.least_served)
-                                fail("chunk loops: " + what + " refused: " + result.reason);
+                                fail("chunk loops: " + what + " refused: " + result.reason +
+                                     (result.failed_guard ? ": " + compiled.variant->guard_text(*result.failed_guard) : ""));
                             // (a refusal below the floor is the loop's count, never a guard of a pass the job
                             // does not have)
                             else if (result.failed_guard)

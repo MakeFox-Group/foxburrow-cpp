@@ -615,6 +615,7 @@ add_library(foxburrow_core STATIC
     src/shared_module_guard.cpp
     src/nvfp4.cpp
     src/nvfp4_native.cpp
+    src/native_kernel_residency.cpp
     src/video_encoder.cpp
     src/vae_tile_selector.cpp
     src/zimage_pipeline.cpp
@@ -683,7 +684,7 @@ target_compile_definitions(foxburrow_core PUBLIC FMT_HEADER_ONLY)
 # The test_*/smoke/inspect/bw_bench targets were removed: they had rotted against
 # the current APIs (stale PinnedSlotPool ctor, removed foxburrow::generate, changed
 # init_global_pinned_pools arity) and broke `cmake --build build` for everyone.
-add_executable(foxburrowd src/main.cpp src/jemalloc_conf.cpp src/native_kernel_residency.cpp)
+add_executable(foxburrowd src/main.cpp src/jemalloc_conf.cpp)
 
 # Universal-retry tripwire (RT-3): retriable() defaults TRUE on the promise
 # that every stage consumes bus inputs through take_or_cached only. That
@@ -1261,8 +1262,7 @@ target_link_libraries(job_lifetime_check PRIVATE foxburrow_core Threads::Threads
 add_executable(wait_clock_check EXCLUDE_FROM_ALL tests/wait_clock_check.cpp)
 target_link_libraries(wait_clock_check PRIVATE foxburrow_core Threads::Threads)
 
-# (the pool reads its session measure from the native residency module, which is the daemon's own source)
-add_executable(video_encoder_check EXCLUDE_FROM_ALL tests/video_encoder_check.cpp src/native_kernel_residency.cpp)
+add_executable(video_encoder_check EXCLUDE_FROM_ALL tests/video_encoder_check.cpp)
 target_link_libraries(video_encoder_check PRIVATE foxburrow_core Threads::Threads)
 
 add_executable(library_pressure_check EXCLUDE_FROM_ALL tests/library_pressure_check.cpp)

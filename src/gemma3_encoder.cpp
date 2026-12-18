@@ -163,22 +163,23 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
                                                    c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     const auto host = [](const torch::Tensor& t) { return t.device().is_cpu() || t.is_meta(); };
-    // A caller's mistake, said as a plain exception: a withdrawn job's runner reads a c10::Error as the card's
-    // and anything plain as the cancel. The sizes are read inside TORCH_CHECK, as every validity check that
-    // decides nothing of a plan is (S1), and its error is said again as the plain one.
+    // A caller's mistake, said as a plain exception: its text is the mistake alone, where a c10::Error's
+    // carries LibTorch's backtrace, whose frames name CUDA whatever failed. The sizes are read inside
+    // TORCH_CHECK, as every validity check that decides nothing of a plan is (S1).
     try {
         TORCH_CHECK(host(embedding) && embedding.dim() == 3 &&
                     embedding.scalar_type() == torch::kBFloat16 && embedding.is_contiguous() &&
                     embedding.size(2) == cfg_.hidden && host(mask) && mask.dim() == 2 &&
                     mask.scalar_type() == torch::kInt64 && mask.is_contiguous() &&
                     mask.size(0) == embedding.size(0) && mask.size(1) == embedding.size(1),
-                    "Gemma requires prepared CPU embedding and mask tensors");
-    } catch (const c10::Error&) {
-        throw std::invalid_argument("Gemma requires prepared CPU embedding and mask tensors (Meta stand-ins in a plan's trace)");
+                    "Gemma requires a prepared host embedding [batch, tokens, ", cfg_.hidden,
+                    "] in bfloat16 and its int64 mask [batch, tokens], both contiguous: embedding ",
+                    fb::sizes_text(embedding), ", mask ", fb::sizes_text(mask));
+    } catch (const c10::Error& e) {
+        throw std::invalid_argument(e.what_without_backtrace());
     }
     const auto B = fb::dim(embedding, 0), T = fb::dim(embedding, 1);
-    // (the preparation's invariant: a plain exception, never a c10::Error, which a withdrawn job's runner reads
-    // as the card's; as traced, no guard)
+    // (the preparation's invariant, plain as the argument check is; as traced, no guard)
     if (real_tokens.traced_value() < 1 || real_tokens.traced_value() > T.traced_value())
         throw std::logic_error("Gemma has an invalid real-token suffix");
     // The device copies the run makes (a plan's stand-ins are Meta already: copied, as the host tensors are).

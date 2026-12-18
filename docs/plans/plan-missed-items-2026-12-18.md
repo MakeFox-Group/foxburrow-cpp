@@ -635,6 +635,21 @@ Each is answered with a recommendation where there is one; none holds any work t
    still busy with the previous video's encode, the next video does not overlap and keeps its card.
 (Further questions are added here as each remaining design comes in.)
 
+## Glucose config overrides (owner 12-18: "If glucose has weird stuff in its config, like overrides for budgets and such, remove them")
+
+- DONE in the file 12-18 (conf/foxburrow.ini is not in git; it is read at the engine's next start, which is
+  the pending build's restart): `[scheduler] urgency_premium_budget_ms = 12000` and
+  `urgency_free_budget_ms = 180000` removed. Effect: a job the bot sends without a budget (video and
+  training claims today, and the testsets) takes the compiled 120 s premium / 300 s free on glucose as on
+  every other burrow, instead of 12 s / 180 s. To prove after the restart: `/api/v1/config` or the boot log
+  shows the compiled figures.
+- Other tuning overrides in the file, NOT removed (each is a recorded decision or a machine fact; listed for
+  the owner): `overprovision_slots = 0`, `[defaults] overprovision_resident = 0`, `hires_cache_interval = 1`,
+  `job_stall_deadline_seconds = 300`, `video_mode_dwell_ms = 1500`, `video_oom_reclaim_ms = 2000`,
+  `fb_arena_reserve_mib = 256`, `[moss] fbcache*` (threshold 0.035, warmup 6), `[ltx] sched_*` and `eta`,
+  `[type-sdxl-loras] evict_priority = 0.10`, `[type-sdxl-vae] evict_priority = 2.00`, `[anima] fp8 = false`,
+  `[training] *`, and the diagnostics `pool_trace`, `thermal_trace`.
+
 ## Bot work of 12-18 not under a numbered item
 
 - Embedding removal and the negative-LoRA merge (findings B1, B3, B4, C1-C4): WRITTEN through bot

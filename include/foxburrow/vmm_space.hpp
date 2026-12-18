@@ -340,7 +340,9 @@ public:
     // bytes until release_standing, reclaiming what the arena held beyond it.
     // The bytes count as the space's own (driver_held_bytes), so native code
     // accounting does not charge them a second time.
-    std::uint64_t charge_standing(std::size_t bytes, std::string owner);
+    // `execution`, when it names a claim, planned these bytes as external: its plan falls by what is taken.
+    std::uint64_t charge_standing(std::size_t bytes, std::string owner,
+                                  const std::shared_ptr<const std::string>& execution);
     void release_standing(std::uint64_t id) noexcept;
     // Gives back up to `bytes` (granule-aligned down) of what charge_native
     // took, when the driver has been seen to hold it no longer. Returns it.

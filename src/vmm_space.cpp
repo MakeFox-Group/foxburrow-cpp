@@ -3004,7 +3004,8 @@ std::size_t VmmSpace::reclaim_for(std::size_t need) {
     return freed;
 }
 
-std::uint64_t VmmSpace::charge_standing(std::size_t bytes, std::string owner) {
+std::uint64_t VmmSpace::charge_standing(std::size_t bytes, std::string owner,
+                                        const std::shared_ptr<const std::string>& execution) {
     if (!bytes || !initialised() || abandoned()) return 0;
     if (bytes > SIZE_MAX - (gran_ - 1)) throw std::overflow_error("standing charge size overflow");
     const auto charge = align_up_(bytes, gran_);
@@ -3018,6 +3019,12 @@ std::uint64_t VmmSpace::charge_standing(std::size_t bytes, std::string owner) {
         id = ++next_standing_id_;
         standing_charges_.emplace(id, StandingCharge{taken, std::move(owner)});
         standing_bytes_.fetch_add(taken, std::memory_order_acq_rel);
+        // The part of it the execution planned as external is now the standing charge's: taken out of the
+        // claim's unspent plan in the same step, so those bytes are counted once (as standing), not twice
+        // (as standing and as the claim's room still to be used).
+        if (execution)
+            if (const auto claim = execution_claims_.find(*execution); claim != execution_claims_.end())
+                claim->second.budget.bytes[2] -= std::min(taken, execution_remaining_locked_(claim->second).bytes[2]);
     }
     try {
         (void)settle_deficit_();

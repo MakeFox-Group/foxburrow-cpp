@@ -1231,8 +1231,9 @@ public:
     }
     std::size_t charge_native(std::size_t bytes) { return space_.charge_native(bytes); }
     std::size_t refund_native(std::size_t bytes) { return space_.refund_native(bytes); }
-    std::uint64_t charge_standing(std::size_t bytes, std::string owner) {
-        return space_.charge_standing(bytes, std::move(owner));
+    std::uint64_t charge_standing(std::size_t bytes, std::string owner,
+                                  const std::shared_ptr<const std::string>& execution) {
+        return space_.charge_standing(bytes, std::move(owner), execution);
     }
     void release_standing(std::uint64_t id) noexcept { space_.release_standing(id); }
     [[nodiscard]] std::size_t native_charged() const { return space_.native_charged(); }

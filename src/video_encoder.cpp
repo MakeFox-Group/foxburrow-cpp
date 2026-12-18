@@ -1421,7 +1421,8 @@ VideoEncoderPool::Impl* VideoEncoderPool::open(const VideoEncodeParams& params, 
     else if (const auto per_mpx = native_measure(device, "nvenc_session_bytes_per_mpx"))
         bytes = static_cast<std::size_t>(*per_mpx * (static_cast<double>(params.width) * params.height / 1e6));
     if (bytes) session->standing = arena->charge_standing(bytes, "nvenc:" + std::to_string(params.width) + "x" +
-                                                                       std::to_string(params.height));
+                                                                       std::to_string(params.height),
+                                                          fb::ExecutionScope::current());
     // (the figure and the line are not worth a session: nothing after the
     // charge may throw, or the charge would outlive it)
     try {

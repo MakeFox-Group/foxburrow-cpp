@@ -142,10 +142,11 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   each middle pass carries that pass's constant start (i * stride), true only at counts that reach pass i,
   though the template folds every middle pass into one body (and the passes plan_repeat skips record no
   guards at all); (2) the tail's start was the constant (N-2) * stride of the traced count N, so its bounds
-  held at N and above only; (3) tile loops are exact up to 4 tiles (MEASURED: every stored h3_vae_decode
-  template, "head 3 no middle" at 4 tiles; decide folds h + t + 2 <= passes, and H3's passes differ at
-  both ends), and H3's two nested axes multiply: prod's 19 decode sizes on
-  glucose give 8 (rows, columns) classes, all canvases up to the single-pass cap 15, past the 8 variants a key
+  held at N and above only; (3) tile loops are exact up to 4 tiles, i.e. up to 3 repeated passes (a tile loop
+  runs count - 1 passes plus the last tile; MEASURED: every stored h3_vae_decode template, "head 3 no middle"
+  at 4 tiles; decide folds when h + t + 2 <= passes, and H3's passes differ at both ends), and H3's two nested
+  axes multiply as one key: prod's 19 decode sizes on glucose already give 8 (rows, columns) pairs, the limit,
+  and every canvas up to the single-pass cap gives 15, past the 8 variants a key
   holds (the ninth discards the template). PRECEDENT: PyTorch's symbolic shapes separate a guard (selects a
   specialisation; a broken one recompiles) from a check that only validates (torch._check, deferred to a
   runtime assert, no recompile) [docs.pytorch.org/docs/main/compile/dynamic_shapes_core_concepts.html]. A
@@ -156,14 +157,15 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   the same check at its own position and a frozen size is still caught there (the passes plan_repeat skips
   record no guards at all: the same stance); (2) a tile's start is counted from the front (i * stride) or from
   the end ((count - (N - i)) * stride), whichever narrow bounds hold at more counts (front: counts >= i + 2;
-  end: counts >= N - i; so the end form for i > (N - 2) / 2, from 3 tiles the tile before the last; with 2 it is the first, start 0): both equal
-  i * stride at the trace, and a position feeds only a narrow's precondition, which chooses no path, so
-  either form is sound and the choice only widens the counts a variant serves (plan_tiles and tile groups
-  alike); (3) H3's decode keys each axis's EXACT tile count, from the latent's sides x vae_ratio as the
-  decoder reads them: every stored
-  h3_vae_decode template on glucose shows each tile loop exact ("head 3 no middle" at 4 tiles), because a
-  loop folds only from head + tail + 2 passes and, with two rows or more, each column's stashed tail is freed
-  in the next row, outside the columns loop (bound_free pins it) at any count. So a key holds one variant per tile-count pair.
+  end: counts >= N - i), so the end form for every tile but the last with i > (N - 2) / 2, the second half
+  (with 3 or 4 tiles just the tile before the last; with 2 none: start 0): both equal i * stride at the trace,
+  and a position feeds only a narrow's precondition, which chooses no path, so either form is sound and the
+  choice only widens the counts a variant serves (plan_tiles and tile groups alike); (3) H3's decode keys each
+  axis's EXACT tile count, from the latent's sides x vae_ratio as the decoder reads them: every stored
+  h3_vae_decode template on glucose shows each tile loop exact ("head 3 no middle" at 4 tiles), and with two
+  rows or more each column's stashed tail is freed in the next row, outside the columns loop (bound_free pins
+  it) at any count (a single row's columns loop, or the rows loop, could fold from five tiles: keyed, exact).
+  So a key holds one variant per tile-count pair.
   AUDIT 77 (12-17, Sonnet; b277c42d, 885ccabf): no HIGH. Fixed: (MEDIUM) the 4+ class claimed one variant
   for every count from 4, but 4 tiles is an exact loop (and pinning makes every count exact): exact counts
   keyed, tile_count_class deleted; (LOW) the second-half rule could count a head pass from the end: only the
@@ -193,9 +195,11 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   other refusal, h3_dit_sample at 768x768 "guard 39 at foxburrowd+0x128f008", resolves to
   H3MLPImpl::forward, `rows <= 8192` (the 8192-row chunking: one pass or the chunk loop), a real decision,
   two variants by design. E13, E14 CLOSED.
-  PROOF owed: round 40 (fb_round40_h3tiles): pairs sharing tile counts, 704x416/832x448 (4x2 columns x
-  rows), 512x608/544x544 (3x3), 768x768/736x736 (4x4), and 768x512 (4x3): the second of each pair answers
-  template+verify; plan_rules_check.
+  AUDIT 81 (12-17, Sonnet; dfd0af2d): no code defect (the removed test is subsumed: snap_canvas never makes a
+  side under 32). Fixed: the start rule's comment and text (the end form covers the second half of the tiles,
+  not only the tile before the last, from 5 tiles), the stale proof-owed line, E14's wrapping, its tile/pass
+  units and its 8-pairs clause, the single-row note restored in the key comment. dfd0af2d and this fix change
+  no behaviour (comments and a subsumed test), so round 40 on 40bd5a0f proves the shipped code.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

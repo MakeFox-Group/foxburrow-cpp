@@ -235,7 +235,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             // file). MEASURED, not derived: every stored h3_vae_decode template on glucose (12-17) is exact by tile
             // count up to 4 tiles ("head 3 no middle" at 4), and with two rows or more each column's stashed tail
             // is freed in the next row, outside the columns loop, which pins it (plan_template.cpp bound_free) at
-            // any count. As one key the counts multiplied past the 8 variants it holds (design E14).
+            // any count (a single row's columns loop, or the rows loop, could fold from five tiles: keyed, exact).
+            // As one key the two axes' counts multiplied past the 8 variants it holds (design E14).
             const MinimaxH3VaeConfig windows;
             const auto& latent = inputs.front();
             if (fb::rank(latent) != 5) throw std::logic_error("H3 video decode latent must be [B, C, T, H, W]");
@@ -243,7 +244,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             const auto pixels_w = fb::raw_size(latent, 4) * windows.vae_ratio;
             // (the trace decides its windows from the canvas symbols: they must be the latent's sides, or the key
             //  and the plan would disagree on tiling)
-            if (pixels_h != geometry.height || pixels_w != geometry.width)   // (snap_canvas: never under 32)
+            // (snap_canvas never makes a side under 32, so this also refuses a zero or negative side)
+            if (pixels_h != geometry.height || pixels_w != geometry.width)
                 throw std::logic_error("H3 video decode latent " + std::to_string(pixels_w) + "x" +
                                        std::to_string(pixels_h) + " px is not the canvas " +
                                        std::to_string(geometry.width) + "x" + std::to_string(geometry.height));

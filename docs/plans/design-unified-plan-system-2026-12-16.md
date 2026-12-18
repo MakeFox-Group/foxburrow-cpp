@@ -588,6 +588,16 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   minutes and three restarts are no window; items 3, 4, 5, 8, 9, 11, 12 stay open until hours of prod
   traffic on this build show 0 discards and full traces falling per hour.
 
+**P3 READING 12-18 17:13 (glucose on e9408eff, up since 16:33; the window restarts with it, and the plan
+store is new with the build, so the first hour traces afresh).** 0 template discards, 0 plan errors or
+warnings; `/api/v1/plan`: settle_checks 394, differences 0, refusals 0, errors 0, failures 0; keys 746,
+variants 888, traces 2069, evaluations 6809, memo hits 29447. Traces per ten minutes falling as coverage
+fills: 229, 547, 123, 26, 12 (templates 282, 752, 170, 91, 50). Trace reasons: 773 "no variant yet" (new
+store), the rest "no variant applies" by tile-loop passes (98), a guard (38), an operator's workspace count
+(18): all served by a further variant, none a discard. The one discard of the earlier window (birefnet,
+15:53) is fixed and proven (plan-missed-items 2.3). No item closed: this build has 40 minutes; items 3, 4, 5,
+8, 9, 11, 12 close after hours of 0 discards with the trace rate settled.
+
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

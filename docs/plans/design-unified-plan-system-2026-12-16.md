@@ -52,6 +52,17 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   its nit (the check case's placement) fixed bbe1c97c; tools' Tensor::norm calls are real-tensor checks, not plans.
   Training (Anima and SDXL, runs 308/309 on the test bot, 12 pictures, 1 epoch) started 12-17 ~20:50 to prove
   the training path on this build.
+  PROVEN 12-17 ~21:00: both Finished on Glucose, 0 errors. Anima 24/24 steps (20 s, loss_ema 0.147), SDXL 12/12
+  (39 s, 0.111). Every train op on the exact tier as designed (train_anima_encode_latents 8, train_sdxl_cache_latents
+  7, segment/cache_text/preview/preview_decode 1 each: "exact: a new binding"). The 56 sdxl vae_encode traces of the
+  latent caching are first sightings on a fresh build's store (one per tiling candidate x bucket structure; 4
+  template fills for later buckets), not a defect.
+  Prod window 20:02-21:00 (liveread2): discards only E8's four; sdxl vae_decode's 140 first traces after the 20:01
+  new-build store wipe are one per (structure x tile candidate): prod requests differ in hires, inpaint and
+  cross-card source; round 37's 80 SDXL jobs of many sizes filled one template per tile key 18 times each. Lines
+  logged in threes are single-flight waiters (one trace, count_trace inside once()).
+  ALL PROD KINDS NOW PROVEN ON GLUCOSE except Z-Image and Flux (owner: not used): SDXL, Anima, MOSS, H3, LTX,
+  tagger, text embed, vision embed, bgremove, upscale, training.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

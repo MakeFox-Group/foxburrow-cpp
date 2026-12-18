@@ -45,6 +45,17 @@ std::size_t weight_storage_bytes(const at::Tensor& t);   // its whole storage's 
 std::int64_t weight_numel(const at::Tensor& t);
 std::vector<std::int64_t> weight_strides(const at::Tensor& t);
 bool weight_dense(const at::Tensor& t);   // non-overlapping and dense (any dimension order)
+// A kernel launch's geometry: a real tensor's sizes, read plainly, for the launch beside its data_ptr (after the
+// Meta branch's return). A Meta tensor is refused, so these numbers never reach a template (design E12).
+inline void require_launch_tensor(const at::Tensor& t) {
+    TORCH_CHECK(!t.is_meta(), "a kernel launch's geometry read from a Meta tensor (fb::launch_*): a traced path "
+                "reads sizes through fb::dim / fb::shape");
+}
+inline c10::IntArrayRef launch_sizes(const at::Tensor& t) { require_launch_tensor(t); return t.sizes(); }
+inline c10::IntArrayRef launch_strides(const at::Tensor& t) { require_launch_tensor(t); return t.strides(); }
+inline std::int64_t launch_size(const at::Tensor& t, std::int64_t i) { require_launch_tensor(t); return t.size(i); }
+inline std::int64_t launch_stride(const at::Tensor& t, std::int64_t i) { require_launch_tensor(t); return t.stride(i); }
+inline std::int64_t launch_numel(const at::Tensor& t) { require_launch_tensor(t); return t.numel(); }
 // Whether the tensor is contiguous (in `format`). Contiguity ignores size-1 dimensions' strides, so inside a
 // trace each symbolic size's "is it 1" is guarded (a plain symbol never is, S3: no guard).
 bool is_contiguous(const at::Tensor& t, at::MemoryFormat format = at::MemoryFormat::Contiguous);

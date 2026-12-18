@@ -34,8 +34,13 @@ out="$(clang-query -p "$build" --extra-arg=-Wno-error "${cuda_args[@]}" -f "$que
     echo "$out" >&2; echo "plan size check: clang-query failed on $source" >&2; exit 1; }
 # (a source that does not parse is a failure, never an empty pass: clang-query reports 0 matches for it)
 # (a here-string, not a pipe: grep -q leaving early would SIGPIPE printf, and pipefail would read that as no match)
-if grep -qE ' (fatal )?error: ' <<<"$out"; then
-    grep -E ' (fatal )?error: ' <<<"$out" >&2
+# (an error at a line's start too: clang's driver prints its own that way. Two kinds are known and harmless,
+# nvcc's own flags in compile_commands.json, which clang's driver reports and drops before the parse: an unknown
+# argument, and "-Werror all-warnings"'s operand read as an input file)
+errors="$(grep -E '(^| )(fatal )?error: ' <<<"$out" \
+          | grep -vE "^error: (unknown argument: '|no such file or directory: 'all-warnings'$)" || true)"
+if [ -n "$errors" ]; then
+    printf '%s\n' "$errors" >&2
     echo "plan size check: $source does not parse" >&2; exit 1
 fi
 matches="$(printf '%s\n' "$out" | grep -c ': note: "root" binds here' || true)"

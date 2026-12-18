@@ -110,6 +110,19 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   the seven files added to FB_PLAN_CHECKED_SOURCES. Left unchecked by design (never traced): gemma4_vision
   host decode, text_embedder/diffusion_text_model loaders, upscale_op's real-run reporting, anima_image's host
   mask, prompt_embeddings' file reader, image_ops' bgremove host prep (exact tier).
+- [ ] **E12** (FOUND 12-17, the CUDA scan: 19 unlisted .cu files with plain reads, 11 with Meta branches:
+  group_norm_nhwc, anima_fused, moss_kernels, fp8_quant, int8_convrot, h3_vdn_kernels, ltx_pixel_norm,
+  fused_norm, reduction_plan, nvfp4_quant; training kernels exact tier). Most reads are kernel launch geometry
+  (only on real tensors: they sit beside data_ptr, which a Meta tensor refuses); the rest are entry checks before
+  the Meta return (geometry bounds checked at the TRACED size only: a later larger size passes the plan unchecked
+  and fails its index-range check at run time) and a few Meta allocations. DESIGN: (1) a new accessor family
+  fb::launch_sizes / launch_numel / launch_strides (plan_access.hpp): a kernel launch's geometry, plain reads of a
+  real tensor that REFUSE a Meta tensor, so they can never feed a template, and S1 can cover the whole file;
+  (2) every pre-Meta read through fb::dim / shape / numel, the geometry bounds as Dim comparisons (guards: a
+  template serves only sizes the kernel's index range takes); (3) every such file into FB_PLAN_CHECKED_SOURCES.
+  Also: the S1 parse test missed errors at a line's start (' error:' needed a leading space); it now matches
+  them, filtering only clang's "unknown argument '-forward-unknown-to-host-compiler'" (an nvcc flag in
+  compile_commands.json, ignored by the parse).
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

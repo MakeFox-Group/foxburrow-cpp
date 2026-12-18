@@ -333,8 +333,8 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   it now reports each work field R4 compares (invocations, compute, once invocations, once compute) where R4's
   own rule says it differs, each with its baseline; R4's tolerance is one function, work_differs
   (plan_template.hpp), used by compare_plans, diagnose_use_work and the report; (LOW) a trace variant that does
-  not apply prints "n/a", not 0; (LOW) the diagnosis is bounded at 2,000 characters (it is logged and stored
-  with the discard); <cmath> dropped where nothing uses it.
+  not apply prints "n/a", not 0; (LOW) the diagnosis is bounded (it is logged and stored with the discard; its
+  final bounds are AUDIT 91's); <cmath> dropped where nothing uses it.
   AUDIT 90 (12-18, Sonnet; c557c0a1): no HIGH. Fixed before round 43 ran (stopped a third time): (LOW, a
   soundness gap R4 always had) a NaN on one side of a work field compared equal (NaN > x is false): work_differs
   now says a value that is not finite equals only the same value, so a NaN differs; (LOW) the invocation
@@ -343,6 +343,12 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   boundary through one helper, bounded_text, which the trace reason's 400-character cut now uses too (it had
   its own copy), and the exception text is bounded. Kept: {:.0f} printing (work is integer-valued; R4's 1e-9 of
   a stage's 1e13 operations is 1e4, far above the 0.5 it hides).
+  AUDIT 91 (12-18, Sonnet; 9f03eccb): no finding above LOW. Fixed before round 43 ran (stopped a fourth time):
+  (LOW) the work part's one bound could still cut the per-alternative baselines after a long use list: the
+  diagnosis is now three parts bounded alone (bytes, uses, alternatives: 800, 700 and 700 characters, about
+  2.1 KB in all, the design's earlier "2,000" corrected); (LOW) a discard on a work figure that is not finite
+  now says "(not finite)", so a NaN-made discard (none is possible today: every producer is a finite sum or
+  product of integers) is named for what it is; (NIT) bounded_text's comment states limit + 3.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

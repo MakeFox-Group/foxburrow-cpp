@@ -300,7 +300,8 @@ void LayoutHash::add(std::string_view name, std::uint64_t value) {
 
 // ---- R4 ---------------------------------------------------------------------------------------------------------
 
-// A text cut to at most `limit` bytes at a UTF-8 character boundary, "..." marking the cut.
+// A text cut at a UTF-8 character boundary to at most `limit` bytes, then "..." marking the cut (so at most
+// limit + 3 bytes).
 static std::string bounded_text(std::string text, std::size_t limit) {
     if (text.size() <= limit) return text;
     std::size_t cut = limit;
@@ -334,15 +335,20 @@ std::string compare_plans(const std::vector<StageResourcePlan>& templated, const
         if (a.operator_invocations != b.operator_invocations)
             return where + "operator_invocations" + A + std::to_string(a.operator_invocations) + B +
                    std::to_string(b.operator_invocations);
+        // (a work figure that is not finite differs from everything but itself: work_differs; named as such)
+        const auto finite = [](double x, double y) {
+            return std::isfinite(x) && std::isfinite(y) ? std::string() : std::string(" (not finite)");
+        };
         if (work_differs(a.compute_operations, b.compute_operations))
             return where + "compute_operations" + A + std::to_string(a.compute_operations) + B +
-                   std::to_string(b.compute_operations);
+                   std::to_string(b.compute_operations) + finite(a.compute_operations, b.compute_operations);
         if (a.once_operator_invocations != b.once_operator_invocations)
             return where + "once_operator_invocations" + A + std::to_string(a.once_operator_invocations) + B +
                    std::to_string(b.once_operator_invocations);
         if (work_differs(a.once_compute_operations, b.once_compute_operations))
             return where + "once_compute_operations" + A + std::to_string(a.once_compute_operations) + B +
-                   std::to_string(b.once_compute_operations);
+                   std::to_string(b.once_compute_operations) +
+                   finite(a.once_compute_operations, b.once_compute_operations);
         if (a.convolution_plans.size() != b.convolution_plans.size() || a.attention_plans.size() != b.attention_plans.size() ||
             a.sage_plans.size() != b.sage_plans.size() || a.nvfp4_plans.size() != b.nvfp4_plans.size())
             return where + "library operator counts differ";
@@ -1246,7 +1252,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                     // (each part bounded alone, so a long byte diagnosis never crowds out the work one)
                     const auto bytes = bounded_text(diagnose_replays(*used, template_record, *traced.variant, trace_record), 800);
                     // (bytes that agree with work that does not: which operator uses carry the difference)
-                    std::string work = diagnose_use_work(std::move(template_uses), std::move(trace_uses));
+                    const auto uses = bounded_text(diagnose_use_work(std::move(template_uses), std::move(trace_uses)), 700);
+                    std::string work;   // (the per-alternative report: its own bound, after the uses')
                     // (and the work no use carries: each side's baseline, the trace's compute outside its uses, kept
                     //  as a constant of the traced size; and the trace's own variant evaluated against the trace,
                     //  for a difference the trace-to-variant step made)
@@ -1305,8 +1312,11 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                             work += fmt::format("{}alternative {}: {}", work.empty() ? "" : "; ", k, parts);
                     }
                     // (bounded: the reason is logged and kept in the store)
-                    work = bounded_text(std::move(work), 1500);
-                    replays = bytes + (!bytes.empty() && !work.empty() ? "; " : "") + work;
+                    work = bounded_text(std::move(work), 700);
+                    // (at most 3 x 703 bytes and two separators: about 2.1 KB)
+                    for (const auto* part : {&uses, &work})
+                        if (!part->empty()) replays += (replays.empty() ? "" : "; ") + *part;
+                    replays = bytes + (!bytes.empty() && !replays.empty() ? "; " : "") + replays;
                 } catch (const std::exception& e) {
                     replays = bounded_text(std::string("the replays could not be compared: ") + e.what(), 400);
                 }

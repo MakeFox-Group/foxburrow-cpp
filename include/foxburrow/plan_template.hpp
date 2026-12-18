@@ -172,6 +172,18 @@ struct ReplayAllocation {
 // after which their pools differ, said with each side's maker. Empty when they agree.
 std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAllocation>& a_record,
                              const PlanVariant& b, const std::vector<ReplayAllocation>& b_record);
+// One library-operator use's work in an evaluation (PlanVariant::evaluate's `uses`): its kind and evaluated
+// geometry, how many times the loop structure runs it, and the work that adds (executions x the prepared use's).
+struct UseWork {
+    std::string kind;
+    std::vector<std::int64_t> geometry;
+    std::uint64_t executions = 0;
+    double compute = 0.0;
+};
+// Where two evaluations' operator work differs (an R4 compute or invocation mismatch whose bytes agree): the
+// uses, by kind and geometry, whose executions or work one side has and the other lacks, the first few of each
+// with the totals by kind. Empty when they agree.
+std::string diagnose_use_work(std::vector<UseWork> a, std::vector<UseWork> b);
 
 class PlanVariant {
 public:
@@ -183,7 +195,8 @@ public:
     // bodies) returns a result with `applies` false and the reason.
     // `record`, when given, receives every allocation the replay makes (ReplayAllocation).
     EvaluationResult evaluate(std::span<const std::int64_t> bindings, int cuda_index,
-                              std::vector<ReplayAllocation>* record = nullptr) const;
+                              std::vector<ReplayAllocation>* record = nullptr,
+                              std::vector<UseWork>* uses = nullptr) const;
 
     const ExprPool& pool() const noexcept { return pool_; }
     const Program& program() const noexcept { return program_; }

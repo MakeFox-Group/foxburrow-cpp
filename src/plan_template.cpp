@@ -4,6 +4,7 @@
 #include "foxburrow/size_class.hpp"
 
 #include <boost/container/small_vector.hpp>
+#include <spdlog/fmt/fmt.h>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 
@@ -1919,6 +1920,57 @@ std::int64_t count_class(std::int64_t n, const ProgramLoop& loop, std::int64_t r
 
 }  // namespace
 
+std::string diagnose_use_work(std::vector<UseWork> a, std::vector<UseWork> b) {
+    // (alike uses merged on each side: one (kind, geometry) a row, its executions and work summed)
+    const auto merged = [](std::vector<UseWork>& v) {
+        std::sort(v.begin(), v.end(), [](const UseWork& x, const UseWork& y) {
+            return std::tie(x.kind, x.geometry) < std::tie(y.kind, y.geometry);
+        });
+        std::vector<UseWork> out;
+        for (auto& w : v) {
+            if (!out.empty() && out.back().kind == w.kind && out.back().geometry == w.geometry) {
+                out.back().executions += w.executions;
+                out.back().compute += w.compute;
+            } else {
+                out.push_back(std::move(w));
+            }
+        }
+        return out;
+    };
+    const auto ma = merged(a), mb = merged(b);
+    const auto text = [](const UseWork& w) {
+        std::string g;
+        for (std::size_t i = 0; i < w.geometry.size() && i < 12; ++i) g += (i ? "x" : "") + std::to_string(w.geometry[i]);
+        if (w.geometry.size() > 12) g += "x...";
+        return w.kind + "[" + g + "] x" + std::to_string(w.executions) + " " + fmt::format("{:.0f}", w.compute);
+    };
+    std::string only_a, only_b;
+    std::size_t na = 0, nb = 0;
+    std::size_t i = 0, j = 0;
+    while (i < ma.size() || j < mb.size()) {
+        const bool take_a = j >= mb.size() ||
+                            (i < ma.size() && std::tie(ma[i].kind, ma[i].geometry) < std::tie(mb[j].kind, mb[j].geometry));
+        const bool take_b = i >= ma.size() ||
+                            (j < mb.size() && std::tie(mb[j].kind, mb[j].geometry) < std::tie(ma[i].kind, ma[i].geometry));
+        if (take_a) {
+            if (na++ < 4) only_a += (only_a.empty() ? "" : "; ") + text(ma[i]);
+            ++i;
+        } else if (take_b) {
+            if (nb++ < 4) only_b += (only_b.empty() ? "" : "; ") + text(mb[j]);
+            ++j;
+        } else {
+            if (ma[i].executions != mb[j].executions || ma[i].compute != mb[j].compute) {
+                if (na++ < 4) only_a += (only_a.empty() ? "" : "; ") + text(ma[i]);
+                if (nb++ < 4) only_b += (only_b.empty() ? "" : "; ") + text(mb[j]);
+            }
+            ++i;
+            ++j;
+        }
+    }
+    if (!na && !nb) return {};
+    return fmt::format("uses differing: {} on the first side ({}), {} on the second ({})", na, only_a, nb, only_b);
+}
+
 std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAllocation>& a_record,
                              const PlanVariant& b, const std::vector<ReplayAllocation>& b_record) {
     // Both sides' makers at index i. A variant read from the store has none: the other side's stands for it,
@@ -1961,7 +2013,7 @@ std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAlloc
 }
 
 EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, int cuda_index,
-                                       std::vector<ReplayAllocation>* record) const {
+                                       std::vector<ReplayAllocation>* record, std::vector<UseWork>* uses) const {
     EvaluationResult result;
     auto phase_start = std::chrono::steady_clock::now();
     const auto phase_end = [&](std::size_t phase) {
@@ -2109,6 +2161,13 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     std::vector<std::uint64_t> executions(program_.uses.size(), 0);
     for (std::size_t u = 0; u < program_.uses.size(); ++u)
         for (auto i = use_body_start_[u]; i < use_body_start_[u + 1]; ++i) executions[u] += body_times[use_bodies_[i]];
+    if (uses)
+        for (std::size_t u = 0; u < program_.uses.size(); ++u) {
+            UseWork work{program_.uses[u].kind, {}, executions[u],
+                         static_cast<double>(executions[u]) * prepared[u]->compute_operations};
+            for (const auto e : program_.uses[u].geometry) work.geometry.push_back(values.at(e));
+            uses->push_back(std::move(work));
+        }
     // the drafts' plans, then one pass over the uses adding each to the drafts it serves (a use names its
     // drafts: a pass per draft over every use, asking each whether it served, made the phase drafts x uses)
     result.plans.reserve(drafts_.size());

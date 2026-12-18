@@ -1235,9 +1235,14 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             if (still_current) {
                 try {
                     std::vector<ReplayAllocation> template_record, trace_record;
-                    (void)used->evaluate(request.bindings, request.key.cuda_index(), &template_record);
-                    (void)traced.variant->evaluate(request.bindings, request.key.cuda_index(), &trace_record);
+                    std::vector<UseWork> template_uses, trace_uses;
+                    (void)used->evaluate(request.bindings, request.key.cuda_index(), &template_record, &template_uses);
+                    (void)traced.variant->evaluate(request.bindings, request.key.cuda_index(), &trace_record,
+                                                   &trace_uses);
                     replays = diagnose_replays(*used, template_record, *traced.variant, trace_record);
+                    // (bytes that agree with work that does not: which operator uses carry the difference)
+                    if (const auto work = diagnose_use_work(std::move(template_uses), std::move(trace_uses)); !work.empty())
+                        replays += (replays.empty() ? "" : "; ") + work;
                 } catch (const std::exception& e) {
                     replays = std::string("the replays could not be compared: ") + e.what();
                 }

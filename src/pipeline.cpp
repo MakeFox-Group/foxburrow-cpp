@@ -1666,10 +1666,14 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             rstate.base_ratio  = req.regional_base_ratio > 0.0f
                                ? req.regional_base_ratio : 0.2f;
         }
-        rstate.region_masks = build_region_masks(
-            rp_parsed.regions, H_latent, W_latent, device, dtype);
+        // (the base pass's masks; a hires stage, resume_mode, never runs the base pass and builds its own at the
+        // hires latent below: building these there too blurred at req/8 where its plan's trace, handed the
+        // stage's latent as H_latent, blurred at the hires sizes -- a convolution the plan never declared, E17)
+        if (!resume_mode)
+            rstate.region_masks = build_region_masks(rp_parsed.regions, H_latent, W_latent, device, dtype);
         spdlog::info("regional/attn: state ready — region_embeds={}, masks={}, uncond={}",
-                     fb::sizes_text(rstate.region_embeds), fb::sizes_text(rstate.region_masks),
+                     fb::sizes_text(rstate.region_embeds),
+                     rstate.region_masks.defined() ? fb::sizes_text(rstate.region_masks) : std::string("at hires"),
                      rstate.uncond_region_embeds.defined() ? "per-region" : "shared");
     }
 

@@ -293,6 +293,29 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   "grid's to_out merge path" wording (the merge runs on every attention-mode regional job); size_reads.query's
   comment still exempting Dropout; unet.cpp's member comment. The comment edits follow round 42's build and
   change no behaviour.
+  ROUND 42 (12-18 03:17, glucose on 022c2082, plan_rules_check PASSED; the runner refused video_workers 0, so the
+  set ran alone after the restart): 7/12 ok, 5 errors (every hires job), 4 discards. The dropout operator gone
+  (no "no shape rule" anywhere); two new defects: E17 and E18.
+- [ ] **E17** (FOUND 12-18, round 42: every regional hires job failed in denoise_hires, "convolution geometry
+  omitted from stage plan", a blur convolution of [2,1,222,128] with a 95-tall kernel against the plan's
+  [2,1,332,192] with 141.) Cause: pipeline.cpp's regional setup built the base pass's masks (build_region_masks
+  at H_latent, W_latent) in every stage, the hires one too (resume_mode), which then rebuilds them at the hires
+  latent. At run time H_latent is req/8 (the base latent); in the plan's trace it is the stage's own latent
+  (metadata_latent_hw, the hires one), so the trace blurred at the hires sizes twice and the run blurred at the
+  base sizes first: a convolution the plan never declared. FIX (written 12-18): the base masks are built only
+  when the base pass runs (!resume_mode); a hires stage builds its masks once, at its own latent, as the trace
+  does. (Latent mode was not affected: its masks are built lazily from the stage's latent and reset for hires.)
+- [ ] **E18** (FOUND 12-18, round 42: 4 discards, sdxl denoise_base regional at 832x1216 and 768x1024, both
+  cards, "verification: compute_operations template 78500522007040, trace 78500521481728" (and 59777804620800
+  against 59777804304384): the template over by 525,312 and 316,416 operations, 7e-9 and 5e-9 of the total,
+  past R4's 1e-9; every byte field agreed, so no replay diagnosis was printed.) The template's compute is the
+  trace's with its uses' part replaced by the evaluated uses' (plan_template.cpp: plan.compute_operations -
+  traced_use_compute + the uses' sum), so a use whose evaluated work at another size differs from the trace's,
+  or work outside a use, shows only here. DIAGNOSIS WRITTEN (12-18, kept: a permanent part of R4's message):
+  PlanVariant::evaluate records each use's kind, evaluated geometry, executions and work on request (UseWork),
+  and an R4 mismatch evaluates the used variant and the trace's own at the job's bindings and appends
+  diagnose_use_work (the uses, by kind and geometry, whose executions or work differ, the first four a side),
+  so round 43 names the use. The cause is found from that, not guessed.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

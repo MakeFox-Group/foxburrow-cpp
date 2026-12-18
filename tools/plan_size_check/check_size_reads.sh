@@ -3,6 +3,7 @@
 # usage: check_size_reads.sh <build dir with compile_commands.json> <query file> <source> [header regex]
 # With a header regex, the matchers also cover the inline code of the headers whose paths match it.
 set -euo pipefail
+[ $# -ge 3 ] || { sed -n 3p "$0" | sed 's/^# //' >&2; exit 1; }
 build="$1"; query="$2"; source="$3"; headers="${4:-}"
 if [ -n "$headers" ]; then
     case "$headers" in *'"'*) echo "plan size check: a header regex cannot hold a double quote" >&2; exit 1;; esac

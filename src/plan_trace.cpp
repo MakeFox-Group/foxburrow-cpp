@@ -112,7 +112,12 @@ struct PlanTrace::State {
     std::size_t skipped_nonzero = 0;
     std::vector<std::string> names;
     std::unordered_map<std::string, std::uint32_t> name_ids;
-    std::unordered_set<std::string> rule_names;   // (GuardRecord::rule views: node-based, so addresses stay put)
+    // (GuardRecord::rule views: node-based, so addresses stay put; transparent, so a lookup by view allocates nothing)
+    struct NameHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+    std::unordered_set<std::string, NameHash, std::equal_to<>> rule_names;
     std::vector<std::int64_t> symbol_values;
     std::unordered_map<const c10::TensorImpl*, LayoutEntry> layouts;
     std::vector<Frame> frames;
@@ -651,7 +656,7 @@ void PlanTrace::record_guard(const Guard& guard, const void* site) {
     std::string_view rule;
     if (!asking_rule.empty()) {
         // (looked up before inserting: a guard inside a rule is common, a new rule name rare)
-        auto it = state_->rule_names.find(std::string(asking_rule));
+        auto it = state_->rule_names.find(asking_rule);
         if (it == state_->rule_names.end()) it = state_->rule_names.emplace(asking_rule).first;
         rule = *it;
     }

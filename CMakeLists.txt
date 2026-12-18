@@ -694,6 +694,13 @@ add_custom_command(TARGET foxburrowd POST_BUILD
 set(FB_PLAN_CHECKED_SOURCES
     src/minimax_h3_dit.cpp
     src/nvfp4_w4a16.cu
+    src/brownian_tree.cpp
+    src/tagger.cpp
+    src/jtp3.cpp
+    src/hydra35.cpp
+    src/dit_common.cpp
+    src/clip_l.cpp
+    src/clip_g.cpp
     src/minimax_h3_pipeline.cpp
     src/minimax_h3_audio_vae.cpp
     src/minimax_h3_vae.cpp

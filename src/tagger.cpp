@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/tagger.hpp"
@@ -42,16 +43,16 @@ torch::Tensor SigLIPBlockImpl::forward(const torch::Tensor& x) {
     // ---- attention sub-block ----
     auto y = norm1->forward(x);                              // [B, N, D]
     auto qkv_out = qkv->forward(y);                          // [B, N, 3D]
-    auto B = x.size(0), N = x.size(1);
+    const auto B = fb::dim(x, 0), N = fb::dim(x, 1);
     auto split = qkv_out.chunk(3, /*dim=*/-1);
     // [B, N, D] -> [B, N, H, d] -> [B, H, N, d]
-    auto q = split[0].view({B, N, num_heads_, head_dim_}).transpose(1, 2);
-    auto k = split[1].view({B, N, num_heads_, head_dim_}).transpose(1, 2);
-    auto v = split[2].view({B, N, num_heads_, head_dim_}).transpose(1, 2);
+    auto q = fb::view(split[0], {B, N, num_heads_, head_dim_}).transpose(1, 2);
+    auto k = fb::view(split[1], {B, N, num_heads_, head_dim_}).transpose(1, 2);
+    auto v = fb::view(split[2], {B, N, num_heads_, head_dim_}).transpose(1, 2);
     auto attn = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
     // [B, H, N, d] -> [B, N, H, d] -> [B, N, D]
-    attn = attn.transpose(1, 2).contiguous().view({B, N, num_heads_ * head_dim_});
+    attn = fb::view(attn.transpose(1, 2).contiguous(), {B, N, num_heads_ * head_dim_});
     auto x1 = x + proj->forward(attn);
 
     // ---- MLP sub-block ----
@@ -78,20 +79,18 @@ AttentionPoolLatentImpl::AttentionPoolLatentImpl(int dim, int num_heads, int mlp
 
 torch::Tensor AttentionPoolLatentImpl::forward(const torch::Tensor& x) {
     // x: [B, N, D] (N = 729 patch tokens).
-    const auto B = x.size(0);
-    const auto N = x.size(1);
-    const auto D = x.size(2);
+    const auto B = fb::dim(x, 0);
+    const auto N = fb::dim(x, 1);
+    const auto D = fb::dim(x, 2);
 
     // Expand the single learned latent into [B, 1, D] and project to q.
-    auto q_latent = latent.expand({B, -1, -1}).to(x.dtype());
+    auto q_latent = fb::expand(latent, {B, 1, D}).to(x.dtype());
     // [B, 1, D] → [B, 1, H, d] → [B, H, 1, d]
-    auto q_proj = q->forward(q_latent)
-                   .view({B, 1, num_heads_, head_dim_})
+    auto q_proj = fb::view(q->forward(q_latent), {B, 1, num_heads_, head_dim_})
                    .transpose(1, 2);
 
     // [B, N, 2D] → [2, B, H, N, d]
-    auto kv_proj = kv->forward(x)
-                     .view({B, N, 2, num_heads_, head_dim_})
+    auto kv_proj = fb::view(kv->forward(x), {B, N, 2, num_heads_, head_dim_})
                      .permute({2, 0, 3, 1, 4});
     auto k_proj = kv_proj[0];
     auto v_proj = kv_proj[1];
@@ -99,7 +98,7 @@ torch::Tensor AttentionPoolLatentImpl::forward(const torch::Tensor& x) {
     auto attn = foxburrow::managed_attention(
         q_proj, k_proj, v_proj, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
     // [B, H, 1, d] → [B, 1, H, d] → [B, 1, D]
-    attn = attn.transpose(1, 2).contiguous().view({B, 1, D});
+    attn = fb::view(attn.transpose(1, 2).contiguous(), {B, 1, D});
     auto attn_proj = proj->forward(attn);
 
     // Residual #1: latent + attention output.
@@ -284,13 +283,14 @@ torch::Tensor jtp_preprocess(const torch::Tensor& rgba_u8_hwc,
                              torch::Device device,
                              c10::ScalarType dtype)
 {
-    if (rgba_u8_hwc.dim() != 3) {
+    if (fb::rank(rgba_u8_hwc) != 3) {
         throw std::invalid_argument("jtp_preprocess: input must be [H, W, C]");
     }
+    const auto picture = fb::weight_sizes(rgba_u8_hwc);   // (a host picture: preparation, never traced)
     if (rgba_u8_hwc.scalar_type() != torch::kUInt8) {
         throw std::invalid_argument("jtp_preprocess: input must be uint8");
     }
-    const auto C_in = rgba_u8_hwc.size(2);
+    const auto C_in = picture[2];
     if (C_in != 3 && C_in != 4) {
         throw std::invalid_argument("jtp_preprocess: expected 3 or 4 channel input");
     }
@@ -299,9 +299,9 @@ torch::Tensor jtp_preprocess(const torch::Tensor& rgba_u8_hwc,
     // We resize the uint8 image BEFORE converting to float, exactly like PIL
     // does, so the per-output renormalization in stb's resize and PIL's
     // precompute_coeffs see the same input space.
-    auto dims = fit_dims(rgba_u8_hwc.size(0), rgba_u8_hwc.size(1), kJTPImageSize);
+    auto dims = fit_dims(picture[0], picture[1], kJTPImageSize);
     torch::Tensor resized;
-    if (dims.first != rgba_u8_hwc.size(0) || dims.second != rgba_u8_hwc.size(1)) {
+    if (dims.first != picture[0] || dims.second != picture[1]) {
         resized = lanczos_resize_u8(rgba_u8_hwc,
                                     static_cast<int>(dims.first),
                                     static_cast<int>(dims.second));
@@ -323,7 +323,8 @@ torch::Tensor jtp_preprocess(const torch::Tensor& rgba_u8_hwc,
 
     // Pad or center-crop to exactly 384×384. After fit_dims at least one dim
     // equals 384; the other is ≤ 384, so we right/bottom-pad with gray 0.5.
-    const int64_t Ht = x.size(2), Wt = x.size(3);
+    const auto host_sizes = fb::weight_sizes(x);   // (host preparation)
+    const int64_t Ht = host_sizes[2], Wt = host_sizes[3];
     if (Ht < kJTPImageSize || Wt < kJTPImageSize) {
         auto canvas = torch::full({1, 3, kJTPImageSize, kJTPImageSize}, 0.5f,
                                   torch::TensorOptions().dtype(torch::kFloat32));
@@ -348,13 +349,13 @@ std::vector<TagResult> jtp_top_tags(const torch::Tensor& probs,
                                     float threshold, int top_k)
 {
     auto p = probs.to(torch::kFloat32).cpu().contiguous();
-    if (p.dim() != 1) throw std::invalid_argument("jtp_top_tags: probs must be 1-D");
-    const auto n = p.size(0);
+    if (fb::rank(p) != 1) throw std::invalid_argument("jtp_top_tags: probs must be 1-D");
+    const auto n = fb::weight_numel(p);   // (host probabilities)
     if (n != static_cast<int64_t>(tags.size())) {
         throw std::invalid_argument("jtp_top_tags: probs/tags size mismatch");
     }
 
-    auto [values, indices] = p.topk(std::min<int64_t>(top_k, n));
+    auto [values, indices] = fb::topk(p, std::min<int64_t>(top_k, n));
     auto v = values.contiguous();
     auto i = indices.to(torch::kLong).contiguous();
 
@@ -362,7 +363,7 @@ std::vector<TagResult> jtp_top_tags(const torch::Tensor& probs,
     out.reserve(static_cast<size_t>(top_k));
     auto* v_ptr = v.data_ptr<float>();
     auto* i_ptr = i.data_ptr<int64_t>();
-    for (int64_t k = 0; k < v.size(0); ++k) {
+    for (int64_t k = 0, kept = fb::weight_numel(v); k < kept; ++k) {
         const float score = v_ptr[k];
         if (score < threshold) break;
         out.push_back({tags[i_ptr[k]], score});

@@ -26,8 +26,8 @@ CLIPGAttentionImpl::CLIPGAttentionImpl(int hidden_size, int num_heads)
 }
 
 torch::Tensor CLIPGAttentionImpl::forward(const torch::Tensor& x) {
-    const auto B = x.size(0);
-    const auto T = x.size(1);
+    const auto B = fb::dim(x, 0);
+    const auto T = fb::dim(x, 1);
     const auto H = num_heads_ * head_dim_;
 
     // qkv: [B, T, 3H]
@@ -57,7 +57,7 @@ torch::Tensor CLIPGAttentionImpl::forward(const torch::Tensor& x) {
         if (const auto* adapter = train::AdapterScope::find(&adapter_tags[static_cast<std::size_t>(index)]))
             slice = train::apply_linear_adapter(*adapter, x, slice,
                 in_proj_weight.narrow(0, index * H, H), in_proj_bias.narrow(0, index * H, H));
-        return slice.contiguous().view({B, T, num_heads_, head_dim_}).transpose(1, 2);
+        return fb::view(slice.contiguous(), {B, T, num_heads_, head_dim_}).transpose(1, 2);
     };
     auto q = part(0);
     auto k = part(1);
@@ -66,7 +66,7 @@ torch::Tensor CLIPGAttentionImpl::forward(const torch::Tensor& x) {
     auto out = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/true);
 
-    out = out.transpose(1, 2).contiguous().view({B, T, H});
+    out = fb::view(out.transpose(1, 2).contiguous(), {B, T, H});
     return out_proj->forward(out);
 }
 
@@ -132,11 +132,11 @@ CLIPGEncoderImpl::CLIPGEncoderImpl(int hidden_size, int num_heads, int ffn_size,
 std::pair<torch::Tensor, torch::Tensor>
 CLIPGEncoderImpl::forward(const torch::Tensor& input_ids, int return_layer,
                           const torch::Tensor& keep, const torch::Tensor& replace) {
-    const auto T = input_ids.size(-1);
+    const auto T = fb::dim(input_ids, -1);
     auto x = token_embedding->forward(input_ids);
     if (replace.defined()) x = x * keep + replace;
     // positional_embedding is shape [max_pos, hidden]; broadcast over batch.
-    x = x + positional_embedding.slice(0, 0, T).unsqueeze(0);
+    x = x + fb::slice(positional_embedding, 0, 0, T).unsqueeze(0);
 
     const int n = num_layers_;
     const int target = (return_layer < 0) ? (n + return_layer + 1) : return_layer;
@@ -161,7 +161,7 @@ CLIPGEncoderImpl::forward(const torch::Tensor& input_ids, int return_layer,
     // EOS position: argmax of input_ids along last dim (BOS=49406 < EOS=49407 < pad).
     // For CLIP-G we pad with 0, so EOS is the max id in each row.
     auto eos_idx = input_ids.argmax(/*dim=*/-1);  // [B]
-    auto batch_idx = torch::arange(input_ids.size(0), input_ids.options().dtype(torch::kLong));
+    auto batch_idx = fb::arange(fb::dim(input_ids, 0), input_ids.options().dtype(torch::kLong));
     auto eos_features = last.index({batch_idx, eos_idx});  // [B, hidden]
     auto pooled = fb::matmul(eos_features, text_projection);
 
@@ -173,14 +173,14 @@ std::pair<torch::Tensor, torch::Tensor>
 CLIPGEncoderImpl::forward_masked(const torch::Tensor& input_ids, const torch::Tensor& eos_mask,
                                  int return_layer) {
     if (stream_host) throw std::logic_error("CLIP-G training forward requires a resident encoder");
-    const auto T = input_ids.size(-1);
+    const auto T = fb::dim(input_ids, -1);
     const int n = num_layers_;
     const int target = (return_layer < 0) ? (n + return_layer + 1) : return_layer;
     if (target < 1 || target > n) throw std::out_of_range("CLIP-G return_layer out of range");
-    if (eos_mask.dim() != 3 || eos_mask.size(0) != input_ids.size(0) || eos_mask.size(1) != T
-        || eos_mask.size(2) != 1)
+    if (fb::rank(eos_mask) != 3 || fb::dim(eos_mask, 0) != fb::dim(input_ids, 0) || fb::dim(eos_mask, 1) != T
+        || fb::dim(eos_mask, 2) != 1)
         throw std::invalid_argument("CLIP-G EOS mask must be [B, T, 1]");
-    auto h = token_embedding->forward(input_ids) + positional_embedding.slice(0, 0, T).unsqueeze(0);
+    auto h = token_embedding->forward(input_ids) + fb::slice(positional_embedding, 0, 0, T).unsqueeze(0);
     torch::Tensor seq_out;
     for (int i = 0; i < n; ++i) {
         h = transformer->resblocks[static_cast<std::size_t>(i)]->as<CLIPGResBlockImpl>()->forward(h);

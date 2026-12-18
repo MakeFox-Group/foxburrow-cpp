@@ -71,13 +71,12 @@ torch::Tensor Hydra35MidBlockImpl::forward(const torch::Tensor& x,
                                            const torch::Tensor& attn_mask)
 {
     // x: [B, C, attn_dim]. q_proj then split heads: [B, H, C, E], RMSNorm'd.
-    const auto B = x.size(0);
-    const auto C = x.size(1);
-    const auto attn_dim = x.size(2);
-    const auto H = attn_dim / head_dim_;
+    const auto B = fb::dim(x, 0);
+    const auto C = fb::dim(x, 1);
+    const auto attn_dim = fb::dim(x, 2);
+    const auto H = foxburrow::plan::floordiv(attn_dim, head_dim_);
 
-    auto q = q_proj->forward(x)
-                 .view({B, C, H, head_dim_})
+    auto q = fb::view(q_proj->forward(x), {B, C, H, head_dim_})
                  .permute({0, 2, 1, 3});           // [B, H, C, E]
     q = rms_norm_no_affine35(q);
 
@@ -86,7 +85,7 @@ torch::Tensor Hydra35MidBlockImpl::forward(const torch::Tensor& x,
 
     auto a = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/mask_opt, /*dropout_p=*/0.0, /*is_causal=*/false);
-    a = a.transpose(1, 2).contiguous().view({B, C, attn_dim});
+    a = fb::view(a.transpose(1, 2).contiguous(), {B, C, attn_dim});
 
     auto h = x + o_proj->forward(a);
     h = h + ff->forward(h);
@@ -115,18 +114,17 @@ Hydra35PoolImpl::Hydra35PoolImpl(const Hydra35PoolConfig& cfg)
 torch::Tensor Hydra35PoolImpl::forward(const torch::Tensor& x,
                                        const torch::Tensor& attn_mask)
 {
-    const auto B = x.size(0);
-    const auto S = x.size(1);
+    const auto B = fb::dim(x, 0);
+    const auto S = fb::dim(x, 1);
 
     // Saved q carries its RMSNorm baked in (pool.py normalises q at init and
     // the checkpoint stores the result) — use as-is, same as JTP-3.
-    auto q_b = q.unsqueeze(0)
-                .expand({B, n_heads_, cfg_.n_classes, cfg_.head_dim})
+    auto q_b = fb::expand(q.unsqueeze(0), {B, n_heads_, cfg_.n_classes, cfg_.head_dim})
                 .to(x.dtype());
 
     auto kv_out = kv->forward(x);                       // [B, S, 2*attn_dim]
     // rearrange "B S (n h e) -> n B h S e", n=2
-    auto kv_5d = kv_out.view({B, S, 2, n_heads_, cfg_.head_dim})
+    auto kv_5d = fb::view(kv_out, {B, S, 2, n_heads_, cfg_.head_dim})
                        .permute({2, 0, 3, 1, 4});       // [2, B, H, S, E]
     auto k = rms_norm_no_affine35(kv_5d[0]);
     auto v = kv_5d[1];
@@ -136,8 +134,7 @@ torch::Tensor Hydra35PoolImpl::forward(const torch::Tensor& x,
 
     auto a = foxburrow::managed_attention(
         q_b, k, v, /*attn_mask=*/mask_opt, /*dropout_p=*/0.0, /*is_causal=*/false);
-    auto h = a.transpose(1, 2).contiguous()
-              .view({B, cfg_.n_classes, cfg_.attn_dim});
+    auto h = fb::view(a.transpose(1, 2).contiguous(), {B, cfg_.n_classes, cfg_.attn_dim});
 
     h = h + ff->forward(h);
 
@@ -339,12 +336,13 @@ JTP3Patches hydra35_preprocess(const torch::Tensor& rgba_or_rgb_u8_hwc,
                                torch::Device device, c10::ScalarType dtype,
                                int max_seq_len, int patch_size)
 {
-    if (rgba_or_rgb_u8_hwc.dim() != 3 ||
+    if (fb::rank(rgba_or_rgb_u8_hwc) != 3 ||
         rgba_or_rgb_u8_hwc.scalar_type() != torch::kUInt8)
         throw std::invalid_argument("hydra35_preprocess: input must be [H, W, C] uint8");
-    const auto Hi = static_cast<int>(rgba_or_rgb_u8_hwc.size(0));
-    const auto Wi = static_cast<int>(rgba_or_rgb_u8_hwc.size(1));
-    const auto Ci = static_cast<int>(rgba_or_rgb_u8_hwc.size(2));
+    const auto picture = fb::weight_sizes(rgba_or_rgb_u8_hwc);   // (a host picture: preparation)
+    const auto Hi = static_cast<int>(picture[0]);
+    const auto Wi = static_cast<int>(picture[1]);
+    const auto Ci = static_cast<int>(picture[2]);
     if (Ci != 3 && Ci != 4)
         throw std::invalid_argument("hydra35_preprocess: expected 3 or 4 channels");
 

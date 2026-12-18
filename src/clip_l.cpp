@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/block_prefetcher.hpp"
@@ -31,18 +32,18 @@ CLIPLSelfAttnImpl::CLIPLSelfAttnImpl(int hidden_size, int num_heads)
 }
 
 torch::Tensor CLIPLSelfAttnImpl::forward(const torch::Tensor& x) {
-    const auto B = x.size(0);
-    const auto T = x.size(1);
+    const auto B = fb::dim(x, 0);
+    const auto T = fb::dim(x, 1);
 
-    auto q = q_proj->forward(x).view({B, T, num_heads_, head_dim_}).transpose(1, 2);
-    auto k = k_proj->forward(x).view({B, T, num_heads_, head_dim_}).transpose(1, 2);
-    auto v = v_proj->forward(x).view({B, T, num_heads_, head_dim_}).transpose(1, 2);
+    auto q = fb::view(q_proj->forward(x), {B, T, num_heads_, head_dim_}).transpose(1, 2);
+    auto k = fb::view(k_proj->forward(x), {B, T, num_heads_, head_dim_}).transpose(1, 2);
+    auto v = fb::view(v_proj->forward(x), {B, T, num_heads_, head_dim_}).transpose(1, 2);
 
     // libtorch's SDPA handles causal masking, scaling, and fp16 dispatch.
     auto out = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/true);
 
-    out = out.transpose(1, 2).contiguous().view({B, T, num_heads_ * head_dim_});
+    out = fb::view(out.transpose(1, 2).contiguous(), {B, T, num_heads_ * head_dim_});
     return out_proj->forward(out);
 }
 
@@ -100,8 +101,8 @@ CLIPLEncoderImpl::CLIPLEncoderImpl(int hidden_size, int num_heads, int ffn_size,
 
 torch::Tensor CLIPLEncoderImpl::forward(const torch::Tensor& input_ids, int return_layer,
                                         const torch::Tensor& keep, const torch::Tensor& replace) {
-    const auto T = input_ids.size(-1);
-    auto positions = torch::arange(T, torch::TensorOptions().dtype(torch::kLong).device(input_ids.device()));
+    const auto T = fb::dim(input_ids, -1);
+    auto positions = fb::arange(T, torch::TensorOptions().dtype(torch::kLong).device(input_ids.device()));
     positions = positions.unsqueeze(0).expand_as(input_ids);
 
     auto tokens = embeddings->token_embedding->forward(input_ids);

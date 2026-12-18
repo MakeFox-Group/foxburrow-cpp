@@ -63,11 +63,10 @@ torch::Tensor NaFlexEmbedsImpl::forward(const torch::Tensor& patches,
 {
     // patches: [B, S, 768]  (S = max_seq_len, padded with zeros)
     // patch_coord: [B, S, 2] (y, x); padding is (0, 0).
-    if (patches.dim() != 3 || patches.size(2) != kJTP3PatchInDim) {
-        throw std::invalid_argument("NaFlexEmbeds: expected [B, S, 768] patches");
-    }
+    TORCH_CHECK(fb::rank(patches) == 3 && fb::dim(patches, 2) == kJTP3PatchInDim,
+                "NaFlexEmbeds: expected [B, S, 768] patches");
     auto x = proj->forward(patches);   // [B, S, 1152]
-    const auto B = x.size(0);
+    const auto B = fb::raw_size(x, 0);   // (the batch is structure: a host loop over its images)
 
     // Compute grid sizes (Hp, Wp) per batch — max coord + 1. For padding
     // entries the coord is (0, 0); they don't influence the max as long as
@@ -122,14 +121,14 @@ torch::Tensor NaFlexAttentionImpl::forward(const torch::Tensor& x,
                                            const torch::Tensor& attn_mask)
 {
     // x: [B, S, 1152]
-    const auto B = x.size(0);
-    const auto S = x.size(1);
+    const auto B = fb::dim(x, 0);
+    const auto S = fb::dim(x, 1);
     auto h = qkv->forward(x);                        // [B, S, 3456]
     auto chunks = h.chunk(3, /*dim=*/-1);            // 3 × [B, S, 1152]
     const int head_dim = kJTP3EmbedDim / kJTP3NumHeads;   // 72
-    auto q = chunks[0].view({B, S, kJTP3NumHeads, head_dim}).transpose(1, 2);
-    auto k = chunks[1].view({B, S, kJTP3NumHeads, head_dim}).transpose(1, 2);
-    auto v = chunks[2].view({B, S, kJTP3NumHeads, head_dim}).transpose(1, 2);
+    auto q = fb::view(chunks[0], {B, S, kJTP3NumHeads, head_dim}).transpose(1, 2);
+    auto k = fb::view(chunks[1], {B, S, kJTP3NumHeads, head_dim}).transpose(1, 2);
+    auto v = fb::view(chunks[2], {B, S, kJTP3NumHeads, head_dim}).transpose(1, 2);
 
     // SDPA accepts a bool mask broadcasting over heads. attn_mask is [B, 1, 1, S].
     torch::Tensor mask_opt;
@@ -137,7 +136,7 @@ torch::Tensor NaFlexAttentionImpl::forward(const torch::Tensor& x,
 
     auto attn = foxburrow::managed_attention(
         q, k, v, /*attn_mask=*/mask_opt, /*dropout_p=*/0.0, /*is_causal=*/false);
-    attn = attn.transpose(1, 2).contiguous().view({B, S, kJTP3EmbedDim});
+    attn = fb::view(attn.transpose(1, 2).contiguous(), {B, S, kJTP3EmbedDim});
     return proj->forward(attn);
 }
 
@@ -210,8 +209,8 @@ torch::Tensor HydraPoolImpl::forward(const torch::Tensor& x,
                                      const torch::Tensor& attn_mask)
 {
     // x: [B, S, input_dim]
-    const auto B = x.size(0);
-    const auto S = x.size(1);
+    const auto B = fb::dim(x, 0);
+    const auto S = fb::dim(x, 1);
 
     // q is pre-normalized in the saved state. The reference's app.py
     // injects `state_dict["attn_pool._extra_state"] = {"q_normed": True}`
@@ -219,13 +218,13 @@ torch::Tensor HydraPoolImpl::forward(const torch::Tensor& x,
     // as-is. Empirically the saved tensor has RMS=1.0 ± 0.0004 per
     // (head, class) row, confirming the norm is already baked in.
     // q: [H, C, D] → [B, H, C, D]
-    auto q_b = q.unsqueeze(0).expand({B, n_heads_, cfg_.n_classes, cfg_.head_dim})
+    auto q_b = fb::expand(q.unsqueeze(0), {B, n_heads_, cfg_.n_classes, cfg_.head_dim})
                 .to(x.dtype());
 
     // kv: [B, S, 2*attn_dim] → split → reshape to [B, H, S, D] each
     auto kv_out = kv->forward(x);
     // rearrange "B S (n h e) -> n B h S e" with n=2, h=n_heads, e=head_dim
-    auto kv_5d = kv_out.view({B, S, 2, n_heads_, cfg_.head_dim})
+    auto kv_5d = fb::view(kv_out, {B, S, 2, n_heads_, cfg_.head_dim})
                        .permute({2, 0, 3, 1, 4});       // [2, B, H, S, D]
     auto k = kv_5d[0];
     auto v = kv_5d[1];
@@ -240,8 +239,7 @@ torch::Tensor HydraPoolImpl::forward(const torch::Tensor& x,
     auto attn = foxburrow::managed_attention(
         q_b, k, v, /*attn_mask=*/mask_opt, /*dropout_p=*/0.0, /*is_causal=*/false);
     // attn: [B, H, n_classes, D] → [B, n_classes, attn_dim]
-    auto a = attn.transpose(1, 2).contiguous()
-                 .view({B, cfg_.n_classes, cfg_.attn_dim});
+    auto a = fb::view(attn.transpose(1, 2).contiguous(), {B, cfg_.n_classes, cfg_.attn_dim});
 
     // Feedforward sub-block with residual.
     if (has_ff) {
@@ -465,14 +463,15 @@ JTP3Patches jtp3_preprocess(const torch::Tensor& rgba_or_rgb_u8_hwc,
                             torch::Device device, c10::ScalarType dtype,
                             int max_seq_len, int patch_size)
 {
-    if (rgba_or_rgb_u8_hwc.dim() != 3 ||
+    if (fb::rank(rgba_or_rgb_u8_hwc) != 3 ||
         rgba_or_rgb_u8_hwc.scalar_type() != torch::kUInt8)
     {
         throw std::invalid_argument("jtp3_preprocess: input must be [H, W, C] uint8");
     }
-    const auto Hi = static_cast<int>(rgba_or_rgb_u8_hwc.size(0));
-    const auto Wi = static_cast<int>(rgba_or_rgb_u8_hwc.size(1));
-    const auto Ci = static_cast<int>(rgba_or_rgb_u8_hwc.size(2));
+    const auto picture = fb::weight_sizes(rgba_or_rgb_u8_hwc);   // (a host picture: preparation)
+    const auto Hi = static_cast<int>(picture[0]);
+    const auto Wi = static_cast<int>(picture[1]);
+    const auto Ci = static_cast<int>(picture[2]);
     if (Ci != 3 && Ci != 4) {
         throw std::invalid_argument("jtp3_preprocess: expected 3 or 4 channel input");
     }

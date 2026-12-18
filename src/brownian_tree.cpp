@@ -27,6 +27,7 @@
 //      increment (k-diff line 88).
 
 #include "foxburrow/brownian_tree.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <ATen/core/Generator.h>
 #include <c10/core/DeviceType.h>
@@ -191,13 +192,14 @@ private:
 // torchsde's `_randn`: fresh torch::Generator per call, manual_seed(seed),
 // torch::randn into the latent's shape/dtype/device. This is THE reason the
 // port can be bit-faithful — libtorch's randn IS what PyTorch calls.
-torch::Tensor randn_with_seed(c10::IntArrayRef shape,
+torch::Tensor randn_with_seed(const fb::Shape& shape,
                               caffe2::TypeMeta dtype,
                               torch::Device device,
                               std::uint32_t seed)
 {
+    // (the latent's sizes as Dims: on the planner's Meta trace a draw keeps their formulas, E12)
     if (device.is_meta())
-        return torch::empty(shape, torch::TensorOptions().dtype(dtype).device(device));
+        return fb::empty(shape, torch::TensorOptions().dtype(dtype).device(device));
     // Build a fresh per-call generator on the latent's device. Cannot use the
     // global default generator: torchsde explicitly constructs a new one per
     // _randn call to keep streams independent (line 31 of brownian_interval.py).
@@ -212,7 +214,7 @@ torch::Tensor randn_with_seed(c10::IntArrayRef shape,
         g.set_current_seed(static_cast<std::uint64_t>(seed));
     }
     auto opts = torch::TensorOptions().dtype(dtype).device(device);
-    return torch::randn(shape, g, opts);
+    return fb::randn(shape, g, opts);
 }
 
 // Python's `round(x, 6)` is NOT just `nearbyint(x*1e6)/1e6`. CPython
@@ -312,7 +314,7 @@ public:
                      double t0, double t1,
                      std::uint64_t entropy)
         : entropy_(entropy),
-          shape_(x_like.sizes().vec()),
+          shape_(fb::shape(x_like)),
           dtype_(x_like.dtype()),
           device_(x_like.device())
     {
@@ -363,9 +365,9 @@ public:
         // gone before the next forward, as any sampler's arithmetic is.
         // Everything stays on the latent's device and in the same
         // arithmetic: nothing waits for the card.
-        std::vector<std::int64_t> slab_shape{static_cast<std::int64_t>(kWCacheSize) + 1};
+        fb::Shape slab_shape{static_cast<std::int64_t>(kWCacheSize) + 1};
         slab_shape.insert(slab_shape.end(), shape_.begin(), shape_.end());
-        slab_ = torch::empty(slab_shape, torch::TensorOptions().dtype(dtype_).device(device_));
+        slab_ = fb::empty(slab_shape, torch::TensorOptions().dtype(dtype_).device(device_));
         for (int slot = static_cast<int>(kWCacheSize); slot >= 1; --slot) free_slots_.push_back(slot);
         root_->slot = 0;
         root_->W = slab_.select(0, 0);
@@ -379,7 +381,7 @@ public:
     // unit-variance Gaussian noise.
     torch::Tensor query(double a, double b) {
         auto opts = torch::TensorOptions().dtype(dtype_).device(device_);
-        if (a == b) return torch::zeros(shape_, opts);
+        if (a == b) return fb::zeros(shape_, opts);
         int call_sign = 1;
         if (a > b) { std::swap(a, b); call_sign = -1; }
         a = round6(a);
@@ -388,7 +390,7 @@ public:
         // explicitly (brownian_interval.py:593-598).
         if (a < root_->start) a = root_->start;
         if (b > root_->end)   b = root_->end;
-        if (a >= b) return torch::zeros(shape_, opts);
+        if (a >= b) return fb::zeros(shape_, opts);
         std::vector<Interval*> leaves;
         loc(root_.get(), a, b, leaves);
         torch::Tensor total;
@@ -589,7 +591,7 @@ private:
 
     std::uint64_t       entropy_;
     int                 sign_ = 1;       // BatchedBrownianTree.sign
-    std::vector<std::int64_t> shape_;
+    fb::Shape shape_;   // (the latent's sizes: formulas on a plan's trace)
     caffe2::TypeMeta    dtype_;
     torch::Device       device_;
     std::unique_ptr<Interval> root_;
@@ -626,11 +628,11 @@ public:
             batched_ = false;
             return;
         }
-        if (static_cast<std::int64_t>(seeds.size()) == x.size(0)) {
+        if (fb::Dim(static_cast<std::int64_t>(seeds.size())) == fb::dim(x, 0)) {
             // Batched path: one tree per image, all of shape x[0]. Per torchsde
             // each tree owns its own root noise, the only place the per-image
             // separation actually shows up.
-            auto x0 = x.size(0) > 0 ? x.select(0, 0).contiguous() : x;
+            auto x0 = fb::dim(x, 0) > 0 ? x.select(0, 0).contiguous() : x;
             for (auto s : seeds) {
                 trees_.push_back(std::make_unique<BrownianInterval>(
                     x0, t0, t1, static_cast<std::uint64_t>(s)));

@@ -56,3 +56,4 @@ conf/foxburrow.ini.bak*
 foxburrowd.crash.log
 models/wan/
 models/loras/wan/
+__pycache__/

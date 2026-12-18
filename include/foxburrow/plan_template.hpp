@@ -297,10 +297,4 @@ struct EvaluationResult {
     std::uint64_t replay_bodies = 0, replay_ops = 0, replay_skipped = 0, replay_reused = 0, replay_cycled = 0;
 };
 
-// The operator invocations and compute a draft's uses add (each use counted once per pass it runs in).
-struct UseTotals {
-    std::uint64_t invocations = 0;
-    double compute_operations = 0.0;
-};
-
 }  // namespace foxburrow::plan

@@ -1214,8 +1214,7 @@ void LtxDiTImpl::free_block(int idx) {
     }
 }
 
-void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
-                      torch::Device device, c10::ScalarType dtype) {
+void LtxDiTImpl::load(const WeightSource& f, torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     // WEIGHTS, not Transient (section 0.1). This loader builds its device
     // tensors per-tensor rather than through allocate_storage_on -- the file is
@@ -1308,7 +1307,6 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
     // Streaming keeps the per-block weights on the host and pulls them in
     // during forward. The non-block parameters above are small and stay
     // resident.
-    stream_path_   = path;
     stream_device_ = device;
     stream_dtype_  = dtype;
     if (!cfg_.stream_blocks) {

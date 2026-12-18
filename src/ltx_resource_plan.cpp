@@ -158,7 +158,7 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
         config.stream_blocks = false;
         model = LtxDiT(config);
         measure_load(plan, [&] {
-            model->load(WeightSource(*file), source.path(), meta_device, dtype);
+            model->load(WeightSource(*file), meta_device, dtype);
             for (const auto& [lora, scale] : prepared.loras)
                 model->apply_lora(WeightSource(*lora), scale, meta_device, dtype);
             if (prepared.loras.size() > 1)

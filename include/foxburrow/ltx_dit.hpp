@@ -115,7 +115,6 @@ struct LtxDiTConfig {
     // Costs depth x ~490 MiB of extra VRAM; the auto-tuner caps depth by free
     // VRAM, which is why asking for 4 still lands on 2 on a 16 GiB card.
     int     prefetch_depth = 2;
-    int     stream_depth  = 2;
 };
 
 // q/k RMS norm with a learned gain, then per-head gated attention.
@@ -304,11 +303,10 @@ public:
                        const plan::Dim& cond_tokens, double cond_sigma);
 
     // Resident (non-block) parameters from `f` -- the file on the cold load,
-    // the host master on every re-materialise (same code either way). `path`
-    // is remembered as the streaming FALLBACK only; with the master installed
-    // (set_stream_host) no per-block fetch opens a file.
-    void load(const WeightSource& f, const std::filesystem::path& path,
-              torch::Device device, c10::ScalarType dtype);
+    // the host master on every re-materialise (same code either way). The
+    // streamed blocks come from the host master (set_stream_host); no
+    // per-block fetch opens a file.
+    void load(const WeightSource& f, torch::Device device, c10::ScalarType dtype);
 
     // Per-block load/free, used by the streaming forward. The walk is the shared
     // StreamedBlockSequence (run_blocks), as every other streamed model's; its
@@ -450,10 +448,6 @@ private:
                                 int64_t cond_tokens, double cond_sigma,
                                 const std::pair<torch::Tensor, torch::Tensor>& eager_ref);
 
-    // Streaming source, FALLBACK ONLY: the file's path. The host master
-    // (stream_host_) is the source; when it is absent a block load re-opens
-    // this path, reads its block, and drops the file. Nothing stays open.
-    std::filesystem::path stream_path_;
     // HOST MASTER for the streamed blocks, at FILE dtype (packed NVFP4 stays
     // u8). When set, load_block reads RAM and never touches the mmap -- the DiT
     // is the largest model in the fleet and was re-reading it from DISK on every

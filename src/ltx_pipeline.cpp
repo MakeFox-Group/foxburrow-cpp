@@ -708,12 +708,11 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             auto config = LtxDiTImpl::config_from(WeightSource(*master));
             config.stream_blocks = streamed;
             config.prefetch_depth = depth;
-            config.stream_depth = depth;
             model = LtxDiT(config);
             model->set_stream_host(master);
             {
                 ComponentLoadScope load(StageKind::LOAD_DIT, source.path().filename().string());
-                model->load(WeightSource(*master), source.path(), device, dtype);
+                model->load(WeightSource(*master), device, dtype);
             }
             for (const auto& [weights, scale] : loras) {
                 ComponentLoadScope load(StageKind::APPLY_LORA, weights->label());

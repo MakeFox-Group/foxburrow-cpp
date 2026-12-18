@@ -89,8 +89,6 @@ struct Case {
     std::vector<Symbol> symbols;
     // Runs the operator; `d` are the symbols (Dims of the trace, or plain constants outside it).
     std::function<std::vector<at::Tensor>(const std::vector<Dim>& d)> run;
-    // Optional: a binding is valid only when this holds (an operator's own precondition).
-    std::function<bool(const std::vector<std::int64_t>&)> valid = {};
 };
 
 const at::TensorOptions kF = at::TensorOptions().device(at::kMeta).dtype(at::kFloat);
@@ -396,14 +394,7 @@ void check_rules(int trials, const std::string& only) {
         if (!only.empty() && k.name.find(only) == std::string::npos) continue;
         ++cases_run;
         std::vector<std::int64_t> a;
-        for (int draw = 0; draw < 1000 && (a.empty() || (k.valid && !k.valid(a))); ++draw) {
-            a.clear();
-            for (const auto& s : k.symbols) a.push_back(pick(s.lo, s.hi));
-        }
-        if (k.valid && !k.valid(a)) {
-            fail(k.name + ": no valid binding drawn for the trace");
-            continue;
-        }
+        for (const auto& s : k.symbols) a.push_back(pick(s.lo, s.hi));
         std::optional<plan::PlanTrace> trace;
         trace.emplace("rules_check:" + k.name, 64, false);
         std::vector<Dim> dims;
@@ -449,7 +440,6 @@ void check_rules(int trials, const std::string& only) {
         for (int t = 0; t < trials; ++t) {
             std::vector<std::int64_t> b;
             for (const auto& s : k.symbols) b.push_back(pick(s.lo, s.hi));
-            if (k.valid && !k.valid(b)) { ++skipped; continue; }
             // The guards first, as the template does: a binding one refuses is skipped. A layout formula
             // undefined at a binding every guard allows (a divisor reaching 0, an overflow) is the rule's bug.
             std::vector<std::int64_t> values(pool.size(), 0);
@@ -1141,7 +1131,6 @@ void check_matmul_reference(int trials) {
         for (int t = 0; t < trials; ++t) {
             std::vector<std::int64_t> b;
             for (const auto& sym : k.symbols) b.push_back(pick(sym.lo, sym.hi));
-            if (k.valid && !k.valid(b)) continue;
             const std::vector<Dim> plain(b.begin(), b.end());
             try {
                 const auto meta = k.run(plain);

@@ -23,14 +23,18 @@ case "$source" in
             nvcc="$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)"
             root="$(dirname "$(dirname "$(readlink -f "$nvcc")")")"
         fi
-        cuda_args=(--extra-arg=--cuda-host-only "--extra-arg=--cuda-path=$root"
-                   "--extra-arg=-isystem$root/targets/x86_64-linux/include/cccl");;
+        cuda_args=(--extra-arg=--cuda-host-only "--extra-arg=--cuda-path=$root")
+        # (CCCL's headers -- thrust, cub -- under the toolkit's target directory, whichever target it ships)
+        for cccl in "$root"/targets/*/include/cccl; do
+            [ -d "$cccl" ] && cuda_args+=("--extra-arg=-isystem$cccl")
+        done;;
 esac
 out="$(clang-query -p "$build" --extra-arg=-Wno-error "${cuda_args[@]}" -f "$query" "$source" 2>&1)" || {
     echo "$out" >&2; echo "plan size check: clang-query failed on $source" >&2; exit 1; }
 # (a source that does not parse is a failure, never an empty pass: clang-query reports 0 matches for it)
-if printf '%s\n' "$out" | grep -qE ' (fatal )?error: '; then
-    printf '%s\n' "$out" | grep -E ' (fatal )?error: ' >&2
+# (a here-string, not a pipe: grep -q leaving early would SIGPIPE printf, and pipefail would read that as no match)
+if grep -qE ' (fatal )?error: ' <<<"$out"; then
+    grep -E ' (fatal )?error: ' <<<"$out" >&2
     echo "plan size check: $source does not parse" >&2; exit 1
 fi
 matches="$(printf '%s\n' "$out" | grep -c ': note: "root" binds here' || true)"

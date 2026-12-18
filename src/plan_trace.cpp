@@ -22,6 +22,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace foxburrow::plan {
 
@@ -111,6 +112,7 @@ struct PlanTrace::State {
     std::size_t skipped_nonzero = 0;
     std::vector<std::string> names;
     std::unordered_map<std::string, std::uint32_t> name_ids;
+    std::unordered_set<std::string> rule_names;   // (GuardRecord::rule views: node-based, so addresses stay put)
     std::vector<std::int64_t> symbol_values;
     std::unordered_map<const c10::TensorImpl*, LayoutEntry> layouts;
     std::vector<Frame> frames;
@@ -643,12 +645,13 @@ struct AskingRule {
 };
 }  // namespace
 
-
 void PlanTrace::record_guard(const Guard& guard, const void* site) {
     if (!state_->recording) return;
     const auto id = static_cast<std::uint32_t>(state_->guards.size());
+    const std::string_view rule = asking_rule.empty() ? std::string_view{}
+                                                      : std::string_view(*state_->rule_names.emplace(asking_rule).first);
     state_->guards.push_back(GuardRecord{guard, stable_site(site), static_cast<std::uint32_t>(state_->events.size()), site,
-                                         asking_rule});
+                                         rule});
     state_->push(EventKind::Guard, id);
 }
 

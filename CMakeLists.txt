@@ -689,7 +689,8 @@ add_custom_command(TARGET foxburrowd POST_BUILD
 # S1 tripwire (docs/plans/design-unified-plan-system-2026-12-16.md §4, §11): traced model code reads tensor
 # sizes only through fb:: (plan_access.hpp). Switched on for a family's sources as the family moves onto Dim;
 # every source is checked on its own (a stamp per file), and any plain size read fails the build. CUDA
-# sources are not parsed by clang-query against nvcc's flags: their Meta branches are kept on fb:: by review.
+# sources are checked as their host code (--cuda-host-only, with the toolkit that compiles them), and a source
+# that does not parse fails the check rather than passing it with no matches.
 set(FB_PLAN_CHECKED_SOURCES
     src/minimax_h3_dit.cpp
     src/nvfp4_w4a16.cu

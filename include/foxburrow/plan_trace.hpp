@@ -110,7 +110,7 @@ struct GuardRecord {
     std::uint64_t site = 0;              // the code that asked, stable across runs (branch identity, §5.2a)
     std::uint32_t event = 0;             // its position in the event list
     const void* address = nullptr;       // the asking code's return address (this process only: where())
-    std::string_view rule;               // the operator whose shape rule asked, when a rule did (registry-owned)
+    std::string_view rule;               // the operator whose shape rule asked, when a rule did (the trace's copy)
 };
 
 struct RepeatRecord {

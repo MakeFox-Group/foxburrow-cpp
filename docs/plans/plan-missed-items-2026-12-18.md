@@ -60,15 +60,26 @@ the bot handles that as it does today. Owed: read what the bot does with that re
 that has the LoRA, or the job failed) and report it; if it fails the job without a refund, or without trying
 a burrow that has the LoRA ready, that is fixed here.
 
+### Owner rulings 2026-12-18 (after the first draft)
+- **The burrow never waits for its LoRAs before serving.** It goes online at once and serves the work it can
+  as soon as it can; LoRAs join the advertised set one by one as each is hashed and read. (My proposal to
+  finish a re-read before going online is rejected.)
+- **Staleness is the cache's version number, never the build.** A cached LoRA record is current when it was
+  made under the current version number, whatever binary made it; a new build with the same number re-reads
+  nothing. The code already works by a number: `kClassifierRevision` (15, `model_registry.hpp:214`), compared
+  with the record's `classification_revision` when the cache is loaded (`model_registry.cpp:2037-2076`). To
+  verify in the code pass: that nothing else (build hash, binary time) can mark a record stale, and that the
+  number is raised only when the classifier's answers can change.
+
 ### Checks owed before this item's code
-1. How long the re-read after a deploy takes on the full library, per burrow. During it those LoRAs do not
-   exist for users; if it is more than a minute or two, the burrow finishes it before going online.
-2. Whether a burrow restarted on a new build still advertises its not-yet-re-read LoRAs today
-   (`model_registry.hpp:247` says so). It decides how much of this is a behaviour change.
-3. That every LoRA directory's files are named by their hash (private and freshly trained ones included),
+1. Whether a burrow still advertises its not-yet-re-read LoRAs today (`model_registry.hpp:247` says so).
+2. That every LoRA directory's files are named by their hash (private and freshly trained ones included),
    for the "on disk, not hashed" report of Burrow 5.
+3. What the bot does today with an "unknown LoRA" rejection of an already-accepted job (see the race above).
 4. Web research (owner rule: before any recommendation is final): how other serving systems gate work on
    artifact readiness (advertise-when-verified), cited here.
+5. For the record only (no gate): how long a full re-read takes per burrow after the version number is
+   raised, since during it those LoRAs do not exist for users.
 
 ### Open with the owner
 - Checkpoints: the same dispatcher wait exists for the model file itself (five minutes,

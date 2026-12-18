@@ -264,6 +264,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_meta(
     fb::count_work(fb::Dim(0), 1);
     return {std::move(output), mean.view(statistics_shape), rstd.view(statistics_shape)};
 }
+at::Tensor dot_meta(const at::Tensor& self, const at::Tensor& other) {
+    // CUDA's dot (native/cuda/Blas.cpp dot_cuda): the checks of dot_check, then one 0-D output of self's options
+    // (the cuBLAS call writes it; no scratch). Stock LibTorch registers no Meta kernel for dot.
+    TORCH_CHECK(self.dim() == 1 && other.dim() == 1, "1D tensors expected, but got ", self.dim(), "D and ",
+                other.dim(), "D tensors");
+    TORCH_CHECK(self.scalar_type() == other.scalar_type(), "dot : expected both vectors to have same dtype, but found ",
+                self.scalar_type(), " and ", other.scalar_type());
+    TORCH_CHECK(self.numel() == other.numel(), "inconsistent tensor size, expected tensor [", self.numel(),
+                "] and src [", other.numel(), "] to have the same number of elements, but got ", self.numel(), " and ",
+                other.numel(), " elements respectively");
+    return at::empty({}, self.options());
+}
 at::Tensor flip_meta(const at::Tensor& input, at::IntArrayRef dimensions) {
     TORCH_CHECK(input.scalar_type() != at::kQUInt4x2 && input.scalar_type() != at::kQUInt2x4,
                 "flip does not support packed quantized input");
@@ -502,6 +514,7 @@ void install_meta_operator_planning() {
         implementation->impl("index_select", TORCH_FN(index_select_meta));
         implementation->impl("reflection_pad2d", TORCH_FN(reflection_pad2d_meta));
         implementation->impl("flip", TORCH_FN(flip_meta));
+        implementation->impl("dot", TORCH_FN(dot_meta));
         implementation->impl("native_layer_norm", TORCH_FN(native_layer_norm_meta));
         implementation->impl("native_group_norm", TORCH_FN(native_group_norm_meta));
         implementation->impl("relu", TORCH_FN(relu_meta));

@@ -611,14 +611,17 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 ### each writes ONE design file and does no work; when an agent finishes, its design is rolled into THIS
 ### file and its own file is deleted)
 - 1.1 (with audit findings A1-A5): DESIGNED 12-18, rolled in below ("DESIGN 1.1: encode memory reserved before the next job is admitted (with audit findings A1-A5)").
+- 1.1: IN PROGRESS 12-18 (written and pushed: step 1 6283d255, step 2 748631e6, step 3 0fbd1bc9, step 4 9e45a8ec;
+  steps 5-13 owed; no build until all are written and audited).
 - 1.2 (with 1.3 and 8.1): DESIGNED 12-18, rolled in below ("DESIGN 1.2 with 1.3 and 8.1: force budget per job, a withdrawn job charges nothing, the sdxl_load cancel line").
 - 2.3 (with 2.5's stored-variant defect): DESIGNED 12-18, rolled in below ("DESIGN 2.3 with 2.5's stored-variant defect: every plan kept on disk, the store's own defects").
-- 2.4: running, `design-cold-plan-cost-2026-12-18.md`.
+- 2.4: DESIGNED 12-18, rolled in below ("DESIGN 2.4: cold plan cost (alternatives in parallel, next stage planned ahead, coverage probes, plan queue classes)").
 - 3.1-3.4: DESIGNED 12-18, rolled in below ("DESIGN 3.1-3.4: readiness (one ready path, one advertised list, no waits, one availability function, test/prod isolation)").
 - 2.2 (with the 12-18 upscale discard): DESIGNED 12-18, rolled in below ("DESIGN 2.2: the template discards (a and b already fixed; c: layout facts rule S9, uniform RRDB tiling, R3 divisibility)").
 - 5.5: running, `design-late-claim-reply-2026-12-18.md`.
 - 5.6: running, `design-nuget-2026-12-18.md`.
-- Queued, in order: 8.4; 9.1; 9.2. (5.3 needed no design: owner 12-18.)
+- 8.4: running, `design-engine-log-rotation-2026-12-18.md`.
+- Queued, in order: 9.1; 9.2. (5.3 needed no design: owner 12-18.)
 
 ### No work (decided)
 - MOSS sampler menu (F.41); the Animate button on small pictures (F.43); repeat "Yes" on an old Animate
@@ -661,6 +664,13 @@ Each is answered with a recommendation where there is one; none holds any work t
     offline by the design; maltose and sucrose to be checked); the test DB's `lora_servers` rows install into
     glucose's and maltose's live LoRA directories (the 12-18 leak's cause); withdrawing stale entries takes
     a library's LoRAs off the list while they are re-read (maltose has seen about 970 s at startup).
+15. Cold plan cost (design 2.4): coverage probes. While a job is running, idle plan threads would verify the
+    same plan key at the sizes this burrow has served before (no VRAM, nothing loaded, each an ordinary verified
+    plan). Requirement 17 gives demand anticipation to the bot, but plans are internal to a build and not
+    visible to it. Recommended: yes, on the burrow, gated on the measurement that probes do not slow running jobs.
+16. Cold plan cost: SDXL base plan keys carry `hires_*` and (for txt2img) `denoising_strength`, which may not
+    be read by the base pass and so split keys. Recommended: keep them (removing rests on an unproven claim);
+    the design measures how much they split, and a separate base-pass request type would be the owner's call.
 (Further questions are added here as each remaining design comes in.)
 
 ## Glucose config overrides (owner 12-18: "If glucose has weird stuff in its config, like overrides for budgets and such, remove them")
@@ -4182,3 +4192,882 @@ minimax_h3_pipeline.cpp:269) use request-constant sizes (no symbols), so S9 is a
 #### Owner decisions
 None. Every choice above is technical and settled by the evidence. Making the RRDB program uniform changes
 memory use only for the better, and leaves the output bits unchanged.
+
+## DESIGN 2.4: cold plan cost (alternatives in parallel, next stage planned ahead, coverage probes, plan queue classes)
+
+### Design: cold plan cost off the job's path (item 2.4, list C.14), 2026-12-18
+
+This design includes searching every bit of code for duplication and correcting it.
+
+Status: DESIGN, nothing built. Item 2.4 of `docs/plans/plan-missed-items-2026-12-18.md` (list C.14). It builds on
+`design-unified-plan-system-2026-12-16.md` (§4 R3/R4, §5.2a, §5.6, E19) and assumes item 2.3 (every plan kept
+on disk, the plan store) exists as designed in `plan-missed-items-2026-12-18.md` "DESIGN 2.3".
+
+#### Summary
+
+1. Cold plan cost is measured, and it is on the job's path. A stage is planned only when it is Ready, so every
+   miss is waited out by the job. On a fresh store, glucose spent 310 s on SDXL `denoise_base` plan builds in
+   one run (n=222, p50 1.1 s, p90 2.4 s). Downstream stages added more: `moss_vae_decode` 146 s, `h3_vae_decode`
+   p50 4.4 s (max 8.2 s), `ltx_vae_decode` up to 9.1 s, `sdxl_vae_decode_final` p90 0.9 s.
+2. 66-70% of `denoise_base` traces are a known key meeting a new size (R3 or "no variant applies").
+3. **A. Alternatives in parallel.** One batch entry, `plan::plan_each`, runs whole `plan_stage` calls on the
+   plan pool's own threads, with the calling thread helping. Every family's candidates become one request each:
+   SDXL's two attention tiles, and the VAE and upscaler ladders, which were keyed as one list. Identical card
+   models share one trace flight.
+4. **B. The next stage planned ahead.** A producer's plan records its outputs' layouts, as formulas from its own
+   trace. Once the producer is placed, its consumers are planned on the plan pool from phantom inputs (fake
+   tensors with no data), as cache warming only. The real build at Ready still runs, and it hits the memo.
+5. **C. Coverage probes.** After a job's plan, idle plan threads verify the same key at the sizes this burrow
+   serves (a persisted history) where R3 or a variant does not cover them yet. Each probe is an ordinary
+   verified `plan_stage` call, so a template is never served unverified.
+6. The plan queue gets typed priority classes: Placement > Ahead > Background > Probe.
+
+#### What the code does today (file:line, read 12-18)
+
+##### How a plan is answered
+
+- `src/plan_cache.cpp:876-1458` `plan_stage(request)`. Lookup order: memo, then template (guards, evaluation,
+  R3 coverage `r3_missing` :431, settle check :1171-1270), then a full trace with R4 `compare_plans` (:313). A key
+  that fails becomes exact-tier.
+  - Single flights `once()` :559-582. `trace_flights` and `exact_flights` are keyed by memo key, which
+    includes the cuda index (`memo_key_of` :802).
+  - `template_trace` :719, `exact_trace` :761, `persist` :768, `discard_template` :777. `finished()` :842
+    records into `PlanBookRecording`.
+- `include/foxburrow/plan_cache.hpp`:
+  - :115 `PlanRequest`: key, symbols, bindings, templated, memoize, alignment, graph_pool, trace, finish, detail.
+  - :159 `plan_stage`, :172 `kR3Values = 2`, :184 `kMaxVariants = 8`, :185 `kCheckInterval = 64`.
+- `VariantState` :374 holds R3 state per symbol, not per binding tuple: `verified` value sets,
+  `division_seen`, `class_seen`. `TemplateEntry` :389 has a mutex per key.
+- A trace runs at the job's own values only. `fb::meta_input` (`src/plan_access.cpp:401`) throws when the
+  declared shape differs from the job's tensor. So a request cannot be re-bound to another size: a size probe
+  must be a request built by the family's own code (part C).
+- E19 owner rulings and the settle test results: `design-unified-plan-system-2026-12-16.md:405-522`.
+
+##### Where a stage is planned
+
+- `src/stage_resource_plan.cpp:503-628` `Stage::resource_plans_for_inputs(card, inputs)`:
+  - It takes the arena `device_claim`, calls `attach_cuda_thread`, and opens `PlanInputArrival` over each
+    input's `input_device`.
+  - On a plan worker it records a `PlanBook` per card. :541-543: an ahead replay merges the existing book.
+  - Placement reads under `PlanNoTraceScope` and never traces.
+  - It then adds the retained and copy bytes from the real inputs' storage, and the native code forecast.
+- `src/scheduler_driver.cpp`:
+  - :1093-1131 constants: `kPlanReplayGrace` 20 ms, `kPlanReplayAttempts`, `kPlanWorkerIdle`,
+    `kAheadReplayAfterPct` 25.
+  - :1133 `start_plan_builds`. :1203-1271 `ask(stage, owner, ahead)` queues one `PlanTask` per card the
+    stage may run on, with the stage's real `retained_inputs(bus_)`. Its only `ahead=true` caller is the
+    training loop :1281-1339: a segment reads nothing a stage before it publishes, so it can be replayed early.
+  - :1344-1348 thread limit `max(2, min(hardware threads, 4 × cards))`. Plan threads are long-lived because a
+    thread that planned on a card keeps its library handles.
+  - :1497 `background_may_run_locked`: a background task (a card that refuses the job now) never takes the last
+    free worker.
+  - :1519 `build_detached` builds composites (cohorts).
+  - :1570-1804 `plan_worker` (:1660-1700 the stage build): `wanted` means Ready, or Pending when ahead;
+    `set_ahead_plan_replay`; `DeferredPlanChecks` run after the build is reported.
+  - :2278 `rebuild_plan`: placement missed a key, so it is rebuilt.
+- `include/foxburrow/stage.hpp:181-215`: `resource_plans`, `input_device` (default: the card;
+  `src/job.cpp:482` and `src/stage_decomposers.cpp:1319,1388,1491` use CPU), `commit_resource_plan`,
+  `committed_resource_plan(cuda)`.
+- `StageResourcePlanScope::current()` (`src/stage_resource_plan.cpp:1083-1087`) is the running stage's plan
+  on the executing thread.
+- `src/stage.cpp:858` `StageBus::publish` calls `fingerprint_stage_output(stage_id, slot, tensor)` on every
+  publish.
+
+##### How families build their alternatives
+
+| Family | Where | How |
+|---|---|---|
+| SDXL denoise | `src/sdxl_resource_plan.cpp:617-700` `sdxl_unet_alternatives` | Both query-tile alternatives (0 and 128) one after the other in ONE trace. Called at :842 (denoise) and :936 (cohort). |
+| SDXL VAE | `src/sdxl_resource_plan.cpp:157-349` | One request per (tile, batch) candidate. Shared mutable state: a lazy `model_shape()` and a `plan` captured by reference per iteration. |
+| LTX VAE decode | `src/ltx_resource_plan.cpp:505-550` | One request per candidate. Shared `model()` and `traced` deque. |
+| H3 VAE decode | `src/h3_resource_plan.cpp:255-300` | One candidate. The module is built inside each trace. |
+| MOSS / Anima VAE | `src/image_family_resource_plan.cpp:717-719` keys `vae_tiles` and every tile; `src/moss_pipeline.cpp:2622-2685` loops tiles × batches | The WHOLE list keyed into one request and traced in one trace. |
+| Upscaler | `src/upscaler_cache.cpp:410-460` | The whole list in one request. |
+
+- Because the list is in the key, every size whose list differs is a new key: `moss_vae_decode` has 72 keys,
+  72 "no variant yet" traces of 114, p50 1.3 s.
+- Families look up their job with `WorkQueue::get_job_for_stage(stage.id())`:
+  `src/image_family_resource_plan.cpp:670`, `src/h3_resource_plan.cpp:165`, `src/ltx_resource_plan.cpp:271`.
+- The SDXL denoise planner is fully parameterised: `sdxl_denoise_resource_plans(prepared, conditioning, request,
+  card, hires, width, height, inputs, tokenizer)` :730.
+- Its key (:736-830):
+  - sampler, scheduler, and steps as a symbol when the run is plain (`steps_symbol`).
+  - The hires fields, `denoising_strength` as a real, the prompt chunk counts and the inpaint flags.
+  - The sizes `width` and `height` (modulus 8), and the input latent's sizes for img2img.
+- It returns `{}` when `conditioning.valid()` is false: conditioning arrives through a side channel, not the bus.
+
+##### Threads, and what is thread-local in planning
+
+- Prod already traces on many threads at once: each plan worker traces a different stage. The Meta allocator
+  is process-global but dispatches on the thread-local `active_meta_trace` (`src/lora.cpp:95`).
+- `prepare_convolution` (`src/convolution_plan.cpp:348-540`):
+  - A process-wide cache mutex, futures per key, and a per-device `driver_claim`.
+  - It waits out foreign graph captures (:367-371).
+  - The cuDNN device-property descriptor is built once per device for the process (:223-245). Built per plan,
+    it leaked 101,127 modules and forced a restart (2026-09-22).
+- Thread-locals the plan machinery reads (grep 12-18). Those set INSIDE a `plan_stage` call:
+  - `plan_trace.cpp`: :153 `active_trace`, :154 `recording_state`, :159-160 stashed shapes and dims, :635
+    `known`, :655-657 `asking_rule` and `asking_precondition`.
+  - `plan_dim.cpp:12` `active_context`. `meta_operator_plan.cpp:72` `active`.
+  - `plan_access.cpp`: :224 `forward_sums`, :667 `repeat_counts`.
+  - `plan_operator.cpp:140` `once_work_depth`. `lora.cpp:95` `active_meta_trace`.
+- Thread-locals set by the CALLER around a plan:
+  - `stage_resource_plan.cpp`: :215-217 `plan_worker`, `plan_no_trace`, `deferred_checks`; :228-229
+    `plan_book_recording` and `plan_book_reading`.
+  - `plan_access.cpp:334` `current_arrival`. `train_stages.cpp:5546` `replaying_ahead`.
+  - `vmm_space.cpp:2098` `DeviceClaim::active_`. `lora.cpp:1192` `active_plan_structure`.
+  - `lora.cpp:99,224,226` `resident_bake_planning`, `t_plan_mirrors`, `t_plan_mirror_cast`.
+  - `plan_operator.cpp:86` `preparation_ms`.
+  - LibTorch's own: grad mode (`NoGradGuard`), dispatch key TLS and RecordFunction (`at::ThreadLocalState`,
+    `libtorch-2.13/include/ATen/ThreadLocalState.h:19-80`).
+- `include/foxburrow/host_parallel.hpp:29` `host_parallel_for` starts fresh threads for each pass.
+
+##### Measured (glucose, read-only; GET /api/v1/plan and the run logs)
+
+- GET /plan (build 1ef234eb): 4,964 traces, 1,082 keys, 1,513 variants; 3,037 settle checks, 0 differences.
+- Full traces by reason:
+
+  | Op | Traces | R3 | No variant applies | No variant yet | Periodic |
+  |---|---|---|---|---|---|
+  | `denoise_base` | 248 | 104 | 60 | 78 | 6 |
+  | `vae_decode` | 3,160 | 1,931 | 238 | 399 | 592 |
+  | `moss_vae_decode` | 114 | 34 | 8 | 72 | 0 |
+  | `moss_dit_sample` | 100 | 38 | 4 | 58 | 0 |
+  | `h3_dit_sample` | 29 | 16 | 7 | 3 | 3 |
+  | `ltx_vae_decode` | 96 | 20 | 12 | 48 | 16 |
+
+- Run from 06:50, fresh store, the settle test plus prod-shaped jobs. Plan-build wall time per stage:
+
+  | Op | Cost |
+  |---|---|
+  | `sdxl_denoise_base` | n=222, p50 1,105 ms, p90 2,357 ms, 310 s total |
+  | `moss_vae_decode` | p50 1,336 ms, 146 s total |
+  | `h3_vae_decode` | p50 4,398 ms, max 8,226 ms |
+  | `ltx_dit_sample` | p50 2,692 ms |
+  | `moss_hires_encode` | p50 1,270 ms |
+  | `h3_dit_sample` | p50 1,235 ms |
+  | `anima_dit_sample` | p50 1,074 ms |
+  | `sdxl_esrgan` | p50 638 ms |
+  | `sdxl_vae_decode_final` | p50 406 ms, p90 927 ms |
+  | `sdxl_denoise_hires` | p50 402 ms |
+  | `ltx_vae_decode` | max 9,125 ms |
+
+- One trace costs:
+  - `denoise_base`: 1,066 ms p50.
+  - Text encoders: SDXL 86 ms, MOSS 107 ms, H3 257 ms, LTX 416 ms, Anima 784 ms.
+  - SDXL VAE: about 12 ms per candidate.
+- Run 03:56-06:27, `denoise_base` traces by reason: R3 169, no variant yet 102, no variant applies 74,
+  periodic 1. Their hours: 1 at 04:xx, 272 at 05:xx, 67 at 06:xx, which is the decay as keys fill.
+- Glucose traces the same key on cuda0 and cuda1 at the same moment. Its cards are two different models, so
+  that is legitimate there.
+- Prod, read-only (`SET STATEMENT max_statement_time=5`, queue index `idx_queue_times_cover`), last 6 hours,
+  FINISHED jobs: 6,322. Gap from `date_queued` to `date_worker_start`: under 1 s for 5,605 (89%), 1-5 s for
+  97, over 5 s for 620.
+  - Almost every job reaches its burrow at once, so there is no bot-side queue wait for planning to hide in.
+  - The window for planning a stage ahead is its producer's own run time inside the burrow.
+- Prod sizes (`tools/testset/plan_paths/prod_shapes_2026-12-16.tsv`): Illustrious 80,612 jobs, 193 distinct
+  sizes. Top 5 sizes: 63% of jobs; top 10: 75%; top 20: 85%; top 50: 95%. Steps are 20/30/40/50 or fixed by
+  the model (owner, E19).
+
+#### Owner rulings that bind this item
+
+- Item C.14 (`plan-missed-items-2026-12-18.md:155-159`): "HIGHER on the list (owner: 'if there's a better way,
+  it MUST do it the best way'). A stage's verification traces of its independent alternatives run together on
+  the plan pool's threads instead of one after another, and the next stage of a running job is planned ahead
+  from its request-derived input shapes (the training segments' ahead replay, extended to every family), so the
+  cold cost leaves the job's path. Research pass (web and code) before its design is written."
+- E19 (`design-unified-plan-system-2026-12-16.md:405-408`), owner 12-18: "1.2s on the first few SDXL images is
+  fine, so long as it's once per build. We usually go weeks on a single build on prod." "you'll only ever see
+  20, 30, rarely 40 and sometimes 50. If you're waiting for more, they will not come."
+- Owner 12-18 (design :1579): "a trace's own cost is fine as it is; what remains is the cold cost on the job's
+  path".
+- 12-17 REVISED (design :1627-1632): step skipping by a declared pass class was withdrawn. "a declared class is
+  a second description beside the code, which drifts ... slower-but-proven beats faster-but-asserted (the
+  owner's rule: never fall back silently, never guess)".
+- Memory `plan-system-finish-before-speed` (OWNER 12-17): "Work on completing the larger items and the entire
+  plan before nitpicking speed." The 2 ms bar was this project's assistant's number, never the owner's. This
+  design sets no self-invented threshold. Every acceptance number below is a measurement that decides between
+  outcomes, and each is named as such.
+- REQUIREMENTS 17: "Host preparation does not authorize speculative VRAM prewarming." Nothing in this design
+  allocates device memory speculatively, and part B enforces that (below).
+- REQUIREMENTS 13 (concurrency) and 30 (prod CPUs are slower than glucose's): parallel planning must not starve
+  the CPU work of running jobs. The priority classes and the keep-one-free rule below cover this.
+- Brief: never a silent fallback, no env-var tunables, no guessed sizes, no fixed magic values, no memory-only
+  state that must survive a restart, no waiting after acceptance, admin jobs get no privilege.
+
+#### Research (sources and what each gave)
+
+Background and tiered compilation:
+
+- HotSpot tiered policy. Compile queues are priority queues ordered by each method's event rate, and stale
+  entries are dropped
+  (https://android.googlesource.com/platform/libcore/+/6a85e1454d4/src/hotspot/share/compiler/tieredThresholdPolicy.hpp;
+  https://devblogs.microsoft.com/java/how-tiered-compilation-works-in-openjdk/). Basis for typed priority
+  classes, and for dropping probes whose job ended.
+- V8. Optimising compilation moved to a background thread in 2014, so execution continues during it
+  (https://blog.chromium.org/2014/02/compiling-in-background-for-smoother.html;
+  https://v8.dev/blog/background-compilation). The same split as B: the slow work runs beside the job and
+  the job takes the result.
+- .NET tiered compilation. The optimising tier runs in the background, and call counting waits until startup
+  JIT activity is over (https://github.com/dotnet/runtime/blob/main/docs/design/features/tiered-compilation.md;
+  https://learn.microsoft.com/dotnet/core/runtime-config/compilation). Basis for running probes only when no
+  placement work is queued.
+- Umbra and HyPer adaptive execution (Kohn, Leis, Neumann, ICDE 2018,
+  https://db.in.tum.de/~leis/papers/adaptiveexecution.pdf). The query starts at once and compilation finishes
+  in the background. Here the analogue is impossible: there is no "interpreted" plan to start with, since a
+  template is never served unverified. So only the background half applies: plan before the job needs it.
+
+Ahead-of-time warming:
+
+- Julia PrecompileTools. A declared workload is compiled ahead, and its weak point is invalidation
+  (https://julialang.github.io/PrecompileTools.jl/stable/;
+  https://julialang.github.io/PrecompileTools.jl/dev/explanations). Supports rejecting synthetic boot
+  workloads (S2 below): a hand-declared workload is a second description that drifts. This project's store is
+  already invalidated per build, by design (2.3).
+- PyTorch compile caches: compile threads, FX graph cache and Mega-Cache, used to warm caches ahead
+  (https://pytorch.org/tutorials/_sources/recipes/torch_compile_caching_tutorial.rst.txt;
+  https://dev-discuss.pytorch.org/t/how-to-bring-compile-time-down-to-zero-our-plans-and-direction-may-14th-edition/2089).
+  Persisting across restarts is 2.3's part. Across builds the store is cold by design.
+
+Symbolic shapes and memory planning:
+
+- torch.compile dynamic shapes (https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_dynamic_shapes.html):
+  - On a recompile, the dimensions that changed are marked dynamic.
+  - A branch on a size is specialised and guarded.
+  - Recompiles stop at a cache limit (8 by default).
+  - This is this project's model (a symbol per size, guards, `kMaxVariants` = 8). It confirms there is no
+    shortcut around a guard flip: a new variant needs a new trace, which C moves off the path.
+- ONNX symbolic shape inference, TVM Relax (https://arxiv.org/pdf/2311.02103, ASPLOS 2025;
+  https://discuss.tvm.apache.org/t/rfc-relax-static-memory-planning-and-discontiguous-tensors/15732), IREE and
+  XLA:
+  - They plan memory for symbolic shapes against an upper bound, or with symbolic expressions that reuse
+    storage.
+  - Planning to an upper bound is a guessed size by this project's rules: bytes must be computed from the
+    job's shapes. So the requirements win over the web here, and planning to an upper bound is rejected.
+  - Their symbolic expressions are what this plan system already derives from a trace.
+- FakeTensor (https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_fake_tensor.html;
+  https://docs.pytorch.org/torchdistx/latest/fake_tensor.html):
+  - A meta tensor that reports a real device, so code that inspects device and layout behaves as with the real
+    input, while no data exists.
+  - The basis of B's phantom inputs, built in C++ from a Meta-keyed `TensorImpl` over a storage on the producer's
+    device with no data (`libtorch-2.13/include/c10/core/TensorImpl.h:525-571`; `is_cuda()` reads the device,
+    :1150-1157).
+  - The docs' caveat: an op with no meta kernel runs on real zero-filled tensors and can allocate. B guards
+    against that by refusing any device allocation on an ahead thread.
+
+Coverage and incremental analysis:
+
+- DART / concolic testing (https://en.wikipedia.org/wiki/Concolic_testing;
+  https://www.cs.purdue.edu/homes/xyzhang/fall07/Papers/dart.pdf). Pick the next input to cover the branch not
+  yet taken. C picks probe bindings for the coverage R3 still lacks.
+- Facebook Infer's compositional summaries and incremental mode
+  (https://engineering.fb.com/2017/09/06/android/finding-inter-procedural-bugs-at-scale-with-infer/). Reusing a
+  verified result is sound only where it is keyed by what it depends on. That is why sharing across keys
+  ("identity-linked verification") is rejected: a key is what a plan depends on.
+
+Thread safety:
+
+- LibTorch `at::ThreadLocalState` and `ThreadLocalStateGuard` (local header `ATen/ThreadLocalState.h:19-80`):
+  - They carry dispatch key TLS, autograd and grad mode, and RecordFunction across threads.
+  - "at::parallel_for doesn't preserve TLS". The plan fan-out must carry it explicitly.
+- Concurrent `forward` on one module (https://discuss.pytorch.org/t/is-inference-thread-safe/88583;
+  https://discuss.pytorch.org/t/is-evaluating-the-network-thread-safe/37802). There is no guarantee unless
+  `forward` mutates nothing. Each parallel request therefore builds its own shape module and shares only
+  immutable masters.
+- oneTBB `task_group::wait`. The waiting thread joins the work; nested stealing can deadlock when a waiter
+  steals an unrelated outer task
+  (https://community.intel.com/t5/Intel-oneAPI-Threading-Building/Using-task-arena-to-prevent-deadlock-due-to-task-stealing/td-p/1057298).
+  So in the fan-out the caller helps only with its OWN group's tasks, never others'.
+
+#### The duplication search
+
+Searched: both repositories (the bot has no plan code; `grep -rn "plan_stage\|PlanRequest" /home/makefoxbot/dev/bot`
+finds nothing). In the engine, every candidate loop, ahead path, queue class, input forecast, publish hook,
+thread-context hand-off and thread pool.
+
+| Found (file:line) | What it duplicates | What the design does |
+|---|---|---|
+| Candidate loops: `src/sdxl_resource_plan.cpp:233-347`, `src/ltx_resource_plan.cpp:526-547`, `src/image_family_resource_plan.cpp:717-719` + `src/moss_pipeline.cpp:2622-2685`, `src/upscaler_cache.cpp:410-460`, and the alternative loop `src/sdxl_resource_plan.cpp:622` | Five loops that turn a candidate list into requests, two of them as one list-keyed request | One helper, `plan::plan_each` (A). Every site makes one request per candidate. The list-keyed MOSS, Anima and upscaler requests are converted and their list keying deleted. |
+| Training ahead loop `src/scheduler_driver.cpp:1281-1339`, `set_ahead_plan_replay` / `replaying_ahead` (`src/train_stages.cpp:5546`), book merge `src/stage_resource_plan.cpp:541-543` | The only "plan ahead" path | Generalised. `ask` takes a `PlanTaskClass` and an inputs source. Training segments become one case of `Ahead` (their forecast is their real retained inputs); image stages are another (phantom inputs). One book-merge rule. |
+| Ordinary and background queues, `background_may_run_locked` (`src/scheduler_driver.cpp:1411,1497`) | Two priority levels coded as two flags | One class-ordered queue with typed `PlanTaskClass`. The keep-one-free rule applies to every class but Placement. |
+| `ImageTemplate::inputs` (`src/image_family_resource_plan.cpp:100-250`) predicts a MOSS/Anima stage's input shapes from the request | A request-derived input forecast for two families | Kept for what it is: the consumer's own symbolic input declaration, needed to trace, and checked against the real inputs at every build (:700-708). It is NOT used as the ahead forecast. Ahead uses the producer's own traced output layouts for every family, so there is one forecast mechanism and no second description. |
+| `fingerprint_stage_output` in `StageBus::publish` (`src/stage.cpp:880`) | The one per-publish hook | The forecast check (B) attaches there. No new hook. |
+| `StageResourcePlanScope::current()` (`src/stage_resource_plan.cpp:1087`) | The running stage's plan on the executing thread | The publish check reads the forecast outputs from it. |
+| `host_parallel_for` (`include/foxburrow/host_parallel.hpp:29`) | A fork-join over fresh threads | Not reused for planning. Fresh threads would rebuild cuDNN and cuBLAS handles per pass (the comment at `src/scheduler_driver.cpp:1341-1343`), and its fixed `kHostParallelMaxWorkers` is a host-copy limit. The fan-out uses the plan pool. Nothing is deleted: its own callers (bounce copies) are a different job. |
+| `measurement_table` (`include/foxburrow/measurement_table.hpp`), used by `compute_fits.tsv`, `kernel_tuning.tsv`, `native_code.tsv` | Persisted per-host tables | C's binding history is one more table, `plan_bindings.tsv`, through the same `read` / `append` / `rewrite`. No new store. |
+| `install_gpu_placement_preference` hook pattern (`include/foxburrow/scheduler.hpp:175`) | A lower layer calling up into the scheduler | The fan-out executor is installed the same way: `plan::install_plan_fanout`. `plan_cache` does not depend on `SchedulerDriver`. |
+| Per-card trace flights keyed by memo key (`src/plan_cache.cpp:802`, flights :559-582) | Two cards of one model tracing one key twice | One flight per template key and bindings (A3). |
+| `PlanBook` per-thread recording (`src/stage_resource_plan.cpp:228`), `DeferredPlanChecks` (`:236-280`) | Single-thread assumptions | Made fan-out safe (below). No sibling types. |
+
+Also seen and left alone, as not duplication:
+
+- Composite (cohort) builds (`build_detached`). They are their own key space; the ahead path declares them
+  `AheadUnavailable::Composite`.
+- The A6 deferred-check mismatch (`src/scheduler_driver.cpp:1771-1800`) belongs to item A6, not this one.
+
+#### Alternatives considered and why each lost
+
+Savings are estimated from the measured numbers above. Each verdict is judged against the owner's rules.
+
+1. **Parallel alternatives, inside one trace** (split a trace's alternatives across threads mid-trace). Lost:
+   - Every trace thread-local in the list above is per trace, and a trace is one recording.
+   - Splitting it means making `PlanTrace`, `ExprContext` and `MetaOperatorPlanningScope` concurrent. That is
+     a large redesign of the recorder for a gain the whole-request fan-out gives anyway.
+   - Chosen instead: fan out whole `plan_stage` calls (A).
+2. **A fresh thread pool for the fan-out** (`host_parallel_for`, `std::async`). Lost: cuDNN and cuBLAS handles
+   are per thread and the plan pool's threads keep them for the card. A second pool is the sibling the owner
+   forbids.
+3. **Planning ahead from request-derived shapes written per family** (what C.14's text literally says). Lost:
+   - It is a second description of each producer's output beside its code, exactly what the 12-17 ruling
+     rejects ("drifts").
+   - Chosen instead: the producer's own trace records its output layouts as formulas, evaluated like every
+     other plan field.
+   - This keeps C.14's intent: the consumer's inputs are derived from the request, through the producer's plan
+     at the request's bindings, with no hand-written shape code.
+4. **Phantom inputs as plain Meta tensors.** Lost:
+   - Planners read `is_cuda()` and the device. `src/video_encoder.cpp:1788` adds scratch only when an input
+     is on the card, and `input_layout` (`src/plan_access.cpp:346-356`) decides contiguity from the input's
+     device.
+   - A Meta input would plan a different answer under the same key, a silently wrong plan.
+   - The fake-device phantom (B) matches every non-data property.
+5. **Phantom inputs as CUDA tensors with a null data pointer.** Lost: any kernel that reads one is an illegal
+   address, which is sticky and kills the context. Meta dispatch makes every read either a Meta kernel or a
+   throw.
+6. **Ahead answers as the job's plan** (skip the Ready build). Lost: the Ready build with real inputs is what
+   proves the forecast. Kept: it runs and hits the memo in milliseconds, so a wrong forecast costs only the
+   wasted ahead work and is counted.
+7. **Boot-time and model-ready warming from a declared workload** (S2: prod shapes TSV × recipes). Lost:
+   - It needs synthetic jobs: prompt structures (chunk counts) and host-prepared weights for models nobody
+     asked for.
+   - REQUIREMENTS 17 gives the bot, not the burrow, the say over host preparation.
+   - The owner accepted a once-per-build first-job cost (E19 quote).
+   - Prod jobs arrive within a second (89% under 1 s) and would race it.
+   - A declared workload drifts (Julia's invalidation lesson).
+   - C covers the same ground: it probes only keys real jobs brought, only while their job lives, at sizes real
+     jobs used.
+8. **Cheaper traces: Kept steps, symbolic step loops, one pass plus proof.** Lost by ruling: "a trace's own cost
+   is fine as it is" (12-18), and declared pass classes were withdrawn (12-17).
+9. **Deriving one alternative's plan from another's by proof** (attention tile 128 from tile 0). Lost: the
+   relation between two alternatives' workspaces and activations is a formula nobody traced, a second
+   description again. A traces both, in parallel.
+10. **Reusing verification across keys** (identity-linked keys share R3 state). Lost:
+    - R3's guarantee is per key, because the key is everything the trace depends on (Infer's lesson).
+    - Linking keys asserts two keys trace alike, which is the claim a verification trace exists to check.
+11. **Planning to an upper bound** (Relax, Halide-style bound memory planning). Lost: a guessed size by the
+    project's rules.
+12. **Probing by re-binding the job's own request to other sizes.** Lost:
+    - `fb::meta_input` checks the declared shape against the job's tensor.
+    - Plain integers (`width`, `height` passed to `sdxl_denoise_metadata_forward`, :858) would mix the old size
+      into a new one.
+    - A probe is a request the family's own code builds at the probe's size (C).
+13. **Probes kept alive after their job ends.** Lost: holding the stage keeps its prepared host weights pinned
+    against the host cache's eviction, which is policy the bot directs (REQUIREMENTS 17). Probes are bound to
+    their job's life. Each later job of the key continues them.
+14. **Lower OS priority for probe threads** (nice 19 or `SCHED_IDLE` per thread). Lost:
+    - A starved probe can hold the per-device `driver_claim` during convolution preparation, or a
+      `TemplateEntry` mutex, and stall placement or a capture: priority inversion.
+    - Class order plus keep-one-free bounds probes to idle plan threads instead. Their CPU impact is measured
+      (T6).
+15. **Removing key fields that look unread** (SDXL base keys `hires_*` and `denoising_strength` for txt2img,
+    :775-779, :810).
+    - It would shrink keys, but the base trace is given the whole request (`traced_request = request`, :851),
+      so "unread" is an assertion.
+    - Canonicalising the request before the trace would make the plan provably independent of those fields,
+      but the real run still reads the real request. The plan could then differ from what runs, with nothing
+      to detect it.
+    - Not done. Step 9 measures how much these fields fragment keys and records the evidence for the owner.
+
+#### The design
+
+##### A. Alternatives and candidates planned in parallel
+
+###### A1. `plan::plan_each`, the one batch entry (`include/foxburrow/plan_cache.hpp`, `src/plan_cache.cpp`)
+
+```cpp
+// Answers each request as plan_stage would, in order. Requests run concurrently on the plan pool's threads
+// when a fan-out is installed and this thread is a plan worker; the calling thread runs requests too, so the
+// call never waits on a pool that is full. Results in request order; an exception from any request is
+// rethrown after every started request has ended (the first by request order).
+std::vector<std::vector<StageResourcePlan>> plan_each(std::vector<PlanRequest> requests);
+
+// The executor plan_each hands tasks to (SchedulerDriver installs it at start). `run` queues the tasks as
+// one group and returns; each task is a whole plan_stage call wrapped with its thread context.
+struct PlanFanout { std::function<void(std::shared_ptr<PlanTaskGroup>)> submit; };
+void install_plan_fanout(PlanFanout fanout);
+```
+
+`PlanTaskGroup`, defined in `plan_cache.hpp`:
+
+- A vector of tasks; an atomic `next` index; an atomic `done` count; one `std::exception_ptr` per task; a
+  mutex and condition variable for completion.
+- Pool threads and the caller all take tasks with `next.fetch_add`.
+- The caller runs tasks itself until none is left, then waits for `done == size`.
+- The caller only ever runs its own group's tasks, never others' (the oneTBB deadlock).
+- The pool can never deadlock the caller, because the caller alone can finish the group.
+
+Serial path, chosen by type and never silently:
+
+- When no fan-out is installed (tools, tests), or `PlanNoTraceScope` is active, `plan_each` runs the requests
+  in order on the caller.
+- Placement only reads memos, so there is nothing to parallelise there.
+- It logs nothing: the outcome is the same and the cause is structural.
+- The `[plan]` op records count `fanout_tasks` and `fanout_inline` in GET /plan, so the split is visible.
+
+Diagnostic re-trace, test runs only, with no new switch:
+
+- It runs when `PlanStructureScope::tracing()` is true, that is when `[scheduler] plan_trace_dir` is set, the
+  existing diagnostics key that only test runs set.
+- `plan_each` takes every request a pool thread answered with a full trace and traces it again on the caller,
+  through `exact_trace` (:761, which writes no cache entry).
+- It compares the two answers with `compare_plans` at zero tolerance and logs any difference as an ERROR (T1).
+- Same key and bindings give the same trace, so any difference is a context the fan-out failed to carry.
+
+###### A2. Thread context: `PlanThreadContext` (`include/foxburrow/stage_resource_plan.hpp`, `src/stage_resource_plan.cpp`)
+
+```cpp
+// What a plan_stage call needs from the thread that asked for it, captured there, installed on the thread
+// that runs it, and restored after. One list: a thread-local the plan path reads that is set by a CALLER
+// belongs here (the audit table in this design); one set inside plan_stage does not.
+class PlanThreadContext {
+public:
+    static PlanThreadContext capture();   // on the asking thread
+    class Installed;                      // RAII on the running thread
+    Installed install() const;
+private:
+    at::ThreadLocalState torch_;          // grad mode, dispatch keys, RecordFunction
+    bool worker_, ahead_, probe_, resident_bake_planning_;
+    int cuda_index_;                      // attach_cuda_thread + CUDAGuard + its own DeviceClaim
+    const PlanInputArrival* arrival_;     // installed as the running thread's current_arrival
+    DeferredPlanChecks* checks_;          // the asker's, now internally locked
+    const std::unordered_set<const Weights*>* plan_mirrors_;
+    std::optional<c10::ScalarType> plan_mirror_cast_;
+};
+```
+
+What each running thread does with the caller-set thread-locals:
+
+- **`PlanBookRecording`.** Each task records into its own `PlanBook`. After the group ends, the caller merges
+  the answers into its own recording, by `emplace`, in request order. This is deterministic: keys are unique per
+  memo key.
+- **`DeferredPlanChecks`.** `note` and `take` lock a new `std::mutex mu_`. `run` stays on the asker: it replays
+  the whole stage, and that replay fans out again with the same object installed.
+- **`PlanStructureScope`.** Each task has its own. After the join, its records are appended to the caller's
+  in request order, so trace files stay ordered.
+- **`preparation_ms`.** Each task's delta is added to the caller's after the join. `plan_stage`'s own
+  per-call timing is unaffected.
+- **`DeviceClaim`.** Each task takes its own `arena->device_claim()`. It is a shared per-device gate, and the
+  lock order of `vmm_space.hpp:531-560` is kept: capture admission, then the device driver gate, then the
+  space mutex.
+- **`t_bake_mirrors`, `t_read_factors`, `t_bake_device`, `t_bake_mirror`, `t_stage_ctx` and the `stage.cpp`
+  load counters.** Not read on the plan path (they are bake and run state). The audit table in step 1 records
+  each as "not propagated, reason".
+
+The audit rule, which step 1 carries out and records in the code comment above the class:
+
+- Every `thread_local` the plan path reads is listed as per-trace (set inside `plan_stage`), propagated, or
+  not on the plan path.
+- T1 proves the result: serial and fanned traces must be identical.
+
+###### A3. Self-contained requests
+
+`plan_each` runs requests concurrently, so a request's `trace` and `finish` must own their state. Each converted
+site:
+
+- **SDXL VAE (:157-349).** `model_shape()` is computed once before the requests are made, and each request
+  captures it by value (`std::shared_ptr<const ...>`). The per-iteration `plan` is owned by the request's
+  lambda (`std::make_shared<StageResourcePlan>()` captured by value). `draft_of` keeps working, because the
+  draft points at the request's own plan object.
+- **LTX VAE (:505-550).** The `traced` deque becomes one `shared_ptr<StageResourcePlan>` per request. `model()`
+  is built per request inside the trace. Concurrent `forward` on one module is not proven safe (research), so
+  only the immutable master is shared.
+- **SDXL denoise (:617-700, :842, :936).** `sdxl_unet_alternatives` becomes `sdxl_unet_alternative(index)`, one
+  request per query tile. The key gains `.count("attention_query_tile", 0|128)`. The two requests go through
+  `plan_each`, and the results are concatenated in alternative order: what placement saw before, in the same
+  order.
+- **MOSS / Anima VAE (`image_family_resource_plan.cpp:717-719`, `moss_pipeline.cpp:2622-2685`).** The key loses
+  `vae_tiles` and `vae_tile.N`. One request per (tile, batch) candidate, with `.count("tile", t)` and
+  `.count("batch", b)`, like SDXL VAE. `ImageTemplate::tiles` stays the candidate source. `moss_pipeline.cpp`'s
+  tile × batch loop becomes a single-candidate trace body. Its loop is deleted.
+- **Upscaler rrdb (`upscaler_cache.cpp:410-460`).** The same: one request per tile candidate, and the list
+  keying is deleted.
+- **H3 VAE decode.** Already one candidate, built per trace. It goes through `plan_each` with its one request,
+  so one entry serves every family.
+
+###### A4. One trace flight per card model (`src/plan_cache.cpp`)
+
+- `trace_flights` is keyed by `templated_memo_key` (:813) without the cuda index: the template key (it holds
+  the card model) plus the bindings. `exact_flights` stays per cuda, because exact plans hold device-prepared
+  operators.
+- A waiter on another card of the same model gets the flight's new variant. It then evaluates that variant for
+  its own cuda (`used->evaluate(bindings, cuda, ...)`, operator preparation for its device), and memoises under
+  its own memo key.
+- If the flight threw, each waiter retries with its own trace, so a throw never spreads to the other card (the
+  rule at :1180: a throw proves nothing of the template).
+- Savings: on hosts with identical cards, one trace instead of N for each new key or size. It saves CPU and
+  plan threads, not wall time (today both cards trace at once). Glucose's cards differ (T3).
+
+###### A savings (from the numbers above)
+
+- `denoise_base`: two alternatives traced one after the other become two parallel traces. The wall time of a
+  cold build drops toward half of 1.1 s. T2 measures it, accepting ≤ 0.65 × the serial p50 at the same keys. That
+  acceptance number is mine, and T2's result replaces it.
+- `sdxl_vae_decode_final`: about 30 candidates at about 12 ms. 406 ms divided by free threads, toward 100 ms
+  on glucose. B also hides it.
+- MOSS VAE: 72 keys collapse to a few candidate keys, which remove most of its 72 "no variant yet" traces. That
+  is most of 146 s.
+
+##### B. The next stage planned ahead, from the producer's own plan
+
+###### B1. Output layouts in the plan (`include/foxburrow/plan_template.hpp`, `src/plan_access.cpp`, `src/plan_template.cpp`, `include/foxburrow/stage_resource_plan.hpp`)
+
+```cpp
+// One published output as the plan predicts it: what the bus will hold at `slot` when the stage ends.
+struct PlannedOutput {
+    int slot;
+    std::vector<std::int64_t> sizes, strides;
+    std::int64_t storage_offset;
+    std::int64_t storage_bytes;          // the storage's bytes (output_bytes' formula, unaligned)
+    c10::ScalarType dtype;
+};
+// StageResourcePlan gains:  std::vector<PlannedOutput> outputs;   (empty: not declared, see B4)
+```
+
+- A trace records the formulas: `PlanDraft` gains `std::vector<DraftOutput> outputs`. Each `DraftOutput` holds
+  a slot, the `ExprId`s of every size and stride and of the storage offset and bytes, and the dtype.
+  `finish_trace` (:932) fills it from `trace->layout_of(t)` and the storage formula that `output_bytes` (:847)
+  already computes. The storage formula is shared with `output_bytes`, not copied.
+- Template evaluation evaluates them like every `PlanField`, so a memo or template answer carries outputs at the
+  job's bindings.
+- Which traced output is which bus slot: `PlanRequest` gains `std::vector<int> output_slots`. The family sets
+  it where the trace body's returned tensors are the stage's published outputs, in order (SDXL denoise:
+  `{0}`, the latent).
+- `finish_trace` throws `std::logic_error` when `output_slots` is set and its size differs from the output
+  count. A family that does not set it records no outputs: its consumers get typed `AheadUnavailable`, counted.
+- Exact-tier plans record the traced numbers.
+- Format: the 2.3 store's variant body gains the output expressions. `kFormat` is bumped to 9, after 2.3's 8,
+  in the same release as 2.3 if both land together. The store directory is per build (2.3 §4), so there is no
+  cross-version reading and no rollout compatibility to keep. No wire format and no bot change.
+
+###### B2. The forecast check at publish (`src/stage.cpp:858`, `src/stage_output_fingerprint.cpp`)
+
+- In `StageBus::publish`, next to `fingerprint_stage_output`: when `StageResourcePlanScope::current()` has
+  outputs, the planned output for `slot` is compared with the published tensor's sizes, strides, offset,
+  dtype and storage bytes.
+- A difference is a WARN `[plan] forecast: stage=<id> op=<op> slot=<n> planned=<...> published=<...>`. It
+  increments `forecast_misses` on the op record (GET /plan).
+- This is a check on the plan's own claim. It never changes the job: the published tensor is what it is.
+- A miss means the consumer's ahead build was keyed on a wrong forecast, so it planned under other bindings,
+  and its Ready build traces as today. A miss costs time, never correctness.
+
+###### B3. Phantom inputs (`include/foxburrow/plan_access.hpp`, `src/plan_access.cpp`)
+
+```cpp
+// A tensor with every property of the input the bus will hold (device, dtype, sizes, strides, offset, storage
+// bytes) and no data: Meta-dispatched, its storage on `device` with a null DataPtr and no allocator. Any op on
+// it runs a Meta kernel (a data read throws); nothing can launch on the device.
+at::Tensor phantom_input(const PlannedOutput& output, at::Device device);
+```
+
+How it is built:
+
+- `c10::Storage(c10::Storage::use_byte_size_t(), output.storage_bytes, c10::DataPtr(nullptr, device), nullptr,
+  false)`.
+- A `c10::TensorImpl` with that storage, `DispatchKeySet(DispatchKey::Meta)` and the dtype's `TypeMeta`.
+- Then `set_sizes_and_strides` and `set_storage_offset`.
+
+Ahead guard: `PlanAheadScope` (thread-local, in `stage_resource_plan.hpp`).
+
+- While it is active, `FbCudaAllocator`'s allocation path (`src/cuda_allocator.cpp`) throws
+  `AheadAllocationRefused`.
+- Planning never allocates device memory: traces use the Meta allocator. So an allocation on an ahead thread is
+  a planner touching a phantom's data through an op with no meta kernel, as the FakeTensor docs warn.
+- The ahead build then fails as `AheadUnavailable::PlannerTouchesInputData`, logged with the op and counted.
+- This is what makes REQUIREMENTS 17 enforced, not assumed: no ahead work can take VRAM.
+
+###### B4. Asking ahead (`src/scheduler_driver.cpp`, `include/foxburrow/stage.hpp`)
+
+```cpp
+enum class AheadUnavailable : std::uint8_t {
+    ProducerNotPlaced,          // a producer has neither a committed plan nor a published output
+    ProducerOutputsUndeclared,  // a producer's plan has no PlannedOutput for the slot (B1)
+    SideChannelInput,           // the planner returned no plan: it reads a product not on the bus (SDXL denoise)
+    PlannerTouchesInputData,    // B3's guard refused
+    Composite,                  // cohort builds plan as one; not ahead
+};
+// Stage: the inputs its plan would read on `card` now, for an ahead build: each input published already is
+// the real retained tensor; each still being made is a phantom from its producer's committed plan.
+std::variant<std::vector<torch::Tensor>, AheadUnavailable> forecast_inputs(const StageBus& bus) const;
+```
+
+- `forecast_inputs` walks `inputs()` (`OutputRef.producer_stage_id`, slot).
+  - Published: `bus.retained` as today.
+  - Not published: the producer's `committed_resource_plan(producer_cuda)`, then the `PlannedOutput` for the
+    slot, then `phantom_input(planned, producer device)`.
+  - The device is the producer's card. That is what the real input will be on, and `input_layout` then decides
+    contiguity exactly as for the real one.
+- `start_plan_builds`: after the Ready loop, for every live job, each `Pending` stage whose every producer is
+  Running or Done is asked with `ask(stage, owner, PlanTaskClass::Ahead, forecast)`.
+  - One level deep only: the window is the producer's run time. A stage two levels down has no committed
+    producer plan yet.
+  - A forecast that is `AheadUnavailable` records the reason once per stage (`ahead_unavailable_[reason]`,
+    GET /plan) and asks nothing.
+- The training loop (:1281-1339) keeps its own gating (`state_exists`, `kAheadReplayAfterPct`: graph captures
+  read what the replay would race). It asks through the same `PlanTaskClass::Ahead`, with
+  `retained_inputs` as its forecast. Its `ask(..., /*ahead=*/true)` call becomes the class form, and the
+  separate `bool ahead` parameter is deleted.
+- `plan_worker` (:1660-1700):
+  - `wanted` for an Ahead task stays "Pending, and owner live". The build runs under `PlanAheadScope`.
+  - An empty plan, or a typed failure, goes to `ahead_failed` (the existing path: asked again at Ready as
+    ordinary, :1206-1215).
+  - The book merge at `stage_resource_plan.cpp:541-543` applies to every ahead build, not training only. It
+    keys on the task class, not a training flag.
+- An ahead build's retained and copy bytes, computed from phantoms, are discarded. Its result is never
+  committed. Only the plan cache (memo, templates) and the stage's book are warmed.
+- At Ready the ordinary build runs with the real inputs. With a correct forecast it is a memo hit in
+  milliseconds, plus `kPlanReplayGrace`.
+
+###### B savings
+
+When the producer runs longer than the consumer's plan takes, all of the consumer's cold cost leaves the path.
+That holds for every stage after a sampling stage:
+
+- `sdxl_vae_decode_final` (p50 406, p90 927 ms), `sdxl_denoise_hires` (402), `sdxl_esrgan` (638).
+- `moss_vae_decode` (p50 1,336; 146 s in one run), `moss_hires_encode` (1,270).
+- `h3_vae_decode` (p50 4,398, max 8,226), `ltx_vae_decode` (max 9,125).
+
+It does not help a job's first sampling stage. Its producer is the text encoder, whose run is about 0.1-0.4 s,
+and SDXL denoise reads its conditioning through a side channel (`SideChannelInput`). C and A cover that stage.
+
+##### C. Coverage probes for the stage that cannot be planned ahead
+
+###### C1. Binding history (`src/plan_cache.cpp`, a `measurement_table`)
+
+- `plan_bindings.tsv` in the cache dir. Line: `binding \t 1 \t <family> \t <op> \t <symbol names joined by ,>
+  \t <values joined by ,> \t <count> \t <UTC last seen>`.
+- Appended when a non-probe request's bindings are first seen for that (family, op, symbol names). Appended
+  again each time its count reaches a power of two, so lines grow with log2 of uses and need no fixed cap.
+- Read whole at start; a later line wins. Rewritten compacted at start through `measurement_table::rewrite`.
+- The history does not depend on the build, so a new build, cold in the 2.3 store, still knows the sizes this
+  burrow serves. That is the case that matters most.
+- Sizes are user choices about the image, not prompt text. No user text is stored.
+
+###### C2. When probes are made
+
+- After `plan_worker` reports an ordinary stage build, the stage's probes are queued when `Stage::probe_support`
+  is `Supported` and the plan was a full trace or template+verify for key K.
+- Candidates: the history's tuples for K's (family, op, symbol names), in descending count, then most recent.
+  A tuple already covered is dropped.
+- "Covered" is the new `PlanCache::would_trace(request_key, bindings)`. It takes the template entry under its
+  mutex and finds the first variant whose guards and R3 pass, without preparing operators. It returns
+  `std::optional<std::string>`, the reason, exactly the text `plan_stage` would give.
+- Each candidate becomes a `PlanTaskClass::Probe` task on one card of K's card model. It reuses the
+  ordinary build's `PlanTask` with a `PlanProbe` in place of inputs.
+- A probe task is `wanted` while its owner job is live and not terminal: the existing check, unchanged.
+- Probe tasks of a stage are dropped when its job ends (HotSpot's stale entries).
+
+###### C3. What a probe runs (`include/foxburrow/stage.hpp`, each family)
+
+```cpp
+struct PlanProbe { std::vector<std::int64_t> bindings; };     // in K's symbol order
+enum class ProbeSupport : std::uint8_t { Supported, InputsFollowSymbols, NoExplicitPlanner };
+virtual ProbeSupport probe_support() const { return ProbeSupport::NoExplicitPlanner; }
+virtual void probe_resource_plans(const Gpu& card, const std::vector<torch::Tensor>& inputs,
+                                  const PlanProbe& probe) const;
+```
+
+- The family builds its request with its own code at the probe's sizes, from a copy of the job's parameters
+  with only the probed size fields replaced. For SDXL denoise base that is `width`, `height` and `steps`, the
+  symbols the planner declared, by their indices. The call is `sdxl_denoise_resource_plans(prepared,
+  conditioning, request', card, false, w, h, inputs, tokenizer)`.
+- Mechanical guards in `plan_stage`, under a thread-local `PlanProbeScope`:
+  1. The probe request's key text must equal K's. Otherwise: `ProbeKeyDiffers`, logged and counted, with no
+     trace. This proves the probe is the same key.
+  2. No declared input tensor may have a dimension that is a probed symbol. Otherwise:
+     `InputsFollowSymbols`, recorded on the stage so it is not asked again. The probe has no input at that
+     size. This holds for SDXL txt2img base denoise, whose inputs are empty.
+  3. `memoize` is forced false, and the probe adds nothing to `uses` (`kCheckInterval` counts real uses) or to
+     the PlanBook.
+- Why a probe's verification is valid for real jobs: a probe is an ordinary `plan_stage` call, with template
+  evaluation, a verification trace, R4 `compare_plans` and discards on disagreement.
+  - It is a real trace of K at the probe's bindings. A real job at those bindings with key K would trace exactly
+    that: the premise the memo and the templates already rest on.
+  - So no template is ever served unverified, R2/R3/R4 and the settle check (E19) apply unchanged, and no size
+    is guessed.
+- Families in this design:
+  - SDXL denoise base, txt2img (`Supported`).
+  - MOSS / Anima / Z-Image DiT. Their planner gets an explicit-params entry (`image_family_resource_plans(...,
+    const GenerateParams& params)`): the `get_job_for_stage` lookup at :670 moves to the caller, and
+    `probe_resource_plans` passes the copy.
+  - H3 and LTX DiT: the same refactor at `h3_resource_plan.cpp:165` and `ltx_resource_plan.cpp:271`.
+  - Every other stage stays `NoExplicitPlanner`. They are stages B hides, whose window is their producer's run.
+
+###### C savings
+
+- `denoise_base`: R3 plus "no variant applies" is 164 of 248 traces (GET /plan) and 243 of 346 (run 03:56),
+  so 66-70%.
+- Probes run during each job's remaining run time. A SDXL job runs several seconds and a probe takes about 1 s
+  per free plan thread, so the top sizes are covered after a key's first few jobs.
+- Upper bound: about 200 of the 06:50 run's 310 s leave the path. T5 measures the real share.
+- The remainder is the key's first job ("no variant yet", 78 of 248), which the owner accepted (E19), at half
+  cost after A.
+
+##### D. Priority classes (`include/foxburrow/scheduler_driver.hpp:286-352`, `src/scheduler_driver.cpp`)
+
+```cpp
+enum class PlanTaskClass : std::uint8_t { Fanout, Placement, Ahead, Background, Probe };  // dequeue order
+```
+
+- `plan_queue_` becomes one queue ordered by class, then FIFO. `PlanTask::background` and `PlanTask::ahead`
+  are replaced by `PlanTaskClass klass`.
+- `Fanout` tasks (A1's group tasks) come first: they belong to a build already running.
+- `background_may_run_locked` becomes `may_run_locked(PlanTaskClass)`: any class after `Placement` may not take
+  the last free plan thread. A placement build then always has a thread.
+- Running tasks are never pre-empted. A probe holds a thread for at most one trace (about 1 s), and the free
+  thread covers that time.
+- The thread limit is unchanged.
+- Admin jobs get no class of their own: the class comes from the task, never the job.
+
+##### Failure paths (all typed, none silent)
+
+| Failure | Handling |
+|---|---|
+| A fan-out task throws | The group waits for all its tasks, then rethrows the first by request order, as the serial loop would. |
+| Phantom forecast wrong | B2 WARN and counter. The ahead work is wasted and the Ready build traces as today. |
+| Ahead refused | `AheadUnavailable` reason counted per op. The stage is asked at Ready as an ordinary build. |
+| Probe key differs, or inputs follow the symbols | Typed, counted. The stage's `probe_support` is cached false for that reason. |
+| Probe trace fails or disagrees | Exactly `plan_stage`'s existing handling (discard, exact tier). |
+| Job ends with tasks queued | The `wanted` check drops them (existing). |
+
+GET /plan gains, per op: `fanout_tasks`, `fanout_inline`, `forecast_misses`, `ahead_builds`,
+`ahead_hits` (Ready builds answered by memo after an ahead build of the same stage), `ahead_unavailable{reason}`,
+`probes`, `probe_traces`, `probe_refused{reason}`.
+
+##### What is deleted
+
+- The list keying `vae_tiles` / `vae_tile.N`, `moss_pipeline.cpp`'s candidate loop, and the upscaler list
+  keying.
+- `sdxl_unet_alternatives`' loop.
+- `PlanTask::ahead` and `PlanTask::background`, and `background_may_run_locked`.
+- The `bool ahead` parameter of `ask`.
+- The training-only condition in the book merge.
+
+#### Step-by-step implementation plan
+
+Commit and push each step the moment it is written (owner rule). There is one build, at the end, before the
+tests.
+
+1. **`PlanThreadContext`, `PlanTaskGroup`, `plan_each`, `install_plan_fanout`.**
+   - Write the thread-local audit table as the class comment: every `thread_local` of the grep above,
+     classified. Add the diagnostic re-trace.
+   - Lock `DeferredPlanChecks::note` and `take`. Merge rules for `PlanBook`, `PlanStructureScope` and
+     `preparation_ms`.
+   - Files: `plan_cache.hpp/.cpp`, `stage_resource_plan.hpp/.cpp`, `lora.cpp` (the structure scope's append).
+2. **`PlanTaskClass` and the one class-ordered queue.** The `Fanout` class and its submit, `may_run_locked`,
+   and `SchedulerDriver` installing the fan-out at start. Files: `scheduler_driver.hpp/.cpp`.
+3. **Self-contained requests and per-candidate keying, through `plan_each`.** Sites in this order: SDXL
+   denoise alternatives, SDXL VAE, LTX VAE, H3 VAE, MOSS / Anima VAE, upscaler. Delete the list keying.
+4. **One trace flight per card model** (`plan_cache.cpp` flights, the waiter's evaluation for its own cuda).
+5. **`PlannedOutput`, `DraftOutput`, `output_slots`, evaluation, store `kFormat` 9.**
+   - Set `output_slots` in every family whose trace returns the stage's outputs.
+   - Read each `finish_trace` call (26 sites, `grep -rn "finish_trace(" src`). Where the returned vector is not
+     the bus outputs, leave `output_slots` unset: the consumer then reads `ProducerOutputsUndeclared`.
+6. **The publish forecast check** (`stage.cpp`) and its GET /plan counters.
+7. **`phantom_input`, `PlanAheadScope`, the allocator refusal, `forecast_inputs`, `AheadUnavailable`**, the
+   ahead asks in `start_plan_builds`, the training loop on the class form, and the book merge by class.
+8. **`plan_bindings.tsv`, `would_trace`, `PlanProbe` / `ProbeSupport` / `probe_resource_plans`.**
+   - The `PlanProbeScope` guards in `plan_stage`, probe queueing after an ordinary build, and dropping a
+     stage's probes when its job ends.
+   - SDXL base denoise first, then the explicit-params refactor of the image-family, H3 and LTX planners.
+9. **Key fragmentation, measurement only, no code.** From GET /plan after T5, count SDXL `denoise_base` keys that
+   differ only in `hires_*` or `denoising_strength` (txt2img). Write the numbers into this file and the plan, as
+   owner decision 2's evidence.
+10. **Build once**, restart glucose (memory rule: always restart glucose after a build), and run T1-T7. One full
+    test set at the end (T8).
+
+#### Tests (glucose only, short, each proves one point)
+
+- **T1: Fan-out gives the same plans.**
+  - Run: `[scheduler] plan_trace_dir` set (the existing test-only diagnostics switch), fresh store, one job per
+    converted family from `tools/testset/fb_plan_paths.jsonl`.
+  - With tracing on, `plan_each` re-traces inline on the caller, after the group ends, every request that a pool
+    thread answered with a full trace (A1, "diagnostic re-trace"). It compares the two with `compare_plans` at
+    zero tolerance and writes `[plan] fanout differs: <op> <detail> <diff>` as an ERROR on any difference.
+  - Pass: no such line. Any line names the request whose context the audit missed. A previous build is not run:
+    no previous binaries are kept (owner rule).
+- **T2: Parallel alternatives cost less wall time.**
+  - Run: the 06:50 settle set's SDXL subset (`make_settle_set.py`, pass A), fresh store.
+  - Pass: `denoise_base` plan-build p50 ≤ 0.65 × 1,105 ms. That number is mine, stated as such, and T2's
+    result is recorded in its place.
+  - If it is not met: the per-trace CPU contention is read from `[plan-build]` elapsed per task, and the step
+    stays in, because parallel is never slower than serial in wall time. The finding is recorded.
+- **T3: One flight per card model.** Glucose has no two cards of one model (5090 and 5080), so T3 proves the
+  part glucose can show.
+  - Run: one new key submitted to both cards at once, on a fresh store.
+  - Pass: two traces, one per model, and neither waits on the other's flight. Flight keys hold the card model,
+    so different models never share a flight.
+  - Run: two jobs of one new key pinned to cuda0 at once.
+  - Pass: one trace. The second answer is the flight's result, as today.
+  - On a host with identical cards, the saving shows in GET /plan as one trace per key and model instead of one
+    per card. It is read there, read-only, after a rollout the owner orders.
+- **T4: Ahead hides downstream planning.**
+  - Run: 10 SDXL hires jobs, 5 MOSS jobs and 2 H3 videos at sizes new to a fresh store.
+  - Pass: for each stage after a sampling stage, the Ready build is a memo hit (`ahead_hits` = its builds) and
+    `forecast_misses` = 0. Its `[plan-build] stage=... elapsed_ms` line is absent: the line is logged only over
+    250 ms (`scheduler_driver.cpp` after :1697). Before this change those stages logged their 0.4-8 s there.
+  - Also check: no `AheadAllocationRefused` and no `AheadUnavailable::PlannerTouchesInputData` for any stage
+    in the set.
+- **T5: Probes cover new sizes.**
+  - Run: on a fresh store with a seeded `plan_bindings.tsv` (the top 20 Illustrious sizes from the prod TSV),
+    one txt2img key at 1024×1024, then the same key at 5 other top sizes, 10 s apart.
+  - Pass: the 5 later jobs answer by template with no trace on their path. `probe_traces` > 0. The settle and
+    R4 counters show 0 differences.
+- **T6: Probes do not slow running jobs.**
+  - Run: 20 SDXL jobs back to back with probes queued, then the same 20 with a fresh store and an empty
+    `plan_bindings.tsv`.
+  - Pass: the jobs' denoise `it/s` p50 within the run-to-run spread of two runs without probes, measured in
+    the same session.
+  - If it fails: the measurement goes to the owner (owner decision 1).
+- **T7: Typed refusals.**
+  - Run: one SDXL txt2img job. It must report `ahead_unavailable{SideChannelInput}` for `denoise_base`.
+  - Run: one img2img job. Its probe must report `InputsFollowSymbols`.
+  - Pass: each reason appears once per stage, with no trace.
+- **T8: The full test set** (`tools/testset`), once, at the end.
+
+#### Risks
+
+- **A missed thread-local in the fan-out gives different plans.**
+  - Prevented by the audit table in step 1. Detected by T1, an exact trace diff.
+  - In prod: R4 and the settle check compare traces within a key. A context error that changes every fanned
+    trace alike would escape them, so T1 is the gate before any rollout.
+- **Fan-out starves placement.** `Fanout` belongs to an already-running build, and the caller helps. Ahead and
+  Probe never take the last free thread. Placement keeps a thread.
+- **CPU contention on prod's slower CPUs (REQUIREMENTS 30).**
+  - Probe and Ahead work runs only on free plan threads, and the thread limit is unchanged.
+  - T6 measures the effect. Owner decision 1 covers what happens if prod shows otherwise.
+- **The phantom reaches device code.** Meta dispatch means any op is a Meta kernel or a throw. `PlanAheadScope`
+  refuses device allocation (REQUIREMENTS 17). T4 checks memory is unchanged.
+- **Wrong forecast.** B2 counts it per op. It costs only wasted ahead work. The Ready build is unchanged.
+- **Ahead holds the driver gate during a capture.** It is the same exposure as today's Ready builds on a busy
+  card: preparation waits out foreign captures (`convolution_plan.cpp:367-371`). Training's settling rule stays.
+  T4's job timings would show a stall.
+- **More keys from per-candidate requests** (the SDXL attention tile, VAE candidates).
+  - Every key is smaller and shared across sizes, so the count falls for MOSS and the upscaler. SDXL denoise
+    doubles its keys, each with half the work.
+  - The 2.3 store's LRU budget covers it, and GET /plan shows keys per op.
+- **Probes hold the job's host objects.** Only while the job lives, as the stage already does.
+- **`plan_bindings.tsv` grows.** One line per distinct tuple plus log2 of its uses. It is compacted at start.
+
+#### Owner decisions
+
+1. **Coverage probes are burrow-side, from the burrow's own history of sizes.** REQUIREMENTS 17 says "the bot
+   anticipates demand". Here the burrow anticipates, but only in planning, which the bot cannot see: plans are
+   build-specific and internal.
+   - Probes use no VRAM, load nothing, and run only during a live job of the same key.
+   - Recommended: yes, as designed, gated on T6.
+   - Evidence: 66-70% of `denoise_base` traces are this case (GET /plan; run 03:56). The top 20 sizes are 85% of
+     prod's Illustrious jobs.
+2. **SDXL base key fields that may be unread** (`hires_*`, and `denoising_strength` for txt2img).
+   - Recommended: keep them in the key. Removing them is an assertion the code does not prove (alternative 15).
+   - Step 9's measurement shows what they cost in keys. If it is large, the proven fix is a separate item: a
+     base-pass request type that does not carry those fields at all, for the plan or the run. That would be the
+     owner's call.

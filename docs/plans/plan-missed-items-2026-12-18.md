@@ -346,6 +346,12 @@ Work is engine-first within a tier so one build and one test round cover as much
   bytes by aten::empty_strided against 50135040 by aten::empty ... 39436 allocations against 39440",
   variant 2/2, reason "R3: a loop count class: loop count class 7 of loop 1"). The key is served by exact
   traces since; the job ran. Goes with this item.
+- 2.2c OPEN, A FIX IS OWED (owner 12-18: "if you know about a defect, fixing it MUST be part of the todo
+  plan"): the upscale rrdb template discard above. Steps: (1) root cause from the design agent's file
+  (`design-discards-2026-12-18.md`, rolled in here when it lands); (2) the fix written, for the whole class
+  of defect it belongs to, with every other operator or family exposed to it converted; (3) audit; (4) one
+  targeted run on glucose of the same key (upscale 1632x1280, both cards) showing template+verify with no
+  discard; (5) the P3 reading window restarted on the fixed build, since this discard voids the current one.
 - 2.3 Plans with retained components, transfers or prepared models kept on disk (C.17).
 - 2.4 Cold plan cost: alternatives verified in parallel, the next stage planned ahead (C.14).
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
@@ -616,7 +622,12 @@ Each is answered with a recommendation where there is one; none holds any work t
    the default to 12 s / 180 s. READ 12-18: prod's `settings` table has NO row for `UrgencyPremiumBudgetMs` or
    `UrgencyFreeBudgetMs` (nor has test), so prod's bot sends its built-in 120 s for premium wherever it
    sends a budget; the 12.5-25 s forces in glucose's log are then not from a 12 s row and are to be
-   explained when 1.2 is built. Question: is premium's budget 12 s (the burrow's figure, the owner's stated
+   explained when 1.2 is built. ORIGIN of the two figures (traced 12-18): 120 s is the engine's compiled
+   default since 8177e9d3 (06-25, "no premium > 2 min"), copied into the bot's FoxSettings by f98e9bed
+   (07-18) when the SLA moved to the bot; 12 s is `urgency_premium_budget_ms = 12000` in glucose's own
+   conf/foxburrow.ini (not in git) and the owner's 12-18 statement "It should be 12 total seconds". A job
+   the bot claims carries the bot's 120 s (http_server.cpp:2476), so the ini's 12 s reaches only jobs sent
+   with no budget (the testset's). Question: is premium's budget 12 s (the burrow's figure, the owner's stated
    one) on prod from the moment the bot default changes?
 3. Plan store (design 2.3): the value of `[caches] plan_disk_cache_gib` per burrow. Recommended: 4 on every
    burrow.

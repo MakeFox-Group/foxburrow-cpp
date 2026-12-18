@@ -373,7 +373,7 @@ std::int64_t legal_values(const SymbolInfo& s) {
 
 struct VariantState {
     std::shared_ptr<const PlanVariant> variant;
-    std::vector<std::uint8_t> division_seen;   // bit 0: a multiple seen; bit 1: a non-multiple seen
+    std::vector<std::uint8_t> division_seen;   // per division node: bit c set when its class c (Signature) was verified
     std::vector<std::uint16_t> class_seen;     // bit c: count class c seen (classes 0-10: count_class)
     std::vector<std::set<std::int64_t>> verified;
     // Why the variant was made: what the variants before it refused the job with ("first" for a key's first).
@@ -437,10 +437,8 @@ namespace {
 // What the R3 state says about one evaluation: whether it may skip the full trace.
 std::string r3_missing(const VariantState& s, const Signature& sig, std::span<const std::int64_t> bindings,
                        const ExprPool& pool) {
-    for (std::size_t d = 0; d < sig.division_zero.size(); ++d) {
-        const std::uint8_t bit = sig.division_zero[d] ? 1 : 2;
-        if (!(s.division_seen.at(d) & bit)) return "division entry " + std::to_string(d);
-    }
+    for (std::size_t d = 0; d < sig.division_class.size(); ++d)
+        if (!(s.division_seen.at(d) & (1u << sig.division_class[d]))) return "division entry " + std::to_string(d);
     for (std::size_t l = 0; l < sig.count_class.size(); ++l)
         if (!(s.class_seen.at(l) & (1u << sig.count_class[l])))
             return "loop count class " + std::to_string(sig.count_class[l]) + " of loop " + std::to_string(l);
@@ -454,10 +452,11 @@ std::string r3_missing(const VariantState& s, const Signature& sig, std::span<co
 }
 
 void r3_pass(VariantState& s, const Signature& sig, std::span<const std::int64_t> bindings) {
-    s.division_seen.resize(sig.division_zero.size(), 0);
+    s.division_seen.resize(sig.division_class.size(), 0);
     s.class_seen.resize(sig.count_class.size(), 0);
     s.verified.resize(bindings.size());
-    for (std::size_t d = 0; d < sig.division_zero.size(); ++d) s.division_seen[d] |= sig.division_zero[d] ? 1 : 2;
+    for (std::size_t d = 0; d < sig.division_class.size(); ++d)
+        s.division_seen[d] |= static_cast<std::uint8_t>(1u << sig.division_class[d]);
     for (std::size_t l = 0; l < sig.count_class.size(); ++l)
         s.class_seen[l] |= static_cast<std::uint16_t>(1u << sig.count_class[l]);
     for (std::size_t k = 0; k < bindings.size(); ++k) s.verified[k].insert(bindings[k]);

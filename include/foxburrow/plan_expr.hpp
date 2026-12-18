@@ -99,6 +99,9 @@ public:
     std::span<const ExprId> operands(ExprId id) const;
     bool is_const(ExprId id) const { return nodes_.at(id).op == ExprOp::Const; }
     std::int64_t const_value(ExprId id) const;
+    // The constant an expression adds to its variable part: a sum's constant operand (a sum folds its
+    // constants into one), a constant's own value, 0 for anything else.
+    std::int64_t constant_term(ExprId id) const;
     const std::vector<SymbolInfo>& symbols() const noexcept { return symbols_; }
     const std::vector<AtomRef>& atoms() const noexcept { return atoms_; }
     std::string to_string(ExprId id) const;

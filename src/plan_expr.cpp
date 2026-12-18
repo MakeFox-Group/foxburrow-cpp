@@ -111,6 +111,16 @@ std::int64_t ExprPool::const_value(ExprId id) const {
     return n.k;
 }
 
+std::int64_t ExprPool::constant_term(ExprId id) const {
+    const auto& n = nodes_.at(id);
+    if (n.op == ExprOp::Const) return n.k;
+    if (n.op != ExprOp::Add) return 0;
+    std::int64_t term = 0;
+    for (const auto operand : operands(id))
+        if (nodes_.at(operand).op == ExprOp::Const) term += nodes_.at(operand).k;
+    return term;
+}
+
 ExprId ExprPool::constant(std::int64_t value) { return intern(ExprOp::Const, value, {}); }
 
 std::uint32_t ExprPool::add_symbol(SymbolInfo info) {

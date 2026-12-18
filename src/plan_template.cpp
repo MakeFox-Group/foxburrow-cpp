@@ -1045,25 +1045,41 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
         });
     };
     std::vector<bool> always;   // parallel to guards_
+    // Each distinct comparison once: its place in guards_, or kProven for one the analyzer proves. (A trace
+    // repeats its comparisons at every pass and every tensor of a shape, the layout facts of S9 above all; a
+    // search of guards_ for each was quadratic.)
+    constexpr std::size_t kProven = std::numeric_limits<std::size_t>::max();
+    struct GuardHash {
+        std::size_t operator()(const Guard& g) const noexcept {
+            return std::hash<std::uint64_t>{}((static_cast<std::uint64_t>(g.lhs) << 32 | static_cast<std::uint64_t>(g.rhs)) *
+                                              0x9e3779b97f4a7c15ULL + static_cast<std::uint64_t>(g.rel));
+        }
+    };
+    std::unordered_map<Guard, std::size_t, GuardHash> placed;
     for (const auto& g : trace.guards()) {
+        const auto known = placed.find(g.guard);
+        if (known != placed.end() && (known->second == kProven || always[known->second])) continue;
         auto scope = compiler.event_scope(g.event);
         if (g.precondition && scope.folded) continue;
-        switch (v->pool_.prove(g.guard)) {
-            case Truth::True: continue;
-            case Truth::False: throw TemplateUnsupported("a guard the trace took is never true: " +
-                                                         v->pool_.to_string(g.guard.lhs) + " vs " +
-                                                         v->pool_.to_string(g.guard.rhs));
-            case Truth::Unknown: break;
-        }
-        auto found = static_cast<std::size_t>(std::find(v->guards_.begin(), v->guards_.end(), g.guard) - v->guards_.begin());
-        if (found == v->guards_.size()) {
+        std::size_t found = 0;
+        if (known != placed.end()) {
+            found = known->second;
+        } else {
+            switch (v->pool_.prove(g.guard)) {
+                case Truth::True: placed.emplace(g.guard, kProven); continue;
+                case Truth::False: throw TemplateUnsupported("a guard the trace took is never true: " +
+                                                             v->pool_.to_string(g.guard.lhs) + " vs " +
+                                                             v->pool_.to_string(g.guard.rhs));
+                case Truth::Unknown: break;
+            }
+            found = v->guards_.size();
+            placed.emplace(g.guard, found);
             v->guards_.push_back(g.guard);
             // (a shape rule's guard names its operator; model code's, the code that compared)
             v->guard_where_.push_back(!g.rule.empty() ? "rule " + std::string(g.rule) : code_location(g.address));
             v->guard_scope_.emplace_back();
             always.push_back(false);
         }
-        if (always[found]) continue;
         auto& alternatives = v->guard_scope_[found];
         if (scope.when.empty()) {
             always[found] = true;
@@ -1137,6 +1153,9 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
 void PlanVariant::index() {
     std::map<std::tuple<const std::string&, const std::vector<ExprId>&, const std::vector<std::int64_t>&>,
              std::uint32_t> first;
+    division_offsets_.clear();
+    division_offsets_.reserve(divisions_.size());
+    for (const auto d : divisions_) division_offsets_.push_back(pool_.constant_term(pool_.operands(d)[0]));
     use_first_.clear();
     use_first_.reserve(program_.uses.size());
     for (std::size_t u = 0; u < program_.uses.size(); ++u) {
@@ -2200,11 +2219,16 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         }
     }
     if (!evaluate_nodes(value_nodes_)) return result;
-    for (const auto d : divisions_) {
+    for (const auto& d : divisions_) {
         const auto operands = pool_.operands(d);
         const auto dividend = values.at(operands[0]);
         const auto divisor = values.at(operands[1]);
-        result.signature.division_zero.push_back(divisor > 0 && floor_mod(dividend, divisor) == 0 ? 1 : 0);
+        const auto multiple = [&](std::int64_t x) { return divisor > 0 && floor_mod(x, divisor) == 0; };
+        std::int64_t variable = 0;
+        // (an overflowing difference is no multiple anyone verified: its own class with bit 1 clear)
+        const bool whole = !__builtin_sub_overflow(dividend, division_offsets_[&d - divisions_.data()], &variable) &&
+                           multiple(variable);
+        result.signature.division_class.push_back(static_cast<std::uint8_t>((multiple(dividend) ? 1 : 0) | (whole ? 2 : 0)));
     }
     phase_end(0);
     // Library operators for the evaluated geometries.

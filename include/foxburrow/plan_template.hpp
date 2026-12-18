@@ -246,6 +246,7 @@ public:
     std::vector<std::vector<RunWhen>> guard_scope_;
     std::vector<PlanDraft> drafts_;
     std::vector<ExprId> divisions_;
+    std::vector<std::int64_t> division_offsets_;   // per division node: its dividend's constant term (index())
     std::size_t traced_nonzero_ = 0;
     // Per use: the first use of the program with its kind, geometry expressions and flags (expressions are
     // hash-consed: one value's expression is one id), so an evaluation prepares each distinct use once. A
@@ -287,7 +288,12 @@ struct TemplateUnsupported : std::runtime_error {
 
 // R3's signature of one evaluation: the entries the job exhibits (§4).
 struct Signature {
-    std::vector<std::uint8_t> division_zero;   // per division node: 1 when the dividend is a multiple
+    // per division node (a floor division or a modulo), two facts: bit 0, the dividend is a multiple of the
+    // divisor (where the floor jumps); bit 1, the dividend's variable part is (the dividend less its constant
+    // term: a ceiling division of W by d is floor((W + d - 1) / d), whose bit 0 asks whether W is 1 more than
+    // a multiple, and never whether d divides W; an align-up likewise). Whether a tile divides a side, or a
+    // size is already aligned, is what changes a program; it was no entry before 2.2c.
+    std::vector<std::uint8_t> division_class;
     // per loop: 0 (no pass, or a loop the job does not reach), 1, 2, 3, 4 (four or more; with a middle, 4 plus
     // the settle periods that may skip, up to 8; 9 and 10, four or more passes with no middle pass and with
     // one): plan_template.cpp count_class

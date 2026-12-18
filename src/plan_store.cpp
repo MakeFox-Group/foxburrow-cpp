@@ -31,7 +31,7 @@ namespace foxburrow::plan::store {
 namespace {
 
 // (4: once-a-stage work, design B17; 6: count classes 4-8, one a settle period that may skip, 16-bit seen sets)
-constexpr std::uint32_t kFormat = 8;   // (8: where each guard and loop runs, and why each variant was made)
+constexpr std::uint32_t kFormat = 8;   // (8: where each guard and loop runs, why each variant was made, two facts a division)
 
 // ---- canonical little-endian fields ----------------------------------------------------------------------------
 
@@ -649,6 +649,9 @@ std::pair<std::string, StoredKey> read_file(const std::filesystem::path& path) {
             r.list([&] { s.insert(r.i64()); });
             v.verified.push_back(std::move(s));
         });
+        // (four classes a node: a bit past them is no state this build wrote)
+        if (std::any_of(v.division_seen.begin(), v.division_seen.end(), [](std::uint8_t b) { return b > 15; }))
+            throw std::runtime_error("verification state holds a division class that does not exist");
         if (v.division_seen.size() != v.variant->division_nodes().size() ||
             v.class_seen.size() != v.variant->program().loops.size() ||
             v.verified.size() != v.variant->pool().symbols().size())

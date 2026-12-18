@@ -340,6 +340,12 @@ Work is engine-first within a tier so one build and one test round cover as much
   transition-reuse tests, the skip() invariant).
 - 2.2 The two discards with no closure: SDXL VAE decode tile=0 at 1024x680 (C.12) and the H3 VAE decode
   bmm allocation (C.13): shown fixed by a targeted run, or investigated and fixed.
+  NEW 12-18 08:21:52 (found by the prod monitor, inside the P3 reading window, so P3 does NOT close clean):
+  glucose discarded the template of family=upscale op=rrdb batch=1 1632x1280 on both cards ("verification:
+  nonzero allocations: template 19250811, trace 19250815 ... first differing allocation 6900: 100270080
+  bytes by aten::empty_strided against 50135040 by aten::empty ... 39436 allocations against 39440",
+  variant 2/2, reason "R3: a loop count class: loop count class 7 of loop 1"). The key is served by exact
+  traces since; the job ran. Goes with this item.
 - 2.3 Plans with retained components, transfers or prepared models kept on disk (C.17).
 - 2.4 Cold plan cost: alternatives verified in parallel, the next stage planned ahead (C.14).
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
@@ -588,16 +594,42 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 ### file and its own file is deleted)
 - 1.1 (with audit findings A1-A5): DESIGNED 12-18, rolled in below ("DESIGN 1.1: encode memory reserved before the next job is admitted (with audit findings A1-A5)").
 - 1.2 (with 1.3 and 8.1): DESIGNED 12-18, rolled in below ("DESIGN 1.2 with 1.3 and 8.1: force budget per job, a withdrawn job charges nothing, the sdxl_load cancel line").
-- 2.3 (with 2.5's stored-variant defect): running, `design-plan-store-all-plans-2026-12-18.md`.
+- 2.3 (with 2.5's stored-variant defect): DESIGNED 12-18, rolled in below ("DESIGN 2.3 with 2.5's stored-variant defect: every plan kept on disk, the store's own defects").
 - 2.4: running, `design-cold-plan-cost-2026-12-18.md`.
 - 3.1-3.4: running, `design-readiness-2026-12-18.md`.
-- Queued, in order: 2.2; 5.5; 5.6; 8.4; 9.1; 9.2. (5.3 needed no design: owner 12-18.)
+- 2.2 (with the 12-18 upscale discard): running, `design-discards-2026-12-18.md`.
+- Queued, in order: 5.5; 5.6; 8.4; 9.1; 9.2. (5.3 needed no design: owner 12-18.)
 
 ### No work (decided)
 - MOSS sampler menu (F.41); the Animate button on small pictures (F.43); repeat "Yes" on an old Animate
   price question; the output image check override (admins only); SDXL text encode's plans; the "5 s" figure;
   capped periodic checks (it was E19); novaFurryXL_V120's file (a false alarm); prod LoRA 40352 (removed
   12-18); backups (not ours).
+
+## QUESTIONS FOR THE OWNER (all of them, to be asked at once when the designs are in)
+
+Each is answered with a recommendation where there is one; none holds any work that does not depend on it.
+
+1. Force budget (design 1.2): does time in the bot's own queue, before any burrow has the job, count toward
+   the 12 s / 180 s? Recommended: yes.
+2. Force budget: the bot's built-in premium default is 120 s and overrides the burrow's 12 s; the design sets
+   the default to 12 s / 180 s. Prod's settings row to be read first (allowed, read-only); the owner is told
+   if it differs.
+3. Plan store (design 2.3): the value of `[caches] plan_disk_cache_gib` per burrow. Recommended: 4 on every
+   burrow.
+4. Plan store: maltose's plan store moved out of the hourly-snapshotted dataset (a sysadmin change, the
+   owner's or the sysadmin agent's to make). Recommended: yes.
+5. Bot LoRA finding B2: when Prompt Assist's rewrite leaves out a LoRA that a chosen style carries, is it put
+   back?
+6. The eleven Prompt Assist decisions of 12-09 never shown to the owner (item 7.8), each checked against the
+   code first.
+7. The plan build's behaviour-change list (item 0.2 / C.21): to be read by the owner, not a question unless
+   one of them is unwanted.
+8. Telegram command menu: the full list is restored on the test bot (bot 1a723056, 36 commands in a private
+   chat, 34 in a group, the eight tap commands first). Keep it, or the short menu?
+9. Encode reservation (design 1.1): no decision; one behaviour to know: when a card's single NVENC session is
+   still busy with the previous video's encode, the next video does not overlap and keeps its card.
+(Further questions are added here as each remaining design comes in.)
 
 ## Bot work of 12-18 not under a numbered item
 
@@ -608,7 +640,7 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 - Telegram command menu (owner report 12-18, "many commands are missing"): cause is b8a8530c (12-11, the
   interface rework), which cut the menu to the 8 commands with a menuPosition; prod has had it since its
   12-14 22:13 pull. WRITTEN 1a723056: every top-level command that is not hidden or admin-only and has a
-  description (43), the eight first. On the test bot; Arden reading the menu; prod at the owner's update.
+  description (36 in a private chat, 34 in a group; the audit listed them), the eight first. On the test bot; Arden reading the menu; prod at the owner's update.
 - Owner decisions the force-budget design leaves (see its section): (1) does the bot's own queue time count
   toward the 12 s (recommended: yes); (2) the bot's built-in premium budget default is 120 s, not 12 s, and
   overrides the burrow's: prod's settings row to be read at step 0.
@@ -1957,3 +1989,602 @@ the project's restart rules); the bot tests run on the test bot through Arden.
 2. **The budget figure on prod.** The bot's compiled default is 120 s premium, while the owner and the
    engine's INI say 12 s. Step 0 reads prod's settings row. The design sets the default to the owner's
    12 s, and the owner is told if the row differs.
+
+## DESIGN 2.3 with 2.5's stored-variant defect: every plan kept on disk, the store's own defects
+
+### Design: every plan kept on disk, and the stored variant's stage-input flag (items 2.3 and 2.5b, 2026-12-18)
+
+This design includes searching every bit of code for duplication and correcting it.
+
+Status: DESIGN, nothing built. Items: 2.3 of `docs/plans/plan-missed-items-2026-12-18.md` (list C.17) and the
+stored-variant half of 2.5 (list C.19). Builds on `design-unified-plan-system-2026-12-16.md` §8 (the store),
+which this design replaces where they differ (§8's text is to be updated in step 11).
+
+#### Summary
+
+1. The premise of C.17 is stale. `storable()` (src/plan_store.cpp:101) refuses nothing in today's code: since
+   81f77fca (12-17) every family attaches retained components and prepared models per job in `finish`, after
+   the cache, and component transfers are attached after `plan_stage`. Measured on glucose 12-18: 890 keys /
+   1302 variants in memory, the same 890 / 1302 on disk, MOSS included. The guard is deleted and replaced by an
+   invariant at the one place per-job parts could enter a shared plan (`plans_of`), which fails loudly.
+2. What is really not on disk: zero-symbol standalone-model keys (birefnet) and the exact tier. The first
+   become zero-symbol templates (the SDXL text encoder already is one) and are stored; the rest are explained.
+3. The store's real defects are measured and fixed: each verification rewrites the key's whole file (5.57 GB
+   written in 83 min for a 1.75 GB store), 8-byte fields (5.45x larger than varints), the writer's encoding
+   cache (about 1.75 GB of host RAM), no pruning, a build identity based on file times and inodes. New layout:
+   immutable content-addressed variant bodies written once plus small key files; varint fields; LRU pruning
+   to an INI budget through the shared disk-cache reaper; build identity from ELF build IDs.
+4. Item 2.5b: `ProgramSite::input` is stored (format 8), so a loaded variant reads the same symbols as a fresh one.
+
+#### What the code does today (file:line, read 12-18)
+
+- `src/plan_store.cpp`
+  - :34 `kFormat = 7`. :38-97 `Writer`/`Reader`: every integer is a fixed 8-byte little-endian field.
+  - :101-103 `storable()`: false when a plan has retained components, component transfers or prepared models.
+  - :105-135 `write_plan`/`read_plan`: the integer `PlanField`s, the flags and the work figures. It writes no
+    component, no transfer, no prepared model and no operator plan.
+  - :153-172 `frame`/`unframe`: `FBPL`, format, length, payload, SHA-256 of the payload.
+  - :174-203 `compute_build_hash`: SHA-256 over `/proc/self/exe`'s path, and for every path in
+    `/proc/self/maps` (device nodes included, e.g. `/dev/nvidia0`) its size, mtime and inode; plus the CUDA
+    runtime, driver API, cuDNN and cuBLASLt version numbers.
+  - :222-235 `encoded()`: the encoding of every variant written, kept while the variant lives. It is pruned
+    only of dead variants, and only when the map has doubled.
+  - :237-279 `write_now`: the WHOLE key (every variant body plus its verification state), written to the
+    fixed name `<digest>.tpl.tmp`, then renamed. Variants with a non-storable draft are dropped.
+  - :281-298 one detached writer thread, latest state per key.
+  - :304-353 / :355-529 `encode_variant` / `decode_variant`. Sites are written at :317 as bytes, sim, use and
+    workspace: NOT `maker`, NOT `input`. Decode validates every index the replay walks.
+  - :533-567 `configure`: `<cache>/plans/<build hash>/`, a shared `flock`, and removal of every other build's
+    directory whose lock can be taken. :575-593 `load`: lazy, on the first ask for a key. A bad file is logged
+    at warn ("ignored (...): it will be rewritten"), and the key starts empty. :627-640 `save`.
+- `src/plan_cache.cpp`
+  - :705-716 `plans_of`: throws if a traced draft carries prepared models.
+  - :767-775 `persist`: called from `discard_template` (:782), on a verification gain (:1425) and on a new
+    variant (:1440).
+  - :919-933: the entry's first ask loads the store.
+  - :385 `variant_state` caches `read_symbols(true)`, read by `templated_memo_key` (:813-833) and by
+    `r3_missing`'s reason text (:444).
+  - :691-693, :718 (`kTemplateEntries` 2048): in-memory LRUs. An evicted entry is reloaded from disk when it
+    is next asked for.
+- `src/plan_template.cpp:1146-1166` `read_symbols`: a site with `input` set (a stage input's own storage,
+  set at compile from `plan_trace.cpp:537` via `plan_template.cpp:758`) does not count as a read.
+- `src/stage_resource_plan.cpp`
+  - :280-328 `shared_model_plans` clears the three fields in `trace` and attaches them in `finish`.
+  - :308 `request.templated = symbols && !request.symbols.empty()`: a standalone model with no symbol is
+    exact-tier (86184160, 12-16).
+- Every family's `finish` attaches components: sdxl_resource_plan.cpp:271, :411, :835, :930; h3_resource_plan.cpp:210-217;
+  ltx_resource_plan.cpp:340, :361, :472, :508-512; image_family_resource_plan.cpp:600-616, :805-811, :836-841,
+  :860-864. MOSS's replay plan (moss_pipeline.cpp:2741-2749) carries prepared models only inside the trace's
+  own scope, never in the draft. Component transfers: stage_resource_plan.cpp:570-582, after `plan_stage`.
+- Training (train_stages.cpp:510-521): `templated = false`, `per_stage = true`, keyed by stage id and card
+  uuid. Never stored, and could never be reused after a restart. Its drafts DO carry retained components
+  (train_stages.cpp:2397).
+- `src/weight_disk_cache.cpp`: the shared disk cache of derived weights. Its budget comes from INI `[caches] *_disk_cache_gib` (absent or -1: off;
+  0: no limit; N: GiB). On a hit it touches the entry's mtime (:252-264). `reap()` (:187-217) deletes the
+  oldest-used entries to the budget. Stale temps (`.<pid>.<n>.tmp`) of dead processes are removed (:132-151).
+
+#### Measurements (glucose, build 967893a3, burrow up since 06:50; read-only: GET /api/v1/plan, the store's files parsed by
+a read-only script in the scratchpad, `/proc/<pid>/io`, the log)
+
+- M1. Memory against disk, op by op: identical (e.g. image/moss_dit_sample 32 keys/38 variants both sides,
+  moss_text_encode 30/36, moss_vae_decode 46/54, sdxl/vae_decode 364/594). Totals 890/1302 = 890/1302.
+- M2. Plan outcomes this run: 1416 traces, 2529 template+verify, 685 template+check, 142 template, ONE exact
+  (bgremove birefnet, 225 ms, "exact: a new binding"). The tagger shows one exact binding in GET /plan.
+- M3. Bytes written by the process: 5.57 GB (wchar) in 83 min. Of that the log grew 27 MB and
+  compute_fits.tsv is 61 KB, so the store wrote about 5.5 GB. At the end the store held 1025 files and 1.75 GB
+  apparent (115 MB allocated: ZFS compression), median 308 KB, largest 39 MB (h3_vae_decode).
+- M4. Of the 1.75 GB, the verification state (what changes when a key gains a verification) is 1.3 MB. Every
+  variant body is distinct (1446 of 1446): there is no sharing to gain across keys.
+- M5. Section sizes of the variant bodies: pool nodes 29%, refs 22%, bodies 10%, uses 10%, sites 9%, args 9%.
+  Re-encoded as LEB128 varints (zigzag for signed): 1752 MB -> 321 MB (5.45x). Reachable pool nodes: 94.2% (pruning the pool is not worth it).
+- M6. The size of each op's files: sdxl/denoise_base 519 MB (72 keys), moss_vae_decode 275 MB, h3_vae_decode
+  179 MB (12 keys).
+- M7. Every one of the 54 regular files mapped into the process has an ELF build ID (readelf -n). Together
+  they are 4.07 GB, so hashing their contents at boot would cost seconds, while reading their build IDs costs
+  milliseconds.
+
+#### Owner rulings that bind this item
+
+- "Plans not kept on disk (list C.17, plan_store.cpp:102 storable()): to be FIXED, HIGHER on the list: plans carrying
+  retained components, component transfers or prepared models become storable, so their templates (MOSS
+  among them) survive a restart." (plan-missed-items-2026-12-18.md:131-133). Met today for templates (M1). This design
+  keeps it met by construction and extends it to every shareable plan.
+- "BEST does not always mean fastest ... consider ALL our requirements" (brief, owner verbatim).
+- Never memory-only storage (memory never-memory-only-storage, owner 12-09). That ruling is about state a user waits on. A plan
+  cache is not such state, but the owner asked for every plan to be on disk (above).
+- Never a silent fallback (owner 11-25). Every store failure is logged with what is rebuilt.
+- Disk caches must not fill a pool through snapshots (memory moss-bake-disk-cache-off-2026-12-05: maltose's
+  rpool filled because of a churning cache under hourly snapshots; maltose's `[dirs] cache` is in that dataset).
+- Every disk cache is a per-host budget in INI `[caches]`, off unless asked for (config.hpp:195-220).
+  "No environment-variable tunables" (REQUIREMENTS 25).
+- Remove unused code; replace obsolete code completely (REQUIREMENTS 26). One mechanism, never a sibling (memory, owner rule #2).
+- Plan system: finish the plan before speed (memory plan-system-finish-before-speed). This item fixes correctness and
+  churn, not evaluation speed.
+- Requirement 16 (host memory and data movement) and 30 (slow production CPUs): the encoding cache's RAM and
+  the rewrite churn count.
+
+#### Research (sources and what each gave)
+
+- Bazel remote caching, action cache plus CAS: https://bazel.build/remote/caching and
+  https://cacm.acm.org/practice/using-remote-cache-service-for-bazel/ . A lookup key (hash of the inputs)
+  maps to a small action result, which names outputs by content digest. Outputs live in a content-addressed
+  store, written once. The two stores are evicted independently, and a miss in either means "run it again".
+  This is the model for the split below: key files are the action cache, variant bodies the CAS.
+- ccache manual (https://ccache.dev/manual/4.12.html): a `max_size` limit in configuration (0 means no
+  limit). Cleanup removes the least recently used files until under the limit. Matches the engine's own
+  WeightDiskCache convention, which is reused here.
+- LLVM ThinLTO cache pruning (https://llvm.org/doxygen/CachePruning_8h_source.html;
+  https://rocm.docs.amd.com/projects/llvm-project/en/develop/LLVM/clang/html/ThinLTO.html): pruning by size
+  (bytes, or a percentage of free space), by expiry (default one week) and by file count, with a scan
+  interval. Taken: a size bound by LRU, enforced after writes. Not taken: a time expiry (a fixed number, and
+  an LRU over the budget already ages entries out) and a percentage of free space (a pool shared with
+  snapshots makes "free space" move under the cache; the engine's existing convention is an explicit GiB).
+- JAX persistent compilation cache (https://docs.jax.dev/en/latest/persistent_compilation_cache.html): the
+  key is the program, the jaxlib version, relevant XLA flags and the device configuration (for GPUs only the
+  device name). `jax_compilation_cache_max_size` -1 means no limit. Confirms that a compiled artefact is keyed
+  by toolchain version plus device model, as our key (card model) and build identity are.
+- PyTorch Inductor FX graph cache (https://raw.githubusercontent.com/pytorch/pytorch/main/torch/_inductor/codecache.py,
+  `FxGraphHashDetails`, `CacheBase.get_system`, `write_atomic`): the key holds the graph, a torch key that
+  changes with code, system info (GPU name, CUDA version), the whole inductor config, deterministic-algorithm
+  and matmul settings. Writes are a temp file plus rename, with no fsync. Taken: temp plus rename without
+  fsync, integrity checked on read. Not taken: hashing the whole configuration. Inductor's graphs carry no
+  configuration, so it must hash its config. Our PlanKey names each setting a planner reads as a typed field
+  (e.g. image_family_resource_plan.cpp:643-651, :762-780). A whole-INI hash would repeat the key, discard
+  every template on any INI edit, and still not cover the in-memory cache after a live reload (Risks R5).
+- TensorRT engine compatibility and weight-stripped engines
+  (https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/engine-compatibility.html;
+  https://developer.nvidia.com/blog/maximum-performance-and-minimum-footprint-for-ai-apps-with-nvidia-tensorrt-weight-stripped-engines/):
+  - Engines are tied to the TensorRT version and the GPU unless compatibility is opted into.
+  - A weight-stripped engine keeps the structure; the weights are supplied (refit) at load. This is the
+    same split as our variants: structure from layouts, contents attached per job.
+- torch.export (https://docs.pytorch.org/docs/main/user_guide/torch_compiler/export/api_reference.html): an
+  ExportedProgram lifts parameters and buffers to graph inputs. The graph holds no weights, and
+  `graph_signature` says which inputs are parameters. This is the relocation pattern: the artefact names
+  slots, and the live objects are bound at call time. Our `finish` is that binding step, so a stored variant
+  needs no durable identity for components or prepared models (Design §1).
+- SQL Server parameter-sensitive plans (https://learn.microsoft.com/sql/relational-databases/performance/parameter-sensitive-plan-optimization):
+  one dispatcher, several cached variants chosen by runtime values, rebuilt on significant change. It is the
+  analogue of our variants plus guards plus R3/R4. Nothing to change. The engine's periodic check plays the
+  role of the rebuild trigger.
+- GNU ld build ID (binutils ld/ldbuildid.c, https://sources.debian.org/src/binutils/2.46-2/ld/ldbuildid.c;
+  https://fedoraproject.org/wiki/Releases/FeatureBuildId): the linker computes the build ID over the output's
+  contents (style sha1: 160 bits) as its last step. It is a matching identifier for identical builds. It is
+  the proven content identity of every mapped ELF file, at the cost of reading one note (M7).
+- Where the web and the requirements disagree: every surveyed cache treats a miss as "rebuild silently". Ours
+  logs every store failure with the key and what is rebuilt (owner rule).
+
+#### The duplication search (both repositories; what each found is and what the design does)
+
+- D1. Four copies of "write a temp file, then rename":
+  - safetensors_writer.cpp:132-191: a unique temp per writer (pid plus counter), optional fsync of the file
+    and the directory, and the reason a shared temp name corrupts (:136-150);
+  - fp8_calib_cache.cpp:162-187: a unique temp (pid plus thread hash);
+  - fp_cache.cpp:184-201: a FIXED `<file>.tmp`;
+  - plan_store.cpp:265-278: a FIXED `<digest>.tpl.tmp`. Two processes of one build sharing a directory (same
+    binary started twice) can tear a key file this way. The checksum catches it, but it is the bug
+    safetensors_writer.cpp:136-150 describes.
+
+  Design: one `publish_file(path, write_fn, durable)` in a new `include/foxburrow/file_publish.hpp` /
+  `src/file_publish.cpp`, made from safetensors_writer's code. All four call it. Stale temps of dead
+  processes are removed by one `remove_stale_temps(dir, prefix)`, taken from weight_disk_cache.cpp:132-151.
+  WeightDiskCache and the plan store both call it.
+- D2. Two LRU-to-budget reapers: weight_disk_cache.cpp:187-217 is the only one. The plan store needs the
+  same thing. Design: the reaper becomes `reap_oldest_used(entries, budget, tag)` in `file_publish.hpp`
+  (entries: path, bytes, last use), called by `WeightDiskCache::reap` and by the plan store. One policy, one
+  log format.
+- D3. Two INI budget conventions? No: `[caches] fp8_disk_cache_gib` and `moss_bake_disk_cache_gib` share one
+  parse (config.cpp:1067-1086). The new `plan_disk_cache_gib` uses the same parse, and the three are folded
+  into one `parse_disk_cache_gib(section, name)` helper (today the parse is written twice).
+- D4. Varint codecs: gemma3_tokenizer.cpp:27-37 (`varint()`, a protobuf reader). The store gets a writer and
+  reader. Design: one `include/foxburrow/varint.hpp` (`put_varint`, `get_varint` with overflow and truncation
+  errors, plus zigzag). The spiece reader calls it.
+- D5. Build or library identity: only plan_store.cpp:174-203. `build_hash()` in plan_store.hpp:41 has no
+  caller outside plan_store.cpp: it leaves the header.
+- D6. Content digests: `ContentDigest` (content_digest.hpp) is the one SHA-256. The store already uses it,
+  and the blob names use it.
+- D7. "Attach per-job parts in finish": already one mechanism (PlanRequest::finish). The only leftover is
+  the dead `storable()` filter: deleted (Design §1). The three clears in shared_model_plans
+  (stage_resource_plan.cpp:315-318) stay: they are the builder-to-cache boundary for builders that fill the
+  fields.
+- D8. Bot repository (`/home/makefoxbot/dev/bot`): no plan store, no build identity, no engine file format.
+  Nothing to change. (Checked: the bot reads GET /plan only in the monitor; the format of those fields is
+  unchanged.)
+- D9. `encode_variant`/`decode_variant` in plan_store.hpp:53-55 ("for tests") have no test caller. Step 9
+  gives them one (plan_rules_check's round trip), so they stay public.
+
+#### Alternatives considered and why each lost
+
+- A1. Make `storable()` accept plans with components by storing durable identities: ContentKey, transfer
+  demands, and the registry key of each prepared model, resolved at load. LOST: it is WRONG, not just
+  unneeded. A template is shared by every job of its key. The key holds layouts, not contents: two
+  checkpoints of one architecture share their plans (stage_resource_plan.cpp:292-294). A stored ContentKey
+  would bind every later job to the first job's checkpoint (false residency credit, REQUIREMENTS 15). A
+  prepared model is a live host object owned per attempt. The same holds in memory, which is why `finish`
+  exists.
+- A2. Keep `storable()` as a filter "in case". LOST: a draft carrying per-job parts is already wrong in
+  memory (A1), so the failure belongs where the draft enters the cache, loudly, not in the store as a silent
+  drop.
+- A3. A `.exact` file per exact-tier key (§8's promise). LOST for what it would hold:
+  - An exact plan's library operators (convolution, attention, nvfp4, sage plans) are live objects. With no
+    program to prepare them again from, the stored numbers would come without the operators they were
+    measured with: an unproven plan.
+  - The keys that can be stored are stored as zero-symbol templates (Design §3), which re-prepare their
+    operators from the stored uses.
+  - What stays exact (out-of-facts bindings; keys whose trace cannot compile, whose verdict IS stored;
+    training) is explained in §3.
+- A4. Keep whole-file rewrites and only debounce them. LOST: the bytes are the problem (M3, M4). Debouncing
+  trades lost verifications at a crash for fewer writes. The split removes the rewrites of the large bodies
+  entirely.
+- A5. Compress with zstd instead of varints. LOST:
+  - ZFS already compresses at rest (M3: 15x).
+  - What matters is the bytes written through the page cache, the ARC and the snapshots. Varints cut those
+    5.45x with no new dependency (no vendoring, and no zstd link today).
+  - A second compression layer under ZFS gains little and costs CPU on slow production cores
+    (REQUIREMENTS 30).
+- A6. Store only the reachable pool. LOST: 94.2% is reachable (M5).
+- A7. Build identity by hashing every mapped file's contents. LOST: 4.07 GB at each boot (M7). Build IDs
+  give the same proof in milliseconds.
+- A8. Hash the whole effective INI into the build directory (Inductor-style). LOST: see Research (Inductor) and Risk R5.
+- A9. Eager load of every stored key at boot. LOST: up to the budget's bytes read and decoded before any
+  job, for keys that may never be asked. Lazy load is what JAX and Inductor do, and what the engine does
+  now.
+- A10. Re-verify every loaded template once after a restart (a deferred check on its first use). LOST: one
+  meta trace per key per restart (890 keys x 0.2-1 s, M2) on the plan workers, competing with real builds on
+  slow production CPUs. Loaded templates keep exactly the checks they had in memory: R3 state, the periodic
+  check every 64 uses, R4. Nothing a restart changes is outside what the key, the build identity or the
+  format already validates (§4).
+
+#### The design
+
+##### 1. Per-job parts never enter a shared plan (C.17 closed by construction)
+
+- Delete `storable()` (plan_store.cpp:101-103) and its use in `write_now` (:248-253). Every variant of an
+  entry is written.
+- `plans_of(const std::vector<PlanDraft>&, bool per_stage)` (plan_cache.cpp:705) throws `std::logic_error`
+  ("plan: a traced plan carries per-job parts (<representation>): retained components / component transfers
+  / prepared models; they are attached in finish") when any draft's plan has a non-empty
+  `retained_components`, `component_transfers` or `prepared_models`, unless `per_stage`. Callers:
+  `template_trace` (:731) and `exact_trace` (:764) pass `request.per_stage`.
+  - Training (per_stage, train_stages.cpp:2397) keeps its retained components in its own per-stage memo, as
+    now.
+  - The logic_error propagates as every planner logic_error does: the job fails with the message. It is a
+    programming fault, never a quiet miss.
+- What the three parts are and how each is identified (for the record, and for the rule above):
+  - `retained_components`: `ContentKey` = `ModelRef` (descriptive) + `ComponentPayloadHash` (the
+    identifying digest of base weights, LoRA stack and representation; content_key.hpp). It is durable by
+    construction, but per job.
+  - `component_transfers`: `ComponentTransferDemand` (its `resident_key` ContentKey and byte and forward
+    counts). Derived per stage from `Stage::component_transfer_demand()` after planning.
+  - `prepared_models`: `shared_ptr<ModelBase>`, live host owners (masters, LoRA factors), per attempt.
+  - The variant stores the layouts these were traced at (in the key text) and the slots (`finish` fills
+    them). Nothing of the three is stored, because nothing of them is the template's.
+
+##### 2. The stored form (format 8)
+
+Directory `<[dirs] cache>/plans/<build id>/` (build id: §4):
+
+- `k/<sha256(key text)>.key`: the KEY FILE (the action-cache entry). It is small and rewritten as
+  verification grows. Frame `FBPK`, format 8, payload length, payload, SHA-256(payload). Payload, varint
+  encoded (D4):
+  - key text (compared on load: a digest collision is detected);
+  - `exact_only`, `reason`;
+  - per variant: the blob digest (32 raw bytes), `division_seen`, `class_seen`, `verified` (each set:
+    count, then ascending values as zigzag deltas).
+- `v/<hex sha256(body)>.var`: a VARIANT BODY (CAS). Written once, never rewritten, named by the SHA-256 of
+  its payload. Frame `FBPV`, format 8, payload length, payload, SHA-256(payload) (equal to the name: both
+  checked). The payload is `encode_variant` with every integer a varint and every signed one zigzag. Sites
+  gain `input` (item 2.5b, §6).
+- `lock`: the shared flock (unchanged), plus `gc.lock` (§5).
+- One framing function `frame(magic, payload)` / `unframe(magic, file)` serves both kinds (as today's
+  single frame).
+- `kFormat` = 8. It still matters only as belt and braces: the directory is per build (§4), so files of
+  another format are never in it. There is no wire or cross-version format and no rollout compatibility:
+  each burrow's store is its own and is rebuilt per build.
+
+Writer (`write_now`, the one detached thread, unchanged scheduling: latest state per key wins):
+1. For each variant, its body digest:
+   - `PlanVariant::stored_digest()` returns the digest once known. The digest is set once through
+     `std::once_flag` on the variant: by decode (the verified file name), or by the writer after encoding.
+   - If no digest is set yet, the writer encodes the variant, hashes the bytes, sets the digest and
+     publishes `v/<digest>.var` unless that file exists. A writer that finds the file existing does not
+     read it back: §5's GC lock and §7's corruption handling cover a bad existing body.
+   - The encoding is dropped after the write. `encoded()` and its map (plan_store.cpp:218-235) are deleted.
+     That frees about 1.75 GB of host RAM (M3) and closes the C.23 accepted finding "the encoding cache
+     keeps dead entries".
+2. Publish `k/<digest>.key` through `publish_file` (D1), `durable = false` (§7 says why).
+3. Both writes are done holding `gc.lock` LOCK_SH (flock), released after the key file is published.
+
+Bytes written, from M3-M5: each variant body once (about 321 MB per 1.75 GB-equivalent of today's store),
+plus key files of a few KB each per verification gain. Instead of about 5.5 GB per 83 min it is about
+0.33 GB for the same work, a 17x cut.
+
+##### 3. Which plans are stored, and which stay exact (every plan accounted for)
+
+- Every templated key: its variants and verification state (as now, minus the dead filter).
+- Standalone models with no symbol (birefnet today, any shape whose sizes are all key counts):
+  `shared_model_plans` sets `request.templated = true` always (stage_resource_plan.cpp:308). The flag
+  `sized_by_symbols` stays keyed with its meaning (whether any size is a symbol).
+  - A zero-symbol template is a compiled trace, answered by evaluation, its operators re-prepared from its
+    uses, R4-checked, and stored. The cache already serves these: sdxl/text_encode is templated with no
+    symbol (sdxl_resource_plan.cpp:407-408; 48 keys / 48 variants on disk, M1).
+  - 86184160's reason for "templated only with a symbol" was that a size of 0 or 1 becomes a key count.
+    That stays true: the key is the same, only the tier changes.
+  - A trace that cannot compile is discarded to exact-only with its error log, and its verdict is stored
+    (as every family's is).
+- Stays exact, not stored, each for a stated reason:
+  - Training (per_stage): keyed by stage id and card uuid. No later process has that stage.
+  - A binding outside a symbol's facts (plan_cache.cpp:908-915), and keys whose template was discarded
+    (`exact_only`, verdict stored):
+    - their plans come from a trace that has no compiled program;
+    - so their library operators cannot be re-prepared from anything stored (A3);
+    - each such trace is already logged at info with outcome=exact and its reason (plan_cache.cpp:904),
+      so nothing is silent.
+  - Sweeps with `memoize = false` (the tagger seat's sizing): never remembered, by design (plan_cache.hpp:126-128).
+
+##### 4. What is validated so a stored plan is never served against another model file, card, build or configuration
+
+- Model file:
+  - The key text holds the layouts (names, shapes, dtypes) of every weights source, LoRA stack and master
+    the trace reads (`key_source`, `key_loras`, `layout(...)`). Nothing else of a file can change a plan's
+    bytes, because sizes come from shapes.
+  - Contents never enter a variant: §1's invariant, and the families' keys never name contents
+    (image_family_resource_plan.cpp:652-653).
+  - On load the full key text is compared with the asked key (plan_store.cpp:587, kept). A file is served
+    only to a byte-identical key.
+- Card:
+  - The key holds the card model with its SM count (e.g. "NVIDIA GeForce RTX 5090 sm120 x170"), the
+    workspace grant and the library settings.
+  - The memo is per cuda index (plan_cache.cpp:799-805).
+  - Library operators are prepared again at each evaluation for the asking card, and a different kernel
+    choice or workspace count makes the variant not apply (`ProgramUse::choice`, `workspace_count`) and
+    trace afresh.
+- Build: the directory is named by the BUILD ID (replaces `compute_build_hash`). It is a SHA-256 over:
+  - "foxburrow-plan-build-v2";
+  - for every REGULAR file mapped at configure time (S_ISREG; device nodes and anonymous maps are skipped),
+    in path order, its path and its ELF NT_GNU_BUILD_ID note bytes. They are read from the file's program
+    headers (PT_NOTE) with plain reads: no libelf (no vendoring). A mapped regular file with no build ID
+    note has its contents hashed instead, and an info line names it (none today: M7);
+  - the CUDA runtime, driver API, cuDNN and cuBLASLt version numbers (as now);
+  - the first line of `/proc/driver/nvidia/version` (the kernel driver's full version: a driver update
+    within one CUDA API version changes the identity. Today it does not).
+
+  This drops mtime and inode. A rebuild that produces the same bytes keeps the store. A changed library
+  under the same name, size and mtime can no longer keep a stale store. A device node's boot-time mtime
+  can no longer discard the store at every reboot (today `/dev/nvidia*` are hashed by stat when mapped).
+- Configuration: every setting a planner reads is a typed PlanKey field, so a changed setting is a
+  different key, in memory and on disk alike.
+  - The store adds no exposure beyond the in-memory cache's: a setting missing from a key (an omission) is
+    as wrong after a live reload as after a restart. It is caught by the same audits and the periodic check
+    (Risks R5).
+  - No whole-configuration hash (A8).
+- Format: frame magic and format number, the length, the payload checksum (and for a body, its name), then
+  the decoder's full validation (plan_store.cpp:355-529, kept), then `ExprPool::restore`'s checks
+  (plan_expr.cpp:565-595).
+
+##### 5. Pruning and eviction
+
+- INI `[caches] plan_disk_cache_gib`, the same convention and the same parser as fp8 and MOSS bake (D3):
+  absent or -1 means the store is off, logged at startup as "[plan-store] DISABLED ([caches]
+  plan_disk_cache_gib unset): templates are kept in memory only"; 0 means on with no limit; N means on,
+  capped at N GiB of the store's apparent bytes (file sizes, as WeightDiskCache counts).
+  - Read at startup, as the other two are (main.cpp:1079-1115 configures them once; neither reloads live).
+    One rule for the three, so a changed budget takes effect at the next restart.
+  - The rollout sets it in every burrow's INI (step 12; the value is an owner decision below).
+- Least recently used, by key file mtime:
+  - A load (the first ask for a key in a process) sets the key file's mtime, as WeightDiskCache's hit does
+    (weight_disk_cache.cpp:252-264). Each rewrite also sets it.
+  - Bodies carry no recency: they live while a key file references them.
+- Enforcement, on the writer thread after each publish when the running total exceeds the cap (the total is
+  kept in memory from a scan at configure, and adjusted per write):
+  1. Take `gc.lock` LOCK_EX (writers of any process sharing the directory hold LOCK_SH around a body plus
+     key pair, so the sweep sees every body either referenced by a published key file or orphaned).
+  2. Rescan the key files.
+  3. `reap_oldest_used` over the key files (D2), until (key bytes + referenced body bytes) is at most the
+     cap.
+  4. Mark and sweep: read the remaining key files (small: KBs), collect the referenced digests, and delete
+     every body not referenced.
+  5. Release the lock.
+
+  Both reaps are logged in the shared format ("[plan-store] reaped <file> (<n> MiB, least recently used)",
+  then a total line).
+- A reaped key that is still live in memory is simply written again at its next persist. A reaped key not in
+  memory is traced again when next asked. Both are logged above.
+- `configure` at boot:
+  - removes other builds' directories whose lock can be taken (kept);
+  - removes stale temps of dead processes (D1's `remove_stale_temps`);
+  - runs one sweep (step 4 above) under LOCK_EX if it can be taken without waiting. If not, another live
+    process uses this directory and the sweep is left to the cap-driven path.
+  - The sweep runs on the writer thread, started by configure, so boot does not wait for it.
+- The in-memory LRUs (memo 4096, templates 2048) are unchanged: the disk holds what memory evicted, up to its
+  own budget.
+
+##### 6. Item 2.5b: `ProgramSite::input` stored
+
+- Effect today, exactly:
+  - `read_symbols` (plan_template.cpp:1146-1166) skips the bytes of input-storage sites only when `input`
+    is set, and `input` is false on every decoded site. So for a variant loaded from disk, every symbol
+    reached only through a stage input's own storage size counts as READ; a fresh compile counts it unread.
+  - `variant_state` caches `read_symbols(true)` (plan_cache.cpp:385). That vector decides two things only:
+    (a) `templated_memo_key` (plan_cache.cpp:813-833) writes such a symbol as `*` for a fresh variant and
+    as its value for a loaded one; (b) the "(unread)" word in R3's reason text (plan_cache.cpp:444; R3's
+    decision does not depend on it, plan_cache.cpp:409-425).
+  - So after a restart, jobs that differ only in such a symbol's value each get their own memo entry and
+    pay a template evaluation (milliseconds plus operator preparation) instead of a memo hit, and the memo's
+    4096 entries fill sooner.
+  - Never a different plan: evaluation, guards, R3's decision and R4 do not read the vector. C2
+    (plan_cache.cpp:741-748) runs only on a fresh compile.
+  - The symbols affected are family sizes that shape an input through `key_layout` and an
+    `ImageTemplate` (MOSS and Anima). C2 already guarantees every symbol declared through
+    `PlanRequest::tensor` is read elsewhere.
+- Fix:
+  - `encode_variant` writes `input` per site; `decode_variant` reads it (format 8).
+  - plan_template.hpp:99-101's comment becomes "a stage input's own storage (fb::meta_input):
+    read_symbols does not count its size as a read. Stored with the variant." (`maker` stays unstored:
+    diagnostics only, 5 M strings, M5.)
+  - Decode checks `input` only on an allocation site (`use == kNoIndex`), else it throws (a corrupt file).
+
+##### 7. Failure handling (every case logged; what is rebuilt)
+
+- Every log line names the path, the cause and the consequence.
+- Key file unreadable, or bad magic, format, length, checksum, decode, or key text: warn "[plan-store] <path>
+  ignored (<cause>): removed; key <family>/<op> is traced again". The file is deleted (so a stale bad file
+  cannot shadow the rewrite) and the key starts empty.
+- A referenced body missing or bad (frame, checksum, name mismatch, decode): warn "[plan-store] variant
+  <digest> of <path> ignored (<cause>): removed; that variant is traced again". The body is deleted. The
+  key's other variants load with their state, and the key file is rewritten at once, without the dropped
+  variant.
+- A write failure (open, write, rename): warn "[plan-store] writing <path> failed (<cause>): the template
+  stays in memory and is written again at its next change" (as today, plus the consequence).
+- Directory cannot be created or locked: warn, and the store is off for the run (as today, worded the same as
+  the DISABLED line).
+- Why no fsync (`durable = false`):
+  - A crash before the data reaches disk leaves either the old file (rename not yet durable) or a file
+    whose checksum fails.
+  - Both are caught on load (above) and cost one trace. A wrong plan is impossible: the checksum covers
+    every payload byte, and a body is checked against its name.
+  - fsync per write would add ZIL writes on ZFS for no correctness gain. Inductor does the same (Research).
+  - WeightDiskCache's `durable` exists because a safetensors file has no checksum; ours do.
+
+##### 8. Cost at boot and at first use
+
+- configure:
+  - one directory listing and stat per key file (thousands: milliseconds);
+  - build ID notes of about 54 files (a few reads each: milliseconds);
+  - the boot sweep on the writer thread (key files total about 1.3 MB plus framing at M4's size: tens of
+    milliseconds), off the startup path.
+- First ask for a key: read the key file (KBs) and each body. With varints a body is about 5.45x smaller
+  than today: the largest, 39 MB, becomes about 7 MB. Then SHA-256 and decode. This happens on the plan
+  worker that asks first: placement does not read the store before a worker built the key, PlanBook,
+  stage_resource_plan.hpp:234-251.
+- RAM: minus the encoding cache (about 1.75 GB, M3).
+
+#### Step-by-step implementation plan (one batch, then one build)
+
+1. `include/foxburrow/varint.hpp` (+ inline implementation): `put_varint(std::string&, uint64_t)`,
+   `put_zigzag(std::string&, int64_t)`, `get_varint(std::string_view, size_t&)` (throws on truncation or
+   more than 10 bytes), `get_zigzag`. gemma3_tokenizer.cpp:27-37 calls `get_varint`.
+2. `include/foxburrow/file_publish.hpp` / `src/file_publish.cpp`:
+   - `publish_file(path, std::function<void(std::ostream&)>, bool durable)`, safetensors_writer.cpp:132-191's
+     body moved here;
+   - `remove_stale_temps(dir, prefix, tag)`, from weight_disk_cache.cpp:132-151;
+   - `struct UsedFile { path; bytes; used; }` and `reap_oldest_used(std::vector<UsedFile>, cap, tag)`, from
+     weight_disk_cache.cpp:187-217, returning the bytes freed.
+
+   Convert safetensors_writer, fp8_calib_cache (:162-187), fp_cache (:184-201) and WeightDiskCache
+   (configure, reap) to them. Delete the copies.
+3. config.hpp/config.cpp: `parse_disk_cache_gib` (D3) used by the two existing keys and the new
+   `[caches] plan_disk_cache_gib` (`int plan_disk_cache_gib = -1`, commented as its siblings are, with the
+   measurement of M3/M5). Read at startup like its two siblings.
+4. plan_template.hpp/.cpp:
+   - `PlanVariant` gains `std::once_flag digest_once_` and `std::string digest_` with
+     `const std::string* stored_digest() const` (null until set) and `void set_stored_digest(std::string)
+     const` (call_once).
+   - Its copy constructor is not used; it is deleted if the once_flag makes it ill-formed. Checked: variants
+     are made by make_shared in compile and decode only.
+   - The `ProgramSite::input` comment is updated (§6).
+5. plan_store.cpp, rewritten around the same entry points (`configure`, `load`, `save`, `read_file`,
+   `encode_variant`, `decode_variant`):
+   - `Writer`/`Reader` on varints;
+   - `frame`/`unframe` taking the magic;
+   - `compute_build_id` (§4) replacing `compute_build_hash`; the ELF note reader is local (PT_NOTE scan,
+     note type 3 "GNU");
+   - `k/` and `v/` layout; `write_now` per §2; `load` per §7; the budget, reap and sweep per §5 with
+     `gc.lock`;
+   - sites with `input`; `kFormat` 8;
+   - delete `storable`, `encoded`, the fixed temp name, and `build_hash()` from the header (D5).
+
+   `read_file(path)` takes a key file path and resolves bodies in `../v/` (plan_eval_bench's use).
+   plan_store.hpp's header comment is rewritten to §2-§7.
+6. plan_cache.cpp: `plans_of(drafts, per_stage)` (§1); both callers. `persist` unchanged in when it is called.
+7. stage_resource_plan.cpp:308: `request.templated = true;` the key flag `sized_by_symbols` keeps
+   `!request.symbols.empty()`; the comment says why (§3).
+8. main.cpp:1150-1153: `store::configure(cdir, budget)` with the parsed budget; the DISABLED or enabled line
+   as the weight caches log theirs (main.cpp:1079-1100 pattern).
+9. tools/plan_rules_check.cpp: a ROUND-TRIP part. Every variant the existing cases compile (:686, :726, :835,
+   :937) goes through `decode_variant(encode_variant(v))`, and the check compares:
+   - `read_symbols(false)` and `read_symbols(true)`;
+   - the program, pool, guards, drafts and divisions, field by field;
+   - an evaluation at the case's bindings: plans equal and `applies` equal.
+
+   Add one case whose trace makes an input with `fb::meta_input` at symbolic sizes and reads one family
+   size only through it, so a site has `input` set (the 2.5b regression).
+10. tools/plan_eval_bench.cpp:112, :139: read key files under `k/` (via `read_file`).
+11. Docs:
+    - design-unified-plan-system §8 is replaced by a pointer to this file's §2-§8, and the `.exact` promise is
+      removed (A3);
+    - plan-missed-items 2.3 and 2.5 are marked with the commit;
+    - C.17's note is corrected ("stale since 81f77fca; storable() removed; store re-laid").
+12. INI: `[caches] plan_disk_cache_gib = <owner value>` in conf/foxburrow.ini and, on the owner's word, in
+    every burrow's INI. The store directory location on maltose is raised with the owner (Owner decisions 2).
+
+#### Tests (targeted; glucose only; in this order after the one build)
+
+- T1 (host, seconds): `plan_rules_check`. Pass means every round trip is equal, including the new input case
+  (2.5b), and the existing parts still pass.
+- T2 (host, seconds): a varint/frame unit check inside plan_rules_check's round-trip part. Boundaries
+  0, 127, 128, 2^63, INT64_MIN and INT64_MAX round-trip. A truncated varint, an 11-byte varint, a flipped
+  payload byte, and a body whose name is not its hash all throw with their own message.
+- T3 (burrow): start glucose's burrow with `plan_disk_cache_gib` set and run one SDXL job, one MOSS job and
+  one birefnet job. Then:
+  - `k/` and `v/` hold one key file per GET /plan key, and the bodies number GET /plan's variants;
+  - birefnet appears as a templated key (keys 1, variants 1);
+  - `/proc/<pid>/io` wchar minus the log's growth is within 10% of the sum of the `v/` sizes plus the key
+    files' rewrite count times their sizes (counted from a debug line per write);
+  - no "[plan-store]" warn.
+- T4 (restart, same binary): restart the burrow and repeat the same three jobs. Every plan line for those
+  keys is outcome=template or memo (no trace, no exact), GET /plan keys and variants equal T3's, and the
+  build id directory is the same one.
+- T5 (corruption): with the burrow stopped:
+  - flip one byte in one key file and one byte in one referenced body (of another key), and start again;
+  - the two warn lines of §7 appear with their consequences, the bad files are gone, and the first key is
+    traced again while the second keeps its other variants;
+  - no job fails.
+- T6 (budget): set `plan_disk_cache_gib` to a value below T3's total and restart. The boot sweep and the next write log
+  reaps, the total falls under the cap, and no body is left unreferenced (a check script lists the `v/`
+  digests absent from every key file: none).
+- T7 (2.5b on the burrow): on a MOSS key whose variant has a family size read only through an input, GET
+  /plan's memo-key behaviour is the same before and after a restart: the same job sizes give memo hits after
+  the restart (debug lines outcome=memo) where they did before.
+- T8 (identity): the build id line at startup lists the file count and "0 files without a build id". The
+  same binary after `touch build/foxburrowd` (mtime only) keeps the same directory. A rebuild changes it.
+- Final: the canonical testset once, at the milestone (memory foxburrow-testset), with the store on.
+
+#### Risks
+
+- R1. A family later attaches a component inside its trace. Detected: `plans_of` throws on the first job,
+  with the representation named. Prevented from becoming wrong silently in memory or on disk.
+- R2. The zero-symbol template for a standalone model fails to compile. The key goes exact-only with an
+  ERROR line naming why (as any discard), and its verdict is stored. Seen in T3; fixed as a trace defect.
+- R3. Snapshot churn on maltose (prod), where `[dirs] cache` is in an hourly-snapshotted dataset.
+  - Bounded by the budget and by write-once bodies: about 17x fewer bytes than today (M3-M5).
+  - Each new build still drops its predecessor's directory (held by snapshots until they expire). The worst
+    case per build is the budget (apparent; less allocated after compression).
+  - Owner decision 2 recommends a dataset without snapshots for `[dirs] cache/plans`.
+- R4. Two processes of one build share a directory: unique temps (D1), and LOCK_SH/LOCK_EX on `gc.lock`
+  (§5) keep bodies and key files consistent. A lost race costs one rewrite.
+- R5. A planner setting missing from its key: the same exposure in memory after a live reload as on disk
+  after a restart. It is caught by the periodic check (every 64 uses: R4 compares a fresh trace, plan_cache.cpp)
+  and by the key audits. The store neither adds nor hides it.
+- R6. A build ID collision would serve another build's templates. SHA-1 build IDs, with the CUDA, cuDNN,
+  cuBLASLt and kernel driver versions also hashed: not a practical risk. The decode validation still bounds
+  any damage to an exception, never an out-of-range read.
+- R7. A budget too small for the working set: keys are reaped and traced again, each logged. It shows as
+  reaps while the same keys reappear. Raise the budget (INI, at the next restart).
+- R8. Format 8 bodies cannot be read by older binaries: never needed. Each build has its own directory and
+  removes the others when free.
+
+#### Owner decisions
+
+1. `[caches] plan_disk_cache_gib`, the value per burrow. Recommendation: 4 on every burrow. Evidence:
+   - glucose's test traffic made 1.75 GB apparent in 83 min in today's format, which is about 0.32 GB in
+     format 8 (M3, M5);
+   - prod traffic over a build's life adds keys for new layouts (LoRA stacks, sizes), and 4 GiB holds about
+     12x today's store;
+   - the LRU keeps what is used.
+
+   Following the sibling convention, absent means off. Without the INI line a burrow keeps templates in
+   memory only and says so at startup.
+2. Where maltose's (and every snapshotted host's) plan store lives. Recommendation: `[dirs] cache` (or a
+   plans subdirectory on its own dataset) outside hourly snapshots, as the MOSS bake incident taught
+   (memory moss-bake-disk-cache-off-2026-12-05). A system-administration change, made only on the owner's
+   word. The design bounds the churn either way (R3).

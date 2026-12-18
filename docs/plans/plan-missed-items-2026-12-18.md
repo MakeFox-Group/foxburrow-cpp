@@ -644,7 +644,7 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 - 5.6: DESIGNED 12-18, rolled in below ("DESIGN 5.6: NuGet and the .NET runtime (advisories, .NET 10, ImageSharp licence, unused references)").
 - 8.4: DESIGNED 12-18, rolled in below ("DESIGN 8.4: engine log rotation (SegmentSink, stdout and stderr follow, kept history by size, one log reader)").
 - 9.1: DESIGNED 12-18, rolled in below ("DESIGN 9.1: the unified loader (one Model<> materialise, LoadSpec and LoadRecipe, the six caches removed)").
-- 9.2: running, `design-typed-values-2026-12-18.md`.
+- 9.2: DESIGNED 12-18, rolled in below ("DESIGN 9.2 (and 6.5b): typed values in place of strings (ErrorReason, one classify_failure, shared enums, StageOp table)").
 - 2.2d (E20, the H3 ninth variant): running, `design-h3-ninth-variant-2026-12-18.md`.
 - Bot commit 3d4cb149 AUDITED 12-18: no LoRA is ever stripped, the loop ends on every input; one MEDIUM
   (`(emb: 1.2)` leaves `(1.2)`), six LOW (`(- emb)` -> `()`; `(emb,)` -> `()`; `emb :3` eats the `:3`
@@ -731,6 +731,14 @@ Each is answered with a recommendation where there is one; none holds any work t
     `[type-*]`; switching to 1.0 would change H3's eviction order with no measurement behind it. (This bears
     on the owner's 12-18 ruling that eviction weights are code defaults.) The loader cannot start before
     readiness E1 and E3 are written.
+28. Typed values (design 9.2): turn compiler warning CS8524 off in the bot's `.editorconfig` so that CS8509
+    catches a forgotten enum value in a switch. Recommended: yes, one line (CS8524 is not a nullability
+    warning, and the only way to satisfy it, a `_ =>` arm, hides exactly the forgotten value). If refused:
+    `_ => throw` arms plus a test that runs every enum value through every mapping.
+29. Typed values (design 9.2): when to build it. Recommended: after Tiers 1-8 and after designs 1.2 and
+    3.1-3.4 are built (it rewrites the same functions); the bot's legacy text rules are deleted only after
+    the next fleet rollout. Two small parts can go with any batch: the REST error-class words, and the
+    bot's dead text rules.
 (Further questions are added here as each remaining design comes in.)
 
 ## Glucose config overrides (owner 12-18: "If glucose has weird stuff in its config, like overrides for budgets and such, remove them")
@@ -7610,3 +7618,1216 @@ Run through the real daemon and the testset runner / test bot, read the log and 
    the host and the card alike, overridable by `[type-*]` as every default is. Evidence: they are the only weights
    the H3 card has been running with since they were written; dropping them to 1.0 would change which H3 component
    leaves first under pressure on the 5090 with no measurement behind it. The design is written for this.
+
+## DESIGN 9.2 (and 6.5b): typed values in place of strings (ErrorReason, one classify_failure, shared enums, StageOp table)
+
+### Design 9.2: typed values in place of string matching (error classes, job kinds, and every like case)
+
+This design includes searching every bit of code for duplication and correcting it.
+
+Item 9.2 of `docs/plans/plan-missed-items-2026-12-18.md` (list D.25, D.26), with item 6.5b (the TORCH_CHECK
+sites to classify). Written 2026-12-18 from the engine at `0daaee1c` and the bot at `3d4cb149`. Every file:line
+below was read on those commits.
+
+#### Summary
+
+- Today a failure's class is chosen from its message text, at the very end of its path: `classify_error`
+  (`include/foxburrow/events.hpp:163-384`, 79 substring tests) runs on the text that `WorkQueue` publishes. To
+  steer it, the runner and the torch REWRITE messages so the right words appear ("capacity: card could not seat
+  this stage now", "won't fit on cuda:N ... torched": `gpu_runner.cpp:1722-1731`, `torch.cpp:200-206`).
+  "cancel" anywhere in a message means Cancelled (`events.hpp:195`). Five more text classifiers sit beside it
+  (`gpu_runner.cpp:111-130,1069-1090`, `gpu_recovery.hpp:52-62`, `train_stages.cpp:1206`), and the bot
+  classifies the same failures by text a second time (`FoxQueue.cs:895-898,3573-3589,3729,3896,3960-3969`,
+  `FoxBurrowWorker.cs:5269-5271`).
+- Job kinds, op tags, policy families, hint states, health, job states, refusal codes and features are strings
+  compared in many places in both programs, and some are typed values turned into strings and parsed back
+  (`scheduler_driver.cpp:1070-1084` → `gpu.cpp:1203,1230,1250`; `host_warmer.cpp:292-315` →
+  `http_server.cpp:2923`).
+- The design carries a typed `ErrorReason` from the throw to the bot (one table gives each reason its wire word,
+  its coarse `ErrorClass`, its card effect and its runner action), parses every program-produced word ONCE at
+  the boundary into an enum shared by both programs (`wire_words.hpp` / `FoxBurrowWords.cs`, which already hold
+  four such vocabularies), makes op tags a typed `StageOp`, and makes every enum switch exhaustive (no
+  `default`, warnings are errors). The wire only GAINS fields; every existing word and frame stays.
+
+#### What the code does today
+
+##### A. Error classes (engine)
+
+**The one wire vocabulary.** `ErrorClass` (`events.hpp:54-67`) with `to_string` (`:69-82`, a `default:` arm that
+hides a missing case from `-Wswitch`). Mirrored by hand in the bot, `ErrorClass.cs:20-46` (a dictionary,
+`:53-65`, and a linear-scan `Parse`, `:71-77`), checked against the engine's `welcome.error_classes`
+(`http_server.cpp:6306-6317`, `FoxBurrowWorker.cs:3662-3680`).
+
+**Where the class is chosen.** Every failure travels as a `std::string`:
+- `gpu_runner.cpp` catches, keeps `e.what()` (`:1174-1211`), and calls `fail_execution_members(stage,
+  string)` (`:145-162`) → `WorkQueue::on_stage_failed(StageId, std::string)` (`work_queue.cpp:884`,
+  `work_queue.hpp:172`); 30 call sites of `on_stage_failed`/`on_job_failed`/`fail_execution_members`.
+- At the job's terminal, `classify_error(text)` picks the class: `work_queue.cpp:1020`, `:1273`, `:1589`;
+  `JobFailed{job, text, class, attempt}` (`events.hpp:447-452`).
+- `ws_push_result_ready` classifies the same text AGAIN (`http_server.cpp:2155`), so the two frames for one
+  failure come from two calls of the classifier (equal only while the text is unchanged).
+- The REST path writes words that are not in the vocabulary at all: `"bad_params"` (`http_server.cpp:6911`),
+  `"wont_fit"` (`:6930`, `:6963`, `:7046`), `"op_denied"` (`:7206`); `bad_param` at `:7185`.
+- The terminal outbox keeps the class as a string (`TerminalRecord::error_class`, `http_server.cpp:289`).
+
+**The classifier itself** (`events.hpp:163-384`). Order-dependent substring rules; real defects found:
+- `"cancel"` anywhere → Cancelled (`:195`). Real producers whose text contains "cancel" and are not the user's
+  cancel: `embed_local.cpp:44` "image encoding was cancelled" (a correct match, but by luck),
+  `host_block_source.cpp:227,323,390` "host block source cancelled" (a preparation torn down by its owner, which
+  may be a torch or an eviction: classed as the user's cancel, so the bot drops the job, `ErrorClass.cs:93`).
+  The comment at `:165-183` records that a LoRA named `cancel_style` was misclassified until the accept rule
+  was moved above it: the defect class remains for every other text that interpolates a name.
+- Dead rules (no producer in `src/`, checked by grep): "gate admission timeout" (`:200`, only a comment at
+  `gpu_runner.cpp:1564`), "exceeds max_output_edge" (`:248`), "no such model" (`:285`), "cold_infeasible" as a
+  thrown text (`:257`; only comments in `main.cpp:2035`, `cost_model.hpp:110,165`).
+- Rules that match only text the runner itself wrote to be matched: "card could not seat this stage now"
+  (`:208` ← `gpu_runner.cpp:1729-1731`), "context died" (`:254` ← `gpu_runner.cpp:1726`), "host pool could not
+  seat" (`:212` ← `gpu_runner.cpp:1133`, `train_stages.cpp`), "won't fit on cuda" (`:271` ← `torch.cpp:204`,
+  whose comment says "OOM-worded so the bot's capacity route re-queues").
+- Overbroad rules: "not found" (`:286`) and "driver" (`:309`) match any text that names a file or "driver";
+  "OOM" (`:262`) matches any capital OOM in a label; the CUDA catch-all (`:349-350`) makes every text with
+  "cuda" in it (a device name "cuda:1") ParamInvalid, terminal at the user.
+- The same failure gets different classes in different places: `is_sticky_gpu_fault` texts are ParamInvalid on
+  the wire (`:296-302`) and a sticky fault in the runner (`gpu_runner.cpp:1674-1677`).
+
+**The other text classifiers in the engine** (all on the same failure texts):
+| Function | Where | Decides |
+|---|---|---|
+| `is_sticky_gpu_fault` | `events.hpp:118-161` | card offline + process recreation |
+| `cuda_failure_text` | `gpu_runner.cpp:111-124` | forensics, dead-card override, withdrawn rule |
+| `dead_card_text` | `gpu_runner.cpp:128-130` | capacity bounce |
+| `is_oom` / `is_byte_gate` | `gpu_runner.cpp:1069-1090`; the arena WRITES the tag `[fb-class=...]` into its OOM text at `cuda_allocator.cpp:613-619` so the runner can read it back | evict-retry ladder, torch |
+| `GpuRecovery::execution_error` | `gpu_recovery.hpp:52-62` | card recovery count (`gpu.cpp:3308-3315`) |
+| text test | `train_stages.cpp:1206` "exceeds its committed resource plan" | training retry |
+| text test | `cuda_graph_session.cpp:217`, `cuda_allocator.cpp:1554` "not currently recording to mempool_id" | torch's own text (foreign) |
+| `classify_error(..) == GpuFault` | `gpu_runner.cpp:1048,1675,1772-1775`, `shared_module_guard.cpp:106` | card offline, withdrawn rule |
+| class read back | `http_server.cpp:8936-8939` | release a training run's files |
+
+**Exception types the engine already has.** `CancelledSignal` (`progress.hpp:64`), `HostCapacityUnavailable`
+(`model_cache.hpp:80`), `QueueUnavailable` (`work_queue.hpp:31`), `NonFiniteConditioning` (`sdxl_pipeline.hpp:41`),
+`TrainPicturesMissing` (`train_job.hpp:380`), `PlanNotBuilt`, `SdxlCohortUnavailable`, `RuleUnsupported`,
+`TemplateUnsupported`, `ValidationUnavailable`, `MossStoredBakeRejected`, `NoEncoder`, `GpusError`, `ApiError`,
+`BadParamError`. All but the first five are caught where they are thrown (checked: each one's `catch` sites)
+and never reach a job's terminal. The code throws `std::logic_error` 869 times, `std::runtime_error` 791 times
+and `std::invalid_argument` 358 times; `invalid_argument` is used both for request values
+(`stage_decomposers.cpp:69-73`, video size) and for invariants (`stage_decomposers.cpp:980`).
+
+**What libtorch 2.13 gives by type** (read in `~/libtorch-2.13/include`): `c10::OutOfMemoryError`,
+`c10::AcceleratorError` with `get_error_code()` = the `cudaError_t` (`c10/util/Exception.h:332-341`; thrown by
+`C10_CUDA_CHECK`/`AT_CUDA_CHECK`/`C10_CUDA_KERNEL_LAUNCH_CHECK`: `libc10_cuda.so` exports its vtable),
+`at::cuda::CuDNNError` (`ATen/cuda/Exceptions.h:25`, text "cuDNN error: <status>"). cuBLAS failures are a plain
+`c10::Error` with the text "CUDA error: CUBLAS_STATUS_<X> when calling ..." (`TORCH_CUDABLAS_CHECK`,
+`Exceptions.h:63-70`), and `AT_CUDA_DRIVER_CHECK` a plain `c10::Error` "CUDA driver error: <n>" (`:200-206`).
+The engine has 47 `C10_CUDA_CHECK`/`AT_CUDA_CHECK` uses, and throws its own CUDA failures as text in
+`sdxl_fp8_gemm.cu:363,373,470`, `video_encoder.cpp:2036`, `native_kernel_residency.cpp`.
+
+**TORCH_CHECK.** 377 calls: 208 in `src/*.cpp`, 157 in `src/*.cu`/`.inc`, 11 in headers, one
+`TORCH_CHECK_WITH(OutOfMemoryError, ...)`. Each is listed in Appendix A with its class.
+
+##### B. Error classes (bot)
+
+- `OnJobEvent` (`FoxBurrowWorker.cs:5259-5275`) parses `error_class`, then OVERRIDES it from text for daemons
+  before engine `1718f9d` (2026-08-15): `err.Contains("cold_infeasible") || err.Contains("failed: accept: ")`.
+  Every burrow runs a build from 2026-11-30 or later (fleet rollout cfcdb487), so this branch is dead.
+- `SetError` (`FoxQueue.cs:3371`) receives the failure as `new Exception(text)` plus `ErrorClass? daemonClass`
+  (`FoxBurrowWorker.cs:4768-4772`), then:
+  - `IsDisplacementError(text)` (`:895-898`) to find the engine's "displaced during load" (thrown at
+    `sdxl_component_owner.cpp:282,327,380,410,488,555,658`), which the engine classes `retryable`: the bot
+    turns it into a silent paced re-queue (`:3742-3772`);
+  - `"NaN decode output" || "non-finite weights"` (`:3729`) to add a LoRA hint; the first text no longer has a
+    producer (only comments in `cuda_arena.cpp:1202,1215`);
+  - `oomErrors`, `silentErrors`, `fatalErrors` (`:3573-3589`, used at `:3896,3960,3969`): most are texts from
+    the Python era ("object is not callable", "expected all tensors to be on", "ould not convert string to
+    float"); "connection refused"/"could not connect to server"/"error occurred while sending" are the bot's
+    own `HttpRequestException` texts; "CHANNEL_PRIVATE"/"CHAT_SEND_PHOTOS_FORBIDDEN" are Telegram error codes.
+  - `LocalizeKnownError` (`:290-358`): the bot writes its OWN errors in English (`FoxQueue.cs:4452`,
+    `FoxQueue.Dispatch.cs:1446-1506`, `FoxQueue.Assist.cs`), then parses them back with 13 regexes to find the
+    string key it should have kept.
+- `OnClaimResult` (`FoxBurrowWorker.cs:6539-6603`) maps `claim_error.code` by a string switch; the engine emits
+  `no_init_lora` (`http_server.cpp:3078`), which the switch does not know, so a training continuation whose
+  LoRA is not on the burrow is retried every 3 s as `AffinityStale` with a "vocabulary drift" warning
+  (`:6608-6622`), never ended.
+
+##### C. Job kinds
+
+- Engine: `JobKind` (`job.hpp:45-53`, words `job.cpp:48-55`), `SchedulingClass` (`job.hpp:59-67`),
+  `AdvertisedJobKind` (`wire_words.hpp:41-67`), `TrafficKind` with TWO word lists (`traffic_stats.hpp:64-66` and
+  `traffic_stats.cpp:12-20`). The claim's kind is never parsed: `kind_str` is compared 40 times in
+  `http_server.cpp` (`:2317-2420`, `:2713-3104`, `:3319`, `:3430`, `:5798`, `:5833-5941`, `:6839-7230`). The job
+  is built in FOUR copies, one per path: WS submit (`:2317-2387`), WS claim (`:2760-3081`), REST (`:7052-7160`),
+  and `train_picture` smuggled as `kind_str` (`:5798`). `"img2img"` is mapped to `"generate"` twice
+  (`:2420`, `:6879`). `submit_<kind>` frames carry the kind inside the frame type (`:5895-5898`,
+  `type.substr(7)`). `kKindOp` (`:7190-7193`) maps kind words to gate ops by hand. The REST `/jobs?kind=`
+  filter parses kind words a second time (`:7283-7290`) beside `to_string(JobKind)`.
+- `stage_policy_family` (`scheduler_driver.cpp:1070-1084`) turns `JobKind` into "train"/"tag"/"upscale"/
+  "bgremove"/"embed" or a family word, and `Gpu::try_claim_stage` takes it as `const std::string& family`
+  (`gpu.cpp:1045`), parses it with `family_from_string` (`:1203`) and compares `family == "train"` (`:1230`,
+  `:1250`) and `family == "embed"` (`:1250`). `family_active_jobs`, `resident_bytes_for`, `warm_model_bytes`,
+  `policy_pinned_bytes` take the same string (`gpu.cpp:1907,2944,2949,2954`).
+- Bot: `ClaimKind` and `AdvertisedJobKind` are already typed (`FoxBurrowWords.cs:22-44`); `QueueType` is an
+  enum. The job event's `kind` is not read.
+
+##### D. Op tags, stage roles, stage kinds, gate ops (engine) and stage kinds (bot)
+
+`OpTag = std::string` (`stage.hpp:42`). About 80 tags are spelled as literals at the stage constructors
+(`stage_decomposers.cpp`, `train_stages.cpp`, `job.cpp`), and derived tags are made by appending
+(`stage_decomposers.cpp:216` `+ "_load"`; `_xfer`, `_bake`, `_gpu_bake`). Decisions taken on the tag's text:
+- `classify_stage` (`stage_role.hpp:11-27`): Prep/Head/Denoise/TailDrain/Atomic by substring.
+- `stage_kind_from_op_tag` (`stage.cpp:705-815`) and `op_tag_is_sampling` (`stage.cpp:699-702`).
+- `canonical_gate_op` (`config.cpp:124-157`, "ORDER MATTERS" by substring), `gpu_allows_op` (`:160-232`),
+  `training_capability_of` (`:93-101`).
+- Progress bands by substring: `http_server.cpp:8367-8397`, `:8578`.
+- 108 comparisons in 15 files (`op_tag() ==`, `op ==`, `.find("dit_sample")`, `ends_with("_segment")`, ...):
+  `anima_pipeline.cpp:1786,1828-1830`, `moss_pipeline.cpp:2533-2534,2607`,
+  `image_family_resource_plan.cpp:627,635`, `scheduler_driver.cpp:1192,1312,2387,2556`,
+  `stage_decomposers.cpp:219,242,254,263,328`, `dispatcher.cpp:3567`, `fp_cache.cpp`, `h3_resource_plan.cpp`,
+  `job.cpp`, `plan_rules.cpp`, `flux2_pipeline.cpp`, `ltx_resource_plan.cpp`, `zimage_pipeline.cpp`,
+  `stage.cpp`. An audit of 12-16 (transcript chunk008:539) found `<op>_xfer` misclassified by these matches and
+  sent to the bot as `UNKNOWN`.
+- `main.cpp:2561-2562` and `dispatcher.cpp:2426-2427` ask `gpu_allows_op(..., "h3_encode_video")` by literal.
+- Bot: the stage kind is a string (`FoxQueueStages.cs:33`); `FoxDispatchStats.cs:231-232` decides "is a load"
+  by `StartsWith("LOAD_")`.
+
+##### E. Other vocabularies on the wire or in configuration
+
+| Concept | Producer | Consumer (string decisions) | Crosses |
+|---|---|---|---|
+| Job state words | `JobState` (`job.hpp:69-76`); words written at `http_server.cpp:7243-7248`, `:6285-6287`, `frame_for` calls (`:8896-8950`), outbox `state` strings (`:288`) | REST filter parses them again (`:7274-7281`); bot `newSt == "running"/"failed"/"cancelled"` (`FoxBurrowWorker.cs:5184,5195,5234,5237,5247,5398`), outbox `state == "failed"` (`:4768`) | WS, REST |
+| Refusal codes | `err("...")` literals: 9 codes, 49 sites (`http_server.cpp`), `superseded` (`:2660,2704,3360`), `code.rfind("wont_fit",0)` (`:2622`) | bot `OnClaimResult` switch (`:6545-6574`), `submit_error` handling | WS |
+| Hint ack / cold states | `ProbeKind` (`host_warmer.cpp:292-315`) turned into words; read back by the engine itself `hk.state == "host_full"/"failed"` (`http_server.cpp:2923`) | bot `switch (state)` (`FoxBurrowWorker.cs:5932-5942`), `FoxColdWait` | WS |
+| GPU health | `dispatcher.cpp:764` "quarantined"/"healthy" | engine itself `wst.health != "quarantined"` (`http_server.cpp:3454`); bot `== "quarantined"` (`FoxBurrowWorker.cs:3436,3554`) | WS |
+| Features | welcome `features` (`http_server.cpp:~6178-6440`) | bot `Features.Contains("lora_sha256")` etc. (`FoxBurrowWorker.cs:514,1003,1183,3626-3627,6318,6708-6725`) | WS |
+| Frame types | every frame's `type` | engine if-chain (`http_server.cpp:5370-5946`); bot one switch (`FoxBurrowWorker.cs:2564-2733`), and `type == "claim_ok"` again (`:6539,6595,6599`) | WS |
+| `error` frame `of` | engine `unknown_command` | bot `of == "cache_map"` plus `msg.Contains("'cache_map'")` (`FoxBurrowWorker.cs:2724-2727`) | WS |
+| Stage kind | `to_string(StageKind)` (`stage.cpp`) | bot DB enum and `StartsWith("LOAD_")` | WS, DB column `queue_stages.stage` |
+| Policy / parallel keys | INI `max_parallel = ltx:1, video:1, image_families:1` → `std::map<std::string,int>` (`config.hpp:303,1332`) | `max_parallel_.find("image_families")`/`"video"` (`gpu.cpp:1278,2583,2608,2874`), `caps.find("tag")`, `caps.find("video")` (`dispatcher.cpp:369,2430`), `key == "video"`/`"tag"` (`config.cpp:712,724`) | INI |
+| Sampler, scheduler | `Sampler` and `SigmaScheduler` enums exist (`sampler.hpp:39-40,161`) but the request keeps strings (`sampler.hpp:66`) | re-parsed per pipeline: `anima_pipeline.cpp:1369` (`value_or(Euler)`), `minimax_h3_pipeline.cpp:835,1017,1307,1322`, `ltx_pipeline.cpp:322` (`find("ancestral")`) | request params |
+| Plan discard reasons | text built in plan code | `plan_cache.cpp:796,1227-1232` buckets them by prefix | log/telemetry |
+| Bot queue status | DB `queue.status` | `rowStatus == "PROCESSED"` (`FoxQueue.cs:3046`) | DB |
+
+##### F. Strings that stay strings (foreign text, user input, names)
+
+Matching these is a decision on text the program did NOT produce, and stays: model, LoRA and checkpoint names
+(owner: "string matching is fine for model names"), including `dispatcher.cpp:1806-1807,1877` and
+`FoxBurrowWorker.cs:6112`; tensor names in safetensors files (`tagger.cpp:183-207`, `zimage_pipeline.cpp:87-111`,
+`lora.cpp`, `sdxl_components.cpp`, ...); `/proc` and sysfs lines (`gpu_runner.cpp:1150,1157`, `cpu_meter.cpp`,
+`numa.cpp`); HTTP paths and query keys; JSON member names; LLM provider texts (`LLM/*`); Telegram error codes
+(`RpcException.Message`, e.g. `FoxSendQueue.cs:52,212,687`); MySQL connector texts (`FoxDB.cs:460-470`); torch's
+own texts (`cuda_graph_session.cpp:217`, cuBLAS/cuDNN status words inside a `c10::Error`); Telegram callback
+data (frozen, parsed once by `FoxCallbackHandler.Dispatch`; the owner rule forbids changing its shape). Each
+FOREIGN text that is classified is classified in ONE function per source (below), never at the use site.
+
+#### Owner rulings that bind this item
+
+- "**Typed values, not string matching (list D.25, D.26):** a LONG-TERM goal, LOWER on the list. Everything
+  becomes a type or an enum where it can: error classes (today matched in message text, `events.hpp:168`), job
+  kinds (loose strings in `http_server.cpp`, `dispatcher.cpp`), and every like case the duplication search
+  finds. String matching stays fine for model names." (plan, lines 136-139, owner 2026-12-18)
+- 6.5b: "208 other TORCH_CHECK calls ... each to be read: one that checks a caller's argument or an invariant
+  becomes a plain exception; one that reports the device or the library stays. Best done with the error
+  classing rework (item D.26), so the class is carried by the exception's type, not chosen call by call."
+  (plan, lines 728-733)
+- Callback shapes never change (memory `callback-shapes-never-change.md`, owner 2026-08-16): a `[BotCallable]`
+  parameter list is a frozen wire format. This design changes no callback.
+- Warnings are errors; no `!` (memory `warnings-are-errors-explicit-nullability.md`, owner 2026-10-09):
+  "never ignore or suppress nullability". Bot: `TreatWarningsAsErrors` (`makefoxsrv.csproj:12`); engine:
+  `-Wall -Wextra -Wpedantic -Werror` (`cmake/Warnings.cmake:10`).
+- Never fall back silently (memory, owner 2026-11-25); remove unused functions; replace obsolete code completely
+  and remove compatibility paths (REQUIREMENTS 26) — with the staggered rollout below as the only bound on when.
+- Prod: the bot and the burrows are restarted only on the owner's order (memory `prod-bot-never-touch.md`,
+  `no-burrow-restarts-without-explicit-order.md`); during a rollout engines and bots of two versions talk.
+- DESIGN 1.2 item 7 (plan lines 1915-1975) designs `withdrawn_failure` and `stage_failure.hpp` on the text
+  predicates; DESIGN 3.1-3.4 (plan lines 3411, 3538-3560) adds a typed `missing` list to `claim_error` and to a
+  failed job event. This design builds on both and keeps both wire shapes.
+
+#### Research
+
+| Source | What it gives this design |
+|---|---|
+| Google AIP-193, Errors, https://google.aip.dev/193 | A coarse canonical code plus an `ErrorInfo` with a machine `reason` unique within a domain, and request details in `metadata`, "so machine actors do not need to parse error messages". Reasons are stable; metadata keys are only added; once clients may parse a message its text "is implicitly part of the API contract". Here: `error_class` stays the coarse code, a new `error_reason` is the machine reason, `missing` (3.1-3.4) is metadata, and the message text stays unchanged during the rollout because old bots still parse it. AIP-193 spells reasons UPPER_SNAKE; this protocol's words are lower_snake (`wire_words.hpp`), and consistency with the existing wire wins. |
+| gRPC error handling, https://grpc.io/docs/guides/error/ | Status code + message, and the richer model: typed detail messages beside the code. Confirms the split: a small fixed code set every peer understands, and details only newer peers read. |
+| Protobuf enum behaviour, https://protobuf.dev/programming-guides/enum ; best practices https://protobuf.dev/best-practices/dos-donts/ | "Open" enums keep an unknown value instead of failing, which proto3 adopted to make adding values safe. Here: every parser returns "unknown word" (never throws, never guesses), the receiver logs it once and takes a defined safe action; a sender never sends a new word to a peer that did not advertise it when that word would change behaviour. |
+| C++ `std::error_code` / `std::error_condition`, https://en.cppreference.com/w/cpp/error/error_condition | A fine-grained code compared against coarse portable conditions through its category's `default_error_condition`. The same idea as reason → class here, done with a constexpr table instead (the engine uses exceptions, and the mapping must also yield card and runner actions, which `error_condition` cannot carry). |
+| C++23 `std::expected`, https://en.cppreference.com/w/cpp/utility/expected | A typed error in the return value. The engine is C++20 (`CMakeLists.txt:84`) and every pipeline reports failure by exception through libtorch; switching to return values would touch every stage for no gain over a typed exception. Not used. |
+| Rust `#[non_exhaustive]`, RFC 2008, https://rust-lang.github.io/rfcs/2008-non-exhaustive.html ; `std::io::ErrorKind`, https://doc.rust-lang.org/std/io/enum.ErrorKind.html | Inside the defining crate a match must be exhaustive; outside it a wildcard is required because values will be added. Here: inside each program every switch over its own enum is exhaustive with no default (a new value fails the build); at the WIRE boundary the parser has the wildcard ("unknown word"), because the peer may be newer. |
+| C# pattern-matching warnings CS8509/CS8524, https://learn.microsoft.com/dotnet/csharp/language-reference/compiler-messages/pattern-matching-warnings ; roslyn discussion https://github.com/dotnet/csharplang/discussions/2671 | A switch expression over an enum that lists every named member still raises CS8524 (unnamed values such as `(E)42`); adding `_ =>` silences it and also silences CS8509, so a forgotten member compiles. The way to get exhaustiveness over named members is CS8509 as error with CS8524 off. Owner decision 1. |
+| C# 15 union types (.NET 11), https://devblogs.microsoft.com/dotnet/csharp-15-union-types/ | Closed unions with exhaustive switches. The bot targets net9.0 (`makefoxsrv.csproj:5`; design 5.6 moves it to .NET 10), so unions are not available; enums + exhaustive switch expressions + sealed exception types do the job now. |
+| C# exception filters, https://learn.microsoft.com/dotnet/csharp/language-reference/statements/exception-handling-statements | `catch (E e) when (...)` lets the bot act on a typed failure without unwinding through a generic handler; used for `BurrowJobFailure` in `SetError`'s callers. |
+| PyTorch `c10::AcceleratorError`, https://docs.pytorch.org/cppdocs/api/classc10_1_1_accelerator_error.html ; header read locally | CUDA runtime failures arrive with their `cudaError_t` as an integer: the card classifier switches on the code (700 illegal address, 2 allocation, 999 unknown, ...) instead of `cudaGetErrorString` text. |
+
+#### The duplication search
+
+Searched: every `find("`/`rfind("`/`starts_with`/`ends_with`/`regex` in `src/` and `include/foxburrow/` (374
+hits, listed in the scratch file and grouped in sections A-F), every `== "`/`.Contains("`/`StartsWith`/
+`case "` in the bot's `cs/` (top files counted per file), every enum that has a word list, every function that
+turns a typed value into a string, and every place a string from the peer is compared.
+
+| Found | Where | What the design does |
+|---|---|---|
+| Six engine text classifiers of one failure | `events.hpp:118-384`, `gpu_runner.cpp:111-130,1069-1090`, `gpu_recovery.hpp:52-62`, `train_stages.cpp:1206` | ONE `classify_failure(std::exception_ptr)` in `failure.cpp`; the six are deleted. |
+| Failure classified twice for one job | `work_queue.cpp:1020,1273,1589` and `http_server.cpp:2155` | The class is computed once, at the catch, and stored on the job. |
+| Messages rewritten to steer the classifier | `gpu_runner.cpp:1133,1162,1722-1731`, `torch.cpp:200-206`, `cuda_allocator.cpp:613-619` (`[fb-class=...]`) | Each throws or fails with a typed reason; the message text is left as it is today (old bots read it). |
+| Bot's own errors re-parsed by regex | `FoxQueue.cs:290-358` | `FoxUserError` carries the string key and its arguments; the regex table is deleted. |
+| Bot classifies engine failures by text a second time | `FoxQueue.cs:895-898,3573-3589,3729,3896,3960-3969`, `FoxBurrowWorker.cs:5269-5271` | Acts on `error_reason`; text rules kept only for a burrow without the feature, deleted at the last step. Python-era and dead rules deleted at once. |
+| Two hand-kept mirrors of `ErrorClass` | `events.hpp:54-82`, `ErrorClass.cs` | `ErrorClass` moves into `wire_words.hpp` and `FoxBurrowWords.cs`, beside the other shared words; `ErrorClass.cs` is deleted. |
+| Four job builders | `http_server.cpp:2317-2387`, `:2760-3081`, `:7052-7160`, `:5798` | One `build_job(ClaimKind, ...)`. |
+| Two `TrafficKind` word lists | `traffic_stats.hpp:64-66`, `traffic_stats.cpp:12-20` | `job_kind_str` deleted; one `to_wire(TrafficKind)`. |
+| JobState words in four places | `http_server.cpp:7243-7248,7274-7281,6285-6287`, outbox | One `to_wire(JobState)`/`job_state_from_wire`. |
+| JobKind words in two places | `job.cpp:48-55`, `http_server.cpp:7283-7290` | One pair. |
+| Typed → string → parsed back | `stage_policy_family` → `Gpu::try_claim_stage`; `ProbeKind` → `hk.state`; health | Typed end to end; words only on the wire. |
+| Op-tag substring rules in ~20 places | section D | One `kStageSteps` table. |
+| Unknown-word handling | `UnknownClaimCode` (`FoxBurrowWorker.cs:6608-6622`), `IsRetired` (`FoxBurrowWords.cs:257`), engine `unknown_command` | One `FoxBurrowWords.NoteUnknown(concept, word, worker)` (generalised from `UnknownClaimCode`, same 60 s rate limit). |
+| Vocabulary parity checks | `error_classes` in welcome (`http_server.cpp:6306-6317`, `FoxBurrowWorker.cs:3662-3680`) | Generalised: the welcome lists every vocabulary (`vocabularies` object), checked by one bot function. |
+| Existing typed words (reused, not duplicated) | `wire_words.hpp` (`AdvertisedJobKind`, `Capability`, `ModelGroup`, `ModelFamily`), `FoxBurrowWords.cs`, `FoxModelTypes` registry, `StageKind`, `Sampler`, `SigmaScheduler`, `ProbeKind` | The home of every new vocabulary. `ModelFamily`/`FoxModel.ModelType` (one table, `model_family.hpp`, `FoxModelTypes`) stay the one family registry. |
+
+#### Alternatives considered and why each lost
+
+1. **Keep text classification, tidy the patterns.** Loses: the text is assembled from names and library output
+   the program does not control, so any rule can be hit by a name (the `cancel_style` case), and rules depend on
+   order. It is what D.26 asks to remove.
+2. **Replace `error_class` words with new, finer words.** Loses: an older bot maps an unknown class to Unknown
+   (`ErrorClass.cs:71-77`) and retries once, so a staggered rollout would change behaviour for every failure.
+   Additive `error_reason` keeps old bots exactly as today.
+3. **Classify by exception type only (`logic_error` = invariant, `invalid_argument` = request).** Loses:
+   `invalid_argument` is used for both (section A). The reason must be chosen where the meaning is known, with
+   the std type as the default for sites that throw nothing more specific.
+4. **Convert all 377 TORCH_CHECKs to plain exceptions (6.5b as first written).** Loses: TORCH_CHECK in
+   torch-facing code is idiomatic, gives the source location, and its type (`c10::Error`, not
+   `AcceleratorError`/`OutOfMemoryError`/`CuDNNError`) already says "a checked condition failed". Once the
+   classifier reads TYPES, a plain `c10::Error` is an invariant, never a card fault, which is the defect 6.5b
+   was about. Only the 26 sites whose meaning is NOT an invariant are converted (Appendix A).
+5. **`std::expected` / error codes in return values.** Loses: C++20, libtorch throws, every stage would change.
+6. **One status integer per failure instead of words on the wire.** Loses: every other value on this wire is a
+   word; logs and the test tools read words.
+7. **A separate "words" header per concept.** Loses: `wire_words.hpp` already is the one place both programs
+   mirror; splitting it would make a second registry.
+
+#### The design
+
+##### 1. The error model (engine)
+
+**New header `include/foxburrow/failure.hpp`, source `src/failure.cpp`.** Replaces the classifier half of
+`events.hpp` and DESIGN 1.2's `stage_failure.hpp` text predicates (the withdrawn rule moves here, typed).
+
+```cpp
+enum class ErrorReason : std::uint8_t {   // order = wire order of the welcome list; append only
+    Unclassified,        // a plain std::runtime_error / std::exception with no reason: today's fall-through
+    Invariant,           // std::logic_error family, or a plain c10::Error (a TORCH_CHECK): an engine defect
+    RequestInvalid,      // the request's own values cannot be run
+    ModelUnknown,        // a name this burrow has never seen
+    ModelAbsent,         // known but not hashed and ready (3.1-3.4; carries `missing`)
+    ModelUnusable,       // the file's content cannot be used (missing tensor, wrong layout)
+    LoraFamilyMismatch,  // a ready LoRA of another family (3.1-3.4 Burrow 7)
+    BakeNonFinite,       // a LoRA bake overflowed the model dtype (lora.cpp:1834,2221)
+    ConditioningNonFinite, // NonFiniteConditioning (sdxl_pipeline.hpp:41, pipeline.cpp:656)
+    OutputNonFinite,     // a stage produced non-finite values (image_ops.cpp:34,64, ltx_pipeline.cpp:552, video_encoder.cpp:2114)
+    VideoEncoderRefused, // NVENC refused the video's settings (video_encoder.cpp nv_check)
+    AcceptRefused,       // whole-DAG accept refusal ("accept: ..."): routing
+    CardFull,            // the runner's ladder could not seat the stage; tensor_transfer.cpp:65
+    HostFull,            // HostCapacityUnavailable, std::bad_alloc
+    PlanOverdraft,       // a stage outgrew its committed resource plan (cuda_allocator.cpp:483)
+    StreamRingUnfunded,  // block_prefetcher / cuda_arena ring materialisation
+    CardContextDead,     // poisoned / abandoned arena (cuda_allocator.cpp:470,664,788,813)
+    CardUnavailable,     // the stage's device claim failed (card going offline or capturing)
+    Torched,             // a peer killed by the torch (torch.cpp:204)
+    TooLargeHere,        // placement: no card of this burrow now ("won't fit on cuda:N (resolution too large)")
+    WontFitForever,      // every allowed card structurally too small (scheduler.cpp place)
+    VideoTooLargeForEncoder, // stage_decomposers.cpp require_encodable
+    OpDenied,            // a lane refuses an op it does not run ("denies op")
+    ScheduleStall,       // reap: between stages / never started (work_queue.cpp)
+    RunStall,            // reap: a RUNNING stage exceeded its deadline ("has been running >")
+    Displaced,           // SDXL component displaced during load (sdxl_component_owner.cpp)
+    DeviceOom,           // c10::OutOfMemoryError not from the arena; cuBLAS/cuDNN ALLOC_FAILED; NVENC headroom
+    ArenaRefusalCapacity,// ArenaOutOfMemory, VmmSpace::Reason budget / driver_shortfall / va_exhausted
+    ArenaRefusalByteGate,// ArenaOutOfMemory, any other VmmSpace::Reason (none included)
+    CudaTransient,       // cudaErrorUnknown (999): the measured transient launch failure
+    CudaStickyFault,     // 700, 710, 716, 719, 702, 714, 715, 717, 718
+    CudaJobFault,        // any other cudaError_t from the job's work (invalid configuration, argument, ...)
+    HardwareFault,       // device lost, ECC uncorrectable, no device, Xid (cudaErrorDevicesUnavailable, 46/100/214/...)
+    LibraryInternal,     // CUBLAS/CUDNN INTERNAL_ERROR, EXECUTION_FAILED
+    LibraryDriverExec,   // CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER
+    TrainPicturesMissing,// TrainPicturesMissing (train_job.hpp:380)
+    SchedulerDown,       // "scheduler unavailable" (scheduler_driver.cpp:153)
+    Cancelled,           // CancelledSignal; the user's cancel
+};
+```
+
+**One table** (the `kCapabilityWords` pattern of `wire_words.hpp:110-138`):
+
+```cpp
+enum class CardEffect : std::uint8_t { None, CountError, CountExecutionFailure, OfflineSticky, OfflineHardware, Quarantine };
+enum class RunnerAction : std::uint8_t { FailNow, EvictAndRetry, Bounce, Cancel };
+struct ErrorReasonRow { ErrorReason reason; std::string_view word; ErrorClass wire_class; CardEffect card; RunnerAction runner; };
+inline constexpr std::array<ErrorReasonRow, kErrorReasonCount> kErrorReasons{{ ... }};
+static_assert(every_reason_once(kErrorReasons));   // consteval: each enumerator exactly once, in order
+constexpr std::string_view to_wire(ErrorReason);
+constexpr ErrorClass wire_class(ErrorReason);
+constexpr CardEffect card_effect(ErrorReason);
+constexpr RunnerAction runner_action(ErrorReason);
+constexpr std::optional<ErrorReason> error_reason_from_wire(std::string_view);
+```
+
+The rows (word = the enumerator in lower_snake). `wire_class` is what `classify_error` gives the same failure
+today, so an old bot behaves exactly as it does now, except where the "today" column says otherwise:
+
+| Reason | wire_class | card | runner | Today |
+|---|---|---|---|---|
+| unclassified | retryable | CountError | FailNow | same (fall-through) |
+| invariant | retryable | None | FailNow | was ParamInvalid if the text held "invalid"/"must"/"cuda"..., else retryable, and the ladder evicted the card first |
+| request_invalid | param_invalid | None | FailNow | same |
+| model_unknown, model_absent, model_unusable | model_not_found | None | FailNow | same (model_unusable was param_invalid or retryable by text) |
+| lora_family_mismatch, bake_non_finite, video_encoder_refused | param_invalid | None | FailNow | same |
+| conditioning_non_finite, output_non_finite | retryable | None | FailNow | same |
+| accept_refused, card_full, plan_overdraft, stream_ring_unfunded, card_context_dead, card_unavailable, op_denied, schedule_stall, cuda_transient | capacity | None (card_context_dead: the arena already took the card down) | Bounce | same |
+| host_full | capacity | None | Bounce | `bad_alloc` was retryable (its text matched nothing) |
+| torched, too_large_here | oom_hard | None | Bounce | same |
+| wont_fit_forever, video_too_large_for_encoder | wont_fit_forever | None | Bounce | same |
+| run_stall | retryable | CountError | FailNow | same |
+| displaced | retryable | None | FailNow | same (the bot's text rule; new bots use the reason) |
+| device_oom, arena_refusal_capacity, arena_refusal_byte_gate | (never terminal: the ladder's input; its end is card_full or torched) | CountError | EvictAndRetry | same |
+| cuda_sticky_fault | param_invalid | OfflineSticky | FailNow | same (audit B3: never GpuFault on the wire) |
+| cuda_job_fault | param_invalid | CountError | FailNow | same |
+| hardware_fault | gpu_fault | OfflineHardware | FailNow | same |
+| library_internal | retryable | CountExecutionFailure | FailNow | same |
+| library_driver_exec | capacity | Quarantine | Bounce | same |
+| train_pictures_missing | (intake refusal `missing_pictures`, never terminal) | None | FailNow | same |
+| scheduler_down | retryable | None | FailNow | same |
+| cancelled | cancelled | None | Cancel | same |
+
+**Carrier types.**
+```cpp
+struct Failure {                       // what travels from the catch to the bot
+    ErrorReason reason = ErrorReason::Unclassified;
+    std::string message;               // the text the user and the logs see: unchanged from today
+    std::vector<MissingItem> missing;  // 3.1-3.4's metadata (empty for every other reason)
+};
+class JobFailure : public std::runtime_error {      // thrown where the reason is known
+public:
+    JobFailure(ErrorReason r, std::string message);
+    ErrorReason reason() const noexcept;
+};
+class RequestInvalid final : public JobFailure { ... };                 // reason RequestInvalid
+class ArenaOutOfMemory final : public c10::OutOfMemoryError {           // stays an OutOfMemoryError for torch
+    VmmSpace::Reason refused_by;                                        // capacity or byte-gate from the table at cuda_allocator.cpp:610-612
+};
+class LibraryFailure final : public JobFailure { Library library; int status; };   // cuBLAS / cuBLASLt / NVENC / cuDNN status
+Failure classify_failure(std::exception_ptr) noexcept;   // THE classifier
+Failure failure_of(const std::exception&) noexcept;      // the same, from a caught reference
+```
+`HostCapacityUnavailable`, `CancelledSignal`, `NonFiniteConditioning` and `TrainPicturesMissing` derive from
+`JobFailure` with their fixed reason; their existing `catch` sites (listed in section A) keep working because
+each catches the derived type first.
+
+**`classify_failure` order** (by type, most derived first; text appears ONLY in the foreign-text adapter):
+1. `JobFailure` → its reason (`LibraryFailure` → its status through `library_status_reason`).
+2. `ArenaOutOfMemory` → `ArenaRefusalCapacity` or `ArenaRefusalByteGate` by `refused_by`.
+3. `c10::OutOfMemoryError` → `DeviceOom`.
+4. `c10::AcceleratorError` → `cuda_error_reason(get_error_code())`: a `switch` over `cudaError_t`:
+   `cudaErrorMemoryAllocation` (2) → DeviceOom; `cudaErrorUnknown` (999) → CudaTransient (as
+   `events.hpp:121-129,325-334` measured); `cudaErrorIllegalAddress` (700), `LaunchTimeout` (702), `Assert`
+   (710), `HardwareStackError` (714), `IllegalInstruction` (715), `MisalignedAddress` (716),
+   `InvalidAddressSpace` (717), `InvalidPc` (718), `LaunchFailure` (719) → CudaStickyFault (today's
+   `is_sticky_gpu_fault` list); `DevicesUnavailable` (46), `NoDevice` (100), `InvalidDevice` (101),
+   `DeviceUninitialized` (201), `ECCUncorrectable` (214), `NvlinkUncorrectable` (220), `Contained` (226),
+   `SystemNotReady` (802) → HardwareFault (today's device-lost / ECC / no-device / driver words);
+   `ContextIsDestroyed` (709) → CudaJobFault (`events.hpp:137-140`: it also means "not yet initialised"); every
+   other enumerator → CudaJobFault. Numbers read from the local CUDA 13.1 `driver_types.h`; the switch lists
+   every enumerator by name, so `-Wswitch` checks it against whichever CUDA the build uses.
+5. `at::cuda::CuDNNError` and a plain `c10::Error` → `foreign_library_reason(what)`: the ONE place library text
+   is read. It looks only for the library's own status tokens: `CUBLAS_STATUS_ALLOC_FAILED`,
+   `CUDNN_STATUS_ALLOC_FAILED` → DeviceOom; `CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER` → LibraryDriverExec;
+   `CUBLAS_STATUS_INTERNAL_ERROR`, `CUDNN_STATUS_INTERNAL_ERROR`, `*_EXECUTION_FAILED` → LibraryInternal;
+   "CUDA driver error: <n>" → `cuda_error_reason` of the driver code mapped through `cuGetErrorName`'s enum;
+   no token → Invariant (a TORCH_CHECK). This replaces `cuda_failure_text`, `is_oom`'s library half and
+   `GpuRecovery::execution_error`.
+6. `std::bad_alloc` → HostFull.
+7. `std::logic_error` (with `invalid_argument`, `out_of_range`, `domain_error`, `length_error`) → Invariant.
+8. anything else → Unclassified, and one WARN per distinct throw site (`spdlog` with the first line of the text,
+   rate-limited by a `std::unordered_set` of text heads, cap 256) so the remaining sites are found and given a
+   reason.
+
+**Where a reason is attached instead of a text** (each replaces a text rule; the message text stays):
+| Site | Becomes |
+|---|---|
+| `dispatcher.cpp:1100,1143,1621,1676` "unknown checkpoint/lora" | `JobFailure(ModelUnknown, same text)` (3.1-3.4 then turns the not-ready ones into ModelAbsent with `missing`) |
+| `dispatcher.cpp:1619,1645,1674` and `scheduler_driver.cpp:1039,1043` "accept: ..." | `AcceptRefused` (`on_job_failed` takes a `Failure`) |
+| `dispatcher.cpp:1397,1404,1412,1812,1813` "missing a required component", "no VAE/text encoder in registry" | `ModelUnusable` / `ModelAbsent` (3.1-3.4 decides which: an internal part not ready is absent) |
+| `lora.cpp:1834,2221` "non-finite weights" | `BakeNonFinite` |
+| `video_encoder.cpp` nv_check refusal (`:307` comment) | `VideoEncoderRefused`; NVENC status codes as `LibraryFailure{Nvenc, status}` |
+| `stage_decomposers.cpp:61-73` require_encodable | `VideoTooLargeForEncoder` |
+| `scheduler.cpp` place: "fits any card's arena on this burrow" / "won't fit on cuda:N (resolution too large" / "denies op" | `WontFitForever` / `TooLargeHere` / `OpDenied` |
+| `torch.cpp:204` | `Torched` (text unchanged) |
+| `work_queue.cpp` reap texts | `ScheduleStall` / `RunStall` |
+| `sdxl_component_owner.cpp:282-658` | `Displaced` |
+| `cuda_allocator.cpp:470,483,613,664,788,813` | Appendix A |
+| `block_prefetcher.cpp` / `cuda_arena.cpp` ring | `StreamRingUnfunded` |
+| `gpu_runner.cpp:1133,1162,1722-1731` (rewritten capacity texts) | `HostFull` / `HostFull` / `CardContextDead`, `CardFull`; the texts keep today's wording |
+| `scheduler_driver.cpp:153` | `SchedulerDown` |
+| `scheduler_driver.cpp:384` "decompose failed: " + inner | the inner exception's `Failure`, message prefixed as today |
+| `image_ops.cpp:34,64`, `ltx_pipeline.cpp:552`, `esrgan_common.cpp:75`, `prompt_embeddings.cpp:128` | `OutputNonFinite` |
+| `host_block_source.cpp:227,323,390` "host block source cancelled" | These unwind a preparation whose owner tore it down, and today read as the user's cancel. `HostBlockSource::cancel` gains the reason it was cancelled for (`cancel(ErrorReason why)`, stored beside the existing `cancelled_` flag); the three throws become `JobFailure(why, same text)`, and `CancelledSignal` when `why == Cancelled` (the job was withdrawn). |
+| `embed_local.cpp:44` | `CancelledSignal` |
+| `train_stages.cpp:1206` | reads `failure_of(error).reason == PlanOverdraft` |
+| Every `throw` in request parsing (`http_server.cpp` `parse_generate_query`, `validate_*`, `BadParamError`) | caught at intake as today (`err("bad_params", ...)`); no change needed: the boundary types them. |
+| Every other `throw std::runtime_error` in execution code whose text today matches one of the generic rules ("invalid", "must be", "required", "doesn't match", "multiple of", "out of range", "not found", "no VAE") | step E3's script lists them; each becomes `RequestInvalid` when its condition reads a request field (`GenerateParams`, `JobParams`, `TrainParams` members), `ModelUnusable` when it reads a file's tensors or header, and `std::logic_error` otherwise. |
+
+**The path from the catch to the wire.**
+- `WorkQueue::on_stage_failed(const StageId&, Failure)` and `on_job_failed(const Job&, Failure)` replace the
+  string forms (`work_queue.hpp:172,192`); all 30 callers pass a `Failure` (`failure_of(e)` at a catch, or a
+  literal `Failure{reason, text}`). `fail_execution_members(stage, Failure)` likewise.
+- `Job` keeps the `Failure` (`Job::set_failure`, replacing `set_error`; `error_message()` reads
+  `failure.message`; `TerminalSnapshot` gains `ErrorReason reason`).
+- `JobFailed{job_id, Failure failure, attempt_id}` (the `error`/`error_class` members go; `wire_class(reason)`
+  is computed where a frame is written).
+- `ws_push_result_ready` (`http_server.cpp:2151-2156`) reads the snapshot's reason: no second classification.
+- `TerminalRecord` keeps `ErrorReason` (not two strings); the outbox entry writes both words.
+- `http_server.cpp:8936-8939` (`release_training_files`) asks `wire_class(reason)` as today.
+- The REST answers write `error_class` from the same table: `bad_params` → `param_invalid` with
+  `error_reason: request_invalid`, `wont_fit` → `capacity` with `too_large_here`, `op_denied` → `capacity` with
+  `op_denied` (`http_server.cpp:6911,6930,6963,7046,7185,7206`), and the test tools that read the old words
+  (`tools/testset/run_lifecycle.py`, `run_testset.py`, `run_recovery.py`, `warm_h2d.py`,
+  `tools/train/gen_images.py`, `tools/llm/text_embed_check.py`, `scripts/audit/tests/test_8_3_error_class.sh`)
+  are updated in the same commit. Only the test tools use REST jobs; the bot does not.
+
+**Wire, additive.** `job_event{new_state:"failed"}` (`http_server.cpp:8904-8916`), `result_ready{ok:false}`
+(`:2151-2156`) and the outbox terminal (`:406`) gain `"error_reason": "<word>"` beside the unchanged `error`
+and `error_class`. The welcome's `features` gains `"error_reason_v1"`, and the welcome gains
+`"vocabularies": {"error_classes": [...], "error_reasons": [...], "refusal_codes": [...], "job_states":
+[...], "hint_states": [...], "gpu_health": [...], "stage_kinds": [...]}`; `error_classes` stays as it is for
+older bots.
+
+**The runner** (`gpu_runner.cpp:1041-1800`) reads one `Failure` per attempt (`cls` replaces `cls_oom`,
+`cls_byte_gate`, `cls_msg`, `cls_dead`):
+- `runner_action(cls.reason)`: `FailNow` fails at once with NO hard teardown, NO in-place retry and NO torch
+  (today an invariant or a request error first evicted every unpinned tenant of the card and re-ran the stage:
+  pure reload cost, since the same input fails again); `EvictAndRetry` runs today's ladder; `Bounce` fails
+  members with the reason (no ladder); `Cancel` is the `CancelledSignal` path.
+- The torch gate: `reason == ArenaRefusalCapacity || reason == DeviceOom` (byte-gate never torches, the
+  owner rule recorded at `gpu_runner.cpp:1056-1068`).
+- The dead-card override (`:1211-1243`, `:1600-1610`): a card already Offline turns a `DeviceOom`,
+  `ArenaRefusal*`, or any `Cuda*`/`Library*` reason into `CardContextDead`.
+- The end of the ladder: an OOM-origin failure that exhausts its requeues is `CardFull` (today's
+  "capacity: card could not seat this stage now" text, reason attached).
+- `card_effect(reason)` drives `record_error`, `record_execution_failure(const Failure&)` (`gpu.cpp:3308`, its
+  `GpuRecovery::execution_error` text test replaced by `card_effect == CountExecutionFailure`), and the offline
+  gate (`:1772-1797`: `OfflineSticky` → poison + local offline + supervised restart; `OfflineHardware` →
+  announce + probe; `Quarantine` → the restart-required gate).
+- DESIGN 1.2's `withdrawn_failure(const Stage*, const Failure&)`: `CardFault` when `card_effect(reason)` is
+  `OfflineSticky`, `OfflineHardware` or `Quarantine`, or the reason is `CudaJobFault`/`LibraryInternal`;
+  `Cancel` otherwise. `run_and_finish` (`:1041-1054`) uses it instead of its text tests; its `catch (const
+  c10::Error&) { throw; }` goes (a plain c10::Error is an invariant, and on a withdrawn job it is its cancel).
+- `scheduler_driver.cpp` `run_prep_on_cpu` (DESIGN 1.2 item 8) uses the same function.
+
+**The arena's OOM.** `throw_oom` (`cuda_allocator.cpp:589-620`) throws `ArenaOutOfMemory{reason}`; the
+`[fb-class=...]` tag is removed from the text and the log line at `gpu_runner.cpp:1460-1475` prints
+`refused_by` instead. Torch callers that `catch (c10::OutOfMemoryError&)` still catch it (it is derived), and
+exceptions keep their dynamic type through ATen's rethrows (`throw;` and `std::exception_ptr`); test T3 proves it.
+
+##### 2. Refusal codes (claim_error, submit_error, error frames)
+
+`enum class RefusalCode { BadParams, MissingPayload, MissingPictures, ModelNotReady, NoInitLora, UnknownKind,
+WontFit, WontFitForever, ColdModel, Superseded, HostFull, UnexpectedBinary, PayloadSizeMismatch, BadJson,
+BadFrame, SubmitInflight, UnknownCommand }` with `to_wire` / `refusal_code_from_wire` in `wire_words.hpp`
+(words unchanged). `err()` in `ws_handle_submit`/`ws_handle_claim` takes a `RefusalCode`; `code.rfind(
+"wont_fit", 0)` (`http_server.cpp:2622`) becomes `code == WontFit || code == WontFitForever`.
+
+Bot: `FoxBurrowWords.ParseRefusal(string?) → RefusalCode?`; `OnClaimResult` maps with an exhaustive switch
+expression over `RefusalCode` (CS8509 enforced, owner decision 1), and an unknown word goes through
+`NoteUnknown` to `AffinityStale` as today. `NoInitLora` → `ClaimOutcomeKind.AffinityStale` (the outcome it
+gets today by falling through as an unknown word, so the retry loop is unchanged), and the claim path calls
+`FoxLoraTraining.RestoreForWaitingJob(job)` (`FoxLoraTraining.Spread.cs:836`, today called only for an
+unplaceable job, `FoxQueue.Dispatch.cs:1468`) so the LoRA the run continues from is sent to the burrows again
+before the next offer. The "vocabulary drift" warning it raises today goes, because the word is known. `ClaimReply.RawCode` (string) becomes `RefusalCode? Code`; its readers switch on the enum.
+
+##### 3. Job kinds
+
+Engine, `wire_words.hpp`: `enum class ClaimKind { Generate, Img2Img, Upscale, BgRemove, Embed, Train, Tag }`
+(the bot's `ClaimKind` plus `Tag`, which only `submit_tag` uses; the bot adds `Tag` too so the two stay member
+for member) with `to_wire`/`claim_kind_from_wire`, `constexpr JobKind job_kind_of(ClaimKind)` (Img2Img →
+Generate), `constexpr std::optional<std::string_view> gate_op_of(ClaimKind)` (replaces `kKindOp`).
+- The frame dispatcher parses `kind` once (`http_server.cpp:5833-5834`, `:5898`: `submit_<kind>` read through
+  `claim_kind_from_wire(type.substr(7))`); an unknown word answers `unknown_kind` as today. `kind_str`
+  disappears from every signature (`ws_handle_submit`, `ws_handle_claim`, the pending-binary record at `:798`).
+- **One builder**: `JobBuild build_job(ClaimKind, const QueryMap&, EncodedImageBytes, const BuildContext&)`
+  returning `std::variant<std::shared_ptr<Job>, Refusal>` (`Refusal{RefusalCode, std::string message}`).
+  `BuildContext{Dispatcher&, JobId id, IntakePath path, Epoch attempt}`; `IntakePath { Submit, Claim, Rest }`
+  selects the only parts that differ today: the claim's cold-model/host-cache gate (`:2884-2955`, claim only),
+  the training kind (claim only; a submit or REST `train` is `unknown_kind` as today), and the job id stem.
+  The tag availability refusal, payload checks, `validate_*`, `unread_params_refusal` and the `gpu` pin are
+  written once. The REST path (`:7035-7160`) calls it with `Rest`.
+- `train_picture` (`:5798`) gets its own frame handler; it never was a job kind.
+- `/jobs?kind=` (`:7283-7290`) uses `job_kind_from_wire` (new, beside `to_string(JobKind)` → renamed
+  `to_wire`); `/jobs?state=` uses `job_state_from_wire`.
+- `TrafficKind`: `job_kind_str` (`traffic_stats.cpp:12-20`) deleted; `to_wire(TrafficKind)` reads
+  `kTrafficKindWords`.
+
+**Policy class** (replaces the family string of `Gpu`):
+```cpp
+struct WorkClass { JobKind kind; ModelFamily family; };   // family Unknown for tag/upscale/bgremove/embed/train
+WorkClass work_class_of(const Job&, const Stage&);         // was stage_policy_family
+```
+`Gpu::try_claim_stage(const Stage&, WorkClass, ...)`, `family_active_jobs(WorkClass)`, `resident_bytes_for`,
+`warm_model_bytes`, `policy_pinned_bytes` take it; `family == "train"` becomes `wc.kind == JobKind::Train`,
+`family == "embed"` `wc.kind == JobKind::Embed`, `family_from_string(family)` goes.
+
+**Parallel limits** (`max_parallel`): the INI words are parsed once in `parse_max_parallel` (`config.cpp:~690-
+730`) into `enum class ParallelKey { Family(ModelFamily), Video, ImageFamilies, Tag, ... }` represented as
+`struct ParallelKey { ParallelGroup group; ModelFamily family; }`; `std::map<ParallelKey,int>` replaces
+`std::map<std::string,int>` (`config.hpp:303,1332`); `gpu.cpp:1278,2583,2608,2874` and `dispatcher.cpp:369,
+2430` look keys up by value; `to_wire(ParallelKey)` writes the INI word back for `/api/v1/config`. The INI is
+unchanged.
+
+##### 4. Op tags → `StageOp`
+
+```cpp
+enum class StageStep : std::uint8_t {   // one per distinct suffix in use (step S1 lists them from the constructors)
+    TextEncode, InitLatent, DenoiseBase, DenoiseHires, DitSample, DitSampleHires, VaeDecode, VaeDecodeFinal,
+    VaeEncode, VaeEncodeHires, HiresLatent, HiresEncode, EnhanceSource, EnhanceEncode, InpaintEncode, RefEncode,
+    ImageEncode, Connect, EncodeVideo, AudioDecode, Esrgan, Finalize, Bake, GpuBake, Load,
+    TrainCacheText, TrainCacheContext, TrainCacheLatents, TrainEncodeLatents, TrainSegment, TrainPreview,
+    TrainPreviewDecode, TrainValidate, TrainExport, TrainSnapshot,
+    Upscale, Tag, BgRemove, Embed,
+};
+enum class StageModifier : std::uint8_t { None, Load, Xfer };
+struct StageOp { ModelFamily family; StageStep step; StageModifier modifier = StageModifier::None; bool training = false; };
+struct StageStepRow {
+    StageStep step; std::string_view suffix; StageKind kind; StageRole role; GateOp gate;
+    bool sampling; ProgressBand band;   // band: the 0-100 span http_server.cpp:8367-8397 gives today
+};
+inline constexpr std::array<StageStepRow, kStageStepCount> kStageSteps{{ ... }};
+std::string op_tag(const StageOp&);   // "<family>_<suffix>[_load|_xfer]", "train_<family>_<suffix>", or the bare suffix
+std::optional<StageOp> stage_op_from_tag(std::string_view);   // for the INI's deny_stages / prefer_stages only
+```
+- `Stage(JobId, StageOp, SchedulingClass, ModelRef)` replaces the `OpTag` constructor; `op_tag()` returns the
+  string made once at construction (logs, `deny_stages`, the wire's `op_tag` fields keep the same words).
+- `Stage::op()` returns the `StageOp`; `role()` reads the row (deleting `classify_stage`,
+  `stage_role.hpp:11-27`, and its `component_group`, which returns its argument and has no caller that needs
+  it: grep in step S1); `stage_kind_from_op_tag` and `op_tag_is_sampling` (`stage.cpp:699-815`) read the row.
+- `GateOp` enum (`ClipLEncode, ClipGEncode, UnetSample, VaeEncode, VaeDecode, Esrgan, Bicubic, VideoEncode,
+  Tag, BgRemove, Embed, TrainStep, None`) replaces `known_op_tags()`'s strings and `canonical_gate_op`;
+  `op_groups()` becomes a table of `GateOp` sets; `allow_ops`/`deny_ops` are parsed into `std::set<GateOp>` at
+  config load (unknown word: today's startup error). `gpu_allows_op(const GpuConfig&, const StageOp&)`;
+  `training_capability_of(op)` is `op.training ? Capability::train_of(op.family) : none`; the family fence
+  reads `op.family`; `kAux` matches `op.step`. `deny_stages`/`prefer_stages` keep raw tags (operator words)
+  and compare `op_tag()` as today.
+- The 108 comparisons become reads of `op.step`/`op.family`/`op.modifier` (e.g. `scheduler_driver.cpp:1192`
+  `op.step == StageStep::TrainSegment`; `stage_decomposers.cpp:219` `op.family == LTX && op.step ==
+  ImageEncode`; `anima_pipeline.cpp:1828-1830` read `op.step`).
+- Progress bands (`http_server.cpp:8367-8397,8578`) read `row.band` (base and hires spans as today).
+- `main.cpp:2561-2562`, `dispatcher.cpp:2426-2427`: `gpu_allows_op(g, StageOp{family, EncodeVideo})`.
+- Bot: `enum StageKind` in `FoxBurrowWords.cs` (members = engine's, words = the DB enum's), parsed once in
+  `OnStageTiming`; `FoxQueueStages._stage` keeps the word for the DB (the column is a MariaDB ENUM; its words
+  do not change); `FoxDispatchStats` asks `kind is StageKind.LoadCheckpoint or ... or StageKind.BakeLora`
+  through `StageKinds.IsLoad(kind)`, one function. An unknown word is stored as `UNKNOWN` as the engine does.
+
+##### 5. The other vocabularies
+
+| Concept | Engine | Bot |
+|---|---|---|
+| Job state | `to_wire(JobState)`/`job_state_from_wire`; every writer (`http_server.cpp:6285,7243,frame_for`, outbox `state`) and the REST filter use them; `TerminalRecord::state` is a `JobState` | `enum JobEventState { Queued, Assigned, Running, Done, Failed, Cancelled }`, parsed once in `OnJobEvent` and the outbox handler; `newSt ==` comparisons become enum compares |
+| Hint / cold state | `enum class HintState { Warm, Loading, Queued, HostFull, Failed, UnknownModel, NotReady, Unsupported, BadArgs, Cancelled, Unknown }`; `HintAck::state` is a `HintState`; `http_server.cpp:2923` compares the enum; `cold_model`'s `state` written from it | `FoxBurrowWords.ParseHintState`; `FoxColdWait.NoteAck/NoteHintDeclined` take `HintState` |
+| GPU health | `enum class GpuHealth { Healthy, Quarantined }` (`dispatcher.cpp:764`, `http_server.cpp:3454,3462`) | parsed in the status handler (`FoxBurrowWorker.cs:3436,3554`) |
+| Features | `enum class BurrowFeature` with `kFeatureWords`; the welcome writes the table | `BurrowFeature` flags parsed once at welcome into `ImmutableHashSet<BurrowFeature>`; `Features.Contains("x")` → `Has(BurrowFeature.X)`; an unknown word is kept in a log line only |
+| Frame types | `enum class FrameType` with words; the receive chain dispatches on the parsed value; `submit_<kind>` parsed into (Submit, ClaimKind) | `enum FrameType`; the receive switch is over the enum; `OnClaimResult` gets the enum (no `type == "claim_ok"`) |
+| `error` frame | `of` written from `FrameType` | `of` parsed to `FrameType`; the `msg.Contains("'cache_map'")` fallback deleted (every engine since cache_map's introduction sends `of`; verified in step B0 against each burrow's welcome features) |
+| Sampler / scheduler | `GenerateParams::sampler`/`scheduler` become `Sampler`/`SigmaScheduler` (and the video families' `VideoSampler`/`VideoScheduler` enums: euler, ancestral variants; beta schedules), parsed once in `parse_generate_query` (`http_server.cpp:4751-4760` already validates); `anima_pipeline.cpp:1369` `value_or` (a silent fallback) goes; `minimax_h3_pipeline.cpp:835,1017,1307,1322` and `ltx_pipeline.cpp:322` read the enum | unchanged (the bot sends the user's words; the engine parses them at intake, which is where user input is converted) |
+| Plan discard reasons | `enum class DiscardReason` set where the reason is made; `plan_cache.cpp:796,1227-1232` read it; the text stays in the log | — |
+| Queue status (DB) | — | `Enum.Parse<QueueStatus>` once at read (`FoxQueue.cs:3041`) |
+
+##### 6. The bot's failure handling
+
+- `FoxBurrowWords.cs` gains `ErrorClass` (moved from `ErrorClass.cs`, which is deleted; `ShouldRetry` becomes
+  an exhaustive switch expression without `_`) and `ErrorReason` (members and order = the engine's), with
+  `ToWire`/`ParseErrorClass`/`ParseErrorReason` as switch expressions.
+- `sealed class BurrowJobFailure : Exception { ErrorClass Class; ErrorReason? Reason; IReadOnlyList<MissingItem>
+  Missing; }` is built in `OnJobEvent`, `OnResultReady` (ok:false) and the outbox handler
+  (`FoxBurrowWorker.cs:4768-4772`) and passed to `SetError` instead of `new Exception(text)` + `daemonClass`.
+  `SetError(Exception ex, ...)`'s `daemonClass` parameter goes; it reads `ex as BurrowJobFailure`.
+- `SetError` decides from the reason when present, with ONE exhaustive switch expression
+  `ErrorReason → BotOutcome { Displaced, Capacity, NeverHere, Fatal, FatalLoraHint, Retry, BurrowDown, Cancelled }`
+  (`Displaced` for `Displaced`; `Capacity` for every `capacity`/`oom_hard` reason; `NeverHere` for
+  `wont_fit_forever`, `video_too_large_for_encoder`; `FatalLoraHint` for `bake_non_finite`,
+  `conditioning_non_finite`; `Fatal` for the other `param_invalid`/`model_not_found` reasons; `BurrowDown` for
+  `hardware_fault`; `Retry` for `unclassified`, `invariant`, `run_stall`, `library_internal`,
+  `output_non_finite`, `scheduler_down`; `Cancelled` for `cancelled`). `model_absent` with `missing` follows
+  3.1-3.4 (NoteAbsent + uncounted re-queue). The existing branches for each outcome are kept as they are; only
+  their selection changes.
+- Without a reason (a burrow without `error_reason_v1`): `ErrorClass` as today, plus the two text rules that
+  still match a live engine text (`IsDisplacementError`, the "non-finite weights" hint), both moved into one
+  method `LegacyReasonFromText(string)` returning `ErrorReason?`, called only when the burrow lacks the
+  feature. Deleted at step B5.
+- Deleted at once (dead or foreign-by-type): the `cold_infeasible` override (`FoxBurrowWorker.cs:5269-5271`),
+  "NaN decode output", the Python-era strings, "ould not convert string to float". The bot's own transport
+  failures are recognised by type (`HttpRequestException`, `SocketException`, `IOException` from the stream
+  copy) in the one `catch` that makes them, which already knows what failed; the two Telegram codes stay as
+  `RpcException` filters (`catch (RpcException rex) when (rex.Message is "CHANNEL_PRIVATE" or
+  "CHAT_SEND_PHOTOS_FORBIDDEN")`) in a single `FoxTelegramErrors.IsUndeliverable(RpcException)` beside
+  `FoxSendQueue.IsSlowModeWait` (`FoxSendQueue.cs:52`), the existing home of such tests.
+- **The bot's own errors**: `sealed class FoxUserError : Exception { string Key; object? Args; }` with the
+  English text as `Message` (stored in `error_str` as today). `FoxQueue.Dispatch.cs:1446-1506`,
+  `FoxQueue.cs:4452`, `FoxQueue.Assist.cs` throw/pass it; `SetError` shows `strings.Get(Key, Args)`; the 13
+  regexes and `LocalizeKnownError` are deleted. No string is added or changed in any resx.
+
+##### 7. Exhaustiveness
+
+- Engine: no `default:` in any switch over a project enum (`events.hpp:79` is the first to go); `-Wswitch` is
+  already an error through `-Wall -Werror`. Every table has a `consteval` check that each enumerator appears
+  exactly once (as `kTrafficKindWords`' `static_assert` does, `traffic_stats.hpp:66`), so an enumerator added
+  without a row fails the build. Parsers return `std::optional` (never a default value).
+- Bot: every `switch` over a shared enum is a switch expression with no `_` arm; CS8509 is an error; CS8524 off
+  (owner decision 1). Parsers return `T?`; the caller handles null through `NoteUnknown` and a stated safe
+  default per concept.
+- Parity: the welcome's `vocabularies` object; the bot's one `CheckVocabularies(JsonElement)` (generalised from
+  `FoxBurrowWorker.cs:3662-3680`) warns once per burrow per concept naming the words on either side.
+
+##### 8. Rollout compatibility (engines and bots of two versions)
+
+| Engine | Bot | Result |
+|---|---|---|
+| new | old | Every frame and word the old bot reads is unchanged: `error`, `error_class` (computed by the table, equal to today's class for every reason but `invariant`/`model_unusable`/`host_full`, whose changes are in the "Today" column and are corrections), `code`, `state`, `kind`, `features`. Added fields (`error_reason`, `vocabularies`) are ignored (`TryGetProperty`). The REST words change only for the test tools, updated with the engine. |
+| old | new | No `error_reason_v1` feature: the bot uses `error_class` and `LegacyReasonFromText`, i.e. today's behaviour. |
+| new | new | Full design. |
+
+Order: engine on glucose; bot on the test bot; then the fleet and the prod bot on the owner's order; step B5
+(delete the legacy text path) only after every burrow's welcome shows `error_reason_v1` (the bot logs the
+burrows that lack it at each welcome, so the condition is read, not assumed).
+
+#### Step-by-step implementation plan
+
+Each step builds (engine: the normal build on glucose when the batch is complete, per the owner's build rules;
+bot: `dotnet build` with warnings as errors) and leaves both programs compatible. Commit and push each step as
+written. Item 9.2 is low on the list: it starts after Tiers 1-8 and after DESIGN 1.2 (1.3) and 3.1-3.4 are
+built, because it rewrites the same functions.
+
+**Engine**
+- E0. Re-read every file:line here (they move). Run the scratch extractor again (Appendix A method) and
+  regenerate the table if sites moved.
+- E1. `failure.hpp/.cpp`: `ErrorReason`, the table, `Failure`, `JobFailure`, `RequestInvalid`,
+  `ArenaOutOfMemory`, `LibraryFailure`, `classify_failure`, `cuda_error_reason` (switch written from the CUDA
+  13.3 `driver_types.h`), `foreign_library_reason`. `ErrorClass` moves to `wire_words.hpp` (no `default`).
+- E2. `Failure` through `WorkQueue` (`on_stage_failed`, `on_job_failed`, 30 callers), `Job`, `JobFailed`,
+  `TerminalSnapshot`, `TerminalRecord`, the frames (`error_reason`, `vocabularies`, feature), REST words and
+  the test tools.
+- E3. Typed throws: the "reason attached" table, Appendix A's 26 converted sites, `HostCapacityUnavailable`/
+  `CancelledSignal`/`NonFiniteConditioning`/`TrainPicturesMissing` on `JobFailure`. The script (`grep` of every
+  `throw` in execution code whose text matches one of `classify_error`'s generic words) produces the list for
+  the RequestInvalid / ModelUnusable / logic_error decision, each read and converted.
+- E4. The runner, `Gpu::record_execution_failure`, the offline gate, `withdrawn_failure`, `run_prep_on_cpu`;
+  delete `classify_error`, `is_sticky_gpu_fault`, `cuda_failure_text`, `dead_card_text`, `is_oom`,
+  `is_byte_gate`, `GpuRecovery::execution_error`, the `[fb-class=]` tag, the texts' "rewritten to be matched"
+  comments.
+- E5. `RefusalCode`, `ClaimKind`, `build_job`, the frame parser, `train_picture` handler, REST filters,
+  `TrafficKind` words.
+- E6. `WorkClass`, `ParallelKey`, `HintState`, `GpuHealth`, `BurrowFeature`, `FrameType`, `JobState` words.
+- E7. `StageOp`, `StageStep` table, `GateOp`, the 108 comparisons, progress bands; delete `classify_stage`,
+  `canonical_gate_op`, `known_op_tags`, `stage_kind_from_op_tag`'s substring code.
+- E8. `Sampler`/`SigmaScheduler`/video enums in `GenerateParams`; `DiscardReason`.
+- E9. Code audit (the owner's rule: audit at stopping points), fixes, then the one build.
+
+**Bot**
+- B0. Read each burrow's welcome (test DB / logs, read-only) to confirm every live engine sends `of` on
+  `unknown_command` and has 1718f9d (both facts the deletions rest on).
+- B1. `FoxBurrowWords.cs`: `ErrorClass`, `ErrorReason`, `RefusalCode`, `JobEventState`, `HintState`,
+  `GpuHealth`, `BurrowFeature`, `FrameType`, `StageKind`, `ClaimKind.Tag`; `NoteUnknown`; `CheckVocabularies`;
+  delete `ErrorClass.cs`; `.editorconfig` per owner decision 1.
+- B2. `BurrowJobFailure`, `SetError`'s reason switch, `LegacyReasonFromText`, `FoxUserError`; delete
+  `_knownErrors`, the dead text rules, the `cold_infeasible` override.
+- B3. `OnClaimResult` on `RefusalCode`; `ClaimReply.Code`; `NoInitLora`.
+- B4. The parsed frame type, states, features, health, stage kinds.
+- B5. (after the fleet rollout, on the owner's order) delete `LegacyReasonFromText` and every
+  "burrow lacks error_reason_v1" branch.
+
+#### Tests
+
+Engine tests run on glucose with its daemon on the new build; bot tests on the test bot through Arden.
+
+- **T1, the table** (`tests/failure_check.cpp`, under a second): each `ErrorReason` has one row; `to_wire` and
+  `error_reason_from_wire` round-trip every reason; an unknown word gives `nullopt`; `wire_class` of each reason
+  equals the "Today" column.
+- **T2, the classifier** (same tool): one case per branch of `classify_failure`: a `JobFailure` of each reason;
+  `ArenaOutOfMemory` with `budget` → capacity and with `map_failed`/`none` → byte-gate; a
+  `c10::OutOfMemoryError`; `c10::AcceleratorError` with codes 2, 700, 710, 999, 46, 9 (invalid configuration);
+  a `c10::Error` with "CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling `cublasCreate(handle)`", with
+  "CUBLAS_STATUS_INTERNAL_ERROR", with "CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER"; a plain `TORCH_CHECK(false,
+  "x")` → invariant; `std::bad_alloc` → host_full; `std::invalid_argument` → invariant; `std::runtime_error`
+  → unclassified; a `JobFailure` whose message is "cancel_style.safetensors: unknown lora" → model_unknown (the
+  text no longer matters).
+- **T3, the type survives torch.** A case in `tests/failure_check.cpp` run on glucose: with a small private
+  arena budget (the existing arena test harness under `tests/` builds one), allocate a tensor larger than the
+  budget through an ATen op (`at::empty` then `at::add` into it) and again inside `at::parallel_for`; catch at
+  the top. Pass: the dynamic type is `ArenaOutOfMemory` and `refused_by` is `budget`; and
+  `classify_failure(std::current_exception())` gives `arena_refusal_capacity`. Fail on either path: the
+  thread-local slot of the Risks section is then the path's carrier, and the case is repeated to prove it.
+- **T4, a non-OOM failure takes no ladder.** Fault injection on a prod-serving burrow is forbidden (owner rule),
+  so this is proven in two parts: (a) a unit case in `tests/failure_check.cpp` calls the runner's decision
+  function (`runner_action`) for every reason and checks that only `device_oom` and `arena_refusal_*` give
+  `EvictAndRetry`; (b) on glucose, after the final testset run, grep the log: every `OOM on stage ...
+  hard-evicted` line is preceded, for the same stage, by a failure whose reason word is `device_oom` or
+  `arena_refusal_*` (the runner logs the reason word with each failure).
+- **T5, wire on glucose.** A job naming an unknown LoRA through Arden on the test bot: the job event carries
+  `error_class: model_not_found`, `error_reason: model_unknown`, unchanged `error` text; the test bot fails it
+  FATAL as today. The welcome shows `error_reason_v1` and `vocabularies`.
+- **T6, old bot, new engine.** Before B1, the test bot (old build) against the new glucose: the same job and a
+  cancelled job behave exactly as before (log lines compared with the same test on the old engine).
+- **T7, new bot, old engine.** The new test bot against sucrose's welcome replayed from its log into the bot's
+  parser (a unit test of `CheckVocabularies` and `LegacyReasonFromText` on recorded frames; no connection to
+  prod): no reason present → `ErrorClass` path; displacement text → `Displaced`.
+- **T8, refusal codes.** Unit test of `OnClaimResult` over every `RefusalCode` word plus one unknown word
+  (outcome `AffinityStale`, one warning in 60 s).
+- **T9, job kinds.** Through the testset driver on glucose: one job of each kind by WS submit, WS claim and REST;
+  each is accepted and finishes; a bad kind answers `unknown_kind` on all three paths.
+- **T10, op tags.** At boot, a self-check (debug log) prints `op_tag(op)` for every row and family that has a
+  pipeline, and asserts `stage_op_from_tag(op_tag(op)) == op`; the testset's stage_timing rows carry the same
+  `stage` words as the previous build (compare one run's `queue_stages` rows on the test DB, read-only), and no
+  `UNKNOWN` appears.
+- **T11, gate ops.** On glucose, a card with `deny_ops = vae_decode` in a scratch INI loaded by the config unit
+  tool (no daemon restart): `gpu_allows_op` refuses every VAE-decode step of every family and allows the rest;
+  the same table as `canonical_gate_op` gave before (printed by the old build's tool for comparison).
+- **T12, user errors localized.** On the test bot with Arden's language set to German: a job no burrow can run
+  shows the German `Queue.Err.NoWorkerForUpscale` exactly as before the change.
+- At the end of the tier: one testset run on glucose.
+
+#### Risks
+
+- **A reason's class differs from today's class** and changes what the bot does. Prevented: T1 checks every row
+  against the "Today" column; the three intended changes are listed (`invariant` now always retryable,
+  `model_unusable` now always model_not_found, `host_full` now capacity).
+- **A throw site left without a reason** falls to `unclassified` (retryable, as today's fall-through) — never to
+  a worse class — and logs one WARN with its text head, so the remaining ones are found on glucose and given a
+  reason.
+- **Torch wraps an exception and loses its type** (a library that catches and throws a new `c10::Error`).
+  Detected by T3; if a path does it, that path's OOM is still `c10::OutOfMemoryError` (class device_oom, which
+  takes the same ladder), so the worst case is that a byte-gate refusal on that path may torch. To close that
+  case too, the arena also records `refused_by` in a thread-local slot at the throw (cleared at each stage
+  start by the runner); `classify_failure` reads it when the caught type is only `c10::OutOfMemoryError`.
+- **The cuda error switch misses a device-lost code** and calls it a job fault. Prevented: the switch is
+  written from `driver_types.h` with every enumerator listed (no `default`: `cudaError_t` is a C enum, so
+  `-Wswitch` checks it too).
+- **Op tag words change by accident** and the bot's DB enum or an INI `deny_stages` stops matching. Prevented:
+  T10 (round-trip and DB words compared), and `op_tag()` is built from the same suffixes the literals had.
+- **Removing the runner's ladder for non-OOM failures** hides a real OOM that arrived as plain text. Prevented:
+  every OOM path is typed (arena, `c10::OutOfMemoryError`, `AcceleratorError` code 2, cuBLAS/cuDNN ALLOC tokens,
+  NVENC headroom as `LibraryFailure{Nvenc, NV_ENC_ERR_OUT_OF_MEMORY}` → DeviceOom).
+- **An old bot meets a new refusal or reason word.** Reasons are additive and ignored by old bots; no new
+  refusal code is sent (the enum lists today's words only).
+
+#### Owner decisions
+
+1. **C# exhaustiveness: turn CS8524 off so CS8509 catches a forgotten enum member.** The owner's rule is that
+   every warning is an error and nullability is never suppressed. CS8524 is not a nullability warning; it fires
+   on every enum switch expression that lists all named members (because `(E)42` is possible), and the only way
+   to satisfy it, a `_ =>` arm, also silences CS8509, so a member added later compiles silently. Recommendation:
+   `dotnet_diagnostic.CS8524.severity = none` in the bot's `.editorconfig` (one line, commented with this
+   reason), CS8509 stays an error. Evidence: Microsoft's warning reference and the Roslyn discussion cited in
+   Research. If refused: keep `_ => throw new UnreachableException()` arms and add a unit test that runs every
+   enum value through every mapping (exhaustiveness at test time instead of build time). The design is written
+   for the recommendation.
+2. **Order of work.** The owner ranked 9.2 low and long-term. Recommendation: build it after Tiers 1-8, in the
+   order E1-E9 / B1-B4, with B5 after the next fleet rollout; parts E2's REST words and B2's deletion of dead
+   text rules are small and may go with any earlier engine or bot batch if the owner prefers.
+
+#### Appendix A: every TORCH_CHECK, what it checks, and its class
+
+Method. Each call was extracted with its condition and message by a parser that matches parentheses outside
+string literals (scratch `tc/extract.py`), then classed by these rules, in order, with the overrides named:
+1. `TORCH_CHECK_WITH(OutOfMemoryError, ...)` → **ArenaOom** (becomes `ArenaOutOfMemory`).
+2. Message names a poisoned device → **CardDead** (`JobFailure(CardContextDead)`).
+3. Message "exceeds its committed resource plan" → **PlanOverdraft**.
+4. Condition tests a CUDA, cuBLAS(Lt) or NVENC status → **LibraryStatus**: `C10_CUDA_CHECK` for a
+   `cudaError_t` (typed `AcceleratorError`), `LibraryFailure{CuBlasLt, status}` for cuBLASLt.
+5. Condition is the stage's device claim, or the message says the device is unavailable → **CardUnavailable**.
+6. Read by hand, the condition is about a model FILE's content → **ModelUnusable**
+   (`bgremover_resource_plan.cpp:30`, `ltx_vae_resource_plan.cpp:23`, `ltx_text.cpp:268`,
+   `upscaler_cache.cpp:147`, `nvfp4.cpp:37`, `flux2_dit.cpp:375`); a stage's own output is non-finite →
+   **OutputNonFinite** (`video_encoder.cpp:2114`); the source card cannot fund a transfer → **CardFull**
+   (`tensor_transfer.cpp:65`).
+7. Everything else → **Invariant**: the tensors, plans, scopes and states one engine part hands another, the
+   meta kernels that mirror ATen's own checks (`meta_operator_plan.cpp`), kernel argument contracts in `.cu`
+   files, and boot configuration of the NVENC pool. These STAY `TORCH_CHECK`: a plain `c10::Error` is classed
+   `invariant` by its type, never a card fault. Read by hand for request-derived conditions: the only
+   candidates were `flux2_pipeline.cpp:71,74` (width/height multiple of 16), which intake guarantees by rounding
+   every size to 64 (`http_server.cpp:4095-4097`), so they are invariants too. No TORCH_CHECK checks a request
+   value.
+
+Totals: 377 sites; Invariant 351, LibraryStatus 7, ModelUnusable 6, CardUnavailable 5, CardDead 4,
+PlanOverdraft 1, ArenaOom 1, CardFull 1, OutputNonFinite 1.
+
+| Site | What it checks (its message) | Class |
+|---|---|---|
+| `src/anima_fused.cu:358` | "anima fused: modulate tensor must be [B, 1, D] in the activation dtype" | Invariant |
+| `src/anima_fused.cu:407` | "anima fused: expected a [B, L, D] activation" | Invariant |
+| `src/anima_fused.cu:409` | "anima fused: too many rows for one launch" | Invariant |
+| `src/anima_fused.cu:419` | "anima fused: the residual's update must match x" | Invariant |
+| `src/anima_fused.cu:444` | "anima fused: unsupported dtype " input.scalar_type() | Invariant |
+| `src/anima_fused.cu:493` | "residual_layer_norm_backward: the carried gradient must match x" | Invariant |
+| `src/anima_fused.cu:503` | "residual_layer_norm_backward: stats do not belong to this input" | Invariant |
+| `src/anima_fused.cu:523` | "residual_layer_norm_backward: unsupported dtype " input.scalar_type() | Invariant |
+| `src/anima_fused.cu:548` | "layer_norm_mod_backward_mod: stats do not belong to this input" | Invariant |
+| `src/anima_fused.cu:566` | "layer_norm_mod_backward_mod: unsupported dtype " input.scalar_type() | Invariant |
+| `src/anima_fused.cu:591` | "qk_norm_rope: unsupported input" | Invariant |
+| `src/anima_fused.cu:596` | "qk_norm_rope: too many rows for one launch" | Invariant |
+| `src/anima_fused.cu:598` | "qk_norm_rope: weight must be [Dh]" | Invariant |
+| `src/anima_fused.cu:602` | "qk_norm_rope: cos/sin must be [L, Dh]" | Invariant |
+| `src/anima_fused.cu:644` | "qk_norm_rope: unsupported dtype " in.x.scalar_type() | Invariant |
+| `src/anima_fused.cu:657` | "qk_norm_rope_backward: grad must be [B, H, L, Dh]" | Invariant |
+| `src/anima_fused.cu:694` | "qk_norm_rope_backward: unsupported dtype " in.x.scalar_type() | Invariant |
+| `src/anima_pipeline.cpp:1332` | "Anima inpaint denoise requires staged clean latent and keep mask" | Invariant |
+| `src/anima_pipeline.cpp:1334` | "Anima inpaint conditioning disagrees with the denoise input" | Invariant |
+| `src/bgremover_cache.cpp:100` | "bgremover '" label_ "': host master is absent -- produce_host_master() did not run before m... | Invariant |
+| `src/bgremover_resource_plan.cpp:30` | "BiRefNet prepared source does not match its module" | ModelUnusable |
+| `src/block_prefetcher.cpp:50` | "BlockPrefetcher: prepared host source is required" | Invariant |
+| `src/block_prefetcher.cpp:124` | "BlockPrefetcher: prepared host source is missing" | Invariant |
+| `src/block_prefetcher.cpp:132` | "prefetch: missing prepared tensor " *mapped | Invariant |
+| `src/block_prefetcher.cpp:133` | "prefetch: prepared tensor representation differs from module: " *mapped | Invariant |
+| `src/block_prefetcher.cpp:145` | "BlockPrefetcher: prepared host source is required" | Invariant |
+| `src/cuda_allocator.cpp:470` | "fb: device " dev " memory is poisoned (dying context) — job must reroute, device is going o... | CardDead |
+| `src/cuda_allocator.cpp:483` | "stage allocation exceeds its committed resource plan on device " dev " (requested " n " byt... | PlanOverdraft |
+| `src/cuda_allocator.cpp:613` | "CUDA out of memory. Tried to allocate " n >> 20 " MiB on device " dev " (fb arena: budget "... | ArenaOom |
+| `src/cuda_allocator.cpp:624` | "fb: allocate() with no fallback allocator" | Invariant |
+| `src/cuda_allocator.cpp:664` | "fb: device " dev " memory is poisoned (dying context) — job must reroute, device is going o... | CardDead |
+| `src/cuda_allocator.cpp:788` | "fb: device " dev " memory is poisoned (dying context) — job must reroute, device is going o... | CardDead |
+| `src/cuda_allocator.cpp:813` | "fb: device " dev " memory is poisoned (dying context) — job must reroute, device is going o... | CardDead |
+| `src/cuda_allocator.cpp:867` | "fb: stock allocator returned an already-live address" | Invariant |
+| `src/cuda_allocator.cpp:909` | "fb: raw_alloc_with_stream with no fallback" | Invariant |
+| `src/cuda_allocator.cpp:1077` | "fb: no live arena allocation contains " ptr | Invariant |
+| `src/cuda_allocator.cpp:1243` | "fb: invalid private pool routing scope" | Invariant |
+| `src/cuda_allocator.cpp:1251` | "fb: cannot acquire private pool reference" | Invariant |
+| `src/cuda_allocator.cpp:1253` | "fb: no allocator for private pool" | Invariant |
+| `src/cuda_allocator.cpp:1273` | "fb: invalid pool device" | Invariant |
+| `src/cuda_allocator.cpp:1274` | "fb: unmatched private pool routing end" | Invariant |
+| `src/cuda_allocator.cpp:1282` | "fb: invalid capture device" | Invariant |
+| `src/cuda_allocator.cpp:1286` | "fb: capture requires session admission" | Invariant |
+| `src/cuda_allocator.cpp:1289` | "fb: lost owned capture admission" | Invariant |
+| `src/cuda_allocator.cpp:1300` | "fb: capture counter underflow" | Invariant |
+| `src/cuda_allocator.cpp:1315` | "fb: private pool reference underflow" | Invariant |
+| `src/cuda_allocator.cpp:1337` | "fb: a private external allocator cannot own carved arena VA" | Invariant |
+| `src/cuda_allocator.cpp:1338` | "fb: cannot acquire private pool reference" | Invariant |
+| `src/cuda_allocator.cpp:1349` | "fb: unknown private pool" | Invariant |
+| `src/cuda_allocator.cpp:1359` | "fb: unknown private pool" | Invariant |
+| `src/cuda_allocator.cpp:1404` | "fb: missing native allocator for pool resource" | Invariant |
+| `src/cuda_allocator.cpp:1422` | "fb: native allocation resource ownership requires its DataPtr" | Invariant |
+| `src/cuda_allocator.cpp:1611` | "fb: VRAM is not shared across processes" | Invariant |
+| `src/cuda_allocator.cpp:1615` | "fb: VRAM is not shared across processes" | Invariant |
+| `src/cuda_allocator.cpp:1704` | "fb: allocateWithAddress is not supported on a VMM-carved device" | Invariant |
+| `src/cuda_allocator.cpp:1708` | "fb: allocateWithAddress with no fallback" | Invariant |
+| `src/embedder_cache.cpp:87` | "embedder '" label_ "': host master is absent" | Invariant |
+| `src/flux2_dit.cpp:45` | "rope_axis: dim must be even" | Invariant |
+| `src/flux2_dit.cpp:61` | "flux2 rope: stacked tensor has no dimensions" | Invariant |
+| `src/flux2_dit.cpp:92` | "apply_rope: tensor has no dimensions" | Invariant |
+| `src/flux2_dit.cpp:94` | "apply_rope: last dim must be even" | Invariant |
+| `src/flux2_dit.cpp:226` | "qkv_split: bad inner dim" | Invariant |
+| `src/flux2_dit.cpp:375` | "Flux2DiT: sum(axes_dim) (" std::accumulate(params_.axes_dim.begin(), params_.axes_dim.end()... | ModelUnusable |
+| `src/flux2_dit.cpp:468` | "Flux2DiT: guidance required when use_guidance_embed" | Invariant |
+| `src/flux2_dit.cpp:483` | "flux2-dit: streaming requires a prepared host master" | Invariant |
+| `src/flux2_dit.cpp:501` | "Flux2DiT: double_blocks[" index "] not a DoubleStreamBlock" | Invariant |
+| `src/flux2_dit.cpp:509` | "Flux2DiT: single_blocks[" index - doubles "] not a SingleStreamBlock" | Invariant |
+| `src/flux2_pipeline.cpp:71` | "Flux2: width must be a positive multiple of " kVaeStride " (got " width ")" | Invariant |
+| `src/flux2_pipeline.cpp:74` | "Flux2: height must be a positive multiple of " kVaeStride " (got " height ")" | Invariant |
+| `src/flux2_pipeline.cpp:499` | "Flux2 text execution requires prepared tokens" | Invariant |
+| `src/flux2_vae.cpp:516` | "Flux2VAE::encode: encoder output spatial dims must be even (got " mean.size(2) "x" mean.siz... | Invariant |
+| `src/flux2_vae.cpp:527` | "flux2_unpatch: z must have C divisible by 4 (got " z.size(1) ")" | Invariant |
+| `src/fp8_native.cpp:59` | "FP8 metadata hardware query requires a native planning scope" | Invariant |
+| `src/fp8_native.cpp:81` | "fp8_scaled_linear: input must have rank >= 2 (..., K)" | Invariant |
+| `src/fp8_native.cpp:82` | "fp8_scaled_linear: weight must be 2-D (N, K)" | Invariant |
+| `src/fp8_native.cpp:83` | "fp8_scaled_linear: weight_scale must be scalar per-tensor" | Invariant |
+| `src/fp8_native.cpp:87` | "fp8_scaled_linear: weight in-dim must match input last dim" | Invariant |
+| `src/fp8_quant.cu:201` | "fp8 quantise: input must be CUDA" | Invariant |
+| `src/fp8_quant.cu:202` | "fp8 quantise: input must be bf16 or fp16, got " x.scalar_type() | Invariant |
+| `src/fp8_quant.cu:410` | "fp8 LayerNorm: contiguous fp16 input" | Invariant |
+| `src/fp8_quant.cu:413` | "fp8 LayerNorm: rows of 8k <= 2048 halves" | Invariant |
+| `src/fp8_quant.cu:415` | "fp8 LayerNorm: rows of 8k <= 2048 halves" | Invariant |
+| `src/fp8_quant.cu:417` | "fp8 LayerNorm: fp16 affine parameters of the row's width" | Invariant |
+| `src/fp8_quant.cu:433` | "fp8 LayerNorm: 16-byte aligned input" | Invariant |
+| `src/fp8_quant.cu:548` | "s8 rows: contiguous fp16 input" | Invariant |
+| `src/fp8_quant.cu:551` | "s8 rows: rows of 8k <= 2048 halves" | Invariant |
+| `src/fp8_quant.cu:553` | "s8 rows: rows of 8k <= 2048 halves" | Invariant |
+| `src/fp8_quant.cu:556` | "s8 LayerNorm rows: fp16 affine parameters of the row's width" | Invariant |
+| `src/fp8_quant.cu:567` | "s8 rows: 16-byte aligned input" | Invariant |
+| `src/fp8_quant.cu:606` | "fp8 quantise: amax must be one fp32 on the input's device" | Invariant |
+| `src/fp8_quant.cu:664` | "fp8::decode_e4m3: expected an e4m3 tensor" | Invariant |
+| `src/fp8_quant.cu:665` | "fp8::decode_e4m3: unsupported dtype " dtype | Invariant |
+| `src/fp8_quant.cu:669` | "fp8::decode_e4m3: expected a CUDA tensor" | Invariant |
+| `src/fp8_quant.cu:686` | "fp8::scale_inplace: the scale must be one fp32 value" | Invariant |
+| `src/fp8_quant.cu:689` | "fp8::scale_inplace: expected contiguous CUDA values and a scale on the same card" | Invariant |
+| `src/fp8_quant.cu:702` | "fp8::scale_inplace: unsupported dtype " values.scalar_type() | Invariant |
+| `src/fused_norm.cu:215` | what ": unsupported dtype " dtype | Invariant |
+| `src/fused_norm.cu:239` | "rms_norm_mod_fused: CUDA only" | Invariant |
+| `src/fused_norm.cu:253` | "rms_norm_mod_fused: row_map must be int32 [rows] on device" | Invariant |
+| `src/fused_norm.cu:255` | "rms_norm_mod_fused: scale/shift width mismatch" | Invariant |
+| `src/fused_norm.cu:257` | "rms_norm_mod_fused: weight width mismatch" | Invariant |
+| `src/fused_norm.cu:259` | "rms_norm_mod_fused: geometry out of range" | Invariant |
+| `src/fused_norm.cu:292` | "rms_norm_backward: CUDA or Meta only" | Invariant |
+| `src/fused_norm.cu:293` | "rms_norm_backward: the gradient is not of the input's shape" | Invariant |
+| `src/fused_norm.cu:307` | "rms_norm_backward: weight width mismatch" | Invariant |
+| `src/fused_norm.cu:308` | "rms_norm_backward: the modulate's scale or row map does not fit the rows" | Invariant |
+| `src/fused_norm.cu:312` | "rms_norm_backward: geometry out of range" | Invariant |
+| `src/fused_norm.cu:447` | "geglu_fused_backward: expected h [..., 2*ffn] and grad [..., ffn]" | Invariant |
+| `src/fused_norm.cu:450` | "geglu_fused_backward: CUDA or Meta only" | Invariant |
+| `src/fused_norm.cu:478` | "geglu_fused_backward: unsupported dtype " h.scalar_type() | Invariant |
+| `src/fused_norm.cu:486` | "geglu_fused: expected [..., 2*ffn] tensor" | Invariant |
+| `src/fused_norm.cu:517` | "geglu_fused: unsupported dtype " h.scalar_type() | Invariant |
+| `src/fused_norm.cu:528` | "SwiGLU shape mismatch" | Invariant |
+| `src/fused_norm.cu:532` | "swiglu_fused: expected [..., 2*ffn] CUDA tensor" | Invariant |
+| `src/fused_norm.cu:555` | "swiglu_fused: input has no dimensions" | Invariant |
+| `src/fused_norm.cu:562` | "swiglu_fused_backward: expected h [..., 2*ffn] and grad [..., ffn]" | Invariant |
+| `src/fused_norm.cu:564` | "swiglu_fused_backward: CUDA or Meta only" | Invariant |
+| `src/fused_norm.cu:589` | "rms_norm_w_fused: CUDA tensors only" | Invariant |
+| `src/fused_norm.cu:598` | "rms_norm_w_fused: weight width mismatch" | Invariant |
+| `src/fused_norm.cu:601` | "rms_norm_w_fused: rows too wide for the narrow form" | Invariant |
+| `src/fused_norm.cu:603` | "rms_norm_w_fused: geometry out of range" | Invariant |
+| `src/gemma4_attention.cu:1094` | "gemma4 attention: prompt keys are formed in bf16" | Invariant |
+| `src/gemma4_attention.cu:1120` | "gemma4 attention: more splits than the merge holds" | Invariant |
+| `src/group_norm_nhwc.cu:572` | "NHWC group norm: the block form needs groups of one tile" | Invariant |
+| `src/group_norm_nhwc.cu:621` | "NHWC group norm backward: the block form needs groups of one tile" | Invariant |
+| `src/group_norm_nhwc.cu:669` | "NHWC group norm backward requires the forward's channels-last input and a gradient of its s... | Invariant |
+| `src/group_norm_nhwc.cu:676` | "invalid NHWC group norm backward geometry" | Invariant |
+| `src/group_norm_nhwc.cu:680` | "NHWC group norm backward geometry exceeds kernel index range" | Invariant |
+| `src/group_norm_nhwc.cu:684` | "invalid NHWC group norm backward affine parameter" | Invariant |
+| `src/group_norm_nhwc.cu:688` | "NHWC group norm backward: statistics do not belong to this input (dense fp32 [N, groups, 2]... | Invariant |
+| `src/group_norm_nhwc.cu:739` | "NHWC group norm (fp8 out) requires rank-four CUDA/meta FP16/BF16 channels-last input" | Invariant |
+| `src/group_norm_nhwc.cu:745` | "invalid NHWC group norm geometry" | Invariant |
+| `src/group_norm_nhwc.cu:748` | "NHWC group norm geometry exceeds kernel index range" | Invariant |
+| `src/group_norm_nhwc.cu:752` | "invalid NHWC group norm affine parameter" | Invariant |
+| `src/group_norm_nhwc.cu:779` | "NHWC group norm requires rank-four CUDA/meta FP16/BF16 channels-last input" | Invariant |
+| `src/group_norm_nhwc.cu:785` | "invalid NHWC group norm geometry" | Invariant |
+| `src/group_norm_nhwc.cu:788` | "NHWC group norm geometry exceeds kernel index range" | Invariant |
+| `src/group_norm_nhwc.cu:792` | "invalid NHWC group norm affine parameter" | Invariant |
+| `src/h3_vdn_kernels.cu:427` | "dwconv5x5_nhwc: x [F,gh,gw,C] bf16" | Invariant |
+| `src/h3_vdn_kernels.cu:429` | "dwconv5x5_nhwc: w must be [C,25]" | Invariant |
+| `src/h3_vdn_kernels.cu:450` | "tconv_act: x [F,L,C] bf16" | Invariant |
+| `src/h3_vdn_kernels.cu:452` | "tconv_act: head_dim must be a multiple of 32" | Invariant |
+| `src/h3_vdn_kernels.cu:454` | "tconv_act: C != heads*head_dim" | Invariant |
+| `src/h3_vdn_kernels.cu:455` | "tconv_act: nothing to produce" | Invariant |
+| `src/h3_vdn_kernels.cu:463` | "tconv_act: scale must be [F*L, H]" | Invariant |
+| `src/h3_vdn_kernels.cu:467` | "tconv_act: w_tm must be [C,5]" | Invariant |
+| `src/h3_vdn_kernels.cu:498` | "epilogue: readout [F,H,L,d] bf16" | Invariant |
+| `src/h3_vdn_kernels.cu:501` | "epilogue: gate_pre [F*L, H*d]" | Invariant |
+| `src/h3_vdn_kernels.cu:528` | "gather_bridge: lap [F+1,H,dk]" | Invariant |
+| `src/h3_vdn_kernels.cu:531` | "gather_bridge: out dtype must be f32 or bf16" | Invariant |
+| `src/h3_vdn_kernels.cu:555` | "spd_inverse_i_plus: [..., d, d] fp32" | Invariant |
+| `src/h3_vdn_kernels.cu:557` | "spd_inverse_i_plus: d must be 128" | Invariant |
+| `src/h3_vdn_kernels.cu:575` | "affine_scan_both: T [F,H,dk,dk], I [F,H,dv,dk], start [H,dv,dk]" | Invariant |
+| `src/h3_vdn_kernels.cu:576` | "fp32" | Invariant |
+| `src/h3_vdn_kernels.cu:577` | "affine_scan_both: d must be 128" | Invariant |
+| `src/h3_vdn_kernels.cu:599` | "bf16_gemm_tn_f32: xs [N,L,dk], ys [N,L,dv]" | Invariant |
+| `src/h3_vdn_kernels.cu:601` | "bf16 inputs" | Invariant |
+| `src/inpaint_common.cpp:20` | "CPU mask resize requires float32 storage" | Invariant |
+| `src/inpaint_common.cpp:55` | "CPU mask feather received a device tensor" | Invariant |
+| `src/inpaint_common.cpp:155` | "crop region mask does not match its declared geometry" | Invariant |
+| `src/int8_convrot.cu:362` | "int8-convrot: expected a 2-D activation, got " x.dim() "-D" | Invariant |
+| `src/int8_convrot.cu:363` | "int8-convrot: only group size " kGroupSize " is implemented, got " group_size | Invariant |
+| `src/int8_convrot.cu:366` | "int8-convrot: input features " K " not divisible by group size " group_size | Invariant |
+| `src/int8_convrot.cu:456` | "int8-convrot: weight must be int8 [N, K]" | Invariant |
+| `src/int8_convrot.cu:473` | "int8-convrot: weight must be int8, got " weight.scalar_type() | Invariant |
+| `src/int8_convrot.cu:475` | "int8-convrot: weight must be [N, K]" | Invariant |
+| `src/int8_convrot.cu:485` | "int8-convrot: transposed weight " weight.size(0) "x" weight.size(1) " does not belong to a ... | Invariant |
+| `src/int8_convrot.cu:489` | "int8-convrot: input features " input.size(-1) " != weight K " K | Invariant |
+| `src/int8_convrot.cu:580` | "int8-convrot: weight scale must be scalar or per-output-channel, got " cs.numel() " for N=" N | Invariant |
+| `src/int8_convrot.cu:634` | "int8-convrot: Hadamard size must be a power of two, got " size | Invariant |
+| `src/int8_convrot.cu:638` | "int8-convrot: Hadamard size must be a power of FOUR, got " size | Invariant |
+| `src/int8_convrot.cu:654` | "int8-convrot: weight must be [N, K]" | Invariant |
+| `src/int8_convrot.cu:657` | "int8-convrot: K " K " not divisible by group size " group_size | Invariant |
+| `src/int8_convrot.cu:744` | "grouped int8: qdata must be CUDA int8 [N, K*bits/8]" | Invariant |
+| `src/int8_convrot.cu:746` | "grouped int8: s_rel must be CUDA float8_e4m3fn [N, K/group]" | Invariant |
+| `src/int8_convrot.cu:749` | "grouped int8: group_size must be even (two columns of one byte share a group)" | Invariant |
+| `src/int8_convrot.cu:753` | "grouped int8: s_rel rows mismatch" | Invariant |
+| `src/int8_convrot.cu:757` | "grouped int8: packed width " cols " holds K=" k " at neither 4 nor 6 bits" | Invariant |
+| `src/int8_convrot.cu:759` | "grouped int8: 6-bit K=" k " is not a multiple of 4" | Invariant |
+| `src/int8_convrot.cu:761` | "grouped int8: 6-bit storage is uniform and takes no codebook" | Invariant |
+| `src/ltx_dit.cpp:897` | "ltx-dit: streamed execution requires a prepared host master" | Invariant |
+| `src/ltx_dit.cpp:936` | "ltx-dit load_block: no source" | Invariant |
+| `src/ltx_dit.cpp:1674` | "LTX graph " output " presence mismatch" | Invariant |
+| `src/ltx_dit.cpp:1676` | "LTX graph " output " representation mismatch" | Invariant |
+| `src/ltx_dit.cpp:1685` | "LTX graph " output " verification failed: maximum difference " difference " exceeds " toler... | Invariant |
+| `src/ltx_pipeline.cpp:266` | "ltx_patchify expects [B,T,C,h,w]; got dim=" latent.dim() | Invariant |
+| `src/ltx_pipeline.cpp:287` | "ltx_unpatchify expects [B,L,C]" | Invariant |
+| `src/ltx_pipeline.cpp:289` | "ltx_unpatchify: tokens " fb::sizes_text(tokens) " are not T*h*w" | Invariant |
+| `src/ltx_pipeline.cpp:362` | "LTX text representation has no selected plan" | Invariant |
+| `src/ltx_pipeline.cpp:651` | "LTX connector has no prepared source" | Invariant |
+| `src/ltx_pipeline.cpp:657` | "LTX connector requires prepared host weights" | Invariant |
+| `src/ltx_pipeline.cpp:674` | "LTX audio connector has no prepared source" | Invariant |
+| `src/ltx_pipeline.cpp:680` | "LTX audio connector requires prepared host weights" | Invariant |
+| `src/ltx_pipeline.cpp:695` | "LTX DiT requires a committed execution plan" | Invariant |
+| `src/ltx_pipeline.cpp:697` | "LTX DiT has no prepared source" | Invariant |
+| `src/ltx_pipeline.cpp:707` | "LTX DiT requires prepared host weights" | Invariant |
+| `src/ltx_pipeline.cpp:782` | "LTX connector requires its declared stage input" | Invariant |
+| `src/ltx_pipeline.cpp:1031` | "ltx: packed guide size mismatch" | Invariant |
+| `src/ltx_pipeline.cpp:1260` | "LTX graph owner requires its weight identity" | Invariant |
+| `src/ltx_pixel_norm.cu:49` | "invalid LTX normalization padding" | Invariant |
+| `src/ltx_pixel_norm.cu:51` | "LTX PixelNorm metadata requires contiguous NCDHW input" | Invariant |
+| `src/ltx_pixel_norm.cu:59` | "LTX PixelNorm requires contiguous CUDA NCDHW input" | Invariant |
+| `src/ltx_pixel_norm.cu:65` | "LTX PixelNorm has no physical device arena" | Invariant |
+| `src/ltx_pixel_norm.cu:67` | "LTX PixelNorm device is unavailable" | CardUnavailable |
+| `src/ltx_pixel_norm.cu:80` | "unsupported LTX PixelNorm dtype" | Invariant |
+| `src/ltx_resource_plan.cpp:234` | "LTX block ownership exceeds resident representation" | Invariant |
+| `src/ltx_resource_plan.cpp:272` | "LTX stage lost its admitted generation attempt" | Invariant |
+| `src/ltx_resource_plan.cpp:303` | "LTX text plan requires CPU-prepared embeddings" | Invariant |
+| `src/ltx_resource_plan.cpp:350` | "LTX connectors require one context" | Invariant |
+| `src/ltx_resource_plan.cpp:370` | "LTX DiT plan takes a context and an optional guide" | Invariant |
+| `src/ltx_tae.cpp:156` | "LtxTinyAE::encode expects [B,T,3,H,W]; got dim=" x.dim() | Invariant |
+| `src/ltx_tae.cpp:175` | "LtxTinyAE::decode expects [B,T,128,h,w]; got dim=" z.dim() | Invariant |
+| `src/ltx_tae.cpp:189` | "LtxTinyAE::decode needs > " trim " output frames to trim; got " out.size(1) | Invariant |
+| `src/ltx_text.cpp:45` | "LTX projection requires a committed resource plan" | Invariant |
+| `src/ltx_text.cpp:52` | "LTX resident projection has no resident weights" | Invariant |
+| `src/ltx_text.cpp:68` | "LTX projection streaming requires final contiguous CPU rows" | Invariant |
+| `src/ltx_text.cpp:71` | "LTX streamed projections require their stage-owned ring" | Invariant |
+| `src/ltx_text.cpp:265` | "LTX text load requires its selected projection representation" | Invariant |
+| `src/ltx_text.cpp:268` | "missing LTX text projection: " key | ModelUnusable |
+| `src/ltx_text.cpp:299` | "ltx-text: expected [B,states,T,H]" | Invariant |
+| `src/ltx_text.cpp:343` | "ltx-text: no audio_aggregate_embed loaded" | Invariant |
+| `src/ltx_text.cpp:344` | "ltx-text: encode_audio needs encode()'s hidden stack" | Invariant |
+| `src/ltx_vae.cpp:216` | "ltx-vae encode: expected [B,T,3,H,W]" | Invariant |
+| `src/ltx_vae.cpp:353` | "ltx-vae: invalid tiled decode geometry" | Invariant |
+| `src/ltx_vae.cpp:554` | "ltx-vae: expected [B,T,C,h,w]" | Invariant |
+| `src/ltx_vae.cpp:569` | "ltx-vae: the last stage is windowed in its own frames" | Invariant |
+| `src/ltx_vae_resource_plan.cpp:23` | "LTX VAE prepared storage does not match its module" | ModelUnusable |
+| `src/meta_operator_plan.cpp:52` | "metadata storage growth has no allocator" | Invariant |
+| `src/meta_operator_plan.cpp:107` | "nan_to_num requires matching input and output dtypes" | Invariant |
+| `src/meta_operator_plan.cpp:124` | "absolute value cannot cast its result to the output dtype" | Invariant |
+| `src/meta_operator_plan.cpp:184` | "Boolean inputs not supported for relu" | Invariant |
+| `src/meta_operator_plan.cpp:188` | "Boolean inputs not supported for relu" | Invariant |
+| `src/meta_operator_plan.cpp:197` | "group norm channels must be divisible by groups" | Invariant |
+| `src/meta_operator_plan.cpp:198` | "group norm weight must have one value per channel" | Invariant |
+| `src/meta_operator_plan.cpp:200` | "group norm bias must have one value per channel" | Invariant |
+| `src/meta_operator_plan.cpp:202` | "native CUDA group norm requires contiguous input" | Invariant |
+| `src/meta_operator_plan.cpp:203` | "group norm input geometry is inconsistent" | Invariant |
+| `src/meta_operator_plan.cpp:204` | "native CUDA group norm requires floating-point input" | Invariant |
+| `src/meta_operator_plan.cpp:207` | "native CUDA group norm requires affine tensors matching its input dtype" | Invariant |
+| `src/meta_operator_plan.cpp:272` | "1D tensors expected, but got " self.dim() "D and " other.dim() "D tensors" | Invariant |
+| `src/meta_operator_plan.cpp:274` | "dot : expected both vectors to have same dtype, but found " self.scalar_type() " and " othe... | Invariant |
+| `src/meta_operator_plan.cpp:276` | "inconsistent tensor size, expected tensor [" self.numel() "] and src [" other.numel() "] to... | Invariant |
+| `src/meta_operator_plan.cpp:282` | "flip does not support packed quantized input" | Invariant |
+| `src/meta_operator_plan.cpp:290` | "reflection_pad2d requires rank three or four and four padding values" | Invariant |
+| `src/meta_operator_plan.cpp:295` | "reflection_pad2d requires nonempty channel and spatial dimensions" | Invariant |
+| `src/meta_operator_plan.cpp:297` | "reflection_pad2d padding must be smaller than its input dimension" | Invariant |
+| `src/meta_operator_plan.cpp:302` | "reflection_pad2d output dimensions are invalid" | Invariant |
+| `src/meta_operator_plan.cpp:315` | "index_select: index must be a vector or scalar" | Invariant |
+| `src/meta_operator_plan.cpp:316` | "index_select: index must have int32 or int64 dtype" | Invariant |
+| `src/meta_operator_plan.cpp:319` | "index_select: dimension out of range" | Invariant |
+| `src/meta_operator_plan.cpp:323` | "index_select: scalar input requires one index" | Invariant |
+| `src/minimax_h3_dit.cpp:1786` | "h3-dit: streamed execution requires a prepared host master" | Invariant |
+| `src/minimax_h3_vae.cpp:524` | "minimax-h3 vae spatial tile must be non-negative" | Invariant |
+| `src/minimax_h3_vae.cpp:528` | "minimax-h3 vae requires its trained spatial window geometry" | Invariant |
+| `src/minimax_h3_vae.cpp:622` | "minimax-h3 vae tile must align to the latent grid" | Invariant |
+| `src/moss_dit.cpp:401` | "MOSS reference keys are not in the dtype their storage was laid out in" | Invariant |
+| `src/moss_kernels.cu:273` | who ": unsupported dtype " type | Invariant |
+| `src/moss_kernels.cu:280` | "causal_conv_silu: x must be bf16 [T, C] with unit column stride" | Invariant |
+| `src/moss_kernels.cu:282` | "causal_conv_silu: the weight must be [C, ...]" | Invariant |
+| `src/moss_kernels.cu:285` | "causal_conv_silu: kernel width 4 over the first channels" | Invariant |
+| `src/moss_kernels.cu:290` | "causal_conv_silu: CUDA tensors on one device" | Invariant |
+| `src/moss_kernels.cu:308` | "gated_delta_prefill: conv must be bf16 [T, C]" | Invariant |
+| `src/moss_kernels.cu:310` | "gated_delta_prefill: conv width does not hold q, k and v" | Invariant |
+| `src/moss_kernels.cu:312` | "gated_delta_prefill: ab must be bf16 [T, 2*Hv]" | Invariant |
+| `src/moss_kernels.cu:314` | "gated_delta_prefill: z must be [T, Hv*Dv]" | Invariant |
+| `src/moss_kernels.cu:316` | "gated_delta_prefill: value heads must be a multiple of key heads" | Invariant |
+| `src/moss_kernels.cu:317` | "gated_delta_prefill: head width 128 only" | Invariant |
+| `src/moss_kernels.cu:321` | "gated_delta_prefill: CUDA tensors on one device" | Invariant |
+| `src/moss_kernels.cu:339` | "situ: expected [..., 2F]" | Invariant |
+| `src/moss_kernels.cu:345` | "situ: CUDA only" | Invariant |
+| `src/moss_kernels.cu:365` | "qk_norm_rope: x must be [N, >= col + H*128] with unit column stride" | Invariant |
+| `src/moss_kernels.cu:367` | "qk_norm_rope: head width 128 only" | Invariant |
+| `src/moss_kernels.cu:369` | "qk_norm_rope: cos/sin must be fp32 [N, 64]" | Invariant |
+| `src/moss_kernels.cu:376` | "qk_norm_rope: CUDA tensors on one device" | Invariant |
+| `src/moss_kernels.cu:398` | "rms_norm_modulate: x must be contiguous [N, C]" | Invariant |
+| `src/moss_kernels.cu:400` | "rms_norm_modulate: weight/scale/shift must hold C values" | Invariant |
+| `src/moss_kernels.cu:406` | "rms_norm_modulate: CUDA tensors on one device" | Invariant |
+| `src/nvfp4.cpp:37` | "nvfp4: blocked scale has " stored.numel() " elements, expected " padded_rows * padded_cols ... | ModelUnusable |
+| `src/nvfp4_native.cpp:29` | "invalid BLASLt planning device" | Invariant |
+| `src/nvfp4_native.cpp:32` | "BLASLt planning handle was not initialized before boot budget seal" | Invariant |
+| `src/nvfp4_native.cpp:39` | "invalid BLASLt planning device" | Invariant |
+| `src/nvfp4_native.cpp:45` | "BLASLt planning handle initialization failed: " at::cuda::blas::_cublasGetErrorEnum(status) | LibraryStatus |
+| `src/nvfp4_native.cpp:58` | "nvfp4: " operation " failed: " at::cuda::blas::_cublasGetErrorEnum(status) | LibraryStatus |
+| `src/nvfp4_native.cpp:118` | "nvfp4: invalid planned GEMM geometry" | Invariant |
+| `src/nvfp4_native.cpp:129` | "nvfp4: planning requires a managed physical arena" | Invariant |
+| `src/nvfp4_native.cpp:131` | "nvfp4: algorithm planning device is unavailable or capturing" | CardUnavailable |
+| `src/nvfp4_native.cpp:154` | "nvfp4: algorithm selection failed for cuda:" device  m "x" n "x" k " bias=" with_bias " wor... | LibraryStatus |
+| `src/nvfp4_native.cpp:157` | "nvfp4: no supported planned GEMM algorithm for " m "x" n "x" k | LibraryStatus |
+| `src/nvfp4_native.cpp:197` | "NVFP4 metadata hardware query requires a native planning scope" | Invariant |
+| `src/nvfp4_native.cpp:215` | "NVFP4 metadata execution requires a native planning scope" | Invariant |
+| `src/nvfp4_native.cpp:232` | "nvfp4: input must be a CUDA bf16 tensor of rank >= 2" | Invariant |
+| `src/nvfp4_native.cpp:236` | "nvfp4: packed weights must be contiguous and on the input device" | Invariant |
+| `src/nvfp4_native.cpp:239` | "nvfp4: blocked scales must be contiguous e4m3 on the input device" | Invariant |
+| `src/nvfp4_native.cpp:242` | "nvfp4: global scale must be a scalar on the input device" | Invariant |
+| `src/nvfp4_native.cpp:245` | "nvfp4: inconsistent packed dimensions" | Invariant |
+| `src/nvfp4_native.cpp:247` | "nvfp4: empty matrix" | Invariant |
+| `src/nvfp4_native.cpp:248` | "nvfp4: weight scale storage is smaller than the padded block layout" | Invariant |
+| `src/nvfp4_native.cpp:261` | "nvfp4: GEMM geometry was omitted from the committed stage plan" | Invariant |
+| `src/nvfp4_native.cpp:264` | "nvfp4: GPU stage has no committed resource plan" | Invariant |
+| `src/nvfp4_native.cpp:269` | "nvfp4: execution requires a managed physical arena" | Invariant |
+| `src/nvfp4_native.cpp:271` | "nvfp4: execution device is unavailable" | CardUnavailable |
+| `src/nvfp4_native.cpp:283` | "nvfp4: inconsistent bias" | Invariant |
+| `src/nvfp4_quant.cu:186` | "quant_activation_cuda: input must be bf16" | Invariant |
+| `src/nvfp4_quant.cu:189` | "quant_activation_cuda: K=" K " must be a multiple of " kBlock | Invariant |
+| `src/nvfp4_quant.cu:266` | "NVFP4 dequantization requires its exact packed layout" | Invariant |
+| `src/nvfp4_quant.cu:269` | "NVFP4 dequantization requires its exact packed layout" | Invariant |
+| `src/nvfp4_quant.cu:275` | "NVFP4 block-scale storage has the wrong padded layout" | Invariant |
+| `src/nvfp4_quant.cu:278` | "NVFP4 dequantization has no managed arena" | Invariant |
+| `src/nvfp4_quant.cu:280` | "NVFP4 dequantization device is unavailable" | CardUnavailable |
+| `src/nvfp4_w4a16.cu:309` | "nvfp4_w4a16: CUDA only" | Invariant |
+| `src/nvfp4_w4a16.cu:310` | "nvfp4_w4a16: weight must be 2-D" | Invariant |
+| `src/nvfp4_w4a16.cu:317` | "nvfp4_w4a16: x inner " x_bf16.size(-1) " != weight K " K | Invariant |
+| `src/nvfp4_w4a16.cu:319` | "nvfp4_w4a16: K=" K " must be a multiple of " kPerThr | Invariant |
+| `src/nvfp4_w4a16.cu:321` | "nvfp4_w4a16: scale must be [N, K/16] and UNswizzled" | Invariant |
+| `src/qwen3_encoder.cpp:90` | "qwen3 stream: prepared host master is missing" | Invariant |
+| `src/qwen3_encoder.cpp:99` | "qwen3 stream: prepared host master is missing" | Invariant |
+| `src/qwen3_encoder.cpp:355` | "Qwen3 FP8 scale was not prepared as one Float32 value" | Invariant |
+| `src/qwen3_encoder.cpp:375` | "Qwen3 direct weight was not prepared in its execution representation: " file_key | Invariant |
+| `src/qwen3_encoder.cpp:548` | "Qwen3 stream layout requires a Meta device" | Invariant |
+| `src/qwen3_encoder.cpp:559` | "diffusion text materialization requires a prepared host source" | Invariant |
+| `src/qwen3_encoder.cpp:691` | "encode_concat_layers: layer idx " idx " out of range [0, " N ")" | Invariant |
+| `src/qwen3_encoder.cpp:708` | "encode_concat_layers: layer " wanted[j] " not captured" | Invariant |
+| `src/qwen3_encoder.cpp:725` | "encode_embeds_mrope: embeds must be [B, T, H]" | Invariant |
+| `src/qwen3_encoder.cpp:734` | "encode_embeds_mrope: deepstack features without a visual mask" | Invariant |
+| `src/qwenimage_vae.cpp:358` | "QwenImageVAE::decode expects a 4D or 5D latent; got dim=" z.dim() | Invariant |
+| `src/qwenimage_vae.cpp:379` | "QwenImageVAE::encode expects a 4D or 5D image; got dim=" x.dim() | Invariant |
+| `src/regional.cpp:312` | "build_region_masks: regions empty" | Invariant |
+| `src/regional.cpp:365` | "RegionalAttnState: region_masks not set" | Invariant |
+| `src/s3_dit.cpp:808` | "s3-dit: streaming requires a prepared host master" | Invariant |
+| `src/sdxl_components.cpp:499` | "SDXL fp8 conv quantise needs a contiguous 4-D weight" | Invariant |
+| `src/sdxl_components.cpp:658` | "SDXL fp8 host quantise: `into` must match the matrix" | Invariant |
+| `src/sdxl_components.cpp:673` | "SDXL fp8 host quantise needs a contiguous source" | Invariant |
+| `src/sdxl_components.cpp:831` | "SDXL s8 linear quantise needs a contiguous half/bf16/float weight: " name | Invariant |
+| `src/sdxl_components.cpp:847` | "SDXL fp8 conv quantise needs a contiguous half/bf16/float weight: " name | Invariant |
+| `src/sdxl_components.cpp:884` | "SDXL fp8 host quantise needs a contiguous source: " name | Invariant |
+| `src/sdxl_fp8_gemm.cu:476` | "GEGLU interleave needs 2W rows with W a multiple of " group | Invariant |
+| `src/stage_resource_plan.cpp:506` | "stage resource planning requires a managed physical device" | Invariant |
+| `src/stage_resource_plan.cpp:508` | "stage resource planning device is unavailable" | CardUnavailable |
+| `src/stage_resource_plan.cpp:511` | "could not query stage planning CUDA context" | Invariant |
+| `src/tensor_transfer.cpp:58` | "cross-card tensor normalization requires a managed source arena" | Invariant |
+| `src/tensor_transfer.cpp:65` | "source card cannot fund strided cross-card transfer normalization" | CardFull |
+| `src/text_embedder.cpp:269` | "text embedder '" label_ "': host master is absent" | Invariant |
+| `src/unet.cpp:276` | "CrossAttention: inner_dim mismatch (" inner " vs " H * D ")" | Invariant |
+| `src/unet.cpp:345` | "Regional: no uncond text embeds and no uncond region embeds" | Invariant |
+| `src/upscaler_cache.cpp:124` | "upscaler '" label_ "': host master is absent -- produce_host_master() did not run before ma... | Invariant |
+| `src/upscaler_cache.cpp:147` | "upscaler host source missing " parameter.key() | ModelUnusable |
+| `src/upscaler_cache.cpp:152` | "upscaler '" label_ "': host master is missing " st.missing.size() " tensor(s), first '" st.... | Invariant |
+| `src/video_encoder.cpp:1343` | "NVENC boot input initialization failed" | LibraryStatus |
+| `src/video_encoder.cpp:1354` | "NVENC boot conversion initialization failed" | LibraryStatus |
+| `src/video_encoder.cpp:1364` | "NVENC boot floating conversion initialization failed" | LibraryStatus |
+| `src/video_encoder.cpp:1377` | "NVENC request exceeds its initialized geometry envelope" | Invariant |
+| `src/video_encoder.cpp:1379` | "NVENC pool entry still has pending work" | Invariant |
+| `src/video_encoder.cpp:1431` | "NVENC session count must be positive" | Invariant |
+| `src/video_encoder.cpp:1432` | "NVENC geometry cap must be positive" | Invariant |
+| `src/video_encoder.cpp:1442` | "NVENC session requires the physical arena" | Invariant |
+| `src/video_encoder.cpp:1497` | "NVENC pool is shutting down" | Invariant |
+| `src/video_encoder.cpp:1499` | "NVENC is not configured on cuda:" device | Invariant |
+| `src/video_encoder.cpp:1503` | "NVENC session acquired without an earmark on cuda:" device " (every encode is claimed throu... | Invariant |
+| `src/video_encoder.cpp:1505` | "the video is larger than the NVENC session earmarked for it on cuda:" device | Invariant |
+| `src/video_encoder.cpp:1552` | "NVENC could not close a smaller idle session on cuda:" device | Invariant |
+| `src/video_encoder.cpp:1825` | "video encoder plan requires decoded frames" | Invariant |
+| `src/video_encoder.cpp:1827` | "video encoder plan expects nonempty NCHW or NHWC RGB frames" | Invariant |
+| `src/video_encoder.cpp:1832` | "video encoder requires positive even geometry in the native dimension range" | Invariant |
+| `src/video_encoder.cpp:1839` | "video geometry exceeds the NVENC cap" | Invariant |
+| `src/video_encoder.cpp:2114` | "video encoder input contains non-finite pixels" | OutputNonFinite |
+| `src/zimage_pipeline.cpp:616` | "Z-Image text execution requires prepared tokens" | Invariant |
+| `include/foxburrow/no_init_layers.hpp:264` | "linear metadata execution requires a native planning scope" | Invariant |
+| `include/foxburrow/no_init_layers.hpp:276` | "grouped int8 linear wiring: input K=" input.size(-1) " vs qdata [" weight_w4.size(0) "," we... | Invariant |
+| `include/foxburrow/no_init_layers.hpp:1831` | "use_int8_gemm needs an INT8 ConvRot linear" | Invariant |
+| `include/foxburrow/no_init_layers.hpp:1832` | "the hand-written INT8 GEMM reads the weight as stored, not transposed" | Invariant |
+| `include/foxburrow/no_init_layers.hpp:1847` | "hold_int8_transposed needs a resident, untransposed INT8 weight" | Invariant |
+| `include/foxburrow/no_init_layers.hpp:1849` | "the hand-written INT8 GEMM reads the weight as stored, not transposed" | Invariant |
+| `include/foxburrow/no_init_layers.hpp:1851` | "hold_int8_transposed needs a per-output-channel scale" | Invariant |
+| `include/foxburrow/plan_access.hpp:51` | "a kernel launch's geometry read from a Meta tensor (fb::launch_*): a traced path reads size... | Invariant |
+| `include/foxburrow/shape_module_construction.hpp:21` | "inference tensor binding requires defined tensors" | Invariant |
+| `include/foxburrow/shape_module_construction.hpp:22` | "inference tensor binding requires dense strided tensors" | Invariant |
+| `include/foxburrow/shape_module_construction.hpp:25` | "shape storage binding cannot run with autograd enabled" | Invariant |

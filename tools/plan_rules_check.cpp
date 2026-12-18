@@ -1275,6 +1275,9 @@ void check_chunk_loops() {
     struct Traced { std::shared_ptr<plan::PlanVariant> variant; std::vector<foxburrow::StageResourcePlan> plans;
                     std::size_t nonzero = 0; };
     constexpr std::int64_t kChunk = 8;
+    // (the last chunk's shortfall where the rows are no whole chunks: 2, so the nested case's last inner piece
+    // is 2 rows and not 1. A size of 1 is its own guard, S3, and a job with whole chunks is rightly refused it.)
+    constexpr std::int64_t kShort = 2;
     enum class Made { Premade, FirstPass, FreedAPassBack, Nested, Kept, Unevaluated };
     const auto trace_at = [](const std::string& name, Made shape, std::int64_t rows_value) {
         Traced out;
@@ -1336,7 +1339,7 @@ void check_chunk_loops() {
                           Case{"kept", Made::Kept, 3, 1}, Case{"unevaluated", Made::Unevaluated, 4, 2}}) {
         for (const std::int64_t traced_passes : {c.least_traced, std::int64_t{6}}) {
             try {
-                const auto compiled = trace_at(c.name, c.shape, traced_passes * kChunk - 3);
+                const auto compiled = trace_at(c.name, c.shape, traced_passes * kChunk - kShort);
                 const plan::ProgramLoop* loop = nullptr;
                 for (const auto& l : compiled.variant->program().loops)
                     if (l.name == "chunks") loop = &l;
@@ -1344,13 +1347,13 @@ void check_chunk_loops() {
                 if (!loop->has_middle) { fail("chunk loops: " + c.name + " has no middle at " +
                                               std::to_string(traced_passes) + " passes"); continue; }
                 for (const std::int64_t passes : {std::int64_t{1}, traced_passes, std::int64_t{8}}) {
-                    const std::int64_t bindings[1] = {passes * kChunk - 3};
+                    const std::int64_t bindings[1] = {passes * kChunk - kShort};
                     check_round_trip(*compiled.variant, bindings, "chunk loop " + c.name + " at " + std::to_string(passes) + " passes");
                 }
                 std::string served;
                 bool no_middle_pass_asked = false;   // (the nested case's point was put to an answering job)
                 for (std::int64_t passes = 1; passes <= 8; ++passes) {
-                    for (const std::int64_t rows : {passes * kChunk - 3, passes * kChunk}) {
+                    for (const std::int64_t rows : {passes * kChunk - kShort, passes * kChunk}) {
                         const std::int64_t bindings[1] = {rows};
                         const auto result = compiled.variant->evaluate(bindings, -1);
                         const auto what = c.name + " (traced at " + std::to_string(traced_passes) + " passes) at " +

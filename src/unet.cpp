@@ -106,11 +106,12 @@ ResBlockImpl::ResBlockImpl(int in_ch, int out_ch, int emb_ch) : has_skip_(in_ch 
         torch::nn::SiLU(),                 // .0
         make_linear(emb_ch, out_ch)        // .1
     ));
-    // Match ldm: out_layers = [GN, SiLU, Dropout, Conv3x3]. Dropout has no params.
+    // Match ldm: out_layers = [GN, SiLU, Dropout, Conv3x3]. Its dropout is p = 0 and has no params: an Identity
+    // holds its index (a Dropout module would dispatch aten::dropout, an operator with no plan shape rule).
     out_layers = register_module("out_layers", torch::nn::Sequential(
         make_gn(out_ch),                   // .0
         torch::nn::SiLU(),                 // .1
-        torch::nn::Dropout(0.0),           // .2 (no params)
+        torch::nn::Identity(),             // .2 (ldm's Dropout(0): no params)
         make_conv3x3(out_ch, out_ch)       // .3
     ));
     if (has_skip_) {
@@ -238,7 +239,7 @@ struct CrossAttentionImpl : torch::nn::Module {
     foxburrow::nn::Linear to_q{nullptr};
     foxburrow::nn::Linear to_k{nullptr};
     foxburrow::nn::Linear to_v{nullptr};
-    torch::nn::Sequential to_out{nullptr};   // [Linear(bias), Dropout(no params)]
+    torch::nn::Sequential to_out{nullptr};   // [Linear(bias), Identity (ldm's Dropout(0), no params)]
 
     int num_heads_;
     int head_dim_;
@@ -254,7 +255,7 @@ CrossAttentionImpl::CrossAttentionImpl(int query_dim, int context_dim, int num_h
     to_v = register_module("to_v", make_linear_no_bias(context_dim, inner));
     to_out = register_module("to_out", torch::nn::Sequential(
         make_linear(inner, query_dim, /*bias=*/true),   // .0
-        torch::nn::Dropout(0.0)                          // .1
+        torch::nn::Identity()                            // .1 (ldm's Dropout(0): no params)
     ));
 }
 
@@ -532,7 +533,7 @@ FeedForwardImpl::FeedForwardImpl(int dim, int mult) {
     const int inner = dim * mult;
     net = register_module("net", torch::nn::Sequential(
         GEGLU(dim, inner),                 // .0
-        torch::nn::Dropout(0.0),           // .1
+        torch::nn::Identity(),             // .1 (ldm's Dropout(0): no params)
         make_linear(inner, dim)            // .2
     ));
 }

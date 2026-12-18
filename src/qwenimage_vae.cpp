@@ -123,7 +123,7 @@ void WanResidualBlockImpl::reset() {
     residual->push_back(cconv(in_dim_, out_dim_, {3, 3, 3}, {1, 1, 1}, {1, 1, 1}));
     residual->push_back(WanRMSNorm(out_dim_, /*images=*/false));
     residual->push_back(torch::nn::SiLU());
-    residual->push_back(torch::nn::Dropout(0.0));
+    residual->push_back(torch::nn::Identity());   // (the reference's Dropout(0): no params, holds the index)
     residual->push_back(cconv(out_dim_, out_dim_, {3, 3, 3}, {1, 1, 1}, {1, 1, 1}));
 
     if (in_dim_ != out_dim_)

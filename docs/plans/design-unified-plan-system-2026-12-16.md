@@ -262,6 +262,21 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   single-legal-value exception to "a new variant stars nothing"; "two values" written min(2, legal) in the
   memo key's comment and the FIX text; the FIX text reflowed. Kept: a symbol with no legal value reports the
   range reason (no such binding reaches here: plan_stage routes it to the exact tier first).
+- [ ] **E16** (FOUND 12-18 03:10 local, P3 reading on 44b2bae4: 6 DISCARDS, sdxl denoise_base (4) and
+  denoise_hires (2), 03:01-03:04, at 1024x1024 and 2048x2048, both cards: "no template: operator aten::dropout has
+  no shape rule".) Cause: SDXL's regional prompting (ADDCOL/ADDROW/ADDBASE/ADDCOMM; key flag prompt.regional) runs
+  CrossAttention's to_out Sequential whole (unet.cpp: the regional paths keep to_out and the skip apart), and
+  to_out's index 1 is ldm's Dropout(0.0): torch::nn::Dropout dispatches aten::dropout even at p = 0 (ATen's
+  _dropout_impl returns the input then, but the call is an operator the trace records), and no plan rule covers it,
+  so the key went to the exact tier. The fused path (to_out[0] forward_fused) never ran it, so no earlier round
+  saw it: no regional prompt was in any testset. FIX (written 12-18): every Dropout(0) placeholder in the engine
+  (unet.cpp ResBlock out_layers.2, CrossAttention to_out.1, FeedForward net.1; qwenimage_vae.cpp residual's)
+  becomes torch::nn::Identity: no parameters, so the state-dict names and indices are unchanged; inference loses
+  a dispatch; the trace records nothing. Not a dropout rule: no engine code calls dropout at a nonzero rate in
+  inference (training's rank and module dropout are its own masks, train_state.cpp), and an unused rule is
+  dead code. TEST: tools/testset/fb_round41_regional.jsonl (round 42), the four regional syntaxes at base and
+  hires (8 SDXL jobs), proves the regional path templates end to end (any further unruled operator on it shows
+  in the same round).
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and
@@ -601,6 +616,13 @@ Rules for this list (owner, 2026-12-16):
   runs 44b2bae4 (E15 with audits 83-84; plan_rules_check PASSED; audit 85's fixes, 12-18, are text and comments
   only), fresh store; not to be rebuilt or restarted until the closing reading, due from 12-18 07:35 local,
   unless a defect is found.
+  READING 12-18 03:10 local (owner check; snapshots 07:39Z-09:09Z, build 44b2bae4). DISCARDS 6: E16 (sdxl
+  denoise regional prompts, aten::dropout), found, fixed, the window ended by its build. FAILURES 6 (the same).
+  E15 effective: ltx_text_encode 19 -> 0 traces/h, share 57 -> 100% (positive.embedding.1 gone from every
+  reason); ltx_connect 19 -> 2/h (75%); ltx_vae_decode's second-window traces all periodic checks; no "verified
+  at 1 of 8" repeats on one key; unread symbols at "1 of 2" while their second values arrive. sdxl vae_decode
+  674 -> 2256/h in the second window is traffic (995 answered against 471; share 41 -> 47%), its 474 keys still
+  filling (structure, bounded at 512: the 12-17 reading). Items 3, 4, 5, 8, 9, 11, 12 stay open.
 - [x] **P4** INVENTORY (12-17, owner: "write it ALL, every plan, every model, every family, before a single bit
   of code runs again"). Read item by item against the code; what is still UNWRITTEN:
   - [x] **P4a** §12 "Rules, differential": a unit tool running every plan rule (plan_rules.cpp) against

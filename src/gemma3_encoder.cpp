@@ -163,12 +163,13 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
                                                    c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     const auto host = [](const torch::Tensor& t) { return t.device().is_cpu() || t.is_meta(); };
-    TORCH_CHECK(host(embedding) && embedding.dim() == 3 &&
+    // (a caller's mistake, not the card's: the runner classes a c10::Error as a card fault)
+    if (!(host(embedding) && embedding.dim() == 3 &&
                 embedding.scalar_type() == torch::kBFloat16 && embedding.is_contiguous() &&
                 embedding.size(2) == cfg_.hidden && host(mask) && mask.dim() == 2 &&
                 mask.scalar_type() == torch::kInt64 && mask.is_contiguous() &&
-                mask.size(0) == embedding.size(0) && mask.size(1) == embedding.size(1),
-                "Gemma requires prepared CPU embedding and mask tensors (Meta stand-ins in a plan's trace)");
+                mask.size(0) == embedding.size(0) && mask.size(1) == embedding.size(1)))
+        throw std::invalid_argument("Gemma requires prepared CPU embedding and mask tensors (Meta stand-ins in a plan's trace)");
     const auto B = fb::dim(embedding, 0), T = fb::dim(embedding, 1);
     // (the preparation's invariant: a plain exception, never a c10::Error, which a withdrawn job's runner reads
     // as the card's; as traced, no guard)

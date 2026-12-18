@@ -9,6 +9,13 @@ made for this design is the H3 tiling the owner accepted for a visual A/B (Q-H, 
 6716034f); the trace capture used by the proofs (`plan_trace_dir`, §13.1) is an existing diagnostic, off in
 service. Every discovery is written into this file the moment it is made (owner, 2026-12-16).
 
+**READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
+serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
+plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and
+closed only outside this session's hands: P3 items 2-5 and 8-12 (prediction and R3 cost on real traffic: GET /plan
+snapshots, logs/plan_snapshots/10.0.2.50.jsonl, once glucose serves prod, the fleet after the owner's rollout),
+item 1 (the owner's visual A/B judgement), item 6 (the embedder, served only by burrows not yet on this build).
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

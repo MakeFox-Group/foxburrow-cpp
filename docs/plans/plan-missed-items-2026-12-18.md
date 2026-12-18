@@ -122,5 +122,21 @@ most of those internal things, so we don't need to get picky about them."
   lists for them and makes no per-part check.
 - The burrow's intake still tests the whole job and rejects at once when any part is not ready.
 
+## Priorities and rulings from the discussion list (owner 2026-12-18)
+
+- **Unified loader (list A.1):** agreed and important, LOW on the to-do list. Designed together with the
+  readiness system above (one identity and one state per file).
+- **Plans not kept on disk (list C.17, `plan_store.cpp:102` storable()):** to be FIXED, HIGHER on the list:
+  plans carrying retained components, component transfers or prepared models become storable, so their
+  templates (MOSS among them) survive a restart.
+- **Accepted audit findings in the plan system (list C.23):** HIGH on the list. Each is checked for whether it
+  is still a valid concern in today's code, and fixed where it is; none stays "accepted".
+- **Typed values, not string matching (list D.25, D.26):** a LONG-TERM goal, LOWER on the list. Everything
+  becomes a type or an enum where it can: error classes (today matched in message text, `events.hpp:168`),
+  job kinds (loose strings in `http_server.cpp`, `dispatcher.cpp`), and every like case the duplication
+  search finds. String matching stays fine for model names.
+- **Capped periodic checks (list C.22):** NOT a separate item. What I offered on 12-18 was "ask for fewer
+  distinct values before a template is trusted", which is E19 (two values, built and under proof).
+
 ## Items still to discuss
 Every other item of the source list, in the owner's order.

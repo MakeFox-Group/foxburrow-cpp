@@ -2195,20 +2195,24 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     // (the loops' counts before the guards: a count the bodies do not serve is said as that, not as whichever
     // guard of a pass the job does not have happens to fail. A loop inside a middle the job has no pass of
     // does not run: its count is not asked, and its class is "no pass".)
-    bool unreadable_count = false;   // (a loop this job's path goes through has a count that cannot be evaluated)
+    // Whether the passes `when` names all run. No: a count that can be read says one does not (whatever the
+    // others are). Unreadable: none says so, and one cannot be evaluated; the refusal is set.
+    enum class Runs { No, Yes, Unreadable };
     const auto runs = [&](const RunWhen& when) {
-        return std::all_of(when.begin(), when.end(), [&](const auto& need) {
-            if (unreadable(program_.loops[need.first].count)) {
-                unreadable_count = true;
-                return false;
-            }
-            return values.at(program_.loops[need.first].count) >= need.second;
-        });
+        bool unread = false;
+        for (const auto& need : when) {
+            const auto count = program_.loops[need.first].count;
+            if (!tainted.empty() && tainted[count]) unread = true;
+            else if (values.at(count) < need.second) return Runs::No;
+        }
+        if (!unread) return Runs::Yes;
+        result.reason = failed.front().why;
+        return Runs::Unreadable;
     };
     for (std::size_t l = 0; l < program_.loops.size(); ++l) {
         const auto& loop = program_.loops[l];
-        if (!runs(loop.runs_when)) {
-            if (unreadable_count) return result;
+        if (const auto reached = runs(loop.runs_when); reached != Runs::Yes) {
+            if (reached == Runs::Unreadable) return result;
             // (its own class: "not reached" is not "reached with no pass", which a uniform loop serves and R3
             // verifies apart)
             result.signature.count_class.push_back(kClassNotReached);
@@ -2226,10 +2230,21 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     }
     for (std::size_t g = 0; g < guards_.size(); ++g) {
         // (a guard taken in middle passes only is asked of a job that has one of them)
+        // (asked where any of its scopes runs; refused only where none is known to and one cannot be told)
         const auto& scope = guard_scope_[g];
-        if (!scope.empty() && std::none_of(scope.begin(), scope.end(), runs)) {
-            if (unreadable_count) return result;
-            continue;
+        if (!scope.empty()) {
+            bool asked = false, unread = false;
+            for (const auto& when : scope) {
+                const auto reached = runs(when);
+                if (reached == Runs::Yes) { asked = true; break; }
+                unread = unread || reached == Runs::Unreadable;
+            }
+            if (!asked) {
+                if (unread) return result;
+                result.reason.clear();
+                continue;
+            }
+            result.reason.clear();
         }
         if (unreadable(guards_[g].lhs) || unreadable(guards_[g].rhs)) return result;
         if (!ExprPool::holds(guards_[g], values)) {
@@ -2269,12 +2284,15 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
                     unreadable(program_.sites[op.a].bytes))
                     return result;
         }
-        for (const auto& draft : drafts_)
-            for (const auto& [field, expr] : draft.fields)
-                if (unreadable(expr)) return result;
     }
     for (const auto& d : divisions_) {
         const auto operands = pool_.operands(d);
+        // (a division this job could not evaluate, in a pass it does not run: its own class, not the class
+        // the zeros standing for its operands would give)
+        if (!tainted.empty() && (tainted[operands[0]] || tainted[operands[1]])) {
+            result.signature.division_class.push_back(kDivisionNotEvaluated);
+            continue;
+        }
         const auto dividend = values.at(operands[0]);
         const auto divisor = values.at(operands[1]);
         const auto multiple = [&](std::int64_t x) { return divisor > 0 && floor_mod(x, divisor) == 0; };
@@ -2365,7 +2383,14 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
             }
         }
     }
-    pool_.evaluate_atoms(atom_values, values, atom_nodes_);   // (guards and loop counts are atom-free: atom_free)
+    // (guards and loop counts are atom-free: atom_free. A node with an atom fails as any other does, and
+    // refuses the variant only if the job reads it: its plans' fields)
+    const auto failed_before_atoms = failed.size();
+    pool_.evaluate_atoms(atom_values, values, atom_nodes_, failed);
+    if (failed.size() != failed_before_atoms) tainted = pool_.depends_on_failed(failed);
+    for (const auto& draft : drafts_)
+        for (const auto& [field, expr] : draft.fields)
+            if (unreadable(expr)) return result;
     if (uses)
         for (std::size_t u = 0; u < program_.uses.size(); ++u) {
             UseWork work{program_.uses[u].kind, {}, executions[u],

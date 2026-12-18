@@ -311,6 +311,7 @@ struct Signature {
     // term: a ceiling division of W by d is floor((W + d - 1) / d), whose bit 0 asks whether W is 1 more than
     // a multiple, and never whether d divides W; an align-up likewise). Whether a tile divides a side, or a
     // size is already aligned, is what changes a program; it was no entry before 2.2c.
+    // kDivisionNotEvaluated: a division of a pass the job does not run, whose operands could not be evaluated.
     std::vector<std::uint8_t> division_class;
     // per loop: 0 (no pass), 1, 2, 3, 4 (four or more; with a middle, 4 plus the settle periods that may
     // skip, up to 8; 9 and 10, four or more passes with no middle pass and with one): plan_template.cpp
@@ -319,6 +320,8 @@ struct Signature {
 };
 // (a class of its own: a job that does not reach a loop verifies nothing about that loop running no pass)
 inline constexpr std::uint8_t kClassNotReached = 11;
+// (a division class, Signature: beside the four its two bits make)
+inline constexpr std::uint8_t kDivisionNotEvaluated = 4;
 
 struct EvaluationResult {
     bool applies = false;

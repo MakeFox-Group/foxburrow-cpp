@@ -380,13 +380,21 @@ std::vector<std::uint8_t> ExprPool::depends_on_failed(const std::vector<FailedNo
 }
 
 void ExprPool::evaluate_atoms(std::span<const std::int64_t> atom_values, std::vector<std::int64_t>& values,
-                              std::span<const ExprId> nodes) const {
+                              std::span<const ExprId> nodes, std::vector<FailedNode>& failed) const {
     if (atom_values.size() != atoms_.size()) throw std::invalid_argument("plan evaluation: atom count mismatch");
     if (values.size() != nodes_.size()) throw std::logic_error("plan evaluation: phase 1 not run");
     for (const auto i : nodes) {
         const auto& n = nodes_[i];
         if (!n.has_atom) continue;
-        values[i] = eval_node(n, args_.data() + n.first, values, {}, atom_values);
+        try {
+            values[i] = eval_node(n, args_.data() + n.first, values, {}, atom_values);
+        } catch (const std::domain_error& e) {
+            values[i] = 0;
+            failed.push_back({i, e.what()});
+        } catch (const std::overflow_error& e) {
+            values[i] = 0;
+            failed.push_back({i, e.what()});
+        }
     }
 }
 

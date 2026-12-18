@@ -88,8 +88,8 @@ FileDigests& file_digests() { static auto* cache = new FileDigests; return *cach
 std::vector<std::filesystem::path> directory_files(const std::filesystem::path& root) {
     std::vector<std::filesystem::path> files;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
-        const auto filename = entry.path().filename();
-        if (filename == ".fpcache" || filename == ".fpcache.tmp") continue;
+        // (the registry's own file and its writes in progress, .fpcache.<pid>.<n>.tmp: no part of the model)
+        if (entry.path().filename().string().rfind(".fpcache", 0) == 0) continue;
         if (entry.is_regular_file()) files.push_back(entry.path());
     }
     std::sort(files.begin(), files.end());

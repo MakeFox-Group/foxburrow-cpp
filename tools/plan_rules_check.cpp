@@ -1319,6 +1319,7 @@ void check_chunk_loops() {
                     check_round_trip(*compiled.variant, bindings, "chunk loop " + c.name + " at " + std::to_string(passes) + " passes");
                 }
                 std::string served;
+                bool no_middle_pass_asked = false;   // (the nested case's point was put to an answering job)
                 for (std::int64_t passes = 1; passes <= 8; ++passes) {
                     for (const std::int64_t rows : {passes * kChunk - 3, passes * kChunk}) {
                         const std::int64_t bindings[1] = {rows};
@@ -1338,10 +1339,12 @@ void check_chunk_loops() {
                         if (passes < c.least_served)
                             fail("chunk loops: " + what + " answered below the loop's floor");
                         // (a loop inside the middle body, on a job with no middle pass: not reached)
-                        if (c.shape == Made::Nested && passes == 1 &&
-                            std::count(result.signature.count_class.begin(), result.signature.count_class.end(),
-                                       plan::kClassNotReached) == 0)
-                            fail("chunk loops: " + what + ": the middle's inner loop has a class, though the job never reaches it");
+                        if (c.shape == Made::Nested && passes <= static_cast<std::int64_t>(loop->head) + loop->tail) {
+                            no_middle_pass_asked = true;
+                            if (std::count(result.signature.count_class.begin(), result.signature.count_class.end(),
+                                           plan::kClassNotReached) == 0)
+                                fail("chunk loops: " + what + ": the middle's inner loop has a class, though the job never reaches it");
+                        }
                         const auto fresh = trace_at(c.name, c.shape, rows);
                         const auto differs =
                             plan::compare_plans(result.plans, fresh.plans, result.nonzero_allocations, fresh.nonzero,
@@ -1350,6 +1353,9 @@ void check_chunk_loops() {
                         if (rows % kChunk) served += " " + std::to_string(passes);
                     }
                 }
+                if (c.shape == Made::Nested && !no_middle_pass_asked)
+                    fail("chunk loops: " + c.name + ": no job without a middle pass was answered, so the inner loop's "
+                         "class was never looked at");
                 std::printf("chunk loops: %-18s traced at %lld passes [head %u tail %u floor %lld]: exact at%s\n",
                             c.name.c_str(), static_cast<long long>(traced_passes), loop->head, loop->tail,
                             static_cast<long long>(loop->count_lo), served.c_str());

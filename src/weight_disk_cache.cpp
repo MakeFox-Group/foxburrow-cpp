@@ -9,14 +9,9 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <chrono>
-#include <csignal>
-#include <cstdlib>
 #include <optional>
 #include <thread>
-
-#include <unistd.h>
 
 namespace foxburrow {
 

@@ -62,7 +62,10 @@ void publish_file(const std::filesystem::path& path, const std::function<void(st
 void remove_stale_temps(const std::filesystem::path& directory, std::string_view prefix, std::string_view tag) {
     std::error_code ec;
     if (directory.empty() || !std::filesystem::is_directory(directory, ec)) return;
-    for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
+    // (a directory that stops listing ends the sweep: what is left is removed at the next start)
+    for (auto it = std::filesystem::directory_iterator(directory, ec); !ec && it != std::filesystem::directory_iterator();
+         it.increment(ec)) {
+        const auto& entry = *it;
         const auto name = entry.path().filename().string();
         if (name.rfind(prefix, 0) != 0 || entry.path().extension() != ".tmp") continue;
         // <file>.<pid>.<n>.tmp

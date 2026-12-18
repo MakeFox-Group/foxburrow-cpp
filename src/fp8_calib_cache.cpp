@@ -8,13 +8,9 @@
 
 #include <spdlog/spdlog.h>
 
-#include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <functional>
 #include <mutex>
-#include <thread>
-#include <unistd.h>
 
 namespace foxburrow::fp8 {
 
@@ -161,8 +157,6 @@ void calib_save(const CalibId& id, const std::string& layout_digest,
             return;
         }
     }
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
     const auto p   = file_for(dir, id, layout_digest);
     // Whole or not at all (publish_file: a temp of this writer's own, so two lanes calibrating the same key
     // at once each publish a whole file). No checksum is needed beyond the header: not forced to disk.

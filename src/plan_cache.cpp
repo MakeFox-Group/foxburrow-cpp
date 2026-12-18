@@ -300,14 +300,18 @@ void LayoutHash::add(std::string_view name, std::uint64_t value) {
 
 // ---- R4 ---------------------------------------------------------------------------------------------------------
 
-// A text cut at a UTF-8 character boundary to at most `limit` bytes, then "..." marking the cut (so at most
-// limit + 3 bytes).
-static std::string bounded_text(std::string text, std::size_t limit) {
+// A text cut at a UTF-8 character boundary to at most `limit` bytes.
+static std::string utf8_prefix(std::string text, std::size_t limit) {
     if (text.size() <= limit) return text;
     std::size_t cut = limit;
     while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
     text.resize(cut);
-    return text + "...";
+    return text;
+}
+// The same, then "..." marking a cut (so at most limit + 3 bytes).
+static std::string bounded_text(std::string text, std::size_t limit) {
+    const bool cut = text.size() > limit;
+    return utf8_prefix(std::move(text), limit) + (cut ? "..." : "");
 }
 
 std::string compare_plans(const std::vector<StageResourcePlan>& templated, const std::vector<StageResourcePlan>& traced,
@@ -389,12 +393,7 @@ VariantState variant_state(std::shared_ptr<const PlanVariant> variant, std::stri
                            std::vector<std::uint8_t> division_seen = {},
                            std::vector<std::uint16_t> class_seen = {}, std::vector<std::set<std::int64_t>> verified = {}) {
     auto read = std::make_shared<const std::vector<bool>>(variant->read_symbols(true));
-    if (created_by.size() > kCreatedByLimit) {
-        created_by.resize(kCreatedByLimit);
-        // (never cut inside a UTF-8 character: a key's detail may hold one)
-        while (!created_by.empty() && (static_cast<unsigned char>(created_by.back()) & 0xC0) == 0x80) created_by.pop_back();
-        if (!created_by.empty() && static_cast<unsigned char>(created_by.back()) >= 0xC0) created_by.pop_back();
-    }
+    created_by = utf8_prefix(std::move(created_by), kCreatedByLimit);   // (a key's detail may hold any character)
     return VariantState{std::move(variant), std::move(division_seen), std::move(class_seen), std::move(verified),
                         std::move(created_by), std::move(read)};
 }
@@ -1470,7 +1469,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                            auto part = fmt::format("{}{} (variant{} {})", text.empty() ? "" : "; ", c->first,
                                                    c->second.size() == 1 ? "" : "s", who);
                            if (text.size() + part.size() > kCreatedByLimit) {
-                               if (text.empty()) text = part.substr(0, kCreatedByLimit);
+                               if (text.empty()) text = utf8_prefix(std::move(part), kCreatedByLimit);
                                break;
                            }
                            text += part;

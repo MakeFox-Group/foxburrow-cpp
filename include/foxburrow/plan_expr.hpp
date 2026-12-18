@@ -130,8 +130,9 @@ public:
                   std::span<const ExprId> nodes, std::vector<FailedNode>& failed) const;
     // Per node: whether it is one of `failed` or reads one, however deep.
     std::vector<std::uint8_t> depends_on_failed(const std::vector<FailedNode>& failed) const;
+    // (phase 2; a node that fails is given 0 and listed, as in the evaluate above)
     void evaluate_atoms(std::span<const std::int64_t> atom_values, std::vector<std::int64_t>& values,
-                        std::span<const ExprId> nodes) const;
+                        std::span<const ExprId> nodes, std::vector<FailedNode>& failed) const;
     // Every node `roots` read, transitively, ascending (node 0 and kNoExpr left out); `skip` (when given, sized
     // size()) marks nodes already listed elsewhere, left out with their operands' walk continuing.
     std::vector<ExprId> closure(std::span<const ExprId> roots, const std::vector<std::uint8_t>* skip = nullptr) const;

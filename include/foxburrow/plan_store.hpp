@@ -26,9 +26,10 @@
 // prepared again from the evaluated geometry, for the asking card. Exact-tier plans are not stored (they
 // have no compiled program to prepare operators from).
 //
-// The budget ([caches] plan_disk_cache_gib): past it the least recently used keys are removed (a load or a
-// write is a use), then every body no key names. A removed key is written again at its next change if it is
-// still in memory, traced again otherwise; both are logged.
+// The budget ([caches] plan_disk_cache_gib). A sweep (at startup, and when a write takes the store past the
+// budget) removes every body no key names; then, while the store is past the budget, the least recently used
+// keys (a load or a write is a use) and with them the bodies no other key names. A removed key is written
+// again at its next change if it is still in memory, and traced again otherwise.
 
 #include "foxburrow/plan_template.hpp"
 
@@ -74,7 +75,8 @@ std::string encode_variant(const PlanVariant& variant);
 std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes);
 // A file's frame around a payload, and back (the tests'): `magic` is 4 characters. unframe throws naming
 // what is wrong (magic, format, length, checksum).
-std::string frame(std::string_view magic, const std::string& payload);
-std::string unframe(std::string_view magic, const std::string& file);
+// (`digest`: frame, the payload's SHA-256 where the caller has it already; unframe, where to put it)
+std::string frame(std::string_view magic, const std::string& payload, const std::string* digest = nullptr);
+std::string unframe(std::string_view magic, const std::string& file, std::string* digest = nullptr);
 
 }  // namespace foxburrow::plan::store

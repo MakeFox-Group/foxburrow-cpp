@@ -36,6 +36,8 @@ nlohmann::json record_json(const FpRow& row, bool patch = false) {
 
 FpCache::FpCache(std::filesystem::path dir) : dir_(std::move(dir)) {
     cache_path_ = dir_ / ".fpcache";
+    // (a rewrite a crash cut short: publish_file's temp, .fpcache.<pid>.<n>.tmp)
+    remove_stale_temps(dir_, ".fpcache.", "fp_cache");
 }
 
 void FpCache::load() {

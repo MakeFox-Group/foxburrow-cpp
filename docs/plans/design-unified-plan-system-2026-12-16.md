@@ -219,9 +219,10 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   (Gemma3Tokenizer::encode, kMinTokens): 1024 on every prompt under it, so positive.embedding.1 could never reach
   8 values while real_tokens moved every job. The same holds wherever a key's traffic keeps one size (a user's
   one canvas) while another symbol moves.
-  FIX (written 12-18): plan_cache.cpp. Each VariantState keeps the variant's read_symbols (the same walk C2
-  uses: allocation sizes, loop counts, operator geometry, plan fields, guards). r3_missing: (a) a symbol the
-  variant never reads needs min(2, legal) verified values, no range and no eighth: its plans cannot move with it,
+  FIX (written 12-18; as amended by audits 83-84 below): plan_cache.cpp. Each VariantState keeps the variant's
+  read_symbols(evaluated) (C2's walk: allocation sizes, loop counts, operator geometry, plan fields, guards; plus
+  the division nodes). r3_missing: (a) a symbol the variant never reads needs min(2, legal) verified values and
+  the verified range, no eighth: its plans cannot move with it,
   and the second value (R4 agreeing at both) is §4's "R3's second value would catch it" for a dependence the
   expressions missed; (b) a symbol verified at one value only, asked at that value, is a constant of the key in
   practice (S3's own rule: "a value that is always the same is a constant of the key"): every other symbol's
@@ -242,8 +243,7 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   AUDIT 83 (12-18, Sonnet; 0f849b9d): no HIGH. Fixed: (MEDIUM) an unread symbol trusted on two values could be
   answered past what was verified: it now also keeps the verified range (a value past it is traced; no eighth
   value), and the memo stars a symbol only when the binding lies inside every variant's verified range, so a memo
-  hit never answers where R3 would trace; (LOW) the shared key is recomputed after the trace's verification, and
-  a new variant's own answer (self-check passed) is stored under it too, so the next job at an unread value hits;
+  hit never answers where R3 would trace; (LOW) the shared key is recomputed after the trace's verification;
   (LOW) templated_memo_key stars nothing for a variant whose symbol count is not the request's (no .at() throw
   under the entry lock); (LOW) read_symbols(evaluated) also roots the division nodes (an evaluation reads them:
   R3's entries, a domain that refuses) for R3 and the memo key, C2 keeping the consumed set; (NIT) the read set
@@ -251,6 +251,12 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   size as a count and a symbol as a choice). Kept: ProgramSite::input is not stored, so a reloaded variant counts
   an input's storage as a read (conservative: more verification, never less); a dependence through a plain
   number is S1's to refuse (raw_size records a guard, which reads the symbol), the periodic check behind it.
+  AUDIT 84 (12-18, Sonnet; c8ba922d): no HIGH/MEDIUM. Fixed (7424a577): (LOW) templated_memo_key tests the set
+  non-empty before its range (a symbol with no legal value would have read end()); (LOW) the store of a new
+  variant's own answer under the shared key removed (a new variant has one verified value of each symbol, so it
+  stars nothing: the store never served another value, as its comment claimed); (NIT) the unread rule tests the
+  value count before the range, so its "verified at 1 of 2" reason is reachable and says what is missing; the
+  FIX text above corrected (range kept, the evaluated walk).
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

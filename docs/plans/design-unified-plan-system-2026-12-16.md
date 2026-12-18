@@ -80,7 +80,7 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   44 jobs (16 TXT2IMG, 8 IMG2IMG, 20 VIDEO), all FINISHED.
   ALL PROD KINDS NOW PROVEN ON GLUCOSE except Z-Image and Flux (owner: not used): SDXL, Anima, MOSS, H3, LTX,
   tagger, text embed, vision embed, bgremove, upscale, training.
-- [ ] **E9** (FOUND 12-17 ~21:30 local, glucose's /plan after an hour of prod video: h3_dit_sample one key, four
+- [x] **E9** (FOUND 12-17 ~21:30 local, glucose's /plan after an hour of prod video: h3_dit_sample one key, four
   variants, each new video size "no variant applies: guard 19 / guard 10 does not hold"; the ninth variant
   discards the key, plan_cache.cpp:1206). plan_eval_bench --guards (new) on the live store: guard 19
   "cond + video.2*floor(h/2)*floor(w/2) <= cond + 41038" and guard 10 "3939648 <= video numel + audio numel", the
@@ -94,7 +94,7 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   (75 .cpp files with plain reads; a detector over the live store's guards for "formula == traced constant"
   found E9 and E10 only; the rest are plan machinery, loaders, host preparation and exact-tier training).
   PROOF owed: round 39 (fb_round39_h3lcm, 3 H3 LCM sizes) on the E10+E11 build.
-- [ ] **E10** (FOUND 12-17 on round 39's guards: h3_text_encode one template per prompt length, guard
+- [x] **E10** (FOUND 12-17 on round 39's guards: h3_text_encode one template per prompt length, guard
   "rule aten::view: 8192*(piece.0 + piece.4) + C == <constant>"). CAUSE: nvfp4_w4a16_linear (src/nvfp4_w4a16.cu,
   H3's Qwen text encoder's W4A16 linears) read the input's sizes plainly and built its Meta output with
   at::empty/reshape, freezing the traced token count; the .cu file escaped S1 twice: it was not listed, and
@@ -103,14 +103,14 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   for the real launch); the S1 check parses CUDA sources' host code (--cuda-host-only, --cuda-path from
   CMAKE_CUDA_COMPILER, CCCL include) and FAILS a source that does not parse (17b63041, audit 71: here-string
   grep, CCCL by glob, rule names interned in the trace). Every unlisted src/*.cu scanned with the CUDA flags.
-- [ ] **E11** (FOUND 12-17, the same scan's templated-path files): the Brownian tree's noise shape and W slab
+- [x] **E11** (FOUND 12-17, the same scan's templated-path files): the Brownian tree's noise shape and W slab
   (SDE samplers: x_like.sizes().vec()), the taggers' attention and pools (SigLIP, JTP-3, Hydra 3.5), CLIP-L/G
   attention and positions, dit_common's timestep pad read sizes plainly. FIX (49424661): all through fb::
   (Shape-typed tree, fb::randn/empty/zeros; host preparation as weight_sizes; NaFlex's batch loop pins B);
   the seven files added to FB_PLAN_CHECKED_SOURCES. Left unchecked by design (never traced): gemma4_vision
   host decode, text_embedder/diffusion_text_model loaders, upscale_op's real-run reporting, anima_image's host
   mask, prompt_embeddings' file reader, image_ops' bgremove host prep (exact tier).
-- [ ] **E12** (FOUND 12-17, the CUDA scan: 19 unlisted .cu files with plain reads, 11 with Meta branches:
+- [x] **E12** (FOUND 12-17, the CUDA scan: 19 unlisted .cu files with plain reads, 11 with Meta branches:
   group_norm_nhwc, anima_fused, moss_kernels, fp8_quant, int8_convrot, h3_vdn_kernels, ltx_pixel_norm,
   fused_norm, reduction_plan, nvfp4_quant; training kernels exact tier). Most reads are kernel launch geometry
   (only on real tensors: they sit beside data_ptr, which a Meta tensor refuses); the rest are entry checks before
@@ -123,6 +123,41 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   Also: the S1 parse test missed errors at a line's start (' error:' needed a leading space); it now matches
   them, filtering only clang's "unknown argument '-forward-unknown-to-host-compiler'" (an nvcc flag in
   compile_commands.json, ignored by the parse).
+  E9-E12 PROVEN (round 39, glucose on d000b7ed after audits 71-76; plan_rules_check PASSED): 3/3 H3 LCM jobs
+  ok, 0 errors, 0 discards. h3_dit_sample and h3_text_encode answer new sizes and prompt lengths by
+  template+verify; no stored guard compares a formula with a traced constant. The two refusals left were not
+  frozen sizes: E13 and E14. E9, E10, E11, E12 CLOSED.
+- [ ] **E13** (FOUND 12-17 reading round 39's refusals: "guard 0 does not hold at foxburrowd+0x10fe261"
+  resolved by addr2line to the unfold rule, the VAE's guards to VmmSpace::init and a string helper). CAUSE:
+  code_location printed the address less dladdr's dli_fbase, which is where the module's first segment is
+  mapped (0x400000 for foxburrowd, a non-PIE EXEC), not its load bias, so every printed site was 0x400000
+  short. addr2line wants the address less link_map::l_addr (0 for an EXEC, the base for a PIE or a shared
+  object): dladdr1(RTLD_DL_LINKMAP) [man7.org/linux/man-pages/man3/dladdr.3.html]. FIX (b277c42d). Read with
+  the fix, text encode's guard 0 is `piece.0.ids.0 <= 64` at nvfp4_w4a16.cu:343, the W4A16 GEMM's skinny-M
+  kernel choice: a real decision, two variants by design. stable_site (the branch identity) is unchanged in
+  meaning (still one number per site per build).
+- [ ] **E14** (FOUND 12-17, round 39: h3_vae_decode at 704x416 "guard 20 does not hold at rule aten::narrow",
+  `28 <= latent.3`). Every tiled decode's template split by tile count (SDXL's stored vae_decode variants
+  too: `16 <= source.3`, a third tile's start). CAUSES, three: (1) a rule's bounds precondition recorded in
+  each middle pass carries that pass's constant start (i * stride), true only at counts that reach pass i,
+  though the template folds every middle pass into one body (and the passes plan_repeat skips record no
+  guards at all); (2) the tail's start was the constant (N-2) * stride of the traced count N, so its bounds
+  held at N and above only; (3) under four tiles a tile loop is too short to fold (decide needs head + tail +
+  2 passes), so counts 2 and 3 are exact loops, and H3's two nested axes multiply: prod's 19 decode sizes on
+  glucose give 8 (rows, columns) classes, all canvases up to the single-pass cap 15, past the 8 variants a key
+  holds (the ninth discards the template). PRECEDENT: PyTorch's symbolic shapes separate a guard (selects a
+  specialisation; a broken one recompiles) from a check that only validates (torch._check, deferred to a
+  runtime assert, no recompile) [docs.pytorch.org/docs/main/compile/dynamic_shapes_core_concepts.html]. A
+  precondition cannot simply stop being a guard: E10's frozen view size was caught by aten::view's
+  element-count precondition. FIX (885ccabf): (1) GuardRecord::precondition (RuleCall::require's guards), and
+  a precondition in a FOLDED middle pass (after the represented middle pass, before the tail) is not kept:
+  the represented middle pass records the same check, so a frozen size is still caught there; (2) a tile in
+  the second half of the repeat starts at (count - (N - i)) * stride, counted from the end (the head and the
+  represented middle stay front-counted: their bounds hold at every count the template serves); (3) H3's
+  decode keys each axis's tile count class (tile_count_class in tile_starts.hpp, the one tiling rule: 1, 2,
+  3, 4+), so each key holds one variant per class pair and one serves every count of four or more tiles.
+  PROOF owed: round 40, H3 decode at 704x416, 768x512, 512x608 and 1344x768 (classes (4,2), (4,3), (3,3),
+  (7->4+, 4+)) template+verify after the first of each class; plan_rules_check.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

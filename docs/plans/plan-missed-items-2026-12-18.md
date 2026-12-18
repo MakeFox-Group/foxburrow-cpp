@@ -613,6 +613,15 @@ Bot:
   11. **A request whose size cannot be counted by the card is sent anyway** and the card decides
       (the alternative was to wait for ever on an estimate).
 
+- 7.8 OPEN (found 12-18 at the build): **check targets that no longer compile.** The check tools are outside
+  the ordinary build (EXCLUDE_FROM_ALL), so they rot unseen: `video_encoder_check` had not linked since
+  f291c75a (12-07; fixed 12-18, the native residency source is the core library's, 68a7783f);
+  `job_lifetime_check` does not compile (`tests/job_lifetime_test.cpp`: `JobResult` has a field more, and
+  `assign_stage` / `jobs_on_execution_lane` take a `Lane`, not a number). To do: build EVERY such target
+  once (`ninja -k 0` over the list CMake gives), repair each against today's types or remove the ones whose
+  subject is gone, and add a target `checks` that builds them all, built with every engine build so the next
+  rot is a build error.
+
 ### Tier 8: the unverified section, SETTLED 12-18 (each checked; what is left is an action here or above)
 Closed, nothing to do:
 - The 12-16 04:09-04:22 "restarts" of maltose, carbohydrate and the LLM VM were whole-machine reboots

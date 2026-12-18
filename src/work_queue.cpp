@@ -263,7 +263,6 @@ bool WorkQueue::admit_stage_dag(const Job& expected_attempt,
     const JobState js = jit->second->state();
     if (js == JobState::Cancelled || js == JobState::Failed || js == JobState::Done)
         return false;
-    const auto scheduling = jit->second->scheduling_snapshot();
     for (const auto& stage : stages) {
         if (!stage) throw std::invalid_argument("admit_stage_dag: null stage");
         stage->set_attempt_id(expected_attempt.attempt_id());

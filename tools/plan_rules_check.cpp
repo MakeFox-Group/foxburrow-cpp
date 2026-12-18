@@ -1255,7 +1255,8 @@ void check_store_form() {
 //   a job with no middle pass: its count is not asked, and its class is "not reached".
 // - "unevaluated": the middle passes alone run a loop whose chunk is a formula of the rows that is zero or
 //   less at every count with no middle pass, so the division counting its passes cannot be evaluated there.
-//   Such a job reads none of it: it is answered, the loop is "not reached" and the division "not evaluated".
+//   Such a job reads none of it: with two passes (the head and the tail the bodies serve from) it is
+//   answered, the loop is "not reached" and the division "not evaluated"; one pass is under the loop's floor.
 // - "kept": every pass leaves its piece allocated until after the loop (a growing body); the frees after the
 //   loop name the middle's passes as a range, which is empty at a count with no middle pass.
 // And a guard taken inside a middle pass (the slice's narrow) is not asked of a job with no middle pass.
@@ -1322,7 +1323,7 @@ void check_chunk_loops() {
     struct Case { std::string name; Made shape; std::int64_t least_traced; std::int64_t least_served; };
     for (const auto& c : {Case{"premade", Made::Premade, 3, 1}, Case{"first pass", Made::FirstPass, 4, 2},
                           Case{"freed a pass back", Made::FreedAPassBack, 4, 3}, Case{"nested", Made::Nested, 3, 1},
-                          Case{"kept", Made::Kept, 3, 1}, Case{"unevaluated", Made::Unevaluated, 4, 1}}) {
+                          Case{"kept", Made::Kept, 3, 1}, Case{"unevaluated", Made::Unevaluated, 4, 2}}) {
         for (const std::int64_t traced_passes : {c.least_traced, std::int64_t{6}}) {
             try {
                 const auto compiled = trace_at(c.name, c.shape, traced_passes * kChunk - 3);

@@ -294,6 +294,9 @@ void set_entry(PlanTrace::State& state, const at::Tensor& tensor, Layout layout,
         cell = had->cell;
         cell->settled = cell->settled || settled;
     } else {
+        // (the layout the tensor had is no longer the tensor's: a view made from it keeps that cell, which
+        // is now settled from its own record alone, never compared with what the tensor has become)
+        if (had) had->cell->tensor.reset();
         cell = std::make_shared<LayoutCell>();
         cell->settled = settled;
     }

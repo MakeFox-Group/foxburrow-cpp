@@ -531,7 +531,7 @@ void tally_store() {
     try {
         store_bytes = list_store(dir).bytes;
     } catch (const std::exception& e) {
-        spdlog::warn("[plan-store] cannot list {} ({}): the budget is held against the last count", dir.string(), e.what());
+        spdlog::warn("[plan-store] cannot list {} ({}): the budget goes by the last count that succeeded (none yet: an empty store)", dir.string(), e.what());
     }
 }
 
@@ -688,9 +688,9 @@ void writer() {
             }
         } catch (const std::exception& e) {
             spdlog::warn("[plan-store] {} failed: {}", boot ? "the startup sweep" : "saving a template", e.what());
-            // (the tally a sweep leaves is what the budget is held against: without it the store would
-            // count as empty until the next sweep, which only the tally asks for)
-            if (boot) tally_store();
+            // (the tally is what the budget is held against, and a sweep cut short leaves it at what it
+            // listed before it removed anything: counted again)
+            tally_store();
         }
     }
 }

@@ -1045,7 +1045,7 @@ private:
         std::vector<torch::Tensor> inputs;
         std::shared_ptr<const std::string> execution;
         // The encode hold this claim runs under (an encode's claim always has one): released with the claim.
-        std::optional<EncodeHold> encode_hold;
+        std::optional<EncodeHold> encode_hold = std::nullopt;
     };
     // The fields every claim starts from. Empty, with the reason, when the stage names no member.
     [[nodiscard]] std::optional<StageClaim> make_stage_claim_(const Stage& stage, const std::string& family,
@@ -1125,7 +1125,7 @@ private:
         bool weights_done = false;
         // Its encode's hold, from the mark (reserve_encode) until the encode's claim takes it. While it is
         // here the card keeps its last idle lane for that encode (see try_claim_stage).
-        std::optional<EncodeHold> encode_hold;
+        std::optional<EncodeHold> encode_hold = std::nullopt;
     };
     // Per-card job ownership outlives individual stage claims. In particular,
     // video:1 must remain held while a video job moves from text encode through

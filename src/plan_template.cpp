@@ -2292,9 +2292,10 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     }
     for (const auto& d : divisions_) {
         const auto operands = pool_.operands(d);
-        // (a division this job could not evaluate, in a pass it does not run: its own class, not the class
-        // the zeros standing for its operands would give)
-        if (!tainted.empty() && (tainted[operands[0]] || tainted[operands[1]])) {
+        // (a division this job could not evaluate, in a pass it does not run -- its divisor is not positive
+        // there, or an operand of its could not be evaluated: its own class, not the class the values
+        // standing in would give)
+        if (!tainted.empty() && tainted[d]) {
             result.signature.division_class.push_back(kDivisionNotEvaluated);
             continue;
         }

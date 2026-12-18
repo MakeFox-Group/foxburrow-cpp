@@ -294,8 +294,12 @@ std::vector<Case> cases() {
         return {fb::matmul(in({d[0], 1, d[1], d[2]}), in({2, d[2], 3}).transpose(-1, -2).transpose(-1, -2))}; }});
     c.push_back({"matmul_bcast_rank", abc, [](D d) -> T {
         return {fb::matmul(in({d[0], 2, d[1], d[2]}), in({1, d[2], 3}))}; }});
-    c.push_back({"matmul_3d_vec_batched", abc, [](D d) -> T {
-        return {fb::matmul(in({d[0], d[1], d[2]}).transpose(1, 2).transpose(1, 2), in({d[2]}))}; }});
+    c.push_back({"matmul_3d_vec_batched", abc, [](D d) -> T {   // (a's rows do not view: the vector bmm path)
+        return {fb::matmul(in({d[1], d[0], d[2]}).transpose(0, 1), in({d[2]}))}; }});
+    c.push_back({"matmul_1d_3d_fold", abc, [](D d) -> T {       // (b transposed views as rows: the fold to mv)
+        return {fb::matmul(in({d[1]}), in({d[2], d[0], d[1]}).transpose(-1, -2))}; }});
+    c.push_back({"matmul_empty_fold", abc, [](D d) -> T {       // (an empty operand always folds)
+        return {fb::matmul(in({0, d[0], d[1]}).transpose(0, 1), in({d[1], d[2]}))}; }});
     c.push_back({"linear", abc, [](D d) -> T { return {fb::linear(in({d[0], d[1], 8}), in({6, 8}, kF), in({6}))}; }});
     c.push_back({"linear_t", abc, [](D d) -> T {
         return {fb::linear(in({d[0], 8, d[1]}).transpose(1, 2), in({6, 8}, kF), in({6}))}; }});

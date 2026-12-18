@@ -604,8 +604,9 @@ at::Tensor matmul(const at::Tensor& a, const at::Tensor& b) {
         for (std::int64_t i = 0; i + 2 < dim_t1 && fold; ++i)
             fold = !(fb::stride(t1, i) != fb::stride(t1, i + 1) * fb::dim(t1, i + 1));
     if (fold) {
-        const bool transpose = dim_b > dim_a;
-        const auto t2 = !transpose ? b : dim_a == 2 ? a.t() : a;
+        // (with no operand requiring grad a 2-D a never folds, so when b is the larger a is the vector: LibTorch's
+        //  a.t() operand and its transposed-and-copied matrix output are reached only through requires_grad)
+        const auto& t2 = a_larger ? b : a;
         Shape output_shape = fb::shape(t1);
         const Dim last = output_shape.back();
         output_shape.pop_back();
@@ -614,8 +615,7 @@ at::Tensor matmul(const at::Tensor& a, const at::Tensor& b) {
         const auto t1_folded = fb::reshape(t1, {folded, last});
         if (t2.dim() == 2) {
             output_shape.push_back(fb::dim(t2, 1));
-            const auto output = fb::view(at::mm(t1_folded, t2), output_shape);   // (_unsafe_view there)
-            return transpose ? output.transpose(-2, -1).contiguous() : output;
+            return fb::view(at::mm(t1_folded, t2), output_shape);   // (_unsafe_view there)
         }
         return fb::view(at::mv(t1_folded, t2), output_shape);
     }

@@ -52,6 +52,9 @@ std::size_t close_idle_video_encoders_fitting_none(int device,
 // native resources remain quarantined and library exit handlers cannot run.
 bool shutdown_video_encoder_pool() noexcept;
 StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& inputs, int device);
+// The (width, height) an encode's first input (its decoded clip, NCHW or NHWC RGB) is encoded at; throws
+// when it is not a clip the encoder takes.
+std::pair<int, int> video_encoder_frame_size(const std::vector<torch::Tensor>& inputs);
 
 // A card's NVENC session promised to one encode (its execution owner) until that encode leases it or the
 // promise is released. reuse: an idle open session at least the video's size, its surfaces already

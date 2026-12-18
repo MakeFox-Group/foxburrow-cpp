@@ -1821,7 +1821,7 @@ std::size_t close_idle_video_encoders_fitting_none(int device,
 bool shutdown_video_encoder_pool() noexcept {
     return VideoEncoderPool::shutdown();
 }
-StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& inputs, int device) {
+std::pair<int, int> video_encoder_frame_size(const std::vector<torch::Tensor>& inputs) {
     TORCH_CHECK(!inputs.empty() && inputs.front().defined(), "video encoder plan requires decoded frames");
     const auto& frames = inputs.front();
     TORCH_CHECK(frames.dim() == 4 && frames.size(0) > 0 && (frames.size(1) == 3 || frames.size(3) == 3),
@@ -1831,6 +1831,11 @@ StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& 
     const auto width = frames.size(3) == 3 ? frames.size(2) : frames.size(3);
     TORCH_CHECK(width > 0 && height > 0 && width <= INT_MAX && height <= INT_MAX && !(width & 1) && !(height & 1),
                 "video encoder requires positive even geometry in the native dimension range");
+    return {static_cast<int>(width), static_cast<int>(height)};
+}
+StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& inputs, int device) {
+    const auto [width, height] = video_encoder_frame_size(inputs);
+    const auto& frames = inputs.front();
     TORCH_CHECK(VideoEncoderPool::supports(device, width, height), "video geometry exceeds the NVENC cap");
     StageResourcePlan plan; plan.representation = "nvenc-h264";
     // (the frames it holds: Stage::resource_plans_for_inputs adds every input, retained on the card or copied

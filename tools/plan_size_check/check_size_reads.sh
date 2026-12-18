@@ -13,8 +13,26 @@ if [ -n "$headers" ]; then
         "$query" > "$scratch"
     query="$scratch"
 fi
-out="$(clang-query -p "$build" --extra-arg=-Wno-error -f "$query" "$source" 2>&1)" || {
+# A CUDA source is parsed as its host code (the traced side: Meta branches and launch set-up) with the toolkit
+# that compiles it: CMAKE_CUDA_COMPILER's (passed as FB_CUDA_ROOT), else nvcc's on the PATH, else /usr/local/cuda's.
+cuda_args=()
+case "$source" in
+    *.cu)
+        root="${FB_CUDA_ROOT:-}"
+        if [ -z "$root" ]; then
+            nvcc="$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)"
+            root="$(dirname "$(dirname "$(readlink -f "$nvcc")")")"
+        fi
+        cuda_args=(--extra-arg=--cuda-host-only "--extra-arg=--cuda-path=$root"
+                   "--extra-arg=-isystem$root/targets/x86_64-linux/include/cccl");;
+esac
+out="$(clang-query -p "$build" --extra-arg=-Wno-error "${cuda_args[@]}" -f "$query" "$source" 2>&1)" || {
     echo "$out" >&2; echo "plan size check: clang-query failed on $source" >&2; exit 1; }
+# (a source that does not parse is a failure, never an empty pass: clang-query reports 0 matches for it)
+if printf '%s\n' "$out" | grep -qE ' (fatal )?error: '; then
+    printf '%s\n' "$out" | grep -E ' (fatal )?error: ' >&2
+    echo "plan size check: $source does not parse" >&2; exit 1
+fi
 matches="$(printf '%s\n' "$out" | grep -c ': note: "root" binds here' || true)"
 if [ "$matches" -ne 0 ]; then
     printf '%s\n' "$out" | grep -A2 ': note: "root" binds here' >&2

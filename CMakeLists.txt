@@ -692,6 +692,7 @@ add_custom_command(TARGET foxburrowd POST_BUILD
 # sources are not parsed by clang-query against nvcc's flags: their Meta branches are kept on fb:: by review.
 set(FB_PLAN_CHECKED_SOURCES
     src/minimax_h3_dit.cpp
+    src/nvfp4_w4a16.cu
     src/minimax_h3_pipeline.cpp
     src/minimax_h3_audio_vae.cpp
     src/minimax_h3_vae.cpp
@@ -759,11 +760,16 @@ if(FB_CLANG_QUERY AND NOT FB_PLAN_SIZE_CHECK STREQUAL "OFF")
         string(REPLACE "${_fb_meta}" "\\${_fb_meta}" _fb_header_regex "${_fb_header_regex}")
     endforeach()
     string(REPLACE ";" "|" _fb_header_regex "${_fb_header_regex}")
+    # (the toolkit that compiles the CUDA sources: their host code is checked with it)
+    get_filename_component(_fb_cuda_root "${CMAKE_CUDA_COMPILER}" REALPATH)
+    get_filename_component(_fb_cuda_root "${_fb_cuda_root}" DIRECTORY)
+    get_filename_component(_fb_cuda_root "${_fb_cuda_root}" DIRECTORY)
     foreach(_fb_source ${FB_PLAN_CHECKED_SOURCES})
         string(REPLACE "/" "_" _fb_name ${_fb_source})
         set(_fb_stamp ${CMAKE_BINARY_DIR}/plan_size_check/${_fb_name}.stamp)
         add_custom_command(OUTPUT ${_fb_stamp}
-            COMMAND bash ${CMAKE_SOURCE_DIR}/tools/plan_size_check/check_size_reads.sh
+            COMMAND ${CMAKE_COMMAND} -E env "FB_CUDA_ROOT=${_fb_cuda_root}"
+                    bash ${CMAKE_SOURCE_DIR}/tools/plan_size_check/check_size_reads.sh
                     ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR}/tools/plan_size_check/size_reads.query
                     ${CMAKE_SOURCE_DIR}/${_fb_source} "${_fb_header_regex}"
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/plan_size_check

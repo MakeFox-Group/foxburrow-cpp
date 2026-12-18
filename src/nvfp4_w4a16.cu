@@ -182,8 +182,9 @@ __global__ void nvfp4_dequant_kernel(const unsigned char* __restrict__ wq,
                               const at::Tensor& w_scale_plain,
                               float global_scale)
 {
-    const int64_t N = w_fp4.size(0);
-    const int64_t K = w_fp4.size(1) * 2;
+    const auto weight_sizes = fb::weight_sizes(w_fp4);   // (a weight: constants of the key)
+    const int64_t N = weight_sizes.at(0);
+    const int64_t K = weight_sizes.at(1) * 2;
     auto out = at::empty({N, K}, w_fp4.options().dtype(torch::kBFloat16));
 
     if (w_fp4.is_meta()) return out;
@@ -308,8 +309,11 @@ at::Tensor nvfp4_w4a16_linear(const at::Tensor& x_bf16,
     TORCH_CHECK((x_bf16.is_cuda() && w_fp4.is_cuda()) || (x_bf16.is_meta() && w_fp4.is_meta()), "nvfp4_w4a16: CUDA only");
     TORCH_CHECK(w_fp4.dim() == 2, "nvfp4_w4a16: weight must be 2-D");
 
-    const int64_t N = w_fp4.size(0);
-    const int64_t K = w_fp4.size(1) * 2;
+    // (the weights' sizes are constants of the key; the input's through fb::, so its row count stays a formula in
+    //  a plan: read plainly it froze the traced token count into every H3 text template, E10)
+    const auto weight_sizes = fb::weight_sizes(w_fp4);
+    const int64_t N = weight_sizes.at(0);
+    const int64_t K = weight_sizes.at(1) * 2;
     TORCH_CHECK(x_bf16.size(-1) == K, "nvfp4_w4a16: x inner ", x_bf16.size(-1),
                 " != weight K ", K);
     TORCH_CHECK(K % (kThreads * kPerThr) == 0 || K % kPerThr == 0,
@@ -317,10 +321,11 @@ at::Tensor nvfp4_w4a16_linear(const at::Tensor& x_bf16,
     TORCH_CHECK(w_scale_plain.size(0) == N && w_scale_plain.size(1) == K / kBlock,
                 "nvfp4_w4a16: scale must be [N, K/16] and UNswizzled");
 
-    auto sizes = x_bf16.sizes().vec();
-    auto x2 = x_bf16.reshape({-1, K}).contiguous();
+    auto sizes = fb::shape(x_bf16);
+    auto x2 = fb::gemm_rows(x_bf16, K).contiguous();
     if (x2.scalar_type() != torch::kBFloat16) x2 = x2.to(torch::kBFloat16);
-    const int64_t M = x2.size(0);
+    const auto M = fb::dim(x2, 0);   // (the path below is a decision on it: a guard in a plan)
+    const bool has_bias = bias.defined() && fb::weight_numel(bias) > 0;
 
     // ABOVE A FEW DOZEN TOKENS, DEQUANTISE AND LET cuBLAS DO IT.
     //
@@ -351,18 +356,19 @@ at::Tensor nvfp4_w4a16_linear(const at::Tensor& x_bf16,
         // bus; only a single layer is ever expanded, transiently.
         auto w_bf16 = nvfp4_dequant_fast(w_fp4, w_scale_plain, global_scale);
         auto y = fb::matmul(x2, w_bf16.t());
-        if (bias.defined() && bias.numel() > 0) y = y + bias.to(y.scalar_type());
+        if (has_bias) y = y + bias.to(y.scalar_type());
         sizes.back() = N;
-        return y.reshape(sizes);
+        return fb::reshape(y, sizes);
     }
 
     sizes.back() = N;
-    auto y = at::empty({M, N}, x2.options());
+    auto y = fb::empty({M, N}, x2.options());
 
     if (x_bf16.is_meta()) {
-        auto bias_bf16 = bias.defined() && bias.numel() ? bias.to(torch::kBFloat16).contiguous() : at::Tensor();
-        return y.reshape(sizes);
+        auto bias_bf16 = has_bias ? bias.to(torch::kBFloat16).contiguous() : at::Tensor();
+        return fb::reshape(y, sizes);
     }
+    const int64_t m = M.value();   // (a launch: never in a plan, which returned above)
     const c10::cuda::CUDAGuard guard(x_bf16.device());
     auto stream = at::cuda::getCurrentCUDAStream(x_bf16.device().index());
 
@@ -371,13 +377,13 @@ at::Tensor nvfp4_w4a16_linear(const at::Tensor& x_bf16,
     // from under a kernel that has not run yet.
     at::Tensor bias_bf16;
     const __nv_bfloat16* bias_ptr = nullptr;
-    if (bias.defined() && bias.numel() > 0) {
+    if (has_bias) {
         bias_bf16 = bias.to(torch::kBFloat16).contiguous();
         bias_ptr  = reinterpret_cast<const __nv_bfloat16*>(bias_bf16.data_ptr());
     }
 
     const dim3 grid(static_cast<unsigned>(N),
-                    static_cast<unsigned>((M + kMTile - 1) / kMTile));
+                    static_cast<unsigned>((m + kMTile - 1) / kMTile));
     nvfp4_w4a16_kernel<<<grid, kThreads, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x2.data_ptr()),
         reinterpret_cast<const unsigned char*>(w_fp4.data_ptr()),
@@ -385,10 +391,10 @@ at::Tensor nvfp4_w4a16_linear(const at::Tensor& x_bf16,
         global_scale,
         bias_ptr,
         reinterpret_cast<__nv_bfloat16*>(y.data_ptr()),
-        static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
+        static_cast<int>(m), static_cast<int>(N), static_cast<int>(K));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-    return y.reshape(sizes);
+    return fb::reshape(y, sizes);
 }
 
 }  // namespace foxburrow::nvfp4

@@ -146,6 +146,12 @@ void Gpus::move_job_reservation(const std::string& job, std::uint64_t attempt, i
             card->release_job_reservation(job, attempt);
 }
 
+Gpu* Gpus::card_holding_job(const std::string& job, std::uint64_t attempt) {
+    for (auto& card : cards_)
+        if (card && card->has_job_reservation(job, attempt)) return card.get();
+    return nullptr;
+}
+
 Lane& Gpus::lane(int logical_index) {
     if (logical_index < 0 || static_cast<std::size_t>(logical_index) >= lanes_.size()) {
         throw GpusError(

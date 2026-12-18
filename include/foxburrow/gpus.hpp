@@ -95,6 +95,8 @@ public:
     // (Job::weights_done: the job's reservations stop holding lanes and slots)
     void mark_job_reservations_weights_done(const std::string& job, std::uint64_t attempt);
     void move_job_reservation(const std::string& job, std::uint64_t attempt, int cuda_index);
+    // The first card that holds a row for the job's attempt, or null.
+    [[nodiscard]] Gpu* card_holding_job(const std::string& job, std::uint64_t attempt);
 
 private:
     Gpus() = default;

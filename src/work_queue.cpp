@@ -744,24 +744,72 @@ void WorkQueue::on_stage_complete(const StageId& id) {
         }
     }
     // The video's last weighted stage is done: what is left (its encode) uses
-    // the card's encoder and no model (Stage::uses_model_weights), so the job
-    // lets go of the card's lane and video slot (Gpu::JobReservation::
-    // weights_done) and of its main-lane slot (Job::counts_toward_main_lane),
-    // and the next job starts during the encode. Prep stages are not weighed:
-    // they run off the cards, on no lane (the encode's host-storage prep waits
-    // for the decodes, so it is still to run when the last of them completes).
+    // the card's encoder and no model (Stage::uses_model_weights). THE MARK
+    // (design 1.1, 2026-12-18): the encode's session and memory are reserved
+    // first (Gpu::reserve_encode, on the card that holds the decoded clip, else
+    // the card that holds the job), and only then does the job let go of the
+    // card's lane and video slot (Gpu::JobReservation::weights_done) and of its
+    // main-lane slot (Job::counts_toward_main_lane), so the next job starts
+    // during the encode and can never take what the encode needs. When the hold
+    // cannot be taken the job keeps its lane and slot until its encode is done.
+    // Prep stages are not weighed: they run off the cards, on no lane (the
+    // encode's host-storage prep waits for the decodes, so it is still to run
+    // when the last of them completes).
     const auto runs_on_card = [](const auto& stage) { return stage->role() != StageRole::Prep; };
-    if (std::ranges::any_of(unfinished, runs_on_card)
+    if (Gpus::initialised() && std::ranges::any_of(unfinished, runs_on_card)
         && std::ranges::none_of(unfinished, [&](const auto& stage) {
                return runs_on_card(stage) && stage->uses_model_weights();
            })) {
-        completed_owner->mark_weights_done();
-        if (Gpus::initialised())
-            Gpus::instance().mark_job_reservations_weights_done(completed_owner->id(),
-                                                                completed_owner->attempt_id());
-        if (bus_) {
-            try { bus_->publish(JobWeightsDone{completed_owner->id(), completed_owner->attempt_id()}); }
-            catch (...) {}
+        std::vector<std::shared_ptr<Stage>> encodes;
+        for (const auto& stage : unfinished)
+            if (runs_on_card(stage)) encodes.push_back(stage);
+        const auto& job = completed_owner->id();
+        const auto attempt = completed_owner->attempt_id();
+        if (encodes.size() != 1) {
+            spdlog::error("[encode-hold] job={} attempt={} has {} weightless stages left (defect: one encode is "
+                          "expected); it keeps its lane", job, attempt, encodes.size());
+        } else {
+            auto& gpus = Gpus::instance();
+            Gpu* held = nullptr;
+            int asked = -1;
+            std::string reason;
+            try {
+                StageBus* bus = nullptr;
+                {
+                    std::lock_guard lk(mu_);
+                    bus = stage_bus_;
+                }
+                const auto inputs = bus ? encodes.front()->retained_inputs(*bus) : std::vector<torch::Tensor>{};
+                if (inputs.empty() || !inputs.front().defined() || !inputs.front().is_cuda()) {
+                    reason = "its decoded clip is not on a card";
+                } else {
+                    Gpu* const clip_card = &gpus.card(inputs.front().device().index());
+                    Gpu* const row_card = gpus.card_holding_job(job, attempt);
+                    for (Gpu* const card : {clip_card, row_card == clip_card ? nullptr : row_card}) {
+                        if (!card) continue;
+                        asked = card->cuda_index();
+                        if (card->reserve_encode(*encodes.front(), completed_owner, inputs, reason)) {
+                            held = card;
+                            break;
+                        }
+                    }
+                }
+            } catch (const std::exception& error) {
+                reason = error.what();
+                if (const auto line = reason.find('\n'); line != std::string::npos) reason.resize(line);
+            }
+            if (held) {
+                // (rows of this job on other cards stop holding lanes, then go as at a migration)
+                gpus.mark_job_reservations_weights_done(job, attempt);
+                gpus.move_job_reservation(job, attempt, held->cuda_index());
+                if (bus_) {
+                    try { bus_->publish(JobWeightsDone{job, attempt}); }
+                    catch (...) {}
+                }
+            } else {
+                spdlog::warn("[encode-hold] action=refused job={} attempt={} cuda={} reason={} (it keeps its lane "
+                             "and slot until its encode is done)", job, attempt, asked, reason);
+            }
         }
     }
     // Every declared encoded-input consumer has returned and published its

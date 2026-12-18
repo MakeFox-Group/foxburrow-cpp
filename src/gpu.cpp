@@ -48,6 +48,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <utility>
 #include <unistd.h>   // ::getpid() for the NVML self-usage lookup
 
 namespace foxburrow {

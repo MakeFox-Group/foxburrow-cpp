@@ -359,21 +359,25 @@ std::shared_ptr<const Qwen3Tokenizer> moss_tokenizer() {
     return tokenizer;
 }
 
-const MossDistillSpace& moss_distill_space() {
-    static std::mutex mutex;
-    static std::optional<MossDistillSpace> cached;
-    std::lock_guard lock(mutex);
-    if (cached) return *cached;
+// (read again when its file changes, as the tokenizer above is: a data space replaced on disk is the one
+// the next job samples in, with no restart)
+std::shared_ptr<const MossDistillSpace> moss_distill_space() {
+    static VersionedFileCache<MossDistillSpace> cache;
     const auto path = moss_path(moss_settings().distill_dir) / "dataspace.safetensors";
-    const auto file = SafetensorsFile::open(path);
-    MossDistillSpace space;
-    space.mix = file->materialize("latent_mix.Q").to(torch::kFloat32).clone();
-    const auto codes = file->materialize("step_codes").to(torch::kFloat32).contiguous();
-    for (int64_t i = 0; i < fb::weight_numel(codes); ++i) space.step_codes.push_back(codes.data_ptr<float>()[i]);
-    if (fb::weight_sizes(space.mix) != std::vector<std::int64_t>{128, 128} || space.step_codes.empty())
-        throw std::runtime_error("MOSS distillation data space has unexpected geometry");
-    cached = std::move(space);
-    return *cached;
+    std::error_code error;
+    auto space = cache.get(path, [](const std::filesystem::path& source) {
+        const auto file = SafetensorsFile::open(source);
+        auto loaded = std::make_shared<MossDistillSpace>();
+        loaded->mix = file->materialize("latent_mix.Q").to(torch::kFloat32).clone();
+        const auto codes = file->materialize("step_codes").to(torch::kFloat32).contiguous();
+        for (int64_t i = 0; i < fb::weight_numel(codes); ++i) loaded->step_codes.push_back(codes.data_ptr<float>()[i]);
+        if (fb::weight_sizes(loaded->mix) != std::vector<std::int64_t>{128, 128} || loaded->step_codes.empty())
+            throw std::runtime_error("MOSS distillation data space has unexpected geometry");
+        return VersionedFileCache<MossDistillSpace>::Loaded{std::shared_ptr<const MossDistillSpace>(std::move(loaded)), 0};
+    }, &error);
+    if (!space)
+        throw std::runtime_error("MOSS distillation data space is unavailable: " + path.string() + " (" + error.message() + ")");
+    return space;
 }
 
 // ---- schedules ------------------------------------------------------------------
@@ -2110,7 +2114,8 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     // ---- the distilled 8-step data-space sampler ----
     if (distilled_request(req)) {
         if (hires) throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant has no hires pass");
-        const auto& space = moss_distill_space();
+        const auto held_space = moss_distill_space();
+        const auto& space = *held_space;
         const int steps = std::min<int>(schedule.steps, static_cast<int>(space.step_codes.size()));
         // The distillation's fp32 time MLP and modulation biases, for this stage.
         MossTimeOverride time;

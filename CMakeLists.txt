@@ -212,7 +212,11 @@ endif()
 # The CCCL LibTorch's CUDA kernels were built with: its build-version's +cuXYZ names CUDA X.Y's toolkit.
 # src/torch_cub_sizes.cu asks CUB's size queries of that same CCCL (its include/cccl first, for that file
 # alone), so a planned CUB temp block is the one LibTorch allocates (CUB tunes its tiles per release).
-if(_fb_torch_ver MATCHES "\\+cu([0-9]+)([0-9])$")
+# (FB_TORCH_CCCL names it on a machine whose toolkit is not under /usr/local/cuda-X.Y)
+set(FB_TORCH_CCCL "" CACHE PATH "The CCCL include directory of the CUDA toolkit LibTorch was built with")
+if(FB_TORCH_CCCL)
+    set(_fb_torch_cccl "${FB_TORCH_CCCL}")
+elseif(_fb_torch_ver MATCHES "\\+cu([0-9]+)([0-9])$")
     set(_fb_torch_cccl "/usr/local/cuda-${CMAKE_MATCH_1}.${CMAKE_MATCH_2}/include/cccl")
 endif()
 if(NOT _fb_torch_cccl OR NOT EXISTS "${_fb_torch_cccl}/cub/version.cuh")

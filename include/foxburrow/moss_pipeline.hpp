@@ -306,7 +306,7 @@ struct MossDistillSpace {
     torch::Tensor mix;      // [128, 128] fp32
     std::vector<double> step_codes;
 };
-const MossDistillSpace& moss_distill_space();
+std::shared_ptr<const MossDistillSpace> moss_distill_space();   // its file's current version
 
 // The sizes a MOSS stage reads from its request and prepared prompt rather than from its inputs: the patched
 // latent's sides (/16 pixels) of the request and of its hires target, and each prepared prompt's token count

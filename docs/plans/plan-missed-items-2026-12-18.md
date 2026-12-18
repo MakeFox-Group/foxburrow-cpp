@@ -916,6 +916,10 @@ Bot, embedding removal (2762d583), with Tier 5.4:
       "birefnet appears as a templated key (keys 1, variants 1)" was the check that would have said so; it
       had not been read. To test after the next build: one background removal, the key answered `template`
       after a restart.
+      AUDITED (Sonnet on 7a466f5a): no HIGH or MEDIUM; LOW, the module's construction and weight restore
+      ran with the trace recording (the siblings pause it): FIXED, paused as theirs; LOW, BiRefNet's
+      sources (`birefnet*.cpp`) are not under the S1 size check and read sizes plainly: safe while both
+      sides are key counts, said in a comment at the shape; putting them under S1 is with 7.8's sweep.
     - **2.3 T4 PASSED 15:00** (restart on the same binary; build id and directory the same, nothing removed):
       `round42_rrdb_t0` and `round42_ltxpads` again, 5 of 5 ok. Of 80 plan lines after the restart: 39
       `template`, 15 `template+verify` (R3 coverage is the process's, not the store's: a stored variant is

@@ -349,6 +349,26 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   2.1 KB in all, the design's earlier "2,000" corrected); (LOW) a discard on a work figure that is not finite
   now says "(not finite)", so a NaN-made discard (none is possible today: every producer is a finite sum or
   product of integers) is named for what it is; (NIT) bounded_text's comment states limit + 3.
+  ROUND 43 (12-18 03:39, build 160e03a8, fb_round41_regional 12 jobs): PASSED 12/12. E17 PROVEN (every hires
+  regional job ran). E18 CAUSE FOUND by the diagnosis: the two differing uses are the regional mask blur's
+  separable convolutions (input [4,1,152,180] and [4,1,228,104] at 832x1216). The template's compute is
+  4*152*(180-95+1)*95 against the trace's 4*152*104*77: the template convolved with a 95-tap kernel, the
+  kernel of the size it was compiled at (1024x1024: latent 128, radius ceildiv(9*128,25) = 47, k = 95), on
+  inputs of the evaluated size. Baselines were 0 on both sides, and the trace's variant matched the trace, so
+  nothing else was involved. Root cause: the convolution use (meta_operator_plan.cpp convolution_use_of) took
+  the weight's sizes and strides as constants, which is right for a parameter but not for a weight the stage
+  computes. The blur's gaussian is fb::arange(2r+1) viewed [1,1,k,1] / [1,1,1,k], with r a formula of the
+  latent sides (region_feather_radius). Every template of a regional stage therefore prepared a cuDNN
+  convolution of the wrong geometry for any other size. R4 caught it first (the discards); a template served
+  without verification would have failed at run time with "convolution geometry omitted".
+  FIX (E18): the convolution use takes each operand, input and weight alike, as the trace knows it
+  (layout_of: a parameter's constant layout, a computed tensor's expressions). A normalised copy is a dense
+  layout in the suggested format, explained as the operator's temporary, through one helper for both
+  operands. simulated_convolution passes its parameter weight's constant layout. constant_layout
+  (plan_trace.cpp) is exported for this instead of writing a second copy. The same duplication search found
+  layer norm explaining its gamma/beta copies with constant shapes; they now take fb::shape of the operand,
+  as its input copy already did. Searched: every other constant_shape operand site is either outside a trace
+  (attention's no-trace fallback) or a packed parameter (image_family conversion).
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

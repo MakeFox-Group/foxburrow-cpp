@@ -40,6 +40,9 @@ struct Layout {
     Dim offset{0};
     bool operator==(const Layout&) const = delete;   // compare traced values or expressions explicitly
 };
+// A tensor's own sizes, strides and offset as constants (the layout of a tensor no trace explains: a
+// parameter, or anything outside a trace).
+Layout constant_layout(const at::Tensor& tensor);
 // Dense strides for `sizes` (row-major).
 Shape contiguous_strides(const Shape& sizes);
 // Dense strides for `sizes` in the dimension order of `order` (order[0] the innermost dimension).

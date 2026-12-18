@@ -252,8 +252,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_meta(
     const auto gamma = affine_weight.defined() ? affine_weight.contiguous() : at::Tensor();
     const auto beta = affine_bias.defined() ? affine_bias.contiguous() : at::Tensor();
     if (!contiguous.is_same(input)) explain_scratch(contiguous, fb::shape(input));
-    if (gamma.defined() && !gamma.is_same(affine_weight)) explain_scratch(gamma, plan::constant_shape(gamma.sizes().vec()));
-    if (beta.defined() && !beta.is_same(affine_bias)) explain_scratch(beta, plan::constant_shape(beta.sizes().vec()));
+    // (each copy explained by its operand's shape as the trace knows it: a parameter's constant, a computed
+    //  affine tensor's expressions)
+    if (gamma.defined() && !gamma.is_same(affine_weight)) explain_scratch(gamma, fb::shape(affine_weight));
+    if (beta.defined() && !beta.is_same(affine_bias)) explain_scratch(beta, fb::shape(affine_bias));
     auto output = at::empty_like(contiguous, {}, at::MemoryFormat::Contiguous);
     const auto options = input.options().dtype(at::toAccumulateType(input.scalar_type(), true));
     auto mean = at::empty({rows}, options);
@@ -328,17 +330,16 @@ at::Tensor index_select_meta(const at::Tensor& input, std::int64_t dim,
 // offset]; flags [transposed, groups, dtype, deterministic, tf32, workspace limit, stride, padding, dilation,
 // output padding (one per spatial axis each)]. Under a MetaOperatorPlanningScope (its workspace limit).
 struct ConvolutionUse { plan::Shape geometry; std::vector<std::int64_t> flags; };
-ConvolutionUse convolution_use_of(const plan::Layout& input, const at::Tensor& weight, bool transposed,
+ConvolutionUse convolution_use_of(const plan::Layout& input, const plan::Layout& weight, bool transposed,
                                   std::int64_t groups, c10::ScalarType dtype,
                                   const std::array<std::vector<std::int64_t>, 4>& lists) {
     ConvolutionUse use;
     use.geometry.push_back(plan::Dim(static_cast<std::int64_t>(input.sizes.size())));
-    use.geometry.insert(use.geometry.end(), input.sizes.begin(), input.sizes.end());
-    use.geometry.insert(use.geometry.end(), input.strides.begin(), input.strides.end());
-    use.geometry.push_back(input.offset);
-    for (const auto v : weight.sizes()) use.geometry.push_back(plan::Dim(v));
-    for (const auto v : weight.strides()) use.geometry.push_back(plan::Dim(v));
-    use.geometry.push_back(plan::Dim(weight.storage_offset()));
+    for (const auto* layout : {&input, &weight}) {
+        use.geometry.insert(use.geometry.end(), layout->sizes.begin(), layout->sizes.end());
+        use.geometry.insert(use.geometry.end(), layout->strides.begin(), layout->strides.end());
+        use.geometry.push_back(layout->offset);
+    }
     use.flags = {transposed ? 1 : 0, groups, static_cast<std::int64_t>(dtype),
                  (at::globalContext().deterministicCuDNN() || train::DeterministicScope::enabled()) ? 1 : 0,
                  at::globalContext().allowTF32CuDNN() ? 1 : 0,
@@ -376,46 +377,37 @@ at::Tensor convolution_meta_impl(const at::Tensor& input, const at::Tensor& weig
     auto output = at::empty_strided(shape,
         convolution_output_strides(normalized.strides().vec(), shape), options);
     if (MetaOperatorPlanningScope::current()) {
-        // One library operator use (§5.3): the input's sizes, strides and offset as Dims (the normalised
-        // input is the input itself when already in the suggested format, else dense in that format), the
-        // weight's as constants, the arguments as flags. The preparer builds the cuDNN geometry from them.
+        // One library operator use (§5.3): the input's and the weight's sizes, strides and offsets as Dims, the
+        // arguments as flags; the preparer builds the cuDNN geometry from them. Each operand as the trace knows
+        // it: a parameter's constant, a tensor the stage computed (the regional mask blur's gaussian, sized by
+        // the latent) its expressions. The normalised operand is the operand itself when already in the
+        // suggested format, else a dense copy in that format: an operator temporary, explained by its layout.
         auto* trace = plan::PlanTrace::active();
-        plan::Shape in_sizes, in_strides;
-        plan::Dim in_offset(0);
-        if (trace) {
-            const auto layout = trace->layout_of(input);
-            in_sizes = layout.sizes;
-            if (normalized.unsafeGetTensorImpl() == input.unsafeGetTensorImpl()) {
-                in_strides = layout.strides;
-                in_offset = layout.offset;
-            } else if (memory_format == at::MemoryFormat::Contiguous) {
-                in_strides = plan::contiguous_strides(in_sizes);
+        const auto normalized_layout = [&](const at::Tensor& operand, const at::Tensor& copy) {
+            if (!trace) return plan::constant_layout(copy);
+            const auto layout = trace->layout_of(operand);
+            if (copy.unsafeGetTensorImpl() == operand.unsafeGetTensorImpl()) return layout;
+            plan::Layout dense{layout.sizes, {}, plan::Dim(0)};
+            if (memory_format == at::MemoryFormat::Contiguous) {
+                dense.strides = plan::contiguous_strides(dense.sizes);
             } else {
                 std::vector<std::size_t> order{1};   // channels innermost, then the spatial axes, then batch
-                for (auto d = static_cast<std::size_t>(input.dim()) - 1; d >= 2; --d) order.push_back(d);
+                for (auto d = static_cast<std::size_t>(operand.dim()) - 1; d >= 2; --d) order.push_back(d);
                 order.push_back(0);
-                in_strides = plan::dense_strides_in_order(in_sizes, order);
+                dense.strides = plan::dense_strides_in_order(dense.sizes, order);
             }
-            // (the copies are this operator's temporaries: explained by their layouts, the weight's constant)
-            if (normalized.unsafeGetTensorImpl() != input.unsafeGetTensorImpl())
-                trace->explain_internal(normalized, plan::Layout{in_sizes, in_strides, plan::Dim(0)});
-            if (normalized_weight.unsafeGetTensorImpl() != weight.unsafeGetTensorImpl())
-                trace->explain_internal(normalized_weight, plan::Layout{plan::constant_shape(normalized_weight.sizes().vec()),
-                                                                        plan::constant_shape(normalized_weight.strides().vec()),
-                                                                        plan::Dim(0)});
-        } else {
-            in_sizes = plan::constant_shape(input.sizes().vec());
-            in_strides = plan::constant_shape(normalized.strides().vec());
-            in_offset = plan::Dim(normalized.storage_offset());
-        }
+            trace->explain_internal(copy, dense);
+            return dense;
+        };
+        const auto in_layout = normalized_layout(input, normalized);
+        const auto weight_layout = normalized_layout(weight, normalized_weight);
         std::array<std::vector<std::int64_t>, 4> lists;
         std::size_t which = 0;
         for (const auto* list : {&stride, &padding, &dilation, &output_padding}) {
             for (std::int64_t dim = 0; dim < dims; ++dim) lists[which].push_back(extent(*list, dim));
             ++which;
         }
-        auto use = convolution_use_of(plan::Layout{in_sizes, in_strides, in_offset}, normalized_weight, transposed,
-                                      groups, input.scalar_type(), lists);
+        auto use = convolution_use_of(in_layout, weight_layout, transposed, groups, input.scalar_type(), lists);
         (void)plan::trace_use("convolution", use.geometry, std::move(use.flags));
     }
     return output;
@@ -546,8 +538,10 @@ ResourceLiveness::Value simulated_convolution(ResourceLiveness& live, const plan
     if (!weight.is_contiguous()) throw std::invalid_argument("a simulated convolution's weight must be dense");
     if (weight.size(1) * groups != input[1].traced_value())
         throw std::invalid_argument("simulated convolution channels disagree with the weight and groups");
-    auto conv = convolution_use_of(plan::Layout{input, plan::contiguous_strides(input), plan::Dim(0)}, weight, false,
-                                   groups, dtype, {stride, padding, dilation, std::vector<std::int64_t>(rank - 2, 0)});
+    // (the weight a parameter: its constant layout)
+    auto conv = convolution_use_of(plan::Layout{input, plan::contiguous_strides(input), plan::Dim(0)},
+                                   plan::constant_layout(weight), false, groups, dtype,
+                                   {stride, padding, dilation, std::vector<std::int64_t>(rank - 2, 0)});
     plan::OperatorUseScope use("convolution", conv.geometry, std::move(conv.flags));
     plan::Shape output = input;
     output[1] = plan::Dim(weight.size(0));

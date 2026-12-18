@@ -168,6 +168,8 @@ const LayoutEntry* find_entry(const PlanTrace::State& state, const at::Tensor& t
     return &it->second;
 }
 
+}  // namespace
+
 Layout constant_layout(const at::Tensor& tensor) {
     Layout layout;
     for (const auto s : tensor.sizes()) layout.sizes.emplace_back(s);
@@ -175,6 +177,8 @@ Layout constant_layout(const at::Tensor& tensor) {
     layout.offset = Dim(tensor.storage_offset());
     return layout;
 }
+
+namespace {
 
 void collect_layouts(const PlanTrace::State& state, const c10::IValue& value, std::vector<Layout>& out) {
     const auto one = [&](const at::Tensor& t) {

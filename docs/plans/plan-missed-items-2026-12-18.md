@@ -613,8 +613,11 @@ Each is answered with a recommendation where there is one; none holds any work t
 1. Force budget (design 1.2): does time in the bot's own queue, before any burrow has the job, count toward
    the 12 s / 180 s? Recommended: yes.
 2. Force budget: the bot's built-in premium default is 120 s and overrides the burrow's 12 s; the design sets
-   the default to 12 s / 180 s. Prod's settings row to be read first (allowed, read-only); the owner is told
-   if it differs.
+   the default to 12 s / 180 s. READ 12-18: prod's `settings` table has NO row for `UrgencyPremiumBudgetMs` or
+   `UrgencyFreeBudgetMs` (nor has test), so prod's bot sends its built-in 120 s for premium wherever it
+   sends a budget; the 12.5-25 s forces in glucose's log are then not from a 12 s row and are to be
+   explained when 1.2 is built. Question: is premium's budget 12 s (the burrow's figure, the owner's stated
+   one) on prod from the moment the bot default changes?
 3. Plan store (design 2.3): the value of `[caches] plan_disk_cache_gib` per burrow. Recommended: 4 on every
    burrow.
 4. Plan store: maltose's plan store moved out of the hourly-snapshotted dataset (a sysadmin change, the

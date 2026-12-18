@@ -442,6 +442,7 @@ add_library(foxburrow_core STATIC
     src/numa.cpp
     src/gpu_runner.cpp
     src/job.cpp
+    src/job_wait_clock.cpp
     src/stage_decomposer.cpp
     src/stage_decomposers.cpp
     src/scheduler.cpp

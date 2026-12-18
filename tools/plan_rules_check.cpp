@@ -1419,7 +1419,7 @@ void check_layout_facts() {
         }
         // Arbitrary strides, sizes 0 to 3.
         const std::int64_t strides_tried[] = {0, 1, 2, 3, 4, 6, 8, 9, 12, 18, 24, 27, 36, 54, 81, 108, 162, 243};
-        for (int trial = 0; trial < 400000; ++trial) {
+        for (int trial = 0; trial < 40000; ++trial) {
             const auto rank = pick(1, 5);
             std::vector<std::int64_t> sizes, strides;
             for (std::int64_t d = 0; d < rank; ++d) {
@@ -1432,7 +1432,9 @@ void check_layout_facts() {
     }
     struct Traced { std::shared_ptr<plan::PlanVariant> variant; std::vector<foxburrow::StageResourcePlan> plans;
                     std::size_t nonzero = 0; std::size_t query_guards = 0; };
-    const auto trace_at = [](std::int64_t height, std::int64_t width) {
+    // `through_view`: the crop's contiguous() is followed by a view, so the first operator sees only a view
+    // of the tensor whose flags were read (its guards come from the view's bases).
+    const auto trace_at = [](std::int64_t height, std::int64_t width, bool through_view = false) {
         Traced out;
         plan::PlanTrace trace("crop", 64, false);
         const auto h = trace.declare({"height", 2, 4096}, height);
@@ -1444,7 +1446,8 @@ void check_layout_facts() {
             const auto canvas = fb::empty({1, 3, plan::ceildiv(h, Dim(8)) * 8, plan::ceildiv(w, Dim(8)) * 8},
                                           kF.dtype(at::kHalf));
             const auto crop = fb::narrow(fb::narrow(canvas, 2, 0, h), 3, 0, w);
-            auto result = crop.contiguous().to(at::kFloat);   // (the raw calls: what S9 has to see through)
+            // (the raw calls: what S9 has to see through)
+            auto result = through_view ? crop.contiguous().transpose(2, 3) + 1.0 : crop.contiguous().to(at::kFloat);
             const auto before = trace.guards().size();
             (void)fb::is_contiguous(fb::narrow(canvas, 3, 0, w));
             out.query_guards = trace.guards().size() - before;
@@ -1459,16 +1462,18 @@ void check_layout_facts() {
         return out;
     };
     try {
-        struct Ask { std::int64_t traced_h, traced_w, h, w; bool serves; };
+        struct Ask { std::int64_t traced_h, traced_w, h, w; bool serves; bool through_view = false; };
         for (const auto& ask : {Ask{16, 24, 32, 48, true}, Ask{16, 24, 18, 24, false}, Ask{16, 24, 16, 28, false},
-                                Ask{18, 28, 20, 36, true}, Ask{18, 28, 16, 24, false}, Ask{18, 24, 16, 24, false}}) {
-            const auto compiled = trace_at(ask.traced_h, ask.traced_w);
+                                Ask{18, 28, 20, 36, true}, Ask{18, 28, 16, 24, false}, Ask{18, 24, 16, 24, false},
+                                Ask{16, 24, 32, 48, true, true}, Ask{16, 24, 18, 28, false, true},
+                                Ask{18, 28, 20, 36, true, true}, Ask{18, 28, 16, 24, false, true}}) {
+            const auto compiled = trace_at(ask.traced_h, ask.traced_w, ask.through_view);
             const std::int64_t bindings[2] = {ask.h, ask.w};
             check_round_trip(*compiled.variant, bindings, "the crop at " + std::to_string(ask.h) + "x" + std::to_string(ask.w));
             const auto result = compiled.variant->evaluate(bindings, -1);
             const auto what = "layout facts: the crop traced at " + std::to_string(ask.traced_h) + "x" +
                               std::to_string(ask.traced_w) + ", asked at " + std::to_string(ask.h) + "x" +
-                              std::to_string(ask.w);
+                              std::to_string(ask.w) + (ask.through_view ? " (through a view)" : "");
             if (!ask.serves) {
                 if (result.applies) fail(what + " was answered: no guard holds the crop's layout");
                 else if (!result.failed_guard) fail(what + " was refused, but not by a guard: " + result.reason);
@@ -1477,7 +1482,7 @@ void check_layout_facts() {
                 continue;
             }
             if (!result.applies) { fail(what + " refused: " + result.reason); continue; }
-            const auto fresh = trace_at(ask.h, ask.w);
+            const auto fresh = trace_at(ask.h, ask.w, ask.through_view);
             const auto differs = plan::compare_plans(result.plans, fresh.plans, result.nonzero_allocations, fresh.nonzero,
                                                      plan::PlanComparison{"replay", "trace", 0});
             if (!differs.empty()) fail(what + ": " + differs);

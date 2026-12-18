@@ -303,14 +303,16 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
     // tile runs past the image.
     auto padded = fb::pad(img, {x.margin, x.tiles.count * x.core - W + x.margin,
                                 y.margin, y.tiles.count * y.core - H + y.margin}, "reflect");
-    // The upscaled cores land in `canvas`, which IS the result: the output's own size, in the caller's
-    // format, each core clipped to the picture as it is written (Real-ESRGAN's own tile_process). There
+    // The upscaled cores land in `canvas`, which IS the result: the output's own size, each core clipped
+    // to the picture as it is written (Real-ESRGAN's own tile_process). It is in the net's dtype while the
+    // tiles run (an fp16 net under an fp32 caller holds half the canvas beside each forward's working
+    // memory, which is where the peak is) and converted for the caller once, after the last forward. There
     // is no padded canvas cropped at the end: that crop was the whole canvas exactly when the tile divided
     // both sides, so `.contiguous()` copied or did not by the picture's size, a decision LibTorch takes
     // before any operator runs and a plan could not see (glucose 2026-12-18 08:21: the rrdb template
     // discarded at 1632x1280; to-do plan 2.2c). The program is now the same at every size, and the end of
-    // the forward holds one canvas where it held the padded one, its crop and the caller's copy.
-    auto canvas = fb::empty({B, C, H * scale, W * scale}, img.options());
+    // the forward holds the canvas and the caller's copy where it held the padded one, its crop and the copy.
+    auto canvas = fb::empty({B, C, H * scale, W * scale}, img.options().dtype(compute_dtype));
     const auto tile_h = y.tiles.length(), tile_w = x.tiles.length();
     // (a core's extent in the output: the tile's, but the last tile's runs only to the picture's edge)
     const auto core_extent = [&](const RrdbTileAxis& axis, const fb::TileStep& step, const plan::Dim& side) {
@@ -330,8 +332,8 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
         group = torch::Tensor();
         const auto out = net->forward(stacked);
         stacked = torch::Tensor();   // (read by nothing after the forward)
-        // Each tile's core (its margin stripped) into the canvas at its core's place, converted to the
-        // caller's format as it is copied (element by element, as `.to()` converts: the same values).
+        // Each tile's core (its margin stripped) into the canvas at its core's place (a channels-last
+        // output is laid into the canvas's plain order as it is copied).
         for (std::size_t k = 0; k < cells.size(); ++k) {
             const auto core_h = core_extent(y, cells[k].y, H), core_w = core_extent(x, cells[k].x, W);
             const auto piece = fb::narrow(fb::narrow(fb::narrow(out, 0, B * static_cast<std::int64_t>(k), B),
@@ -340,7 +342,7 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
                        core_w).copy_(piece);
         }
     });
-    return canvas;
+    return canvas.to(caller_dtype);
 }
 
 }  // namespace foxburrow

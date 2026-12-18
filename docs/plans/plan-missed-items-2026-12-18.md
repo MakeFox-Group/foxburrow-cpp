@@ -363,6 +363,17 @@ Work is engine-first within a tier so one build and one test round cover as much
   Confirming run T0 owed BEFORE the code: two MOSS enhance jobs, RealESRGAN_x2plus, 768x1024 then 800x1056;
   confirmed if the second discards naming aten::empty_strided (48·H·W) against aten::empty (24·H·W), 3
   allocations apart.
+  - **2.2c AUDITED 12-18** (Sonnet, on da4da1ec / ec267acc / 7e7bfbcd: no compile error found, 1 MEDIUM,
+    7 LOW, 2 NIT; all fixed in the S9 audit-fix commit except the two NITs, which are answered: the store
+    format stays 8 because no built binary ever wrote format 8, and the per-operator cost is a hash lookup).
+    MEDIUM: a `.contiguous()` alias followed by a view left the source's flags unguarded: views now record
+    their base and a settle walks the bases. LOW: view-only composites no longer ask (RuleKind
+    TransparentView); a repeated `fb::` query in the scope it was settled in records nothing; a fresh output
+    is settled only with contiguous strides; guards settle a tensor for the trace pass they were recorded
+    in, not for good; `contiguous(Preserve)` on a contiguous input is the alias LibTorch returns; the
+    upscaler's canvas is in the net's dtype during the forwards and converted once (an fp16 net under an
+    fp32 caller held twice the canvas beside every forward); the as_strided trials are 40000. Tests added:
+    the crop through a view (4 asks).
   - **2.2c WRITTEN 12-18** (engine da4da1ec part 2, ec267acc part 1, 7e7bfbcd parts 3 and the guard set,
     the tests in tools/plan_rules_check.cpp, the unified design's S9 / S3 / S4 / R3 / C3). Differences from
     the design, each on purpose: a layout of constants is settled without evaluation (nothing in it can
@@ -738,6 +749,16 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 - 9.1: DESIGNED 12-18, rolled in below ("DESIGN 9.1: the unified loader (one Model<> materialise, LoadSpec and LoadRecipe, the six caches removed)").
 - 9.2: DESIGNED 12-18, rolled in below ("DESIGN 9.2 (and 6.5b): typed values in place of strings (ErrorReason, one classify_failure, shared enums, StageOp table)").
 - 2.2d (E20, the H3 ninth variant): DESIGNED 12-18, rolled in below ("DESIGN 2.2d (E20): the H3 ninth variant (pads made branch-free, loop outputs allocated before the loop, count classes)").
+  - 2.2d AUDITED 12-18 (Sonnet, on 70342bd0 / 86ec7e02 / 440ad838: 1 HIGH, 2 MEDIUM, 3 LOW, 2 NIT; fixed
+    in e7654060). HIGH: two plain `.size()` reads the S1 tripwire refuses (LTX VAE's window check, the int8
+    pad rows) now compare formulas. MEDIUM: `created_by` and the limit's message carry every variant's
+    refusal cause, the newest first, the same cause once; an evaluation reads only what the job runs (a
+    node of an absent pass that cannot be evaluated, or an operator of one choosing another kernel, no
+    longer refuses a count the loop serves). LOW: "not reached" is count class 11, its own; tests for a
+    loop nested in a middle and for a growing body. `pad128` copying an aligned contiguous input it used to
+    alias is KEPT, as the design's point: the alias was the branch on "is L a multiple of 128" that split
+    plans, and the copy is one [B, H, L, D] tensor beside the delta_s chunk the head loop is sized by.
+    Still owed from this audit: the NVFP4 padded-rows check (T3's second half) in tools/convrot_check.cpp.
   - 2.2d WRITTEN 12-18 (engine 70342bd0, 86ec7e02, 440ad838; design file amended: E20's CAUSE and FIX,
     §4 R3's classes, §5.2a's loops and the arms decision, §5.6's message). Steps 1-9 of the design done, with
     these differences, each recorded in the code: `bound_free` also raises a loop's floor for a free a middle

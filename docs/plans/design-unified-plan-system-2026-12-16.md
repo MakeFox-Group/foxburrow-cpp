@@ -4030,6 +4030,14 @@ operator or the stage's output, and at the first such use every flag of the tens
 applies only where every flag, and with it every branch, is the same. What escapes is a flag read whose
 result reaches neither an operator nor an output, which S1 already refuses in traced sources. The lazy,
 unsettled-only form is PyTorch's own for symbolic shapes (SymBool contiguity, guarded when accessed).
+Three points the audit of 12-18 added (engine, the S9 audit-fix commit): (a) a header read dispatches
+nothing, so the operator that follows may see only a VIEW of the tensor whose flags were read
+(`crop.contiguous().transpose(2, 3)`): a tensor a view rule made records the tensor it was made from, and
+settling a tensor settles every tensor it is a view of; (b) a guard is asked only of a job that runs the
+pass it was recorded in (E20's guard scopes), so facts settled by guards are settled for that pass of the
+trace only, and a use in another pass or after the loop evaluates and records again (facts with every
+comparison proven are settled for good); (c) a fresh output counts as settled only with contiguous
+strides, and a composite that only views (`movedim`, `unflatten`, `pad`) asks nothing at its own call.
 
 **An operator with no rule** makes the trace produce no template; its key is served by exact traces and the
 log names the operator. A LibTorch upgrade that adds or renames operators therefore fails safe.

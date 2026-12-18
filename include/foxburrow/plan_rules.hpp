@@ -31,6 +31,8 @@ enum class RuleKind : std::uint8_t {
     View,           // Ruled, and its result is a view computed from its input's sizes and strides alone: it
                     // reads none of the input's layout flags (S9: its inputs' facts are not asked for)
     Transparent,    // a composite whose decomposition reads ranks and dtypes only: its nested operators are ruled
+    TransparentView,// Transparent, and its own body reads no layout flag of its inputs (it only views them, or
+                    // hands them to nested operators that ask for themselves): S9 asks nothing at its call
     Unknown,        // no rule: the trace makes no template
 };
 RuleKind rule_kind(std::string_view op);

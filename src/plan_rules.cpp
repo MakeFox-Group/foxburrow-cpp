@@ -742,8 +742,9 @@ void contiguous(RuleCall& call) {
     const bool aliases = actual.unsafeGetTensorImpl() == call.tensor(0).unsafeGetTensorImpl();
     const auto format = call.input_count() > 1 && call.inputs[1].isInt()
                             ? static_cast<c10::MemoryFormat>(call.integer(1)) : c10::MemoryFormat::Contiguous;
+    // (Preserve: LibTorch returns a contiguous input itself and throws for any other; only the alias is ruled)
     if (format != c10::MemoryFormat::Contiguous && format != c10::MemoryFormat::ChannelsLast &&
-        format != c10::MemoryFormat::ChannelsLast3d)
+        format != c10::MemoryFormat::ChannelsLast3d && !(format == c10::MemoryFormat::Preserve && aliases))
         throw RuleUnsupported("contiguous to a memory format that is no layout");
     const auto facts = layout_facts(in, [&](const Dim& a, Relation rel, const Dim& b) { return call.decide(a, rel, b); });
     if (facts.is_contiguous(format) != aliases)
@@ -1165,10 +1166,12 @@ const std::unordered_map<std::string_view, Entry>& table() {
         transparent({"aten::linalg_cholesky"});
         ruled({"aten::_linalg_check_errors"}, no_tensor_output);
         transparent({"aten::to", "aten::conv1d", "aten::conv2d", "aten::conv3d", "aten::conv_transpose1d",
-                     "aten::layer_norm", "aten::group_norm", "aten::softmax", "aten::movedim",
-                     "aten::pad", "aten::_pad_enum",
-                     // (its nested view/reshape takes fb::unflatten's whole shape)
-                     "aten::unflatten"});
+                     "aten::layer_norm", "aten::group_norm", "aten::softmax"});
+        // (movedim is a permute, unflatten a view -- its nested view/reshape takes fb::unflatten's whole
+        // shape --, pad a call of the padding operator, which asks for itself: none reads a flag, and
+        // asking at their call guarded facts nothing used)
+        for (const auto* n : {"aten::movedim", "aten::pad", "aten::_pad_enum", "aten::unflatten"})
+            m[n] = Entry{RuleKind::TransparentView, nullptr};
         return m;
     }();
     return t;

@@ -395,6 +395,9 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   formula) rather than answering it wrong; (NIT) the restore cannot throw out of the destructor; (NIT) the
   other direction's pre-fix failure (a kernel larger than its input) names the constant weight; the design's
   "refused" wording corrected.
+  AUDIT 95 (12-18, Sonnet; 6bccedf9): no defect above NIT; the generation logic (0 in the daemon, which never
+  replaces a preparer: no behaviour change) and the arithmetic checked. (NIT) fixed: the stand-in refuses a
+  zero stride or group count rather than dividing by it.
   (LOW, no change) the store's kFormat is not bumped: a variant from before the fix is never served, because
   the store is keyed by the build hash (the binary's path, size, mtime and inode, and the CUDA and cuDNN
   versions) and drops other builds' directories at start. (NIT, kept) a small Layout copy per use.

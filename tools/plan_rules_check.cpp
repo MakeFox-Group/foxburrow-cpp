@@ -786,6 +786,9 @@ void check_safety() {
                     if (rank < 3 || rank > 5 || g.size() != 1 + 4 * rank + 2 || f.size() != 6 + 4 * (rank - 2))
                         throw std::invalid_argument("stand-in convolution: malformed geometry");
                     if (f[0] != 0) throw std::invalid_argument("stand-in convolution: transposed is not modelled");
+                    if (f[1] <= 0) throw std::invalid_argument("stand-in convolution: groups must be positive");
+                    for (std::size_t d = 0; d < rank - 2; ++d)
+                        if (f[6 + d] <= 0) throw std::invalid_argument("stand-in convolution: stride must be positive");
                     const auto dims = rank - 2;
                     const auto groups = f[1];
                     double output = static_cast<double>(g[1]) * static_cast<double>(g[2 + 2 * rank]), kernel = 1;

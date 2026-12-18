@@ -8604,12 +8604,15 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // submitter knows the attempt by. It is this attempt's (checked above), so the
         // job's accepted claim is its own. A submitter that has since started the job
         // again tells this frame from the new attempt's by it.
+        // With it, what the attempt has waited here so far: a submitter that loses this burrow before the
+        // job's terminal still knows how much of the attempt was waiting and how much was service.
         nlohmann::json extra;
         {
             std::lock_guard<std::mutex> fence_lock(g_claim_fence_mu);
             if (const auto epoch = highest_claim_epoch_locked(ev.job_id))
                 extra["attempt_epoch"] = {{"gen", epoch->gen}, {"seq", epoch->seq}};
         }
+        extra["waited_ms"] = waited_here_ms(*j);
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, std::string(foxburrow::to_string(j->kind())), "running", "running", ev.gpu_index,
                       foxburrow::to_string(foxburrow::stage_kind_from_op_tag(ev.op_tag)), percent,
@@ -8630,6 +8633,13 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         extra["loss_ema"]      = ev.loss_ema;
         extra["lr"]            = ev.lr;
         extra["samples_per_s"] = ev.samples_per_s;
+        // (the attempt and what it has waited here so far, as on a sampling stage's progress frames)
+        {
+            std::lock_guard<std::mutex> fence_lock(g_claim_fence_mu);
+            if (const auto epoch = highest_claim_epoch_locked(ev.job_id))
+                extra["attempt_epoch"] = {{"gen", epoch->gen}, {"seq", epoch->seq}};
+        }
+        extra["waited_ms"] = waited_here_ms(*j);
         const int percent = ev.total_steps > 0
             ? static_cast<int>(std::min<std::int64_t>(99, ev.step * 100 / ev.total_steps)) : -1;
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},

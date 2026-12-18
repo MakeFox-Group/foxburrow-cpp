@@ -80,6 +80,18 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   44 jobs (16 TXT2IMG, 8 IMG2IMG, 20 VIDEO), all FINISHED.
   ALL PROD KINDS NOW PROVEN ON GLUCOSE except Z-Image and Flux (owner: not used): SDXL, Anima, MOSS, H3, LTX,
   tagger, text embed, vision embed, bgremove, upscale, training.
+- [ ] **E9** (FOUND 12-17 ~21:30 local, glucose's /plan after an hour of prod video: h3_dit_sample one key, four
+  variants, each new video size "no variant applies: guard 19 / guard 10 does not hold"; the ninth variant
+  discards the key, plan_cache.cpp:1206). plan_eval_bench --guards (new) on the live store: guard 19
+  "cond + video.2*floor(h/2)*floor(w/2) <= cond + 41038" and guard 10 "3939648 <= video numel + audio numel", the
+  right sides the traced job's numbers (142*17*17 and 24*142*34*34): a frozen video length. CAUSE: H3's ER-SDE and
+  LCM samplers (h3_integrate_latents, minimax_h3_pipeline.cpp; prod's turbo H3 samples with LCM) packed video and
+  audio into one row and split it at x_v.numel() / input.size(1) read plainly, and the file was not in
+  FB_PLAN_CHECKED_SOURCES, so the S1 size check never saw it. FIX (aee80145): the split through fb::shape, numel,
+  narrow, reshape; every other read in the file through fb:: (host pictures weight_sizes, real-run values
+  raw_size, reference grids floordiv(fb::dim)); the file added to the checked list; plan_rules_check
+  packed_row_split. FOLLOW-UP (running): every src/ file outside the checked list scanned with the same matcher,
+  so no other traced file escapes S1.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

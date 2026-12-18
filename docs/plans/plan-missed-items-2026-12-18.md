@@ -623,10 +623,11 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 - 2.4: DESIGNED 12-18, rolled in below ("DESIGN 2.4: cold plan cost (alternatives in parallel, next stage planned ahead, coverage probes, plan queue classes)").
 - 3.1-3.4: DESIGNED 12-18, rolled in below ("DESIGN 3.1-3.4: readiness (one ready path, one advertised list, no waits, one availability function, test/prod isolation)").
 - 2.2 (with the 12-18 upscale discard): DESIGNED 12-18, rolled in below ("DESIGN 2.2: the template discards (a and b already fixed; c: layout facts rule S9, uniform RRDB tiling, R3 divisibility)").
-- 5.5: running, `design-late-claim-reply-2026-12-18.md`.
+- 5.5: DESIGNED 12-18, rolled in below ("DESIGN 5.5: late claim reply (cancel by attempt, engine fence, claim deadline, reconcile by attempt)").
 - 5.6: running, `design-nuget-2026-12-18.md`.
 - 8.4: running, `design-engine-log-rotation-2026-12-18.md`.
-- Queued, in order: 9.1; 9.2. (5.3 needed no design: owner 12-18.)
+- 9.1: running, `design-unified-loader-2026-12-18.md`.
+- Queued: 9.2. (5.3 needed no design: owner 12-18.)
 
 ### No work (decided)
 - MOSS sampler menu (F.41); the Animate button on small pictures (F.43); repeat "Yes" on an old Animate
@@ -676,6 +677,10 @@ Each is answered with a recommendation where there is one; none holds any work t
 16. Cold plan cost: SDXL base plan keys carry `hires_*` and (for txt2img) `denoising_strength`, which may not
     be read by the base pass and so split keys. Recommended: keep them (removing rests on an unproven claim);
     the design measures how much they split, and a separate base-pass request type would be the owner's call.
+17. Late claim reply (design 5.5): no decision asked; two behaviour changes to know. A slow claim no longer
+    takes a burrow down (the bot cancels that one attempt and sends the job elsewhere; the session stays up).
+    A burrow still running a job the bot had given up on is asked to deliver it (when the job is still
+    waiting) or told to stop it. It needs 3.4's session namespace, so it ships with or after the readiness build.
 (Further questions are added here as each remaining design comes in.)
 
 ## Glucose config overrides (owner 12-18: "If glucose has weird stuff in its config, like overrides for budgets and such, remove them")
@@ -5076,3 +5081,837 @@ tests.
    - Step 9's measurement shows what they cost in keys. If it is large, the proven fix is a separate item: a
      base-pass request type that does not carry those fields at all, for the plan or the run. That would be the
      owner's call.
+
+## DESIGN 5.5: late claim reply (cancel by attempt, engine fence, claim deadline, reconcile by attempt)
+
+### Design: claim hand-off between bot and burrow; a claim reply after the bot gave up (plan 5.5, list F.45a)
+
+2026-12-18. Design only; nothing here is built.
+
+This design includes searching every bit of code for duplication and correcting it.
+
+#### Summary
+
+Today a claim whose answer the bot does not get can leave an accepted, running attempt on a burrow that no bot
+tracks. It ends as wasted card time, and its result is thrown away (`ClaimForDeliveryLocked` accepts only
+the current attempt). The list item is out of date in three ways. The wait is 8 s, not 30 s. A timeout cuts
+the whole session (`MarkBurrowDown`), so the late reply is almost never even read. And the same orphan is
+left by every lost acknowledgement: the 5 s no-frames watchdog, a network drop, a bot restart between send
+and reply.
+
+The engine's cancel by attempt is already exact. It cancels only when the job's ACTIVE fence equals the named
+epoch, under the same per-job mutex every accept path takes. This design proves that by code read and by test
+T1, then builds the full protocol on it, in four parts:
+1. **A fence in the engine.** A cancel naming an attempt the burrow has not seen yet fences it. The engine
+   also refuses a claim it starts after the bot's deadline. And it says what each cancel did, as a typed
+   outcome.
+2. **Cancel at the timeout, without waiting.** At a timeout the bot cancels that attempt and does not wait
+   for the answer. The job goes elsewhere at once. The session stays up; the burrow only gets no new claims
+   until its frames are answered again.
+3. **Reconciliation by attempt.** The bot reconciles against an epoch-bearing list of the attempts the burrow
+   holds. It adopts an untracked attempt it still needs, with no re-run, and cancels one it does not.
+4. **Claims off the session strand.** Claims leave the session's serial frame strand, so no frame of the
+   session waits behind another.
+
+#### What the code does today (read 12-18)
+
+##### Bot (`~/dev/bot/src/makefoxsrv/cs`)
+
+**`FoxBurrowWorker.SendClaim`** (`FoxBurrowWorker.cs:6640-7105`):
+- It registers a `ClaimPublication(job, epoch)` (`:6478-6501`) and a waiter in `_claimWaiters` keyed by
+  `req_id`.
+- It builds the frame and sends it under `_wsWriteMu`.
+- It waits `claimWaitSeconds = TRAIN ? 180 : 8` (`:6673`, `:6990`).
+- On a timeout or a send failure (`:6992-7005`), it calls `MarkBurrowDown("claim N: no claim-ACK within 8 s")`
+  and returns `AlreadyClaimed`.
+- On `Won`, it calls `SetAttemptEpochAsync` (`:7013`), then promotes the job (`PromoteToWorkerAsync`,
+  `:7082`).
+
+**`OnClaimResult`** (`:6524-6603`): a reply whose waiter is gone is dropped. Its comment (`:6528-6534`) gives
+the reason no cancel is sent: a cancel by job id could kill a re-dispatch on the same burrow.
+
+**`FailPendingClaims`** (`:6507`): a disconnect completes every waiter as not won. It does not record whether
+the frame had already gone out.
+
+**`MarkBurrowDown`** (`:2328`) closes the socket. The teardown (`:2118-2206`) then re-queues every PROCESSING
+job of the burrow: pictures go elsewhere at once; videos are held for the burrow for 240 s
+(`VideoHeldForBurrow`).
+
+**Epochs.** `FoxQueue.NextOfferEpoch` (`FoxQueue.Dispatch.cs:61`) mints a new epoch for each offer. `Gen` is
+the bot's boot time in unix seconds and `Seq` is a process-wide counter. So epochs increase strictly within a
+process and from one restart to the next. `CurrentAttemptEpoch` (`FoxQueue.cs:~505`) is published only after
+a `claim_ok`.
+
+**Cancel senders.** All go through `CancelOverWs(jobId, epoch, keep)` (`:5740`), which always names the epoch:
+- `CancelTaskLocal` (`:1087`), with a REST fallback `DELETE /api/v1/jobs/<id>?epoch_gen&epoch_seq`;
+- `TrySendCancelToBurrow` (`:1161`);
+- the removal give-back (`:2264`);
+- the removal during promotion (`:7096`).
+
+The engine answers every cancel with `ack of=cancel ok reason`. `OnAck` (`:5884`) does not read that answer.
+
+**What the burrow says it has.** `NoteWhatBurrowHas` (`:4465`) reads the welcome's `in_flight`, the status
+frame's `active_jobs` and `kept_results` (job ids only, no epochs) into `_burrowHas`. The dispatcher uses
+`_burrowHas` only to decide jobs held for that burrow (`FoxQueue.Dispatch.cs:705-751`: "found again" →
+`SendClaim` there).
+
+**Orphan reconcile** (`:4606-4674`) runs in ONE direction only: a job the bot thinks is PROCESSING on the
+burrow, but which the burrow has not listed for 20 s, is re-queued. Nothing handles the reverse case: an
+attempt the burrow holds that the bot does not track there.
+
+**Frames that already drop other attempts:**
+- the terminal outbox consumer (`:4728-4748`, epoch compare);
+- REST results (`QueueRestResult` `:5430`, exact attempt);
+- delivery (`ClaimForDeliveryLocked` `FoxQueue.cs:984`: exact epoch, worker and PROCESSING);
+- job_event liveness and weights_done (`:5152-5180`; 6.9 parses the attempt once).
+
+**Restart holds** (`FoxQueue.cs:1690-1730`): a row that was PROCESSING with a `WorkerID` when the bot
+restarted is held for that burrow (`HoldFor`). A row that was mid-claim (still PENDING) is not held.
+
+##### Engine (`src/http_server.cpp`, `src/work_queue.cpp`)
+
+**Fence** (`:157-207`):
+- `g_claim_fence[job]` holds the ACCEPTED epoch of the live attempt.
+- `g_retired_claim_fence` holds the epoch after the terminal. It is bounded at 65,536, oldest out first.
+- `highest_claim_epoch_locked` returns the active value if there is one, else the retired one.
+- `g_durable_terminal_jobs` (`:310-322`) is a separate set: jobs claimed by a session that declared
+  `result_rest_v1`.
+- All of it is in memory. A burrow restart loses it, together with every job and every claim frame in
+  flight.
+
+**`cancel_job_attempt`** (`:225-248`). Under `job_delivery_mutex(id)` and then `g_claim_fence_mu`, it cancels
+only if `g_claim_fence[id] == epoch`. Otherwise it answers the single text "attempt_epoch does not match the
+active claim", whether the attempt is older, newer, ended or never seen. `WorkQueue::cancel(expected)`
+(`work_queue.cpp:185`) cancels only that `Job` object (`jobs_[id].get() == &expected`).
+
+**`ws_handle_claim`** (`:2583-3439`), in order:
+1. the superseded pre-check (`:2653-2673`);
+2. `take_up_existing` (`:2697-2751`): a claim for a job already here, running or with its result kept, ADOPTS
+   it. The fence moves to the new epoch, the submitter is re-pointed, and nothing re-runs (logged
+   `[reclaim]`);
+3. the refusals (`:2762-3321`);
+4. `acquire_admission` (`:3172`);
+5. `take_up_existing` again;
+6. `job_delivery_mutex` (`:3337`) and the fence re-check (`:3346-3374`);
+7. `WorkQueue::submit`, `register_submitter`, the fence commit (`:3410-3415`) and `claim_ok`.
+
+The superseded `claim_error` JSON is written out by hand three times.
+
+**Frame strand.** Each session's frames run in FIFO order on ONE serial strand (`WSSession::on_read`
+`:850-877`, `ws_handler_pool()` `:2230`, hardware_concurrency threads shared by all sessions):
+- A slow frame blocks every later frame of that session (head-of-line).
+- `dispatch_frame` (`:879`) skips frames once the session is closing.
+- A handler that is already running finishes. A claim being handled when the socket dies is still accepted,
+  with a dead session as its submitter.
+
+**Session close** (`WSManager::remove` `:1025`) leaves the session's jobs running. The welcome's `in_flight`
+(`:6279-6307`) and the status frame's `active_jobs` (`append_ownership_snapshot` `:385`) list them, with no
+epoch, and are built by two different loops.
+
+**Every path that installs a bot job id takes `job_delivery_mutex(id)`:** the claim accept (`:3329`),
+`take_up_existing` (`:2693`), the push submit (`:2480`, local id) and the REST submit (`:6971`). The terminal
+callbacks retire the fence under it (`:8856-8947`). Local embeds use their own `llm-embed-N` ids
+(`embed_local.cpp:22`).
+
+The welcome advertises `epoch_cancel_v1` (`:6338`).
+
+##### Evidence (logs and databases, read-only)
+
+**Claim timeouts are rare.** The prod `log` table, kept since 2026-11-18, holds 0 "no claim-ACK" warnings and
+0 `MarkBurrowDown` lines; the test DB holds none either.
+
+**Session cuts open the window.** "no frames received for 5 s" cuts, in 31 days:
+- prod: 28 (workers 41, 42, 43, 45, 47);
+- test: 27.
+
+Each one fails every claim in flight on that session. Lost acknowledgements therefore come mostly from
+session cuts and restarts, not from slow replies.
+
+**Glucose's log** (last 4 GB, `grep -a`):
+- 413 `ws hello` lines;
+- 254 `[cancel] received` lines, about 40 of them logged at WARNING as "NOT cancelled: attempt_epoch does not
+  match the active claim". Most are cancels after the job had already ended, where the fence is retired. One
+  text covers four different cases, at the wrong level.
+- 7 `[reclaim]` adoptions, such as "job 35483572 claimed again while it runs here: kept as it is" and "job
+  35480817 claimed again: re-delivering its kept result, no re-run". Adoption works in production today.
+
+**No timing exists anywhere** for how long a claim takes to be answered. No line on either side measures it.
+
+#### Owner rulings that bind this item
+
+- Plan, "Bot rulings" (`plan-missed-items-2026-12-18.md:173-183`), OWNER 2026-12-18:
+  > "we don't want to kill the good copy, so go with the safest route that wastes the least work. If we're
+  > not confident we can cancel without ruining a potentially good job, just let it do what it does now."
+
+  The cancel must name the ATTEMPT, never the job id alone. It is built only if it is proven that it can
+  never touch another attempt (by a code read and a targeted test). Otherwise the reason is recorded.
+- `no-waiting-after-acceptance`: accepted work never waits, and no refusal loops. At a timeout the bot never
+  received an acceptance, so the job must not sit waiting for the burrow's answer while another burrow could
+  take it.
+- `no-draining-burrows`: never make a burrow wait for in-flight work. Nothing here drains or pauses
+  admission.
+- `never-fall-back-silently`: every outcome is typed and logged; nothing is dropped without a line.
+- `job-control-one-job-per-lane`: an adopted attempt keeps the lane it already holds, so no second copy runs.
+- `withdrawn-job-cancel-2026-12-15` and DESIGN 1.3: a cancelled orphan's stage failure is its cancel. It
+  charges the card nothing, so cancelling an orphan cannot hurt the card's health.
+- `websocket-reconnect-invisible` is about the bot's web pages. It does not bind here. Its spirit is kept: a
+  slow claim no longer cuts a healthy session.
+- `callback-shapes-never-change`: no Telegram callback is touched.
+- Brief rules: no environment tunables; no magic numbers where a computed value exists; unused code removed;
+  typed values rather than string matching; no `!` in C#; warnings are errors.
+- REQUIREMENTS 14 ("Old attempts cannot modify a replacement job"), 26 (no compatibility path left after its
+  rollout), 25 (settings only in INI/API; none added).
+
+#### Research (sources and what each gave)
+
+1. **Kleppmann, "How to do distributed locking"** (2016,
+   https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html).
+   - A lease or timeout alone cannot stop a client that does not know it expired (pauses, delayed packets of
+     up to 90 s). "You simply cannot make any assumptions about timing."
+   - Safety needs a monotonically increasing fencing token that the RESOURCE checks, rejecting any token
+     lower than the highest it has seen.
+   - Our attempt epoch is that token, and the burrow is the resource. So the timeout is never what makes
+     this safe; the burrow's check is.
+   - It also gives the tombstone rule: a token the resource has seen as "cancelled" must be refused later.
+2. **Google Borg** (Verma et al., EuroSys 2015, https://research.google.com/pubs/archive/43438.pdf, §3.3):
+   > "If a Borglet does not respond to several poll messages its machine is marked as down and any tasks it
+   > was running are rescheduled on other machines. If communication is restored the Borgmaster tells the
+   > Borglet to kill those tasks that have been rescheduled, to avoid duplicates. A Borglet continues normal
+   > operation even if it loses contact with the Borgmaster."
+
+   This is exactly our reconcile: the agent keeps running; on contact the scheduler kills only the copies it
+   has replaced.
+3. **Apache Mesos, task reconciliation** (https://mesos.apache.org/documentation/latest/reconciliation).
+   - Messages between scheduler and master "may be dropped", so the scheduler reconciles explicitly and
+     periodically, and after every failover or re-registration.
+   - "When an unknown task is encountered, the scheduler should kill or recover the task."
+   - This is the adopt-or-cancel rule, and the reason to run it on every ownership list rather than only at
+     a timeout.
+4. **HashiCorp Nomad, `disconnect` block**
+   (https://developer.hashicorp.com/nomad/docs/job-specification/disconnect).
+   - The allocations of a disconnected client become "unknown" and are replaced.
+   - On reconnect, `reconcile` chooses which copy survives (`keep_original`, `keep_replacement`,
+     `longest_running`).
+   - Our choice is keep-what-the-scheduler-tracks when a replacement exists, and keep-the-original
+     (adoption) when none does. That is "least work wasted": the original is the furthest along.
+5. **Temporal activity task tokens**
+   (https://docs.temporal.io/activity-execution;
+   https://community.temporal.io/t/activity-timeout-and-temporal-server-connectivity-issue/8869).
+   - A token is per attempt. After a timeout the server refuses a late completion from the old attempt, and
+     the activity code is not stopped by the timeout itself.
+   - This is the same as our "results of another attempt are never delivered". Cancellation reaches the
+     worker only through its heartbeat; ours reaches it through the cancel frame.
+6. **gRPC deadlines and cancellation** (https://grpc.io/blog/deadlines/, https://grpc.io/docs/guides/cancellation/).
+   - `DEADLINE_EXCEEDED` does not tell the client whether the server ran the call; a call can succeed on the
+     server and fail on the client.
+   - Deadlines are propagated so that the server can stop work the client has given up on.
+   - Two consequences here: the claim frame carries the bot's deadline, and the engine refuses to START or
+     COMMIT a claim past it. The cancel still covers the rest.
+7. **Raft client sessions** (Ongaro's dissertation ch. 6.3, as taught in Stanford CS190,
+   https://web.stanford.edu/~ouster/cs190-winter24/lectures/raft; MIT 6.824 notes,
+   https://pdos.csail.mit.edu/6.824/notes/l-spinnaker.txt).
+   - Exactly-once comes from the server tracking the latest serial number per client and answering
+     duplicates from the record.
+   - Our fence is that per-job record. `take_up_existing` is the "answer from the record" of a repeated
+     claim. It needs no change.
+8. **Kubernetes node leases and StatefulSet at-most-once**
+   (https://kubernetes.io/docs/concepts/architecture/leases/;
+   https://github.com/kubernetes/design-proposals-archive/blob/main/storage/pod-safety.md).
+   - An unreachable node's pods cannot be replaced while at-most-once is required, until the node is
+     fenced.
+   - Here the requirement is weaker. A duplicate attempt costs card time but cannot corrupt anything,
+     because delivery is exact per attempt. Re-dispatch at once and fence afterwards is therefore right.
+     Waiting, as StatefulSets do, would break `no-waiting-after-acceptance`.
+9. **Celery `acks_late` / `task_reject_on_worker_lost`, SQS visibility timeout, Sidekiq reliable fetch**
+   (https://docs.celeryq.dev/en/main/userguide/tasks.html;
+   https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html;
+   https://github.com/sidekiq/sidekiq/wiki/Reliability).
+   - All three resolve a lost acknowledgement by redelivery: at-least-once, with idempotent work.
+   - Sidekiq keeps an in-progress list per worker and recovers it on restart. Our burrow's ownership list is
+     that list.
+   - SQS refuses the late delete of an old receipt handle, the same per-attempt token idea as Temporal.
+10. **The two-generals impossibility** (any distributed-systems text; e.g. Kleppmann, *Designing
+    Data-Intensive Applications*, ch. 8). No finite exchange can make both sides certain of the outcome of
+    the last message. A protocol must therefore be safe under an unknown outcome and converge through later
+    reconciliation. That is why this design never depends on the claim reply arriving, or on the cancel's
+    acknowledgement arriving.
+
+**Where the web and our requirements differ.** Nomad and Kubernetes can wait or keep both copies. Our owner
+rules forbid waiting after acceptance and value the least wasted work, so the design picks immediate
+re-dispatch, plus adoption where there is no replacement.
+
+#### The duplication search (both repositories)
+
+| Found (file:line) | What it does | What this design does with it |
+|---|---|---|
+| Engine `http_server.cpp:2653-2673`, `:2704-2717`, `:3346-3374` | the same superseded check and the same hand-built `claim_error` three times | One helper `refuse_superseded_locked(session, req_id, job_id, epoch, Where)`, called three times. `Where` is an enum used for the log line (`precheck`, `take_up`, `commit`). |
+| Engine `:250-257` `cancellation_epoch` and `:5854-5872` (the claim's own epoch parse) | two parsers of one wire shape `{gen,seq}` | One `parse_wire_epoch(const json&) -> std::optional<Epoch>`, used by cancel, claim and REST DELETE (`:7410`). |
+| Engine `:310-322` `g_durable_terminal_jobs` beside `g_claim_fence` | a second record of the same accepted claim | Folded into the fence record (`AcceptedClaim::durable`). The set and `note_claim_durability` are deleted, and `take_claim_durability` reads the record. |
+| Engine `:6279-6307` (welcome `in_flight`) and `:385-392` (`append_ownership_snapshot`) | two builders of "what this burrow has" | One `ownership_json(const Namespace&)` builds the `attempts` list. During the rollout it also writes the two old lists, from the same walk. |
+| Engine `:225-248` `cancel_job_attempt`, called by WS cancel `:5468` and REST DELETE `:7410` | already one function, but it answers in free text | Kept as the ONE cancel, returning `CancelOutcome`. Both callers map the enum to the wire (WS `outcome`; REST 200 or 409). |
+| Bot `FoxBurrowWorker.cs:4606-4674` (reconcile, bot → burrow) and the missing reverse | two directions of one question | One `ReconcileAttempts(...)` decides both directions from the epoch list. The id-only orphan loop is deleted once every burrow speaks the feature (rollout step). |
+| Bot epoch readers: job_event `:5152-5158` (`attempt_epoch{gen,seq}`), terminal outbox `:4739-4741` and REST result `:5434-5444` (`epoch_gen`/`epoch_seq`) | three parsers of two spellings of one value | One `BurrowWords.TryReadAttempt(JsonElement, out Epoch)` that reads either spelling. 6.9's parse-once helper becomes this one (6.9 is WRITTEN, not built: it is folded in before its build). |
+| Bot `HoldFor` / dispatch "found again" (`FoxQueue.cs:674`, `FoxQueue.Dispatch.cs:705-751`) | re-claims a job on the burrow that still has it | Reused for adoption: no new adoption path. |
+| Bot `ClaimPublication` (`:6478`) | marks (job, epoch) claims in flight on this worker | Reused as "a claim is in flight", through a static `FoxBurrowWorker.ClaimInFlight(jobId)` over all workers. No new set. |
+| Bot cancel senders (`:1087`, `:1161`, `:2264`, `:7096`) | all already use `CancelOverWs` | Unchanged. `OnAck` gains the cancel branch they all share. |
+| Bot `MarkBurrowDown` callers (`:5540` REST streak, `:7003` claim, GPU fault `:2350`) | burrow-down triggers | Only `:7003` changes: it becomes the stall escalation (below). |
+| Bot claim waits (`claimWaitSeconds`) | one value per kind | Reused for the stall escalation window, so no second constant. |
+| Engine stale comments: `:161` ("reconstructed from the bot's HELLO watermark": no such watermark exists), `:2519-2522` ("will key the fence as that unit lands", "Slice scope"); bot `:6528-6534`, `:6666-6672` (training: "cuts the connection, so a burrow that accepts late is not left training", which is false: a claim being handled finishes after the cut), `:2313-2317` (lists the claim timeout) | wrong documentation | Rewritten to describe the new protocol. |
+
+The search covered:
+- every `attempt_epoch`, `epoch_gen`, `cancel`, `claim_ok`, `claim_error`, `active_jobs`, `in_flight`,
+  `kept_results`, `MarkBurrowDown`, `FailPendingClaims`, `HoldFor` and `ClaimPublication` site in both
+  repositories;
+- `src/*.cpp` for `job_delivery_mutex`, `g_claim_fence` and `WorkQueue::submit` callers.
+
+Nothing else re-implements the fence, the cancel or the ownership list.
+
+#### Alternatives considered and why each lost
+
+1. **Leave it as it is (the owner's fallback).**
+   - It loses because the cancel is provably safe (proof below).
+   - Today's response, `MarkBurrowDown` on a slow claim, wastes far more than one claim: it re-queues EVERY
+     picture running on the burrow and leaves each of them running there untracked.
+2. **Cancel by job id.** It can kill a re-dispatch on the same burrow (the bot's own comment, round-2 #8).
+   Rejected, as the owner ruled.
+3. **Wait for the claim reply, or for the cancel's ack, before re-queueing.**
+   - The bot never received an acceptance, so the job would wait an unbounded time (as long as the burrow's
+     frame takes) while other burrows could run it.
+   - It breaks `no-waiting-after-acceptance` in spirit.
+   - The two-generals result means the wait would sometimes be forever.
+4. **Keep `MarkBurrowDown` at the timeout and add only the reverse reconcile.** It still throws away the
+   burrow's whole running set over one slow frame, and the reconcile then has to clean up the mess.
+5. **Adopt the late `claim_ok` instead of cancelling it.**
+   - The cancel is processed right behind the claim (same session), within milliseconds of the accept, so
+     the work it discards is about zero.
+   - Adopting would mean holding the job for that burrow until the reply. That is the wait of alternative 3.
+6. **Persist unsettled attempts in the bot's database.**
+   - Not needed. The burrow's attempt list is the durable truth across a bot restart (rule: memory-only state
+     is wrong only when it must survive a restart).
+   - The bot's in-memory set only speeds up settling within one bot process.
+7. **Engine-side lease** (an attempt the bot does not renew is cancelled by the burrow itself).
+   - The burrow would need a renewal stream per job, and would cancel good work whenever the bot is busy,
+     restarting or partitioned.
+   - Borg and Nomad deliberately keep running without the master. Rejected.
+8. **Keep claims on the serial strand** and only add the fence.
+   - Safe, but head-of-line blocking remains. One slow frame or slow claim (a training claim reads its whole
+     picture list) delays every later claim to that burrow past the 8 s wait.
+   - The tombstone makes reordering harmless, so taking claims off the strand costs no safety.
+
+#### The design
+
+##### 0. The proof that a cancel naming attempt E can never touch another attempt (the owner's condition)
+
+Claim: `cancel_job_attempt(J, E)` changes only the job object whose ACCEPTED attempt is E. It never changes
+an attempt F ≠ E of J, on this burrow or any other.
+
+1. **Other burrows.** A cancel is sent on one burrow's socket or REST address. Another burrow's process is
+   never reached. The good copy elsewhere is untouched by construction.
+2. **This burrow, the live attempt is F ≠ E.**
+   - `cancel_job_attempt` holds `job_delivery_mutex(J)` for its whole body, and reads the active fence under
+     `g_claim_fence_mu`.
+   - The active fence changes only in two places: the accept commit (`:3410-3415`) and `take_up_existing`
+     (`:2735-2740`). Both run with `job_delivery_mutex(J)` held (`:3329` / `:3337`, `:2693` / `:2701`).
+   - The fence is retired only by the terminal callbacks, also under that mutex (`:8856-8947`).
+   - So while the cancel runs, the fence cannot move. If it equals F, the comparison with E fails and nothing
+     is done.
+3. **The fence equals E.** The cancel then calls `WorkQueue::get_job(J)` and `WorkQueue::cancel(*job)`.
+   - `cancel` changes `jobs_[J]` only if it is the same object (`work_queue.cpp:197`). Nothing else changes.
+   - The job object behind fence E can only be E's:
+     - every path that installs a bot job id into `jobs_` (claim accept `:3401`, REST submit `:6973`) runs
+       under `job_delivery_mutex(J)`;
+     - `take_up_existing` adopts the existing object and sets the fence to the new epoch, under the same
+       mutex.
+   - So, under the mutex, "fence == E" and "`jobs_[J]` is the object E accepted or adopted" are one fact.
+4. **Bot epochs never repeat.**
+   - `Gen` is the boot time and `Seq` a strictly increasing counter, so an abandoned attempt E is older than
+     every later attempt of that job.
+   - The bot cancels E only once E is abandoned (no `claim_ok` was processed for it), or once it is strictly
+     older than the job's current attempt (rule R2 below). So a cancel never names a current attempt.
+   - The one way epochs could repeat across restarts is a host clock that steps backwards past the previous
+     boot's `Gen`. That case is closed in §6, which keeps `Gen` from going backwards.
+5. **The new fence floor (§1).** It only REFUSES future claims at or below E. It never cancels anything that
+   exists. A current attempt is newer than E, so it is never refused by it.
+
+What remains of the owner's condition is test T1, which shows this on glucose (`Tests`).
+
+##### 1. Engine: the fence, typed cancel outcomes, the deadline
+
+**Data** (`src/http_server.cpp`, replacing `g_claim_fence`, `g_retired_claim_fence`, `g_durable_terminal_jobs`):
+```cpp
+struct AcceptedClaim {            // the live attempt of a job here
+    foxburrow::Epoch epoch;
+    foxburrow::Namespace ns;      // the claiming session's namespace (DESIGN 3.4, E6)
+    bool durable = false;         // the claiming session declared result_rest_v1 (was g_durable_terminal_jobs)
+};
+struct ClaimFloor {               // what this burrow refuses for a job with no live attempt, or beside one
+    foxburrow::Epoch through;     // every claim at or below this epoch is refused as superseded
+    bool accepted = false;        // true: `through` is the epoch of an attempt that was accepted here (retired
+                                  // at its terminal); false: a cancel fenced it before any claim was seen
+    foxburrow::Namespace ns;  bool durable = false;   // of the accepted attempt (kept results are listed by owner)
+    std::uint64_t serial = 0;     // eviction order
+};
+std::unordered_map<std::string, AcceptedClaim> g_claim_accepted;
+std::unordered_map<std::string, ClaimFloor>    g_claim_floor;     // bounded: kClaimFloorCap = 65536, oldest out
+```
+
+**Highest epoch.** `highest_claim_epoch_locked(J) = max(accepted.epoch, floor.through)` over the entries
+present. It used to be "active, else retired". Taking the max is what lets a floor stand beside a live older
+attempt.
+
+**`retire_claim_fence(J)`** moves the accepted record into the floor as
+`{through = max(epoch, existing floor), accepted = (epoch >= existing floor), ns, durable}`.
+
+**`kept_results_json` / attempts.** A job counts as a bot's only while it has an accepted record, or a floor
+with `accepted == true` and an epoch equal to the kept job's attempt. A floor from a tombstone alone never
+lists a job.
+
+**The commit sites** (`:2737`, `:3412`) write `g_claim_accepted[J] = {epoch, session ns, durable}`. They do
+NOT erase the floor. `max()` keeps it harmless, and keeping it means a floor raised by a cancel above the new
+epoch still refuses claims below it. A floor at or below the new epoch is erased, since it is redundant.
+
+**Typed outcome.**
+```cpp
+enum class CancelOutcome : std::uint8_t {
+    Cancelled,   // the named attempt was the live one here; it is cancelled
+    Released,    // the named attempt had finished here and its result was kept; the kept result is released
+    Fenced,      // no claim at or above this epoch was seen; claims at or below it are refused from now on
+    Superseded,  // a newer attempt of the job is live or was accepted here; nothing is touched
+    Ended,       // the named attempt ended here (done and collected, failed or cancelled); nothing is touched
+};
+std::string_view to_wire(CancelOutcome);   // "cancelled","released","fenced","superseded","ended"
+```
+
+**`CancelOutcome cancel_job_attempt(J, std::optional<Epoch> epoch, bool keep_training_state)`.** With
+`job_delivery_mutex(J)` and then `g_claim_fence_mu` held (`scope=current`, i.e. no epoch, keeps today's
+operator meaning: it cancels the live attempt or answers `Ended`):
+1. An accepted record exists with `epoch == E`. The job is fetched and `WorkQueue::cancel(*job)` called:
+   - true → `Cancelled`, and the training files are released unless `keep_training_state`, as today;
+   - false (it reached a terminal between) → `Ended`.
+2. An accepted record exists with epoch > E, or the floor is above E → `Superseded`.
+3. The floor has `through == E`:
+   - `accepted == true`, the job is Done and its result is kept: `WorkQueue::release_result(J, current
+     revision)` (the same call `result_ack` makes, `:5714`) and `release_training_files` → `Released`.
+     Otherwise → `Ended`.
+   - `accepted == false` → `Fenced` again (idempotent).
+4. Otherwise E is above everything this burrow has seen for J (including when there is no record at all, or
+   an accepted record OLDER than E is live: an orphan F < E). The floor is set to
+   `{through = E, accepted = false}` → `Fenced`. The live older attempt F, if any, is NOT touched. It has its
+   own cancel (§3).
+
+The ack (`:5482-5497`) adds `"outcome": "<wire>"`, keeps `ok` (true for cancelled, released and fenced) and
+`reason` (the outcome's human text), and logs one INFO line:
+`[cancel] job=<id> attempt=<g.s> outcome=<o>`. All of them are info; the WARNING for normal outcomes is
+removed.
+
+REST DELETE (`:7410`) maps the outcome:
+- Cancelled, Released, Fenced → 200 `{"outcome":...}`;
+- Superseded, Ended → 409 `cancel_too_late` with the outcome. The bot's REST fallback already logs 409 as
+  definite.
+
+**Why the floor needs no persistence.** It fences claim frames still being handled or not yet handled. Those
+cannot outlive the burrow process, so losing the floor at a restart loses nothing it protects. The cap of
+65,536 is the existing retired-fence bound. A frame is handled within its session's life (seconds), so
+eviction after 65,536 newer terminals never meets a live frame.
+
+**The deadline (gRPC-style propagation).**
+- The bot adds `"reply_within_ms": <claimWaitSeconds*1000>` to the claim frame. It is additive; an old
+  burrow ignores it, because `unread_params_refusal` reads only `params`.
+- `InFrame` gains `std::chrono::steady_clock::time_point arrived`, stamped in `on_read` (`:853`). For a claim
+  with a binary part it is the binary frame's arrival, since the bot starts its wait after both sends. It is
+  passed into `ws_handle_claim` as `deadline = arrived + reply_within_ms` (none if the field is absent).
+- `ws_handle_claim` tests `now >= deadline`:
+  - at entry, before any work;
+  - inside the commit section, after the fence re-check and before `WorkQueue::submit`;
+  - and in `take_up_existing`, before the fence move.
+
+  A claim past its deadline is answered `claim_error code=expired`, with nothing submitted, no fence moved
+  and nothing held, and logs WARNING
+  `[claim] expired job=<id> attempt=<g.s> queued_ms=<q> handled_ms=<h> deadline_ms=<d>`.
+- This only narrows the window. The bot's cancel (§2) remains the guarantee, because the bot's timer and the
+  engine's clock are not the same clock (Kleppmann).
+
+**Timing on every claim reply.** `claim_ok` and `claim_error` gain `queued_ms`, from arrival to the start of
+handling, and `handled_ms`. A claim whose total exceeds its deadline logs the `expired` line above. A claim
+answered in time logs nothing new.
+
+##### 2. Engine: claims leave the session's serial strand
+
+`ws_dispatch_frame` keeps on the strand only the work that order needs:
+- parsing;
+- the text/binary pairing (`set_pending_submit` / `take_pending_submit`);
+- the `train_picture` store.
+
+It then runs `ws_handle_claim` on `ws_handler_pool()`.
+
+```cpp
+// WSSession: run one frame's work off the strand; the frame's inbound bytes stay counted until it completes.
+void run_detached(std::size_t bytes, std::function<void()> work);
+```
+`on_read` (`:869-875`) currently releases the inbound budget when `dispatch_frame` returns. For a detached
+frame the release (and the `do_read` kick) happens when `work` completes. So the read-pause bound still covers
+every claim in progress, and a session cannot flood the pool beyond its inbound byte and frame budget.
+
+`dispatch_frame` returns `Detached{bytes}` or `Done` to say which. The session's `shared_from_this()` is held
+by the task, so a closing session's claim finishes as it does today, with its replies discarded by
+`push_frame`.
+
+**Why this is safe:**
+1. `ws_handle_claim` is already run concurrently by different sessions, and is written for it:
+   - the admission lease;
+   - the fence re-check at commit;
+   - `take_up_existing` asked twice, "two concurrent claims for one job".
+2. What reordering can happen on one session:
+   - Claims of different jobs: independent.
+   - A claim and a later cancel of the same attempt: the cancel either finds the accepted record
+     (`Cancelled`) or sets the floor (`Fenced`), and the claim's commit re-check then refuses it.
+   - A claim and an earlier frame (hint, cache_map, train_picture): those are handled before the claim's
+     frame is dequeued, so they still come first.
+3. Replies are matched by `req_id` on the bot.
+
+##### 3. Engine: one ownership list, with epochs and owners
+
+`ownership_json(const foxburrow::Namespace& ns)` builds:
+```json
+"attempts": [ {"job_id":"35483572","gen":1797000000,"seq":4123,"state":"active","weights_done":true},
+              {"job_id":"35483586","gen":1797000000,"seq":4125,"state":"kept"} ]
+```
+- It covers every job in `active_job_ids()` (Queued, Assigned, Running) with an accepted record whose
+  `ns == ns && durable`, and every `kept_result_ids()` entry whose accepted record or accepted floor has
+  `ns == ns && durable`.
+- A job claimed by another namespace's bot, or by a session without `result_rest_v1` (testsets, tools), is
+  never listed to this bot. That is what keeps the prod and test bots out of each other's jobs.
+- During the rollout the same walk also writes the old lists: `active_jobs` (ids), `in_flight` (welcome:
+  objects with phase, progress, weights_done) and `kept_results`. Their removal is step 12.
+
+Where it is sent:
+- **welcome** (`:6279-6307`), rendered for the new session's namespace;
+- **status_update** (`:3969-3972`): the snapshot is built once, then sent through DESIGN 3.4's
+  `WSManager::broadcast_by_namespace`, which adds each namespace's `attempts` part to the shared body.
+
+The cost is one walk of the live jobs and kept results per namespace per frame: tens of entries.
+
+The welcome's features gain `"claim_attempts_v1"`. It means: `attempts` lists, typed cancel outcomes, the
+floor, `reply_within_ms`, and claims off the strand.
+
+**Dependency.** This needs DESIGN 3.4's session namespace (`WSSession::ns`, `X-Foxburrow-Namespace`). Without
+it the prod and test bots share the default namespace and would see each other's numeric job ids. So 5.5's
+engine step lands in the same build as 3.4 or after it, and the bot enables reconciliation only when the
+burrow advertises `claim_attempts_v1`, which only a namespace-aware build does.
+
+##### 4. Bot: what happens at a claim timeout
+
+`SendClaim`'s timeout branch (`:6992-7005`), for a claim whose frame went out (`claimSent`):
+1. **Cancel the attempt.** Call `CancelOverWs(jobKey, attemptEpoch, keepTrainingState: q.Type == TRAIN)` on
+   the SAME socket. It runs on the burrow's strand. With claims detached (§2) or not, the claim is then
+   either refused (expired, superseded or fenced) or accepted and cancelled at once. Before §2 is deployed,
+   FIFO order on the strand gives the same result.
+2. **Remember it until answered.**
+   `_unsettled[(jobKey, attemptEpoch)] = new Unsettled(Kind: q.Type, Since: now, KeepTrainingState: ...)` on
+   the worker, a `ConcurrentDictionary`. Its entries are settled by the cancel's ack (§6). They are re-sent
+   on the next session if this one ends first (§5).
+3. **Stall the burrow for new claims, not the session.**
+   - `ClaimsStalledSince = now`. `PublishLedger()` carries it into `BurrowSnapshot` as
+     `bool ClaimsStalled`.
+   - The dispatcher's candidate set skips a stalled burrow. That filter sits in ONE place: where the pass
+     takes its online burrows from the ledger, beside the `Online` test.
+   - Running jobs on the burrow are untouched and keep reporting: results and events are pushed by the event
+     bus, not by the strand.
+4. **Return the new typed outcome** `ClaimOutcomeKind.Unanswered`.
+   - The dispatcher treats it as "try the next candidate in this pass". The burrow is already excluded by
+     the stall, so this costs no backoff and no retry budget.
+   - The job stays PENDING, exactly as it was. It was never promoted, so nothing re-queues.
+5. **Clearing the stall.**
+   - ANY reply that comes from this session's handlers clears `ClaimsStalledSince`: a `claim_ok` or
+     `claim_error` (late or not), or an `ack of=cancel`. Then the ledger is published and dispatch is woken.
+   - If none has arrived after a further `claimWaitSeconds` (one constant, read from the same expression;
+     180 s for a training claim), the session is cut: `MarkBurrowDown("frames unanswered for <n> s after
+     claim <job> attempt <g.s> timed out")`. That is today's teardown, which puts the burrow in a new session
+     with a fresh strand.
+   - The check is a `Task.Delay` tied to the session's token (`_wsLinked`). It is cancelled when the stall
+     clears or the session ends.
+   - So a merely slow frame never cuts a healthy session, and a wedged one is still recovered as today.
+
+**DESIGN 1.2.** The force budget sees this as follows. `NoteAttemptSent` has run for the unanswered attempt,
+but nothing adds to `_servedMs`, which grows only on a requeue after a served attempt in `FinishErrorAsync`.
+So the unanswered attempt's time counts as waiting, as it should: no burrow served the job. The cancelled
+orphan's terminal, if it ever reports, carries its own epoch, and `NoteAttemptWaited` ignores a mismatched
+epoch.
+
+**A late reply** (`OnClaimResult`, waiter gone) logs at INFO:
+`late claim reply for job <id> attempt <g.s>: <type/code>; its cancel follows it on this session`. It clears
+the stall and does nothing else. The cancel already sent settles the attempt. The comment at `:6528-6534` is
+replaced by this account.
+
+**Disconnect mid-claim.** `FailPendingClaims` completes each waiter as not won, as today, but each waiter now
+records `ClaimSent` (set where `claimSent = true`, `:6977`). For a sent claim it adds
+`_unsettled[(job, epoch)]`. The bot cannot know whether the burrow handled it.
+
+**Training claims** follow the same path, with `keep_training_state = true`, so a run that is tried again
+keeps what the burrow saved.
+
+The trainer's own requeue (`FoxLoraTraining`) sees the outcome `Unanswered` where it saw `AlreadyClaimed`.
+Its handling is the same: the run goes back to its queue. The false comment at `:6666-6672` is rewritten.
+
+##### 5. Bot: a new session settles what the old one left
+
+In the session start, after the welcome has been read and before `Online` is set and the ledger published
+(so no new claim can go out first), the bot sends `CancelOverWs(job, epoch, keep)` for every `_unsettled`
+entry.
+
+On the new session these cancels may arrive while the OLD session's handler is still running that claim:
+- if that claim has committed, the outcome is `Cancelled`;
+- if it has not, the outcome is `Fenced`, and the old handler's commit re-check refuses the claim.
+
+Either way the attempt is dead, and no other attempt is touched (§0).
+
+##### 6. Bot: the cancel's answer
+
+`OnAck` gains `of == "cancel"`. The job id and epoch come from the ack through the one
+`TryReadAttempt` helper; `outcome` is parsed into `enum BurrowCancelOutcome { Cancelled, Released, Fenced,
+Superseded, Ended }`. An unknown word is logged once per word per minute and treated as settled.
+
+The ack then:
+- removes `_unsettled[(job, epoch)]`;
+- clears the stall (§4.5);
+- logs at DEBUG.
+
+An old burrow sends no `outcome`. It is then read as settled, because the old engine's answer is final
+either way: a "does not match" means the attempt is not live there now.
+
+Every cancel sender benefits, because the ack is matched by (job, epoch), whoever sent the cancel.
+
+##### 7. Bot: reconciliation by attempt
+
+`ReconcileAttempts(IReadOnlyList<BurrowAttempt> listed)` replaces the id-only orphan loop (`:4606-4674`). It
+runs on the receive loop for every welcome and status frame that carries `attempts`. It does no I/O on the
+loop: side effects go through `EnqueueJobSideEffect`, and cancels go through `CancelOverWs`, which never
+throws. `BurrowAttempt` is `record struct (ulong JobId, Epoch Epoch, bool Kept, bool WeightsDone)`.
+
+`NoteWhatBurrowHas` reads the same list: `_burrowHas` is the set of listed job ids. The old lists are read
+only when `attempts` is absent (an old burrow).
+
+For each listed attempt (J, E), with `q = FoxQueue.Cache` lookup (`ResolveJob`):
+
+- **R0 (settling).** A claim for J is in flight on any worker (`ClaimInFlight(J)`), or
+  `_unsettled[(J, E)]` exists → skip; that claim or cancel settles it. This also covers the instant between
+  `claim_ok` and promotion: `ClaimPublication` lives until `SendClaim` returns.
+- **R1 (tracked).** `q.Worker?.ID == ID && q.CurrentAttemptEpoch == E` → tracked; clear the missing-since
+  clock.
+- **R2 (replaced: cancel).** `q` is live, and its current attempt E' (on any worker) is strictly greater than
+  E → `CancelOverWs(J, E, keep: q.Type == TRAIN)`. The good copy is E' and the engine cannot touch it (§0).
+- **R3 (needed and not running anywhere: adopt).** `q` is waiting (PENDING or ERROR, in the dispatch list, no
+  worker), not `InAssistPhase`, and not held for another burrow:
+  - `q.HoldFor(ID, FoxClock.Now + FoxQueue.RestartHeldForBurrow, overWhenUnreachable: true)`;
+  - a retry date set by an earlier refusal elsewhere is cleared to now, through the same field the
+    `WontFitForever` pattern sets (`FoxQueue.cs:~3780`);
+  - `FoxQueue.Wake()`.
+
+  The dispatch pass's existing held branch claims J on this burrow with a fresh epoch. `take_up_existing`
+  adopts the running attempt, or re-delivers its kept result. There is no re-run and no capacity check. The
+  copy that is furthest along is kept: the least work wasted.
+
+  TRAIN rows are left to `FoxLoraTraining.AdoptRunsAsync`, the trainer's existing adoption, and are not held
+  here.
+- **R4 (no longer wanted: cancel).** `q` is terminal (FINISHED, CANCELLED, or SENDING for another attempt) →
+  cancel E, which either cancels it or releases its kept result.
+- **R5 (unknown to this process).** `q` is null. A side effect reads the row by id (one indexed SELECT on
+  `queue.id`):
+  - a terminal row → cancel E;
+  - a live row that is not in the cache → WARNING `job <id> listed by burrow <n> attempt <g.s> is live in the
+    database but not loaded here; left as it is` (this cannot happen by construction: every unfinished row is
+    loaded at boot);
+  - no row → WARNING `... not a job of this bot; left as it is`, once per (job, session).
+- **R6 (cannot happen: leave).** `q` is live and E ≥ its current attempt E', but R1 does not apply (a newer
+  attempt on the burrow than the bot's own) → WARNING, once per (job, session), and nothing is done. The
+  owner's rule: when not certain, do not cancel.
+
+**The other direction** (tracked here, not listed). `q.Worker?.ID == ID`, PROCESSING, not `InAssistPhase`,
+and no listed attempt (J, `q.CurrentAttemptEpoch`) → the existing 20 s grace (`BurrowReconcileGraceSeconds`),
+then re-queue as orphaned, exactly as `:4644-4672` does today. It now matches by epoch instead of id.
+
+**Each cancel from R2, R4 or R5 is sent at most once per (job, epoch, session)**, through
+`_reconcileCancelsSent`, which is cleared at session start. A frame built before an attempt's commit can list
+a stale epoch for a moment. The resulting cancel is fenced (`Superseded`) and costs one frame.
+
+##### 8. Locking and ordering, both sides
+
+**Engine.** There is no new lock. The order is `job_delivery_mutex` → `g_claim_fence_mu`, as today, and
+`WorkQueue::cancel` / `release_result` take `mu_` inside it, as `take_up_existing`'s `reclaim` already does.
+`run_detached` holds no lock across the pool post.
+
+**Bot.**
+- `_unsettled`, `_reconcileCancelsSent` and `ClaimsStalledSince` are per worker, concurrent or volatile.
+- `ReconcileAttempts` runs only on the receive loop. Holds are written through the existing `Volatile` and
+  `Interlocked` writes.
+- The session-start cancels are sent under `_wsWriteMu` before `Online = true`.
+
+##### 9. Failure paths
+
+- **The cancel frame cannot be sent** (`CancelOverWs` returns false). The entry stays in `_unsettled` and goes
+  out on the next session (§5). If the session is in fact alive, the stall escalation cuts it, and §5 sends
+  it then.
+- **The burrow restarted.** The orphan died with it; the cancel answers `Fenced`, or `Ended` (no record). It
+  is settled.
+- **The bot restarted.** `_unsettled` is gone. The first welcome's `attempts` drive R2 to R5. An orphan whose
+  job is still PENDING in the database is adopted; one whose job went elsewhere is cancelled.
+- **Epoch clock regression on a bot restart.** `Gen` is the boot time in seconds. A clock stepped back past
+  the previous boot would mint epochs below ones the burrows still hold. Today the result is a run of
+  `superseded` refusals (no harm, a delay); with R2 it could look like "newer on the burrow" (R6, left).
+  `NextOfferEpoch` is changed to `Gen = max(boot seconds, last Gen + 1)`, where the last Gen is the highest
+  `gen` seen in any welcome's `attempts` before the first offer. That costs nothing, and it makes epochs
+  monotonic even across a clock step.
+
+##### 10. Wire and rollout compatibility
+
+| Bot \ burrow | burrow without `claim_attempts_v1` | burrow with it |
+|---|---|---|
+| bot without 5.5 | today | The new fields are ignored and `outcome` is ignored. Claims run off the strand: an old bot cancels only after a win, so nothing reorders against it. No `reply_within_ms`, so no expiry check. Behaves as today. |
+| bot with 5.5 | The timeout sends the cancel. A claim already committed is cancelled; a claim the old engine has not handled yet is refused by its FIFO strand order (the cancel is handled after it, cancelling it if accepted). The stall and escalation work (old burrows ack every cancel). No `attempts`, so reconciliation falls back to today's id-only orphan loop. | the full protocol |
+
+**Removal trigger** (REQUIREMENTS 26). Once every burrow in the fleet and both bots run the feature, the old
+lists (`active_jobs`, `in_flight`, `kept_results`) and the bot's id-only fallback are deleted. That is step
+12, run at the fleet rollout that completes it, on the owner's rollout order.
+
+#### Step-by-step implementation plan
+
+One engine batch and one bot batch, after DESIGN 3.4's namespace step. Each step's duplication item is
+included.
+
+1. Engine: `parse_wire_epoch` replaces `cancellation_epoch` and the claim's own parse (`:250-257`,
+   `:5854-5872`, REST `:7410`).
+2. Engine:
+   - add `AcceptedClaim` and `ClaimFloor`;
+   - rewrite `highest_claim_epoch_locked` and `retire_claim_fence`, and the commit sites `:2735-2740` and
+     `:3410-3415`;
+   - delete `g_durable_terminal_jobs`, `note_claim_durability` and `g_retired_claim_*`;
+   - `take_claim_durability` reads the record;
+   - `kept_results_json` keeps the accepted-only rule.
+3. Engine: `refuse_superseded_locked(...)` replaces the three hand-built refusals.
+4. Engine: `CancelOutcome` and the new `cancel_job_attempt` body (§1); the WS ack's `outcome`, info logging,
+   REST mapping.
+5. Engine: `InFrame::arrived`, `PendingSubmit::arrived`, `reply_within_ms` read in the claim frame handler
+   (not in params), the three expiry checks, `queued_ms`/`handled_ms` on replies, the `[claim] expired` line.
+6. Engine: `WSSession::run_detached`, the `dispatch_frame` result, claims detached at both call sites
+   (`:5322`, `:5900`).
+7. Engine: `ownership_json(ns)`, used by the welcome and by status through `broadcast_by_namespace`. The
+   feature word `claim_attempts_v1`. The stale comments (`:161`, `:2519-2522`) rewritten.
+8. Bot:
+   - `BurrowWords.TryReadAttempt` replaces the three epoch parsers (job_event, terminal outbox, REST result),
+     folding in 6.9's helper;
+   - `ClaimOutcomeKind.Unanswered` and its dispatcher handling (try the next candidate);
+   - `BurrowSnapshot.ClaimsStalled` and the one candidate filter.
+9. Bot `SendClaim` timeout branch (§4), the `ClaimSent` flag, `FailPendingClaims` → `_unsettled`, the stall
+   escalation task, the late-reply log, `reply_within_ms` in the envelope, and the rewritten comments
+   (`:6528-6534`, `:6666-6672`, `:2313-2317`).
+10. Bot: session-start cancels (§5), `OnAck` cancel branch (§6), `NextOfferEpoch` monotonic `Gen` (§9).
+11. Bot: `ReconcileAttempts` (§7). `NoteWhatBurrowHas` reads `attempts`. The id-only orphan loop is kept
+    only as the fallback for a burrow without the feature.
+12. (At the completing fleet rollout, on the owner's order.) Delete `active_jobs`, `in_flight` and
+    `kept_results` from both frames, and the bot's fallback readers.
+13. Audits:
+    - one adversarial audit of the engine batch: lock order, the §0 proof re-checked against the code as
+      built, the detached-frame budget;
+    - one of the bot batch: R0 to R6, no I/O on the receive loop, no `!`.
+
+    Every finding is fixed, then the one build (engine on glucose, then the test bot).
+
+#### Tests (targeted; glucose and the test bot only; in this order after the one build)
+
+The engine tests use a small WebSocket workload driver: the existing python testset client's connection code,
+sending real claims of a real SDXL model at 832x1216 (seconds per job). It is a client, not a simulated
+engine (REQUIREMENTS 29). Each test proves one point.
+
+- **T1. A cancel naming an older attempt never touches the current one** (the owner's condition).
+  1. Session A claims J at E1 → `claim_ok`.
+  2. Session B (same namespace, `result_rest_v1`) claims J at E2 > E1 → `claim_ok` and the log line
+     `[reclaim] job J claimed again while it runs here`.
+  3. A sends `cancel J E1`.
+
+  Pass: ack `outcome=superseded`; J keeps running and B receives `result_ready` with epoch E2.
+
+  Also, in the same run: cancel J at E2 from A → `outcome=cancelled`, and J ends cancelled. That shows the
+  same session's cancel reaches only the named attempt.
+- **T2. Fence before claim.** `cancel J3 E5` for a job never claimed → `fenced`. Then claim J3 at E5 →
+  `claim_error superseded`. Then claim J3 at E6 → `claim_ok`, and it runs.
+- **T3. Claim and cancel back to back on one session** (detached claims). Twenty jobs, each claim followed at
+  once by its cancel.
+
+  Pass: every pair ends as `claim_error superseded` + `fenced`, or `claim_ok` + `cancelled`. No job reaches
+  Running for more than one step boundary, and `/api/v1/jobs` lists none of them live afterwards.
+- **T4. Kept result released.** Run J4 at E7 to Done without collecting it. `cancel J4 E7` → `released`.
+  Then claim J4 at E8 → runs afresh (no `[reclaim] ... re-delivering`).
+- **T5. Deadline.** Claim with `reply_within_ms = 1` while the driver holds the session busy with a 40 MB
+  `train_picture` frame sent just before.
+
+  Pass: `claim_error expired`, the `[claim] expired` line with `queued_ms` greater than 1, no job submitted.
+  (This uses real frames, not fault injection.)
+- **T6. Bot: lost acknowledgement → cancel, no burrow down.** On the test bot, under `FOX_DEBUG`, prompt
+  marker `INJ_LOSTACK`. This follows the existing injection convention (`FoxBurrowWorker.cs:6629-6653`): the
+  waiter is removed before the reply is read, so the timeout path runs against the real glucose.
+
+  Pass, through Arden:
+  - glucose logs `[cancel] job=<id> ... outcome=cancelled` or `fenced`;
+  - the test bot logs the late reply and no `MARK BURROW DOWN`;
+  - the job runs exactly once to completion on a burrow and the picture arrives;
+  - glucose's other running jobs keep running.
+- **T7. Bot: adopt.** `INJ_LOSTACK_KEEP`, which also skips the timeout cancel, and glucose the only eligible
+  burrow (the job names a glucose-only model).
+
+  Pass: the next status frame triggers R3: the test bot logs `found again on burrow ... taken up there`, and
+  glucose logs `[reclaim] ... kept as it is`. One run, the picture delivered.
+- **T8. Bot: cancel a replaced orphan.** The same as T7, but the job is eligible on two burrows (glucose and
+  the test bot's second burrow, if online; otherwise a second glucose session is not possible, and T1 already
+  covers the engine side).
+
+  Pass: R2 cancel logged, `outcome=cancelled` on the orphan's burrow, the other copy delivered.
+- **T9. Isolation.** While the prod bot is connected to glucose, the test bot's welcome `attempts` holds none
+  of the prod bot's ids (35xxxxxx). Checked from the test bot's debug line, which logs the count and the
+  first ids.
+- **T10. Bot restart mid-claim.** Restart the test bot during T7's injected state (the attempt accepted, the
+  job PENDING).
+
+  Pass: after the restart, the welcome drives R3 adoption and the picture is delivered once.
+
+At the end, the canonical testset runs once (Tier 4.2 milestone). In that run, `[cancel]` lines must all be
+INFO, and no `claim` reply may carry `handled_ms` above 1,000. A value above that is a finding to fix (slow
+claims are bugs), with the phase found from the reply's timings.
+
+#### Risks
+
+- **A burrow stalled for claims never recovers while its session stays healthy.** This is bounded: the
+  escalation cuts the session after one further wait window. The `MARK BURROW DOWN — frames unanswered`
+  line makes it visible.
+- **Detached claims exhaust the handler pool.** Each session is bounded by its inbound byte and frame budget,
+  now held until each claim completes. The pool is shared, as today. A claim that blocks (the admission
+  lease during a live policy reload) blocks one pool thread, not the session.
+- **Reconcile cancels a job the bot wants.**
+  - R2 cancels only attempts strictly older than the bot's current attempt.
+  - R4 and R5 cancel only for terminal jobs.
+  - R6 leaves anything uncertain.
+  - The engine re-checks under its mutex (§0).
+
+  The worst case is a cancel that comes back `superseded`.
+- **Prod and test bots on one burrow see each other's jobs.** They cannot: `attempts` is filtered by
+  namespace and `durable`. This is why the feature is advertised only by a namespace-aware build. T9 checks
+  it.
+- **Floor eviction fences too little.** It would need 65,536 terminals while one claim frame is still being
+  handled. Not reachable; the same bound already protects the retired fence today.
+- **Old burrows during the rollout.** The matrix above: no regression. The cancel at the timeout is already
+  an improvement on old burrows, thanks to FIFO order.
+- **Job id collisions across namespaces** (two databases issuing the same id). They already share
+  `g_claim_fence` today. This design does not make that worse: the fence is per id and the list is per
+  namespace. Test and prod ids are far apart (990M vs 35M). It is noted in case a database is ever re-seeded.
+- **The adopted hold delays a job whose burrow then refuses the re-claim.** It is one try, then normal
+  placement, as for restart holds today. The hold limit is `RestartHeldForBurrow` (60 s) with
+  `overWhenUnreachable`.
+
+#### Owner decisions
+
+None. Every choice above is technical, and follows the owner's 12-18 ruling: safest, least work wasted, and
+cancel only where proven. Behaviour the owner will notice:
+- A claim that is not answered in time no longer takes the whole burrow down. The burrow only stops getting
+  new claims until it answers, and its running jobs keep running. The session is cut, as before, only if the
+  burrow then answers nothing for another wait window.
+- A burrow that is still running a job the bot had given up on is either asked to deliver it (when no other
+  burrow has the job), or told to stop it (when another burrow does).

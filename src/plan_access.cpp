@@ -581,20 +581,83 @@ at::Tensor linear(const at::Tensor& input, const at::Tensor& weight, const at::T
 }
 
 at::Tensor matmul(const at::Tensor& a, const at::Tensor& b) {
-    if (!a.is_meta() || a.dim() != 3 || b.dim() != 3) return at::matmul(a, b);
-    // The same decision as matmul_diverges_on_meta, on Dims (guards: batch sizes are formulas).
-    const auto batch_a = fb::dim(a, 0), batch_b = fb::dim(b, 0);
-    if (batch_a == batch_b) return at::matmul(a, b);
-    const bool squeeze_a = batch_a == 1 && a.requires_grad(), squeeze_b = batch_b == 1 && b.requires_grad();
-    if (squeeze_a || squeeze_b || !(batch_a == 1 || batch_b == 1)) return at::matmul(a, b);
-    // _matmul_impl's batch broadcast on CUDA (LinearAlgebra.cpp at cf30153c): both expanded to the broadcast
-    // batch, one bmm, viewed as [batch, n, p] (already its shape).
-    const auto batch = batch_a == 1 ? batch_b : batch_a;
-    const auto left = fb::reshape(fb::expand(a, {batch, fb::dim(a, 1), fb::dim(a, 2)}),
-                                  {batch, fb::dim(a, 1), fb::dim(a, 2)});
-    const auto right = fb::reshape(fb::expand(b, {batch, fb::dim(b, 1), fb::dim(b, 2)}),
-                                   {batch, fb::dim(b, 1), fb::dim(b, 2)});
-    return at::bmm(left, right);
+    if (!a.is_meta()) return at::matmul(a, b);
+    // LibTorch's _matmul_impl on CUDA tensors without out= (LinearAlgebra.cpp:1921-2180 at cf30153c), operator
+    // for operator with Dims, so every size an inner operator takes is a formula and every copy is the output of a
+    // ruled operator: a reshape that cannot view copies as the ruled aten::reshape's own output, never as a
+    // temporary hidden inside aten::matmul (which R2 refuses: no template). Every decision LibTorch takes on a size
+    // or a stride is a guard here (Dim comparisons, fb::stride). A call where an operand requires grad takes
+    // LibTorch's own matmul (its rule; R2 refuses what it cannot explain), as does a 0-D operand (LibTorch's error).
+    const auto dim_a = a.dim(), dim_b = b.dim();
+    if (dim_a == 0 || dim_b == 0 || a.requires_grad() || b.requires_grad()) return at::matmul(a, b);
+    if (dim_a == 1 && dim_b == 1) return at::dot(a, b);
+    if (dim_a == 2 && dim_b == 1) return at::mv(a, b);
+    if (dim_a == 1 && dim_b == 2) return at::mm(a.unsqueeze(0), b).squeeze(0);   // (squeeze_ there: the same view)
+    if (dim_a == 2 && dim_b == 2) return at::mm(a, b);
+    // should_fold (no operand requires grad): the larger operand t1 (b transposed when it is the larger) has rank
+    // at least 3, the other at most 2, a is not the 2-D one, and t1's leading dimensions view as rows (or t1 is empty).
+    const bool a_larger = dim_a >= dim_b;
+    const auto t1 = a_larger ? a : b.transpose(-2, -1);   // (mT there: the same view; aten::mT has no rule)
+    const auto dim_t1 = t1.dim(), dim_t2 = a_larger ? dim_b : dim_a;
+    bool fold = dim_t1 >= 3 && dim_t2 <= 2 && dim_a != 2;
+    if (fold && !(fb::numel(t1) == 0))
+        for (std::int64_t i = 0; i + 2 < dim_t1 && fold; ++i)
+            fold = !(fb::stride(t1, i) != fb::stride(t1, i + 1) * fb::dim(t1, i + 1));
+    if (fold) {
+        const bool transpose = dim_b > dim_a;
+        const auto t2 = !transpose ? b : dim_a == 2 ? a.t() : a;
+        Shape output_shape = fb::shape(t1);
+        const Dim last = output_shape.back();
+        output_shape.pop_back();
+        Dim folded(1);
+        for (const auto& d : output_shape) folded = folded * d;
+        const auto t1_folded = fb::reshape(t1, {folded, last});
+        if (t2.dim() == 2) {
+            output_shape.push_back(fb::dim(t2, 1));
+            const auto output = fb::view(at::mm(t1_folded, t2), output_shape);   // (_unsafe_view there)
+            return transpose ? output.transpose(-2, -1).contiguous() : output;
+        }
+        return fb::view(at::mv(t1_folded, t2), output_shape);
+    }
+    // The batched path: both operands expanded to the broadcast batch, folded to one batch dimension, one bmm.
+    const Shape sizes_a = fb::shape(a), sizes_b = fb::shape(b);
+    const Dim n = dim_a > 1 ? sizes_a[static_cast<std::size_t>(dim_a - 2)] : Dim(1);
+    const Dim m1 = sizes_a.back();
+    const Dim m2 = dim_b > 1 ? sizes_b[static_cast<std::size_t>(dim_b - 2)] : sizes_b.front();
+    const Dim p = dim_b > 1 ? sizes_b.back() : Dim(1);
+    const Shape batch_a(sizes_a.begin(), sizes_a.begin() + std::max<std::int64_t>(dim_a - 2, 0));
+    const Shape batch_b(sizes_b.begin(), sizes_b.begin() + std::max<std::int64_t>(dim_b - 2, 0));
+    // (3-D @ 3-D with batches 1 and N: CUDA squeezes only an operand that requires grad, excluded above)
+    // infer_size: right-aligned broadcast, a size 1 taking the other's.
+    const auto rank = std::max(batch_a.size(), batch_b.size());
+    Shape batch(rank, Dim(1));
+    for (std::size_t k = 0; k < rank; ++k) {
+        const auto* x = k + batch_a.size() >= rank ? &batch_a[k + batch_a.size() - rank] : nullptr;
+        const auto* y = k + batch_b.size() >= rank ? &batch_b[k + batch_b.size() - rank] : nullptr;
+        if (!x) batch[k] = *y;
+        else if (!y) batch[k] = *x;
+        else if (*x == 1) batch[k] = *y;
+        else if (*y == 1 || *x == *y) batch[k] = *x;
+        else throw std::invalid_argument("fb::matmul: batch sizes do not broadcast");
+    }
+    Dim batch_product(1);
+    for (const auto& d : batch) batch_product = batch_product * d;
+    Shape expand_a = batch;
+    expand_a.push_back(n);
+    expand_a.push_back(m1);
+    const auto left = fb::reshape(fb::expand(a, expand_a), {batch_product, n, m1});
+    const bool vector_rhs = dim_b == 1;
+    Shape expand_b = batch;
+    expand_b.push_back(m2);
+    if (!vector_rhs) expand_b.push_back(p);
+    const auto right = vector_rhs ? fb::reshape(fb::expand(b, expand_b), {batch_product, m2}).unsqueeze(2)
+                                  : fb::reshape(fb::expand(b, expand_b), {batch_product, m2, p});
+    Shape output_shape = batch;
+    if (dim_a > 1) output_shape.push_back(n);
+    if (dim_b > 1) output_shape.push_back(p);
+    auto product = at::bmm(left, right);
+    if (vector_rhs) product = product.squeeze(-1);
+    return fb::view(product, output_shape);   // (_unsafe_view there: the same storage and layout as this view)
 }
 
 // ---- loops and regions -------------------------------------------------------------------------------------

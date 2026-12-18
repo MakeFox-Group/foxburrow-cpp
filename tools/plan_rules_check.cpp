@@ -95,7 +95,16 @@ const at::TensorOptions kF = at::TensorOptions().device(at::kMeta).dtype(at::kFl
 const at::TensorOptions kH = at::TensorOptions().device(at::kMeta).dtype(at::kBFloat16);
 const at::TensorOptions kL = at::TensorOptions().device(at::kMeta).dtype(at::kLong);
 
-at::Tensor in(const Shape& s, const at::TensorOptions& o = kF) { return fb::empty(s, o); }
+// check_matmul_reference sets this: the cases' inputs are then CPU tensors, so fb::matmul runs LibTorch's own
+// matmul (CPU's _matmul_impl is CUDA's: one composite) as the reference for its Meta decomposition.
+bool cpu_inputs = false;
+
+at::Tensor in(const Shape& s, const at::TensorOptions& o = kF) {
+    if (!cpu_inputs) return fb::empty(s, o);
+    std::vector<std::int64_t> sizes;
+    for (const auto& d : s) sizes.push_back(d.traced_value());
+    return at::empty(sizes, o.device(at::kCPU));
+}
 
 std::vector<Case> cases() {
     std::vector<Case> c;
@@ -266,6 +275,27 @@ std::vector<Case> cases() {
         return {fb::matmul(in({2, d[0], d[1], d[2]}), in({2, d[0], d[2], d[1]}))}; }});
     c.push_back({"matmul_bcast", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1], d[2]}), in({1, d[2], 3}))}; }});
     c.push_back({"matmul_1d", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1]}), in({d[1]}))}; }});
+    // Every branch of LibTorch's _matmul_impl (fb::matmul's decomposition on Meta): dot, mv, vector @ matrix,
+    // the fold to one mm or mv (either operand the larger), the batched bmm with broadcast batches, and operands
+    // whose folding reshape cannot view (a transposed or permuted operand: the copy is the ruled reshape's
+    // output). matmul_4d_t is H3 VDN's readout (q @ state^T), whose hidden copy failed R2 on prod (12-17).
+    c.push_back({"matmul_dot", abc, [](D d) -> T { return {fb::matmul(in({d[0]}), in({d[0]}))}; }});
+    c.push_back({"matmul_vec_mat", abc, [](D d) -> T { return {fb::matmul(in({d[0]}), in({d[0], d[1]}))}; }});
+    c.push_back({"matmul_2d_3d", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1]}), in({d[2], d[1], 5}))}; }});
+    c.push_back({"matmul_1d_3d", abc, [](D d) -> T { return {fb::matmul(in({d[1]}), in({d[2], d[1], d[0]}))}; }});
+    c.push_back({"matmul_3d_1d", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1], d[2]}), in({d[2]}))}; }});
+    c.push_back({"matmul_3d_2d_perm", abc, [](D d) -> T {
+        return {fb::matmul(in({d[1], d[0], d[2]}).transpose(0, 1), in({d[2], 5}))}; }});
+    c.push_back({"matmul_4d_t", abc, [](D d) -> T {
+        return {fb::matmul(in({d[0], 2, d[1], d[2]}), in({d[0], 2, 3, d[2]}).transpose(-1, -2))}; }});
+    c.push_back({"matmul_4d_lhs_t", abc, [](D d) -> T {
+        return {fb::matmul(in({d[0], 2, d[2], d[1]}).transpose(-1, -2), in({d[0], 2, d[2], 3}))}; }});
+    c.push_back({"matmul_bcast_4d_3d", abc, [](D d) -> T {
+        return {fb::matmul(in({d[0], 1, d[1], d[2]}), in({2, d[2], 3}).transpose(-1, -2).transpose(-1, -2))}; }});
+    c.push_back({"matmul_bcast_rank", abc, [](D d) -> T {
+        return {fb::matmul(in({d[0], 2, d[1], d[2]}), in({1, d[2], 3}))}; }});
+    c.push_back({"matmul_3d_vec_batched", abc, [](D d) -> T {
+        return {fb::matmul(in({d[0], d[1], d[2]}).transpose(1, 2).transpose(1, 2), in({d[2]}))}; }});
     c.push_back({"linear", abc, [](D d) -> T { return {fb::linear(in({d[0], d[1], 8}), in({6, 8}, kF), in({6}))}; }});
     c.push_back({"linear_t", abc, [](D d) -> T {
         return {fb::linear(in({d[0], 8, d[1]}).transpose(1, 2), in({6, 8}, kF), in({6}))}; }});
@@ -913,6 +943,44 @@ void check_step_loops() {
     }
 }
 
+std::string sizes_text(c10::IntArrayRef s) {
+    std::string out = "[";
+    for (std::size_t i = 0; i < s.size(); ++i) out += (i ? "," : "") + std::to_string(s[i]);
+    return out + "]";
+}
+
+// fb::matmul's Meta decomposition against LibTorch's matmul: at random bindings of every matmul case, the
+// output's sizes, strides and offset on Meta (the decomposition) equal LibTorch's on CPU tensors.
+void check_matmul_reference(int trials) {
+    int compared = 0;
+    for (const auto& k : cases()) {
+        if (!k.name.starts_with("matmul")) continue;
+        for (int t = 0; t < trials; ++t) {
+            std::vector<std::int64_t> b;
+            for (const auto& sym : k.symbols) b.push_back(pick(sym.lo, sym.hi));
+            if (k.valid && !k.valid(b)) continue;
+            const std::vector<Dim> plain(b.begin(), b.end());
+            try {
+                const auto meta = k.run(plain);
+                cpu_inputs = true;
+                const auto cpu = k.run(plain);
+                cpu_inputs = false;
+                for (std::size_t j = 0; j < meta.size(); ++j)
+                    if (!meta[j].is_meta() || cpu[j].is_meta() || meta[j].sizes() != cpu[j].sizes() ||
+                        meta[j].strides() != cpu[j].strides() || meta[j].storage_offset() != cpu[j].storage_offset())
+                        fail(k.name + ": fb::matmul on Meta gives sizes " + sizes_text(meta[j].sizes()) + " strides " +
+                             sizes_text(meta[j].strides()) + ", LibTorch's matmul " + sizes_text(cpu[j].sizes()) +
+                             " " + sizes_text(cpu[j].strides()));
+                ++compared;
+            } catch (const std::exception& e) {
+                cpu_inputs = false;
+                fail(k.name + ": the matmul reference threw: " + e.what());
+            }
+        }
+    }
+    std::printf("matmul reference: %d comparisons with LibTorch's matmul\n", compared);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -958,6 +1026,8 @@ int main(int argc, char** argv) {
         foxburrow::initialize_lora_preparation_planner();
         torch::NoGradGuard no_grad;
         check_rules(trials, only);
+        if (only.empty() || std::string("matmul").find(only) != std::string::npos || only.find("matmul") != std::string::npos)
+            check_matmul_reference(trials);
         if (only.empty()) {
             check_expressions(trials);
             check_safety();

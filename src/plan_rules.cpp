@@ -279,6 +279,22 @@ void mm(RuleCall& call) {
     call.result = {fresh({a[0], b[1]}, out_tensor(call))};
 }
 
+void mv(RuleCall& call) {
+    const auto& a = call.layout(0).sizes;
+    const auto& v = call.layout(1).sizes;
+    if (a.size() != 2 || v.size() != 1) throw RuleUnsupported("mv needs a matrix and a vector");
+    call.require(a[1], Relation::EQ, v[0], "mv inner sizes");
+    call.result = {fresh({a[0]}, out_tensor(call))};
+}
+
+void dot(RuleCall& call) {
+    const auto& a = call.layout(0).sizes;
+    const auto& b = call.layout(1).sizes;
+    if (a.size() != 1 || b.size() != 1) throw RuleUnsupported("dot needs vectors");
+    call.require(a[0], Relation::EQ, b[0], "dot sizes");
+    call.result = {fresh({}, out_tensor(call))};
+}
+
 void bmm(RuleCall& call) {
     const auto& a = call.layout(0).sizes;
     const auto& b = call.layout(1).sizes;
@@ -1072,6 +1088,8 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::cumprod", "aten::cumsum", "aten::_softmax", "aten::flip"}, same_shape_fresh);
         ruled({"aten::mm"}, mm);
         ruled({"aten::bmm"}, bmm);
+        ruled({"aten::mv"}, mv);
+        ruled({"aten::dot"}, dot);
         ruled({"aten::addmm"}, addmm);
         ruled({"aten::addmm_"}, addmm_inplace);
         ruled({"aten::outer"}, outer);

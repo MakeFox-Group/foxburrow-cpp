@@ -194,7 +194,7 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
         h = conv1.forward(norm1.forward_silu(x));
         h = h + e.unsqueeze(-1).unsqueeze(-1);         // broadcast over spatial
     }
-    // The registered dropout has probability zero during inference.
+    // (out_layers.2, ldm's Dropout(0), is an Identity: nothing runs between the conv1 sum and norm2)
     if (fp8(norm2, conv2, h) && x.scalar_type() == at::kHalf) {
         const auto skip = (has_skip_ ? skip_connection->forward(x) : x).contiguous(at::MemoryFormat::ChannelsLast);
         const auto [values, scale] = norm2.forward_silu_fp8(h, conv2.fp8_int8());

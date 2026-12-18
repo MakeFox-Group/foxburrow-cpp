@@ -83,8 +83,8 @@ TORCH_MODULE(WanRMSNorm);
 
 // ---------------------------------------------------------------------------
 // ResidualBlock — residual = Sequential(RMS,SiLU,Conv,RMS,SiLU,Dropout,Conv);
-// shortcut = CausalConv3d(1) when in!=out else Identity. The SiLU/Dropout are
-// kept as index placeholders so keys land at residual.{0,2,3,6}.
+// shortcut = CausalConv3d(1) when in!=out else Identity. The SiLU and an Identity
+// for the reference's Dropout(0) keep the indices, so keys land at residual.{0,2,3,6}.
 // ---------------------------------------------------------------------------
 struct WanResidualBlockImpl : torch::nn::Cloneable<WanResidualBlockImpl> {
     WanResidualBlockImpl(int64_t in_dim, int64_t out_dim)

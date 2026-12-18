@@ -274,9 +274,18 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   becomes torch::nn::Identity: no parameters, so the state-dict names and indices are unchanged; inference loses
   a dispatch; the trace records nothing. Not a dropout rule: no engine code calls dropout at a nonzero rate in
   inference (training's rank and module dropout are its own masks, train_state.cpp), and an unused rule is
-  dead code. TEST: tools/testset/fb_round41_regional.jsonl (round 42), the four regional syntaxes at base and
-  hires (8 SDXL jobs), proves the regional path templates end to end (any further unruled operator on it shows
-  in the same round).
+  dead code. TEST: tools/testset/fb_round41_regional.jsonl (round 42), 11 SDXL jobs: ADDCOL, ADDROW,
+  ADDBASE+ADDCOL and ADDCOMM at base and hires, a 2x2 grid with a ratio, ADDBASE and ADDCOMM and per-region
+  negatives (the grid's to_out merge path) at base and hires, and latent mode (a UNet forward per region): every
+  regional path, so any further unruled operator on one shows in the same round.
+  AUDIT 86 (12-18, Sonnet; 57feda18): no code defect (state-dict names and indices unchanged, no DropoutImpl
+  casts, LoRA maps and the trainer untouched, p = 0 dropout identical to Identity in value, aliasing and
+  autograd; qwenimage_vae's run_seq skips any other module; no other dropout on a planned path). Fixed: (HIGH,
+  the fixture) the ADDCOMM prompts were written "regions ADDCOMM common", which parses to one region (the common
+  text is what precedes ADDCOMM, regional.cpp) and runs the fused path: rewritten "common ADDCOMM regions"; the
+  grid, ratio, ADDBASE+ADDCOMM, regional-negative and latent-mode cases added (the round stopped before its
+  testset and run again); (LOW) qwenimage_vae's and unet.cpp's comments still naming Dropout; (NIT) the dead
+  DropoutImpl exclusion in tools/plan_size_check/size_reads.query.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

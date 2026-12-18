@@ -21,9 +21,9 @@ namespace foxburrow {
 
 namespace {
 
-// Run a Sequential-style ModuleList of {WanRMSNorm, CausalConv3d, SiLU, Dropout}
+// Run a Sequential-style ModuleList of {WanRMSNorm, CausalConv3d, SiLU, Identity}
 // (used by ResidualBlock.residual and Encoder/Decoder.head). SiLU applies the
-// activation; Dropout is identity at inference; both are index placeholders.
+// activation; Identity holds the reference's Dropout(0) index (no parameters).
 torch::Tensor run_seq(const torch::nn::ModuleList& ml, torch::Tensor x) {
     for (const auto& m : *ml) {
         if (auto n = std::dynamic_pointer_cast<WanRMSNormImpl>(m)) {
@@ -33,7 +33,7 @@ torch::Tensor run_seq(const torch::nn::ModuleList& ml, torch::Tensor x) {
         } else if (std::dynamic_pointer_cast<torch::nn::SiLUImpl>(m)) {
             x = torch::silu(x);
         }
-        // Dropout / Identity → no-op at inference.
+        // Identity (the reference's Dropout(0)) → no-op.
     }
     return x;
 }

@@ -279,21 +279,23 @@ void with_float_type(c10::ScalarType type, const char* who, F&& body) {
 torch::Tensor causal_conv_silu(const torch::Tensor& x, const torch::Tensor& weight) {
     TORCH_CHECK(x.dim() == 2 && x.scalar_type() == torch::kBFloat16 && x.stride(1) == 1,
                 "causal_conv_silu: x must be bf16 [T, C] with unit column stride");
-    const auto channels = weight.size(0);
-    const auto width = weight.numel() / channels;
+    const auto channels = fb::weight_sizes(weight)[0];   // (a weight's: constants of the key)
+    const auto width = fb::weight_numel(weight) / channels;
     TORCH_CHECK(width == 4 && x.size(1) >= channels, "causal_conv_silu: kernel width 4 over the first channels");
     auto out = fb::empty({fb::dim(x, 0), channels}, x.options());   // (Dims: formulas in a PlanTrace)
-    if (x.is_meta() || !x.size(0)) return out;
+    if (x.is_meta()) return out;
+    const auto tokens = fb::launch_size(x, 0);
+    if (!tokens) return out;
     TORCH_CHECK(x.is_cuda() && weight.device() == x.device(), "causal_conv_silu: CUDA tensors on one device");
     c10::cuda::CUDAGuard guard(x.device());
     const auto w = weight.contiguous();
-    const long long total = x.size(0) * channels;
+    const long long total = tokens * channels;
     const int threads = 256;
     causal_conv_silu_kernel<4><<<static_cast<unsigned>((total + threads - 1) / threads), threads, 0,
         at::cuda::getCurrentCUDAStream(x.device().index()).stream()>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()), x.stride(0),
+        reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()), fb::launch_stride(x, 0),
         w.const_data_ptr(), w.scalar_type(),
-        reinterpret_cast<__nv_bfloat16*>(out.mutable_data_ptr()), x.size(0), static_cast<int>(channels));
+        reinterpret_cast<__nv_bfloat16*>(out.mutable_data_ptr()), tokens, static_cast<int>(channels));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
 }
@@ -313,21 +315,21 @@ torch::Tensor gated_delta_prefill(const torch::Tensor& conv, const torch::Tensor
     TORCH_CHECK(value_heads % key_heads == 0, "gated_delta_prefill: value heads must be a multiple of key heads");
     TORCH_CHECK(norm_weight.numel() == kHeadWidth, "gated_delta_prefill: head width 128 only");
     auto out = fb::empty({fb::dim(conv, 0), value_heads * kHeadWidth}, conv.options());
-    if (conv.is_meta() || !conv.size(0)) return out;
+    if (conv.is_meta() || !fb::launch_size(conv, 0)) return out;
     for (const auto* t : {&ab, &z, &A_log, &dt_bias, &norm_weight})
         TORCH_CHECK(conv.is_cuda() && t->device() == conv.device(), "gated_delta_prefill: CUDA tensors on one device");
     c10::cuda::CUDAGuard guard(conv.device());
     const auto a_log = A_log.contiguous(), bias = dt_bias.contiguous(), norm = norm_weight.contiguous();
     gated_delta_prefill_kernel<<<static_cast<unsigned>(value_heads), kHeadWidth, 0,
         at::cuda::getCurrentCUDAStream(conv.device().index()).stream()>>>(
-        reinterpret_cast<const __nv_bfloat16*>(conv.const_data_ptr()), conv.stride(0),
-        reinterpret_cast<const __nv_bfloat16*>(ab.const_data_ptr()), ab.stride(0),
-        z.const_data_ptr(), z.stride(0), z.scalar_type(),
+        reinterpret_cast<const __nv_bfloat16*>(conv.const_data_ptr()), fb::launch_stride(conv, 0),
+        reinterpret_cast<const __nv_bfloat16*>(ab.const_data_ptr()), fb::launch_stride(ab, 0),
+        z.const_data_ptr(), fb::launch_stride(z, 0), z.scalar_type(),
         a_log.const_data_ptr(), a_log.scalar_type(),
         bias.const_data_ptr(), bias.scalar_type(),
         norm.const_data_ptr(), norm.scalar_type(),
         reinterpret_cast<__nv_bfloat16*>(out.mutable_data_ptr()),
-        conv.size(0), static_cast<int>(key_heads), static_cast<int>(value_heads), static_cast<float>(eps));
+        fb::launch_size(conv, 0), static_cast<int>(key_heads), static_cast<int>(value_heads), static_cast<float>(eps));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
 }
@@ -336,13 +338,13 @@ torch::Tensor situ(const torch::Tensor& hg) {
     TORCH_CHECK(hg.dim() >= 1 && hg.size(-1) % 2 == 0, "situ: expected [..., 2F]");
     const auto input = hg.contiguous();
     auto shape = fb::shape(input);
-    shape.back() = foxburrow::plan::Dim(input.size(-1) / 2);
+    shape.back() = floordiv(shape.back(), 2);
     auto out = fb::empty(shape, input.options());
-    if (hg.is_meta() || !out.numel()) return out;
+    if (hg.is_meta() || !fb::launch_numel(out)) return out;
     TORCH_CHECK(hg.is_cuda(), "situ: CUDA only");
     c10::cuda::CUDAGuard guard(hg.device());
-    const long long width = input.size(-1) / 2;
-    const long long rows = input.numel() / (2 * width);
+    const long long width = fb::launch_size(input, -1) / 2;
+    const long long rows = fb::launch_numel(input) / (2 * width);
     const long long total = rows * width;
     const int threads = 256;
     with_float_type(input.scalar_type(), "situ", [&](auto element) {
@@ -362,12 +364,14 @@ torch::Tensor qk_norm_rope(const torch::Tensor& x, int64_t col, int64_t heads,
     TORCH_CHECK(x.dim() == 2 && x.stride(1) == 1 && col + heads * kHeadWidth <= x.size(1),
                 "qk_norm_rope: x must be [N, >= col + H*128] with unit column stride");
     TORCH_CHECK(weight.numel() == kHeadWidth, "qk_norm_rope: head width 128 only");
-    const auto tokens = x.size(0);
-    TORCH_CHECK(cos.dim() == 2 && cos.size(0) == tokens && cos.size(1) == kHeadWidth / 2 &&
+    // (the token count a Dim: inside a PlanTrace the tables' rows are a formula of it)
+    TORCH_CHECK(fb::rank(cos) == 2 && fb::dim(cos, 0) == fb::dim(x, 0) && fb::dim(cos, 1) == kHeadWidth / 2 &&
                 sin.sizes() == cos.sizes() && cos.scalar_type() == torch::kFloat &&
                 sin.scalar_type() == torch::kFloat, "qk_norm_rope: cos/sin must be fp32 [N, 64]");
     auto out = fb::empty({1, heads, fb::dim(x, 0), kHeadWidth}, x.options());
-    if (x.is_meta() || !tokens) return out;
+    if (x.is_meta()) return out;
+    const auto tokens = fb::launch_size(x, 0);
+    if (!tokens) return out;
     TORCH_CHECK(x.is_cuda() && weight.device() == x.device() && cos.device() == x.device() &&
                 sin.device() == x.device(), "qk_norm_rope: CUDA tensors on one device");
     c10::cuda::CUDAGuard guard(x.device());
@@ -378,7 +382,7 @@ torch::Tensor qk_norm_rope(const torch::Tensor& x, int64_t col, int64_t heads,
         using T = decltype(element);
         qk_norm_rope_kernel<T><<<static_cast<unsigned>((warps * 32 + threads - 1) / threads), threads, 0,
             at::cuda::getCurrentCUDAStream(x.device().index()).stream()>>>(
-            reinterpret_cast<const T*>(x.const_data_ptr()), x.stride(0), col,
+            reinterpret_cast<const T*>(x.const_data_ptr()), fb::launch_stride(x, 0), col,
             w.const_data_ptr(), w.scalar_type(), c.const_data_ptr<float>(), s.const_data_ptr<float>(),
             reinterpret_cast<T*>(out.mutable_data_ptr()), tokens, static_cast<int>(heads),
             static_cast<float>(eps));
@@ -391,11 +395,13 @@ torch::Tensor rms_norm_modulate(const torch::Tensor& x, const torch::Tensor& wei
                                 const torch::Tensor& scale, const torch::Tensor& shift,
                                 double eps, c10::ScalarType out_dtype, bool round_normed_bf16) {
     TORCH_CHECK(x.dim() == 2 && x.is_contiguous(), "rms_norm_modulate: x must be contiguous [N, C]");
-    const auto cols = x.size(1);
-    TORCH_CHECK(weight.numel() == cols && scale.numel() == cols && shift.numel() == cols,
+    const auto dim_cols = fb::dim(x, 1);
+    TORCH_CHECK(fb::weight_numel(weight) == dim_cols && fb::numel(scale) == dim_cols && fb::numel(shift) == dim_cols,
                 "rms_norm_modulate: weight/scale/shift must hold C values");
-    auto out = fb::empty({fb::dim(x, 0), cols}, x.options().dtype(out_dtype));
-    if (x.is_meta() || !x.size(0)) return out;
+    auto out = fb::empty({fb::dim(x, 0), dim_cols}, x.options().dtype(out_dtype));
+    if (x.is_meta()) return out;
+    const auto rows = fb::launch_size(x, 0), cols = fb::launch_size(x, 1);
+    if (!rows) return out;
     TORCH_CHECK(x.is_cuda() && weight.device() == x.device() && scale.device() == x.device() &&
                 shift.device() == x.device(), "rms_norm_modulate: CUDA tensors on one device");
     c10::cuda::CUDAGuard guard(x.device());
@@ -405,7 +411,7 @@ torch::Tensor rms_norm_modulate(const torch::Tensor& x, const torch::Tensor& wei
         using In = decltype(input);
         with_float_type(out_dtype, "rms_norm_modulate", [&](auto output) {
             using Out = decltype(output);
-            rms_norm_modulate_kernel<In, Out><<<static_cast<unsigned>(x.size(0)), 256, 0, stream>>>(
+            rms_norm_modulate_kernel<In, Out><<<static_cast<unsigned>(rows), 256, 0, stream>>>(
                 reinterpret_cast<const In*>(x.const_data_ptr()), w.const_data_ptr(), w.scalar_type(),
                 sc.const_data_ptr(), sc.scalar_type(), sh.const_data_ptr(), sh.scalar_type(),
                 reinterpret_cast<Out*>(out.mutable_data_ptr()), static_cast<int>(cols), static_cast<float>(eps),

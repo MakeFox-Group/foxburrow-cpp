@@ -185,12 +185,12 @@ quant_activation_cuda(const at::Tensor& x_bf16) {
     }
     TORCH_CHECK(x_bf16.scalar_type() == torch::kBFloat16,
                 "quant_activation_cuda: input must be bf16");
-    const int64_t K = x_bf16.size(-1);
+    const int64_t K = fb::launch_size(x_bf16, -1);
     TORCH_CHECK(K % kBlock == 0, "quant_activation_cuda: K=", K,
                 " must be a multiple of ", kBlock);
 
     auto x = x_bf16.reshape({-1, K}).contiguous();
-    const int64_t M  = x.size(0);
+    const int64_t M  = fb::launch_size(x, 0);
     const int64_t NB = K / kBlock;
     const auto dev = x.device();
 
@@ -264,12 +264,12 @@ __global__ void dequantize_weight_kernel(const uint8_t* packed,
 at::Tensor dequantize_cuda(const at::Tensor& packed, const at::Tensor& scale,
     float global, std::int64_t width, bool blocked) {
     if (packed.is_meta())
-        return at::empty({packed.size(0), width}, packed.options().dtype(at::kBFloat16));
+        return at::empty({fb::weight_sizes(packed)[0], width}, packed.options().dtype(at::kBFloat16));   // (a weight's)
     TORCH_CHECK(packed.is_cuda() && packed.dim() == 2 && packed.scalar_type() == at::kByte &&
                 packed.is_contiguous() && scale.device() == packed.device() && scale.is_contiguous() &&
                 scale.scalar_type() == c10::kFloat8_e4m3fn && width > 0 && width % 16 == 0 &&
                 packed.size(1) * 2 == width, "NVFP4 dequantization requires its exact packed layout");
-    const auto rows = packed.size(0), columns = width / 16;
+    const auto rows = fb::launch_size(packed, 0), columns = width / 16;
     const auto scales = blocked ? ((rows + 127) / 128 * 128) * ((columns + 3) / 4 * 4) : rows * columns;
     TORCH_CHECK(scale.numel() == scales, "NVFP4 block-scale storage has the wrong padded layout");
     const c10::cuda::CUDAGuard device(packed.device());

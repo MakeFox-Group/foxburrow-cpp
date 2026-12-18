@@ -118,10 +118,10 @@ ReductionGeometry reduction_geometry_of(const plan::Shape& sizes, const plan::Sh
     return g;
 }
 ReductionGeometry reduction_geometry(const at::Tensor& self, std::vector<std::int64_t> flags) {
-    auto* trace = plan::PlanTrace::active();
-    return reduction_geometry_of(fb::shape(self), trace ? trace->layout_of(self).strides
-                                                        : plan::constant_shape(self.strides().vec()),
-                                 std::move(flags));
+    // (fb::stride: the trace's layout strides inside a PlanTrace, the tensor's own outside one)
+    plan::Shape strides;
+    for (std::int64_t d = 0, rank = fb::rank(self); d < rank; ++d) strides.push_back(fb::stride(self, d));
+    return reduction_geometry_of(fb::shape(self), strides, std::move(flags));
 }
 at::TensorIterator stock_iterator(const at::Tensor& self, const at::Tensor& output, at::OptionalIntArrayRef dim,
                                   bool keepdim, at::Tensor& read);
@@ -153,7 +153,7 @@ plan::PreparedUse prepare_reduction_use(int cuda_index, std::span<const std::int
         if (f[4] >= 0) dims.assign(f.begin() + 5, f.end());
         if (f[4] >= 0 && dims.size() != static_cast<std::size_t>(f[4])) throw std::invalid_argument("reduction use: dims");
         const at::OptionalIntArrayRef dim = f[4] >= 0 ? at::OptionalIntArrayRef(dims) : at::OptionalIntArrayRef();
-        const auto mask = at::native::make_dim_mask(dim, self.dim());
+        const auto mask = at::native::make_dim_mask(dim, fb::rank(self));
         std::vector<std::int64_t> reduced;
         for (std::size_t d = 0; d < rank; ++d) {
             if (!mask[d]) reduced.push_back(sizes[d]);
@@ -236,7 +236,7 @@ at::Tensor reduce_tensor(const at::Tensor& input, int axis,
                       Fp32Reduction operation, bool keepdim) {
     if (input.is_meta()) {
         auto* scope = MetaOperatorPlanningScope::current();
-        if (!scope || !input.is_contiguous())
+        if (!scope || !fb::is_contiguous(input))
             throw std::logic_error("Meta reduction lacks physical-device planning context");
         const auto dtype = input.scalar_type();
         if (dtype != at::kDouble && dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16)
@@ -244,7 +244,11 @@ at::Tensor reduce_tensor(const at::Tensor& input, int axis,
         auto shape = fb::shape(input);   // (Dims: formulas inside a PlanTrace)
         for (std::size_t i = 0; i < shape.size(); ++i)
             if (axis < 0 || static_cast<int>(i) == axis) shape[i] = plan::Dim(1);
-        (void)output_shape(input.sizes().vec(), axis);   // (checks the geometry)
+        // (output_shape's checks on Dims: the axis within the rank, every size positive -- a plain symbol is, S3)
+        if (shape.empty() || axis < -1 || axis >= static_cast<int>(shape.size()))
+            throw std::invalid_argument("invalid reduction geometry");
+        for (const auto& size : fb::shape(input))
+            if (!(size > 0)) throw std::invalid_argument("empty reduction geometry");
         auto output = fb::empty(shape, input.options());
         const auto g = reduction_geometry(input, {0, static_cast<std::int64_t>(dtype), static_cast<std::int64_t>(dtype), 0, axis});
         plan::OperatorUseScope use("reduction", g.geometry, g.flags);
@@ -260,10 +264,10 @@ at::Tensor reduce_tensor(const at::Tensor& input, int axis,
         if (keepdim) return output;
         return axis < 0 ? output.reshape({}) : output.squeeze(axis);
     }
-    if (!input.is_cuda() || !input.is_contiguous())
+    if (!input.is_cuda() || !fb::is_contiguous(input))
         throw std::invalid_argument("planned reduction requires contiguous CUDA input");
     const c10::cuda::CUDAGuard guard(input.device());
-    const auto shape = input.sizes().vec();
+    const auto shape = fb::launch_sizes(input).vec();
     auto output = at::empty(output_shape(shape, axis), input.options());
     auto iter = at::TensorIterator::reduce_op(output, input);
     const auto workspace = workspace_for(iter, input.scalar_type());
@@ -276,7 +280,7 @@ at::Tensor reduce_tensor(const at::Tensor& input, int axis,
         else throw std::invalid_argument("NormTwo requires fp32 or fp64 input");
     } else {
         const double factor = operation == Fp32Reduction::Mean
-            ? 1.0 / static_cast<double>(input.numel() / output.numel()) : 1.0;
+            ? 1.0 / static_cast<double>(fb::launch_numel(input) / fb::launch_numel(output)) : 1.0;
         if (input.scalar_type() == at::kDouble) execute_mean<double>(iter, factor);
         else if (input.scalar_type() == at::kFloat) execute_mean<float>(iter, factor);
         else if (input.scalar_type() == at::kHalf) execute_mean<at::Half>(iter, factor);
@@ -320,8 +324,8 @@ at::TensorIterator stock_iterator(const at::Tensor& self, const at::Tensor& outp
     const auto in = self.scalar_type(), out = output.scalar_type();
     const bool low_precision = in == at::kHalf || in == at::kBFloat16;
     read = (low_precision && out == at::kFloat) || in == out ? self : self.to(out);
-    const auto mask = at::native::make_dim_mask(dim, self.dim());
-    auto viewed = at::native::review_reduce_result(output, static_cast<int>(self.dim()), mask, keepdim);
+    const auto mask = at::native::make_dim_mask(dim, fb::rank(self));
+    auto viewed = at::native::review_reduce_result(output, static_cast<int>(fb::rank(self)), mask, keepdim);
     return at::TensorIterator::reduce_op(viewed, read);
 }
 
@@ -331,7 +335,7 @@ at::TensorIterator stock_iterator(const at::Tensor& self, const at::Tensor& outp
 void replay_stock_reduction(const at::Tensor& self, const at::Tensor& output,
                             at::OptionalIntArrayRef dim, bool keepdim) {
     auto* scope = MetaOperatorPlanningScope::current();
-    if (!scope || !mirror_stock_reductions || !self.numel() || !output.numel()) return;
+    if (!scope || !mirror_stock_reductions || fb::numel(self) == 0 || fb::numel(output) == 0) return;
     const auto in = self.scalar_type(), out = output.scalar_type();
     const bool low_precision = in == at::kHalf || in == at::kBFloat16;
     const auto read_dtype = (low_precision && out == at::kFloat) || in == out ? in : out;

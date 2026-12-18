@@ -426,11 +426,12 @@ void check_cublas(cublasStatus_t st, const char* what) {
 torch::Tensor dwconv5x5_nhwc(const torch::Tensor& x, const torch::Tensor& w) {
     TORCH_CHECK(x.dim() == 4 && x.scalar_type() == torch::kBFloat16, "dwconv5x5_nhwc: x [F,gh,gw,C] bf16");
     auto xc = x.contiguous();
-    const int F = (int)xc.size(0), gh = (int)xc.size(1), gw = (int)xc.size(2), C = (int)xc.size(3);
-    TORCH_CHECK(w.numel() == (int64_t)C * 25, "dwconv5x5_nhwc: w must be [C,25]");
+    TORCH_CHECK(fb::weight_numel(w) == fb::dim(xc, 3) * 25, "dwconv5x5_nhwc: w must be [C,25]");
     auto wc = w.to(torch::kBFloat16).contiguous();
     auto out = torch::empty_like(xc);
     if (xc.is_meta()) return out;   // (planning: the same tensors, no launch)
+    const auto sizes = fb::launch_sizes(xc);
+    const int F = (int)sizes[0], gh = (int)sizes[1], gw = (int)sizes[2], C = (int)sizes[3];
     const c10::cuda::CUDAGuard g(xc.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     const unsigned tiles = (unsigned)(F * ((gh + kDwTY - 1) / kDwTY) * ((gw + kDwTX - 1) / kDwTX));
@@ -450,8 +451,7 @@ TconvOut tconv_act2(const torch::Tensor& x, const torch::Tensor& w_tm,
                 "tconv_act: x [F,L,C] bf16");
     TORCH_CHECK(head_dim <= 1024 && (head_dim % 32) == 0, "tconv_act: head_dim must be a multiple of 32");
     auto xc = x.contiguous();
-    const int F = (int)xc.size(0), L = (int)xc.size(1), C = (int)xc.size(2);
-    TORCH_CHECK(C == heads * head_dim, "tconv_act: C != heads*head_dim");
+    TORCH_CHECK(fb::dim(xc, 2) == heads * head_dim, "tconv_act: C != heads*head_dim");
     TORCH_CHECK(want_feature || scale.defined(), "tconv_act: nothing to produce");
     // (on Meta at the trace's Dims: L follows a plan's symbols, design B11)
     const auto Fd = fb::dim(xc, 0), Ld = fb::dim(xc, 1);
@@ -460,13 +460,14 @@ TconvOut tconv_act2(const torch::Tensor& x, const torch::Tensor& w_tm,
     if (want_feature) r.feature = fb::empty(shape, xc.options());
     torch::Tensor sc;
     if (scale.defined()) {
-        TORCH_CHECK(scale.numel() == (int64_t)F * L * heads, "tconv_act: scale must be [F*L, H]");
+        TORCH_CHECK(fb::numel(scale) == Fd * Ld * heads, "tconv_act: scale must be [F*L, H]");
         sc = scale.to(torch::kFloat32).contiguous();
         r.scaled = fb::empty(shape, xc.options());
     }
-    if (w_tm.defined()) TORCH_CHECK(w_tm.numel() == (int64_t)C * 5, "tconv_act: w_tm must be [C,5]");
+    if (w_tm.defined()) TORCH_CHECK(fb::weight_numel(w_tm) == fb::dim(xc, 2) * 5, "tconv_act: w_tm must be [C,5]");
     auto wc = w_tm.defined() ? w_tm.contiguous() : torch::Tensor{};
     if (xc.is_meta()) return r;   // (planning: the same tensors, no launch)
+    const int F = (int)fb::launch_size(xc, 0), L = (int)fb::launch_size(xc, 1);
     const c10::cuda::CUDAGuard g(xc.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     dim3 grid((unsigned)(F * L), (unsigned)heads), block((unsigned)head_dim);
@@ -496,12 +497,14 @@ torch::Tensor epilogue(const torch::Tensor& readout, const torch::Tensor& norm_w
                        const torch::Tensor& gate_pre, double eps) {
     TORCH_CHECK(readout.dim() == 4 && readout.scalar_type() == torch::kBFloat16, "epilogue: readout [F,H,L,d] bf16");
     auto r = readout.contiguous();
-    const int F = (int)r.size(0), H = (int)r.size(1), L = (int)r.size(2), d = (int)r.size(3);
     auto gp = gate_pre.contiguous();
-    TORCH_CHECK(gp.size(0) == (int64_t)F * L && gp.size(1) == (int64_t)H * d, "epilogue: gate_pre [F*L, H*d]");
+    TORCH_CHECK(fb::dim(gp, 0) == fb::dim(r, 0) * fb::dim(r, 2) && fb::dim(gp, 1) == fb::dim(r, 1) * fb::dim(r, 3),
+                "epilogue: gate_pre [F*L, H*d]");
     auto nw = norm_w.to(torch::kBFloat16).contiguous();
     auto out = fb::empty({fb::dim(r, 0) * fb::dim(r, 2), fb::dim(r, 1) * fb::dim(r, 3)}, r.options());
     if (r.is_meta()) return out;   // (planning: the same tensors, no launch)
+    const auto sizes = fb::launch_sizes(r);
+    const int F = (int)sizes[0], H = (int)sizes[1], L = (int)sizes[2], d = (int)sizes[3];
     const c10::cuda::CUDAGuard g(r.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     dim3 grid((unsigned)(F * L), (unsigned)H), block((unsigned)d);
@@ -520,12 +523,16 @@ torch::Tensor gather_bridge(const torch::Tensor& prefix, const torch::Tensor& su
                             c10::ScalarType out_dtype) {
     auto p = prefix.contiguous(), s = suffix.contiguous(), t = text_state.contiguous(), lp = lap.contiguous();
     auto loc = lo.to(torch::kLong).contiguous(), hic = hi.to(torch::kLong).contiguous();
-    const int F = (int)p.size(0), H = (int)p.size(1), dv = (int)p.size(2), dk = (int)p.size(3);
-    TORCH_CHECK(lp.size(0) == F + 1 && lp.size(1) == H && lp.size(2) == dk, "gather_bridge: lap [F+1,H,dk]");
-    auto out = torch::empty({F, H, dv, dk}, p.options().dtype(out_dtype));
+    // (Dims: the frame count is a formula inside a PlanTrace; a plain read froze the traced video length)
+    const auto Fd = fb::dim(p, 0), Hd = fb::dim(p, 1), dvd = fb::dim(p, 2), dkd = fb::dim(p, 3);
+    TORCH_CHECK(fb::dim(lp, 0) == Fd + 1 && fb::dim(lp, 1) == Hd && fb::dim(lp, 2) == dkd,
+                "gather_bridge: lap [F+1,H,dk]");
+    auto out = fb::empty({Fd, Hd, dvd, dkd}, p.options().dtype(out_dtype));
     TORCH_CHECK(out_dtype == torch::kFloat32 || out_dtype == torch::kBFloat16,
                 "gather_bridge: out dtype must be f32 or bf16");
     if (p.is_meta()) return out;   // (planning: the same tensors, no launch)
+    const auto sizes = fb::launch_sizes(p);
+    const int F = (int)sizes[0], H = (int)sizes[1], dv = (int)sizes[2], dk = (int)sizes[3];
     const c10::cuda::CUDAGuard g(p.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     dim3 grid((unsigned)F, (unsigned)H), block(256);
@@ -547,12 +554,12 @@ torch::Tensor gather_bridge(const torch::Tensor& prefix, const torch::Tensor& su
 torch::Tensor spd_inverse_i_plus(const torch::Tensor& A) {
     TORCH_CHECK(A.dim() >= 2 && A.scalar_type() == torch::kFloat32 && A.size(-1) == A.size(-2),
                 "spd_inverse_i_plus: [..., d, d] fp32");
-    const int d = (int)A.size(-1);
-    TORCH_CHECK(d == kInvD, "spd_inverse_i_plus: d must be 128");
+    TORCH_CHECK(fb::dim(A, -1) == kInvD, "spd_inverse_i_plus: d must be 128");
     auto Ac = A.contiguous();
-    const int64_t N = Ac.numel() / ((int64_t)d * d);
     auto out = torch::empty_like(Ac);
-    if (N == 0 || Ac.is_meta()) return out;   // (planning: the same tensors, no launch)
+    if (Ac.is_meta()) return out;   // (planning: the same tensors, no launch)
+    const int64_t N = fb::launch_numel(Ac) / ((int64_t)kInvD * kInvD);
+    if (N == 0) return out;
     const c10::cuda::CUDAGuard g(Ac.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     constexpr size_t kSmem = (size_t)(kInvD * kInvD + 4 * kInvD * kInvB) * sizeof(float);   // 72 KB
@@ -567,13 +574,14 @@ std::pair<torch::Tensor, torch::Tensor>
 affine_scan_both(const torch::Tensor& T, const torch::Tensor& I, const torch::Tensor& start) {
     TORCH_CHECK(T.dim() == 4 && I.dim() == 4 && start.dim() == 3, "affine_scan_both: T [F,H,dk,dk], I [F,H,dv,dk], start [H,dv,dk]");
     TORCH_CHECK(T.scalar_type() == torch::kFloat32 && I.scalar_type() == torch::kFloat32 && start.scalar_type() == torch::kFloat32, "fp32");
-    const int F = (int)T.size(0), H = (int)T.size(1);
-    TORCH_CHECK(T.size(2) == kScanD && T.size(3) == kScanD && I.size(2) == kScanD && I.size(3) == kScanD
-                && start.size(0) == H && start.size(1) == kScanD && start.size(2) == kScanD,
-                "affine_scan_both: d must be 128");
+    TORCH_CHECK(fb::dim(T, 2) == kScanD && fb::dim(T, 3) == kScanD && fb::dim(I, 2) == kScanD
+                && fb::dim(I, 3) == kScanD && fb::dim(start, 0) == fb::dim(T, 1) && fb::dim(start, 1) == kScanD
+                && fb::dim(start, 2) == kScanD, "affine_scan_both: d must be 128");
     auto Tc = T.contiguous(), Ic = I.contiguous(), Sc = start.contiguous();
     auto fwd = torch::empty_like(Ic), rev = torch::empty_like(Ic);
-    if (F == 0 || Tc.is_meta()) return {fwd, rev};   // (planning: the same tensors, no launch)
+    if (Tc.is_meta()) return {fwd, rev};   // (planning: the same tensors, no launch)
+    const int F = (int)fb::launch_size(Tc, 0), H = (int)fb::launch_size(Tc, 1);
+    if (F == 0) return {fwd, rev};
     const c10::cuda::CUDAGuard g(Tc.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     dim3 grid((unsigned)H, 2);
@@ -592,11 +600,13 @@ torch::Tensor bf16_gemm_tn_f32(const torch::Tensor& ys, const torch::Tensor& xs)
                 "bf16_gemm_tn_f32: xs [N,L,dk], ys [N,L,dv]");
     TORCH_CHECK(xs.scalar_type() == torch::kBFloat16 && ys.scalar_type() == torch::kBFloat16, "bf16 inputs");
     auto X = xs.contiguous(), Y = ys.contiguous();
-    const int64_t N = X.size(0), L = X.size(1), dk = X.size(2), dv = Y.size(2);
-    auto out = torch::empty({N, dv, dk}, X.options().dtype(torch::kFloat32));
+    // (Dims: the batch is a formula inside a PlanTrace; a plain read froze it)
+    auto out = fb::empty({fb::dim(X, 0), fb::dim(Y, 2), fb::dim(X, 2)}, X.options().dtype(torch::kFloat32));
     // (planning: the same tensors, no launch. cuBLAS's workspace is the handle's, charged as every cuBLAS call's;
     // the fp32 fallback below is taken only for a shape cuBLAS refuses at run time, which planning cannot ask)
     if (X.is_meta()) return out;
+    const auto xsz = fb::launch_sizes(X);
+    const int64_t N = xsz[0], L = xsz[1], dk = xsz[2], dv = fb::launch_size(Y, 2);
     const c10::cuda::CUDAGuard g(X.device());
     auto handle = at::cuda::getCurrentCUDABlasHandle();
     check_cublas(cublasSetStream(handle, at::cuda::getCurrentCUDAStream()), "set stream");

@@ -377,8 +377,6 @@ Work is engine-first within a tier so one build and one test round cover as much
 - 5.5 A claim reply after the bot gave up: cancelled on the burrow by attempt, only if proven safe for the
   good copy; otherwise left, with the reason recorded (list F.45a).
 - 5.6 NuGet packages updated where safe.
-- 5.7 The database under load: why it strains (read-only investigation), and the bot recovering gracefully
-  from short SQL outages and delays.
 
 ### Tier 6: smaller fixes (each still a valid finding in today's code)
 Engine:
@@ -554,6 +552,18 @@ Bot, embedding removal (2762d583), with Tier 5.4:
 - The video models plan (`~/claude-fable/plan-video-models-2026-12-14.md`, list A.4): the next major task,
   on the owner's word.
 - Admin queue search by text (a known limitation; no text indexes).
+
+### Known pending issues (owner 12-18: left as known, NOT addressed in this to-do list)
+- The database strains during the nightly backups, and the bot does not ride out short SQL outages or
+  delays gracefully (was item 5.7).
+
+### Design agents (owner 12-18: up to three at a time, Opus 5.5 at medium effort, one research item each;
+### each writes ONE design file and does no work; when an agent finishes, its design is rolled into THIS
+### file and its own file is deleted)
+- 1.1 (with audit findings A1-A5): running, `design-encode-reservation-2026-12-18.md`.
+- 1.2 (with 1.3 and 8.1): running, `design-force-budget-per-job-2026-12-18.md`.
+- 2.3 (with 2.5's stored-variant defect): running, `design-plan-store-all-plans-2026-12-18.md`.
+- Queued, in order: 2.4; 3.1-3.4 (one agent); 2.2; 5.3; 5.5; 5.6; 8.4; 9.1; 9.2.
 
 ### No work (decided)
 - MOSS sampler menu (F.41); the Animate button on small pictures (F.43); repeat "Yes" on an old Animate

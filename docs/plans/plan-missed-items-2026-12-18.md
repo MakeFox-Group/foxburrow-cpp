@@ -816,7 +816,20 @@ Bot, embedding removal (2762d583), with Tier 5.4:
   - **BUILD 12-18 14:20-:** first run failed on `work_queue.cpp` (an unread snapshot) and `gpu.cpp` (the
     reservation's encode hold with no default); second on `video_encoder.cpp` (the closer's wake private to
     the earmark's release) and `safetensors_writer.cpp` (a name pointer added to a string). Fixed in debd9e36
-    and 1fc0ac0c; third run going.
+    and 1fc0ac0c; third run failed the S1 size check on Gemma's argument check (92c11940: read inside
+    TORCH_CHECK, said again plain); fourth run PASSED 14:32, glucose restarted on it 14:33 (build id
+    15be21de12400235, 42 files, 0 without a build id; the old build's templates removed, 88 kept anew).
+  - **Audit of the build fixes (Sonnet, 12-18): no HIGH; 1 MEDIUM, 2 LOW, 3 NIT; FIXED 68a7783f** (the native
+    residency source in the core library, where every check reaches it; Gemma's failure says the sizes it got
+    and its comment the true reason, the classifier reads text and not the type; the rules check's draw loop
+    and its "skipped" wording). Rebuilt, glucose restarted on it 15:2x.
+  - **plan_rules_check on the new build: PASSED 12-18** (218 cases, 5205 comparisons, 0 failures). Three test
+    faults of mine found on the way, none the engine's: 7.1 had removed the `valid` field though the reflect
+    pad case sets it (restored); the step and row symbols were declared from 1 (a symbol's floor is 2, S3);
+    the nested case's short chunk left an inner piece of 1 row, its own guard (now 2 rows). E20 T1 and T2
+    (chunk loops, six shapes, traced at their least and at 6 passes, exact at every count from each floor to
+    8, whole chunks and short), 2.2c T1 (layout facts, dropped base), the "unevaluated" class: all in it.
+  - **wait_clock_check: PASSED 12-18** (1.2 T1 and T2).
   - **Fix-audit round 2, 12-18** (Sonnet on 7ea78a70 / c6d54cc6: no compile error; 2 MEDIUM, 5 LOW, 1 NIT;
     all FIXED in a43b94e3, re-audit running beside the build). The dropped-base test now drops the base; a
     live base is compared with LibTorch's flags again; chains are cut when settled for good and freed link

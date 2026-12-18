@@ -8090,6 +8090,11 @@ void handle_one_request(
                                                          {"skipped_passes", t.replay_skipped_mean},
                                                          {"reused_passes", t.replay_reused_mean},
                                                          {"cycled_passes", t.replay_cycled_mean}}}});
+                // (published outputs against their plans' forecasts, per stage op: a miss is a defect of the
+                //  planner's output mapping or layout formulas, never of the job)
+                j["forecasts"] = nlohmann::json::array();
+                for (const auto& f : stats.forecasts)
+                    j["forecasts"].push_back({{"op", f.op}, {"checks", f.checks}, {"misses", f.misses}});
                 if (!write_json(j)) break;
                 if (!req.keep_alive()) break;
                 continue;

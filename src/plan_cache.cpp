@@ -672,6 +672,18 @@ public:
         std::lock_guard lock(mu_);
         ++op_records_[{request.key.family(), request.key.op()}].full_traces[kind];
     }
+    // A published output checked against its plan's forecast; true when this miss is to be logged (the
+    // first of its op, then each time the count doubles: a wrong mapping misses on every job).
+    bool count_forecast(const std::string& op, bool miss) {
+        std::lock_guard lock(mu_);
+        auto& record = forecasts_[op];
+        ++record.first;
+        if (!miss) return false;
+        ++record.second;
+        return std::has_single_bit(record.second);
+    }
+    std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> forecasts_;   // (op: checks, misses; under mu_)
+
     // One of plan_each's requests on a plan worker, by the thread that answered it.
     void count_fanout(const PlanRequest& request, bool pooled) {
         std::lock_guard lock(mu_);
@@ -697,6 +709,7 @@ public:
                                  mean(record.replay_skipped, record.phase_count),
                                  mean(record.replay_reused, record.phase_count),
                                  mean(record.replay_cycled, record.phase_count)});
+            for (const auto& [op, counts] : forecasts_) s.forecasts.push_back({op, counts.first, counts.second});
             s.keys = templates_.size();
             s.memo_entries = memo_.size() + untemplated_memo_.size() + stage_memo_.size();
             entries.reserve(templates_.size());
@@ -940,6 +953,42 @@ std::vector<StageResourcePlan> unbuilt(const PlanRequest& request, const std::st
 }
 
 }  // namespace
+
+void check_forecast(const std::string& stage_id, int slot, const at::Tensor& tensor) {
+    const auto running = StageResourcePlanScope::current();
+    if (!running || running->outputs.empty()) return;
+    const auto& op = StageResourcePlanScope::current_stage_op();
+    if (op.empty()) return;   // (no stage runs under this plan: a planner's selection)
+    const auto list = [](const auto& numbers) {
+        std::string l;
+        for (const auto n : numbers) l += (l.empty() ? "" : ",") + std::to_string(n);
+        return l;
+    };
+    const auto text = [&](int dtype, const auto& sizes, const auto& strides, std::int64_t offset, std::int64_t bytes) {
+        return fmt::format("dtype {} sizes [{}] strides [{}] offset {} bytes {}", dtype, list(sizes), list(strides),
+                           offset, bytes);
+    };
+    const PlannedOutput* planned = nullptr;
+    for (const auto& output : running->outputs)
+        if (output.slot == slot) planned = &output;
+    std::string planned_text = "none", published_text = "none";
+    bool same = false;
+    if (planned)
+        planned_text = text(planned->dtype, planned->sizes, planned->strides, planned->storage_offset,
+                            planned->storage_bytes);
+    if (tensor.defined()) {
+        const auto bytes = static_cast<std::int64_t>(tensor.storage().nbytes());
+        published_text = text(static_cast<int>(tensor.scalar_type()), tensor.sizes(), tensor.strides(),
+                              tensor.storage_offset(), bytes);
+        same = planned && planned->dtype == static_cast<int>(tensor.scalar_type()) &&
+               std::ranges::equal(planned->sizes, tensor.sizes()) &&
+               std::ranges::equal(planned->strides, tensor.strides()) &&
+               planned->storage_offset == tensor.storage_offset() && planned->storage_bytes == bytes;
+    }
+    if (Cache::instance().count_forecast(op, !same))
+        spdlog::warn("[plan] forecast: stage={} op={} slot={} planned={} published={}", stage_id, op, slot,
+                     planned_text, published_text);
+}
 
 PlanCacheStats plan_cache_stats() { return Cache::instance().stats(); }
 

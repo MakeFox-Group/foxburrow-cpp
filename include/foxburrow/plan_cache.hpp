@@ -269,6 +269,13 @@ struct PlanOpStats {
            replay_cycled_mean = 0;
 };
 // For tests and the log: the cache's counts.
+// Published outputs checked against their plans' forecasts, per stage op tag: `misses` differed (or were
+// published at a slot the plan did not declare).
+struct PlanForecastStats {
+    std::string op;
+    std::uint64_t checks = 0, misses = 0;
+};
+
 struct PlanCacheStats {
     std::size_t keys = 0, variants = 0, exact_keys = 0, memo_entries = 0;
     std::uint64_t traces = 0, evaluations = 0, memo_hits = 0, exact_hits = 0, failures = 0;
@@ -277,7 +284,13 @@ struct PlanCacheStats {
     // whose unskipped replay threw (no verdict: the full trace's R4 decides).
     std::uint64_t settle_checks = 0, settle_differences = 0, settle_refusals = 0, settle_errors = 0;
     std::vector<PlanOpStats> ops;   // (GET /plan)
+    std::vector<PlanForecastStats> forecasts;   // (per stage op that published under a plan with planned outputs)
 };
+// A stage's published output against what its running plan planned for that slot (StageResourcePlan::outputs):
+// called by StageBus::publish on the stage's thread. A difference is logged and counted (GET /plan,
+// forecasts); it never changes the job: the published tensor is what it is, and the consumer planned ahead
+// from the wrong forecast is simply planned again when it is ready. Nothing when the plan declares no outputs.
+void check_forecast(const std::string& stage_id, int slot, const at::Tensor& tensor);
 PlanCacheStats plan_cache_stats();
 
 }  // namespace foxburrow::plan

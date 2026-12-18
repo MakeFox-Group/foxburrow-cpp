@@ -875,6 +875,7 @@ void StageBus::publish(const std::string& stage_id, int slot,
         event->record(stream);
     }
     fingerprint_stage_output(stage_id, slot, tensor);
+    plan::check_forecast(stage_id, slot, tensor);   // (the running plan's own claim of this output; never the job's)
     torch::Tensor retired;
     bool retained = false;
     {

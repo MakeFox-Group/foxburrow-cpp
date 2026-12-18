@@ -489,13 +489,17 @@ double stage_eviction_cost_ms(const Gpu& card, std::size_t bytes,
 // and tilers consume it instead of choosing a second mode during allocation.
 class StageResourcePlanScope {
 public:
-    explicit StageResourcePlanScope(std::shared_ptr<const StageResourcePlan> plan);
+    // `stage_op`: the op tag of the stage this thread RUNS under the plan (the runner's scope); empty for a
+    // scope that only selects a plan (a planner's replay).
+    explicit StageResourcePlanScope(std::shared_ptr<const StageResourcePlan> plan, std::string stage_op = {});
     ~StageResourcePlanScope();
     StageResourcePlanScope(const StageResourcePlanScope&) = delete;
     StageResourcePlanScope& operator=(const StageResourcePlanScope&) = delete;
     static std::shared_ptr<const StageResourcePlan> current();
+    static const std::string& current_stage_op();
 private:
     std::shared_ptr<const StageResourcePlan> previous_;
+    std::string previous_op_;
 };
 
 }  // namespace foxburrow

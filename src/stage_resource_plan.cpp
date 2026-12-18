@@ -1110,11 +1110,19 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     return found ? std::optional<StagePlanSelection>(std::move(best)) : std::nullopt;
 }
 
-StageResourcePlanScope::StageResourcePlanScope(std::shared_ptr<const StageResourcePlan> plan)
-    : previous_(std::move(current_plan)) {
-    current_plan = std::move(plan);
+namespace {
+thread_local std::string current_plan_stage_op;
 }
-StageResourcePlanScope::~StageResourcePlanScope() { current_plan = std::move(previous_); }
+StageResourcePlanScope::StageResourcePlanScope(std::shared_ptr<const StageResourcePlan> plan, std::string stage_op)
+    : previous_(std::move(current_plan)), previous_op_(std::move(current_plan_stage_op)) {
+    current_plan = std::move(plan);
+    current_plan_stage_op = std::move(stage_op);
+}
+StageResourcePlanScope::~StageResourcePlanScope() {
+    current_plan = std::move(previous_);
+    current_plan_stage_op = std::move(previous_op_);
+}
 std::shared_ptr<const StageResourcePlan> StageResourcePlanScope::current() { return current_plan; }
+const std::string& StageResourcePlanScope::current_stage_op() { return current_plan_stage_op; }
 
 }  // namespace foxburrow

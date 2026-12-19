@@ -5526,7 +5526,10 @@ bool handle_private_lora_upload(tcp::socket& socket,
         send(http::status::unprocessable_entity, keep_alive, err_json("the upload is not a LoRA", "bad_file"));
         return keep_alive;
     }
-    const bool ready = adoption == foxburrow::Adoption::Ready || foxburrow::ready_file(dest).has_value();
+    // (a file another upload linked: ready only as a Ready LoRA of this hash, never as any Ready entry)
+    const auto other = adoption == foxburrow::Adoption::Ready ? std::nullopt : foxburrow::ready_file(dest);
+    const bool ready = adoption == foxburrow::Adoption::Ready ||
+                       (other && other->kind == foxburrow::ModelKind::LoRA && other->sha256 == sha256);
     spdlog::info("http[{}] {} upload {} ({:.1f} MiB) -> {} ({})",
                  conn_id, what, sha256, total / 1048576.0, dest.string(), ready ? "ready" : "not ready yet");
     // (said stored only when ready, as the public upload: a concurrent upload's file still being read may

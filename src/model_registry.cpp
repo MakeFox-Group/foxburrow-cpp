@@ -1554,6 +1554,9 @@ void ModelRegistry::watch_loop() {
     // paired move turns out not to be an in-place LoRA rename.
     auto do_delete_path = [&](const std::filesystem::path& full) {
         settling.erase(full.string());
+        // (a file at the path again, written since the removal this event says: its own events and
+        // adoption answer for it; its entry is not the gone file's)
+        if (std::error_code ec; std::filesystem::exists(full, ec)) return;
         forget_path(full.string());
     };
 
@@ -3925,16 +3928,18 @@ void ModelRegistry::forget_path(const std::string& path, const std::shared_ptr<M
         if (!e->sha256.empty())      erase_index_if(by_sha256_, hash_key(*e, e->sha256), e);
         if (!e->sha256_data.empty()) erase_index_if(by_sha256_data_, hash_key(*e, e->sha256_data), e);
     }
-    if (owned_name) {
-        if (EventBus* bus = bus_.load(std::memory_order_acquire))
-            bus->publish(ModelRemoved{std::string{}, std::string{}, e->name, e->ns});
+    if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
+        if (owned_name) bus->publish(ModelRemoved{std::string{}, std::string{}, e->name, e->ns});
+        // (an embedding owns no name: its list is told as a whole, as when one is read)
+        else if (e->kind == ModelKind::Embedding) bus->publish(EmbeddingsChanged{});
     }
     publish_name_promotions(promoted);
     spdlog::info("registry: live removal '{}' ({})", e->name, path);
     // A removal never enters the hash queue, so it would not otherwise reach
     // the drain point that refreshes the per-GPU model gates — a deleted
-    // model would stay in an expanded allow_models set until restart.
-    fire_inventory_settled();
+    // model would stay in an expanded allow_models set until restart. Not
+    // before discovery is complete: the walk's own settle makes them then.
+    if (discovery_complete()) fire_inventory_settled();
 }
 
 Adoption ModelRegistry::adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes) {
@@ -3947,8 +3952,8 @@ Adoption ModelRegistry::adopt_written(const std::filesystem::path& file, const S
     });
     std::error_code rec;
     if (dir == lora_dirs_.end()) {
-        spdlog::error("registry: {} was written by this burrow outside every LoRA directory: removed", spelled);
-        std::filesystem::remove(file, rec);
+        // (not removed: a path outside every LoRA directory is no place this registry answers for)
+        spdlog::error("registry: {} was written by this burrow outside every LoRA directory: not registered", spelled);
         return Adoption::Refused;
     }
     const auto entry = [&]() -> std::shared_ptr<ModelEntry> {
@@ -3974,9 +3979,15 @@ Adoption ModelRegistry::adopt_written(const std::filesystem::path& file, const S
     };
     // Refused: removed here, and the entry with it (not left for the watcher: no other kind may be seen at
     // this place meanwhile). The caller only answers.
+    // (a file that cannot be removed stays registered as what it is, and said: never a registry that
+    // denies a file on disk)
     const auto refuse = [&](const std::shared_ptr<ModelEntry>& e, std::string_view why) {
+        if (!std::filesystem::remove(file, rec) && rec) {
+            spdlog::error("registry: {} written by this burrow is refused ({}), and could not be removed ({}): "
+                          "it stays, registered as what it is", spelled, why, rec.message());
+            return Adoption::Refused;
+        }
         spdlog::warn("registry: {} written by this burrow is refused ({}): removed", spelled, why);
-        std::filesystem::remove(file, rec);
         if (e) forget_path(spelled, e);
         return Adoption::Refused;
     };

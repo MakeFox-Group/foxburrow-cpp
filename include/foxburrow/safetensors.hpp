@@ -252,10 +252,10 @@ class Weights;
 // What a file tensor is to its master.
 struct FileMasterRule {
     // The name it is held under, or nullopt to leave it out. Unset: every key under the prefix, by its own name.
-    std::function<std::optional<std::string>(const std::string& key)> name;
+    std::function<std::optional<std::string>(const std::string& key)> name{};
     // The dtype it is held as, from its key and its stored dtype (materialize_ready: the conversion must have been
     // prepared). Unset: the file's own form, packed formats kept (materialize).
-    std::function<c10::ScalarType(const std::string& key, c10::ScalarType stored)> dtype;
+    std::function<c10::ScalarType(const std::string& key, c10::ScalarType stored)> dtype{};
 };
 
 // A dtype rule: floating tensors as `dtype`, every other (integers, packed bytes) as stored.

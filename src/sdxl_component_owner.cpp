@@ -444,7 +444,7 @@ SDXLUNet& SDXLPipeline::get_unet() {
         // landing between them could leave the manager holding a module from one
         // copy and a token or guard from another -- or from none. copy_on() takes
         // the handle once, under that lock, and keeps the weights alive.
-        const DeviceCopy copy = model->copy_on(card, lane_slot());
+        const DeviceCopy copy = device_copy(model, Gpus::instance().card(device_.index()), lane_slot());
         // PIN BEFORE PUBLISH (the handoff's real window, measured): the tail
         // pin sat after this life_->m scope, and that lock can stall tens of
         // ms behind a foreign evictor's hook — long enough for a concurrent

@@ -55,7 +55,7 @@ torch::Tensor run_bgremove(const std::string& name, torch::Device device,
     if (normalized.sizes() != torch::IntArrayRef({1, 3, 1024, 1024}) ||
         normalized.scalar_type() != c10::kHalf || normalized.device() != device)
         throw std::logic_error("background removal input does not match its prepared geometry");
-    const auto net = bgremover_on(device, name);
+    auto net = bgremover_on(device, name);   // (a ModuleHolder: const would make its forward const)
     auto outputs = net->forward(normalized);
     auto result = outputs.back().squeeze(0).squeeze(0);
     auto nonfinite = torch::full({1}, INT_MAX, result.options().dtype(torch::kInt32));

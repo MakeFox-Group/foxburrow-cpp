@@ -657,13 +657,13 @@ private:
 // What a loaded model is, typed. Every field is a fact of the kind and its content, never of the job.
 struct LoadSpec {
     ModelSubkind    subkind = ModelSubkind::Unknown;       // typed: the row's kind, its strings, its weight rules
-    std::string     label;                                  // display / row label (file stem, unit, checkpoint)
+    std::string     label{};                                // display / row label (file stem, unit, checkpoint)
     // The row's subkind string when one kind has several (the tagger's "jtp3" / "pilot2"); empty: the kind's own
     // (residency_strings).
-    std::string     variant;
+    std::string     variant{};
     c10::ScalarType dtype = c10::kHalf;                     // the device module's dtype
     StageKind       load_stage = StageKind::LOAD_CHECKPOINT;   // the LOAD_* row a device load bills
-    std::string     load_name;                              // that row's name when not the label (LTX: its file)
+    std::string     load_name{};                            // that row's name when not the label (LTX: its file)
     // The model block-streams (its device copy holds a working set, one copy per lane for the
     // kinds whose walk rebinds parameters: private_copy).
     bool            streamed = false;

@@ -367,6 +367,8 @@ namespace {
 // the struct has fields (aggregate_fields). A field added to GenerateParams does not compile until it is
 // classed here.
 #define FB_GENERATE_PARAMS_PLAN(X)                                                                         \
+    /* the asking namespace: which files the names resolve to, never a shape (they are keyed as files) */  \
+    X(ns, Irrelevant)                                                                                       \
     /* the prompt text: each family keys its prepared prompts (token counts; a template's symbols) */      \
     X(positive_prompt, Irrelevant) X(negative_prompt, Irrelevant)                                          \
     /* the files chosen: the families key the prepared models' layouts (and their own content keys) */    \

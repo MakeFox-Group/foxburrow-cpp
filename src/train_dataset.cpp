@@ -211,7 +211,8 @@ std::string install_private_lora(const std::filesystem::path& source, const std:
         destination = dir / (hashes->sha256_full + ".safetensors");
         // Already there with the same bytes (the name is their hash; a file of
         // another size under it is not what it says, and is replaced).
-        if (std::filesystem::file_size(destination, ec) == hashes->file_version.size && !ec) {
+        if (const auto size = std::filesystem::file_size(destination, ec);
+            !ec && size == static_cast<std::uintmax_t>(hashes->file_version.size)) {
             std::filesystem::remove(partial, ec);
             return hashes->sha256_full;
         }

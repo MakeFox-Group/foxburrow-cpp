@@ -3831,10 +3831,10 @@ ModelRegistry::EmbeddingSet ModelRegistry::embeddings(const Viewer& viewer) cons
 }
 
 namespace {
-std::atomic<const ModelRegistry*> g_unit_registry{nullptr};
+std::atomic<ModelRegistry*> g_unit_registry{nullptr};
 }
 
-void set_unit_registry(const ModelRegistry* registry) { g_unit_registry.store(registry, std::memory_order_release); }
+void set_unit_registry(ModelRegistry* registry) { g_unit_registry.store(registry, std::memory_order_release); }
 
 std::optional<ModelEntry> ready_unit(ModelKind kind, std::string_view name) {
     const auto* registry = g_unit_registry.load(std::memory_order_acquire);

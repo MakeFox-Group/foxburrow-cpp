@@ -1051,7 +1051,8 @@ private:
 // THE SOURCE OF SIDE UNITS for the caches that load them (upscalers, taggers, background removers, the
 // two embedders): the registry of the Dispatcher that owns one, set at its construction and cleared at its
 // end. A cache asks these two and nothing else: it walks no directory and tests no file for itself.
-void set_unit_registry(const ModelRegistry* registry);
+// (Not const: adopt_written registers the files this burrow writes, through the same registry.)
+void set_unit_registry(ModelRegistry* registry);
 std::optional<ModelEntry> ready_unit(ModelKind kind, std::string_view name);   // nullopt: unknown or not ready
 std::vector<std::string> ready_unit_names(ModelKind kind);
 std::optional<ModelEntry> ready_file(const std::filesystem::path& path);   // (ModelRegistry::ready_file)

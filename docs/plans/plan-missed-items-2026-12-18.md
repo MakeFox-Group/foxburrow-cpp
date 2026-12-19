@@ -11990,3 +11990,12 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   path below); a file spelled any other way is a root of its own by that spelling.
 - Nits: C8 changes nothing reachable ([moss] settings exist only with [dirs] moss): harmless, kept;
   the example ini says the distilled variant needs no full-precision line.
+
+### Tier 3 stage 2, TEST 6 (build 79 = 2.4b + audit 26 fixes; build 78 failed to compile on two stray
+### lines; glucose restarted 12-19 01:28:02)
+- Start: every file from the cache; the MOSS DiT rows (classifier 15) were read again once and listed
+  within the start. `/api/v1/models`: kromoss, kromoss8step (steps 8), mossImage_sft,
+  mossImage_sft8step (steps 8): as before, the counts now from the entries.
+- Family set 4 ok + 2 expected refusals; refusal set 3 + 1; cohort round 6/6, 0 tripwires.
+- New set `tier3_video.ini` (one H3 and one LTX job, the pipelines whose file fallbacks are gone): both
+  ok (H3 44 s first load, LTX 22 s). 0 error lines. AUDIT 27 (2.4b + the fixes) running.

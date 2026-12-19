@@ -532,7 +532,8 @@ ensure_anima_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
 // publishes one (StageResourcePlan::outputs): a host stage's product is no traced tensor, so its plan says it
 // by hand, and the stage after it is planned while this one runs (plan 2.4 B; checked at publish as every
 // forecast is, plan::check_forecast).
-void declare_image_output(std::vector<foxburrow::StageResourcePlan>& plans, int slot, int width, int height) {
+// (the same said without a plan: Stage::declared_output)
+foxburrow::PlannedOutput image_output(int slot, int width, int height) {
     foxburrow::PlannedOutput image;
     image.slot = slot;
     image.sizes = {height, width, 3};
@@ -540,6 +541,10 @@ void declare_image_output(std::vector<foxburrow::StageResourcePlan>& plans, int 
     image.storage_bytes = static_cast<std::int64_t>(height) * width * 3;
     image.dtype = static_cast<int>(c10::kByte);
     image.host = true;
+    return image;
+}
+void declare_image_output(std::vector<foxburrow::StageResourcePlan>& plans, int slot, int width, int height) {
+    const auto image = image_output(slot, width, height);
     for (auto& plan : plans) {
         std::erase_if(plan.outputs, [&](const foxburrow::PlannedOutput& output) { return output.slot == slot; });
         plan.outputs.push_back(image);
@@ -1268,6 +1273,10 @@ public:
         declare_image_output(plans, out_slot_, width_, height_);
         return plans;
     }
+    std::optional<PlannedOutput> declared_output(int slot) const override {
+        if (slot != out_slot_) return std::nullopt;
+        return image_output(slot, width_, height_);
+    }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto latent = take_or_cached(bus, 0, g.device());
         auto gj = generate_job_for(*this);
@@ -1405,6 +1414,10 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     StageRole role() const override { return StageRole::Atomic; }
+    std::optional<PlannedOutput> declared_output(int slot) const override {
+        if (slot != kSlotImageBytes) return std::nullopt;
+        return image_output(slot, width_, height_);
+    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         const auto job = generate_job_for(*this);

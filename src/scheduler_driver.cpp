@@ -1806,6 +1806,8 @@ std::string SchedulerDriver::composite_key(const Stage& composite, int cuda, std
 
 std::optional<std::pair<PlannedOutput, int>> SchedulerDriver::planned_output_of(const Stage& producer, int slot,
                                                                                 int first_cuda) {
+    // (a picture in host memory is the stage's to say, with no plan)
+    if (auto declared = producer.declared_output(slot)) return std::pair{std::move(*declared), first_cuda};
     std::vector<int> cards;
     {
         std::lock_guard lock(plan_mu_);

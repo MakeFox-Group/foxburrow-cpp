@@ -389,7 +389,8 @@ private:
     std::unordered_set<std::string> cohort_pairs_fusing_;
     // What a stage not placed yet will publish in `slot`, as its own builds planned it: the output every
     // plan of every answer in its book declares alike, on the first card (`first_cuda` before the others)
-    // whose build of it has ended. None when it has no such build, or its plans differ or declare none.
+    // whose build of it has ended; or, with no build at all, the output the stage itself declares
+    // (Stage::declared_output). None when it has neither, or its plans differ or declare none.
     std::optional<std::pair<PlannedOutput, int>> planned_output_of(const Stage& producer, int slot, int first_cuda);
     // Placement read `composite` whole on `cuda`: its builds are no longer in a row. Any thread.
     void read_detached(const std::string& key);

@@ -874,6 +874,15 @@ Work is engine-first within a tier so one build and one test round cover as much
     the job's card first), so each stage is planned a pass after the one before it and a hires denoise
     is seen from the base denoise's start: seconds, not the encode's fraction of one. Every family
     gains it (the decode and finalize stages of a job are planned while it samples).
+  - **TEST 3 (build 25fd2075, glucose 22:15) 6/6, settle 0 differences, forecasts 36 checks 0 misses;
+    the chain works (decode 17 asked 15 hit, encode 12/9, hires denoise 10/6, finalize 8/8) but stops
+    at the upscaler:** `sdxl_esrgan` 10 asked, 10 `not_prepared` (its model is prepared only once its
+    producers are done), so it left no plan to read and the hires denoise was still seen only from the
+    upscaler's run on: its cohort asked at width 2 only, built 32 ms after the first round formed and
+    11 ms before the second (which then missed at width 3, never asked, and at 2). FIX WRITTEN: a stage
+    that publishes a picture says so without a plan (`Stage::declared_output`: the SDXL final decode
+    and the upscaler, from the same `image_output` their plans declare), and `planned_output_of`
+    reads that first: the encode after the upscaler is planned in the base denoise's first pass.
   - **AUDIT 13 (a24c4b26, 0f4c2350) 12-18: 0 CRITICAL, 0 HIGH; 3 MEDIUM, 5 LOW, 1 NIT.** Fixed: F1 the
     width asked ahead is no wider than the card's lanes and no card a member ran out of memory on is
     asked; F2 the candidate test cannot end the pass; F3 one set of the stages that fuse is asked at

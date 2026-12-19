@@ -177,6 +177,12 @@ public:
     // means no replay is known for this card; never starts planning itself.
     std::vector<ComponentTransferDemand> known_component_transfer_demand(int cuda_index) const;
 
+    // What the stage publishes in `slot` whatever plan it runs with: a picture in host memory, whose size is
+    // the request's. Said without a plan, so the stages after one that cannot be planned before its turn
+    // (an upscaler prepared only once its producers are done) are still planned ahead of it
+    // (SchedulerDriver::planned_output_of). None: the output follows the plan (StageResourcePlan::outputs).
+    virtual std::optional<PlannedOutput> declared_output(int /*slot*/) const { return std::nullopt; }
+
     // Current footprint declaration. Resource-plan migration replaces family estimates.
     virtual std::vector<StageResourcePlan> resource_plans(
         const Gpu& g, const std::vector<torch::Tensor>& inputs) const;

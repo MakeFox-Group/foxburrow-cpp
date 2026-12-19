@@ -352,18 +352,18 @@ private:
         ::close(fd);
         if (!moved) {
             // fds 1 and 2 still name the old segment (a half-done move is undone): it stays the live one and says
-            // so; the new file goes, so the next attempt can create it again (no gap in SEQ for the reader).
+            // so; the new file goes, so the next attempt can create it again (no gap in SEQ for the reader; a removal
+            // refused leaves the gap, which the reader says).
             if (old_fd >= 0) {
                 (void)::dup2(old_fd, STDOUT_FILENO);
                 (void)::dup2(old_fd, STDERR_FILENO);
                 ::close(old_fd);
             }
-            errno = dup_errno;
             rotation_failures_.fetch_add(1, std::memory_order_relaxed);
             failed_attempts_ = prior_attempts + 1;
             if (::unlinkat(dirfd_, name.c_str(), 0) == 0) --seq_;
             segment_bytes_ += write_raw_line_(STDOUT_FILENO, spdlog::level::warn,
-                "[log] cannot move stdout and stderr to " + name + ": " + std::strerror(errno) + "; writing on in " +
+                "[log] cannot move stdout and stderr to " + name + ": " + std::strerror(dup_errno) + "; writing on in " +
                 previous);
             return;
         }

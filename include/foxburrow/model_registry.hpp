@@ -17,6 +17,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <iterator>
+#include <map>
 #include <shared_mutex>
 #include <cctype>
 #include <string>
@@ -214,7 +216,45 @@ enum class RenameResult {
 //      counts (it was Flux.1, and its joint blocks alone Qwen).
 //   15 more than forty single blocks is Flux.2 (Dev's 48), whose LoKr has no
 //      width to be told by (it was Hunyuan Video, by the count rule of 14).
-inline constexpr int kClassifierRevision = 15;
+//
+// THE TABLE is the one place a revision is written. Each row says which cached rows that revision's change
+// reads again; a cached row stands, its header unread, when no later change reads it again. Raising the
+// revision is appending one row whose test names what changed.
+struct CachedRowFacts {
+    int revision = 0;             // the row's `cv` (0: none, or not a number)
+    bool unknown = false;         // cached as Unknown
+    bool lora = false;            // cached as a LoRA
+    bool lora_anima = false;      //   ... of arch anima
+    bool lora_zimage = false;     //   ... of arch zimage
+    bool moss_dit = false;        // cached as a MOSS DiT
+    bool under_moss_dir = false;  // in a configured [dirs] moss, or under a directory named "moss"
+};
+struct ClassifierRevisionChange { int revision; bool (*rereads)(const CachedRowFacts&); };
+inline constexpr ClassifierRevisionChange kClassifierRevisionChanges[] = {
+    // 9: a LoRA that 8 called anima may be an H3 one.
+    {9,  [](const CachedRowFacts& f) { return f.lora_anima; }},
+    // 10: MOSS is recognised. Before it a MOSS file was Unknown, a Z-Image LoRA, or (kohya-spelled, or a
+    // ComfyUI-prefixed DiT) an SDXL one, caught where MOSS files live; MossDiT's rule changed under 9.
+    {10, [](const CachedRowFacts& f) { return f.unknown || f.lora_zimage || f.moss_dit || f.under_moss_dir; }},
+    {11, [](const CachedRowFacts& f) { return f.unknown; }},
+    // 13: a LoRA is the architecture a test finds in it, with no default: every LoRA row, every Unknown
+    // row (files the old tests declined), and every row of 12 (an uncommitted build's, which meant
+    // something else by it).
+    {13, [](const CachedRowFacts& f) { return f.unknown || f.lora || f.revision == 12; }},
+    // 14, 15: only what a LoRA is found to be changed.
+    {14, [](const CachedRowFacts& f) { return f.unknown || f.lora; }},
+    {15, [](const CachedRowFacts& f) { return f.unknown || f.lora; }},
+};
+inline constexpr int kClassifierRevision = std::end(kClassifierRevisionChanges)[-1].revision;
+// (rows older than this are read again whatever they hold)
+inline constexpr int kOldestStandingRevision = 8;
+// Whether a cached row's classification is what this build would make of the file.
+constexpr bool classification_stands(const CachedRowFacts& f) {
+    if (f.revision < kOldestStandingRevision || f.revision > kClassifierRevision) return false;
+    for (const auto& change : kClassifierRevisionChanges)
+        if (change.revision > f.revision && change.rereads(f)) return false;
+    return true;
+}
 
 // What the classifier makes of a safetensors header: the kind of file, a
 // checkpoint's prediction markers, and a LoRA's architecture. ONE set of
@@ -247,6 +287,9 @@ struct ModelEntry : Classification {
     std::uint64_t hash_attempt = 0;           // worker ownership, guarded by registry mutex
 
     HashStatus status = HashStatus::Pending;
+    // The UTC day number a job last used the file (the cache row's `lu`; 0: never seen used). It orders
+    // the files read again after a classifier change: the ones in use come back first.
+    std::int32_t last_use_day = 0;
     // The classifier revision the classification above was made under (the
     // classification cache's `cv`): this build's, or an older one's for an
     // entry that is Rereading.
@@ -490,6 +533,9 @@ public:
     // named the file exactly as it refuses a name never seen: the only use made of an entry that is not
     // Ready, and it decides nothing.
     void prioritize_known(std::string_view name_or_sha256);
+    // Intake accepted a job that uses these files today. Recorded in memory here; a hasher thread writes
+    // it to each file's cache row (no file is written on the caller's thread).
+    void note_used(const std::vector<std::filesystem::path>& files);
 
     // Move a queued entry to the FRONT of the hash queue. Used by intake
     // to bump a file a refused request named past
@@ -510,7 +556,6 @@ public:
 
     // List names (alphabetical). Useful for /status or a /models endpoint.
     std::vector<std::string> checkpoint_names() const;
-    std::vector<std::string> lora_names() const;
 
     // Filtered listings (alphabetical) for the typed endpoints.
     std::vector<ModelEntry> list_checkpoints_of_kind(ModelKind kind) const;
@@ -530,25 +575,15 @@ public:
     // Z-Image components (multi-file family). The "name" is the DiT short name;
     // VAE and TextEncoder are auto-discovered in the same directory.
     enum class ZImageTEPref { Smallest, Largest, Auto };
-    std::optional<ModelEntry> find_zimage_dit(std::string_view name) const;
     std::optional<ModelEntry> first_zimage_vae() const;
     std::optional<ModelEntry> first_zimage_text_encoder(
         ZImageTEPref pref = ZImageTEPref::Smallest) const;
-    std::vector<ModelEntry> list_zimage_dits() const;
 
-    // Flux2 equivalents — Klein 9B/4B uses split files (DiT + BFL AE +
-    // Qwen3-8B TE). v1: one of each in the registry; dispatcher picks first.
-    std::optional<ModelEntry> find_flux2_dit(std::string_view name) const;
     std::optional<ModelEntry> first_flux2_vae() const;
     std::optional<ModelEntry> first_flux2_text_encoder() const;
-    std::vector<ModelEntry> list_flux2_dits() const;
 
-    // Anima (Cosmos-Predict2-2B) equivalents — split files (DiT + Qwen-Image VAE
-    // + Qwen3-0.6B TE), one of each; dispatcher picks first.
-    std::optional<ModelEntry> find_anima_dit(std::string_view name) const;
     std::optional<ModelEntry> first_anima_vae() const;
     std::optional<ModelEntry> first_anima_text_encoder() const;
-    std::vector<ModelEntry> list_anima_dits() const;
 
 private:
     // only_new: skip any path already in by_path_ instead of re-registering it.
@@ -571,7 +606,9 @@ private:
     // yet (no hash, or a new version) goes AHEAD of every header that only waits
     // to be read again by the current classifier: those are advertised already
     // and sit together at the tail.
-    void enqueue_locked(const std::shared_ptr<ModelEntry>& e, bool stale);
+    // (q_mu_ held; for a reread mu_ too, at least shared: the entry's fields are read)
+    void enqueue_locked(const std::shared_ptr<ModelEntry>& e, bool reread);
+    void write_last_use();   // hasher thread: note_used's days, to the entries and their cache rows
 
     // Requires exclusive mu_ and a live by_path_ owner. Classification drops
     // only this entry's obsolete name row. A different incumbent keeps the
@@ -653,14 +690,25 @@ private:
     // Hash queue. Workers pull from front; new entries pushed to back.
     std::mutex q_mu_;
     std::condition_variable q_cv_;
+    // THREE queues, served in this order (under q_mu_):
+    //   prioritized_  files a refused job named (prioritize), newest ask first;
+    //   reread_       Rereading files, last used first, then by path: each is one header read and returns a
+    //                 file to the lists, so they go ahead of
+    //   fresh_        files to be hashed, in the order found.
     struct Queued {
         std::shared_ptr<ModelEntry> entry;
-        bool stale;     // advertised already; only its header is read again
-        bool at_tail;   // one of the stale run at the queue's end (not one a job moved to the front)
+        bool fresh;   // to be hashed (counted in fresh_pending_), not one to be read again
     };
-    std::deque<Queued> queue_;
-    std::size_t stale_tail_ = 0;   // how many entries that run has (under q_mu_)
-    // Files queued or in a hasher that are NOT advertised yet (to be hashed):
+    std::deque<Queued> prioritized_;
+    std::map<std::pair<std::int32_t, std::string>, std::shared_ptr<ModelEntry>> reread_;  // (-last_use_day, path)
+    std::deque<std::shared_ptr<ModelEntry>> fresh_;
+    bool queues_empty_locked() const { return prioritized_.empty() && reread_.empty() && fresh_.empty(); }
+    // note_used's record: the day each file was last noted, and the ones not yet written to their rows.
+    std::mutex use_mu_;
+    std::unordered_map<std::string, std::int32_t> use_noted_;
+    std::vector<std::pair<std::filesystem::path, std::int32_t>> use_unwritten_;
+    bool use_pending_ = false;   // (under q_mu_) a hasher is asked to write them
+    // Files queued or in a hasher that are to be HASHED:
     // when the last of them is done while headers still wait to be read again,
     // the inventory is settled at once (hasher_loop).
     std::atomic<std::uint64_t> fresh_pending_{0};

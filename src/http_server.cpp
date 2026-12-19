@@ -4911,6 +4911,7 @@ std::optional<IntakeRefusal> validate_models_ready(
     };
     // (the job's family, for its LoRAs: the named checkpoint's, else the default one's)
     std::optional<foxburrow::ModelFamily> family;
+    std::vector<std::filesystem::path> used;   // (noted as used today once the whole job is accepted)
     if (!p.model.empty()) {
         auto c = reg.find_checkpoint(p.model);
         if (!c)
@@ -4923,6 +4924,7 @@ std::optional<IntakeRefusal> validate_models_ready(
                                  + c->sha256 + ", not the requested " + p.model_sha256};
         }
         family = family_of(c->kind);
+        used.push_back(c->path);
     } else if (const auto names = reg.checkpoint_names(); !names.empty()) {
         if (const auto c = reg.find_checkpoint(names.front())) family = family_of(c->kind);
     }
@@ -4951,8 +4953,10 @@ std::optional<IntakeRefusal> validate_models_ready(
         if (family)
             if (auto why = foxburrow::lora_family_refusal(*lora, l.name, *family))
                 return IntakeRefusal{"bad_params", std::move(*why)};
+        used.push_back(lora->path);
     }
     if (auto why = resolve_prompt_embeddings(reg, p)) return IntakeRefusal{"model_not_ready", std::move(*why)};
+    reg.note_used(used);
     return std::nullopt;
 }
 

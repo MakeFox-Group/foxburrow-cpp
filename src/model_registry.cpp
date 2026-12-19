@@ -16,6 +16,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <utility>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -264,6 +265,7 @@ FpRow fingerprint_row(const ModelEntry& e) {
     for (const auto& [kind, name] : kKindTokens)
         if (kind == e.kind) { row.extras["kind"] = std::string(name); break; }
     if (e.file_version) row.extras["file_version"] = e.file_version->token();
+    if (e.last_use_day) row.extras["lu"] = std::to_string(e.last_use_day);
     return row;
 }
 
@@ -1065,7 +1067,7 @@ ModelRegistry::~ModelRegistry() {
     // Atomicity does not close the evaluate-then-enqueue window in the hasher's
     // wait: a notify_all from a thread that never held q_mu_ can land after the
     // waiter tested the predicate and before it registered on the condvar.
-    // Nothing else pushes to queue_ during teardown, so that lost wakeup means
+    // Nothing else pushes to the queues during teardown, so that lost wakeup means
     // the join below never returns.
     { std::lock_guard<std::mutex> lk(q_mu_); stopping_ = true; }
     q_cv_.notify_all();
@@ -1405,7 +1407,7 @@ void ModelRegistry::watch_loop() {
                          discovered_name, sz / 1048576.0);
             {
                 std::lock_guard qlk(q_mu_);
-                enqueue_locked(e, /*stale=*/false);
+                enqueue_locked(e, /*reread=*/false);
             }
             q_cv_.notify_one();
             note_hash_enqueued();
@@ -1973,67 +1975,30 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 const auto kind = row->extras.find("kind");
                 const auto parsed_kind = kind == row->extras.end()
                     ? std::optional<ModelKind>{} : cached_kind(kind->second);
-                // Version "9" changed one thing: a LoRA that "8" called
-                // arch=anima may be an H3 one. Every other "8" row is what "9"
-                // would make of it, so it stands as it is, its header unread:
-                // on the library host that is some 37,000 files against the
-                // few hundred Anima LoRAs that are looked at again.
-                const auto cached_arch = row->extras.find("lora_arch");
-                const bool untouched_by_9 = cvit != row->extras.end() && cvit->second == "8" &&
-                    !(parsed_kind && *parsed_kind == ModelKind::LoRA &&
-                      cached_arch != row->extras.end()
-                      && cached_arch->second == family_to_string(ModelFamily::Anima));
-                // Version "10": MOSS checkpoints and LoRAs are recognised. A
-                // pre-MOSS daemon called a MOSS file Unknown, or (an ai-toolkit
-                // MOSS LoRA) a Z-Image LoRA -- both seen on maltose, 2026-11-25,
-                // where the old daemon scanned the MOSS LoRAs minutes before its
-                // restart, and "9" was its version too. A kohya-spelled MOSS LoRA
-                // (lora_unet_layers_N_proj_*) came out of it as an SDXL LoRA and a
-                // ComfyUI-prefixed MOSS DiT as an SDXL checkpoint; re-reading every
-                // SDXL row would be the whole library, so those are caught where
-                // MOSS files live. So "10" re-reads: Unknown rows, Z-Image LoRA
-                // rows, MossDiT rows (their rule changed three times under "9"),
-                // and any file in a configured [dirs] moss, or in a directory
-                // named "moss" (any case) at or below the scan root, never above
-                // it. Every other "9" row stands, its header
-                // unread (the library host's ~37,000 LoRAs).
-                const bool cached_unknown = parsed_kind && *parsed_kind == ModelKind::Unknown;
-                const bool cached_zimage_lora = parsed_kind && *parsed_kind == ModelKind::LoRA &&
-                    cached_arch != row->extras.end()
-                    && cached_arch->second == family_to_string(ModelFamily::ZImage);
-                const bool cached_moss_dit = parsed_kind && *parsed_kind == ModelKind::MossDiT;
-                bool under_moss_dir = root_is_moss;
-                if (!under_moss_dir)
-                    for (const auto& part : de.path().lexically_relative(dir).parent_path())
-                        if (is_moss_name(part)) { under_moss_dir = true; break; }
-                const bool untouched_by_10 = cvit != row->extras.end() && !cached_unknown &&
-                    !cached_zimage_lora && !cached_moss_dit && !under_moss_dir &&
-                    (cvit->second == "9" || untouched_by_9);
-                const bool untouched_by_11 = cvit != row->extras.end() && !cached_unknown &&
-                    (cvit->second == "10" || untouched_by_10);
-                // Revision 13 (12 was an uncommitted build's): a LoRA is the
-                // architecture a test finds in it and there is no default. EVERY
-                // LoRA row an older classifier wrote is read again at this
-                // start, whatever it was cached as, and every Unknown row (the
-                // files the old tests declined): no rule here may leave a LoRA
-                // reported by an answer the current tests did not give. What
-                // stands unread is a file that is no LoRA. A row read again is
-                // Rereading: on no list until this classifier has read it.
-                const bool cached_lora = parsed_kind && *parsed_kind == ModelKind::LoRA;
-                const bool untouched_by_13 = cvit != row->extras.end() && !cached_unknown &&
-                    !cached_lora && (cvit->second == "11" || untouched_by_11);
-                // (the row's revision as a number; 0 for a `cv` that is not one)
-                int row_revision = 0;
+                // Whether the row stands, its header unread, is the revision table's answer
+                // (kClassifierRevisionChanges): on a library host a change that touches a few
+                // hundred files must not read 37,000 headers.
+                CachedRowFacts facts;
                 if (cvit != row->extras.end())
-                    std::from_chars(cvit->second.data(), cvit->second.data() + cvit->second.size(), row_revision);
-                // Revisions 14 and 15 changed only what a LoRA is found to be
-                // (lora_family): a row of 13 or 14 that is no LoRA, and not an
-                // Unknown one (a file the older tests declined may be a LoRA
-                // the newer ones name), stands, its header unread.
-                const bool untouched_by_15 = !cached_unknown && !cached_lora &&
-                    (row_revision == 13 || row_revision == 14);
-                const bool classifier_current = cvit != row->extras.end() &&
-                    (row_revision == kClassifierRevision || untouched_by_13 || untouched_by_15);
+                    std::from_chars(cvit->second.data(), cvit->second.data() + cvit->second.size(), facts.revision);
+                const auto cached_arch = row->extras.find("lora_arch");
+                const auto arch_is = [&](ModelFamily family) {
+                    return cached_arch != row->extras.end() && cached_arch->second == family_to_string(family);
+                };
+                facts.unknown = parsed_kind && *parsed_kind == ModelKind::Unknown;
+                facts.lora = parsed_kind && *parsed_kind == ModelKind::LoRA;
+                facts.lora_anima = facts.lora && arch_is(ModelFamily::Anima);
+                facts.lora_zimage = facts.lora && arch_is(ModelFamily::ZImage);
+                facts.moss_dit = parsed_kind && *parsed_kind == ModelKind::MossDiT;
+                // (a directory named "moss", any case, at or below the scan root, never above it)
+                facts.under_moss_dir = root_is_moss;
+                if (!facts.under_moss_dir)
+                    for (const auto& part : de.path().lexically_relative(dir).parent_path())
+                        if (is_moss_name(part)) { facts.under_moss_dir = true; break; }
+                const int row_revision = facts.revision;
+                const bool classifier_current = classification_stands(facts);
+                if (const auto lu = row->extras.find("lu"); lu != row->extras.end())
+                    std::from_chars(lu->second.data(), lu->second.data() + lu->second.size(), e->last_use_day);
 
                 // A v3 row is complete by construction: the new writer stores
                 // every flag explicitly, so a missing one means a damaged row.
@@ -2159,8 +2124,9 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
 
         if (!cached_ready || e->status == HashStatus::Rereading) {
             {
+                std::shared_lock rl(mu_);
                 std::lock_guard ql(q_mu_);
-                enqueue_locked(e, /*stale=*/cached_ready);
+                enqueue_locked(e, /*reread=*/e->status == HashStatus::Rereading);
             }
             q_cv_.notify_one();
             note_hash_enqueued();
@@ -2168,24 +2134,60 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
     }
 }
 
-void ModelRegistry::enqueue_locked(const std::shared_ptr<ModelEntry>& e, bool stale) {
-    if (stale) {
-        queue_.push_back({e, /*stale=*/true, /*at_tail=*/true});
-        ++stale_tail_;
+void ModelRegistry::enqueue_locked(const std::shared_ptr<ModelEntry>& e, bool reread) {
+    if (reread) {
+        reread_.insert_or_assign({-e->last_use_day, e->path.string()}, e);
         return;
     }
-    // (ahead of the stale tail, whose length is kept: no walk over it)
-    queue_.insert(queue_.end() - static_cast<std::ptrdiff_t>(stale_tail_), {e, false, false});
+    fresh_.push_back(e);
     fresh_pending_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void ModelRegistry::note_used(const std::vector<std::filesystem::path>& files) {
+    const auto today = static_cast<std::int32_t>(
+        std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()).time_since_epoch().count());
+    bool any = false;
+    {
+        std::lock_guard lk(use_mu_);
+        for (const auto& file : files) {
+            auto& noted = use_noted_[file.string()];
+            if (noted == today) continue;
+            noted = today;
+            use_unwritten_.emplace_back(file, today);
+            any = true;
+        }
+    }
+    if (!any) return;
+    { std::lock_guard ql(q_mu_); use_pending_ = true; }
+    q_cv_.notify_one();
+}
+
+void ModelRegistry::write_last_use() {
+    std::vector<std::pair<std::filesystem::path, std::int32_t>> batch;
+    {
+        std::lock_guard lk(use_mu_);
+        batch.swap(use_unwritten_);
+    }
+    for (const auto& [file, day] : batch) {
+        {
+            std::unique_lock lock(mu_);
+            const auto live = by_path_.find(file.string());
+            // (a file gone or replaced since has no row of these bytes to mark)
+            if (live == by_path_.end() || live->second->status != HashStatus::Ready) continue;
+            live->second->last_use_day = std::max(live->second->last_use_day, day);
+        }
+        set_file_extra(file, "lu", std::to_string(day));
+    }
 }
 
 void ModelRegistry::hasher_loop() {
     while (true) {
         std::shared_ptr<ModelEntry> e;
-        bool stale = false;
+        bool stale = false;        // one to be read again, not one to be hashed
+        bool write_uses = false;
         {
             std::unique_lock lock(q_mu_);
-            q_cv_.wait(lock, [&]{ return stopping_ || !queue_.empty(); });
+            q_cv_.wait(lock, [&]{ return stopping_ || use_pending_ || !queues_empty_locked(); });
             // Stop with work still queued. Waiting for an empty queue made
             // shutdown hash the whole backlog first — a re-hash of the LoRA
             // tier is hours of work, so systemd killed the daemon at its stop
@@ -2196,11 +2198,29 @@ void ModelRegistry::hasher_loop() {
             // its full hash (process_entry) and left Hashing, unwritten, to
             // the same next walk.
             if (stopping_) return;
-            e = std::move(queue_.front().entry);
-            stale = queue_.front().stale;
-            if (queue_.front().at_tail) --stale_tail_;
-            queue_.pop_front();
+            write_uses = std::exchange(use_pending_, false);
+            if (!prioritized_.empty()) {
+                e = std::move(prioritized_.front().entry);
+                stale = !prioritized_.front().fresh;
+                prioritized_.pop_front();
+            } else if (!reread_.empty()) {
+                e = std::move(reread_.begin()->second);
+                stale = true;
+                reread_.erase(reread_.begin());
+            } else if (!fresh_.empty()) {
+                e = std::move(fresh_.front());
+                fresh_.pop_front();
+            }
         }
+        if (write_uses) {
+            try {
+                write_last_use();
+            } catch (const std::exception& ex) {
+                spdlog::error("model-registry: writing last-use days threw ({}); the order of a later re-read "
+                              "is all that is lost", ex.what());
+            }
+        }
+        if (!e) continue;   // (woken only to write them)
         // EXCEPTION NET. hasher_loop is a raw std::thread entry point, so any
         // escaping exception goes straight to std::terminate and kills the
         // ENTIRE daemon along with every in-flight GPU job — observed for real
@@ -2212,7 +2232,7 @@ void ModelRegistry::hasher_loop() {
         // process. Swallow, log, and keep draining the queue.
         std::string ename = "<null>";
         try {
-            if (e) { std::shared_lock lock(mu_); ename = e->name; }
+            { std::shared_lock lock(mu_); ename = e->name; }
             process_entry(std::move(e));
         } catch (const std::exception& ex) {
             spdlog::error("model-registry: hashing '{}' threw ({}) — skipping "
@@ -2426,7 +2446,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                     // (a moved file is hashed at its new place like a new one,
                     // and is not advertised by its old classification meanwhile)
                     std::lock_guard qlock(q_mu_);
-                    enqueue_locked(e, /*stale=*/false);
+                    enqueue_locked(e, /*reread=*/false);
                     ++e->hash_attempt;
                     e->status = HashStatus::Pending;
                 } else {
@@ -2475,7 +2495,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                         e->status = HashStatus::Pending;
                         ++e->hash_attempt;
                         std::lock_guard qlock(q_mu_);
-                        enqueue_locked(e, /*stale=*/false);
+                        enqueue_locked(e, /*reread=*/false);
                         requeued = true;
                     }
                 }
@@ -2570,7 +2590,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                 FileVersion::read(work.path) == before) {
                 // Liveness, version validation and every Ready index change
                 // belong to one transaction. No stale second lock acquisition.
+                const auto last_use = e->last_use_day;   // (noted while this worker read the file)
                 *e = std::move(committed);
+                e->last_use_day = std::max(e->last_use_day, last_use);
                 name_taken = !publish_name_locked(e, promoted);
                 by_sha256_[work.sha256] = e;
                 if (!work.sha256_data.empty()) by_sha256_data_[work.sha256_data] = e;
@@ -2726,7 +2748,7 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
             rehash = e->status != HashStatus::Pending;
             if (rehash) {
                 std::lock_guard qlock(q_mu_);
-                enqueue_locked(e, /*stale=*/false);
+                enqueue_locked(e, /*reread=*/false);
                 ++e->hash_attempt;
                 e->status = HashStatus::Pending;
             }
@@ -2749,7 +2771,9 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
     // flags and empty metadata. A classifier version alone is not a result.
     // The old row goes with it: same bytes, same payload digests.
     auto* old_cache = cache_for_dir(old_full.parent_path());
-    if (moved.status == HashStatus::Ready && !moved.sha256.empty()) {
+    // (a file still to be read again keeps its row too, at the revision it was read under: its hash is
+    // proof of the same bytes, and without the row the next start would hash it whole)
+    if ((moved.status == HashStatus::Ready || moved.status == HashStatus::Rereading) && !moved.sha256.empty()) {
         if (auto* cache = cache_for_dir(new_full.parent_path())) {
             const auto previous = old_cache ? old_cache->get(old_full.filename().string())
                                             : std::optional<FpRow>{};
@@ -2842,7 +2866,7 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
             e->sha256.clear();
             e->sha256_data.clear();
             std::lock_guard qlock(q_mu_);
-            enqueue_locked(e, /*stale=*/false);
+            enqueue_locked(e, /*reread=*/false);
             ++e->hash_attempt;
             e->status = HashStatus::Pending;
         }
@@ -2960,18 +2984,27 @@ void ModelRegistry::prioritize(const std::filesystem::path& path) {
         target = it->second;
     }
     std::lock_guard ql(q_mu_);
-    // Linear walk is fine — backlog size is bounded by the file count under
+    // Linear walks are fine: the backlog is bounded by the file count under
     // the configured model dirs (hundreds of thousands at most), and this
-    // path only runs when a live request hits an un-hashed dependency.
-    auto it = std::find_if(queue_.begin(), queue_.end(),
-                           [&](const Queued& queued) { return queued.entry == target; });
-    if (it == queue_.end()) return;     // not queued (already hashing or terminal)
-    if (it == queue_.begin()) return;   // already at front
-    // (to the very front, ahead of unhashed files too: a job was refused for it)
-    auto queued = std::move(*it);
-    queue_.erase(it);
-    if (queued.at_tail) { queued.at_tail = false; --stale_tail_; }
-    queue_.push_front(std::move(queued));
+    // runs only when a refused request named a file that is not ready.
+    // (To the very front, ahead of everything: a job was refused for it.)
+    if (const auto it = std::find_if(reread_.begin(), reread_.end(),
+                                     [&](const auto& queued) { return queued.second == target; });
+        it != reread_.end()) {
+        reread_.erase(it);
+        prioritized_.push_front({target, /*fresh=*/false});
+    } else if (const auto it2 = std::find(fresh_.begin(), fresh_.end(), target); it2 != fresh_.end()) {
+        fresh_.erase(it2);
+        prioritized_.push_front({target, /*fresh=*/true});
+    } else if (const auto it3 = std::find_if(prioritized_.begin(), prioritized_.end(),
+                                             [&](const Queued& queued) { return queued.entry == target; });
+               it3 != prioritized_.end() && it3 != prioritized_.begin()) {
+        auto queued = std::move(*it3);
+        prioritized_.erase(it3);
+        prioritized_.push_front(std::move(queued));
+    } else {
+        return;   // not queued (in a hasher, or done), or at the front already
+    }
     q_cv_.notify_one();
 }
 
@@ -3045,15 +3078,6 @@ std::vector<std::filesystem::path> ModelRegistry::private_lora_files(std::string
     return files;
 }
 
-std::vector<std::string> ModelRegistry::lora_names() const {
-    std::vector<std::string> out;
-    std::shared_lock lock(mu_);
-    out.reserve(lora_by_lname_.size());
-    for (auto& [_, e] : lora_by_lname_)
-        if (e->status == HashStatus::Ready && !is_private_lora(e->path)) out.push_back(e->name);
-    std::sort(out.begin(), out.end());
-    return out;
-}
 
 std::vector<ModelEntry> ModelRegistry::list_checkpoints_of_kind(ModelKind kind) const {
     std::vector<ModelEntry> out;
@@ -3124,14 +3148,6 @@ std::vector<ModelEntry> ModelRegistry::list_all() const {
 
 // ---- Z-Image helpers ----
 
-std::optional<ModelEntry> ModelRegistry::find_zimage_dit(std::string_view name) const {
-    const std::string lname = to_lower(std::string(name));
-    std::shared_lock lock(mu_);
-    auto it = ckpt_by_lname_.find(lname);
-    if (it == ckpt_by_lname_.end()) return std::nullopt;
-    if (it->second->kind != ModelKind::ZImageDiT) return std::nullopt;
-    return *it->second;
-}
 
 std::optional<ModelEntry> ModelRegistry::first_zimage_vae() const {
     std::shared_lock lock(mu_);
@@ -3166,26 +3182,7 @@ std::optional<ModelEntry> ModelRegistry::first_zimage_text_encoder(
     return best;
 }
 
-std::vector<ModelEntry> ModelRegistry::list_zimage_dits() const {
-    std::vector<ModelEntry> out;
-    std::shared_lock lock(mu_);
-    for (const auto& [_, e] : ckpt_by_lname_) {
-        if (e->kind == ModelKind::ZImageDiT) out.push_back(*e);
-    }
-    std::sort(out.begin(), out.end(),
-              [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
-    return out;
-}
 
-// ---- Flux2 helpers ----
-std::optional<ModelEntry> ModelRegistry::find_flux2_dit(std::string_view name) const {
-    const std::string lname = to_lower(std::string(name));
-    std::shared_lock lock(mu_);
-    auto it = ckpt_by_lname_.find(lname);
-    if (it == ckpt_by_lname_.end()) return std::nullopt;
-    if (it->second->kind != ModelKind::Flux2DiT) return std::nullopt;
-    return *it->second;
-}
 std::optional<ModelEntry> ModelRegistry::first_flux2_vae() const {
     std::shared_lock lock(mu_);
     for (const auto& [_, e] : by_path_) {
@@ -3204,26 +3201,7 @@ std::optional<ModelEntry> ModelRegistry::first_flux2_text_encoder() const {
     }
     return std::nullopt;
 }
-std::vector<ModelEntry> ModelRegistry::list_flux2_dits() const {
-    std::vector<ModelEntry> out;
-    std::shared_lock lock(mu_);
-    for (const auto& [_, e] : ckpt_by_lname_) {
-        if (e->kind == ModelKind::Flux2DiT) out.push_back(*e);
-    }
-    std::sort(out.begin(), out.end(),
-              [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
-    return out;
-}
 
-// ---- Anima helpers ----
-std::optional<ModelEntry> ModelRegistry::find_anima_dit(std::string_view name) const {
-    const std::string lname = to_lower(std::string(name));
-    std::shared_lock lock(mu_);
-    auto it = ckpt_by_lname_.find(lname);
-    if (it == ckpt_by_lname_.end()) return std::nullopt;
-    if (it->second->kind != ModelKind::AnimaDiT) return std::nullopt;
-    return *it->second;
-}
 std::optional<ModelEntry> ModelRegistry::first_anima_vae() const {
     std::shared_lock lock(mu_);
     for (const auto& [_, e] : by_path_) {
@@ -3241,16 +3219,6 @@ std::optional<ModelEntry> ModelRegistry::first_anima_text_encoder() const {
         }
     }
     return std::nullopt;
-}
-std::vector<ModelEntry> ModelRegistry::list_anima_dits() const {
-    std::vector<ModelEntry> out;
-    std::shared_lock lock(mu_);
-    for (const auto& [_, e] : ckpt_by_lname_) {
-        if (e->kind == ModelKind::AnimaDiT) out.push_back(*e);
-    }
-    std::sort(out.begin(), out.end(),
-              [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
-    return out;
 }
 
 }  // namespace foxburrow

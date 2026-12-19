@@ -12237,3 +12237,58 @@ through the one rule and the one key below.
   copies, hashes the copy once (both digests) and names it by its own bytes (was: hash the source, copy,
   hash the copy). `set_private_lora_dir` became `set_private_lora_root(lora dir)`; the namespace's
   private directory is `private_lora_dir_of(root, ns)`, created on first use.
+
+### TEST 9 (build 85 = C2 + C3 + audit 30 fixes; glucose restarted 12-19 03:06:38): namespace test FAILED
+- `ns_test.py` (a LoRA copied into `loras/ns/test/`, another into `loras/ns/Bad/`): 8 of 12 checks passed
+  (default does not see the test file; invalid and empty headers 400; default detail finds none; private
+  PUT in `test` answers `ready: true`, 201 `stored`, 0.18 s, written under `ns/test/private`). FAILED: the
+  test namespace did not see its LoRA, by name or hash, and the file in `ns/Bad/` WAS registered. Cause:
+  files copied in are found by the WATCHER (`sweep_settled`), which set no namespace and applied no
+  visibility rule (audit 31 #1, same finding). The second PUT of the same LoRA got a broken pipe: the
+  burrow answers `present` before the body and closes on the unread body, whose reset can destroy the
+  answer (fixed below: Expect 100-continue + lingering close).
+- The targeted test sets did not run (the loop ran from the wrong directory); they run on build 86.
+
+### AUDIT 31 (C2 + C3 + audit 30 fixes): 2 high, 5 medium, 5 low, 2 nits; ALL fixed in 1208bcc9 (build 86)
+- #1 HIGH the watcher's registration set no namespace: ONE admission rule
+  `ModelRegistry::admitted_namespace(file)` (its namespace, or refused under `ns/`, said once per directory)
+  for the walk (`scan_file`) and the watcher (`sweep_settled`).
+- #2 HIGH `do_track_create` keyed names without the namespace: `name_key(entry)`.
+- #3 MEDIUM an adopted file never reached a hash drain, so the card gates were not made again:
+  `adopt_written` fires `fire_inventory_settled()` when it makes a file Ready (as a removal does).
+- #4 MEDIUM `adopt_written` was true for non-LoRA bytes: Ready AND kind LoRA AND the hash.
+- #5 MEDIUM an invalid namespace on an upgrade-shaped GET to another path was served as the default:
+  every request with an invalid header is refused before routing, the upgrade included (one check).
+- #6 MEDIUM the advertisement's `models_available` is the default namespace's: KEPT, now explicit
+  (`Viewer{}` and the reason in the code): it is one frame for every session, and the default namespace is
+  the part every session sees; a namespace's LoRAs reach its sessions in its own inventory frames, and
+  the bot reads no LoRA from `models_available`.
+- #7 MEDIUM `install_private_lora`'s already-present branch claimed Ready unchecked: Ready only if the
+  registry holds that file Ready with that hash (`ready_file`), else said in the log.
+- #8 LOW (a) two uploads of one private LoRA: the loser's hashes are of its own bytes, not the winner's
+  file, so it answers `ready: false` and the inventory says when it is ready (by design, documented at
+  `adopt_written`); (b) a ctime move between link and adoption re-hashed: `process_entry` keeps an adopted
+  entry's hash when only ctime moved (`same_written_bytes`).
+- #9 LOW deltas were namespace-blind: `ModelRemoved`/`ModelReady`/`ModelRenamed` carry `ns`; the broadcaster
+  keys changes by name -> namespaces and renames by {ns, name}; a namespace's frame takes the default's
+  and its own. A move into another namespace is Removed (old) + Ready (new), never Renamed. The
+  informational `model_removed` frame went to every session and nothing read it (engine, tools, bot):
+  removed.
+- #10 LOW the public PUT's answer waits for the hash of the written bytes (page cache, ~1 s/GiB):
+  documented; the bot does not use the public PUT.
+- #11 LOW `prioritize_known(name, ns)` looks only at the asking namespace's files and the default's.
+- #12 LOW `adopt_written` matched the LoRA directory in one spelling: both, by `dir_prefix`.
+- #13 NIT + DUPLICATION SWEEP: seven copies of a lower-case helper (`to_lower` x3, `lower`, `lower_stem`,
+  `ascii_lower` x3) and ~25 inline `std::tolower` loops/comparisons in 18 files: ONE header
+  `include/foxburrow/ascii_case.hpp` (`ascii_lower`/`ascii_upper` for a char or a string,
+  `ascii_iequals`, `ascii_istarts_with`, `ascii_iends_with`), ASCII-only and locale-independent; every site
+  converted, the copies deleted.
+- #14 NIT + DUPLICATION SWEEP: the "directory with one trailing slash" spelling was hand-written at 10
+  sites: ONE `dir_prefix(path)` (model_registry.hpp) for all of them (registry constructor, watch setup,
+  `under_side_root`, the side-unit gone sweep, `moss_root_prefixes`, `adopt_written`, the dispatcher's
+  `place` and `holds`). `relocate_path`'s own same-bytes test is `same_written_bytes`.
+- Observations: embeddings under `ns/` are keyed by their relative path (no collision); a directory tree
+  made at once (`ns/x/private`) had only its top watched: `add_watch_tree_locked` watches the whole tree
+  (startup and every new directory); an existing LoRA subfolder named `ns` is now a namespace root (by
+  design; none exists on the fleet: to be checked at rollout).
+- AUDIT 32 (of 1208bcc9) launched with build 86.

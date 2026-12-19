@@ -4,7 +4,10 @@
 #include "foxburrow/bundle_resolve.hpp"
 #include "foxburrow/moss_pipeline.hpp"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <map>
 
@@ -40,6 +43,7 @@ std::vector<ModelEntry> ReadyInventory::checkpoints_of(ModelKind kind) const {
 }
 
 ReadyInventory ready_inventory(const ModelRegistry& registry, const BundleAsk& ask, const Viewer& viewer) {
+    const auto began = std::chrono::steady_clock::now();   // (its cost, at debug: design 3.1 T6, under 1 ms)
     ReadySnapshot snapshot = registry.ready_snapshot(viewer);
     ReadyInventory out;
     out.embeddings = registry.embeddings(viewer);
@@ -130,6 +134,10 @@ ReadyInventory ready_inventory(const ModelRegistry& registry, const BundleAsk& a
     for (const auto& lora : snapshot.loras) loras.insert(loras.end(), lora.name);   // (sorted by name)
     loras.insert(snapshot.private_lora_names.begin(), snapshot.private_lora_names.end());
     out.loras = std::move(snapshot.loras);
+    const auto spent = std::chrono::steady_clock::now() - began;
+    spdlog::debug("[inventory] snapshot: {} files, {} LoRAs, {} unread walked in {} us", snapshot.files.size(),
+                  out.loras.size(), snapshot.unready.size(),
+                  std::chrono::duration_cast<std::chrono::microseconds>(spent).count());
     return out;
 }
 

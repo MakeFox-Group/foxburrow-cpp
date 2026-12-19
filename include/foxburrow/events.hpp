@@ -161,6 +161,10 @@ inline ErrorClass classify_error(const std::string& s) {
     // backstop forced a healthy job terminal.
     if (s.find("accept: ") == 0
      || s.find("failed: accept: ") != std::string::npos)  return ErrorClass::Capacity;
+    // A MODEL FILE THIS BURROW CANNOT OPEN OR READ (model_file_unreadable.hpp's kModelFileUnreadable): not
+    // ready here, so the job goes to a burrow that has it, as a part the burrow advertised and lacked. Ahead
+    // of the cancel rule: the message names the file's path, which is anyone's text.
+    if (s.find("model file unreadable: ") != std::string::npos) return ErrorClass::ModelNotFound;
     // Internal driver-executable failure requires local card quarantine, not
     // a user retry charge. The runner's restart-required gate handles offlining.
     if (s.find("CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER") != std::string::npos)

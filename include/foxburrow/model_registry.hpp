@@ -873,6 +873,26 @@ private:
                               std::vector<ModelReady>& promoted);
     void publish_name_promotions(const std::vector<ModelReady>& promoted);
 
+    // What an entry's failure or withdrawal left to say once mu_ is released: the name it gave up (with its
+    // namespace), and the names promoted in its place.
+    struct Departure {
+        std::optional<std::string> name;
+        std::string ns;
+        std::vector<ModelReady> promoted;
+    };
+    // THE ONE FAILURE STEP of an entry (a read that failed, a file that can no longer be read): Failed with
+    // `defect` (none for an I/O failure: the sweep reads it again), its name and hash indexes withdrawn, and
+    // a model file's change lists marked for the bots. Requires exclusive mu_.
+    void fail_entry_locked(const std::shared_ptr<ModelEntry>& e, std::optional<FileVersion> defect,
+                           Departure& departure);
+    // Says a departure (ModelRemoved for the name, the promotions). With mu_ released.
+    void publish_departure(const Departure& departure);
+    // The files a job could not open or read (model_file_unreadable.hpp's hook), withdrawn by the watcher
+    // thread when they still cannot be opened (withdraw_unreadable).
+    std::mutex                         unreadable_mu_;
+    std::vector<std::filesystem::path> unreadable_q_;
+    void withdraw_unreadable();
+
     // Hashing-progress reporter. `note_hash_enqueued` is called once per file
     // pushed onto the hash queue (bumps the batch total + opens a batch if one
     // isn't running); `report_hash_progress` is called once per file completed

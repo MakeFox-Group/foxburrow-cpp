@@ -6,11 +6,13 @@
 #include "foxburrow/checksum.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/lora_keys.hpp"
+#include "foxburrow/model_file_unreadable.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/safetensors_metadata.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <fcntl.h>
 #include <sys/inotify.h>
 #include <unistd.h>
 
@@ -23,6 +25,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <set>
@@ -1207,6 +1210,7 @@ ModelRegistry::~ModelRegistry() {
     // kernel holds that stat(). Bounding that needs async or timeout-wrapped
     // I/O, which the walk does not have; what is fixed is the common case,
     // where the wait was the whole remaining tier rather than one entry.
+    if (watch_thread_.joinable()) set_model_file_unreadable_hook({});
     if (scan_thread_.joinable()) scan_thread_.join();
     for (auto& t : hashers_) if (t.joinable()) t.join();
     reconcile_cv_.notify_all();
@@ -1455,6 +1459,11 @@ void ModelRegistry::start() {
             add_watch_tree_locked(d);
         }
         watch_thread_ = std::thread(&ModelRegistry::watch_loop, this);
+        // (a file a job could not open or read is withdrawn by the watcher thread: withdraw_unreadable)
+        set_model_file_unreadable_hook([this](const std::filesystem::path& path) {
+            std::lock_guard lock(unreadable_mu_);
+            unreadable_q_.push_back(path);
+        });
     } else {
         spdlog::warn("registry: inotify_init1 failed; live model discovery disabled");
     }
@@ -1594,9 +1603,10 @@ void ModelRegistry::watch_loop() {
     auto do_track_create = [&](const std::filesystem::path& full, bool written) {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(full, ec)) return;
-        std::optional<std::string> departed_name;
-        std::string departed_ns;
-        std::vector<ModelReady> promoted;
+        Departure departure;
+        auto& departed_name = departure.name;
+        auto& departed_ns = departure.ns;
+        auto& promoted = departure.promoted;
         {
             std::unique_lock lk(mu_);
             auto kit = by_path_.find(full.string());
@@ -1657,11 +1667,7 @@ void ModelRegistry::watch_loop() {
                                  "read again once it settles", full.stem().string());
             }
         }
-        if (departed_name) {
-            if (EventBus* bus = bus_.load(std::memory_order_acquire))
-                bus->publish(ModelRemoved{std::string{}, std::string{}, *departed_name, departed_ns});
-        }
-        publish_name_promotions(promoted);
+        publish_departure(departure);
         const auto sz = static_cast<std::uint64_t>(
             std::filesystem::file_size(full, ec));
         if (ec) return;
@@ -1712,6 +1718,7 @@ void ModelRegistry::watch_loop() {
             if (errno == EINTR) continue;
             break;
         }
+        withdraw_unreadable();
         if (r == 0) { sweep_settled(); sweep_pending_moves(); continue; }
         ssize_t n = ::read(inotify_fd_, buf, sizeof(buf));
         if (n <= 0) { sweep_settled(); sweep_pending_moves(); continue; }
@@ -2888,9 +2895,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     // new snapshot; a removed/replaced entry cannot publish into its successor.
     auto fail_or_retry = [&] {
         bool retry = false;
-        std::optional<std::string> departed_name;
-        std::string departed_ns;
-        std::vector<ModelReady> promoted;
+        Departure departure;
         {
             std::unique_lock lock(mu_);
             const auto live = by_path_.find(e->path.string());
@@ -2908,32 +2913,12 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                     ++e->hash_attempt;
                     e->status = HashStatus::Pending;
                 } else {
-                    const auto& names = e->kind == ModelKind::LoRA
-                        ? lora_by_lname_ : ckpt_by_lname_;
-                    const auto owner = names.find(name_key(*e));
-                    if (owner != names.end() && owner->second == e) {
-                        departed_name = e->name;
-                        departed_ns = e->ns;
-                    }
-                    e->status = HashStatus::Failed;
-                    e->defect_version = content_defect;
-                    // (a model file that failed may have left a list; a side unit that failed was on
-                    // none, and one tried again at every sweep must not cost every bot an inventory)
-                    if (!side_kind(e->kind)) drain_changes_lists_.store(true, std::memory_order_release);
-                    publish_name_locked(e, promoted);
-                    erase_index_if(by_sha256_, hash_key(*e, e->sha256), e);
-                    erase_index_if(by_sha256_data_, hash_key(*e, e->sha256_data), e);
+                    fail_entry_locked(e, content_defect, departure);
                 }
             }
         }
         if (retry) { note_hash_enqueued(); q_cv_.notify_one(); }
-        // Failure can leave no Ready successor. Invalidate the retired name
-        // even then; the inventory consumer reconciles its current owner.
-        if (departed_name) {
-            if (EventBus* bus = bus_.load(std::memory_order_acquire))
-                bus->publish(ModelRemoved{std::string{}, std::string{}, *departed_name, departed_ns});
-        }
-        publish_name_promotions(promoted);
+        publish_departure(departure);
     };
 
     bool published = false;
@@ -3782,6 +3767,61 @@ std::vector<std::string> ModelRegistry::unit_names(ModelKind kind) const {
             if (e->kind == kind && e->status != HashStatus::Failed) names.insert(e->name);
     }
     return {names.begin(), names.end()};
+}
+
+void ModelRegistry::fail_entry_locked(const std::shared_ptr<ModelEntry>& e, std::optional<FileVersion> defect,
+                                      Departure& departure) {
+    const auto& names = e->kind == ModelKind::LoRA ? lora_by_lname_ : ckpt_by_lname_;
+    const auto owner = names.find(name_key(*e));
+    if (owner != names.end() && owner->second == e) {
+        departure.name = e->name;
+        departure.ns = e->ns;
+    }
+    e->status = HashStatus::Failed;
+    e->defect_version = std::move(defect);
+    // (a model file that failed may have left a list; a side unit that failed was on none, and one tried
+    // again at every sweep must not cost every bot an inventory)
+    if (!side_kind(e->kind)) drain_changes_lists_.store(true, std::memory_order_release);
+    publish_name_locked(e, departure.promoted);
+    erase_index_if(by_sha256_, hash_key(*e, e->sha256), e);
+    erase_index_if(by_sha256_data_, hash_key(*e, e->sha256_data), e);
+}
+
+void ModelRegistry::publish_departure(const Departure& departure) {
+    // (a failure can leave no Ready successor: the retired name is said even then; the inventory consumer
+    // reconciles its current owner)
+    if (departure.name) {
+        if (EventBus* bus = bus_.load(std::memory_order_acquire))
+            bus->publish(ModelRemoved{std::string{}, std::string{}, *departure.name, departure.ns});
+    }
+    publish_name_promotions(departure.promoted);
+}
+
+void ModelRegistry::withdraw_unreadable() {
+    std::vector<std::filesystem::path> paths;
+    {
+        std::lock_guard lock(unreadable_mu_);
+        paths.swap(unreadable_q_);
+    }
+    for (const auto& path : paths) {
+        // (readable now: a failure of a moment, or a file written there since, whose own events answer)
+        if (const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
+            ::close(fd);
+            continue;
+        }
+        const int err = errno;
+        Departure departure;
+        {
+            std::unique_lock lock(mu_);
+            const auto it = by_path_.find(path.string());
+            // (only a Ready entry: one being read fails by its own read; one unknown is no file of ours)
+            if (it == by_path_.end() || it->second->status != HashStatus::Ready) continue;
+            fail_entry_locked(it->second, std::nullopt, departure);
+        }
+        spdlog::warn("registry: {} cannot be read ({}): withdrawn until a read of it succeeds (the sweep "
+                     "reads it again)", path.string(), std::strerror(err));
+        publish_departure(departure);
+    }
 }
 
 std::optional<ModelEntry> ModelRegistry::ready_file(const std::filesystem::path& path) const {

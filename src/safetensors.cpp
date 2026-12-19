@@ -1,4 +1,5 @@
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/model_file_unreadable.hpp"
 #include "foxburrow/stage_resource_plan.hpp"   // PlannedBeforePreparation
 #include "foxburrow/safetensors_metadata.hpp"
 #include "foxburrow/io_meter.hpp"   // disk-read phase accounting
@@ -114,11 +115,28 @@ std::shared_ptr<SafetensorsFile> shared_source_file(const std::string& content,
 }
 
 
-[[noreturn]] void throw_errno(const std::string& msg) {
-    throw std::system_error(errno, std::generic_category(), msg);
-}
+std::mutex unreadable_hook_mu;
+std::function<void(const std::filesystem::path&)> unreadable_hook;
 
 }  // namespace
+
+void set_model_file_unreadable_hook(std::function<void(const std::filesystem::path&)> hook) {
+    std::lock_guard lock(unreadable_hook_mu);
+    unreadable_hook = std::move(hook);
+}
+
+void throw_model_file_unreadable(int err, const std::filesystem::path& path, std::string_view op) {
+    std::function<void(const std::filesystem::path&)> hook;
+    {
+        std::lock_guard lock(unreadable_hook_mu);
+        hook = unreadable_hook;
+    }
+    if (hook) {
+        try { hook(path); } catch (...) {}   // (telling the registry never replaces the failure itself)
+    }
+    throw ModelFileUnreadable(err, path,
+                              std::string(kModelFileUnreadable) + std::string(op) + "(" + path.string() + ")");
+}
 
 std::shared_ptr<SafetensorsFile> ModelSource::read() const {
     std::lock_guard lock(cell_->mu);
@@ -514,7 +532,7 @@ SafetensorsReadSession::SafetensorsReadSession(std::filesystem::path path,
     : path_(std::move(path)), header_(std::move(header)) {
     if (!header_) throw std::invalid_argument("bounded source reader requires verified metadata");
     fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd_ < 0) throw_errno("open(" + path_.string() + ")");
+    if (fd_ < 0) throw_model_file_unreadable(errno, path_, "open");
     const auto version = FileVersion::read_descriptor(fd_);
     if (!version || *version != header_->source_version()) {
         ::close(fd_); fd_ = -1;
@@ -560,7 +578,7 @@ void SafetensorsReadSession::read_into(std::string_view key,
             const auto count = ::pread(fd_, target + done, bytes - done,
                                       static_cast<off_t>(offset + read + done));
             if (count < 0 && errno == EINTR) continue;
-            if (count < 0) throw_errno("pread(" + path_.string() + ")");
+            if (count < 0) throw_model_file_unreadable(errno, path_, "pread");
             if (!count) throw std::runtime_error("short bounded source read: " + path_.string());
             done += static_cast<std::size_t>(count);
         }
@@ -623,7 +641,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
     // out of that buffer -- never a stream that faults back into host RAM behind
     // our back.
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) throw_errno("open(" + path.string() + ")");
+    if (fd < 0) throw_model_file_unreadable(errno, path, "open");
     struct FdCloser {
         int fd;
         ~FdCloser() { if (fd >= 0) ::close(fd); }
@@ -753,7 +771,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
                                                     off + static_cast<off_t>(begin + done));
                         if (got < 0) {
                             if (errno == EINTR) continue;
-                            throw_errno("pread(" + path.string() + ")");
+                            throw_model_file_unreadable(errno, path, "pread");
                         }
                         if (got == 0)
                             throw std::runtime_error("unexpected EOF reading " + path.string());

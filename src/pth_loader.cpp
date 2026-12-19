@@ -1,4 +1,5 @@
 #include "foxburrow/pth_loader.hpp"
+#include "foxburrow/model_file_unreadable.hpp"
 
 #include <ATen/ATen.h>
 #include <caffe2/serialize/inline_container.h>
@@ -30,8 +31,7 @@ public:
                        std::optional<FileVersion> expected)
         : path_(path) {
         fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd_ < 0)
-            throw std::system_error(errno, std::generic_category(), "open(" + path_.string() + ")");
+        if (fd_ < 0) throw_model_file_unreadable(errno, path_, "open");
         try {
             const auto version = FileVersion::read_descriptor(fd_);
             if (!version || !std::in_range<std::size_t>(version->size) ||

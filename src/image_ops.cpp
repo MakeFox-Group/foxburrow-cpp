@@ -1,4 +1,5 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
+#include "foxburrow/failure.hpp"
 #include "foxburrow/image_ops.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 
@@ -31,7 +32,7 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device, const Prep
     const auto tagger = tagger_on(device, mname);
     const auto probs = tagger->forward_prepared(input, device);
     if (!transfer_prepared_scalar<bool>(probs.isfinite().all()))
-        throw std::runtime_error("tagger returned non-finite scores");
+        throw JobFailure(ErrorReason::OutputNonFinite, "tagger returned non-finite scores");
     auto top     = jtp_top_tags(probs, tagger->tags(),
                                 params.threshold, params.top_k);
 
@@ -61,7 +62,7 @@ torch::Tensor run_bgremove(const std::string& name, torch::Device device,
     auto nonfinite = torch::full({1}, INT_MAX, result.options().dtype(torch::kInt32));
     fp8::nan_flag_first(result, 0, nonfinite);
     if (transfer_prepared_scalar<int>(nonfinite) != INT_MAX)
-        throw std::runtime_error("background removal returned non-finite logits");
+        throw JobFailure(ErrorReason::OutputNonFinite, "background removal returned non-finite logits");
     return result;
 }
 

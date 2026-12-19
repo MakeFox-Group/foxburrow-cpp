@@ -14,6 +14,7 @@
 
 #include "foxburrow/arena_oom.hpp"
 #include "foxburrow/failure.hpp"
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/model_file_unreadable.hpp"
 #include "foxburrow/vmm_driver.hpp"
 
@@ -268,6 +269,37 @@ int main() {
         expect((foxburrow::runner_action(row.reason) == foxburrow::RunnerAction::EvictAndRetry) == oom,
                "T4a: " + std::string(row.word) + (oom ? " takes" : " does not take") + " the ladder");
     }
+
+    // ── T2b: the throw helpers (failure_throw.hpp) ──
+    // FB_CHECK_REASON: the reason by type, the text as TORCH_CHECK builds it.
+    try {
+        FB_CHECK_REASON(1 + 1 == 3, ErrorReason::LibraryRefused, "no algorithm for ", 7, " columns");
+        expect(false, "T2b: FB_CHECK_REASON threw nothing");
+    } catch (const foxburrow::JobFailure& failure) {
+        expect(failure.reason() == ErrorReason::LibraryRefused, "T2b: FB_CHECK_REASON carries its reason");
+        expect(std::string(failure.what()) == "no algorithm for 7 columns", "T2b: FB_CHECK_REASON's text");
+    }
+    bool passed = true;
+    FB_CHECK_REASON(passed, ErrorReason::Invariant, "a check that holds throws nothing");
+    expect(passed, "T2b: a holding FB_CHECK_REASON");
+    // throw_cuda_error: the code decides, whatever words surround it; the text is "<what>: <the runtime's words>".
+    classed("T2b: throw_cuda_error(illegal address)", ErrorReason::CudaStickyFault,
+            [] { foxburrow::throw_cuda_error(cudaErrorIllegalAddress, "pinned_staging: copy"); });
+    classed("T2b: throw_cuda_error(out of memory) in words that say invalid", ErrorReason::DeviceOom,
+            [] { foxburrow::throw_cuda_error(cudaErrorMemoryAllocation, "invalid geometry"); });
+    try {
+        foxburrow::throw_cuda_error(cudaErrorIllegalAddress, "fp8 GEMM x");
+    } catch (const c10::AcceleratorError& error) {
+        expect(error.get_error_code() == cudaErrorIllegalAddress, "T2b: throw_cuda_error keeps the code");
+        expect(std::string(error.what_without_backtrace()).rfind(
+                   std::string("fp8 GEMM x: ") + cudaGetErrorString(cudaErrorIllegalAddress), 0) == 0,
+               "T2b: throw_cuda_error's text");
+    }
+    // A JobFailure subclass keeps its reason through with_prefix.
+    classed("T2b: RequestInvalid", ErrorReason::RequestInvalid, [] { throw foxburrow::RequestInvalid("bad"); });
+    const auto prefixed = foxburrow::with_prefix(foxburrow::Failure{ErrorReason::ModelUnknown, "x"}, "decompose: ");
+    expect(prefixed.reason == ErrorReason::ModelUnknown && prefixed.message == "decompose: x",
+           "T2b: with_prefix keeps the reason");
 
     std::printf("failure_check: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

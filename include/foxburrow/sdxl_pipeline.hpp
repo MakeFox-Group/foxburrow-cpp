@@ -39,8 +39,9 @@ class Weights;
 // non-finite. A DISTINCT type, not a bare runtime_error, so the text-encode
 // stage can force a cold reacquire of the encoders and rethrow without also
 // catching OOM (which has its own retry/evict semantics).
-struct NonFiniteConditioning : public std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct NonFiniteConditioning : public JobFailure {
+    explicit NonFiniteConditioning(const std::string& message)
+        : JobFailure(ErrorReason::ConditioningNonFinite, message) {}
 };
 
 // SDXL family pipeline. Owns its SdxlComponentOwner (CLIP-L, CLIP-G, UNet, VAE).

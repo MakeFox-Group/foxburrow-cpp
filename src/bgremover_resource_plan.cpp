@@ -1,3 +1,4 @@
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/bgremover_kind.hpp"
@@ -38,8 +39,9 @@ StageResourcePlan bgremover_resource_plan(const std::shared_ptr<ModelBase>& prep
             }
             MetaAllocationTraceScope weights(512);
             const auto loaded = restore_module_from_host(*metadata, *source, torch::kMeta, c10::kHalf);
-            TORCH_CHECK(loaded.missing.empty() && loaded.shape_mismatches.empty(),
-                        "BiRefNet prepared source does not match its module");
+            FB_CHECK_REASON(loaded.missing.empty() && loaded.shape_mismatches.empty(),
+                            ::foxburrow::ErrorReason::ModelUnusable,
+                            "BiRefNet prepared source does not match its module");
             plan.resident_weights_bytes = weights.live_bytes();
         }
         metadata->eval();

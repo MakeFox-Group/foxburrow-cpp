@@ -167,7 +167,6 @@ public:
     TerminalSnapshot terminal_snapshot() const;
     double           progress_pct() const { return progress_.load(std::memory_order_acquire); }
     void             set_progress(double pct);
-    std::string      error_message() const;
     std::optional<int> pinned_gpu() const { return scheduling_snapshot().pinned_gpu; }
     void             set_pinned_gpu(int gpu_index);
     void             set_service_tier(ServiceTier t) { std::lock_guard lk(mu_); service_tier_ = t; }

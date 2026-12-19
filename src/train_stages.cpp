@@ -2,6 +2,7 @@
 // generation job, and train_state.hpp for the trainable state.
 
 #include "foxburrow/safetensors.hpp"   // master_from_file
+#include "foxburrow/failure.hpp"
 #include "foxburrow/model_file_unreadable.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/plan_access.hpp"
@@ -311,7 +312,7 @@ void load_starting_point(const TrainParams& params, TrainState& state) {
     const auto files = dispatcher->registry().private_lora_files(params.init_lora, Viewer::of(params.ns));
     const auto file = !files.empty() ? files.front() : std::filesystem::path{};
     if (file.empty())
-        throw std::runtime_error("invalid training request: the LoRA to continue from (sha256 "
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid training request: the LoRA to continue from (sha256 "
             + params.init_lora + ") is not among this burrow's private LoRAs");
     train::load_initial_adapter(params, state, file);
     // A run that goes on from where it had got to elsewhere: the LoRA is what
@@ -1206,8 +1207,8 @@ TrainPlanMode plan_mode_of(const std::string& representation) {
 // Called with the exception a segment's steps ended in: an allocation the card
 // refused beyond the committed plan marks that alternative's rung.
 void note_train_plan_overran(const TrainJob& job, int cuda_index, const std::exception& error) {
-    if (std::string_view(error.what()).find("exceeds its committed resource plan") == std::string_view::npos)
-        return;
+    const auto* typed = dynamic_cast<const JobFailure*>(&error);
+    if (!typed || typed->reason() != ErrorReason::PlanOverdraft) return;
     const auto plan = StageResourcePlanScope::current();
     if (!plan) return;
     const auto& params = job.train();
@@ -1436,7 +1437,8 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
         // driver work holds it for a moment at most.)
         for (int attempt = 0; attempt < 500 && !(session = CudaGraphSession::try_create()); ++attempt)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        if (!session) throw std::runtime_error("the card's driver stayed busy: no stream for the captured steps");
+        if (!session) throw JobFailure(ErrorReason::CardUnavailable,
+            "the card's driver stayed busy: no stream for the captured steps");
     }
     // The segment's work on the card: on the lane's stream in the stage's
     // workspace, or with graphs on the session's stream in its pool.
@@ -1827,7 +1829,8 @@ public:
             if (!prepared || !prepared->checkpoint)
                 throw std::logic_error("training preparation preceded base model preparation");
             if (prepared->checkpoint->v_pred)
-                throw std::runtime_error("invalid training request: noise input_perturbation is for models that "
+                throw JobFailure(ErrorReason::RequestInvalid,
+                    "invalid training request: noise input_perturbation is for models that "
                                          "predict the noise; " + params.model + " predicts v");
         }
 
@@ -1849,7 +1852,7 @@ public:
                 return std::make_shared<ModelPool::HostReservation>(
                     held ? pool.top_up(std::move(*held), bytes) : pool.reserve_host(bytes));
             } catch (const HostCapacityUnavailable& blocked) {
-                throw std::runtime_error(std::string("host pool could not seat this stage now: training "
+                throw JobFailure(ErrorReason::HostFull, std::string("host pool could not seat this stage now: training "
                     "working set of ") + std::to_string(bytes >> 20) + " MiB (" + blocked.what() + ")");
             }
         };
@@ -1923,14 +1926,15 @@ public:
                         decoded = to_rgb_hwc(std::move(raw));
                     }
                     catch (const std::exception& e) {
-                        throw std::runtime_error("invalid training dataset: image " + std::to_string(first.source)
+                        throw JobFailure(ErrorReason::RequestInvalid,
+                            "invalid training dataset: image " + std::to_string(first.source)
                             + " cannot be decoded (" + e.what() + ")");
                     }
                     for (std::size_t index = files[at].first; index < files[at].second; ++index) {
                         const auto& image = dataset.images[index];
                         const auto& bucket = dataset.buckets[static_cast<std::size_t>(image.bucket)];
                         if (decoded.size(0) != image.height || decoded.size(1) != image.width)
-                            throw std::runtime_error("invalid training dataset: image "
+                            throw JobFailure(ErrorReason::RequestInvalid, "invalid training dataset: image "
                                 + std::to_string(image.source) + " does not have its manifest dimensions");
                         auto resized = (decoded.size(0) == image.resized_height
                                 && decoded.size(1) == image.resized_width)
@@ -1995,10 +1999,12 @@ public:
             // an unmasked weight close to 1 no longer tell a covered position
             // from an uncovered one.
             if (!alpha_pictures)
-                throw std::runtime_error("invalid training request: mask source alpha, and none of the "
+                throw JobFailure(ErrorReason::RequestInvalid,
+                    "invalid training request: mask source alpha, and none of the "
                     + std::to_string(trained_pictures.load()) + " pictures has an alpha channel");
             if (!alpha_covers)
-                throw std::runtime_error("invalid training request: mask source alpha, and the alpha of every "
+                throw JobFailure(ErrorReason::RequestInvalid,
+                    "invalid training request: mask source alpha, and the alpha of every "
                                          "picture that has one is zero everywhere: nothing would be learned");
         }
 

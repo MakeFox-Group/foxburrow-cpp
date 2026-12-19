@@ -369,7 +369,7 @@ struct Flux2Pipeline::Impl {
     // ---- Flux2 VAE (fully resident, ~336 MB at fp32) ----
     Flux2VAE& load_vae() {
         if (vae_loaded) return vae;
-        if (!bundle.vae) throw std::runtime_error("Flux2: no VAE");
+        if (!bundle.vae) throw std::logic_error("Flux2: no VAE");
         spdlog::info("[{}] loading Flux2 VAE", device.str());
 
         // Content-addressed and shared: a byte-identical VAE across checkpoints is ONE copy. It loads fp32, and

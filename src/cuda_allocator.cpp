@@ -1,5 +1,7 @@
 // cuda_allocator.cpp — the libtorch binding. Policy lives in cuda_arena.cpp.
 
+#include "foxburrow/arena_oom.hpp"
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/card_lock.hpp"
@@ -469,8 +471,9 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     // a card that is going offline (round-8 audit, R-3). Same text as the
     // entry guard, so the runner's dead-card class matches in one place.
     if (a->abandoned())
-        TORCH_CHECK(false, "fb: device ", dev, " memory is poisoned (dying "
-                    "context) — job must reroute, device is going offline");
+        FB_CHECK_REASON(false, ::foxburrow::ErrorReason::CardContextDead,
+                        "fb: device ", dev, " memory is poisoned (dying "
+                        "context) — job must reroute, device is going offline");
     // ONE sample governs both the text above and the census count: the
     // callers used to increment before calling, so a dead-card refusal
     // ticked arena_oom ("any nonzero is a bug report") for a card that was
@@ -482,7 +485,8 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
                       "budget={} MiB committed={} MiB (idle {} MiB) external={} MiB", dev, current_lane(),
                       lifetime_name(lt), n >> 20, VmmSpace::last_refusal_cause(),
                       st.budget >> 20, st.committed >> 20, st.committed_idle >> 20, st.external >> 20);
-        TORCH_CHECK(false, "stage allocation exceeds its committed resource plan on device ",
+        FB_CHECK_REASON(false, ::foxburrow::ErrorReason::PlanOverdraft,
+                        "stage allocation exceeds its committed resource plan on device ",
                     dev, " (requested ", n, " bytes) and the card cannot fund the overdraft "
                     "after reclaim; execution must be replanned");
     }
@@ -612,13 +616,14 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     using R = VmmSpace::Reason;
     const bool capacity = reason == R::budget || reason == R::driver_shortfall ||
                           reason == R::va_exhausted;
-    TORCH_CHECK_WITH(OutOfMemoryError, false,
+    // (the arena's refusal as its own type: still a c10::OutOfMemoryError, and the rung that refused rides with it)
+    throw ::foxburrow::ArenaOutOfMemory(reason, {__func__, __FILE__, static_cast<std::uint32_t>(__LINE__)}, c10::str(
         "CUDA out of memory. Tried to allocate ", n >> 20,
         " MiB on device ", dev, " (fb arena: budget ", st.budget >> 20,
         " MiB, live ", st.va_live >> 20, " MiB, ", admissible_now >> 20,
         " MiB admissible, driver free ", fr >> 20, " MiB, reason ",
         VmmSpace::reason_name(reason), ") [fb-class=",
-        capacity ? "capacity" : "byte-gate", "]");
+        capacity ? "capacity" : "byte-gate", "]"));
 }
 }  // namespace
 
@@ -665,7 +670,7 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
             if (out.fail == VmmSpace::Fail::poisoned) {
                 // Non-OOM device failure: drives the offline/abandon path,
                 // never the retry ladder (2.5.e).
-                TORCH_CHECK(false, "fb: device ", dev,
+                FB_CHECK_REASON(false, ::foxburrow::ErrorReason::CardContextDead, "fb: device ", dev,
                             " memory is poisoned (dying context) — job must "
                             "reroute, device is going offline");
             }
@@ -789,7 +794,7 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                     // block against a dead context, and cls_dead could not
                     // match it (round-7 audit).
                     if (out.fail == VmmSpace::Fail::poisoned)
-                        TORCH_CHECK(false, "fb: device ", dev,
+                        FB_CHECK_REASON(false, ::foxburrow::ErrorReason::CardContextDead, "fb: device ", dev,
                                     " memory is poisoned (dying context) — job "
                                     "must reroute, device is going offline");
                 }
@@ -814,7 +819,7 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                         out = a->allocate(n, lt, current_lane(), pool, stream);
                         if (out.error) std::rethrow_exception(out.error);
                         if (out.fail == VmmSpace::Fail::poisoned)   // same as above
-                            TORCH_CHECK(false, "fb: device ", dev,
+                            FB_CHECK_REASON(false, ::foxburrow::ErrorReason::CardContextDead, "fb: device ", dev,
                                         " memory is poisoned (dying context) — job "
                                         "must reroute, device is going offline");
                         return out.fail == VmmSpace::Fail::ok;

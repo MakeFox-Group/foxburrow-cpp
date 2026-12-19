@@ -10454,6 +10454,97 @@ built, because it rewrites the same functions.
   `CancelledSignal`/`NonFiniteConditioning`/`TrainPicturesMissing` on `JobFailure`. The script (`grep` of every
   `throw` in execution code whose text matches one of `classify_error`'s generic words) produces the list for
   the RequestInvalid / ModelUnusable / logic_error decision, each read and converted.
+  - **E3 WRITTEN 12-19.**
+    - **`include/foxburrow/failure_throw.hpp`** holds the two throw helpers:
+      - `FB_CHECK_REASON(cond, reason, ...)` is TORCH_CHECK with a reason. Its text is built as TORCH_CHECK's
+        (`c10::str`), so nothing the user or the logs see changes.
+      - `throw_cuda_error(code, what)` throws `c10::AcceleratorError(code, "<what>: <cudaGetErrorString>")`,
+        the text these throws always had.
+      - The latter replaces `video_encoder.cpp`'s private helper, so there is one helper, not two.
+    - **Every throw that embedded a CUDA error string now carries its code** (once classification is by type,
+      a sticky fault in a plain `runtime_error` would lose its card-offline effect). The sites:
+      - `native_kernel_residency.cpp` `checked`, `card_lock.cpp`, `weights.cpp` (copy stream);
+      - `sdxl_fp8_gemm.cu` ×3, `h3_vdn_kernels.cu`;
+      - `pinned_staging.cpp`, `cuda_graph_session.cpp`;
+      - `video_encoder.cpp` (rgb_moments, rgb_to_nv12, the three NVENC boot sites);
+      - `llm_service.cpp` `cudaMemGetInfo`, which threw without the code.
+      - The three boot NVENC messages gain the runtime's words for the code.
+    - **`pinned_staging`'s own fault test is by code.** `card_effect(cuda_error_reason(e)) ==
+      OfflineSticky` replaces `is_sticky_gpu_fault(text)`.
+    - **Four exception types are now `JobFailure`s with fixed reasons:**
+      - `HostCapacityUnavailable` → HostFull;
+      - `CancelledSignal` → Cancelled;
+      - `NonFiniteConditioning` → ConditioningNonFinite;
+      - `TrainPicturesMissing` → TrainPicturesMissing.
+      - Their catches by type are unchanged.
+    - **The script** (`$S/e3/throws.py`: every `throw` in `src/`, its literal text run through
+      `classify_error`'s rules) found 313 throws classed by their words.
+      - Config, device discovery, `main.cpp` boot, the registry sweep, the plan store and the LLM API
+        (`gemma4_*`, `llm_http`, which answer HTTP themselves) never reach a job's terminal. They are unchanged.
+      - Every other site was read and converted:
+        - `RequestInvalid` ×61, where the condition reads a request field: training parse and stages, MOSS
+          variant and scheduler limits, samplers, `stage_decomposers` sizes, guidance scale, LoRA strength,
+          the image an embed request sent (`job.cpp`);
+        - `ModelUnusable` ×27, where a file's tensors or header are read: safetensors entries and missing
+          keys, state-dict mapping, text-embedder `config.json`, the LTX tokenizer source, the H3 upscaler's and
+          Veda predictor's file helpers (`file_error`/`bundle_error` now make `JobFailure`s), SDXL with no
+          embedded VAE or no tensor storage, prompt-embedding files;
+        - `std::logic_error` ×29 for engine invariants that were `runtime_error`s: tokenizers not loaded, no
+          pipeline for a family, video-encoder device/shape checks, the SDXL owner's unbound checkpoint, and
+          others.
+      - A rescan finds no job-path `runtime_error` whose words would have classed it.
+    - **The "reason attached" table, done.** The corrections, each found by reading the site:
+      - **`host_block_source`: no `cancel(ErrorReason why)`.**
+        - `HostBlockSource::cancel()` had one caller, `PagedSource`'s destructor (its owner tearing it down),
+          so there is no "why" to carry.
+        - The virtual is removed, and so is `ResidentSource`'s never-set flag (remove unused functions).
+        - The destructor withdraws the source itself.
+        - The throws ("cancelled", "attempt retired", ×8) become `Displaced`. They are a torn-down attempt,
+          not the user's cancel: retryable, where the word "cancelled" made them `cancelled`.
+      - **Prompt-embedding files are not `OutputNonFinite`.** They read a file, so by this design's own rule
+        they are `ModelUnusable`. A read that failed is `ModelFileUnreadable`, and a file whose content
+        changed is `ModelUnknown` (Q2). `load_prompt_embedding` keeps the inner reason through `with_prefix`.
+      - **Bundle parts not ready → `ModelUnknown`** (Q2: unready is unknown). This covers parts still
+        hashing, parts whose read failed, and parts never here, with the texts kept. `BundleParts::retry` had
+        no reader left and is removed. Wire: retryable → model_not_found for the first two.
+      - **LoRA family refusals** at the run (`dispatcher.cpp` ×2) → `LoraFamilyMismatch`.
+      - **A host preparation peak over the pool's whole capacity** → new `HostPeakTooLarge : JobFailure`
+        (TooLargeHere: no retirement makes it fit here, a burrow with more RAM may run it).
+        - The dispatcher's catch, which tries the next smaller representation, catches that type. It used to
+          catch `std::length_error`.
+        - Wire: param_invalid → oom_hard.
+      - **Training's graph stream** ("the card's driver stayed busy") → `CardUnavailable`. Wire: gpu_fault
+        (the word "driver") → capacity.
+      - **Training's host-pool refusal** → `HostFull`.
+      - **`train_stages`' overrun test** reads the reason (`PlanOverdraft`), not the allocator's words.
+      - **The SDXL owner's "weights displaced during load"** ×7 → `Displaced`.
+      - **Non-finite outputs** → `OutputNonFinite`: tagger, bgremove, LTX stage, ESRGAN.
+      - **The streaming ring** → `StreamRingUnfunded`.
+      - **The embed path decides by reason.**
+        - `await_local_embed` reads `terminal_snapshot().reason`.
+        - RequestInvalid is the client's image (`std::invalid_argument` to the LLM API, as before). Anything
+          else keeps its reason.
+        - Cancelled throws `CancelledSignal`.
+      - **Dead code removed:**
+        - `Job::error_message` and `Stage::error_message` had no callers.
+        - `Stage::set_error` and `Stage::error_` were write-only.
+        - So the stage's error string, its mutex, and the comments about lock order around them are gone.
+    - **E2 audit findings, each resolved:**
+      - **MEDIUM dispatcher "accept: … is now file":** fixed. It is `AcceptRefused`.
+      - **MEDIUM untyped throws:** fixed by the conversion above.
+      - **LOW default "no GPU passed gates" read capacity:** its reason is now `Invariant` (retryable, as its
+        text read) until a lane says why.
+      - **LOW combined refusal names the last lane's reason:** kept. Both reasons are capacity, so the wire
+        class is right, and the word is the last lane's, as the text is.
+      - **LOW outbox wrote `error: ""`:** fixed. The text is written only when there is one (`put_failure_class`
+        writes class and reason).
+      - **LOW `GET /result` failure and `job_to_json` had no class:** fixed. Both carry `error_class` and
+        `error_reason`.
+      - **LOW spurious "unclassified" WARNs:** fixed. `CancelledSignal` is typed, so cancels no longer warn.
+      - **NIT double copy in the plan worker:** fixed. One `failure_of`, its message moved.
+    - **failure_check T2b** (new): `FB_CHECK_REASON`'s reason and text, a holding check, and
+      `throw_cuda_error`'s code and text. A sticky code in words that say "invalid" is sticky, and an OOM code
+      is DeviceOom. Also `RequestInvalid` by type and `with_prefix` keeping the reason.
 - E4. The runner, `Gpu::record_execution_failure`, the offline gate, `withdrawn_failure`, `run_prep_on_cpu`;
   delete `classify_error`, `is_sticky_gpu_fault`, `cuda_failure_text`, `dead_card_text`, `is_oom`,
   `is_byte_gate`, `GpuRecovery::execution_error`, the `[fb-class=]` tag, the texts' "rewritten to be matched"

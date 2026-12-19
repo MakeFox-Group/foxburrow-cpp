@@ -546,7 +546,7 @@ ModelPool::HostReservation ModelPool::top_up(HostReservation credit, std::size_t
     if (host_transaction) throw std::logic_error("host fund topped up inside a transaction");
     // The TOTAL is the request; admit_pending_locked_ only sees the delta.
     if (total_bytes > ledger_->limit_bytes)
-        throw std::length_error("host preparation peak exceeds total configured capacity: pool=" + id_ +
+        throw HostPeakTooLarge("host preparation peak exceeds total configured capacity: pool=" + id_ +
             " requested=" + std::to_string(total_bytes) + " limit=" + std::to_string(ledger_->limit_bytes) +
             "; a smaller preparation representation is required");
     // The promise now answers to the domain (its funding transaction is over),
@@ -576,7 +576,7 @@ ModelPool::HostReservation ModelPool::top_up(HostReservation credit, std::size_t
 void ModelPool::admit_pending_locked_(std::size_t bytes, std::unique_lock<std::mutex>& lock,
                                       const ContentKey* incoming) {
     if (bytes > ledger_->limit_bytes)
-        throw std::length_error("host preparation peak exceeds total configured capacity: pool=" + id_ +
+        throw HostPeakTooLarge("host preparation peak exceeds total configured capacity: pool=" + id_ +
             " requested=" + std::to_string(bytes) + " limit=" + std::to_string(ledger_->limit_bytes) +
             "; a smaller preparation representation is required");
     auto ticket = host_preparation_scope ? host_preparation_scope->ticket_ : nullptr;

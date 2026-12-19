@@ -1,3 +1,4 @@
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/aggregate_fields.hpp"
 #include "foxburrow/plan_access.hpp"
@@ -547,7 +548,8 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     auto* arena = fb::FbCudaAllocator::instance().arena(card.cuda_index());
     TORCH_CHECK(arena, "stage resource planning requires a managed physical device");
     auto device_claim = arena->device_claim();
-    TORCH_CHECK(device_claim, "stage resource planning device is unavailable");
+    FB_CHECK_REASON(device_claim, ::foxburrow::ErrorReason::CardUnavailable,
+                    "stage resource planning device is unavailable");
     // A fresh planning thread has no current context (attach_cuda_thread).
     // Preserve the normal guard's restoration when a context already exists.
     TORCH_CHECK(attach_cuda_thread(card.cuda_index()), "could not query stage planning CUDA context");

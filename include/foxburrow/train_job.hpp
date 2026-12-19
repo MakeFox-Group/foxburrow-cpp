@@ -7,6 +7,7 @@
 // its own stage graph (dataset preparation, latent and text caches, optimizer
 // segments, export) and the host-side state those stages hand to each other.
 
+#include "foxburrow/failure.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/train_adapter.hpp"
@@ -380,8 +381,9 @@ void store_train_picture(const std::string& sha256, const std::uint8_t* data, st
 // The dataset of a claim that lists its pictures. Every picture must be held
 // (TrainPicturesMissing, saying how many are not, otherwise); each is marked
 // as used now, which is what the retention sweep goes by.
-struct TrainPicturesMissing : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct TrainPicturesMissing : JobFailure {
+    explicit TrainPicturesMissing(const std::string& message)
+        : JobFailure(ErrorReason::TrainPicturesMissing, message) {}
 };
 TrainDataset train_dataset_from_pictures(const nlohmann::json& images, const TrainParams& params);
 std::filesystem::path train_data_root();

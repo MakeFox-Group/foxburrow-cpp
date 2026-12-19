@@ -1,3 +1,4 @@
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/h2d_transfer_scope.hpp"
 #include "foxburrow/io_meter.hpp"
@@ -54,7 +55,7 @@ CopyUsage measured_copy(void* destination, const void* source, std::size_t bytes
 // remove the card from local placement; unrelated cards remain available.
 void note_staging_cuda_error(int device_index, const char* what, cudaError_t e) {
     const char* msg = cudaGetErrorString(e);
-    if (!is_sticky_gpu_fault(msg ? msg : "")) {
+    if (card_effect(cuda_error_reason(e)) != CardEffect::OfflineSticky) {
         spdlog::error("PinnedStagingRing[dev {}]: {}: {}", device_index, what, msg);
         return;
     }
@@ -93,8 +94,7 @@ void note_staging_cuda_error(int device_index, const char* what, cudaError_t e) 
 [[noreturn]] void throw_staging_cuda_error(int device_index, const char* what,
                                           cudaError_t error) {
     note_staging_cuda_error(device_index, what, error);
-    throw std::runtime_error(std::string("pinned_staging: ") + what + ": " +
-                             cudaGetErrorString(error));
+    throw_cuda_error(error, std::string("pinned_staging: ") + what);
 }
 
 }  // namespace

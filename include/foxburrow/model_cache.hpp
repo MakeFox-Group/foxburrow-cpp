@@ -5,6 +5,7 @@
 // their checked sum is the domain's hard capacity. Cache retention always
 // yields to accepted work, including the strongest (forever) preference.
 
+#include "foxburrow/failure.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/model_base.hpp"
@@ -75,9 +76,17 @@ struct HostCapacitySnapshot {
     std::size_t retention_target_bytes = 0;
 };
 
+// A preparation whose peak is more than the pool's whole configured capacity: no retirement makes it fit
+// here, so it is too large for this burrow (another with more host memory may run it). The dispatcher tries
+// the next, smaller representation on it.
+class HostPeakTooLarge final : public JobFailure {
+public:
+    explicit HostPeakTooLarge(const std::string& message) : JobFailure(ErrorReason::TooLargeHere, message) {}
+};
+
 // A preparation may become runnable when physical owners retire. This is a
 // scheduler result, not permission to allocate beyond the declared RAM budget.
-class HostCapacityUnavailable : public std::runtime_error {
+class HostCapacityUnavailable : public JobFailure {
 public:
     HostCapacityUnavailable(ModelPool& owner, const std::string& pool, std::size_t requested,
                             std::size_t retained, std::size_t limit,
@@ -85,7 +94,7 @@ public:
                             std::shared_ptr<HostAdmissionTicket> queued = {},
                             std::function<bool()> publication_ready = {},
                             std::function<bool()> transaction_ready = {})
-        : std::runtime_error("host capacity unresolved in pool '" + pool +
+        : JobFailure(ErrorReason::HostFull, "host capacity unresolved in pool '" + pool +
               "': requested=" + std::to_string(requested) +
               " retained=" + std::to_string(retained) +
               " limit=" + std::to_string(limit)),

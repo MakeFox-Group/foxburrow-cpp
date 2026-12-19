@@ -1,3 +1,4 @@
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -64,7 +65,7 @@ at::Tensor ltx_pixel_norm_silu(const at::Tensor& input, int front, int back) {
     auto* arena = fb::FbCudaAllocator::instance().arena(input.get_device());
     TORCH_CHECK(arena, "LTX PixelNorm has no physical device arena");
     auto claim = arena->device_claim();
-    TORCH_CHECK(claim, "LTX PixelNorm device is unavailable");
+    FB_CHECK_REASON(claim, ::foxburrow::ErrorReason::CardUnavailable, "LTX PixelNorm device is unavailable");
     auto output = at::empty(output_shape, input.options());
     const auto sizes = fb::launch_sizes(input);
     const auto pixels = sizes[2] * sizes[3] * sizes[4];

@@ -1,5 +1,6 @@
 // THE LOADER's non-template half (plan 9.1): a kind's row strings and family, and the door's lookups.
 
+#include "foxburrow/failure.hpp"
 #include "foxburrow/model_loader.hpp"
 
 #include "foxburrow/stage_resource_plan.hpp"   // StageResourcePlanScope: the plan's prepared masters
@@ -124,7 +125,7 @@ std::optional<ModelEntry> ready_unit_or_default(ModelKind kind, const std::strin
 ModelEntry ready_unit_named(ModelKind kind, const std::string& name, std::string_view what) {
     auto unit = ready_unit_or_default(kind, name);
     if (!unit)
-        throw std::runtime_error(name.empty() ? "no " + std::string(what) + " is installed"
+        throw JobFailure(ErrorReason::ModelUnknown, name.empty() ? "no " + std::string(what) + " is installed"
                                               : std::string(what) + " not found: '" + name + "'");
     return std::move(*unit);
 }

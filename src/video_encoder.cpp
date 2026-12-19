@@ -24,6 +24,7 @@
 //     gate openings behind a process-wide counting semaphore and log the case
 //     distinctly if it ever does slip through.
 
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/fp8_quant.hpp"
@@ -309,7 +310,7 @@ const char* nv_status_name(NVENCSTATUS st) {
 
 // `video`, when given, is the user's video the call was made for ("1536x1280 at 24 fps"). NVENC's
 // refusal of its settings (NV_ENC_ERR_INVALID_PARAM: a frame size below its minimum, measured on prod
-// 2026-12-16) is said as such: classify_error reads "the video encoder refused" as an invalid request,
+// 2026-12-16) is said as such: VideoEncoderRefused, an invalid request,
 // never retried (the same video is refused the same way on every attempt). Every other status keeps its
 // plain form and is retried as before, UNSUPPORTED_PARAM and UNIMPLEMENTED included: those say what one
 // card's NVENC generation lacks, and another card may have it.
@@ -318,9 +319,10 @@ void nv_check(void* encoder, NVENCSTATUS st, const char* what, const std::string
     const bool refused = st == NV_ENC_ERR_INVALID_PARAM;
     const std::string detail = std::string(what) + ": " + nv_status_name(st) + ", " + nv_err(encoder, st);
     if (refused && !video.empty())
-        throw std::runtime_error("video_encoder: the video encoder refused a video of " + video + " (" + detail + ")");
-    throw std::runtime_error(std::string("video_encoder: ") + what + " failed: " + nv_status_name(st) + ", "
-                             + nv_err(encoder, st));
+        throw JobFailure(ErrorReason::VideoEncoderRefused,
+                         "video_encoder: the video encoder refused a video of " + video + " (" + detail + ")");
+    throw LibraryFailure(Library::Nvenc, st, std::string("video_encoder: ") + what + " failed: " + nv_status_name(st)
+                                                 + ", " + nv_err(encoder, st));
 }
 
 // ---------------------------------------------------------------------------
@@ -930,11 +932,11 @@ int dtype_code(const torch::Tensor& t) {
 void inspect_frames(const torch::Tensor& frames, int& layout, int64_t& height, int64_t& width) {
     if (!frames.defined()) throw std::runtime_error("video_encoder: frames tensor is undefined");
     if (!frames.is_cuda()) {
-        throw std::runtime_error("video_encoder: frames must live on a CUDA device (the whole point of this "
+        throw std::logic_error("video_encoder: frames must live on a CUDA device (the whole point of this "
                                  "encoder is that pixels never cross PCIe)");
     }
     if (frames.dim() != 4) {
-        throw std::runtime_error("video_encoder: frames must be 4-D [T,H,W,3] or [T,3,H,W], got " +
+        throw std::logic_error("video_encoder: frames must be 4-D [T,H,W,3] or [T,3,H,W], got " +
                                  std::to_string(frames.dim()) + "-D");
     }
     if (frames.size(3) == 3) {
@@ -1351,7 +1353,7 @@ void VideoEncoderSession::Impl::prime() {
         const auto bytes = surface_layout(max_width, max_height).bytes;
         const auto status = cudaMemsetAsync(reinterpret_cast<void*>(static_cast<std::uintptr_t>(frame->surface.ptr())),
             128, bytes, stream.stream());
-        TORCH_CHECK(status == cudaSuccess, "NVENC boot input initialization failed");
+        if (status != cudaSuccess) throw_cuda_error(status, "NVENC boot input initialization failed");
     }
     // Warm the actual conversion and validation kernels before the final
     // context-footprint measurement. Their source buffers are declared boot
@@ -1362,7 +1364,7 @@ void VideoEncoderSession::Impl::prime() {
         const auto status = rgb_to_nv12_launch(sample.const_data_ptr(), kRgbU8, kLayoutNCHW,
             2, 2, max_height, reinterpret_cast<void*>(static_cast<std::uintptr_t>(owned->frames.front()->surface.ptr())),
             owned->frames.front()->surface.pitch(), stream.stream());
-        TORCH_CHECK(status == cudaSuccess, "NVENC boot conversion initialization failed");
+        if (status != cudaSuccess) throw_cuda_error(status, "NVENC boot conversion initialization failed");
         sample = torch::Tensor{};
         for (const auto dtype : {torch::kFloat32, torch::kFloat16, torch::kBFloat16}) {
             auto pixels = torch::zeros({1, 3, 2, 2}, torch::TensorOptions().device(torch::Device(torch::kCUDA, device_index)).dtype(dtype));
@@ -1372,7 +1374,8 @@ void VideoEncoderSession::Impl::prime() {
             const auto converted = rgb_to_nv12_launch(pixels.const_data_ptr(), representation, kLayoutNCHW,
                 2, 2, max_height, reinterpret_cast<void*>(static_cast<std::uintptr_t>(owned->frames.front()->surface.ptr())),
                 owned->frames.front()->surface.pitch(), stream.stream());
-            TORCH_CHECK(converted == cudaSuccess, "NVENC boot floating conversion initialization failed");
+            if (converted != cudaSuccess)
+                throw_cuda_error(converted, "NVENC boot floating conversion initialization failed");
         }
     }
     for (int frame = 0; frame < kNumBitstreamBuffers * 2; ++frame)
@@ -2062,9 +2065,7 @@ void VideoEncoderSession::Impl::encode_one(const void* frame_ptr, int dtype, int
     const int cuda_err = frame_ptr ? rgb_to_nv12_launch(frame_ptr, dtype, layout, w, h, max_height,
         reinterpret_cast<void*>(static_cast<std::uintptr_t>(frame.surface.ptr())),
         frame.surface.pitch(), reinterpret_cast<cudaStream_t>(cu_stream)) : 0;
-    if (cuda_err != 0)
-        throw std::runtime_error("video_encoder: rgb_to_nv12 launch failed: " +
-            std::string(cudaGetErrorString(static_cast<cudaError_t>(cuda_err))));
+    if (cuda_err != 0) throw_cuda_error(cuda_err, "video_encoder: rgb_to_nv12 launch failed");
     frame.mapping = std::make_unique<MappedResource>();
     frame.mapping->initialize(enc, frame.registration.get());
 
@@ -2110,7 +2111,7 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
                                  "x" + std::to_string(h));
     }
     if (frames.device().index() != device_index) {
-        throw std::runtime_error("video_encoder: submitted frames live on cuda:" +
+        throw std::logic_error("video_encoder: submitted frames live on cuda:" +
                                  std::to_string(static_cast<int>(frames.device().index())) +
                                  " but the session encodes on cuda:" + std::to_string(device_index) +
                                  " (moving them would put pixels on the PCIe bus, which this encoder exists "
@@ -2142,8 +2143,8 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
     if (src.scalar_type() != torch::kUInt8) {
         auto first_bad = torch::full({1}, INT_MAX, src.options().dtype(torch::kInt32));
         fp8::nan_flag_first(src, 0, first_bad);
-        TORCH_CHECK(transfer_prepared_scalar<int>(first_bad) == INT_MAX,
-                    "video encoder input contains non-finite pixels");
+        FB_CHECK_REASON(transfer_prepared_scalar<int>(first_bad) == INT_MAX, ErrorReason::OutputNonFinite,
+                        "video encoder input contains non-finite pixels");
     }
     // The clip's moments, for finish()'s refusal of a clip of one flat colour (owner incident 2026-08-11: an
     // all-green clip was delivered). One kernel over the chunk where it lies, on the caller's current stream
@@ -2161,9 +2162,7 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
         const auto samples = src.numel();
         const int launched = rgb_moments_launch(src.const_data_ptr(), dtype, static_cast<std::size_t>(samples),
                                                 clip_moments.data_ptr<double>(), current.stream());
-        if (launched != 0)
-            throw std::runtime_error("video_encoder: rgb_moments launch failed: " +
-                std::string(cudaGetErrorString(static_cast<cudaError_t>(launched))));
+        if (launched != 0) throw_cuda_error(launched, "video_encoder: rgb_moments launch failed");
         clip_moments_stream = current;
         clip_samples += samples;
     }
@@ -2364,7 +2363,7 @@ VideoEncoderSession::VideoEncoderSession(const VideoEncodeParams& p, int device_
                                  (api.why.empty() ? std::string("unknown reason") : api.why));
     }
     if (device_index < 0 || device_index >= static_cast<int>(c10::cuda::device_count())) {
-        throw std::runtime_error("video_encoder: invalid CUDA device index " + std::to_string(device_index));
+        throw std::logic_error("video_encoder: invalid CUDA device index " + std::to_string(device_index));
     }
     if (p.width <= 0 || p.height <= 0) {
         throw std::runtime_error("video_encoder: a streaming session needs params.width/height up front "
@@ -2379,7 +2378,7 @@ VideoEncoderSession::VideoEncoderSession(const VideoEncodeParams& p, int device_
         throw std::runtime_error("video_encoder: fps_num and fps_den must both be positive");
     }
     if (p.cq < 0 || p.cq > 51) {
-        throw std::runtime_error("video_encoder: cq must be in [0,51], got " + std::to_string(p.cq));
+        throw std::logic_error("video_encoder: cq must be in [0,51], got " + std::to_string(p.cq));
     }
 
     auto* arena = fb::FbCudaAllocator::instance().arena(device_index);

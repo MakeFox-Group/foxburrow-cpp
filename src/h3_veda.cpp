@@ -1,6 +1,7 @@
 // h3_veda.cpp — Veda learned sparse attention for the MiniMax-H3 DiT.
 // See h3_veda.hpp for the rules; every function here names the reference
 // routine it mirrors (veda-sparse/Veda-on-ComfyUI, veda_comfy/core/*.py).
+#include "foxburrow/failure.hpp"
 #include "foxburrow/h3_veda.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
 #include "foxburrow/plan_access.hpp"
@@ -29,8 +30,8 @@ namespace {
 
 constexpr const char* kVedaFormat = "miowtion-veda-predictor-v1";
 
-std::runtime_error bundle_error(const std::filesystem::path& path, const std::string& what) {
-    return std::runtime_error("veda predictor " + path.filename().string() + ": " + what);
+JobFailure bundle_error(const std::filesystem::path& path, const std::string& what) {
+    return JobFailure(ErrorReason::ModelUnusable, "veda predictor " + path.filename().string() + ": " + what);
 }
 
 // E4M3 (1 sign, 4 exponent, 3 mantissa bits, bias 7, no infinities) -> fp32.

@@ -1,3 +1,4 @@
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/tensor_transfer.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -62,8 +63,9 @@ torch::Tensor copy_stage_tensor(const torch::Tensor& input, torch::Device destin
                 std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
             const auto bytes = aligned_device_tensor_bytes(input.nbytes());
             fb::VmmSpace::ExecutionBudget budget{{0, bytes, 0}};
-            TORCH_CHECK(source_arena->claim_execution_settled(normalization_owner, budget, {}),
-                        "source card cannot fund strided cross-card transfer normalization");
+            FB_CHECK_REASON(source_arena->claim_execution_settled(normalization_owner, budget, {}),
+                            ::foxburrow::ErrorReason::CardFull,
+                            "source card cannot fund strided cross-card transfer normalization");
             fb::ExecutionScope execution(normalization_owner);
             fb::LifetimeScope lifetime(fb::Lifetime::Workspace);
             source = input.contiguous();

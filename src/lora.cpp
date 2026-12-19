@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/ascii_case.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/meta_pool_state.hpp"
@@ -1839,7 +1840,8 @@ static void sanitize_baked_component(const Weights& baked, const Weights& clean,
             if (++dormant <= 3) spdlog::warn("[bake] '{}' tensor '{}' already contains non-finite clean weights", baked.label(), key);
             continue;
         }
-        if (nan) throw std::invalid_argument("lora bake produced non-finite weights: '" + baked.label() +
+        if (nan) throw JobFailure(ErrorReason::BakeNonFinite,
+            "lora bake produced non-finite weights: '" + baked.label() +
             "' tensor '" + key + "' -- merge introduced NaN (sig=" + sig + ")");
         const double limit = dtype == torch::kHalf ? 65504.0 : dtype == torch::kBFloat16 ? 3.3895313892515355e38 :
             dtype == torch::kDouble ? std::numeric_limits<double>::max() : std::numeric_limits<float>::max();
@@ -2226,7 +2228,7 @@ static torch::Tensor gpu_bake_row_resolve(const GpuBakeRowResult& row, const boo
         return row.output;
     }
     if (flag[2])
-        throw std::invalid_argument("lora bake produced non-finite weights: tensor '" + key +
+        throw JobFailure(ErrorReason::BakeNonFinite, "lora bake produced non-finite weights: tensor '" + key +
                                     "' -- merge introduced NaN");
     const double limit = dtype == torch::kHalf ? 65504.0
         : dtype == torch::kBFloat16 ? 3.3895313892515355e38
@@ -2902,7 +2904,7 @@ std::vector<nn::LinearImpl::LoraRec> reconstruct_host_factors(
     std::vector<nn::LinearImpl::LoraRec> records;
     for (const auto& [master, scale] : stack) {
         if (!master || scale == 0.0f) continue;
-        if (!std::isfinite(scale)) throw std::invalid_argument("LoRA strength must be finite");
+        if (!std::isfinite(scale)) throw JobFailure(ErrorReason::RequestInvalid, "LoRA strength must be finite");
         const WeightSource source(*master);
         for (const auto& stem : target.source_stems) {
             nn::LinearImpl::LoraRec record;
@@ -2998,7 +3000,7 @@ ContentKey lora_factor_key(ComponentPayloadHash clean_identity,
     }
     for (const auto& [master, scale] : stack) {
         if (!master) throw std::invalid_argument("LoRA stack contains no source master");
-        if (!std::isfinite(scale)) throw std::invalid_argument("LoRA strength must be finite");
+        if (!std::isfinite(scale)) throw JobFailure(ErrorReason::RequestInvalid, "LoRA strength must be finite");
         identity += ":" + master->content_payload().digest.hex() + ":" +
                     std::to_string(std::bit_cast<uint32_t>(scale));
     }

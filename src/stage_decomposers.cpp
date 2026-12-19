@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/vae_kind.hpp"
 #include "foxburrow/h3_resource_plan.hpp"
@@ -69,11 +70,13 @@ namespace {
 void require_encodable(int out_width, int out_height) {
     const auto& tuning = runtime_tuning();
     if (out_width < tuning.nvenc_min_width || out_height < tuning.nvenc_min_height)
-        throw std::invalid_argument("video size " + std::to_string(out_width) + "x" + std::to_string(out_height)
+        throw JobFailure(ErrorReason::RequestInvalid,
+            "video size " + std::to_string(out_width) + "x" + std::to_string(out_height)
             + " out of range: a video is at least " + std::to_string(tuning.nvenc_min_width) + "x"
             + std::to_string(tuning.nvenc_min_height));
     if (out_width > tuning.nvenc_max_width || out_height > tuning.nvenc_max_height)
-        throw std::invalid_argument("video size " + std::to_string(out_width) + "x" + std::to_string(out_height)
+        throw JobFailure(ErrorReason::VideoTooLargeForEncoder,
+            "video size " + std::to_string(out_width) + "x" + std::to_string(out_height)
             + " out of range for the video encoder (at most " + std::to_string(tuning.nvenc_max_width) + "x"
             + std::to_string(tuning.nvenc_max_height) + ")");
 }
@@ -2031,7 +2034,7 @@ public:
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         if (width_ <= 0 || height_ <= 0 || width_ % 16 || height_ % 16)
-            throw std::invalid_argument("Z-Image noise geometry must be divisible by 16");
+            throw JobFailure(ErrorReason::RequestInvalid, "Z-Image noise geometry must be divisible by 16");
         return {noise_resource_plan(*this, card, {1, 16, height_ / 8, width_ / 8}, c10::kFloat)};
     }
 
@@ -2268,7 +2271,7 @@ public:
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         if (width_ <= 0 || height_ <= 0 || width_ % 16 || height_ % 16)
-            throw std::invalid_argument("Flux2 noise geometry must be divisible by 16");
+            throw JobFailure(ErrorReason::RequestInvalid, "Flux2 noise geometry must be divisible by 16");
         const auto tokens = checked_resource_mul(height_ / 16, width_ / 16);
         return {noise_resource_plan(*this, card, {1, static_cast<std::int64_t>(tokens), 128},
             family_fixed_dtype(ModelFamily::Flux2).value())};

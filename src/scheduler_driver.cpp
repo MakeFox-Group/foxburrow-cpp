@@ -2594,8 +2594,9 @@ void SchedulerDriver::plan_worker() {
                 failure = error.what();
                 forecast_outcome = "not_prepared";
             } catch (const std::exception& error) {
-                failure = error.what();
-                failure_reason = failure_of(error).reason;
+                auto typed = failure_of(error);
+                failure = std::move(typed.message);
+                failure_reason = typed.reason;
                 forecast_outcome = "failed";
             } catch (...) {
                 failure = "unknown error";

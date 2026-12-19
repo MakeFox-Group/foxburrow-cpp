@@ -1,3 +1,4 @@
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/cuda_graph_session.hpp"
 
 #include "foxburrow/cuda_allocator.hpp"
@@ -45,8 +46,7 @@ public:
         };
         const auto error = cudaStreamCreateWithFlags(&raw, cudaStreamNonBlocking);
         if (error != cudaSuccess)
-            throw std::runtime_error(std::string("cannot create graph capture stream: ") +
-                                     cudaGetErrorString(error));
+            throw_cuda_error(error, "cannot create graph capture stream");
     }
     CaptureStream(const CaptureStream&) = delete;
     CaptureStream& operator=(const CaptureStream&) = delete;

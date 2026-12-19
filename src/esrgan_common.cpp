@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/esrgan_common.hpp"
 #include "foxburrow/gpu.hpp"
@@ -70,7 +71,7 @@ EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
                              "(still pinned or already gone) — the corrupt "
                              "copy may survive for the retry", slot.tenant);
         }
-        throw std::runtime_error(
+        throw JobFailure(ErrorReason::OutputNonFinite,
             std::string("esrgan: ") +
             "non-finite output" +
             std::string(" — corrupt resident weights suspected; ") +

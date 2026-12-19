@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/job_wait_clock.hpp"
@@ -238,11 +239,6 @@ void Job::set_progress(double pct) {
     if (pct < 0.0) pct = 0.0;
     if (pct > 100.0) pct = 100.0;
     progress_.store(pct, std::memory_order_release);
-}
-
-std::string Job::error_message() const {
-    std::lock_guard lk(mu_);
-    return failure_.message;
 }
 
 void Job::set_pinned_gpu(int gpu_index) {
@@ -575,7 +571,7 @@ public:
         } catch (const std::invalid_argument& e) {
             // The image itself: marked so a requester can tell it from a burrow fault.
             image_.reset();
-            throw std::invalid_argument(std::string(kInvalidImage) + e.what());
+            throw RequestInvalid(std::string(kInvalidImage) + e.what());
         } catch (...) {
             image_.reset();
             throw;

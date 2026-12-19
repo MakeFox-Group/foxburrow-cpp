@@ -894,7 +894,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     Placement best;
     best.gpu_index = -1;
     std::string last_reason = "no GPU passed gates";
-    ErrorReason last_why = ErrorReason::CardUnavailable;   // last_reason's reason (op_denied or card_unavailable)
+    // last_reason's reason: op_denied or card_unavailable once a lane has said why. Before that, a refusal no
+    // lane explained is the engine's defect (invariant: retryable, as the text always read).
+    ErrorReason last_why = ErrorReason::Invariant;
     // §7.10.3 value() argMAX placement. Feasibility (the gates below) is the HARD
     // filter; value() only RANKS the feasible candidates by signed-ms
     // (−switch_cost + heat), ties broken by bridge-spread (least-loaded card). The

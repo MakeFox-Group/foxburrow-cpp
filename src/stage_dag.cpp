@@ -53,16 +53,6 @@ void Stage::set_progress(double pct) {
     progress_.store(pct, std::memory_order_release);
 }
 
-std::string Stage::error_message() const {
-    std::lock_guard lk(mu_);
-    return error_;
-}
-
-void Stage::set_error(std::string msg) {
-    std::lock_guard lk(mu_);
-    error_ = std::move(msg);
-}
-
 void Stage::declare_input(OutputRef ref) {
     inputs_.push_back(std::move(ref));
 }

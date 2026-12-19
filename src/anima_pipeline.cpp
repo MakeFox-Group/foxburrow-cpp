@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/ascii_case.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/weights.hpp"
@@ -1343,7 +1344,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // rejected with a clean TERMINAL error ('invalid' → ParamInvalid, never
     // retried — so a permanent mismatch can't drive a re-queue loop).
     if (!sampler_supported(ModelFamily::Anima, req.sampler))
-        throw std::runtime_error("invalid sampler '" + req.sampler + "' for Anima models");
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid sampler '" + req.sampler + "' for Anima models");
     // er_sde is a flow-match-native SDE that isn't in the k-diffusion Sampler enum,
     // so detect it by normalized name.
     std::string samp_norm;

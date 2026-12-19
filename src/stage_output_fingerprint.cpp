@@ -191,7 +191,7 @@ void fingerprint_stage_output(const std::string& stage, int slot, const at::Tens
     std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
     unsigned int length = 0;
     check_digest(EVP_DigestFinal_ex(context, digest.data(), &length));
-    if (length != 32) throw std::runtime_error("invalid stage SHA256 size");
+    if (length != 32) throw std::logic_error("invalid stage SHA256 size");
     std::array<char, 65> hex{};
     constexpr char digits[] = "0123456789abcdef";
     for (std::size_t i = 0; i < length; ++i) {

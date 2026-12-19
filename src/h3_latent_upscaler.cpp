@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/h3_latent_upscaler.hpp"
 
@@ -15,8 +16,8 @@ namespace {
 
 constexpr const char* kFormat = "minimax_h3_clean_latent_upscaler_v3_factorized_attention";
 
-std::runtime_error file_error(const std::filesystem::path& path, const std::string& what) {
-    return std::runtime_error("h3 latent upscaler " + path.string() + ": " + what);
+JobFailure file_error(const std::filesystem::path& path, const std::string& what) {
+    return JobFailure(ErrorReason::ModelUnusable, "h3 latent upscaler " + path.string() + ": " + what);
 }
 
 int64_t groups_for(int64_t channels) {

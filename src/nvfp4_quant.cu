@@ -17,6 +17,7 @@
 // Multi-arch: compiled for sm_89 and sm_120 (see CMAKE_CUDA_ARCHITECTURES),
 // though NVFP4 only runs where has_nvfp4_tensorcores() is true (Blackwell).
 
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -295,7 +296,7 @@ at::Tensor dequantize_cuda(const at::Tensor& packed, const at::Tensor& scale,
     auto* arena = fb::FbCudaAllocator::instance().arena(packed.get_device());
     TORCH_CHECK(arena, "NVFP4 dequantization has no managed arena");
     auto claim = arena->device_claim();
-    TORCH_CHECK(claim, "NVFP4 dequantization device is unavailable");
+    FB_CHECK_REASON(claim, ::foxburrow::ErrorReason::CardUnavailable, "NVFP4 dequantization device is unavailable");
     auto output = at::empty({rows, width}, packed.options().dtype(at::kBFloat16));
     if (rows) {
         const auto blocks = static_cast<unsigned>(std::min<int64_t>(65535, (rows * width + 255) / 256));

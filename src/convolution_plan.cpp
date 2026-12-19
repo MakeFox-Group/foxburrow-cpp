@@ -273,7 +273,7 @@ bool allowed_engine(const Descriptor& config, const ConvolutionGeometry& geometr
         std::int64_t index = -1;
         checked(cudnnBackendGetAttribute(engine.get(), CUDNN_ATTR_ENGINE_GLOBAL_INDEX,
             CUDNN_TYPE_INT64, 1, &count, &index), "engine index");
-        if (count != 1) throw std::runtime_error("invalid cuDNN engine index");
+        if (count != 1) throw std::logic_error("invalid cuDNN engine index");
         if (index == (geometry.transposed ? 63 : 58)) return false;
     }
     std::array<cudnnBackendNumericalNote_t, CUDNN_NUMERICAL_NOTE_TYPE_COUNT> notes{};
@@ -320,7 +320,7 @@ std::size_t workspace_size(const Descriptor& plan) {
     std::int64_t bytes = 0, count = 0;
     checked(cudnnBackendGetAttribute(plan.get(), CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE,
         CUDNN_TYPE_INT64, 1, &count, &bytes), "workspace query");
-    if (count != 1 || bytes < 0) throw std::runtime_error("invalid cuDNN plan workspace size");
+    if (count != 1 || bytes < 0) throw std::logic_error("invalid cuDNN plan workspace size");
     return static_cast<std::size_t>(bytes);
 }
 

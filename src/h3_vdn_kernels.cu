@@ -1,3 +1,4 @@
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/h3_vdn_kernels.hpp"
 #include "foxburrow/plan_access.hpp"
 
@@ -409,9 +410,8 @@ void ensure_dyn_smem(const void* fn, int device, std::size_t bytes, const char* 
     const auto err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                           static_cast<int>(bytes));
     if (err != cudaSuccess)
-        throw std::runtime_error(std::string("h3-vdn ") + what + ": cudaFuncSetAttribute("
-                                 + std::to_string(bytes) + " B) failed on cuda:"
-                                 + std::to_string(device) + ": " + cudaGetErrorString(err));
+        throw_cuda_error(err, std::string("h3-vdn ") + what + ": cudaFuncSetAttribute(" + std::to_string(bytes)
+                                  + " B) failed on cuda:" + std::to_string(device));
     done[key] = bytes;
 }
 

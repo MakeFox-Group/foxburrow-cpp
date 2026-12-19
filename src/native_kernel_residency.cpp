@@ -1,3 +1,4 @@
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
@@ -182,9 +183,7 @@ void CUPTIAPI complete_kernel_buffer(std::uint8_t* buffer, std::size_t,
 }
 
 void checked(cudaError_t result, const char* operation) {
-    if (result != cudaSuccess)
-        throw std::runtime_error(std::string("native CUDA code ") + operation + ": " +
-                                 cudaGetErrorString(result));
+    if (result != cudaSuccess) foxburrow::throw_cuda_error(result, std::string("native CUDA code ") + operation);
 }
 
 void checked(CUptiResult result, const char* operation) {

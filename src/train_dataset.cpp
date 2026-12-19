@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/train_job.hpp"
 #include "foxburrow/train_state.hpp"   // which requests run their text inside the step
 
@@ -54,7 +55,7 @@ T field(const nlohmann::json& object, const char* name, T fallback) {
     if (found == object.end() || found->is_null()) return fallback;
     try { return found->get<T>(); }
     catch (const std::exception&) {
-        throw std::runtime_error(std::string("invalid training parameter '") + name + "'");
+        throw JobFailure(ErrorReason::RequestInvalid, std::string("invalid training parameter '") + name + "'");
     }
 }
 
@@ -63,7 +64,7 @@ const nlohmann::json& section(const nlohmann::json& object, const char* name) {
     const auto found = lookup(object, name);
     if (found == object.end() || found->is_null()) return empty;
     if (!found->is_object())
-        throw std::runtime_error(std::string("invalid training parameter section '") + name + "'");
+        throw JobFailure(ErrorReason::RequestInvalid, std::string("invalid training parameter section '") + name + "'");
     entering(*found, name);
     return *found;
 }
@@ -243,7 +244,7 @@ std::filesystem::path private_lora_destination(const std::string& sha256, const 
     const auto root = private_lora_root();
     if (root.empty()) throw std::runtime_error("this burrow has no private LoRA directory");
     if (!is_sha256_digest(sha256))
-        throw std::runtime_error("invalid LoRA sha256 (expected 64 lowercase hex characters)");
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid LoRA sha256 (expected 64 lowercase hex characters)");
     return private_lora_dir_of(root, ns) / (sha256 + ".safetensors");
 }
 
@@ -252,7 +253,7 @@ std::filesystem::path train_job_directory(const std::string& job_id) {
         && std::all_of(job_id.begin(), job_id.end(), [](unsigned char c) {
                return std::isalnum(c) || c == '-' || c == '_'; });
     if (!plain)
-        throw std::runtime_error("invalid training job id (letters, digits, '-' and '_' only)");
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid training job id (letters, digits, '-' and '_' only)");
     return train_data_root() / "jobs" / job_id;
 }
 
@@ -352,9 +353,9 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     // of the capabilities there are, wire_words.hpp)
     out.family = family_from_string(family);
     if (to_wire(Capability::train_of(out.family)).empty())
-        throw std::runtime_error("invalid training family '" + family + "'");
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid training family '" + family + "'");
     out.model = field<std::string>(p, "model", "");
-    if (out.model.empty()) throw std::runtime_error("invalid training request: model is required");
+    if (out.model.empty()) throw JobFailure(ErrorReason::RequestInvalid, "invalid training request: model is required");
     out.model_sha256 = field<std::string>(p, "model_sha256", "");
     // A request lists its pictures (dataset.images, each by the sha256 of its
     // bytes); the list, which is part of what the digest below is taken over,
@@ -363,7 +364,8 @@ TrainParams parse_train_params(const nlohmann::json& p) {
         const auto dataset = lookup(p, "dataset");
         if (dataset == p.end() || !dataset->is_object() || !dataset->contains("images")
             || !(*dataset)["images"].is_array())
-            throw std::runtime_error("invalid training request: dataset is an object with a list of images");
+            throw JobFailure(ErrorReason::RequestInvalid,
+                "invalid training request: dataset is an object with a list of images");
         // (the dataset's name wherever one is recorded: the hash of the
         // list, which names every picture by its own)
         ContentDigest identity;
@@ -381,16 +383,18 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.batch = field<int>(p, "batch", out.batch);
     if (const auto resolutions = lookup(p, "resolutions"); resolutions != p.end() && !resolutions->is_null()) {
         if (!resolutions->is_array() || resolutions->empty() || resolutions->size() > 4)
-            throw std::runtime_error("invalid training request: resolutions is a list of one to four resolutions");
+            throw JobFailure(ErrorReason::RequestInvalid,
+                "invalid training request: resolutions is a list of one to four resolutions");
         for (const auto& entry : *resolutions) {
             if (!entry.is_number_integer())
-                throw std::runtime_error("invalid training request: resolutions is a list of whole numbers");
+                throw JobFailure(ErrorReason::RequestInvalid,
+                    "invalid training request: resolutions is a list of whole numbers");
             const auto resolution = entry.get<std::int64_t>();
             if (resolution < 256 || resolution > 2048)
-                throw std::runtime_error("invalid training request: resolution out of range");
+                throw JobFailure(ErrorReason::RequestInvalid, "invalid training request: resolution out of range");
             if (std::find(out.resolutions.begin(), out.resolutions.end(), static_cast<int>(resolution))
                     != out.resolutions.end())
-                throw std::runtime_error("invalid training request: resolutions names one twice");
+                throw JobFailure(ErrorReason::RequestInvalid, "invalid training request: resolutions names one twice");
             out.resolutions.push_back(static_cast<int>(resolution));
         }
     }
@@ -400,7 +404,8 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     // (The bucket range is stated for `resolution` and scaled down to the
     // others, and the base model is planned at it: it is the largest.)
     if (!out.resolutions.empty() && out.resolution != largest)
-        throw std::runtime_error("invalid training request: resolution, named beside resolutions, must be the "
+        throw JobFailure(ErrorReason::RequestInvalid,
+            "invalid training request: resolution, named beside resolutions, must be the "
                                  "largest of them");
     if (out.resolutions.empty()) out.resolutions.push_back(out.resolution);
     out.flip = field<bool>(p, "flip", out.flip);
@@ -411,11 +416,12 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.start_step = field<std::int64_t>(section(p, "start"), "step", 0);
     out.start_ramp_steps = field<int>(section(p, "start"), "ramp_steps", 0);
     if (out.start_step < 0 || out.start_ramp_steps < 0 || out.start_ramp_steps > 100000)
-        throw std::runtime_error("invalid training request: start step / ramp_steps out of range");
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid training request: start step / ramp_steps out of range");
     out.init_lora = field<std::string>(p, "init_lora", "");
     out.save_epoch_loras = field<bool>(p, "save_epoch_loras", false);
     if (!out.init_lora.empty() && !is_sha256_digest(out.init_lora))
-        throw std::runtime_error("invalid training request: init_lora is a full sha256 (64 lower-case hex characters)");
+        throw JobFailure(ErrorReason::RequestInvalid,
+            "invalid training request: init_lora is a full sha256 (64 lower-case hex characters)");
     {
         // What a step does is fixed by everything but these: where to resume
         // from, the previews, what is saved along the way, and how the steps
@@ -572,7 +578,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.max_chunks = field<int>(caption, "max_chunks", out.max_chunks);
 
     const auto bad = [](const std::string& what) {
-        throw std::runtime_error("invalid training request: " + what);
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid training request: " + what);
     };
     {
         const auto& validation = section(p, "validation");
@@ -765,7 +771,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
 
 std::filesystem::path train_picture_path(const std::string& sha256) {
     if (!is_sha256_digest(sha256))
-        throw std::runtime_error("invalid picture sha256 (expected 64 lowercase hex characters)");
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid picture sha256 (expected 64 lowercase hex characters)");
     return train_data_root() / "pictures" / sha256;
 }
 
@@ -812,13 +818,15 @@ void store_train_picture(const std::string& sha256, const std::uint8_t* data, st
 }
 
 TrainDataset train_dataset_from_pictures(const nlohmann::json& images, const TrainParams& params) {
-    if (!images.is_array()) throw std::runtime_error("invalid training request: dataset.images is a list");
+    if (!images.is_array()) throw JobFailure(ErrorReason::RequestInvalid,
+        "invalid training request: dataset.images is a list");
     TrainDataset dataset;
     std::vector<TrainImage> sources;
     std::size_t absent = 0;
     const auto now = std::filesystem::file_time_type::clock::now();
     for (const auto& entry : images) {
-        if (!entry.is_object()) throw std::runtime_error("invalid training request: dataset.images holds objects");
+        if (!entry.is_object()) throw JobFailure(ErrorReason::RequestInvalid,
+            "invalid training request: dataset.images holds objects");
         entering(entry, "dataset.images");
         auto image = manifest_image(entry);
         image.sha256 = field<std::string>(entry, "sha256", "");
@@ -829,7 +837,7 @@ TrainDataset train_dataset_from_pictures(const nlohmann::json& images, const Tra
             ++absent;
             continue;
         }
-        if (!size) throw std::runtime_error("invalid training dataset: a picture of no bytes");
+        if (!size) throw JobFailure(ErrorReason::RequestInvalid, "invalid training dataset: a picture of no bytes");
         image.length = size;
         // (in use from now: the retention sweep goes by this)
         std::filesystem::last_write_time(path, now, error);
@@ -863,11 +871,11 @@ TrainImage manifest_image(const nlohmann::json& entry) {
         image.natural.push_back(natural->get<std::string>());
     image.timestep_offset = field<double>(entry, "timestep_offset", 0.0);
     if (!std::isfinite(image.timestep_offset) || std::abs(image.timestep_offset) > 16.0)
-        throw std::runtime_error("invalid training dataset: timestep_offset is out of range");
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid training dataset: timestep_offset is out of range");
     if (image.width < 64 || image.height < 64 || image.width > 16384 || image.height > 16384)
-        throw std::runtime_error("invalid training dataset: image dimensions are out of range");
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid training dataset: image dimensions are out of range");
     if (image.repeats < 0 || image.repeats > 1000)
-        throw std::runtime_error("invalid training dataset: image repeats are out of range");
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid training dataset: image repeats are out of range");
     return image;
 }
 
@@ -880,9 +888,9 @@ void schedule_dataset(TrainDataset& dataset, std::vector<TrainImage> sources, co
     // decodes the file once for all of them.
     // (a request built in code, not parsed, names its one resolution only)
     const auto resolutions = params.resolutions.empty() ? std::vector<int>{params.resolution} : params.resolutions;
-    if (sources.empty()) throw std::runtime_error("invalid training dataset: no images");
+    if (sources.empty()) throw JobFailure(ErrorReason::RequestInvalid, "invalid training dataset: no images");
     if (static_cast<int>(sources.size()) > training_tuning().max_images)
-        throw std::runtime_error("invalid training dataset: more than "
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid training dataset: more than "
             + std::to_string(training_tuning().max_images) + " images");
     // THE HELD-OUT IMAGES: validation_images of the training images, drawn by
     // the seed. They are measured at the request's own resolution only, so
@@ -892,7 +900,7 @@ void schedule_dataset(TrainDataset& dataset, std::vector<TrainImage> sources, co
         for (std::size_t index = 0; index < sources.size(); ++index)
             if (!sources[index].regularisation) candidates.push_back(index);
         if (candidates.size() <= static_cast<std::size_t>(params.validation_images))
-            throw std::runtime_error("invalid training request: validation.images ("
+            throw JobFailure(ErrorReason::RequestInvalid, "invalid training request: validation.images ("
                 + std::to_string(params.validation_images) + ") leaves no image to train on (the dataset has "
                 + std::to_string(candidates.size()) + ")");
         std::mt19937_64 rng(mix(params.seed ^ 0x7a11da7e5e7ULL));
@@ -955,7 +963,8 @@ void schedule_dataset(TrainDataset& dataset, std::vector<TrainImage> sources, co
         training_uses += uses[index];
     }
     if (training_uses == 0)
-        throw std::runtime_error("invalid training dataset: every image is a regularisation image");
+        throw JobFailure(ErrorReason::RequestInvalid,
+            "invalid training dataset: every image is a regularisation image");
     if (params.prior_weight > 0.0) {
         std::vector<std::size_t> regular;
         for (std::size_t index = 0; index < dataset.images.size(); ++index)

@@ -1,4 +1,5 @@
 #include "foxburrow/train_state.hpp"
+#include "foxburrow/failure.hpp"
 
 #include "foxburrow/model_file_unreadable.hpp"
 #include "foxburrow/clip_g.hpp"
@@ -271,7 +272,8 @@ void layout_adapters(const TrainModules& modules, const TrainParams& params, Tra
         }
     }
     if (state.adapters.empty())
-        throw std::runtime_error("invalid training request: adapter targets match no layer of this model");
+        throw JobFailure(ErrorReason::RequestInvalid,
+            "invalid training request: adapter targets match no layer of this model");
 }
 
 
@@ -804,7 +806,8 @@ void prepare_dora(const TrainState& state, const TrainOptimizerSpec& spec, Devic
             weight = dense ? linear->weight.to(at::kFloat) : linear->true_weight_fp32();
         }
         if (!weight.defined() || weight.dim() != 2)
-            throw std::runtime_error("invalid training request: DoRA needs the base weight of " + entry.module
+            throw JobFailure(ErrorReason::RequestInvalid,
+                "invalid training request: DoRA needs the base weight of " + entry.module
                 + ", which this model's stored format does not give");
         const auto& slot = state.slots[found->second];
         auto squared = device.base_norm_sq.narrow(0, place, entry.out);

@@ -6,6 +6,7 @@
 // methods that run identically on a card and on the Meta device, and resource
 // plans that are an exact Meta replay of those methods.
 
+#include "foxburrow/failure.hpp"
 #include "foxburrow/ascii_case.hpp"
 #include "foxburrow/moss_pipeline.hpp"
 #include "foxburrow/model_registry.hpp"
@@ -150,7 +151,7 @@ std::shared_ptr<const MossFullPrecision> moss_full_precision_of(const std::files
     // Absent now means removed or replaced since.)
     const auto source = [](const std::filesystem::path& path) {
         const auto entry = ready_file(path);
-        if (!entry) throw std::runtime_error("unknown model: " + path.filename().string());
+        if (!entry) throw JobFailure(ErrorReason::ModelUnknown, "unknown model: " + path.filename().string());
         return ModelSource(content_identity(*entry));
     };
     auto full = std::make_shared<MossFullPrecision>();
@@ -366,7 +367,8 @@ static bool moss_sgm_uniform(const GenerateParams& req, int fixed_steps, bool di
     name = ascii_lower(name);
     if (name == "sgm_uniform" || name == "sgm uniform") return true;
     if (name.empty() || name == "normal" || name == "default" || name == "linear" || name == "linspace") return false;
-    throw std::invalid_argument("invalid request: MOSS runs the scheduler 'normal' or 'sgm_uniform', not '" + req.scheduler + "'");
+    throw JobFailure(ErrorReason::RequestInvalid,
+        "invalid request: MOSS runs the scheduler 'normal' or 'sgm_uniform', not '" + req.scheduler + "'");
 }
 
 static std::vector<double> moss_schedule_for(const GenerateParams& req, bool hires, int fixed_steps, bool distilled) {
@@ -459,15 +461,18 @@ std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& 
         return index;
     };
     if (detect_regional_keywords(req.positive_prompt))
-        throw std::invalid_argument("invalid prompt: regional prompting (ADDCOL/ADDROW) is not supported by MOSS-Image");
+        throw JobFailure(ErrorReason::RequestInvalid,
+            "invalid prompt: regional prompting (ADDCOL/ADDROW) is not supported by MOSS-Image");
     // The run-time distilled variant (distill_dir; off by default, superseded by
     // baked files) samples from pure noise: its data-space walk has no partial
     // schedule and no hires pass, so it cannot run those at all. Its step count
     // is enforced below, never refused (owner, 2026-11-24).
     if (distilled && !req.init_image.empty())
-        throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant does not support img2img, enhance or inpaint");
+        throw JobFailure(ErrorReason::RequestInvalid,
+            "invalid request: the run-time 8-step MOSS variant does not support img2img, enhance or inpaint");
     if (distilled && req.wants_hires())
-        throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant has no hires pass");
+        throw JobFailure(ErrorReason::RequestInvalid,
+            "invalid request: the run-time 8-step MOSS variant has no hires pass");
     const auto subprompts = parse_composable(req.positive_prompt);
     result->composable = subprompts.size() > 1;
     // (the positive prompt as one text: what a prompt that is not composed runs
@@ -1859,7 +1864,8 @@ MossPipeline::InitLatentOutput MossPipeline::stage_init_latent(const GeneratePar
                                       impl_->device);
     if (req.init_image.empty()) return {noise, {}};
     if (distilled_request(req))
-        throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant does not take a source image");
+        throw JobFailure(ErrorReason::RequestInvalid,
+            "invalid request: the run-time 8-step MOSS variant does not take a source image");
     // (the source picture is CPU-prepared at the job's own size: it enters at the latent's sizes, checked)
     const auto pixel_h = latent_h * kLatentStride, pixel_w = latent_w * kLatentStride;
     InpaintConditioning inpaint;
@@ -2002,11 +2008,13 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     };
 
     if (!references.empty() && distilled_request(req))
-        throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant takes no reference pictures");
+        throw JobFailure(ErrorReason::RequestInvalid,
+            "invalid request: the run-time 8-step MOSS variant takes no reference pictures");
 
     // ---- the distilled 8-step data-space sampler ----
     if (distilled_request(req)) {
-        if (hires) throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant has no hires pass");
+        if (hires) throw JobFailure(ErrorReason::RequestInvalid,
+            "invalid request: the run-time 8-step MOSS variant has no hires pass");
         const auto held_space = moss_distill_space();
         const auto& space = *held_space;
         const int steps = std::min<int>(schedule.steps, static_cast<int>(space.step_codes.size()));
@@ -2111,7 +2119,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     }
     const auto sampler_name = moss_sampler(req);
     if (!sampler_supported(ModelFamily::Moss, sampler_name))
-        throw std::runtime_error("invalid sampler '" + sampler_name + "' for MOSS-Image models");
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid sampler '" + sampler_name + "' for MOSS-Image models");
     const auto key = normalize_sampler_key(sampler_name);
     // First-Block-Cache ([moss] fbcache*, or the request's own "fbcache"): the
     // samplers that evaluate the model once per step, one prompt per branch.

@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/ascii_case.hpp"
 #include "foxburrow/tokenization.hpp"
 
@@ -799,7 +800,7 @@ void require_computable_weights(const std::vector<ComposableSubprompt>& subpromp
         if (std::isfinite(factor) && std::abs(factor) <= kHalfMax) continue;
         // (a part with no weight of its own: the guidance scale alone is it)
         if (std::abs(subprompt.weight - 1.0f) <= 1e-6f)
-            throw std::runtime_error(fmt::format(
+            throw JobFailure(ErrorReason::RequestInvalid, fmt::format(
                 "invalid guidance scale {:g}: it is more than can be computed with.", cfg_scale));
         throw std::runtime_error(prompt_weight_refusal(subprompt.weight, cfg_scale));
     }

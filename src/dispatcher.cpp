@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/lora.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/cuda_allocator.hpp"   // emptyStockCache on family switch
@@ -637,7 +638,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
                           std::size_t cudnn_workspace_bytes)
 {
     if (family == ModelFamily::SDXL) {
-        if (!bpe) throw std::runtime_error("SDXL requested but CLIP BPE not loaded");
+        if (!bpe) throw std::logic_error("SDXL requested but CLIP BPE not loaded");
 
         // Drain deferred pipeline drops: checkpoints evicted from the FileCache
         // while we held their pipeline (recorded by on_evict on another thread).
@@ -679,20 +680,20 @@ Pipeline* ensure_pipeline(WorkerT* w,
         std::unique_ptr<Pipeline> p;
         switch (family) {
             case ModelFamily::ZImage: {
-                if (!qwen_tok) throw std::runtime_error("Z-Image requested but Qwen3 tokenizer not loaded");
+                if (!qwen_tok) throw std::logic_error("Z-Image requested but Qwen3 tokenizer not loaded");
                 // (the DiT's residency and block lookahead are each stage's committed plan's)
                 p = std::make_unique<ZImagePipeline>(w->device, family_compute_dtype(ModelFamily::ZImage, dtype), *qwen_tok);
                 break;
             }
             case ModelFamily::Flux2: {
-                if (!qwen_tok) throw std::runtime_error("Flux2 requested but Qwen3 tokenizer not loaded");
+                if (!qwen_tok) throw std::logic_error("Flux2 requested but Qwen3 tokenizer not loaded");
                 // (the DiT's residency and block lookahead are each stage's committed plan's)
                 p = std::make_unique<Flux2Pipeline>(w->device, family_compute_dtype(ModelFamily::Flux2, dtype), *qwen_tok);
                 break;
             }
             case ModelFamily::Anima: {
-                if (!qwen_tok) throw std::runtime_error("Anima requested but Qwen3 tokenizer not loaded");
-                if (!t5_tok)   throw std::runtime_error("Anima requested but T5 tokenizer not loaded");
+                if (!qwen_tok) throw std::logic_error("Anima requested but Qwen3 tokenizer not loaded");
+                if (!t5_tok)   throw std::logic_error("Anima requested but T5 tokenizer not loaded");
                 // Resident-load pipeline (no DiT streaming/prefetch).
                 auto ap = std::make_unique<AnimaPipeline>(w->device, family_compute_dtype(ModelFamily::Anima, dtype));
                 // Share SDXL's host-RAM checkpoint pool so a baked DiT survives VRAM eviction.
@@ -726,7 +727,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
                 break;
             }
             default:
-                throw std::runtime_error("no pipeline for family " +
+                throw std::logic_error("no pipeline for family " +
                                           std::string(family_to_string(family)));
         }
         spdlog::info("worker[{}] created {} pipeline",
@@ -839,12 +840,12 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
         auto entry = registry_->find_checkpoint(name);
         if (!entry) {
             if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-            throw std::runtime_error("unknown checkpoint: " + name);
+            throw JobFailure(ErrorReason::ModelUnknown, "unknown checkpoint: " + name);
         }
         // (a hit is Ready: the registry gives a name to no other entry. Nothing waits here.)
         if (family_of(entry->kind) != ModelFamily::SDXL) {
             if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-            throw std::runtime_error("checkpoint '" + name + "' is not an SDXL one");
+            throw std::logic_error("checkpoint '" + name + "' is not an SDXL one");
         }
         next->base = content_identity(*entry);   // (the registry's hash: nothing is hashed here)
         next->label = entry->name;
@@ -868,7 +869,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             const auto unit = registry_->ready_file(path);
             if (!unit) {
                 if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-                throw std::runtime_error("unknown model: " + path.filename().string());
+                throw JobFailure(ErrorReason::ModelUnknown, "unknown model: " + path.filename().string());
             }
             next->verified_vae_source = ModelSource(content_identity(*unit));
             next->vae_commitment = unit->sha256;
@@ -877,12 +878,12 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             auto lora = registry_->find_lora(request.name, req.ns);
             if (!lora) {
                 if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-                throw std::runtime_error("unknown lora: " + request.name);
+                throw JobFailure(ErrorReason::ModelUnknown, "unknown lora: " + request.name);
             }
             // (intake refused a LoRA of another family; this one's file was replaced since)
             if (const auto why = lora_family_refusal(*lora, request.name, ModelFamily::SDXL)) {
                 if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-                throw std::runtime_error(*why);
+                throw JobFailure(ErrorReason::LoraFamilyMismatch, *why);
             }
             resolved_loras.push_back({content_identity(*lora), request.name, request.scale});
         }
@@ -891,7 +892,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
     auto seed = already_ready ? std::shared_ptr<PreparedSdxlWeights>{} : resolve_seed();
     if (!already_ready && !seed) {
         if (cached_only) return nullptr;
-        throw std::runtime_error("SDXL model could not be resolved: " + req.model);
+        throw std::logic_error("SDXL model could not be resolved: " + req.model);
     }
     std::optional<SdxlHostRecipe> recipe;
     SdxlHostReadOptions read_options;
@@ -1005,7 +1006,8 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             if (!master) throw std::logic_error("prepared SDXL checkpoint type mismatch");
             next->checkpoint = std::dynamic_pointer_cast<const SDXLCheckpoint>(master->checkpoint());
             if (!next->checkpoint || next->checkpoint->source_sha256 != next->base.sha256)
-                throw std::runtime_error("SDXL source changed during preparation: " + next->base.path.string());
+                throw JobFailure(ErrorReason::ModelUnknown,
+                                 "SDXL source changed during preparation: " + next->base.path.string());
         }
         std::optional<SdxlHostBakePlan> bake_plan;
         if (!cached_only && (require_bake || next->baked || next->stack.empty())) {
@@ -1116,14 +1118,14 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                 next->vae_commitment = next->verified_vae_source.content_tag();
             const auto& checkpoint = *next->checkpoint;
             if (!checkpoint.clip_l || !checkpoint.clip_g || (!checkpoint.unet && !next->unet_blocks))
-                throw std::runtime_error("SDXL checkpoint is missing a required component");
+                throw JobFailure(ErrorReason::ModelUnusable, "SDXL checkpoint is missing a required component");
             next->component_bytes[0] = checkpoint.clip_l->bytes_as(next->inference_dtype);
             next->component_bytes[1] = checkpoint.clip_g->bytes_as(next->inference_dtype);
             next->component_bytes[2] = next->unet_blocks ? next->unet_blocks->represented_bytes()
                 : checkpoint.unet->bytes_as(next->inference_dtype);
             if (next->embedded_vae) {
                 if (!checkpoint.vae)
-                    throw std::runtime_error("SDXL checkpoint has no embedded VAE");
+                    throw JobFailure(ErrorReason::ModelUnusable, "SDXL checkpoint has no embedded VAE");
                 next->component_bytes[3] = checkpoint.vae->bytes_as(next->vae_dtype);
             } else {
                 next->component_bytes[3] = sdxl_component_bytes_on_device(
@@ -1131,7 +1133,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                     next->vae_dtype, true);
             }
             for (const auto bytes : next->component_bytes)
-                if (!bytes) throw std::runtime_error("SDXL component contains no tensor storage");
+                if (!bytes) throw JobFailure(ErrorReason::ModelUnusable, "SDXL component contains no tensor storage");
             next->metadata_ready = true;
         }
         return next;
@@ -1172,13 +1174,13 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                 break;
             } catch (const HostCapacityUnavailable&) {
                 if (executing || choice + 1 == reads.size()) throw;
-            } catch (const std::length_error&) {
+            } catch (const HostPeakTooLarge&) {
                 if (executing || choice + 1 == reads.size()) throw;
             }
         }
     }
     if (!cached_only && !result)
-        throw std::runtime_error("SDXL model could not be prepared: " + req.model);
+        throw std::logic_error("SDXL model could not be prepared: " + req.model);
     return result;
 }
 
@@ -1291,13 +1293,14 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         // Intake accepted this job with the checkpoint Ready (validate_models_ready), so a miss here is a
         // file removed or replaced since. Nothing waits and nothing bounces: the job fails as unknown.
         entry = registry_->find_checkpoint(model_name);
-        if (!entry) throw std::runtime_error("unknown checkpoint: " + model_name);
+        if (!entry) throw JobFailure(ErrorReason::ModelUnknown, "unknown checkpoint: " + model_name);
         // Again at the run, not only at the claim: a
         // file replaced and rehashed while the job waited is another model.
-        // "accept: " classifies Capacity, so the bot sends the job to a burrow
+        // AcceptRefused bounces it, so the bot sends the job to a burrow
         // that has the file it chose.
         if (!sha256_is_requested(req.model_sha256, entry->sha256))
-            throw std::runtime_error("accept: checkpoint '" + model_name + "' is now file " + entry->sha256 +
+            throw JobFailure(ErrorReason::AcceptRefused,
+                "accept: checkpoint '" + model_name + "' is now file " + entry->sha256 +
                                      ", not the requested " + req.model_sha256);
     }
     const ModelFamily family = family_of(entry->kind);
@@ -1316,8 +1319,9 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         for (const auto& lreq : req.loras) {
             auto le = registry_->find_lora(lreq.name, req.ns);
             // (Ready, or absent: a file removed or replaced since intake accepted the job)
-            if (!le) throw std::runtime_error("unknown lora: " + lreq.name);
-            if (const auto why = lora_family_refusal(*le, lreq.name, family)) throw std::runtime_error(*why);
+            if (!le) throw JobFailure(ErrorReason::ModelUnknown, "unknown lora: " + lreq.name);
+            if (const auto why = lora_family_refusal(*le, lreq.name, family))
+                throw JobFailure(ErrorReason::LoraFamilyMismatch, *why);
             // RAM-RESIDENT LoRA MASTER. lora_master() reads the file ONCE into
             // an owned Weights bag in the family's LoRA pool and returns the
             // shared bag; every later request for the same content is a pool
@@ -1378,13 +1382,14 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         const BundleAsk ask = bundle_ask_for(req);
         // (said as an invalid request, as before the parts were asked of the registry)
         if (family == ModelFamily::Moss && ask.has_ref_images && !moss_edit_available())
-            throw std::invalid_argument("invalid request: this burrow has no MOSS edit adapter ([moss] edit_adapter) "
+            throw JobFailure(ErrorReason::RequestInvalid,
+                "invalid request: this burrow has no MOSS edit adapter ([moss] edit_adapter) "
                                         "and takes no reference pictures");
         parts = resolve_bundle(*registry_, *entry, ask);
-        // ("model part not found": the words the error classifier reads as a model that is not here.
-        // Not for a part that IS here and is being read again: that job is tried again.)
+        // (a part not ready here is a part this burrow does not have, whether it is being hashed, its read
+        // failed, or it was never here: plan DESIGN 9.2 Q2, unready is unknown)
         if (!parts.missing.empty())
-            throw std::runtime_error(parts.retry ? parts.missing : "model part not found: " + parts.missing);
+            throw JobFailure(ErrorReason::ModelUnknown, "model part not found: " + parts.missing);
     }
     Pipeline::Bundle bundle;
     if (family == ModelFamily::Moss) {
@@ -1409,7 +1414,8 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         if (parts.moss_distill_time) {
             // (here, in the job's host preparation: before a reference is decoded or encoded)
             if (!req.ref_images.empty())
-                throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant takes no reference pictures");
+                throw JobFailure(ErrorReason::RequestInvalid,
+                    "invalid request: the run-time 8-step MOSS variant takes no reference pictures");
             bundle.moss_distill_time = ModelSource(content_identity(*parts.moss_distill_time));
             // The distillation adapter rides the stack, after the request's own
             // LoRAs, at its trained strength.
@@ -1463,7 +1469,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         // reaches the daemon another way.
         if (!req.resolved_loras.empty() &&
             entry->name.find("distill") != std::string::npos) {
-            throw std::runtime_error(
+            throw JobFailure(ErrorReason::RequestInvalid, 
                 "LoRAs are not supported on the distilled LTX checkpoint ('"
                 + entry->name + "') — use the non-distilled (high quality) model");
         }
@@ -1505,7 +1511,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     if (family == ModelFamily::MinimaxH3)
         result.h3_inputs = prepare_h3_inputs(req, result.bundle);
     if (family == ModelFamily::Anima) {
-        if (!qwen_tok_ || !t5_tok_) throw std::runtime_error("Anima tokenizers are not initialized");
+        if (!qwen_tok_ || !t5_tok_) throw std::logic_error("Anima tokenizers are not initialized");
         result.anima_text = prepare_anima_text(req, *qwen_tok_, *t5_tok_);
         result.anima_dit_weights = std::make_shared<PreparedAnimaPublication>();
     }
@@ -1523,13 +1529,13 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         if (moss_bakes_dit_loras(result)) {
             result.moss_full_precision = moss_full_precision_of(result.bundle.primary.path());
             if (!result.moss_full_precision)
-                throw std::runtime_error("MOSS: this burrow has no full-precision source for " +
+                throw JobFailure(ErrorReason::ModelUnknown, "MOSS: this burrow has no full-precision source for " +
                     result.bundle.primary.path().filename().string() + " ([moss-full-precision]), which a LoRA is "
                     "merged into; it cannot run LoRAs on this model");
         }
     }
     if (family == ModelFamily::ZImage || family == ModelFamily::Flux2) {
-        if (!qwen_tok_) throw std::runtime_error("diffusion text preparation has no Qwen3 tokenizer");
+        if (!qwen_tok_) throw std::logic_error("diffusion text preparation has no Qwen3 tokenizer");
         result.text_tokens = qwen_tok_->encode(qwen_tok_->apply_chat_template(
             req.positive_prompt, family == ModelFamily::ZImage));
         if (family == ModelFamily::Flux2)
@@ -1547,7 +1553,7 @@ const ClipBPE& Dispatcher::clip_tokenizer() const {
 
 std::shared_ptr<const PreparedAnimaText> Dispatcher::prepare_anima_prompts(
     const std::vector<std::string>& prompts, std::size_t literal, std::vector<std::size_t>& indices) const {
-    if (!qwen_tok_ || !t5_tok_) throw std::runtime_error("Anima tokenizers are not initialized");
+    if (!qwen_tok_ || !t5_tok_) throw std::logic_error("Anima tokenizers are not initialized");
     auto result = std::make_shared<PreparedAnimaText>();
     std::unordered_map<std::string, std::size_t> seen;
     indices.clear();

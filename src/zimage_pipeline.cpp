@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/residency.hpp"
@@ -444,7 +445,7 @@ struct ZImagePipeline::Impl {
 
     FluxAutoencoderKL& load_vae() {
         if (vae_loaded) return vae;
-        if (!bundle.vae) throw std::runtime_error("Z-Image: no VAE bundle");
+        if (!bundle.vae) throw std::logic_error("Z-Image: no VAE bundle");
         spdlog::info("[{}] loading Flux VAE (fp32)", device.str());
 
         // Content-addressed and shared: a byte-identical VAE across checkpoints is ONE copy. It loads fp32 and keeps
@@ -549,7 +550,7 @@ torch::Tensor ZImagePipeline::stage_text_encode(const GenerateParams& req) {
     torch::NoGradGuard no_grad;
 
     if (req.width % 16 != 0 || req.height % 16 != 0) {
-        throw std::invalid_argument("Z-Image: width/height must be multiples of 16");
+        throw JobFailure(ErrorReason::RequestInvalid, "Z-Image: width/height must be multiples of 16");
     }
 
     const auto device = impl_->device;
@@ -590,7 +591,7 @@ torch::Tensor ZImagePipeline::stage_init_latent(const GenerateParams& req) {
     torch::NoGradGuard no_grad;
 
     if (req.width % 16 != 0 || req.height % 16 != 0) {
-        throw std::invalid_argument("Z-Image: width/height must be multiples of 16");
+        throw JobFailure(ErrorReason::RequestInvalid, "Z-Image: width/height must be multiples of 16");
     }
 
     const auto device = impl_->device;

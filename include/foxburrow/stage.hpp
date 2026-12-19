@@ -312,8 +312,6 @@ public:
     void attach_wait_clock(std::shared_ptr<JobWaitClock> clock);
     double      progress_pct()  const { return progress_.load(std::memory_order_acquire); }
     void        set_progress(double pct);
-    std::string error_message() const;
-    void        set_error(std::string msg);
 
     // Prepare outputs and return; the executor verifies completion before
     // WorkQueue commits Done and promotes consumers. Throw on failure.
@@ -375,9 +373,7 @@ public:
     // inside the OOM handler; the read happens on the scheduler-driver thread
     // while placing ready stages. Those are different threads with no lock in
     // common on this path, and a std::set being rebalanced under a concurrent
-    // iteration is a torn tree in a daemon that runs for weeks. Its own mutex
-    // rather than mu_: that one guards error_, and an insert has no business
-    // queueing behind an error-string read.
+    // iteration is a torn tree in a daemon that runs for weeks.
     std::set<int> oom_devices() const {
         std::lock_guard lk(oom_mu_);
         return oom_devices_;
@@ -463,10 +459,7 @@ private:
     //
     // CROSS-THREAD. The runner thread fills it inside run(); the WS/asio and
     // driver threads clear it at the cancel / stage-fail / job-fail doors while
-    // that stage may still be executing. Its own mutex, NOT mu_ below: mu_ is
-    // taken by set_error()/error_message(), which the failure doors also call,
-    // and one lock for both would order a container operation behind an error
-    // string for no reason.
+    // that stage may still be executing. Its own mutex.
     mutable std::mutex                     cache_mu_;   // protects input_cache_
     std::unordered_map<int, torch::Tensor> input_cache_;
     std::uint64_t input_cache_generation_ = 0;
@@ -476,8 +469,6 @@ private:
     mutable std::mutex oom_mu_;   // protects oom_devices_
     std::set<int> oom_devices_;   // CUDA ordinals that OOM'd this stage
 
-    mutable std::mutex mu_;   // protects error_
-    std::string        error_;
 };
 
 }  // namespace foxburrow

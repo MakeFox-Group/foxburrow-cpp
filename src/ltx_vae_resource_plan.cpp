@@ -1,3 +1,4 @@
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/gpu.hpp"
@@ -20,8 +21,8 @@ LtxVaeShape ltx_vae_shape(const ModelSource& source, c10::ScalarType dtype) {
     { ShapeModuleConstructionScope shapes; shape.model = LtxVideoVAE(); }
     MetaAllocationTraceScope trace(512);
     const auto loaded = restore_module_from_host(*shape.model, weights, torch::kMeta, dtype);
-    TORCH_CHECK(loaded.missing.empty() && loaded.shape_mismatches.empty(),
-                "LTX VAE prepared storage does not match its module");
+    FB_CHECK_REASON(loaded.missing.empty() && loaded.shape_mismatches.empty(), ::foxburrow::ErrorReason::ModelUnusable,
+                    "LTX VAE prepared storage does not match its module");
     shape.resident = trace.live_bytes();
     return shape;
 }

@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/sdxl_vae_execution.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
@@ -1159,9 +1160,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     // loop. An EMPTY string still takes the default, which is what a request
     // that simply omits the field means.
     if (!req.sampler.empty() && !parse_sampler(req.sampler))
-        throw std::runtime_error("invalid sampler '" + req.sampler + "' for SDXL models");
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid sampler '" + req.sampler + "' for SDXL models");
     if (!req.scheduler.empty() && !parse_scheduler(req.scheduler))
-        throw std::runtime_error("invalid scheduler '" + req.scheduler + "' for SDXL models");
+        throw JobFailure(ErrorReason::RequestInvalid, "invalid scheduler '" + req.scheduler + "' for SDXL models");
     // Resolve sampler + scheduler from request (default = Euler A + Karras).
     const auto sampler_choice   = parse_sampler(req.sampler).value_or(Sampler::EulerA);
     const auto scheduler_choice = parse_scheduler(req.scheduler).value_or(SigmaScheduler::Karras);

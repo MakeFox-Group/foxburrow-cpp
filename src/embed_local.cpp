@@ -1,9 +1,11 @@
 #include "foxburrow/embed_local.hpp"
+#include "foxburrow/failure.hpp"
 
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/embedder_kind.hpp"
 #include "foxburrow/gemma4_vision.hpp"
 #include "foxburrow/model_registry.hpp"   // default_unit_name
+#include "foxburrow/progress.hpp"         // CancelledSignal
 #include "foxburrow/work_queue.hpp"
 
 #include <atomic>
@@ -38,12 +40,16 @@ LocalEmbedding await_local_embed(const std::shared_ptr<EmbedJob>& job,
                                  std::chrono::steady_clock::time_point deadline) {
     const auto state = job->wait_terminal(deadline);
     if (state == JobState::Failed) {
-        const auto error = job->error_message();
-        // The preparation stage marks a decode failure: the client's image, not the burrow.
-        if (error.find(kInvalidImage) != std::string::npos) throw std::invalid_argument(error.substr(error.find(kInvalidImage)));
-        throw std::runtime_error("image encoding failed: " + error);
+        const auto terminal = job->terminal_snapshot();
+        // A decode failure is the client's image, not the burrow (the preparation stage's RequestInvalid);
+        // said from its own words on, without the stage's prefix.
+        if (terminal.reason == ErrorReason::RequestInvalid) {
+            const auto at = terminal.error.find(kInvalidImage);
+            throw std::invalid_argument(at == std::string::npos ? terminal.error : terminal.error.substr(at));
+        }
+        throw JobFailure(terminal.reason, "image encoding failed: " + terminal.error);
     }
-    if (state == JobState::Cancelled) throw std::runtime_error("image encoding was cancelled");
+    if (state == JobState::Cancelled) throw CancelledSignal();
     if (state != JobState::Done) {
         WorkQueue::instance().cancel(*job);
         throw std::runtime_error("image encoding did not finish in time");

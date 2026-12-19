@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/ascii_case.hpp"
 #include "foxburrow/model_file_unreadable.hpp"
 #include "foxburrow/prompt_embeddings.hpp"
@@ -32,7 +33,7 @@ std::vector<char> read_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) throw_model_file_error(errno ? errno : EIO, path, "open");
     if (!in.read(bytes.data(), static_cast<std::streamsize>(size)) || in.peek() != std::char_traits<char>::eof())
-        throw std::runtime_error("read failed (or the file changed while it was read)");
+        throw JobFailure(ErrorReason::ModelFileUnreadable, "read failed (or the file changed while it was read)");
     return bytes;
 }
 
@@ -58,7 +59,7 @@ std::string sha256_of(const std::vector<char>& bytes) {
 torch::Tensor read_matrix(const std::vector<char>& bytes, const nlohmann::json& header, std::size_t data_start,
                           const char* key, std::int64_t width) {
     const auto it = header.find(key);
-    if (it == header.end()) throw std::runtime_error(std::string("no '") + key + "' tensor");
+    if (it == header.end()) throw JobFailure(ErrorReason::ModelUnusable, std::string("no '") + key + "' tensor");
     const auto dtype_name = it->at("dtype").get<std::string>();
     const auto shape = it->at("shape").get<std::vector<std::int64_t>>();
     const auto offsets = it->at("data_offsets").get<std::vector<std::uint64_t>>();
@@ -67,16 +68,16 @@ torch::Tensor read_matrix(const std::vector<char>& bytes, const nlohmann::json& 
     if (dtype_name == "F32") { dtype = torch::kFloat32; element = 4; }
     else if (dtype_name == "F16") { dtype = torch::kFloat16; element = 2; }
     else if (dtype_name == "BF16") { dtype = torch::kBFloat16; element = 2; }
-    else throw std::runtime_error(std::string("'") + key + "' is " + dtype_name);
+    else throw JobFailure(ErrorReason::ModelUnusable, std::string("'") + key + "' is " + dtype_name);
     if (shape.size() != 2 || shape[1] != width || shape[0] < 1 || shape[0] > kMaxVectors)
-        throw std::runtime_error(std::string("'") + key + "' is not [1.." + std::to_string(kMaxVectors) +
+        throw JobFailure(ErrorReason::ModelUnusable, std::string("'") + key + "' is not [1.." + std::to_string(kMaxVectors) +
                                  ", " + std::to_string(width) + "]");
     // (each bound by subtraction from a known size: nothing here can wrap)
     const std::uint64_t data_bytes = bytes.size() - data_start;
     const std::uint64_t wanted = static_cast<std::uint64_t>(shape[0]) * static_cast<std::uint64_t>(shape[1]) * element;
     if (offsets.size() != 2 || offsets[0] > offsets[1] || offsets[1] > data_bytes ||
         offsets[1] - offsets[0] != wanted)
-        throw std::runtime_error(std::string("'") + key + "' has bad offsets");
+        throw JobFailure(ErrorReason::ModelUnusable, std::string("'") + key + "' has bad offsets");
     // (copied into a tensor of its own: the bytes sit at whatever alignment the header left them)
     auto raw = torch::empty({shape[0], shape[1]}, torch::TensorOptions().dtype(dtype));
     std::memcpy(raw.data_ptr(), bytes.data() + data_start + offsets[0], static_cast<std::size_t>(wanted));
@@ -89,16 +90,16 @@ std::pair<torch::Tensor, torch::Tensor> read_pair(const std::vector<char>& bytes
     for (int i = 7; i >= 0; --i)
         header_bytes = (header_bytes << 8) | static_cast<unsigned char>(bytes[static_cast<std::size_t>(i)]);
     if (header_bytes == 0 || header_bytes > kMaxHeaderBytes || header_bytes > bytes.size() - 8)
-        throw std::runtime_error("not a safetensors file");
+        throw JobFailure(ErrorReason::ModelUnusable, "not a safetensors file");
     const auto header = nlohmann::json::parse(bytes.begin() + 8,
                                               bytes.begin() + 8 + static_cast<std::ptrdiff_t>(header_bytes));
-    if (!header.is_object()) throw std::runtime_error("not a safetensors file");
+    if (!header.is_object()) throw JobFailure(ErrorReason::ModelUnusable, "not a safetensors file");
     const std::size_t data_start = 8 + static_cast<std::size_t>(header_bytes);
     auto left = read_matrix(bytes, header, data_start, "clip_l", 768);
     auto right = read_matrix(bytes, header, data_start, "clip_g", 1280);
-    if (left.size(0) != right.size(0)) throw std::runtime_error("clip_l and clip_g differ in vector count");
+    if (left.size(0) != right.size(0)) throw JobFailure(ErrorReason::ModelUnusable, "clip_l and clip_g differ in vector count");
     if (!torch::isfinite(left).all().item<bool>() || !torch::isfinite(right).all().item<bool>())
-        throw std::runtime_error("non-finite values");
+        throw JobFailure(ErrorReason::ModelUnusable, "non-finite values");
     return {std::move(left), std::move(right)};
 }
 
@@ -128,12 +129,18 @@ SdxlPromptEmbedding load_prompt_embedding(const std::filesystem::path& file, std
     embedding.name = prompt_embedding_word(key);
     try {
         const auto bytes = read_file(file);
-        if (sha256_of(bytes) != key) throw std::runtime_error("its content changed");
+        // (a file replaced since it was registered is another file: this one is not here)
+        if (sha256_of(bytes) != key) throw JobFailure(ErrorReason::ModelUnknown, "its content changed");
         auto [left, right] = read_pair(bytes);
         embedding.clip_l = std::move(left);
         embedding.clip_g = std::move(right);
-    } catch (const std::exception& error) {
-        throw std::runtime_error("embedding 'sha256=" + key + "' (" + file.string() + ") does not read: " + error.what());
+    } catch (const nlohmann::json::exception& error) {   // (the header's own bytes)
+        throw JobFailure(ErrorReason::ModelUnusable, "embedding 'sha256=" + key + "' (" + file.string()
+                         + ") does not read: " + error.what());
+    } catch (const std::exception& error) {   // (the reason the read gave, by its type)
+        const auto failure = with_prefix(failure_of(error),
+                                         "embedding 'sha256=" + key + "' (" + file.string() + ") does not read: ");
+        throw JobFailure(failure.reason, failure.message);
     }
     return embedding;
 }

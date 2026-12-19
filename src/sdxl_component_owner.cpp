@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/sdxl_host_blocks.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/component_id.hpp"
@@ -236,7 +237,7 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
     // live one. copy_on's fresh bit is the truth.
     if (!clip_l_loaded_) {
         if (!sdxl_ckpt_)
-            throw std::runtime_error("SDXLPipeline::get_clip_l: no SDXLCheckpoint bound");
+            throw std::logic_error("SDXLPipeline::get_clip_l: no SDXLCheckpoint bound");
         // (a baked checkpoint's label: its row, tenant and eviction weight are the bake's)
         const std::string lbl = sdxl_ckpt_->resolved_lora_sig.empty()
             ? label_ : baked_label(label_, sdxl_ckpt_->resolved_lora_sig);
@@ -266,7 +267,7 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
                          "row was already retiring at copy_on return ({} of 3)",
                          device_.str(), copy.token(), attempt + 1);
             if (attempt >= 2)
-                throw std::runtime_error(
+                throw JobFailure(ErrorReason::Displaced,
                     "CLIP_L weights displaced during load (slot refilled by a "
                     "concurrent load) — retriable, reload on retry");
             await_retire(device_.index(), copy.token());
@@ -311,7 +312,7 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
     spdlog::warn("[{}] CLIP-L load pin did NOT land on token {} — row retired "
                  "at load ({} of 3)", device_.str(), tok_clip_l_, attempt + 1);
     if (attempt >= 2)
-        throw std::runtime_error(
+        throw JobFailure(ErrorReason::Displaced,
             "CLIP_L weights displaced during load (slot refilled by a "
             "concurrent load) — retriable, reload on retry");
     await_retire(device_.index(), tok_clip_l_);
@@ -340,7 +341,7 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
     // per-pipeline loaded flag that resets every job.
     if (!clip_g_loaded_) {
         if (!sdxl_ckpt_)
-            throw std::runtime_error("SDXLPipeline::get_clip_g: no SDXLCheckpoint bound");
+            throw std::logic_error("SDXLPipeline::get_clip_g: no SDXLCheckpoint bound");
         const std::string lbl = sdxl_ckpt_->resolved_lora_sig.empty()
             ? label_ : baked_label(label_, sdxl_ckpt_->resolved_lora_sig);
         const ContentKey key{ModelRef{ModelFamily::SDXL, ModelSubkind::SdxlClipG, lbl},
@@ -359,7 +360,7 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
                          "row was already retiring at copy_on return ({} of 3)",
                          device_.str(), copy.token(), attempt + 1);
             if (attempt >= 2)
-                throw std::runtime_error(
+                throw JobFailure(ErrorReason::Displaced,
                     "CLIP_G weights displaced during load (slot refilled by a "
                     "concurrent load) — retriable, reload on retry");
             await_retire(device_.index(), copy.token());
@@ -389,7 +390,7 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
     spdlog::warn("[{}] CLIP-G load pin did NOT land on token {} — row retired "
                  "at load ({} of 3)", device_.str(), tok_clip_g_, attempt + 1);
     if (attempt >= 2)
-        throw std::runtime_error(
+        throw JobFailure(ErrorReason::Displaced,
             "CLIP_G weights displaced during load (slot refilled by a "
             "concurrent load) — retriable, reload on retry");
     await_retire(device_.index(), tok_clip_g_);
@@ -464,7 +465,7 @@ SDXLUNet& SDXLPipeline::get_unet() {
                          "({} of 3)",
                          device_.str(), copy.token(), attempt + 1);
             if (attempt >= 2)
-                throw std::runtime_error(
+                throw JobFailure(ErrorReason::Displaced,
                     "UNet weights displaced during load (slot refilled by a "
                     "concurrent load) — retriable, reload on retry");
             // NOT published: `copy` destructs here, the master re-materialises
@@ -531,7 +532,7 @@ SDXLUNet& SDXLPipeline::get_unet() {
                          "copy retired between jobs ({} of 3)",
                          device_.str(), tok_unet_, attempt + 1);
             if (attempt >= 2)
-                throw std::runtime_error(
+                throw JobFailure(ErrorReason::Displaced,
                     "UNet weights displaced during load (slot refilled by a "
                     "concurrent load) — retriable, reload on retry");
             await_retire(device_.index(), tok_unet_);
@@ -621,7 +622,7 @@ AutoencoderKL SDXLPipeline::get_vae() {
         handle = vae_on(sdxl_ckpt_->vae_payload.valid() ? sdxl_ckpt_->vae_payload : component_payload(*sdxl_ckpt_->vae),
             /*standalone=*/false, device_, label_, dtype, prepared_unet_->vae_representation, streamed, lane_slot());
     } else {
-        throw std::runtime_error(
+        throw std::logic_error(
             "SDXLPipeline::get_vae: no override VAE and no embedded VAE "
             "on the prepared SDXLCheckpoint");
     }
@@ -633,7 +634,7 @@ AutoencoderKL SDXLPipeline::get_vae() {
     spdlog::warn("[{}] VAE load pin did NOT land on token {} — row retired "
                  "at load ({} of 3)", device_.str(), tok_vae_, attempt + 1);
     if (attempt >= 2)
-        throw std::runtime_error(
+        throw JobFailure(ErrorReason::Displaced,
             "VAE weights displaced during load (slot refilled by a "
             "concurrent load) — retriable, reload on retry");
     await_retire(device_.index(), tok_vae_);

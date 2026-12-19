@@ -1,3 +1,5 @@
+#include "foxburrow/failure.hpp"
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/llm_service.hpp"
 
 #include "foxburrow/gemma4_attention.hpp"
@@ -111,7 +113,8 @@ void LlmService::load() {
         // allocator took it.
         const auto card_free = [] {
             std::size_t free = 0, total = 0;
-            if (cudaMemGetInfo(&free, &total) != cudaSuccess) throw std::runtime_error("cudaMemGetInfo failed");
+            if (const auto status = cudaMemGetInfo(&free, &total); status != cudaSuccess)
+                throw_cuda_error(status, "cudaMemGetInfo failed");
             return free;
         };
         gemma4::EngineConfig config;

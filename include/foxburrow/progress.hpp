@@ -8,6 +8,7 @@
 // When no hook is installed (most call sites today), both functions
 // are cheap no-ops.
 
+#include "foxburrow/failure.hpp"
 #include <c10/core/Device.h>
 
 #include <functional>
@@ -61,8 +62,8 @@ void report_active_stage(c10::Device d, PipelineStage stage);
 // NOT events::StageCancelled -- that is the EventBus notification published
 // after the fact. This is the control-flow signal that unwinds the running
 // stage, thrown from inside a pipeline loop and caught by the GpuRunner.
-struct CancelledSignal : std::runtime_error {
-    CancelledSignal() : std::runtime_error("stage cancelled") {}
+struct CancelledSignal : JobFailure {
+    CancelledSignal() : JobFailure(ErrorReason::Cancelled, "stage cancelled") {}
 };
 
 bool cancel_requested();

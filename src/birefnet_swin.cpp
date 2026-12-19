@@ -173,7 +173,7 @@ torch::Tensor SwinBlockImpl::forward(const torch::Tensor& x_in,
                                      const torch::Tensor& attn_mask, int H, int W)
 {
     if (H <= 0 || W <= 0)
-        throw std::runtime_error("SwinBlock: invalid invocation geometry");
+        throw std::logic_error("SwinBlock: invalid invocation geometry");
 
     const auto B = x_in.size(0);
     const auto L = x_in.size(1);

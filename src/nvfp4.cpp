@@ -1,3 +1,4 @@
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
@@ -34,7 +35,7 @@ static torch::Tensor from_blocked_scale(const torch::Tensor& stored,
     const int64_t ncb = (cols + 3) / 4;
     const int64_t padded_rows = nrb * 128;
     const int64_t padded_cols = ncb * 4;
-    TORCH_CHECK(stored.numel() == padded_rows * padded_cols,
+    FB_CHECK_REASON(stored.numel() == padded_rows * padded_cols, ::foxburrow::ErrorReason::ModelUnusable,
                 "nvfp4: blocked scale has ", stored.numel(), " elements, expected ",
                 padded_rows * padded_cols, " for [", rows, ",", cols, "]");
 

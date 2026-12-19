@@ -1,4 +1,5 @@
 #include "foxburrow/host_block_source.hpp"
+#include "foxburrow/failure.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/model_loader_gate.hpp"
@@ -220,11 +221,9 @@ public:
         weights_->for_each_host_alloc(visit);
     }
     std::size_t capacity() const noexcept override { return manifest_->blocks().size(); }
-    void cancel() noexcept override { cancelled_.store(true); }
     void retain_after_failed_copy() noexcept override {}
     std::future<HostBlockLease> request(std::size_t block) override {
         try {
-            if (cancelled_.load()) throw std::runtime_error("host block source cancelled");
             (void)manifest_->blocks().at(block);
             std::promise<HostBlockLease> promise;
             promise.set_value({block, weights_});
@@ -234,7 +233,6 @@ public:
 private:
     std::shared_ptr<const HostBlockManifest> manifest_;
     std::shared_ptr<const Weights> weights_;
-    std::atomic<bool> cancelled_{false};
 };
 
 struct PagedState {
@@ -288,7 +286,11 @@ public:
                 std::move(scratch_backing), std::move(scratch), false});
         }
     }
-    ~PagedSource() override { cancel(); }
+    // (its owner tore it down: a read still in flight publishes nothing)
+    ~PagedSource() override {
+        std::lock_guard lock(state_->mutex);
+        state_->cancelled.store(true);
+    }
     const HostBlockManifest& manifest() const noexcept override { return *state_->manifest; }
     bool paged() const noexcept override { return true; }
     void for_each_host_alloc(const HostAllocationVisitor& visit) const override {
@@ -307,20 +309,16 @@ public:
         state_->cancelled.store(true);
         state_->retained_after_failed_copy.store(state_);
     }
-    void cancel() noexcept override {
-        std::lock_guard lock(state_->mutex);
-        state_->cancelled.store(true);
-    }
     std::future<HostBlockLease> request(std::size_t block) override {
         try {
             (void)state_->manifest->blocks().at(block);
             auto hold = std::make_shared<SlotHold>();
             // Do not arm the return token until a slot has actually been taken.
             std::size_t index = state_->slots.size();
-            if (!state_->current()) throw std::runtime_error("host block attempt retired");
+            if (!state_->current()) throw JobFailure(ErrorReason::Displaced, "host block attempt retired");
             {
                 std::lock_guard lock(state_->mutex);
-                if (state_->cancelled.load()) throw std::runtime_error("host block source cancelled");
+                if (state_->cancelled.load()) throw JobFailure(ErrorReason::Displaced, "host block source cancelled");
                 for (std::size_t i = 0; i < state_->slots.size(); ++i)
                     if (!state_->slots[i].busy) { index = i; break; }
                 if (index == state_->slots.size())
@@ -339,11 +337,12 @@ public:
                     CpuPreparationThreadScope local_tensor_work;
                     const auto state_owner = hold->state;
                     auto& state = *state_owner;
-                    if (!state.current()) throw std::runtime_error("host block attempt retired");
+                    if (!state.current()) throw JobFailure(ErrorReason::Displaced, "host block attempt retired");
                     const auto& descriptor = state.manifest->blocks()[block];
                     const auto& slot = state.slots[hold->index];
                     const auto disk_permit = model_loader_gate().acquire();
-                    if (!state.current()) throw std::runtime_error("host block attempt retired while waiting for source admission");
+                    if (!state.current()) throw JobFailure(ErrorReason::Displaced,
+                                                          "host block attempt retired while waiting for source admission");
                     SafetensorsReadSession reader(state.manifest->source(), state.manifest->header());
                     auto weights = std::make_shared<Weights>(state.manifest->identity(), "",
                         descriptor.tensors.empty() ? c10::kHalf : descriptor.tensors.front().identity.dtype,
@@ -351,14 +350,14 @@ public:
                     weights->retain_storage(slot.weights);
                     for (const auto& tensor : descriptor.tensors) {
                         if (tensor.derived) continue;
-                        if (!state.current()) throw std::runtime_error("host block attempt retired");
+                        if (!state.current()) throw JobFailure(ErrorReason::Displaced, "host block attempt retired");
                         auto value = torch::from_blob(slot.weights->data() + tensor.offset, tensor.shape,
                             [hold](void*) {}, torch::TensorOptions().device(torch::kCPU).dtype(tensor.identity.dtype));
                         reader.read_into(tensor.identity.source_key, value, slot.window);
                         weights->insert(tensor.identity.weight_key, std::move(value));
                     }
                     for (const auto& transform : descriptor.transforms) {
-                        if (!state.current()) throw std::runtime_error("host transform attempt retired");
+                        if (!state.current()) throw JobFailure(ErrorReason::Displaced, "host transform attempt retired");
                         if (!slot.input || !slot.scratch)
                             throw std::logic_error("host transform has no funded input/scratch backing");
                         const auto& operation = *transform.operation;
@@ -383,11 +382,12 @@ public:
                     // becomes visible. A fast consumer may recycle it before
                     // this producer closure has returned.
                     hold.reset();
-                    if (!state.current()) throw std::runtime_error("host block attempt retired before publication");
+                    if (!state.current())
+                        throw JobFailure(ErrorReason::Displaced, "host block attempt retired before publication");
                     {
                         std::lock_guard lock(state.mutex);
                         if (state.cancelled.load())
-                            throw std::runtime_error("host block source cancelled before publication");
+                            throw JobFailure(ErrorReason::Displaced, "host block source cancelled before publication");
                         promise->set_value({block, std::move(weights)});
                     }
                 } catch (...) { promise->set_exception(std::current_exception()); }

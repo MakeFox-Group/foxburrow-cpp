@@ -1,6 +1,7 @@
 // Hand-written FP8 GEMMs for SDXL's UNet linears: the variant registry, the per-card table
 // and the dispatch. The kernels are sdxl_fp8_gemm_kernels.cuh; tools/sdxl_kernels measures
 // every variant on every census shape per card and writes the table this reads.
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/sdxl_fp8_gemm.hpp"
 
 #include "sdxl_fp8_gemm_kernels.cuh"
@@ -360,7 +361,7 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
         amax_tensor = at::empty({1}, x_fp8.options().dtype(at::kFloat));
         amax = amax_tensor.data_ptr<float>();
         if (const auto e = cudaMemsetAsync(amax, 0, sizeof(float), stream); e != cudaSuccess)
-            throw std::runtime_error(std::string("fp8 GEGLU amax: ") + cudaGetErrorString(e));
+            throw_cuda_error(e, "fp8 GEGLU amax");
     }
     const auto status = launch(
         reinterpret_cast<const uint8_t*>(x_fp8.const_data_ptr()), reinterpret_cast<const uint8_t*>(w_fp8.const_data_ptr()),
@@ -370,7 +371,7 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
         x_scale.const_data_ptr<float>(), w_scale.const_data_ptr<float>(), static_cast<int>(M), static_cast<int>(N),
         static_cast<int>(K), stream, nullptr, amax);
     if (status != cudaSuccess)
-        throw std::runtime_error(std::string("fp8 GEMM ") + variant->name + ": " + cudaGetErrorString(status));
+        throw_cuda_error(status, std::string("fp8 GEMM ") + variant->name);
     if (amax) *geglu_amax = std::move(amax_tensor);
     return true;
 }
@@ -467,7 +468,7 @@ bool conv(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& 
         has_residual ? reinterpret_cast<const __half*>(residual.const_data_ptr()) : nullptr,
         x_scale.const_data_ptr<float>(), w_scale.const_data_ptr<float>(), static_cast<int>(cout), geom, stream);
     if (status != cudaSuccess)
-        throw std::runtime_error(std::string("fp8 convolution ") + variant->name + ": " + cudaGetErrorString(status));
+        throw_cuda_error(status, std::string("fp8 convolution ") + variant->name);
     return true;
 }
 

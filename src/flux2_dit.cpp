@@ -1,3 +1,4 @@
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/attention_plan.hpp"
 // Flux2DiT — Klein-9B[-kv] rectified-flow DiT. Mirrors
 // black-forest-labs/flux2 src/flux2/model.py.
@@ -372,8 +373,9 @@ torch::Tensor SingleStreamBlockImpl::forward(
 void Flux2DiTImpl::reset() {
     // Positional embedder is a stateless helper, but we need its config now.
     const int pe_dim = params_.head_dim();
-    TORCH_CHECK(
+    FB_CHECK_REASON(
         std::accumulate(params_.axes_dim.begin(), params_.axes_dim.end(), 0) == pe_dim,
+        ::foxburrow::ErrorReason::ModelUnusable,
         "Flux2DiT: sum(axes_dim) (",
         std::accumulate(params_.axes_dim.begin(), params_.axes_dim.end(), 0),
         ") must equal head_dim (", pe_dim, ")");

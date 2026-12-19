@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/shared_module_guard.hpp"
@@ -106,7 +107,7 @@ void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
     // (two messages: the ring's memory refused is the card's state at that instant and re-routes as capacity,
     // see classify_error; an entry the arena will not hand out is a guard or an abandoned arena, a fault)
     if (!arena->ensure_ring(ring_owner_, layout.hash, depth, ring_bytes_.at(layout.hash), tenant_))
-        throw std::logic_error("committed streaming module ring could not be materialized");
+        throw JobFailure(ErrorReason::StreamRingUnfunded, "committed streaming module ring could not be materialized");
     if (!arena->begin_ring_block(ring_owner_, layout.hash, block_seq_, depth))
         throw std::logic_error("committed streaming module ring entry is unavailable");
     struct RingScope {
@@ -189,7 +190,7 @@ void BlockPrefetcher::prefetch_via_loader(std::string_view layout_name,
     ring_bytes_[found->layout_hash] = found->entry_bytes;
     const auto depth = static_cast<std::uint32_t>(lookahead_ + 1);
     if (!arena->ensure_ring(ring_owner_, found->layout_hash, depth, found->entry_bytes, tenant_))
-        throw std::logic_error("committed streaming ring could not be materialized");
+        throw JobFailure(ErrorReason::StreamRingUnfunded, "committed streaming ring could not be materialized");
     if (!copy_stream_) {
         c10::cuda::CUDAGuard device_guard(device_);
         copy_stream_ = at::cuda::getStreamFromPool(false, device_.index());

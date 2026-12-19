@@ -1,3 +1,4 @@
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_operator.hpp"
 #include "foxburrow/size_class.hpp"
@@ -42,8 +43,10 @@ void initialize_planning_blaslt(int device) {
     if (handle) return;
     C10_CUDA_CHECK(cudaSetDevice(device));
     const auto status = cublasLtCreate(&handle);
-    TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS, "BLASLt planning handle initialization failed: ",
-                at::cuda::blas::_cublasGetErrorEnum(status));
+    if (status != CUBLAS_STATUS_SUCCESS)
+        throw ::foxburrow::LibraryFailure(::foxburrow::Library::Cublas, status,
+            c10::str("BLASLt planning handle initialization failed: ",
+                     at::cuda::blas::_cublasGetErrorEnum(status)));
     // Device abandonment is final until process exit. Keeping this immutable
     // query handle alive preserves the native storage measured at boot.
 }
@@ -55,8 +58,9 @@ std::mutex caps_mutex;
 std::unordered_map<int, bool> caps;
 
 void checked(cublasStatus_t status, const char* operation) {
-    TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS, "nvfp4: ", operation,
-                " failed: ", at::cuda::blas::_cublasGetErrorEnum(status));
+    if (status != CUBLAS_STATUS_SUCCESS)
+        throw LibraryFailure(Library::Cublas, status,
+                             c10::str("nvfp4: ", operation, " failed: ", at::cuda::blas::_cublasGetErrorEnum(status)));
 }
 struct Matmul {
     cublasLtMatmulDesc_t value = nullptr;
@@ -122,7 +126,8 @@ std::shared_ptr<const LinearPlan> prepare_linear(int device, std::int64_t m,
     auto* arena = fb::FbCudaAllocator::instance().arena(device);
     TORCH_CHECK(arena, "nvfp4: planning requires a managed physical arena");
     auto claim = arena->driver_claim();
-    TORCH_CHECK(claim, "nvfp4: algorithm planning device is unavailable or capturing");
+    FB_CHECK_REASON(claim, ErrorReason::CardUnavailable,
+                    "nvfp4: algorithm planning device is unavailable or capturing");
     c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
     C10_CUDA_CHECK(cudaSetDevice(device));
     Matmul operation;
@@ -145,11 +150,13 @@ std::shared_ptr<const LinearPlan> prepare_linear(int device, std::int64_t m,
     int count = 0;
     const auto selection = cublasLtMatmulAlgoGetHeuristic(planning_blaslt(device), operation.value,
         a.value, b.value, c.value, d.value, preference.value, 1, &selected, &count);
-    TORCH_CHECK(selection == CUBLAS_STATUS_SUCCESS, "nvfp4: algorithm selection failed for cuda:", device,
-        " ", m, "x", n, "x", k, " bias=", with_bias, " workspace_limit=", limit, ": ",
-        at::cuda::blas::_cublasGetErrorEnum(selection));
-    TORCH_CHECK(count > 0 && selected.state == CUBLAS_STATUS_SUCCESS && selected.workspaceSize <= limit,
-        "nvfp4: no supported planned GEMM algorithm for ", m, "x", n, "x", k);
+    if (selection != CUBLAS_STATUS_SUCCESS)
+        throw LibraryFailure(Library::Cublas, selection, c10::str(
+            "nvfp4: algorithm selection failed for cuda:", device, " ", m, "x", n, "x", k, " bias=", with_bias,
+            " workspace_limit=", limit, ": ", at::cuda::blas::_cublasGetErrorEnum(selection)));
+    // (no algorithm for this shape on this card: cuBLASLt declined it, and another card's may not)
+    FB_CHECK_REASON(count > 0 && selected.state == CUBLAS_STATUS_SUCCESS && selected.workspaceSize <= limit,
+        ErrorReason::LibraryRefused, "nvfp4: no supported planned GEMM algorithm for ", m, "x", n, "x", k);
     auto plan = std::make_shared<LinearPlan>();
     plan->cuda_index = device; plan->m = m; plan->n = n; plan->k = k;
     plan->with_bias = with_bias; plan->workspace_bytes = aligned_device_tensor_bytes(selected.workspaceSize);
@@ -263,7 +270,7 @@ at::Tensor nvfp4_linear(const at::Tensor& input, const at::Tensor& weight,
     auto* arena = fb::FbCudaAllocator::instance().arena(device.index());
     TORCH_CHECK(arena, "nvfp4: execution requires a managed physical arena");
     auto device_claim = arena->device_claim();
-    TORCH_CHECK(device_claim, "nvfp4: execution device is unavailable");
+    FB_CHECK_REASON(device_claim, ErrorReason::CardUnavailable, "nvfp4: execution device is unavailable");
     fb::LifetimeScope transient(fb::Lifetime::Transient);
     ScaleTiles tiles;
     auto [packed, block_scale, global_scale] = quant_activation_cuda(input, &tiles);

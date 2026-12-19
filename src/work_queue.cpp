@@ -290,7 +290,7 @@ bool WorkQueue::admit_stage_dag(const Job& expected_attempt,
     for (std::size_t i = 0; i < stages.size(); ++i) {
         auto check = [&](const OutputRef& ref, const char* kind) {
             if (ref.producer_index < 0 || ref.producer_index >= static_cast<int>(i)) {
-                throw std::runtime_error(
+                throw std::logic_error(
                     "admit_stage_dag: " + index_to_id[i] + " has a " + kind +
                     " edge to out-of-order producer_index " +
                     std::to_string(ref.producer_index) + " (must be 0.." + std::to_string(i) + "-1)");
@@ -931,7 +931,6 @@ void WorkQueue::on_stage_failed(const StageId& id, Failure failure) {
             if (owner_state == JobState::Done || owner_state == JobState::Failed
                 || owner_state == JobState::Cancelled) return;
         }
-        it->second.stage->set_error(failure.message);
         it->second.stage->set_state(StageState::Failed);
         job_id = it->second.stage->job_id();
 
@@ -970,7 +969,6 @@ void WorkQueue::on_stage_failed(const StageId& id, Failure failure) {
                 auto st = s->second.stage->state();
                 if (st != StageState::Done && st != StageState::Failed
                     && st != StageState::Cancelled) {
-                    s->second.stage->set_error("cascade from " + id);
                     s->second.stage->set_state(StageState::Failed);
                     cascaded_failed.emplace_back(sid, job_id);
                 }

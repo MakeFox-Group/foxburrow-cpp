@@ -1,5 +1,6 @@
 #include "foxburrow/log_sink.hpp"   // the log object of status
 #include "foxburrow/lora_structure.hpp"   // the classify answer's structure_error
+#include "foxburrow/failure.hpp"
 #include "foxburrow/ascii_case.hpp"
 #include "foxburrow/job_wait_clock.hpp"
 #include "foxburrow/plan_cache.hpp"
@@ -402,10 +403,13 @@ nlohmann::json attempt_epoch_field(foxburrow::Epoch epoch) {
 // A failure on the wire, everywhere one is written (job_event, result_ready, the outbox terminal, the REST
 // answers): its unchanged text, the class the bot has always switched on (the reason's, failure.hpp's table)
 // and the reason itself (plan DESIGN 9.2: additive, an older bot ignores it).
+void put_failure_class(nlohmann::json& out, foxburrow::ErrorReason reason) {
+    out["error_class"]  = std::string(foxburrow::to_wire(foxburrow::wire_class(reason)));
+    out["error_reason"] = std::string(foxburrow::to_wire(reason));
+}
 void put_failure(nlohmann::json& out, const foxburrow::Failure& failure) {
-    out["error"]        = failure.message;
-    out["error_class"]  = std::string(foxburrow::to_wire(foxburrow::wire_class(failure.reason)));
-    out["error_reason"] = std::string(foxburrow::to_wire(failure.reason));
+    out["error"] = failure.message;
+    put_failure_class(out, failure.reason);
 }
 struct TerminalRecord {
     std::string terminal_token;
@@ -602,7 +606,11 @@ void append_terminal_outbox(nlohmann::json& out) {
             {"epoch_seq", rec.epoch_seq},
             {"terminal_token", rec.terminal_token},
         };
-        if (rec.failure) put_failure(terminal, *rec.failure);
+        if (rec.failure) {
+            // (the text only when there is one, as the outbox always wrote it)
+            if (!rec.failure->message.empty()) terminal["error"] = rec.failure->message;
+            put_failure_class(terminal, rec.failure->reason);
+        }
         if (rec.waited_ms >= 0) terminal["waited_ms"] = rec.waited_ms;
         if (rec.served_ms >= 0) terminal["served_ms"] = rec.served_ms;
         terms.push_back(std::move(terminal));
@@ -3384,7 +3392,8 @@ void ws_handle_claim(WSSession& session,
             // where [sdxl] fp8 promotes it. Anima's base is never fp8 here.
             if (!train.allow_fp8_base && train.family == foxburrow::ModelFamily::SDXL
                 && foxburrow::runtime_tuning().sdxl.fp8_enabled)
-                throw std::runtime_error("invalid training request: this burrow keeps the SDXL base in fp8 "
+                throw JobFailure(ErrorReason::RequestInvalid,
+                    "invalid training request: this burrow keeps the SDXL base in fp8 "
                                          "and the request does not allow an fp8 base");
             // The job id names a directory; refuse one that is not a plain name.
             (void)foxburrow::train_job_directory(job_id);
@@ -7802,6 +7811,7 @@ void handle_one_request(
                 if (auto p = j.pinned_gpu()) out["pinned_gpu"] = *p;
                 const auto& err = terminal.error;
                 if (!err.empty()) out["error"] = err;
+                if (terminal.state == foxburrow::JobState::Failed) put_failure_class(out, terminal.reason);
                 // Metadata only — this runs for EVERY job in the map, so
                 // copying each full payload here would be gratuitous.
                 const auto rm = j.result_meta();
@@ -8015,9 +8025,11 @@ void handle_one_request(
                 const auto terminal = jp->terminal_snapshot();
                 const auto state = terminal.state;
                 if (state == foxburrow::JobState::Failed) {
+                    nlohmann::json typed;
+                    put_failure_class(typed, terminal.reason);
                     auto r = make_error_response(req.version(), req.keep_alive(),
                         http::status::internal_server_error,
-                        "job failed: " + terminal.error, "job_failed");
+                        "job failed: " + terminal.error, "job_failed", typed);
                     write_http(socket, r, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;

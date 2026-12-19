@@ -1,4 +1,5 @@
 #include "foxburrow/state_dict_loader.hpp"
+#include "foxburrow/failure.hpp"
 
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/pinned_staging.hpp"
@@ -86,10 +87,11 @@ LoadStats bind_prepared_state_dict(torch::nn::Module& module, SafetensorsFile& w
     const auto prepare = [&](const auto& named, std::size_t& count) {
         for (const auto& kv : named) {
             const auto key = mapper ? mapper(kv.key()) : std::optional<std::string>(kv.key());
-            if (!key) throw std::runtime_error("required host parameter has no source mapping: " + kv.key());
+            if (!key) throw JobFailure(ErrorReason::ModelUnusable,
+                "required host parameter has no source mapping: " + kv.key());
             const auto entry = weights.get(*key);
             if (!entry || entry->shape != kv.value().sizes().vec())
-                throw std::runtime_error("required host parameter missing or wrong shape: " + *key);
+                throw JobFailure(ErrorReason::ModelUnusable, "required host parameter missing or wrong shape: " + *key);
             const auto dtype = kv.value().is_floating_point() ? float_dtype : kv.value().scalar_type();
             bindings.emplace_back(kv.value(), weights.materialize_ready(*key, dtype));
             consumed.insert(*key);

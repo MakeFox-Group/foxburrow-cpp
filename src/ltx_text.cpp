@@ -1,3 +1,5 @@
+#include "foxburrow/failure.hpp"
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/ltx_text.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/reduction_plan.hpp"
@@ -135,7 +137,7 @@ LtxTextPreparationPlan plan_ltx_text(const ModelSource& source,
     const auto tokenizer = file->prepare_metadata<Gemma3Tokenizer>([&]() {
         const auto proto = file->materialize("spiece_model");
         if (proto.scalar_type() != torch::kUInt8 || !fb::is_contiguous(proto))
-            throw std::runtime_error("LTX tokenizer source must be contiguous bytes");
+            throw JobFailure(ErrorReason::ModelUnusable, "LTX tokenizer source must be contiguous bytes");
         return std::make_shared<const Gemma3Tokenizer>(Gemma3Tokenizer::from_spiece_proto(
             proto.data_ptr<uint8_t>(), fb::weight_bytes(proto)));
     });
@@ -156,7 +158,7 @@ LtxTextPreparationPlan plan_ltx_text(const ModelSource& source,
     const auto account = [&](const Gemma3Tokenizer::Encoded& tokens) {
         if (tokens.ids.size() != tokens.mask.size() || tokens.ids.empty() ||
             tokens.ids.size() > static_cast<std::size_t>(std::numeric_limits<int64_t>::max()))
-            throw std::runtime_error("LTX tokenizer returned an invalid token layout");
+            throw std::logic_error("LTX tokenizer returned an invalid token layout");
         for (const auto size : {checked_product(tokens.ids.size(), row_bytes),
                                checked_product(tokens.mask.size(), sizeof(int64_t))}) {
             const auto aligned = HostWeightSlab::aligned_bytes(size);
@@ -208,7 +210,7 @@ std::shared_ptr<const PreparedLtxText> prepare_ltx_text(
                 if (tokens.ids[i] < 0 || tokens.ids[i] >= table[0])
                     throw std::runtime_error("LTX tokenizer produced a token outside the embedding vocabulary");
                 if (tokens.mask[i] != 0 && tokens.mask[i] != 1)
-                    throw std::runtime_error("LTX tokenizer produced an invalid attention mask");
+                    throw std::logic_error("LTX tokenizer produced an invalid attention mask");
                 std::memcpy(data + i * row_bytes, rows + static_cast<std::size_t>(tokens.ids[i]) * row_bytes,
                             row_bytes);
                 prompt.real_tokens += tokens.mask[i];
@@ -265,7 +267,8 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
     TORCH_CHECK(plan, "LTX text load requires its selected projection representation");
     const auto make_projection = [&](const std::string& key, nn::Linear& linear, bool registered) {
         const auto entry = proj_f.get(key + ".weight");
-        TORCH_CHECK(entry && entry->shape.size() == 2, "missing LTX text projection: ", key);
+        FB_CHECK_REASON(entry && entry->shape.size() == 2, ::foxburrow::ErrorReason::ModelUnusable,
+                        "missing LTX text projection: ", key);
         {
             MetaAllocationTracePause pause;
             ShapeModuleConstructionScope shape;

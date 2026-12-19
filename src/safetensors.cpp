@@ -1,4 +1,5 @@
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/failure.hpp"
 #include "foxburrow/model_file_unreadable.hpp"
 #include "foxburrow/stage_resource_plan.hpp"   // PlannedBeforePreparation
 #include "foxburrow/safetensors_metadata.hpp"
@@ -894,7 +895,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
 
         const auto& v = it.value();
         if (!v.contains("dtype") || !v.contains("shape") || !v.contains("data_offsets")) {
-            throw std::runtime_error("safetensors entry missing required fields: " + key);
+            throw JobFailure(ErrorReason::ModelUnusable, "safetensors entry missing required fields: " + key);
         }
 
         TensorEntry e;
@@ -913,7 +914,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         const auto start = offs[0].get<std::uint64_t>();
         const auto end = offs[1].get<std::uint64_t>();
         if (end < start || end > data_section_bytes) {
-            throw std::runtime_error("safetensors data_offsets out of range for: " + key);
+            throw JobFailure(ErrorReason::ModelUnusable, "safetensors data_offsets out of range for: " + key);
         }
 
         // Header-only opens have NO data section, and a null-plus-offset
@@ -1076,7 +1077,7 @@ torch::Tensor SafetensorsFile::materialize(std::string_view key) {
                                source_path_.string() + " (key " + std::string(key) + ")");
     auto it = index_.find(std::string(key));
     if (it == index_.end()) {
-        throw std::out_of_range("safetensors key not found: " + std::string(key));
+        throw JobFailure(ErrorReason::ModelUnusable, "safetensors key not found: " + std::string(key));
     }
     const TensorEntry& e = it->second;
     if (e.bytes != 0 && e.data == nullptr)
@@ -1104,7 +1105,7 @@ const torch::Tensor& SafetensorsFile::materialize_ready(std::string_view key,
                                source_path_.string() + " (key " + std::string(key) + ")");
     auto it = index_.find(std::string(key));
     if (it == index_.end()) {
-        throw std::out_of_range("safetensors key not found: " + std::string(key));
+        throw JobFailure(ErrorReason::ModelUnusable, "safetensors key not found: " + std::string(key));
     }
     const TensorEntry& e = it->second;
     if (e.bytes != 0 && e.data == nullptr)

@@ -1,3 +1,4 @@
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/numa.hpp"
 
@@ -793,8 +794,7 @@ LoadStats Weights::load_into(torch::nn::Module& module,
 
     if (copy_stream.has_value()) {
         if (const auto e = cudaStreamSynchronize(copy_stream->stream()); e != cudaSuccess)
-            throw std::runtime_error(std::string("Weights::load_into: copy stream failed: ") +
-                                     cudaGetErrorString(e));
+            throw_cuda_error(e, "Weights::load_into: copy stream failed");
     }
 
     // Informational: tensors we hold that the module didn't ask for.

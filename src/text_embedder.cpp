@@ -1,3 +1,4 @@
+#include "foxburrow/failure.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/text_embedder.hpp"
@@ -92,7 +93,8 @@ TextEmbedderShape shape_of(const std::filesystem::path& dir) {
     if (g.vocabulary <= 0 || g.hidden <= 0 || g.layers <= 0 || g.heads <= 0 || g.kv_heads <= 0 ||
         g.head_width <= 0 || g.head_width % 2 || g.heads % g.kv_heads || g.intermediate <= 0 ||
         shape.max_positions < kTextEmbedMaxTokens)
-        throw std::runtime_error("text embedder " + dir.filename().string() + ": invalid geometry in config.json");
+        throw JobFailure(ErrorReason::ModelUnusable,
+            "text embedder " + dir.filename().string() + ": invalid geometry in config.json");
     return shape;
 }
 

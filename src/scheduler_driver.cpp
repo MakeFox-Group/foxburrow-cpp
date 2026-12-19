@@ -1826,8 +1826,15 @@ void SchedulerDriver::plan_worker() {
                     for (auto& [sizes, asked_shape] : plan::binding_history(choice.family, choice.op, choice.symbols)) {
                         if (chosen.size() >= kProbesPerBuild) break;
                         if (std::ranges::find(choice.built, sizes) != choice.built.end()) continue;
+                        // (only what this job's own shape names: a history entry written when the family's
+                        //  shape named more, Anima's steps, moves nothing else)
+                        std::erase_if(asked_shape, [&](const auto& named) {
+                            return std::ranges::none_of(choice.shape, [&](const auto& own) {
+                                return own.first == named.first;
+                            });
+                        });
                         // (the job's own shape plans the job's own sizes: nothing to probe)
-                        if (asked_shape.empty() || asked_shape == choice.shape) continue;
+                        if (asked_shape.size() != choice.shape.size() || asked_shape == choice.shape) continue;
                         // (a size that ran, or is queued, takes none of the build's places: the sizes
                         //  after it in the history are reached)
                         {

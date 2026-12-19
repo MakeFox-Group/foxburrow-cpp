@@ -535,6 +535,7 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
                 // next map (set_cache_map clears the set); a pending (job-origin)
                 // entry for an unknown stem is dropped as before.
                 if (c.reason == "map") { std::lock_guard lk(mu_); map_unknown_.insert(c.stem); }
+                disp_.registry().prioritize_known(c.stem);   // (on disk and not ready: hashed next)
                 drop_pending();
                 continue;
             }

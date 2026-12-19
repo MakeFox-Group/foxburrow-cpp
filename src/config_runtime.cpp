@@ -296,7 +296,7 @@ void apply_gpu_model_gates(
                 registry.find_checkpoint(base).has_value()
                 || registry.find_lora(base).has_value();
             if (!known) {
-                spdlog::warn("[GPU-{}] {}: '{}' is not a known model or group",
+                spdlog::warn("[GPU-{}] {}: '{}' is not a known model or group (or its file is not ready yet)",
                              g.uuid, which, m);
             }
         }

@@ -4911,7 +4911,7 @@ std::optional<IntakeRefusal> validate_models_ready(
     };
     // (the job's family, for its LoRAs: the named checkpoint's, else the default one's)
     std::optional<foxburrow::ModelFamily> family;
-    std::vector<std::filesystem::path> used;   // (noted as used today once the whole job is accepted)
+    std::vector<std::filesystem::path> used;   // (noted as used today once every file of the job is found ready)
     if (!p.model.empty()) {
         auto c = reg.find_checkpoint(p.model);
         if (!c)

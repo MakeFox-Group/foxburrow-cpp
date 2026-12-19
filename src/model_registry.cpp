@@ -1257,8 +1257,7 @@ void ModelRegistry::start() {
         }
         // Completion is stored HERE, before anything below observes it, and
         // the guard stores it again on the way out (a throw above lands there
-        // too). From here a lookup miss is a REAL miss and the dispatcher goes
-        // back to calling names unknown.
+        // too).
         discovery_done_.store(true, std::memory_order_release);
 
         // THE GATES SETTLE HERE TOO -- and BEFORE the WS push below, which is
@@ -2084,6 +2083,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
 
         // Register in maps.
         bool name_taken = false;
+        bool queue_it = false;   // (decided under the lock: the entry is another thread's too once registered)
         std::vector<ModelReady> promoted;
         {
             std::unique_lock lock(mu_);
@@ -2113,6 +2113,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 if (!e->sha256_data.empty()) by_sha256_data_[e->sha256_data] = e;
             }
             name_taken = !publish_name_locked(e, promoted);
+            queue_it = !cached_ready || e->status == HashStatus::Rereading;
             // Unknown / ZImageVAE / ZImageTextEncoder kinds wait for the hasher
             // to classify; they go into by_path_ but aren't user-selectable by
             // short-name. The pipeline pulls them via first_zimage_vae() etc.
@@ -2122,7 +2123,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             spdlog::warn("registry: {} registered by path; another model owns its name",
                          de.path().string());
 
-        if (!cached_ready || e->status == HashStatus::Rereading) {
+        if (queue_it) {
             {
                 std::shared_lock rl(mu_);
                 std::lock_guard ql(q_mu_);
@@ -2136,7 +2137,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
 
 void ModelRegistry::enqueue_locked(const std::shared_ptr<ModelEntry>& e, bool reread) {
     if (reread) {
-        reread_.insert_or_assign({-e->last_use_day, e->path.string()}, e);
+        reread_.emplace(std::pair{-e->last_use_day, e->path.string()}, e);
         return;
     }
     fresh_.push_back(e);
@@ -2173,7 +2174,12 @@ void ModelRegistry::write_last_use() {
             std::unique_lock lock(mu_);
             const auto live = by_path_.find(file.string());
             // (a file gone or replaced since has no row of these bytes to mark)
-            if (live == by_path_.end() || live->second->status != HashStatus::Ready) continue;
+            if (live == by_path_.end() || live->second->status != HashStatus::Ready) {
+                // (not marked: the next job that uses the file today notes it again)
+                std::lock_guard lk(use_mu_);
+                use_noted_.erase(file.string());
+                continue;
+            }
             live->second->last_use_day = std::max(live->second->last_use_day, day);
         }
         set_file_extra(file, "lu", std::to_string(day));
@@ -2244,16 +2250,16 @@ void ModelRegistry::hasher_loop() {
         // Count the file as done (whether it hashed cleanly or failed — either
         // way it left the queue) and tick the progress reporter.
         hash_done_.fetch_add(1, std::memory_order_relaxed);
-        // The last file that was NOT yet advertised has been dealt with, and only
-        // headers to read again remain (hours of them, on a library host): the
-        // card gates and the bots get the settle a drained queue gives them now,
-        // not when the re-read ends. (report_hash_progress settles again then,
-        // with what every LoRA turned out to be.)
-        if (!stale && fresh_pending_.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
-            hash_done_.load(std::memory_order_relaxed) < hash_total_.load(std::memory_order_relaxed)) {
-            fire_inventory_settled();
-            if (EventBus* bus = bus_.load(std::memory_order_acquire))
-                bus->publish(RegistryInventorySettled{"hashing"});
+        if (!stale) fresh_pending_.fetch_sub(1, std::memory_order_acq_rel);
+        // A backlog still waits: the gates are settled again on the clock (kBacklogSettleMs), never per
+        // file. (The drain itself settles them, and sends the full inventory, in report_hash_progress.)
+        if (hash_done_.load(std::memory_order_relaxed) < hash_total_.load(std::memory_order_relaxed)) {
+            const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            auto last = backlog_settled_ms_.load(std::memory_order_relaxed);
+            if (now_ms - last >= kBacklogSettleMs &&
+                backlog_settled_ms_.compare_exchange_strong(last, now_ms, std::memory_order_relaxed))
+                fire_inventory_settled();
         }
         report_hash_progress();
     }
@@ -2590,9 +2596,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                 FileVersion::read(work.path) == before) {
                 // Liveness, version validation and every Ready index change
                 // belong to one transaction. No stale second lock acquisition.
-                const auto last_use = e->last_use_day;   // (noted while this worker read the file)
                 *e = std::move(committed);
-                e->last_use_day = std::max(e->last_use_day, last_use);
                 name_taken = !publish_name_locked(e, promoted);
                 by_sha256_[work.sha256] = e;
                 if (!work.sha256_data.empty()) by_sha256_data_[work.sha256_data] = e;
@@ -2609,6 +2613,16 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         // Kept: the payload digests, when the bytes hashed the same (a header
         // re-read for a classifier bump, or a re-hash of an unchanged file).
         if (cache) cache->put_keeping(row, kContentExtraPrefix);
+        // (a use noted between the commit above and this row would be lost with the row's rewrite)
+        {
+            std::int32_t last_use = 0;
+            {
+                std::shared_lock lock(mu_);
+                const auto live = by_path_.find(work.path.string());
+                if (live != by_path_.end() && live->second == e) last_use = e->last_use_day;
+            }
+            if (last_use > work.last_use_day) set_file_extra(work.path, "lu", std::to_string(last_use));
+        }
         // A file read again is said like a new one: it joins the lists only now. (The frames are the
         // inventory's coalesced deltas, a block of names per half second, not one a file.)
         if (EventBus* bus = bus_.load(std::memory_order_acquire))
@@ -2787,7 +2801,9 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
                      moved.name, new_full.string());
     spdlog::info("registry: '{}' moved {} -> {} ({})", moved.name,
                  old_full.string(), new_full.string(),
-                 moved.status == HashStatus::Ready ? "verified identity retained" : "verification pending");
+                 moved.status == HashStatus::Ready ? "verified identity retained"
+                 : moved.status == HashStatus::Rereading ? "hash retained, header still to be read again"
+                 : "verification pending");
     if (old_name == moved.name) {
         // Other bytes under the same name: the name is nobody's until they are hashed, and the lists
         // must hear of it (an entry that is not Ready owns no name).
@@ -2796,7 +2812,7 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
             bus->publish(ModelRemoved{std::string{}, std::string{}, old_name});
     } else {
         if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
-            if (owned_old_name && !name_taken)
+            if (owned_old_name && !name_taken && moved.status == HashStatus::Ready)
                 bus->publish(ModelRenamed{old_name, moved.name, moved.sha256,
                                           moved.kind == ModelKind::LoRA});
             else if (owned_old_name)
@@ -2898,8 +2914,11 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
     // Publish so the WS layer emits a `renamed` inventory_delta (a re-key, not a
     // remove+add). Both the WS command and the inotify cookie path funnel here,
     // so the event is published exactly once per rename.
-    if (EventBus* bus = bus_.load(std::memory_order_acquire))
-        bus->publish(ModelRenamed{std::string(old_stem), new_name, sha256, true});
+    // (Other bytes at the destination: the old name is gone, and the new one is said when it is hashed.)
+    if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
+        if (rehash) bus->publish(ModelRemoved{std::string{}, std::string{}, std::string(old_stem)});
+        else bus->publish(ModelRenamed{std::string(old_stem), new_name, sha256, true});
+    }
     publish_name_promotions(promoted);
 
     return RenameResult::Ok;
@@ -2935,14 +2954,24 @@ std::optional<ModelEntry> ModelRegistry::find_by_hash(std::string_view hash) con
 }
 
 void ModelRegistry::prioritize_known(std::string_view name_or_sha256) {
-    const auto wanted = to_lower(std::string(name_or_sha256));
-    if (wanted.empty()) return;
+    if (name_or_sha256.empty()) return;
+    // Nothing is queued or in a hasher (the usual state): no file can be waiting, so the unknown stems
+    // of every cache map and every refused name cost one comparison.
+    if (hash_done_.load(std::memory_order_relaxed) >= hash_total_.load(std::memory_order_relaxed)) return;
+    const auto same = [](std::string_view a, std::string_view b) {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+            return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+        });
+    };
+    // (a MOSS DiT's distilled variant is its base file under another name)
+    const std::string moss_base = moss_distilled_base(std::string(name_or_sha256));
     std::vector<std::filesystem::path> waiting;
     {
         std::shared_lock lock(mu_);
         for (const auto& [path, e] : by_path_) {
             if (e->status == HashStatus::Ready || e->status == HashStatus::Failed) continue;
-            if (to_lower(e->name) == wanted || (!e->sha256.empty() && e->sha256 == wanted))
+            if (same(e->name, name_or_sha256) || (!e->sha256.empty() && same(e->sha256, name_or_sha256)) ||
+                (!moss_base.empty() && same(e->name, moss_base)))
                 waiting.push_back(e->path);
         }
     }

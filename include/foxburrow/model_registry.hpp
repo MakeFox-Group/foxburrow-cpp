@@ -428,13 +428,9 @@ public:
 
     // Has the background walk finished every tier?
     //
-    // A lookup miss means two DIFFERENT things now that the walk runs in the
-    // background: the name does not exist, or the tier holding it has not been
-    // reached yet. LoRAs are walked LAST and are the bulk of the tree, so the
-    // window is minutes on a large library. Callers use this to tell those
-    // apart and BOUNCE the job as capacity rather than calling a real model
-    // unknown. Deliberately not a wait: the only callers are on lane threads,
-    // where blocking would stall every job queued behind them.
+    // Nothing waits on it and no job is bounced by it: a file the walk has not
+    // reached is not ready, and a job naming it is refused at intake like any
+    // unknown name. Its readers are the gate expansion and the settle replay.
     bool discovery_complete() const { return discovery_done_.load(std::memory_order_acquire); }
 
     // Configured LoRA directories (scanned + watched). The REST upload handler
@@ -602,10 +598,7 @@ private:
     void hasher_loop();
     void process_entry(std::shared_ptr<ModelEntry> e);
 
-    // Put an entry on the hash queue (q_mu_ held). A file that is not advertised
-    // yet (no hash, or a new version) goes AHEAD of every header that only waits
-    // to be read again by the current classifier: those are advertised already
-    // and sit together at the tail.
+    // Put an entry on its hash queue: reread_ for a Rereading one, fresh_ for one to hash.
     // (q_mu_ held; for a reread mu_ too, at least shared: the entry's fields are read)
     void enqueue_locked(const std::shared_ptr<ModelEntry>& e, bool reread);
     void write_last_use();   // hasher thread: note_used's days, to the entries and their cache rows
@@ -687,7 +680,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> by_sha256_;
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> by_sha256_data_;
 
-    // Hash queue. Workers pull from front; new entries pushed to back.
+    // The hash queues (below) and their lock.
     std::mutex q_mu_;
     std::condition_variable q_cv_;
     // THREE queues, served in this order (under q_mu_):
@@ -700,7 +693,8 @@ private:
         bool fresh;   // to be hashed (counted in fresh_pending_), not one to be read again
     };
     std::deque<Queued> prioritized_;
-    std::map<std::pair<std::int32_t, std::string>, std::shared_ptr<ModelEntry>> reread_;  // (-last_use_day, path)
+    // (keyed (-last_use_day, path) as they were when queued; a multimap: two entries may share a key)
+    std::multimap<std::pair<std::int32_t, std::string>, std::shared_ptr<ModelEntry>> reread_;
     std::deque<std::shared_ptr<ModelEntry>> fresh_;
     bool queues_empty_locked() const { return prioritized_.empty() && reread_.empty() && fresh_.empty(); }
     // note_used's record: the day each file was last noted, and the ones not yet written to their rows.
@@ -708,12 +702,13 @@ private:
     std::unordered_map<std::string, std::int32_t> use_noted_;
     std::vector<std::pair<std::filesystem::path, std::int32_t>> use_unwritten_;
     bool use_pending_ = false;   // (under q_mu_) a hasher is asked to write them
-    // Files queued or in a hasher that are to be HASHED:
-    // when the last of them is done while headers still wait to be read again,
-    // the inventory is settled at once (hasher_loop).
+    // Files queued or in a hasher that are to be HASHED (many of them: the per-file log line goes quiet).
     std::atomic<std::uint64_t> fresh_pending_{0};
-
-    // Wake any awaiters when an entry transitions to Ready/Failed.
+    // While a backlog is worked through, the card gates (which hold NAMES expanded from groups) are
+    // settled again every kBacklogSettleMs, so a file that became ready minutes into an hours-long
+    // backlog is under its card's allow/deny lists then and not at the backlog's end. Steady-clock ms.
+    static constexpr std::int64_t kBacklogSettleMs = 5000;
+    std::atomic<std::int64_t> backlog_settled_ms_{0};
 
     std::vector<std::thread> hashers_;
     // Discovery runs OFF the startup path (see start()): the daemon must be

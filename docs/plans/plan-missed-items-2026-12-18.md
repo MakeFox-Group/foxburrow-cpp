@@ -11836,3 +11836,10 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   listed as a single-file tagger until the next sweep sees the sidecar.
 - For 2.5: the side-unit groups are still filled by the Dispatcher (`non_registry_model_groups`); they
   move into the one readiness snapshot there.
+
+### Tier 3 stage 2, TEST 2 (build 73 = audit 22 fixes; glucose restarted 12-19 00:36:25)
+- Warm start: 3074 files, all ready from the cache, 0 to hash (the side units' rows from build 72 were
+  used); JTP-3 seated at its first attempt, 4 s after the restart; 0 error lines.
+- Refusal set: 3 refused + 1 ok (as expected). Cohort round: 6/6, 0 tripwires. (A first run started
+  within a second of the restart found the daemon not yet listening and is not counted.)
+- AUDIT 23 (of the fixes) running.

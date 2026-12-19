@@ -225,12 +225,8 @@ void exact_only(const std::string& why);
 // last 4 passes always run (the template compiler's largest tail). An InPlace body's allocations follow only
 // what the tail covers (its count, the last pass's shorter length), never a pass's position or edges.
 enum class RepeatPasses { Kept, InPlace };
-// `tail_reach`: how many of the last passes the caller's own code makes differ from the middle ones, when that
-// is more than the compiler's largest tail of 4 (a streamed stack's prefetch depth: its last `depth` passes
-// load nothing). They always run, and the template's tail may be that long, so the loop still has one middle
-// body at any depth (plan item 2.5a: a depth above 4 left every block its own body).
 void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body,
-                 RepeatPasses kind = RepeatPasses::Kept, std::int64_t tail_reach = 0);
+                 RepeatPasses kind = RepeatPasses::Kept);
 void plan_region(const std::string& name, const std::function<void()>& body);
 // A repeat's count as a symbol (§7: steps are a symbol, not a key field): inside the scope, an fb::plan_repeat
 // named `name` takes `count` (a symbol, or a formula of symbols) as its count. Its traced value must equal the

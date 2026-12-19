@@ -171,10 +171,6 @@ struct RepeatRecord {
     std::vector<std::uint32_t> pass_ends;
     // Middle passes not run (fb::plan_repeat, once the pool settled): recorded passes + skipped = count_value.
     std::int64_t skipped = 0;
-    // How many of its last passes its own code makes differ from the middle ones (fb::plan_repeat's
-    // `tail_reach`: a streamed stack's last `depth` passes issue no prefetch). The compiler's tail may be
-    // this long; 0: the compiler's own largest tail.
-    std::int64_t tail_reach = 0;
 };
 
 // What skipped passes' operator uses would have added to one plan (OperatorUse::plan), so a template can
@@ -239,7 +235,7 @@ public:
     void note_input(const at::Tensor& input);
 
     // Repeats and regions (§5.2a), opened by fb::plan_repeat / fb::plan_region.
-    std::uint32_t begin_repeat(std::string name, const Dim& count, std::int64_t tail_reach = 0);
+    std::uint32_t begin_repeat(std::string name, const Dim& count);
     void end_pass(std::uint32_t repeat);
     // `passes` middle passes of `repeat` are not run, each the same as the last pass recorded (the pool left
     // as it found it): each would have added `work` (per plan) and `nonzero` nonzero allocations.

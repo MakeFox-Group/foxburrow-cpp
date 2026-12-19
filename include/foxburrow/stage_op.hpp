@@ -233,7 +233,8 @@ struct StageOp {
     constexpr bool prep() const { return load() || row_of(step).prep; }
     constexpr bool sampling() const { return !load() && row_of(step).sampling; }
     constexpr ProgressBand band() const { return load() ? ProgressBand{} : row_of(step).band; }
-    constexpr bool is(ModelFamily f, StageStep s) const { return family == f && step == s && !load(); }
+    constexpr bool is(StageStep s) const { return step == s && !load(); }
+    constexpr bool is(ModelFamily f, StageStep s) const { return family == f && is(s); }
 };
 
 // The storage prep ahead of an operation: the same operation under the Load modifier.

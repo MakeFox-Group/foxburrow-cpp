@@ -1125,7 +1125,7 @@ bool Gpu::try_claim_stage(const Stage& stage, WorkClass work,
     const auto upcoming = encode ? UpcomingComponentUses{}
                                  : WorkQueue::instance().upcoming_component_uses(*this, stage.id());
     if (!encode) {
-        gate_streamed_plans(*this, stage.job_id(), stage.id(), stage.op_tag(), copy_lane,
+        gate_streamed_plans(*this, stage.job_id(), stage.id(), stage.op(), copy_lane,
                             transfer_demand.get(), alternatives, &upcoming, true, &stage);
         if (alternatives.empty()) { reason = "streaming here is not clearly best now"; return false; }
     }
@@ -2879,11 +2879,11 @@ bool Gpu::drains_for_image_family(ModelFamily family) const {
     if (video_demanded() || embed_exclusive() || !training_owner().empty()
         || power_status() != Power::Online || defragging()) return false;
     const auto* traits = FamilyRegistry::instance().find(family);
-    if (!traits || !traits->defining_stage) return false;
+    if (!traits) return false;
     if (max_parallel_for(ParallelKey::of(family)) == 0) return false;
     bool runs = false;
     for (const int lane : lane_indices())
-        runs = runs || gpu_op_allowed(lane, traits->defining_stage);
+        runs = runs || gpu_op_allowed(lane, traits->defining_op());
     if (!runs) return false;
     return image_family_excluded(family)
         || (image_family_demanded() == family && active_jobs(ParallelKey::of(family)) == 0);

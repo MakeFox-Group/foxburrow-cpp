@@ -451,7 +451,7 @@ void SchedulerDriver::reconcile_embed_exclusive(WorkQueue& wq) {
         if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
         if (!card.training_owner().empty()) return false;   // a training card is not taken over
         for (const int lane : card.lane_indices())
-            if (gpu_op_allowed(lane, "embed")) return true;
+            if (gpu_op_allowed(lane, StageOp{.step = StageStep::Embed})) return true;
         return false;
     };
     auto resident = [](Gpu& card) {
@@ -609,7 +609,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                             return plan.complete && (capacity == 0 || plan.structural_bytes() <= capacity);
                         });
                     if (!structurally_fits) {
-                        if (shape && stage->op_tag() == shape->op_tag && capacity != 0) {
+                        if (shape && stage->op() == shape->op && capacity != 0) {
                             std::size_t smallest = 0;
                             for (const auto& plan : alternatives)
                                 if (plan.complete && (smallest == 0 || plan.structural_bytes() < smallest))
@@ -627,7 +627,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                     // publish_video_keeps. This probe only moves the drain, and
                     // records, keeps and logs nothing.)
                     auto usable = alternatives;
-                    gate_streamed_plans(card, job.id(), stage->id(), stage->op_tag(), 0, nullptr, usable,
+                    gate_streamed_plans(card, job.id(), stage->id(), stage->op(), 0, nullptr, usable,
                                         nullptr, /*record=*/false, stage.get());
                     const bool usable_fits = std::ranges::any_of(usable, [&](const StageResourcePlan& plan) {
                         return plan.complete && (capacity == 0 || plan.structural_bytes() <= capacity);
@@ -648,9 +648,9 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             return true;
         }
         const auto* traits = FamilyRegistry::instance().find(job.family());
-        if (!traits || !traits->defining_stage) return false;
+        if (!traits) return false;
         for (const int lane : card.lane_indices())
-            if ((!pin || *pin == lane) && gpu_op_allowed(lane, traits->defining_stage)
+            if ((!pin || *pin == lane) && gpu_op_allowed(lane, traits->defining_op())
                 && gpu_model_allowed(lane, job.params().model)) return true;
         return false;
     };
@@ -673,8 +673,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         // authority. Follow migrations instead of leaving the old drain card
         // blocked while the job actually owns another card.
         const auto* traits = FamilyRegistry::instance().find(job->family());
-        const std::string defining = traits && traits->defining_stage
-            ? traits->defining_stage : std::string(family_to_string(job->family())) + "_text_encode";
+        const StageOp defining = traits ? traits->defining_op() : StageOp{job->family(), StageStep::TextEncode};
         const auto pin = job->pinned_gpu();
         // Whether a card runs this job's DiT only by a stream gated by
         // stream_when_best (on a lane that may run it for this job).
@@ -695,7 +694,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         const auto dit_unpriced = [&](const Gpu& card) {
             const auto stages = wq.stages_of(job->id());
             for (const auto& stage : stages) {
-                if (!stage || stage->op_tag() != defining) continue;
+                if (!stage || stage->op() != defining) continue;
                 const auto s = stage->state();
                 if (s == StageState::Done || s == StageState::Failed || s == StageState::Cancelled) continue;
                 if (s == StageState::Ready)
@@ -731,9 +730,9 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                 int video_caps = 0;
                 for (const auto family : kVideoFamilies) {
                     const auto* family_traits = FamilyRegistry::instance().find(family);
-                    if (!family_traits || !family_traits->defining_stage) continue;
+                    if (!family_traits) continue;
                     for (const int lane : card->lane_indices()) {
-                        if (gpu_op_allowed(lane, family_traits->defining_stage)) {
+                        if (gpu_op_allowed(lane, family_traits->defining_op())) {
                             ++video_caps;
                             break;
                         }
@@ -913,11 +912,11 @@ void SchedulerDriver::reconcile_image_family_demand(WorkQueue& wq) {
     for (const ModelFamily family : families) {
         if (!dispatcher) break;
         const auto* traits = FamilyRegistry::instance().find(family);
-        if (!traits || !traits->defining_stage) continue;
+        if (!traits) continue;
         const auto may_run = [&](const Gpu& card, const GenerateJob& job) {
             const auto pin = job.pinned_gpu();
             for (const int lane : card.lane_indices())
-                if ((!pin || *pin == lane) && gpu_op_allowed(lane, traits->defining_stage)
+                if ((!pin || *pin == lane) && gpu_op_allowed(lane, traits->defining_op())
                     && gpu_model_allowed(lane, job.primary_model().label)) return true;
             return false;
         };
@@ -988,7 +987,7 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
     auto& gpus = Gpus::instance();
     std::unordered_map<int, std::string> owners;   // cuda index -> job key
     std::set<std::string> live_keys;
-    const auto lane_allows = [&](Gpu& card, const std::string& op, std::optional<int> pin) {
+    const auto lane_allows = [&](Gpu& card, const StageOp& op, std::optional<int> pin) {
         for (const int lane : card.lane_indices())
             if ((!pin || *pin == lane) && gpu_op_allowed(lane, op)) return true;
         return false;
@@ -1009,7 +1008,7 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
         const auto* job = live_training(base);
         if (!job) continue;
         const auto key = job_attempt_key(job->id(), job->attempt_id());
-        const auto op = "train_" + std::string(family_to_string(job->family())) + "_segment";
+        const StageOp op{job->family(), StageStep::TrainSegment};
         const auto pin = job->pinned_gpu();
         const auto may_train = [&](Gpu& card) { return lane_allows(card, op, pin); };
         const auto eligible = [&](Gpu& card) {
@@ -1250,7 +1249,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     for (const auto& job : wq.list_jobs()) {
         if (job->kind() != JobKind::Train || terminal_job(job)) continue;
         for (const auto& stage : wq.stages_of(job->id()))
-            if (stage && stage->sched_class() == SchedulingClass::Train && stage->op_tag().ends_with("_segment")
+            if (stage && stage->sched_class() == SchedulingClass::Train && stage->op().is(StageStep::TrainSegment)
                 && stage->state() == StageState::Running && stage->progress_pct() < kAheadReplayAfterPct)
                 captures_settling = true;
     }
@@ -1392,7 +1391,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         std::shared_ptr<Stage> next;
         for (const auto& stage : wq.stages_of(job->id())) {
             if (!stage || stage->sched_class() != SchedulingClass::Train) continue;
-            const bool segment = stage->op_tag().ends_with("_segment");
+            const bool segment = stage->op().is(StageStep::TrainSegment);
             if (segment && stage->state() != StageState::Pending) segments_begun = true;
             // NOT WHILE THE RUNNING SEGMENT IS STILL SETTLING IN. Its first
             // steps capture its step graphs, and a capture cannot begin while
@@ -3397,7 +3396,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 continue;
             }
         }
-        const bool load = stage->op_tag().find("_load") != std::string::npos;
+        // (a disk read: a family's host prepare or a step's storage prep; the LoRA bake, a training's
+        // preparation and export and a bgremove's finalize take the bake lane)
+        const bool load = stage->op().load() || stage->op().step == StageStep::Load;
         auto& count = load ? load_in_flight_ : bake_in_flight_;
         const auto limit = load ? load_lane_limit_ : bake_lane_limit_;
         // The lane bounds concurrent DISK reads. A prep whose source is
@@ -3588,7 +3589,8 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // was taken. Build one exact ReadyPool scheduling unit first, then ask
         // placement to score its aggregate resource plan.
         const bool fusion_candidate = sdxl_denoise_fusion_candidate(original_stage);
-        if (!fusion_candidate && original_stage->op_tag().starts_with("sdxl_denoise"))
+        if (!fusion_candidate && (original_stage->op().is(ModelFamily::SDXL, StageStep::DenoiseBase)
+                                  || original_stage->op().is(ModelFamily::SDXL, StageStep::DenoiseHires)))
             spdlog::info("[sdxl-cohort-plan] stage={} eligible=false", original_stage->id());
         if (fusion_candidate) {
             auto* dispatcher = dispatcher_for_generate();
@@ -4263,7 +4265,7 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s,
         // BAKE_LORA child rows carry this stage's id and get its CPU energy.
         CpuMeter::Scope _cpu(s->id());
         StageTimingScope accounting(s->id(), s->job_id(), -1,
-            stage_kind_from_op_tag(s->op_tag()), s->model_ref().label);
+            s->op().kind(), s->model_ref().label);
         s->run(g, bus_);
         accounting.finish();
         clear_stage_load_context();

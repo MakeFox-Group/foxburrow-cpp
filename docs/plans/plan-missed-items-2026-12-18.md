@@ -10563,7 +10563,8 @@ built, because it rewrites the same functions.
         - `withdrawn_failure`, for CardFault versus Cancel. This is wider than the design's list (which had
           only the card effects plus CudaJobFault and LibraryInternal) because `cuda_failure_text` called
           every CUDA or library text a card fault. The reasons CudaTransient, CudaContextInvalid,
-          KernelUnavailable, LibraryRefused and CardContextDead keep that.
+          KernelUnavailable and CardContextDead keep that. (LibraryRefused was in it too, and went in the
+          audit fix: a library that declines a call on this card says nothing of the card's health.)
         - The dead-card override ("a card already offline"), together with the OOM reasons.
         - The runner's memory forensics line.
     - **The runner** reads one `Failure cls` per attempt. `take_last(e2/e3)` re-takes it after each retry,
@@ -10601,8 +10602,46 @@ built, because it rewrites the same functions.
         the allocator's OOM contract.
     - **`wait_clock_check` (design 1.2's T2)** runs on reasons. It checks the withdrawn classification of
       eleven reasons, live work never withdrawn, the failure head, and the offline question.
+    - **E3/E4 AUDITS, FIXED 12-19 (commit 7e2373f8).** Both audits found throw sites whose TEXT had carried
+      the class and that the E3 scan missed (it read literal throw text only; messages built by a function
+      call, multi-line throws and wrapping rethrows escaped it). "Nothing judges by words" held of the
+      classifier and not of the throw sites; it holds of both now. Fixed:
+      - **Wrapping rethrows that lost the type.** The H3 layer's `forward()` threw a new `runtime_error` of
+        `debug_name + e.what()`, so an H3 OOM never evicted and a sticky fault never took the card offline. It
+        now names the layer in the log and `throw;`s the original. `safetensors_write` keeps its reason
+        (`with_prefix(failure_of(e))`). A rescan for `throw <type>(… e.what())` on stage paths finds no other.
+      - **Untyped throws:** producer-completion dead card → CardContextDead; `cu_check` (driver API) →
+        `throw_cuda_error` with the CUresult; every refused device/driver claim (convolution plan ×3, graph
+        session ×4, NVENC ×3, attention, plan cache, Sage, plan worker) → CardUnavailable; the prompt weight
+        refusal and overflow, unknown training params, Flux2 dims, undecodable/oversized images (`image_io`
+        and the codec plan) → RequestInvalid; a misshapen or missing tensor → ModelUnusable; a training
+        picture gone before preparation → TrainPicturesMissing. The training decode now rewraps only the
+        picture's own RequestInvalid (it rewrapped OOM and cancel as the user's dataset).
+      - **The text that travels.** `c10::Error::what()` appends "Exception raised from …" and the stack's
+        frames, so ~20 converted CUDA sites (and every TORCH_CHECK, always) sent a stack dump to the bot.
+        `failure_of` takes `what_without_backtrace()` for a torch error. **Wire change:** failure texts of
+        torch errors lose their backtrace lines.
+      - **cuDNN Frontend.** libtorch 2.13 writes "cuDNN Frontend error: " + the frontend's message (found
+        in `libtorch_cuda.so`'s strings). A CUDNN_STATUS named in it reads as the status; one naming none is
+        LibraryRefused (the frontend declined the graph). Other library wordings a plain TORCH_CHECK may use
+        stay Invariant: an engine or torch check, by type.
+      - `card_lock`'s device discovery is boot code, built into `vmm_check` without libtorch: a plain throw
+        again. `weight_disk_cache` rethrows HostPeakTooLarge (it was a `logic_error` and rethrown as one). A
+        cancelled local embed says "image encoding was cancelled". The plan worker keeps a `failed` flag
+        beside the failure's words (an empty `what()` read as success).
+      - Checked and left: `tiled_vae`'s multiple-of-8 and the samplers' `steps >= 1` are invariants
+        (intake bounds and rounds the dims, `parse_generate_query` refuses steps), so Invariant is right.
 - E5. `RefusalCode`, `ClaimKind`, `build_job`, the frame parser, `train_picture` handler, REST filters,
   `TrafficKind` words.
+  - **E5a WRITTEN 12-19 (commit 2ea1dadd).** `RefusalCode` and `kRefusalCodeWords` in `wire_words.hpp`, the
+    words unchanged and their order checked by a `static_assert`. Every claim_error, submit_error and
+    `error` frame, `IntakeRefusal`, `make_embed_job` and the REST refusal bodies take it. The refusal logs
+    count per code in an array, and `capacity_refusal(code)` replaces `code.rfind("wont_fit", 0)`.
+    - **A correction to the design's list:** `HostFull` is not a refusal code. "host_full" is a hint ack
+      state (`HintState`, E6), and no frame refuses with it. `Expired` is: the claim deadline refusal sends
+      "expired", which the list had missed.
+    - `refusal_code_from_wire` belongs to the bot, which reads these words. The engine never parses one,
+      so it has none (no unused function).
 - E6. `WorkClass`, `ParallelKey`, `HintState`, `GpuHealth`, `BurrowFeature`, `FrameType`, `JobState` words.
 - E7. `StageOp`, `StageStep` table, `GateOp`, the 108 comparisons, progress bands; delete `classify_stage`,
   `canonical_gate_op`, `known_op_tags`, `stage_kind_from_op_tag`'s substring code.

@@ -1,22 +1,13 @@
 #include "foxburrow/config.hpp"
-#include "foxburrow/file_publish.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/gpu_class.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/ready_inventory.hpp"
 
-#include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
-#include <sys/file.h>
-
 #include <cctype>
-#include <cstring>
-#include <fstream>
-#include <map>
-#include <mutex>
-#include <sstream>
 #include <stdexcept>
 
 namespace foxburrow {
@@ -192,66 +183,5 @@ void apply_gpu_model_gates(
     expand_into(g.deny_models,  g.deny_models_raw,  "deny_models");
 }
 
-
-// ---------------------------------------------------------------------------
-// CUDA UUID lookup. Format the 16 raw bytes the same way nvidia-smi -L does:
-//   GPU-XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX
-// ---------------------------------------------------------------------------
-
-std::string cuda_device_uuid(int device_index) {
-    // CUDA 13 removed the standalone `cudaDeviceGetUuid` runtime call; the
-    // canonical 16-byte UUID still lives in cudaDeviceProp::uuid.
-    cudaDeviceProp prop{};
-    auto err = cudaGetDeviceProperties(&prop, device_index);
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string("cudaGetDeviceProperties: ") +
-                                 cudaGetErrorString(err));
-    }
-    const cudaUUID_t& u = prop.uuid;
-    auto hex2 = [](unsigned char b) {
-        static const char* h = "0123456789abcdef";
-        std::string s(2, ' ');
-        s[0] = h[(b >> 4) & 0xF];
-        s[1] = h[b & 0xF];
-        return s;
-    };
-    std::ostringstream os;
-    os << "GPU-";
-    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(u.bytes);
-    static const int section_sizes[] = {4, 2, 2, 2, 6};
-    int idx = 0;
-    for (int si = 0; si < 5; ++si) {
-        if (si > 0) os << '-';
-        for (int j = 0; j < section_sizes[si]; ++j) {
-            os << hex2(bytes[idx++]);
-        }
-    }
-    return os.str();
-}
-
-void hold_card(int device_index) {
-    static std::mutex mu;
-    static auto& held = *new std::map<int, FileLock>;   // (never destroyed: held until the process ends)
-    std::lock_guard lock(mu);
-    if (held.contains(device_index)) return;
-    const auto uuid = cuda_device_uuid(device_index);   // (no context: cudaGetDeviceProperties)
-    const std::filesystem::path path = "/dev/shm/foxburrow-card-" + uuid + ".lock";
-    FileLock card(path, LOCK_EX | LOCK_NB);
-    if (!card.held()) {
-        if (card.error() != EWOULDBLOCK)
-            throw std::runtime_error("cuda:" + std::to_string(device_index) + " (" + uuid + "): cannot lock " +
-                                     path.string() + ": " + std::strerror(card.error()));
-        std::string who = "another process";
-        if (const int pid = card.holder(); pid > 0) {
-            std::string cmd;
-            std::ifstream cmdline("/proc/" + std::to_string(pid) + "/cmdline");
-            std::getline(cmdline, cmd, '\0');
-            who = "pid " + std::to_string(pid) + (cmd.empty() ? "" : " (" + cmd + ")");
-        }
-        throw std::runtime_error("cuda:" + std::to_string(device_index) + " (" + uuid + ") is held by " + who +
-                                 ": one process per card, so no context and no carve here (" + path.string() + ")");
-    }
-    held.emplace(device_index, std::move(card));
-}
 
 }  // namespace foxburrow

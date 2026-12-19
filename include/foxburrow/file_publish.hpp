@@ -39,10 +39,11 @@ std::vector<UsedFile> reap_oldest_used(std::vector<UsedFile> files, std::uintmax
 // An flock(2) on `path`, held for the object's life: the one lock file mechanism (the plan store's gc.lock and
 // build lock, the card locks). flock belongs to the open description, so two threads of one process exclude
 // each other as two processes do, and the kernel drops it when its holder dies however it dies (no stale pid
-// file). The file is opened read-only (flock needs no write access) and created only when absent, O_EXCL:
-// under fs.protected_regular an O_CREAT open of another user's file in a sticky directory (/dev/shm) is
-// refused, so a lock file a root process made stays usable to every user. O_CLOEXEC: a child exec'd keeps no
-// copy (a lock survives execve). `operation`: LOCK_SH or LOCK_EX, with LOCK_NB not to wait.
+// file). The file is opened read-only (flock needs no write access; NFS, which does, is retried writable) and
+// created only when absent, O_EXCL, mode 0644 whatever the umask: under fs.protected_regular an O_CREAT open of
+// another user's file in a sticky directory (/dev/shm) is refused, so a lock file a root process made stays
+// usable to every user. O_CLOEXEC: a child exec'd keeps no copy (a lock survives execve). `operation`: LOCK_SH
+// or LOCK_EX, with LOCK_NB not to wait.
 class FileLock {
 public:
     FileLock(const std::filesystem::path& path, int operation);

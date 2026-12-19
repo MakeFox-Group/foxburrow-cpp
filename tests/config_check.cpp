@@ -1,9 +1,17 @@
 #include "foxburrow/config.hpp"
+#include "foxburrow/file_publish.hpp"
 
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
+
+#include <sys/file.h>
+
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -18,6 +26,7 @@ public:
         } while (!std::filesystem::create_directory(dir_));
     }
     ~ConfigFixture() { std::error_code ec; std::filesystem::remove_all(dir_, ec); }
+    std::filesystem::path file(const std::string& name) const { return dir_ / name; }
     foxburrow::Config parse(const std::string& text) const {
         const auto path = dir_ / "settings.ini";
         { std::ofstream out(path); out << "[cache-1]\nsize_gib=32\ndefault=true\n" << text; }
@@ -99,7 +108,6 @@ int main(int argc, char** argv) {
             {"ltx", "sched_base_shift"}, {"ltx", "sched_max_shift"}, {"ltx", "sched_terminal"}, {"ltx", "eta"},
             {"ltx", "fbcache_threshold"}, {"anima", "fp8_act_headroom"}, {"sdxl", "fp8_act_headroom"},
             {"minimax_h3", "fbcache_threshold"}, {"anima", "fbcache_threshold"},
-            {"defaults", "defrag_fragmentation_threshold"}, {"defaults", "frag_min_teardown_interval_s"},
             {"caches", "sdxl_baked_evict_priority"}, {"type-sdxl", "evict_priority"},
             {"scheduler", "urgency_premium_budget_ms"}, {"scheduler", "urgency_free_budget_ms"},
         };
@@ -119,8 +127,60 @@ int main(int argc, char** argv) {
             fixture.rejects("[sdxl]\nfp8_act_headroom=" + value, "[sdxl] fp8_act_headroom");
         require(fixture.parse("[ltx]\nsched_terminal=0\neta=1").ltx.eta == 1, "valid LTX boundary failed");
         require(fixture.parse("[ltx]\nsched_terminal=0.999999").ltx.sched_terminal < 1, "valid terminal rejected");
-        // (a retired no-effect knob is warned by name and ignored, never a parse failure)
+        // (a retired no-effect knob is warned by name and ignored, never a parse failure, whatever its value)
         (void)fixture.parse("[defaults]\ndefrag_fragmentation_threshold=0");
+        (void)fixture.parse("[defaults]\ndefrag_fragmentation_threshold=nan");
+        // Unread keys are said by file and line, and only they: a misspelt key, one in the wrong section, one before
+        // any section; a key the loader reads, a retired knob (said by name already) and a retired section are not.
+        {
+            const auto said = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(64);
+            const auto before = spdlog::default_logger();
+            spdlog::set_default_logger(std::make_shared<spdlog::logger>("config-check", said));
+            (void)fixture.parse("[server]\nport=15888\nlog_keep_gb=4\n[defaults]\nlog_level=info\n"
+                                "defrag_fragmentation_threshold=0\n[type-vlm]\nevict_priority=1\n");
+            spdlog::set_default_logger(before);
+            std::string unread;
+            for (const auto& line : said->last_formatted())
+                if (line.find("is never read") != std::string::npos) unread += line;
+            require(unread.find("settings.ini:6: [server] log_keep_gb") != std::string::npos, "misspelt key not said");
+            require(unread.find("settings.ini:8: [defaults] log_level") != std::string::npos, "misplaced key not said");
+            require(unread.find("port") == std::string::npos && unread.find("defrag") == std::string::npos &&
+                        unread.find("evict_priority") == std::string::npos,
+                    "a key that is read, retired or in a retired section was said as unread: " + unread);
+            const auto path = fixture.file("preamble.ini");
+            { std::ofstream out(path); out << "stray=1\n[cache-1]\nsize_gib=32\ndefault=true\n"; }
+            spdlog::set_default_logger(std::make_shared<spdlog::logger>("config-check", said));
+            (void)foxburrow::load_config_from_ini(path);
+            spdlog::set_default_logger(before);
+            bool preamble = false;
+            for (const auto& line : said->last_formatted())
+                preamble |= line.find("preamble.ini:1: (before any [section]) stray is never read") != std::string::npos;
+            require(preamble, "a key before any section not said");
+        }
+        // FileLock: exclusive excludes a second taker (EWOULDBLOCK) until released; shared takers coexist;
+        // current() turns false once the file is removed under the holder.
+        {
+            const auto path = fixture.file("check.lock");
+            {
+                foxburrow::FileLock first(path, LOCK_EX | LOCK_NB);
+                require(first.held() && first.current(), "exclusive lock not taken");
+                const foxburrow::FileLock second(path, LOCK_EX | LOCK_NB);
+                require(!second.held() && second.error() == EWOULDBLOCK, "a second exclusive lock was not refused");
+                const foxburrow::FileLock shared(path, LOCK_SH | LOCK_NB);
+                require(!shared.held(), "a shared lock was taken under an exclusive one");
+                require((std::filesystem::status(path).permissions() & std::filesystem::perms::others_read) !=
+                            std::filesystem::perms::none,
+                        "a lock file is not readable by every user");
+                const foxburrow::FileLock moved(std::move(first));
+                require(!first.held() && moved.held(), "a moved lock did not move");
+                std::filesystem::remove(path);
+                require(!moved.current(), "a removed lock file still reads as current");
+            }
+            const foxburrow::FileLock a(path, LOCK_SH | LOCK_NB), b(path, LOCK_SH | LOCK_NB);
+            require(a.held() && b.held(), "shared locks do not coexist");
+            const foxburrow::FileLock after(path, LOCK_EX | LOCK_NB);
+            require(!after.held(), "an exclusive lock was taken under shared ones");
+        }
         if (argc > 1) {
             const auto example = foxburrow::load_config_from_ini(argv[1]);
             require(!example.caches.pools.empty(), "example has no active pools");

@@ -1,3 +1,4 @@
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/checksum.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -17,6 +18,8 @@ int main(int argc, char** argv) {
         torch::NoGradGuard no_grad;
         boost::property_tree::ptree settings;
         boost::property_tree::read_ini(argv[2], settings);
+        const int device = settings.get<int>("check.device");
+        foxburrow::hold_card(device);   // (one process per card, before anything here makes a context)
         torch::set_num_threads(settings.get<int>("check.cpu_threads"));
         const auto config = foxburrow::load_config_from_ini(settings.get<std::string>("check.daemon_config"));
         foxburrow::ModelCache::init(config.caches);
@@ -32,7 +35,6 @@ int main(int argc, char** argv) {
             foxburrow::ModelSubkind::LtxTae, "temporal-decode-check"},
             {{"per_channel_statistics.mean-of-means", torch::kFloat32},
              {"per_channel_statistics.std-of-means", torch::kFloat32}});
-        const int device = settings.get<int>("check.device");
         const c10::cuda::CUDAGuard guard(device);
         fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
         fb::FbCudaAllocator::set_serve_weights(true);

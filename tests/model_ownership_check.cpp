@@ -1,3 +1,4 @@
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/model_base.hpp"
@@ -296,6 +297,7 @@ int main(int argc, char** argv) {
         std::vector<int> native_devices;
         foxburrow::EventBus bus;
         while (devices >> dev) {
+            foxburrow::hold_card(dev);   // (one process per card, before the first context on it)
             cudaDeviceProp props{};
             if (cudaGetDeviceProperties(&props, dev) != cudaSuccess)
                 throw std::runtime_error("cannot enumerate configured CUDA device");

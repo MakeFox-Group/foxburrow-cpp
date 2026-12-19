@@ -1,3 +1,4 @@
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
 #include <ATen/cuda/CUDAContext.h>
@@ -33,6 +34,7 @@ int main(int argc, char** argv) {
             catch (...) {}
         }, nullptr, nullptr) == CUDA_SUCCESS, "cannot register driver error log");
         const int device = config.get<int>("pressure.device");
+        foxburrow::hold_card(device);   // (one process per card, before the first context on it)
         const bool prime = config.get<bool>("pressure.prime");
         c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
         const auto stream = c10::cuda::getStreamFromPool(false, device);

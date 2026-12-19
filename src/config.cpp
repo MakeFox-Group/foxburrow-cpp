@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <fstream>
 #include <exception>
@@ -576,10 +577,12 @@ public:
     Map::const_iterator find(const std::string& key) const { read_.insert(key); return map_.find(key); }
     std::size_t count(const std::string& key) const { read_.insert(key); return map_.count(key); }
     Map::const_iterator begin() const {
-        for (const auto& entry : map_) read_.insert(entry.first);
+        named_whole();
         return map_.begin();
     }
     Map::const_iterator end() const { return map_.end(); }
+    // Every key counted read: a section the loader already named as a whole (retired) is not said again key by key.
+    void named_whole() const { for (const auto& entry : map_) read_.insert(entry.first); }
     bool empty() const { return map_.empty(); }
     void set(const std::string& key, std::string value, int line) {
         map_[key] = std::move(value);
@@ -856,7 +859,14 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     struct SayUnread {
         const Ini& ini;
         const std::filesystem::path& path;
-        ~SayUnread() { if (std::uncaught_exceptions() == 0) say_unread_keys(ini, path); }
+        ~SayUnread() {
+            if (std::uncaught_exceptions() != 0) return;
+            try {
+                say_unread_keys(ini, path);
+            } catch (const std::exception& e) {   // (a destructor must not throw; this is said, never lost)
+                std::fprintf(stderr, "[config] cannot report the INI's unread keys: %s\n", e.what());
+            }
+        }
     } say_unread{ini, path};
 
     if (auto* s = find_section(ini, "server")) {
@@ -989,7 +999,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     }
     for (auto [name, sptr] : find_sections_with_prefix(ini, "type-")) {
         const std::string tname = name.substr(std::string("type-").size());
-        if (retired_config_name(tname, "[" + name + "]")) continue;
+        if (retired_config_name(tname, "[" + name + "]")) {
+            sptr->values.named_whole();
+            continue;
+        }
         if (!ModelType::parse(tname)) {
             throw std::runtime_error("config: [" + name + "] names an unknown type '" +
                                      tname + "'");

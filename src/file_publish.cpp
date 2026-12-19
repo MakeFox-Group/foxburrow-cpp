@@ -113,13 +113,30 @@ FileLock::FileLock(const std::filesystem::path& path, int operation) : path_(pat
         fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (fd_ >= 0 || errno != ENOENT) break;
         fd_ = ::open(path.c_str(), O_RDONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+        // 0644 whatever the creator's umask: a file a umask-077 process made would refuse every other user
+        if (fd_ >= 0 && ::fchmod(fd_, 0644) != 0) {
+            error_ = errno;
+            ::close(fd_);
+            fd_ = -1;
+            return;
+        }
         if (fd_ < 0 && errno != EEXIST) break;
     }
     if (fd_ < 0) {
         error_ = errno;
         return;
     }
-    if (::flock(fd_, operation) != 0) {
+    int locked = ::flock(fd_, operation);
+    if (locked != 0 && errno == EBADF) {
+        // (NFS emulates flock with a byte-range lock, which needs the file open for writing to lock exclusively)
+        const int writable = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (writable >= 0) {
+            ::close(fd_);
+            fd_ = writable;
+            locked = ::flock(fd_, operation);
+        }
+    }
+    if (locked != 0) {
         error_ = errno;
         ::close(fd_);
         fd_ = -1;

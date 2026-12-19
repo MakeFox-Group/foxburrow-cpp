@@ -527,9 +527,12 @@ void open(const std::filesystem::path& config_path) {
         for (int n = 1;; ++n) {
             legacy = "foxburrowd-legacy-" + utc_stamp(st.st_mtime) + (n == 1 ? "" : "-" + std::to_string(n)) + ".log";
             if (::renameat2(dirfd, kLink, dirfd, legacy->c_str(), RENAME_NOREPLACE) == 0) break;
-            if (errno != EEXIST || n == 1000)
+            if (errno != EEXIST || n == 1000) {
+                const int err = errno;
+                ::close(dirfd);   // (SegmentSink owns it from its construction on)
                 throw std::runtime_error("cannot set the old log " + (dir / kLink).string() + " aside as " + *legacy +
-                                         ": " + std::strerror(errno));
+                                         ": " + std::strerror(err));
+            }
         }
     }
 

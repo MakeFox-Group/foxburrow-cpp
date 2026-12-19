@@ -2,6 +2,7 @@
 // physical accounting. These cases do not validate daemon stage admission,
 // model execution or production readiness. Configuration comes from the INI.
 
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/vmm_driver.hpp"
 #include "foxburrow/vmm_space.hpp"
 
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1495,6 +1497,12 @@ int main(int argc, char** argv) {
     bool any = false;
     while (devices >> dev) {
     any = true;
+    try {
+        foxburrow::hold_card(dev);   // (one process per card, before the first context on it)
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vmm_check: %s\n", e.what());
+        return 2;
+    }
     std::printf("vmm_check — standalone VMM diagnostics\n\n");
     bool ok = case0(dev, target);
     if (!ok || g_failures.load() != 0) {

@@ -515,6 +515,7 @@ add_library(foxburrow_core STATIC
     src/cuda_allocator.cpp
     src/size_class.cpp
     src/config.cpp
+    src/card_lock.cpp
     src/config_runtime.cpp
     src/png_writer.cpp
     src/pth_loader.cpp
@@ -835,7 +836,7 @@ target_link_libraries(foxburrowd PRIVATE
 )
 
 # Host-only configuration regression checks use the same parser as the daemon.
-add_executable(config_check tests/config_check.cpp src/config.cpp)
+add_executable(config_check tests/config_check.cpp src/config.cpp src/file_publish.cpp)
 target_include_directories(config_check PRIVATE include)
 target_link_libraries(config_check PRIVATE spdlog::spdlog_header_only)
 
@@ -855,7 +856,7 @@ target_link_libraries(layout_check PRIVATE
 # vmm_check — acceptance suite for the VMM arena (WORKING_PLAN.txt section 6).
 # Case 0 is the Phase 0 go/no-go gate. Host-compiled (no kernels, no libtorch):
 # runtime API + the dlsym-bound driver table, so it runs against the bare stack.
-add_executable(vmm_check tools/vmm_check.cpp src/vmm_driver.cpp src/vmm_space.cpp)
+add_executable(vmm_check tools/vmm_check.cpp src/vmm_driver.cpp src/vmm_space.cpp src/card_lock.cpp src/file_publish.cpp)
 target_include_directories(vmm_check PRIVATE include)
 target_link_libraries(vmm_check PRIVATE CUDA::cudart Threads::Threads ${CMAKE_DL_LIBS} spdlog::spdlog_header_only)
 

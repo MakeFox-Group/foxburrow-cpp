@@ -2,7 +2,7 @@
 
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/cuda_allocator.hpp"
-#include "foxburrow/config.hpp"
+#include "foxburrow/card_lock.hpp"
 
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream / getDefaultCUDAStream
 #include <c10/cuda/CUDAFunctions.h>

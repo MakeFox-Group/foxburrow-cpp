@@ -1,3 +1,4 @@
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
@@ -183,6 +184,7 @@ int main(int argc, char** argv) {
         for (int device; list >> device;) devices.push_back(device);
         const int lanes = config.get<int>("video.lanes");
         require(!devices.empty() && lanes > 0, "no encoder check devices/lanes");
+        for (const int device : devices) foxburrow::hold_card(device);   // (before the first context on each)
         std::filesystem::create_directories(config.get<std::string>("video.output_dir"));
         fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
         fb::FbCudaAllocator::set_serve_weights(true);

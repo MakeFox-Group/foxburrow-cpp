@@ -1,3 +1,4 @@
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -146,6 +147,7 @@ int main(int argc, char** argv) {
         const int lanes = config.get<int>("nvfp4.lanes");
         require(devices.size() >= 2 && lanes >= 2 && !shapes.empty(), "check requires multiple devices and streams");
         torch::set_num_threads(config.get<int>("nvfp4.cpu_threads"));
+        for (const int device : devices) foxburrow::hold_card(device);   // (before the first context on each)
         inspect_library_scalars(devices);
         fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
         fb::FbCudaAllocator::set_serve_weights(true);

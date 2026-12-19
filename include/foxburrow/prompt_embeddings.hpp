@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -38,7 +39,11 @@ inline constexpr std::size_t kMaxPromptEmbeddings = 64;
 // room to spare, and bounds what a request naming 64 of them reads and hashes at submit.
 inline constexpr std::uintmax_t kMaxPromptEmbeddingBytes = 4ull * 1024 * 1024;
 
-// Throws, saying why, when `file` is not an embedding a prompt can use.
+// Throws, saying why, when `file` is not an embedding a prompt can use: NotAPromptEmbedding when its own
+// bytes say so (it will not be one until it changes), anything else when it could not be read.
+struct NotAPromptEmbedding : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 void check_prompt_embedding(const std::filesystem::path& file);
 
 // The vectors of the embedding in `file`, named prompt_embedding_word(sha256), read now and checked to

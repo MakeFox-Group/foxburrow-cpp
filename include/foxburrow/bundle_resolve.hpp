@@ -1,10 +1,9 @@
 #pragma once
 
 // WHICH FILES A JOB OF A MODEL USES, decided in one place and asked by everything that needs to know:
-// intake (a job whose files are not all ready is refused at the door), the dispatcher's bundle build
-// (it takes its files from the answer) and the advertisement (a model whose fixed parts do not resolve
-// is not offered). Every file in the answer is a Ready entry of the registry: nothing here looks at
-// the disk.
+// intake (a job whose files are not all ready is refused at the door) and the dispatcher's bundle build
+// (it takes its files from the answer). Every file in the answer is a Ready entry of the registry:
+// nothing here looks at the disk.
 
 #include "foxburrow/model_registry.hpp"
 
@@ -15,7 +14,7 @@
 
 namespace foxburrow {
 
-// The request's own part choices. Empty for the advertisement's question (the fixed parts only).
+// The request's own part choices. Empty asks for the family's fixed parts only.
 struct BundleAsk {
     std::string text_encoder_override;   // MiniMax-H3: a file of its text_encoders directory
     bool has_loras = false;

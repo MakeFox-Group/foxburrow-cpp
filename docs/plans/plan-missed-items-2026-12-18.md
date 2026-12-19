@@ -11897,3 +11897,32 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   refused at intake, not after acceptance. Goes with 2.5: the one readiness snapshot lists a model only
   where a lane may run its family, and intake refuses a model that is not listed.
 - Refusal set 3 + 1 as expected; cohort round 6/6, 0 tripwires.
+
+### AUDIT 24 (2.3b, 2.4a, audit 23 fixes): 14 findings + nits; fixed, in build 76
+- B1 HIGH, LIVE ON GLUCOSE FROM 00:52 UNTIL BUILD 76: `[moss] edit_adapter` lies outside every walked
+  directory, so it was never a registry file and MOSS /edit (reference pictures) was off on glucose.
+  Fix: `moss_named_files()`: EVERY file the [moss] settings name (text encoder, VAE, the three
+  distillation files, the edit adapter, the full-precision files) that no whole-tree root walks is a
+  root of its own. (B14: lying under a directory of side units is not being walked.)
+- B2 a part gone between intake and the run failed the job in words the error classifier did not read as
+  a missing model: the dispatcher's throw is "model part not found: ...".
+- B3 a side unit whose bytes are no safetensors file was read again at every sweep: parked until it
+  changes. A hash run or a sweep that held only embeddings no longer re-runs the gates and pushes the
+  whole inventory to every bot (`drain_changes_lists_`; their set goes by `EmbeddingsChanged`).
+- B4 a side root that is missing (a mount gone) drops its units but KEEPS their cache rows: when it is
+  back nothing is hashed again.
+- B5 embedding files are found by extension in any case, as before.
+- B6 a sweep asked for during the start's walk is kept and run after it.
+- B7 `find_checkpoint` reads the [moss] settings only for a name that missed and ends in the distill
+  suffix.
+- B8 a single-file root prunes its own path only.
+- B9 only a file whose own bytes say it is no embedding (`NotAPromptEmbedding`) is parked; a failed read
+  is tried again.
+- B10 the ini comment said the daemon refuses to start for a DiT with no `[moss-full-precision]` line:
+  corrected (the start checks that every NAMED file is there; a DiT with no line takes no LoRAs and no
+  references, refused at intake).
+- B11 the last two literal hires tests use `wants_hires()`. B12 a new directory under a side root asks
+  for the side sweep only. B13 refusal texts name files, not server paths.
+- Nits: comments, the FNV basis, an unused include.
+- BY DESIGN (said): a burrow that holds the preferred file of a pair (H3 int8 VAE, LTX NVFP4 Gemma)
+  refuses that family while the file is being hashed, not silently running its twin.

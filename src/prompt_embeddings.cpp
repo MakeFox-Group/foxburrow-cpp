@@ -111,7 +111,15 @@ std::string prompt_embedding_word(std::string_view sha256) {
 }
 
 void check_prompt_embedding(const std::filesystem::path& file) {
-    read_pair(read_file(file));
+    const auto size = std::filesystem::file_size(file);
+    if (size < 8 || size > kMaxFileBytes)
+        throw NotAPromptEmbedding("size " + std::to_string(size) + " is not that of an embedding");
+    const auto bytes = read_file(file);
+    try {
+        read_pair(bytes);
+    } catch (const std::exception& error) {
+        throw NotAPromptEmbedding(error.what());
+    }
 }
 
 SdxlPromptEmbedding load_prompt_embedding(const std::filesystem::path& file, std::string_view sha256) {

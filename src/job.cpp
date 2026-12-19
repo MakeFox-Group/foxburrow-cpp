@@ -1183,7 +1183,7 @@ std::vector<std::shared_ptr<Stage>> UpscaleJob::decompose(const StageDecomposerC
 
 GenerateJob::GenerateJob(JobId id, ModelFamily family, GenerateParams params)
     : GenerateJob(std::move(id), JobKind::Generate,
-          (params.hires_upscale > 1.0 ? SchedulingClass::GenerateHires
+          (params.wants_hires() ? SchedulingClass::GenerateHires
                                       : SchedulingClass::Generate),
           family, std::move(params)) {}
 

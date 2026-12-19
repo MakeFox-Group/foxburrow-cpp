@@ -156,14 +156,16 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     add_roots(config_.embedder_dirs, RootRole::Embedders);
     if (!config_.vaes_dir.empty()) rcfg.roots.push_back({config_.vaes_dir, RootRole::Vaes});
     if (!config_.embeddings_dir.empty()) rcfg.roots.push_back({config_.embeddings_dir, RootRole::Embeddings});
-    // The parts the configuration names by path OUTSIDE every directory above ([moss-full-precision]):
-    // each a root of its own, so that it is found, hashed and kept as every file is.
-    for (const auto& file : moss_full_precision_files()) {
+    // The parts the configuration names by path OUTSIDE every directory walked whole (the [moss]
+    // settings may name any of theirs so: the edit adapter, the full-precision files): each a root of
+    // its own, so that it is found, hashed and kept as every file is. (A directory of side units
+    // registers its own units only, so lying under one is not being walked.)
+    for (const auto& file : moss_named_files()) {
         const std::string path = file.lexically_normal().string();
         const bool walked = std::any_of(rcfg.roots.begin(), rcfg.roots.end(), [&](const RegistryRoot& root) {
             std::string prefix = root.path.lexically_normal().string();
             if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
-            return root.role != RootRole::Files && !prefix.empty() && path.compare(0, prefix.size(), prefix) == 0;
+            return !side_role(root.role) && !prefix.empty() && path.compare(0, prefix.size(), prefix) == 0;
         });
         if (!walked) rcfg.roots.push_back({file, RootRole::Files});
     }
@@ -1641,7 +1643,8 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             throw std::invalid_argument("invalid request: this burrow has no MOSS edit adapter ([moss] edit_adapter) "
                                         "and takes no reference pictures");
         parts = resolve_bundle(*registry_, *entry, ask);
-        if (!parts.missing.empty()) throw std::runtime_error(parts.missing);
+        // ("model part not found": the words the error classifier reads as a model that is not here)
+        if (!parts.missing.empty()) throw std::runtime_error("model part not found: " + parts.missing);
     }
     Pipeline::Bundle bundle;
     if (family == ModelFamily::Moss) {

@@ -1676,7 +1676,9 @@ void ModelRegistry::watch_loop() {
                 // leave every file in it out of lora_by_lname_, so it would be
                 // in the registry but not selectable by name -- a subtler
                 // version of the same invisibility.
-                request_reconcile(std::chrono::milliseconds(1500));   // let in-flight MOVED_FROM/MOVED_TO pairs settle first
+                // (let in-flight MOVED_FROM/MOVED_TO pairs settle first; a directory of side units is
+                // found by the side roots' sweep, not by a walk of the library)
+                request_reconcile(std::chrono::milliseconds(1500), /*full=*/!under_side_root(full));
                 continue;
             }
             // A side root's units are several files each and are found by the sweep, which also sees
@@ -1787,7 +1789,11 @@ void ModelRegistry::reconcile_loop() {
         // Never race the boot walk over the same files: it is already reading
         // the whole tree, and only_new would turn every one of our findings
         // into a no-op anyway. Pure wasted I/O on a box mid-scan.
-        if (!discovery_done_.load(std::memory_order_acquire)) continue;
+        if (!discovery_done_.load(std::memory_order_acquire)) {
+            // (a REQUEST is kept for when the walk is done: what asked for it is still to be looked at)
+            if (on_request) request_reconcile(std::chrono::milliseconds(1000), full);
+            continue;
+        }
         if (stopping_.load(std::memory_order_acquire)) return;
         reconcile(!on_request ? "periodic" : full ? "requested" : "side units", full);
     }
@@ -1929,7 +1935,11 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
             if (stopping_.load(std::memory_order_acquire)) return;
             const auto& p = it->path();
             std::error_code fe;
-            if (!it->is_regular_file(fe) || p.extension() != ".safetensors") continue;
+            // (the extension in any case, as these files were always found)
+            std::string ext = p.extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (!it->is_regular_file(fe) || ext != ".safetensors") continue;
             if (p.filename().string().front() == '.') continue;
             const auto size = it->file_size(fe);
             if (fe || size > kMaxPromptEmbeddingBytes) continue;
@@ -2016,7 +2026,8 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
     {
         std::unique_lock lock(mu_);
         for (auto it = side_units_.lower_bound(prefix);
-             it != side_units_.end() && it->first.compare(0, prefix.size(), prefix) == 0;) {
+             it != side_units_.end() &&
+             (root.role == RootRole::Files ? it->first == prefix : it->first.compare(0, prefix.size(), prefix) == 0);) {
             const auto e = it->second;
             if (role_makes(root.role, e->kind) && !present.contains(it->first) && !in_nested_root(it->first)) {
                 by_path_.erase(it->first);
@@ -2027,12 +2038,16 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
             }
         }
     }
-    if (!gone.empty()) sweep_changed_.store(true, std::memory_order_release);
+    // (embeddings are in no list the settle refreshes: their set is told by the event below)
+    if (!gone.empty() && root.role != RootRole::Embeddings) sweep_changed_.store(true, std::memory_order_release);
     for (const auto& e : gone) {
         std::string_view word = "unit";
         for (const auto& [kind, token] : kKindTokens)
             if (kind == e->kind) word = token;
         spdlog::info("registry: {} '{}' is gone from {}", word, e->name, root.path.string());
+        // (Its cache row goes with a file that is gone, not with a root that is: a mount that comes
+        // back finds its rows and hashes nothing again.)
+        if (missing) continue;
         if (auto* cache = cache_for_dir(e->path.parent_path())) cache->erase_entry(e->path.filename().string());
     }
     // (whatever this walk listed from a cache row or dropped: the set is compared by who is told)
@@ -2425,7 +2440,8 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
         }
         by_path_[file.string()] = e;
         if (side_kind(e->kind)) side_units_[file.string()] = e;
-        if (cached_ready && e->status == HashStatus::Ready) sweep_changed_.store(true, std::memory_order_release);
+        if (cached_ready && e->status == HashStatus::Ready && e->kind != ModelKind::Embedding)
+            sweep_changed_.store(true, std::memory_order_release);
         // A cache-restored Ready entry never passes through process_entry,
         // which is where the hash maps were filled -- so after a warm
         // restart find_by_hash() missed every model. Fill them here too.
@@ -2661,7 +2677,7 @@ void ModelRegistry::report_hash_progress() {
     }
     }   // progress_mu_ released
 
-    if (settled) {
+    if (settled && drain_changes_lists_.exchange(false, std::memory_order_acq_rel)) {
         // GATES FIRST, THEN THE PUSH. fire_inventory_settled runs the model
         // gate recompute synchronously on this thread; the bus publish only
         // enqueues for the WS thread, and that thread reads each card's
@@ -2728,6 +2744,7 @@ void ModelRegistry::fire_inventory_settled() {
 
 void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     if (!e) return;
+    if (e->kind != ModelKind::Embedding) drain_changes_lists_.store(true, std::memory_order_release);
     ModelEntry work;
     // TWO kinds of work come off the queue, through this one function:
     //   * a file not hashed yet (Pending): it goes Hashing, is hashed, classified, and becomes Ready;
@@ -2846,7 +2863,12 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         std::uint64_t header_bytes = 0;
         const auto header = headerless ? nlohmann::json::object()
                                        : read_safetensors_header(work.path, header_bytes, *before);
-        if (header.empty() && !headerless) throw std::runtime_error("invalid safetensors metadata");
+        if (header.empty() && !headerless) {
+            // (a side unit has no watcher to say it changed: one whose own bytes are no safetensors
+            // file is left alone until they change, not read again at every sweep)
+            if (side) content_defect = before;
+            throw std::runtime_error("invalid safetensors metadata");
+        }
         if (header_bytes > work.size_bytes)
             throw std::runtime_error("source changed while reading metadata");
         const auto data_bytes = work.size_bytes - header_bytes;
@@ -2870,8 +2892,8 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         if (work.kind == ModelKind::Embedding) {
             try {
                 check_prompt_embedding(work.path);
-            } catch (const std::exception&) {
-                content_defect = before;
+            } catch (const NotAPromptEmbedding&) {
+                content_defect = before;   // (its bytes say so; a read that failed is tried again)
                 throw;
             }
         }
@@ -3009,26 +3031,30 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
 
 std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) const {
     const std::string lname = to_lower(std::string(name));
-    std::optional<ModelEntry> variant;
-    const auto distill_files = moss_distill_files();   // (read before the lock: its own lock is another's)
     {
         std::shared_lock lock(mu_);
         auto it = ckpt_by_lname_.find(lname);
         if (it != ckpt_by_lname_.end()) return *it->second;
-        const bool distill_ready = !distill_files.empty() &&
+    }
+    // A MOSS-Image DiT's 8-step distilled variant: the same file under "<stem><distill_suffix>" when the
+    // distillation's files are ready. The entry keeps the requested name; the pipeline reads the variant
+    // from it. (The [moss] settings are read outside the registry's lock: theirs is another's.)
+    const auto base = moss_distilled_base(std::string(name));
+    if (base.empty()) return std::nullopt;
+    const auto distill_files = moss_distill_files();
+    if (distill_files.empty()) return std::nullopt;
+    std::optional<ModelEntry> variant;
+    {
+        std::shared_lock lock(mu_);
+        const bool distill_ready =
             std::all_of(distill_files.begin(), distill_files.end(), [&](const std::filesystem::path& file) {
                 const auto held = by_path_.find(file.string());
                 return held != by_path_.end() && held->second->status == HashStatus::Ready;
             });
-        // A MOSS-Image DiT's 8-step distilled variant: the same file under
-        // "<stem><distill_suffix>" when the distillation files are present. The
-        // entry keeps the requested name; the pipeline reads the variant from it.
-        if (const auto base = moss_distilled_base(std::string(name)); !base.empty() && distill_ready) {
-            auto found = ckpt_by_lname_.find(to_lower(base));
-            if (found != ckpt_by_lname_.end() && found->second->kind == ModelKind::MossDiT) {
-                variant = *found->second;
-                variant->name = std::string(name);
-            }
+        auto found = ckpt_by_lname_.find(to_lower(base));
+        if (distill_ready && found != ckpt_by_lname_.end() && found->second->kind == ModelKind::MossDiT) {
+            variant = *found->second;
+            variant->name = std::string(name);
         }
     }
     // Only where it is offered (moss_variant_offered: never for a baked file,
@@ -3593,7 +3619,7 @@ ModelRegistry::EmbeddingSet ModelRegistry::embeddings() const {
     }
     EmbeddingSet set;
     set.hashes.assign(hashes.begin(), hashes.end());
-    set.stamp = 1469598103934665603ull;   // (FNV-1a over the sorted hashes)
+    set.stamp = 14695981039346656037ull;   // (FNV-1a over the sorted hashes)
     for (const auto& hash : set.hashes)
         for (const char c : hash) set.stamp = (set.stamp ^ static_cast<unsigned char>(c)) * 1099511628211ull;
     return set;

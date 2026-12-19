@@ -132,9 +132,12 @@ struct MossFullPrecisionFiles {
 };
 // The job's full-precision source as its host preparation read it.
 std::shared_ptr<const MossFullPrecisionFiles> read_moss_full_precision(const PreparedGenerateHost& prepared);
-// Every file [moss-full-precision] names, resolved, each once. They are the registry's (roots of their
-// own where they lie outside [dirs] moss): found, hashed and kept across restarts as every file is.
+// Every file [moss-full-precision] names, resolved, each once.
 std::vector<std::filesystem::path> moss_full_precision_files();
+// EVERY file the [moss] settings name by path, each once: the text encoder, the VAE, the distillation's
+// three, the edit adapter and the full-precision files. They are the registry's (each a root of its own
+// where it lies outside the walked directories): found, hashed and kept across restarts as every file is.
+std::vector<std::filesystem::path> moss_named_files();
 // Throws, naming it, when [moss-full-precision] names a file that is not there (a configuration error,
 // said at start). That a DiT has an entry at all is asked when a job needs it (resolve_bundle).
 void check_moss_full_precision();

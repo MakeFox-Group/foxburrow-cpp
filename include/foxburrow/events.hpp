@@ -715,16 +715,16 @@ struct RegistryInventorySettled {
 // A changed file version clears sha256 until verification. The WS layer uses
 // a LoRA re-key only while the old name is unowned and the Ready destination
 // still matches a nonempty digest; otherwise it reconciles both current names.
-// The set of standalone embeddings this burrow holds ready may have changed (the registry: one hashed,
-// one gone). The WS layer sends the set whole in its next inventory_delta when it did.
-struct EmbeddingsChanged {};
-
 struct ModelRenamed {
     std::string old_name;   // old A1111 stem
     std::string new_name;   // new A1111 stem
     std::string sha256;     // verified full-file hash, empty while verification is pending
     bool        is_lora = true;
 };
+
+// The set of standalone embeddings this burrow holds ready may have changed (the registry: one hashed,
+// one gone). The WS layer sends the set whole in its next inventory_delta when it did.
+struct EmbeddingsChanged {};
 
 // --- Config -----------------------------------------------------------------
 // foxburrow.ini reloaded — gates and quotas may have changed. Subscribers

@@ -30,7 +30,7 @@ BundleParts resolve_bundle(const ModelRegistry& registry, const ModelEntry& mode
             parts.missing = std::string(what) + " " + path.filename().string() + " is not ready yet (still being hashed)";
             parts.missing_file = path;
         } else {
-            parts.missing = "this burrow does not have " + std::string(what) + " " + path.string();
+            parts.missing = "this burrow does not have " + std::string(what) + " " + path.filename().string();
         }
         return false;
     };

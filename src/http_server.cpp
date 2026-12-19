@@ -2304,7 +2304,7 @@ std::string refused_for_training(const Dispatcher& dispatcher, const foxburrow::
     if (const auto* generate = dynamic_cast<const foxburrow::GenerateJob*>(&job)) {
         capability = foxburrow::Capability::of(generate->family());
         model = generate->params().model;
-        if (generate->params().hires_upscale > 1.0f) {
+        if (generate->params().wants_hires()) {
             const auto hires = foxburrow::Capability::hires_of(generate->family());
             const auto* traits = foxburrow::FamilyRegistry::instance().find(generate->family());
             if (traits && std::find(traits->capabilities.begin(), traits->capabilities.end(), hires)

@@ -751,6 +751,10 @@ private:
     // A sweep changed what is listed without a hash (a unit gone, a file ready from its cache row):
     // the reconcile that ran it delivers the settle no hash drain will.
     std::atomic<bool> sweep_changed_{false};
+    // The hash queue's current run held something other than embeddings: its drain re-runs the gates
+    // and pushes the inventory. (A run of embeddings alone changes neither: their set is told by
+    // EmbeddingsChanged, and an upload must not cost every bot a whole inventory.)
+    std::atomic<bool> drain_changes_lists_{false};
     // Side roots found missing, so that each is said once (and once more when it is back).
     std::mutex missing_roots_mu_;
     std::set<std::string> missing_roots_;

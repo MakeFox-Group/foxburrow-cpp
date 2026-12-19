@@ -1,7 +1,9 @@
 // Included after the bundled decoder: its JPEG header parser defines the exact
 // sampling layout. PNG preflight walks IDAT bytes without concatenating payload.
 namespace {
-[[noreturn]] void invalid_codec_plan() { throw std::runtime_error("image_io: corrupt or unsupported image allocation layout"); }
+[[noreturn]] void invalid_codec_plan() {
+    throw foxburrow::RequestInvalid("image_io: corrupt or unsupported image allocation layout");
+}
 std::size_t codec_add(std::size_t a, std::size_t b) {
     if (b > std::numeric_limits<std::size_t>::max() - a) invalid_codec_plan();
     return a + b;
@@ -147,7 +149,7 @@ ImageDecodePlan plan_png(const std::uint8_t* data, std::size_t len, bool rgba) {
     int width = 0, height = 0, channels = 0;
     if (!stbi__png_info(&context, &width, &height, &channels)) invalid_codec_plan();
     if (const auto limit = max_input_edge_limit(); limit > 0 && (width > limit || height > limit))
-        throw std::runtime_error("image_io: source exceeds configured max_input_edge");
+        throw foxburrow::RequestInvalid("image_io: source exceeds configured max_input_edge");
     int depth = 0, color = 0, interlace = 0; bool iphone = false, transparency = false, end = false;
     std::size_t capacity = 0, encoded = 0, peak = 0;
     for (std::size_t offset = 8; !end;) {
@@ -260,7 +262,7 @@ ImageDecodePlan plan_simple_codec(const std::uint8_t* data, std::size_t len,
     if (width <= 0 || height <= 0 || width > STBI_MAX_DIMENSIONS || height > STBI_MAX_DIMENSIONS)
         invalid_codec_plan();
     if (const auto limit = max_input_edge_limit(); limit > 0 && (width > limit || height > limit))
-        throw std::runtime_error("image_io: source exceeds configured max_input_edge");
+        throw foxburrow::RequestInvalid("image_io: source exceeds configured max_input_edge");
     const auto pixels = codec_mul(width, height);
     // BMP decodes directly to the requested RGB/RGBA width and keeps its
     // palette on the stack. TGA's heap palette is freed before conversion.
@@ -330,7 +332,7 @@ ImageDecodePlan plan_remaining_codec(const std::uint8_t* data, std::size_t len,
     if (width <= 0 || height <= 0 || width > STBI_MAX_DIMENSIONS || height > STBI_MAX_DIMENSIONS)
         invalid_codec_plan();
     if (const auto limit = max_input_edge_limit(); limit > 0 && (width > limit || height > limit))
-        throw std::runtime_error("image_io: source exceeds configured max_input_edge");
+        throw foxburrow::RequestInvalid("image_io: source exceeds configured max_input_edge");
     const auto pixels = codec_mul(width, height);
     const auto target_channels = rgba ? 4 : channels;
     const auto output = codec_align(codec_mul(pixels, target_channels));
@@ -381,10 +383,10 @@ ImageDecodePlan plan_image_decode(const std::uint8_t* data, std::size_t len, boo
     else {
         stbi__context context; stbi__start_mem(&context, data, static_cast<int>(len));
         if (len >= 18 && stbi__tga_test(&context)) plan = plan_simple_codec(data,len,rgba,ImageDecodePlan::Codec::Tga);
-        else throw std::runtime_error("image_io: no funded allocation plan for this image format");
+        else throw foxburrow::RequestInvalid("image_io: no funded allocation plan for this image format");
     }
     if (const auto limit = max_input_edge_limit(); limit > 0 && (plan.width > limit || plan.height > limit))
-        throw std::runtime_error("image_io: source exceeds configured max_input_edge");
+        throw foxburrow::RequestInvalid("image_io: source exceeds configured max_input_edge");
     return plan;
 }
 torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
@@ -414,7 +416,7 @@ torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
     if (raw && info.bits_per_channel == 16)
         raw = stbi__convert_16_to_8(static_cast<stbi__uint16*>(raw), width, height, plan.prefer_rgba ? 4 : channels);
     if (scope.failure) std::rethrow_exception(scope.failure);
-    if (!raw) throw std::runtime_error(std::string("image_io: decode failed: ") + stbi_failure_reason());
+    if (!raw) throw foxburrow::RequestInvalid(std::string("image_io: decode failed: ") + stbi_failure_reason());
     const auto found = scope.live.find(raw);
     if (width != plan.width || height != plan.height || (plan.prefer_rgba ? 4 : channels) != plan.channels ||
         found == scope.live.end() || found->second->capacity() != plan.output_bytes || scope.live.size() != 1)

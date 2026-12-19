@@ -287,6 +287,18 @@ ErrorReason foreign_library_reason(std::string_view head) {
     constexpr std::string_view cuda = "CUDA error: ";
     constexpr std::string_view driver = "CUDA driver error: ";
     constexpr std::string_view cudnn = "cuDNN error: ";
+    constexpr std::string_view frontend = "cuDNN Frontend error: ";
+    // ("cuDNN Frontend error: " + the frontend's own message, libtorch 2.13: a status named in it reads as the
+    // status; one that names none is the frontend declining the graph on this card)
+    if (head.starts_with(frontend)) {
+        const auto at = head.find("CUDNN_STATUS_");
+        if (at != std::string_view::npos) {
+            const auto token = leading_token(head.substr(at));
+            for (const auto& row : kCudnnNames)
+                if (row.name == token) return row.reason;
+        }
+        return ErrorReason::LibraryRefused;
+    }
     if (head.starts_with(cudnn)) {
         const auto token = leading_token(head.substr(cudnn.size()));
         for (const auto& row : kCudnnNames)
@@ -356,8 +368,10 @@ bool device_failure(ErrorReason reason) noexcept {
         case ErrorReason::HardwareFault:
         case ErrorReason::LibraryInternal:
         case ErrorReason::LibraryDriverExec:
-        case ErrorReason::LibraryRefused:
             return true;
+        // (a library that declined the call on this card, not supported here or another version, says nothing of
+        // the card's health: a withdrawn job's refusal is a cancel, not a card fault)
+        case ErrorReason::LibraryRefused:
         case ErrorReason::Unclassified:
         case ErrorReason::Invariant:
         case ErrorReason::RequestInvalid:
@@ -498,7 +512,10 @@ Failure failure_of(const std::exception& error) noexcept {
         }
     }
     try {
-        out.message = error.what();
+        // (a torch error's what() goes on with "Exception raised from ..." and the stack's frames: the text that
+        // travels is the message alone, as the throw said it)
+        const auto* torch = dynamic_cast<const c10::Error*>(&error);
+        out.message = torch != nullptr ? torch->what_without_backtrace() : error.what();
     } catch (...) {
         // (out of memory while copying the text: the reason stands without it)
     }

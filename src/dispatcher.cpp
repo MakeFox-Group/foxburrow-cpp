@@ -1469,7 +1469,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         // reaches the daemon another way.
         if (!req.resolved_loras.empty() &&
             entry->name.find("distill") != std::string::npos) {
-            throw JobFailure(ErrorReason::RequestInvalid, 
+            throw JobFailure(ErrorReason::RequestInvalid,
                 "LoRAs are not supported on the distilled LTX checkpoint ('"
                 + entry->name + "') — use the non-distilled (high quality) model");
         }

@@ -1,4 +1,5 @@
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/failure_throw.hpp"
 // SageAttention2++ wrapper — see include/foxburrow/sage_attention.hpp.
 //
 // Ports thu-ml/SageAttention's sageattn_qk_int8_pv_fp8_cuda (sm89/sm120 path) to a
@@ -202,7 +203,7 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
     auto* arena = fb::FbCudaAllocator::instance().arena(q_in.get_device());
     TORCH_CHECK(arena, "Sage has no physical device arena");
     auto device_claim = arena->device_claim();
-    TORCH_CHECK(device_claim, "Sage device is unavailable");
+    FB_CHECK_REASON(device_claim, ErrorReason::CardUnavailable, "Sage device is unavailable");
 
     // The kernels require the calling thread's current CUDA device to be the tensors'
     // device (raw kernel launches with no stream arg → a wrong current device is a

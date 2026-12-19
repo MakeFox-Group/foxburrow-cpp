@@ -341,8 +341,9 @@ public:
                     const auto& descriptor = state.manifest->blocks()[block];
                     const auto& slot = state.slots[hold->index];
                     const auto disk_permit = model_loader_gate().acquire();
-                    if (!state.current()) throw JobFailure(ErrorReason::Displaced,
-                                                          "host block attempt retired while waiting for source admission");
+                    if (!state.current())
+                        throw JobFailure(ErrorReason::Displaced,
+                                         "host block attempt retired while waiting for source admission");
                     SafetensorsReadSession reader(state.manifest->source(), state.manifest->header());
                     auto weights = std::make_shared<Weights>(state.manifest->identity(), "",
                         descriptor.tensors.empty() ? c10::kHalf : descriptor.tensors.front().identity.dtype,
@@ -357,7 +358,8 @@ public:
                         weights->insert(tensor.identity.weight_key, std::move(value));
                     }
                     for (const auto& transform : descriptor.transforms) {
-                        if (!state.current()) throw JobFailure(ErrorReason::Displaced, "host transform attempt retired");
+                        if (!state.current())
+                            throw JobFailure(ErrorReason::Displaced, "host transform attempt retired");
                         if (!slot.input || !slot.scratch)
                             throw std::logic_error("host transform has no funded input/scratch backing");
                         const auto& operation = *transform.operation;

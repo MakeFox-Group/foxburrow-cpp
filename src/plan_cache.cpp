@@ -1,4 +1,5 @@
 #include "foxburrow/plan_cache.hpp"
+#include "foxburrow/failure_throw.hpp"
 
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_thread.hpp"
@@ -2096,7 +2097,7 @@ void answer_pooled(const PlanRequest& request, const PlanThreadContext& context,
     auto* arena = fb::FbCudaAllocator::instance().arena(cuda);
     TORCH_CHECK(arena, "plan: a request planned on a pool thread requires a managed physical device");
     auto device_claim = arena->device_claim();
-    TORCH_CHECK(device_claim, "plan: the request's device is unavailable");
+    FB_CHECK_REASON(device_claim, ErrorReason::CardUnavailable, "plan: the request's device is unavailable");
     TORCH_CHECK(attach_cuda_thread(cuda), "plan: could not query the pool thread's CUDA context");
     const c10::cuda::CUDAGuard device(static_cast<c10::DeviceIndex>(cuda));
     C10_CUDA_CHECK(cudaSetDevice(cuda));

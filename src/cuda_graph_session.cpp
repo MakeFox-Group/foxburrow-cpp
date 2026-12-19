@@ -283,7 +283,7 @@ void CudaGraphSession::on_capture_stream(const std::function<void()>& work) {
     if (state.closed || state.cleanup_failed || state.barrier)
         throw std::logic_error("capture stream is unavailable to this caller");
     auto device_claim = state.arena.device_claim();
-    if (!device_claim) throw std::runtime_error("graph capture device is unavailable");
+    if (!device_claim) throw JobFailure(ErrorReason::CardUnavailable, "graph capture device is unavailable");
     // A deferred warmed session can be adopted by a later stage on a different
     // lane. Only an active capture is thread-affine, not the retained session.
     state.owner = std::this_thread::get_id();
@@ -299,7 +299,7 @@ void CudaGraphSession::on_capture_stream(const std::function<void()>& work) {
 
 void CudaGraphSession::synchronize() {
     auto claim = impl_->arena.device_claim();
-    if (!claim) throw std::runtime_error("graph synchronization device is unavailable");
+    if (!claim) throw JobFailure(ErrorReason::CardUnavailable, "graph synchronization device is unavailable");
     try { impl_->stream.synchronize(); }
     catch (...) {
         poison_device(impl_->device);
@@ -469,7 +469,7 @@ void CudaGraphSession::replay(std::size_t index) {
     if (state.closed || index >= graph_count())
         throw std::logic_error("capture session has no such completed graph");
     auto device_claim = state.arena.device_claim();
-    if (!device_claim) throw std::runtime_error("graph replay device is unavailable");
+    if (!device_claim) throw JobFailure(ErrorReason::CardUnavailable, "graph replay device is unavailable");
     fb::FbCudaAllocator::instance().record_pool_use(
         state.device, state.pool, c10::cuda::getCurrentCUDAStream(state.device).stream());
     (index < state.earlier.size() ? *state.earlier[index] : *state.graph).replay();
@@ -480,7 +480,7 @@ void CudaGraphSession::replay() {
     if (!state.ended || state.closed)
         throw std::logic_error("capture session has no completed graph");
     auto device_claim = state.arena.device_claim();
-    if (!device_claim) throw std::runtime_error("graph replay device is unavailable");
+    if (!device_claim) throw JobFailure(ErrorReason::CardUnavailable, "graph replay device is unavailable");
     // Register before launch so even a partially failed launch keeps the
     // pool fenced against every stream that could have submitted work.
     fb::FbCudaAllocator::instance().record_pool_use(

@@ -1,4 +1,5 @@
 #include "foxburrow/diffusion_text_model.hpp"
+#include "foxburrow/failure_throw.hpp"
 // Flux2Pipeline — production wrapper for FLUX.2-klein text-to-image.
 //
 // Mirrors ZImagePipeline's shape: a bundle of 3 SafetensorsFile shared_ptrs
@@ -68,10 +69,10 @@ constexpr int kInChannels     = 128;  // DiT in_channels = 32 × 2×2
 // pixel drop. For already-/16 inputs (1024, 1536, ...) this is a pure no-op,
 // so output stays byte-identical for every valid size.
 inline void check_stride_aligned(int width, int height) {
-    TORCH_CHECK(width  > 0 && width  % kVaeStride == 0,
+    FB_CHECK_REASON(width  > 0 && width  % kVaeStride == 0, ErrorReason::RequestInvalid,
         "Flux2: width must be a positive multiple of ", kVaeStride,
         " (got ", width, ")");
-    TORCH_CHECK(height > 0 && height % kVaeStride == 0,
+    FB_CHECK_REASON(height > 0 && height % kVaeStride == 0, ErrorReason::RequestInvalid,
         "Flux2: height must be a positive multiple of ", kVaeStride,
         " (got ", height, ")");
 }

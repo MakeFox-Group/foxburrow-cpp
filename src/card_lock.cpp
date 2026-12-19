@@ -1,5 +1,4 @@
 #include "foxburrow/card_lock.hpp"
-#include "foxburrow/failure_throw.hpp"
 
 #include "foxburrow/file_publish.hpp"   // FileLock: the one lock file mechanism
 
@@ -34,7 +33,8 @@ std::string cuda_device_uuid(int device_index) {
     cudaDeviceProp prop{};
     auto err = cudaGetDeviceProperties(&prop, device_index);
     if (err != cudaSuccess) {
-        throw_cuda_error(err, "cudaGetDeviceProperties");
+        // (device discovery at boot, never a job's: vmm_check builds this file without libtorch)
+        throw std::runtime_error(std::string("cudaGetDeviceProperties: ") + cudaGetErrorString(err));
     }
     const cudaUUID_t& u = prop.uuid;
     auto hex2 = [](unsigned char b) {

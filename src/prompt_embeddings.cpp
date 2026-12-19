@@ -70,8 +70,8 @@ torch::Tensor read_matrix(const std::vector<char>& bytes, const nlohmann::json& 
     else if (dtype_name == "BF16") { dtype = torch::kBFloat16; element = 2; }
     else throw JobFailure(ErrorReason::ModelUnusable, std::string("'") + key + "' is " + dtype_name);
     if (shape.size() != 2 || shape[1] != width || shape[0] < 1 || shape[0] > kMaxVectors)
-        throw JobFailure(ErrorReason::ModelUnusable, std::string("'") + key + "' is not [1.." + std::to_string(kMaxVectors) +
-                                 ", " + std::to_string(width) + "]");
+        throw JobFailure(ErrorReason::ModelUnusable, std::string("'") + key + "' is not [1.." +
+                                                         std::to_string(kMaxVectors) + ", " + std::to_string(width) + "]");
     // (each bound by subtraction from a known size: nothing here can wrap)
     const std::uint64_t data_bytes = bytes.size() - data_start;
     const std::uint64_t wanted = static_cast<std::uint64_t>(shape[0]) * static_cast<std::uint64_t>(shape[1]) * element;
@@ -97,7 +97,8 @@ std::pair<torch::Tensor, torch::Tensor> read_pair(const std::vector<char>& bytes
     const std::size_t data_start = 8 + static_cast<std::size_t>(header_bytes);
     auto left = read_matrix(bytes, header, data_start, "clip_l", 768);
     auto right = read_matrix(bytes, header, data_start, "clip_g", 1280);
-    if (left.size(0) != right.size(0)) throw JobFailure(ErrorReason::ModelUnusable, "clip_l and clip_g differ in vector count");
+    if (left.size(0) != right.size(0))
+        throw JobFailure(ErrorReason::ModelUnusable, "clip_l and clip_g differ in vector count");
     if (!torch::isfinite(left).all().item<bool>() || !torch::isfinite(right).all().item<bool>())
         throw JobFailure(ErrorReason::ModelUnusable, "non-finite values");
     return {std::move(left), std::move(right)};

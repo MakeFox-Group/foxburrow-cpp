@@ -1,4 +1,5 @@
 #include "foxburrow/size_class.hpp"
+#include "foxburrow/failure.hpp"
 #include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/convolution_layout.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -504,7 +505,8 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
                 // The capturing thread never waits for a plan: the producer
                 // cannot finish before the capture ends.
                 if (fb::VmmSpace::capture_gate_owned())
-                    throw std::runtime_error("convolution planning device is unavailable or capturing");
+                    throw JobFailure(ErrorReason::CardUnavailable,
+                                     "convolution planning device is unavailable or capturing");
                 waiting = entry.preparing;
             } else if (waited || !fb::VmmSpace::capture_gate_up() || fb::VmmSpace::capture_gate_owned()) {
                 producer = std::make_shared<std::promise<std::shared_ptr<const ConvolutionPlan>>>();
@@ -520,7 +522,8 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
         auto* arena = fb::FbCudaAllocator::instance().arena(device);
         if (!arena) throw std::logic_error("convolution plan requires a managed physical arena");
         auto driver = arena->driver_claim();
-        if (!driver) throw std::runtime_error("convolution planning device is unavailable or capturing");
+        if (!driver)
+            throw JobFailure(ErrorReason::CardUnavailable, "convolution planning device is unavailable or capturing");
         c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
         C10_CUDA_CHECK(cudaSetDevice(device));
         const auto output = output_dimensions(geometry);
@@ -703,7 +706,7 @@ at::Tensor ConvolutionPlan::execute(const at::Tensor& input, const at::Tensor& w
         reinterpret_cast<std::uintptr_t>(weight.const_data_ptr()) % state.geometry.weight_alignment)
         throw std::logic_error("convolution tensor pointer violates its planned alignment");
     auto claim = state.arena.device_claim();
-    if (!claim) throw std::runtime_error("convolution execution device is unavailable");
+    if (!claim) throw JobFailure(ErrorReason::CardUnavailable, "convolution execution device is unavailable");
     c10::cuda::CUDAGuard guard(input.device());
     const auto candidates = state.serialized.size();
     const auto stream = at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(state.device)).stream();
@@ -734,7 +737,7 @@ at::Tensor ConvolutionPlan::execute(const at::Tensor& input, const at::Tensor& w
         }
         wait_out_foreign_capture();
         auto driver = state.arena.driver_claim();
-        if (!driver) throw std::runtime_error("convolution executable was not prepared before capture");
+        if (!driver) throw std::logic_error("convolution executable was not prepared before capture");
         auto execution = std::make_shared<Descriptor>(deserialize(state.device, state.serialized.at(index)));
         if (workspace_size(*execution) != state.workspaces.at(index))
             throw std::logic_error("convolution deserialization changed its workspace declaration");

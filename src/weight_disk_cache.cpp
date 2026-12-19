@@ -228,6 +228,8 @@ std::shared_ptr<const Weights> WeightDiskCache::load(const Id& id, const std::st
         return w;
     } catch (const HostCapacityUnavailable&) {
         throw;
+    } catch (const HostPeakTooLarge&) {   // (the host's room, never the file's)
+        throw;
     } catch (const std::logic_error&) {
         // Not the file's: a fault of the caller's accounting (the storage it
         // funded does not hold the entry). Never turned into a quiet miss.

@@ -43,6 +43,8 @@
 
 #include <atomic>
 #include <cmath>
+#include <spdlog/spdlog.h>
+#include <string_view>
 #include <torch/torch.h>
 
 #include <functional>
@@ -252,8 +254,13 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
       try {
         return forward_impl(input_raw);
       } catch (const std::exception& e) {
-        if (!debug_name.empty())
-            throw std::runtime_error(debug_name + ": " + e.what());
+        // The layer is named in the log, and the failure goes on as it was thrown: its type is its reason (an
+        // out-of-memory evicts and retries, a sticky fault takes the card offline), which a new exception
+        // made of its text would lose.
+        if (!debug_name.empty()) {
+            const std::string_view what = e.what();
+            spdlog::warn("[layer] {} failed: {}", debug_name, what.substr(0, what.find('\n')));
+        }
         throw;
       }
     }

@@ -767,7 +767,8 @@ void GpuRunner::loop() {
                     void complete() {
                         auto* arena = fb::FbCudaAllocator::instance().arena(dev);
                         if (arena && arena->failed_completion())
-                            throw std::runtime_error("fb: device memory is poisoned (dying context): producer completion failed");
+                            throw JobFailure(ErrorReason::CardContextDead,
+                                "fb: device memory is poisoned (dying context): producer completion failed");
                         try {
                             stream.synchronize();
                         } catch (...) {

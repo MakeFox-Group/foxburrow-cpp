@@ -1177,8 +1177,8 @@ void take_file_tensor(Weights& weights, SafetensorsFile& file, const std::string
     if (shape) {
         const auto entry = file.get(file_key);
         if (!entry || entry->shape != *shape)
-            throw std::runtime_error(file.path().filename().string() + ": tensor " + file_key +
-                                     (entry ? " is of the wrong shape" : " is missing"));
+            throw JobFailure(ErrorReason::ModelUnusable, file.path().filename().string() + ": tensor " + file_key +
+                                                         (entry ? " is of the wrong shape" : " is missing"));
     }
     hold(weights, file, name, file.materialize_ready(file_key, dtype));
 }

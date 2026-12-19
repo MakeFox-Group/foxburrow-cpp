@@ -1,4 +1,5 @@
 #include "foxburrow/model.hpp"   // ModelSubkind
+#include "foxburrow/failure.hpp"
 #include "foxburrow/host_block_source.hpp"
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/residency.hpp"
@@ -2533,7 +2534,8 @@ void SchedulerDriver::plan_worker() {
         const auto op = task.stage->op_tag();
         const int cuda = Gpus::instance().lane(task.lane).card().cuda_index();
         const auto started = std::chrono::steady_clock::now();
-        std::string failure;
+        std::string failure;   // (its words; `failed` says whether it failed: an empty what() is a failure too)
+        bool failed = false;
         ErrorReason failure_reason = ErrorReason::Unclassified;   // (the throw's, for build.error)
         std::vector<PlannedOutput> preferred_outputs;   // (of the plan placement takes with room)
         bool planned = false;
@@ -2584,21 +2586,26 @@ void SchedulerDriver::plan_worker() {
                 // so, nothing would ask again at the stage's turn, and the
                 // whole replay would run then on the scheduler's own thread.)
                 if (task_ahead && plans.empty()) {
+                    failed = true;
                     failure = "no plan could be made ahead yet";
                     forecast_outcome = "no_plan";
                 }
             } catch (const AheadAllocationRefused& error) {
+                failed = true;
                 failure = error.what();
                 forecast_outcome = "allocation_refused";
             } catch (const PlannedBeforePreparation& error) {
+                failed = true;
                 failure = error.what();
                 forecast_outcome = "not_prepared";
             } catch (const std::exception& error) {
                 auto typed = failure_of(error);
+                failed = true;
                 failure = std::move(typed.message);
                 failure_reason = typed.reason;
                 forecast_outcome = "failed";
             } catch (...) {
+                failed = true;
                 failure = "unknown error";
                 failure_reason = classify_failure(std::current_exception()).reason;
                 forecast_outcome = "failed";
@@ -2615,7 +2622,7 @@ void SchedulerDriver::plan_worker() {
         std::shared_ptr<const ProbeSelection> noting;   // (the sizes this build asked: counted once a stage)
         // (a stage of a job that has a shape, Job::probe_shape; never a preparation, a training segment's
         // or a tag stage)
-        auto shape = wanted && failure.empty() && !task_ahead && !task_forecast && owner &&
+        auto shape = wanted && !failed && !task_ahead && !task_forecast && owner &&
                      task.stage->role() != StageRole::Prep &&
                      task.stage->sched_class() != SchedulingClass::Train &&
                      task.stage->sched_class() != SchedulingClass::Tag
@@ -2658,9 +2665,9 @@ void SchedulerDriver::plan_worker() {
             std::chrono::steady_clock::now() - started).count();
         // (not a stage asked ahead of its own preparation: counted, `not_prepared`, and planned at its turn)
         const bool unprepared = task_forecast && forecast_outcome == "not_prepared";
-        if (elapsed > 250.0 || (!failure.empty() && !unprepared))
+        if (elapsed > 250.0 || (failed && !unprepared))
             spdlog::info("[plan-build] stage={} op={} cuda={} elapsed_ms={:.0f}{}{}", id, op, cuda, elapsed,
-                         failure.empty() ? "" : unprepared ? " ahead of its preparation: " : " failed: ", failure);
+                         !failed ? "" : unprepared ? " ahead of its preparation: " : " failed: ", failure);
         structure.log(id, op, cuda, owner ? owner->id() : std::string("-"), task_ahead, elapsed, task.inputs);
         const auto task_id = task.id;
         // (kept for the checks' replay, which repeats this one)
@@ -2669,7 +2676,7 @@ void SchedulerDriver::plan_worker() {
         const int check_lane = task.lane;
         // (not a training segment's: its replay also decides whether the
         // card's tagger is withheld, and its plan is never a shared one)
-        if (!checks.empty() && failure.empty() && task.stage->sched_class() != SchedulingClass::Train) {
+        if (!checks.empty() && !failed && task.stage->sched_class() != SchedulingClass::Train) {
             check_stage = task.stage;
             check_inputs = std::move(task.inputs);
         }
@@ -2705,16 +2712,16 @@ void SchedulerDriver::plan_worker() {
             build.task_of.erase(mine);
             // (what the stage after it is planned from while this one waits: planned_output_of)
             // (only of a build that made plans: one that made none leaves what an earlier one recorded)
-            if (wanted && failure.empty() && planned)
+            if (wanted && !failed && planned)
                 build.planned_outputs.insert_or_assign(cuda, std::move(preferred_outputs));
             if (task_forecast) {
-                if (wanted && failure.empty()) build.forecast_built.insert(cuda);
-            } else if (!task_ahead && wanted && failure.empty() && build.forecast_built.erase(cuda)) {
+                if (wanted && !failed) build.forecast_built.insert(cuda);
+            } else if (!task_ahead && wanted && !failed && build.forecast_built.erase(cuda)) {
                 ahead_result = build_traced ? "retraced" : "hit";
             }
             // (a build from phantoms is never the stage's plan, whatever it ended with: the branch below,
             // where a replay made ahead is asked again, in the ordinary way, once the stage is ready)
-            if (wanted && failure.empty() && !task_forecast) {
+            if (wanted && !failed && !task_forecast) {
                 build.cards[cuda] = true;
                 build.failures.erase(cuda);
             } else {
@@ -2738,13 +2745,13 @@ void SchedulerDriver::plan_worker() {
                     // Once the stage is ready the card is asked for in the
                     // ordinary way (start_plan_builds), retries and all.
                     build.ahead_failed.insert(cuda);
-                } else if (task_background && !failure.empty()) {
+                } else if (task_background && failed) {
                     // (a card that refused the job when asked: its throw is not the stage's fate either; asked
                     // again, as an ordinary replay, once the card takes the job: start_plan_builds. Only
                     // skipped -- its card offline, the stage no longer wanted -- it is asked again below, as
                     // any skipped replay.)
                     build.background_failed.insert(cuda);
-                } else if (!failure.empty() && ++build.failures[cuda] >= kPlanReplayAttempts) {
+                } else if (failed && ++build.failures[cuda] >= kPlanReplayAttempts) {
                     build.given_up.insert(cuda);   // (stays asked: not queued again)
                     build.error = {failure_reason, failure};
                 } else {
@@ -2753,7 +2760,7 @@ void SchedulerDriver::plan_worker() {
             }
             if (build.outstanding) --build.outstanding;
             if (build.outstanding == 0) {
-                wake_tick = std::exchange(build.wake_on_done, false) || !failure.empty();
+                wake_tick = std::exchange(build.wake_on_done, false) || failed;
                 plan_done_cv_.notify_all();
             }
             if (wake_again) wake_tick = true;
@@ -2836,7 +2843,7 @@ std::optional<fb::VmmSpace::ExecutionBudget> size_tagger_seat(Gpu& card, std::sh
         auto* arena = card.arena();
         if (!arena) throw std::runtime_error("the card has no arena");
         auto device_claim = arena->device_claim();
-        if (!device_claim) throw std::runtime_error("the card is unavailable for planning");
+        if (!device_claim) throw JobFailure(ErrorReason::CardUnavailable, "the card is unavailable for planning");
         C10_CUDA_CHECK(cudaSetDevice(cuda));
         const c10::cuda::CUDAGuard device(card.device());
         const auto sizing = std::chrono::steady_clock::now();

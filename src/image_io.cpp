@@ -1,5 +1,6 @@
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/weights.hpp"
+#include "foxburrow/failure.hpp"
 #include <unordered_map>
 #include <exception>
 #include <limits>
@@ -114,7 +115,7 @@ torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
         int pw = 0, ph = 0, pc = 0;
         if (stbi_info_from_memory(data, static_cast<int>(len), &pw, &ph, &pc)
             && (pw > lim || ph > lim)) {
-            throw std::runtime_error(
+            throw foxburrow::RequestInvalid(
                 "image_io: input " + std::to_string(pw) + "x" + std::to_string(ph) +
                 " exceeds max_input_edge " + std::to_string(lim));
         }
@@ -123,8 +124,8 @@ torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
     unsigned char* raw = stbi_load_from_memory(
         data, static_cast<int>(len), &W, &H, &C_in, desired);
     if (!raw) {
-        throw std::runtime_error(std::string("image_io: stbi_load failed: ") +
-                                 stbi_failure_reason());
+        throw foxburrow::RequestInvalid(std::string("image_io: stbi_load failed: ") +
+                                        stbi_failure_reason());
     }
     // Adopt native pixels directly; shared ownership also covers exceptions
     // while constructing the tensor's storage object.

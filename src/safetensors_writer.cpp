@@ -1,5 +1,6 @@
 #include "foxburrow/safetensors_writer.hpp"
 
+#include "foxburrow/failure.hpp"
 #include "foxburrow/file_publish.hpp"
 
 #include <spdlog/spdlog.h>
@@ -149,7 +150,9 @@ void safetensors_write(const std::filesystem::path& path,
             }
         }, durable);
     } catch (const std::exception& e) {
-        throw std::runtime_error(std::string("safetensors_write: ") + e.what());
+        // (said in this writer's words, its reason kept: host memory is HostFull, a short write is the disk's)
+        const auto failure = with_prefix(failure_of(e), "safetensors_write: ");
+        throw JobFailure(failure.reason, failure.message);
     }
     spdlog::info("[st-write] {} — {} tensors, {} MiB",
                  path.filename().string(), flat.size(), blob >> 20);

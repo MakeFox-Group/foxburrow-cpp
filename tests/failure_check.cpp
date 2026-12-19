@@ -202,6 +202,9 @@ int main() {
         {"cuDNN error: CUDNN_STATUS_INTERNAL_ERROR_HOST_ALLOCATION_FAILED", ErrorReason::HostFull},
         {"cuDNN error: CUDNN_STATUS_EXECUTION_FAILED", ErrorReason::LibraryInternal},
         {"cuDNN error: CUDNN_STATUS_NOT_SUPPORTED_SHAPE", ErrorReason::LibraryRefused},
+        {"cuDNN Frontend error: [cudnn_frontend] Error: CUDNN_STATUS_ALLOC_FAILED in build", ErrorReason::DeviceOom},
+        {"cuDNN Frontend error: [cudnn_frontend] Error: No execution plans support the graph.",
+         ErrorReason::LibraryRefused},
         {"cuDNN error: CUDNN_STATUS_BAD_PARAM", ErrorReason::Invariant},
         {"cuDNN Frontend error: no engine", ErrorReason::Invariant},
     };
@@ -287,19 +290,24 @@ int main() {
             [] { foxburrow::throw_cuda_error(cudaErrorIllegalAddress, "pinned_staging: copy"); });
     classed("T2b: throw_cuda_error(out of memory) in words that say invalid", ErrorReason::DeviceOom,
             [] { foxburrow::throw_cuda_error(cudaErrorMemoryAllocation, "invalid geometry"); });
+    bool thrown = false;
     try {
         foxburrow::throw_cuda_error(cudaErrorIllegalAddress, "fp8 GEMM x");
     } catch (const c10::AcceleratorError& error) {
+        thrown = true;
         expect(error.get_error_code() == cudaErrorIllegalAddress, "T2b: throw_cuda_error keeps the code");
-        expect(std::string(error.what_without_backtrace()).rfind(
-                   std::string("fp8 GEMM x: ") + cudaGetErrorString(cudaErrorIllegalAddress), 0) == 0,
-               "T2b: throw_cuda_error's text");
+        // (the text that travels is failure_of's: the message alone, without torch's "Exception raised from"
+        // and its frames, which what() carries)
+        expect(foxburrow::failure_of(error).message
+                   == std::string("fp8 GEMM x: ") + cudaGetErrorString(cudaErrorIllegalAddress),
+               "T2b: throw_cuda_error's text, without a backtrace");
     }
+    expect(thrown, "T2b: throw_cuda_error throws");
     // A JobFailure subclass keeps its reason through with_prefix.
     classed("T2b: RequestInvalid", ErrorReason::RequestInvalid, [] { throw foxburrow::RequestInvalid("bad"); });
-    const auto prefixed = foxburrow::with_prefix(foxburrow::Failure{ErrorReason::ModelUnknown, "x"}, "decompose: ");
-    expect(prefixed.reason == ErrorReason::ModelUnknown && prefixed.message == "decompose: x",
-           "T2b: with_prefix keeps the reason");
+    const auto prefixed = foxburrow::with_prefix(foxburrow::failure_of(foxburrow::RequestInvalid("x")), "decompose: ");
+    expect(prefixed.reason == ErrorReason::RequestInvalid && prefixed.message == "decompose: x",
+           "T2b: with_prefix keeps a JobFailure subclass's reason");
 
     std::printf("failure_check: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

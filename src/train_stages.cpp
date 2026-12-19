@@ -1912,7 +1912,7 @@ public:
                         picture.read(reinterpret_cast<char*>(encoded.data()),
                                      static_cast<std::streamsize>(first.length));
                         if (!picture)
-                            throw std::runtime_error("training picture " + first.sha256
+                            throw JobFailure(ErrorReason::TrainPicturesMissing, "training picture " + first.sha256
                                 + " disappeared before preparation");
                     }
                     torch::Tensor decoded;
@@ -1925,7 +1925,7 @@ public:
                             decoded_alpha = raw.slice(2, raw.size(2) - 1, raw.size(2)).contiguous();
                         decoded = to_rgb_hwc(std::move(raw));
                     }
-                    catch (const std::exception& e) {
+                    catch (const RequestInvalid& e) {   // (the picture's own: a fault of the card or the host is not)
                         throw JobFailure(ErrorReason::RequestInvalid,
                             "invalid training dataset: image " + std::to_string(first.source)
                             + " cannot be decoded (" + e.what() + ")");

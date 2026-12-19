@@ -168,10 +168,9 @@ std::string cu_err(CUresult r) {
     return s ? std::string(s) : ("CUresult " + std::to_string(static_cast<int>(r)));
 }
 
+// (a driver status is thrown with its code, as a runtime one is: the driver's codes share the runtime's numbers)
 void cu_check(CUresult r, const char* what) {
-    if (r != CUDA_SUCCESS) {
-        throw std::runtime_error(std::string("video_encoder: ") + what + " failed: " + cu_err(r));
-    }
+    if (r != CUDA_SUCCESS) throw_cuda_error(static_cast<int>(r), std::string("video_encoder: ") + what + " failed");
 }
 
 // ---------------------------------------------------------------------------
@@ -2386,7 +2385,9 @@ VideoEncoderSession::VideoEncoderSession(const VideoEncodeParams& p, int device_
     // (no wait for a slot: the encode's hold earmarked its session, or the slot to open one, before this
     // stage was claimed)
     auto driver_claim = arena->driver_claim();
-    if (!driver_claim) throw std::runtime_error("NVENC initialization device is unavailable or capture is active");
+    if (!driver_claim)
+        throw JobFailure(ErrorReason::CardUnavailable,
+                         "NVENC initialization device is unavailable or capture is active");
     impl_.reset(VideoEncoderPool::acquire(p, device_index));
 }
 
@@ -2402,14 +2403,14 @@ VideoEncoderSession& VideoEncoderSession::operator=(VideoEncoderSession&&) noexc
 void VideoEncoderSession::submit(const torch::Tensor& frames) {
     if (!impl_) throw std::runtime_error("video_encoder: submit() on a moved-from session");
     auto claim = impl_->retirement_arena->device_claim();
-    if (!claim) throw std::runtime_error("NVENC submission device is unavailable");
+    if (!claim) throw JobFailure(ErrorReason::CardUnavailable, "NVENC submission device is unavailable");
     impl_->submit(frames);
 }
 
 std::vector<std::uint8_t> VideoEncoderSession::finish() {
     if (!impl_) throw std::runtime_error("video_encoder: finish() on a moved-from session");
     auto claim = impl_->retirement_arena->device_claim();
-    if (!claim) throw std::runtime_error("NVENC completion device is unavailable");
+    if (!claim) throw JobFailure(ErrorReason::CardUnavailable, "NVENC completion device is unavailable");
     auto result = impl_->finish();
     submitted_ = impl_->frame_index;
     impl_.reset();

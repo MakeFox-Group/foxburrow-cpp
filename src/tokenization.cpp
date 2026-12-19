@@ -802,7 +802,7 @@ void require_computable_weights(const std::vector<ComposableSubprompt>& subpromp
         if (std::abs(subprompt.weight - 1.0f) <= 1e-6f)
             throw JobFailure(ErrorReason::RequestInvalid, fmt::format(
                 "invalid guidance scale {:g}: it is more than can be computed with.", cfg_scale));
-        throw std::runtime_error(prompt_weight_refusal(subprompt.weight, cfg_scale));
+        throw JobFailure(ErrorReason::RequestInvalid, prompt_weight_refusal(subprompt.weight, cfg_scale));
     }
 }
 

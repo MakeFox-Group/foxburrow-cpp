@@ -5,7 +5,7 @@
 #include "foxburrow/embedder_kind.hpp"
 #include "foxburrow/gemma4_vision.hpp"
 #include "foxburrow/model_registry.hpp"   // default_unit_name
-#include "foxburrow/progress.hpp"         // CancelledSignal
+#include "foxburrow/progress.hpp"
 #include "foxburrow/work_queue.hpp"
 
 #include <atomic>
@@ -49,7 +49,7 @@ LocalEmbedding await_local_embed(const std::shared_ptr<EmbedJob>& job,
         }
         throw JobFailure(terminal.reason, "image encoding failed: " + terminal.error);
     }
-    if (state == JobState::Cancelled) throw CancelledSignal();
+    if (state == JobState::Cancelled) throw JobFailure(ErrorReason::Cancelled, "image encoding was cancelled");
     if (state != JobState::Done) {
         WorkQueue::instance().cancel(*job);
         throw std::runtime_error("image encoding did not finish in time");
@@ -64,7 +64,7 @@ LocalEmbedding await_local_embed(const std::shared_ptr<EmbedJob>& job,
         rows = shape.at(0).get<std::int64_t>();
         cols = shape.at(1).get<std::int64_t>();
     } catch (const nlohmann::json::exception& e) {
-        throw std::runtime_error(std::string("image encoding came back without a readable description: ") + e.what());
+        throw std::logic_error(std::string("image encoding came back without a readable description: ") + e.what());
     }
     if (cols != gemma4::kVisionWidth || out.meta.value("dtype", "") != "bf16"
         || static_cast<std::int64_t>(result.bytes.size()) != rows * cols * 2)

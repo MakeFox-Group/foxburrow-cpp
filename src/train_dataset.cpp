@@ -343,7 +343,7 @@ void TrainRequestKeys::refuse_unread(std::initializer_list<const char*> read_els
         if (listed == 16) { message += ", and " + std::to_string(unread.size() - listed) + " more"; break; }
         message += (listed++ ? ", " : " ") + name;
     }
-    throw std::runtime_error(message + " (nothing reads them; the job was not run)");
+    throw RequestInvalid(message + " (nothing reads them; the job was not run)");
 }
 
 TrainParams parse_train_params(const nlohmann::json& p) {

@@ -841,10 +841,14 @@ def main():
                     active[cuda].pop(key, None)
         if not seen:
             assertion_failures.append("reservation assertions requested but no telemetry was emitted")
+        # (the run's own jobs have all finished, so each owes its release inside the window; a real job served
+        #  beside the run may still be running when the window closes, and stays in `active` only so the
+        #  exclusions above judge the run's jobs against it)
         leaked_rows = [
             (job, attempt, family, cuda)
             for cuda, held in active.items()
             for (job, attempt), family in held.items()
+            if job.startswith("testset-")
         ]
         if leaked_rows:
             leaked = ", ".join(

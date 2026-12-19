@@ -12358,3 +12358,49 @@ through the one rule and the one key below.
   uploads; the bot then never counts it ready.
 - NIT a path outside every LoRA directory is no longer removed (not this registry's to remove).
 - AUDIT 35 (of 40cea59e) launched with build 89.
+- TEST (build 89): ns_test 19/19, adding: a private and a public PUT of an embedding's bytes are refused 422
+  `bad_file` and not kept, and the refused name is in no list.
+
+### AUDITS 35-38 (of 40cea59e, b0ad4ff7, c77c85a7, 23ff9ac2): every finding fixed (b0ad4ff7, c77c85a7, 23ff9ac2, 6f92cd9f)
+- 35 MEDIUM the watcher's removal erased the settle record of a file written at the path again; MEDIUM the
+  early "present" answer still said ready for any Ready entry (one `ready_lora` test now, and a kept file of
+  another kind is 422); LOW the dead embedding branch of `forget_path` removed; a configuration fault (a
+  LoRA written outside every LoRA directory) is named in the log.
+- 36 HIGH the walk asked for after forgetting a stale entry never looks at library roots: a removal that finds
+  a regular file at the path hands it to the watcher's own create tracking instead (no forget, no walk);
+  MEDIUM the forget had no identity guard (gone with it); LOW the post-link answer refuses another kind too.
+- 37 MEDIUM the create tracking compared ctime, so a stray event re-read an unchanged file: judged by bytes;
+  LOW a Failed entry with a defect of these bytes is kept; LOW only a `.safetensors` file goes to the create
+  tracking; LOW a duplicate upload whose file was refused and removed is refused too.
+- 38 MEDIUM dropping ctime everywhere missed a rewrite in place that restores size and mtime (cp --preserve,
+  rsync -t --inplace) and a recycled inode: THE FILE IDENTITY FOLLOWS WHAT HAPPENED (`same_file`): after a
+  write (a close after writing, a path there again after its removal) the change time counts; after a link,
+  rename or chmod it does not. One rule for the changed and the judged-defect tests. (The cost, recorded: a
+  file moved out and back within the 200 ms pairing window is read again.) LOW a duplicate upload is refused
+  when the registry holds the file as never a LoRA (`refused_as_lora`), and counts it gone only when the stat
+  says not found. (The reconcile sweep's parked-defect test stays strict: it decides a re-read, where strict
+  is the safe side.)
+- AUDIT 39 (of 6f92cd9f) launched with build 93.
+
+### Bot second pass (3.2-3.4): written, compiling (f033280b, 58b9fc0f; AUDIT 40 launched)
+- [x] 1.2 D-table and 1.4 presence readers: `FoxPlacement.IsReadyOn` is the one availability test; every
+  reader in the 4.2 call-site table converted; presence readers (install, copy, remove, the manager's burrow
+  list, the cache map's library size) kept on presence, as the table says.
+- [x] 4.3 `RequireAvailable` / `RefusalOf` (the latter also the terminal rule's text, without suggestions).
+- [x] 4.4 assignment filter: `CanRun` with readiness, and the Absent pair left out.
+- [x] 4.5 race fix: `ClaimOutcomeKind.Absent`; run-time `ModelNotFound` re-queued uncounted with the same
+  exclusion (ShouldRetry true, routing, not counted toward the backstop); `GiveUpUnplaceableAsync` is the one
+  terminal path (always the bot's own verdict, ParamInvalid handling, since a burrow's ModelNotFound now
+  re-places); the terminal rule (`ChosenIsNowhere`) runs in the next pass after the last Absent (the pass
+  cadence, no timed wait). Its waits: an away burrow that had it all (`AwayMayRun`), and a trained LoRA the
+  bot is sending back (`RestoreForWaitingJob` now says so, and records a look that found nothing to send).
+- [x] D17 an embedding not held is never sent as a word: the offer is Absent.
+- [x] 4.8 `FoxBurrowHttp` (seven clients folded in; BurrowLlm through `ClientFor`); the WebSocket header;
+  `BurrowNamespace` live (a session reconnects once per change, `CheckNamespace` on each status frame); a value
+  that is no namespace name is an ERROR line and the default (a burrow would refuse every request with it).
+- [x] Generation counter: every inventory change (LoRA files, embeddings, checkpoint hashes, a rename
+  retranslation, a disconnect) increments `InventoryGeneration`, copied into the snapshot with
+  `CheckpointHashes`.
+- [x] `Generate.NoWorkers`, `Models.NoWorkers` removed from all five resx; `/model` answers a model that is
+  ready nowhere as an unknown name (`Models.NoMatch`), one switched off as today.
+- [ ] compile (warnings as errors), audit 40 findings, test-bot tests T1-T12.

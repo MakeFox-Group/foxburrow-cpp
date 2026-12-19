@@ -947,7 +947,7 @@ struct LtxLatentStatistics { torch::Tensor mean, std; };
 LtxLatentStatistics read_ltx_latent_statistics(const std::filesystem::path& path) {
     const auto header = SafetensorsFile::open_header(path);
     std::ifstream file(path, std::ios::binary);
-    if (!file.is_open()) throw_model_file_error(errno, path, "open");
+    if (!file.is_open()) throw_model_file_error(errno ? errno : EIO, path, "open");
     std::uint64_t header_bytes = 0;
     file.read(reinterpret_cast<char*>(&header_bytes), sizeof header_bytes);
     const auto row = [&](const std::string& key) {

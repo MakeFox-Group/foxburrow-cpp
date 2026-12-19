@@ -29,7 +29,7 @@
 #include <unordered_set>
 #include <thread>
 #include <mutex>
-#include <set>
+#include <map>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -118,7 +118,7 @@ std::shared_ptr<SafetensorsFile> shared_source_file(const std::string& content,
 
 // THE UNREADABLE LIST (model_file_unreadable.hpp): each path once, until the registry's watcher takes it
 std::mutex unreadable_mu;
-std::set<std::filesystem::path> unreadable_paths;
+std::map<std::filesystem::path, bool> unreadable_paths;   // (path -> a read of it failed)
 
 }  // namespace
 
@@ -127,18 +127,28 @@ void throw_model_file_error(int err, const std::filesystem::path& path, std::str
     if (machine_errno(err)) throw std::system_error(err, std::generic_category(), operation);
     try {
         std::lock_guard lock(unreadable_mu);
-        unreadable_paths.insert(path);
+        unreadable_paths[path] |= op == "pread";
     } catch (...) {}   // (out of memory noting it: the failure itself is still said)
     throw ModelFileUnreadable(err, path, std::move(operation));
 }
 
-std::vector<std::filesystem::path> take_model_files_unreadable() {
-    std::set<std::filesystem::path> taken;
+std::vector<UnreadableFile> take_model_files_unreadable() {
+    std::map<std::filesystem::path, bool> taken;
     {
         std::lock_guard lock(unreadable_mu);
         taken.swap(unreadable_paths);
     }
-    return {taken.begin(), taken.end()};
+    std::vector<UnreadableFile> files;
+    files.reserve(taken.size());
+    for (auto& [path, read_failed] : taken) files.push_back(UnreadableFile{path, read_failed});
+    return files;
+}
+
+std::optional<FileVersion> model_file_version_now(const std::filesystem::path& path) {
+    std::error_code error;
+    auto version = FileVersion::read(path, error);
+    if (!version) throw_model_file_error(error ? error.value() : ENOENT, path, "stat");
+    return version;
 }
 
 std::shared_ptr<SafetensorsFile> ModelSource::read() const {
@@ -546,7 +556,7 @@ SafetensorsReadSession::~SafetensorsReadSession() { if (fd_ >= 0) ::close(fd_); 
 
 void SafetensorsReadSession::verify_complete() const {
     const auto descriptor = FileVersion::read_descriptor(fd_);
-    const auto path = FileVersion::read(path_);
+    const auto path = model_file_version_now(path_);
     if (!descriptor || !path || *descriptor != header_->source_version() || *path != *descriptor)
         throw std::runtime_error("source changed during bounded preparation: " + path_.string());
 }
@@ -1006,7 +1016,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
 
     // DONE WITH THE FILE. Closed here rather than at scope exit so the handle is
     // not held across index construction below.
-    if (FileVersion::read_descriptor(fd) != version || FileVersion::read(path) != version)
+    if (FileVersion::read_descriptor(fd) != version || model_file_version_now(path) != version)
         throw std::runtime_error("safetensors source changed while reading: " + path.string());
     ::close(fd);
     fd_closer.fd = -1;

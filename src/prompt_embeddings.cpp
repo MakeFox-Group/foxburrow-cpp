@@ -30,7 +30,7 @@ std::vector<char> read_file(const std::filesystem::path& path) {
         throw NotAPromptEmbedding("size " + std::to_string(size) + " is not that of an embedding");
     std::vector<char> bytes(static_cast<std::size_t>(size));
     std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) throw_model_file_error(errno, path, "open");
+    if (!in.is_open()) throw_model_file_error(errno ? errno : EIO, path, "open");
     if (!in.read(bytes.data(), static_cast<std::streamsize>(size)) || in.peek() != std::char_traits<char>::eof())
         throw std::runtime_error("read failed (or the file changed while it was read)");
     return bytes;

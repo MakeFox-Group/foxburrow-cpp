@@ -70,8 +70,7 @@ public:
         return done;
     }
     void require_unchanged() const {
-        const auto now = FileVersion::read(path_);
-        if (!now) throw_model_file_error(ENOENT, path_, "stat");   // (gone from its path while read)
+        const auto now = model_file_version_now(path_);   // (gone from its path while read: typed)
         if (FileVersion::read_descriptor(fd_) != version_ || *now != version_)
             throw std::runtime_error("pth source changed while reading: " + path_.string());
     }

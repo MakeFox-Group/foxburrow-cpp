@@ -904,7 +904,8 @@ private:
     void withdraw_unreadable();
     // The withdrawn files whose time has come and that open now (the watcher tracks each as a file written
     // there, so it is read again once it settles); one gone from its path is forgotten, one Ready again by
-    // another road (its own events) is let go.
+    // another road (its own events) is let go, and one the watcher does not track (a side unit, a file not
+    // .safetensors) is handed to the sweep at once.
     std::vector<std::filesystem::path> readable_again();
 
     // Hashing-progress reporter. `note_hash_enqueued` is called once per file

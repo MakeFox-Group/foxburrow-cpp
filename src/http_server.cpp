@@ -5445,13 +5445,12 @@ bool handle_private_lora_upload(tcp::socket& socket,
     std::error_code fec;
     // (a file at the place this burrow cannot read is REPLACED by the upload: the bytes sent are the ones it
     // lacks; a copy it wrote itself and still cannot read is refused below, so a sender's wait ends)
-    bool replace_unreadable = false;
-    if (std::filesystem::exists(dest, fec)) {
-        const auto found = verdict();
-        replace_unreadable = found == foxburrow::LoraVerdict::Unreadable;
-    }
-    if (!replace_unreadable && std::filesystem::exists(dest, fec)) {
-        const auto found = verdict();
+    // (ONE LOOK: the file there and its verdict, once; every early answer is of it)
+    const std::optional<foxburrow::LoraVerdict> there =
+        std::filesystem::exists(dest, fec) ? std::optional(verdict()) : std::nullopt;
+    const bool replace_unreadable = there == foxburrow::LoraVerdict::Unreadable;
+    if (there && !replace_unreadable) {
+        const auto found = *there;
         if (found == foxburrow::LoraVerdict::Never) {
             // (a file at the place that will never be this LoRA, one a refusal could not remove)
             send(http::status::unprocessable_entity, false,
@@ -5557,10 +5556,10 @@ bool handle_private_lora_upload(tcp::socket& socket,
     // (a file another upload linked: ready only as a Ready LoRA of this hash, never as any Ready entry)
     const auto now_verdict = verdict();
     if (adoption != foxburrow::Adoption::Ready && now_verdict == foxburrow::LoraVerdict::Unreadable) {
-        spdlog::warn("http[{}] {} upload {} refused: this burrow cannot read the copy it wrote ({})",
+        spdlog::warn("http[{}] {} upload {} refused: this burrow cannot read the file stored at {}",
                      conn_id, what, sha256, dest.string());
         send(http::status::unprocessable_entity, keep_alive,
-             err_json("this burrow cannot read the " + what + " it stored", "unreadable"));
+             err_json("this burrow cannot read the " + what + " stored here", "unreadable"));
         return keep_alive;
     }
     const bool ready = adoption == foxburrow::Adoption::Ready || now_verdict == foxburrow::LoraVerdict::Ready;
@@ -9286,9 +9285,13 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         outbox_note_terminal(ev.job_id, "failed", term_epoch, waited_here_ms(*j), served_here_ms(*j), ev.error,
                              std::string(foxburrow::to_string(ev.error_class)));
         // A failure a retry could resume keeps the dataset and the committed
-        // state; one that no retry can change releases them now.
+        // state; one that no retry can change releases them now. (A model file
+        // this burrow could not READ is no such failure: it may read again, an
+        // I/O error or a permission put right, and a resumed training must still
+        // find its state: model_file_unreadable.hpp.)
         if (ev.error_class == foxburrow::ErrorClass::ParamInvalid ||
-            ev.error_class == foxburrow::ErrorClass::ModelNotFound ||
+            (ev.error_class == foxburrow::ErrorClass::ModelNotFound &&
+             ev.error.find(foxburrow::kModelFileUnreadable) == std::string::npos) ||
             ev.error_class == foxburrow::ErrorClass::Cancelled)
             release_training_files(j);
         StatusBroadcaster::get().notify_dirty();

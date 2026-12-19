@@ -2,11 +2,14 @@
 
 #include <cerrno>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
+
+#include "foxburrow/versioned_file_cache.hpp"
 
 namespace foxburrow {
 
@@ -43,9 +46,20 @@ constexpr bool machine_errno(int err) noexcept {
 // std::system_error ("op(path)"), as any failure a retry may get past.
 [[noreturn]] void throw_model_file_error(int err, const std::filesystem::path& path, std::string_view op);
 
-// Takes the unreadable list (each path once, however many reads of it failed), leaving it empty. The
-// registry's watcher, the one taker.
-std::vector<std::filesystem::path> take_model_files_unreadable();
+// One entry of the unreadable list: the path, and whether a READ of it failed (it opened: the file there may
+// open again and still not read, so the taker judges it by its version, not by an open).
+struct UnreadableFile {
+    std::filesystem::path path;
+    bool read_failed = false;
+};
+
+// Takes the unreadable list (each path once, however many reads of it failed; a failed read outranks a
+// failed open), leaving it empty. The registry's watcher, the one taker.
+std::vector<UnreadableFile> take_model_files_unreadable();
+
+// THE ONE VERSION CHECK of a model file being read: its version now at its path, or, when it cannot be had (gone
+// from its path, no permission), the typed failure (throw_model_file_error "stat") with the stat's own errno.
+std::optional<FileVersion> model_file_version_now(const std::filesystem::path& path);
 
 // READS ONE OF THE BURROW'S OWN FILES (a training's committed state, its export) through the model-file
 // readers: a failure to read it is that work's, a fault a retry may get past, never "a model this burrow

@@ -3792,18 +3792,23 @@ void ModelRegistry::publish_departure(const Departure& departure) {
 }
 
 void ModelRegistry::withdraw_unreadable() {
-    for (const auto& path : take_model_files_unreadable()) {
-        // (readable now: a failure of a moment, or a file written there since, whose own events answer)
+    for (const auto& [path, read_failed] : take_model_files_unreadable()) {
+        int err = 0;
+        std::optional<FileVersion> opened_version;   // (of the file that opened: a failed read is judged by it)
         if (const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
+            opened_version = FileVersion::read_descriptor(fd);
             ::close(fd);
-            continue;
-        }
-        const int err = errno;
-        if (machine_errno(err)) continue;   // (the machine's failure says nothing of the file: kept)
-        if (err == ENOENT || err == ENOTDIR) {
-            // (gone from its path, whatever its watcher heard: forgotten, as its removal would have been)
-            forget_path(path.string());
-            continue;
+            // (an open that failed and opens now: a failure of a moment, or a file written there since,
+            // whose own events answer)
+            if (!read_failed) continue;
+        } else {
+            err = errno;
+            if (machine_errno(err)) continue;   // (the machine's failure says nothing of the file: kept)
+            if (err == ENOENT || err == ENOTDIR) {
+                // (gone from its path, whatever its watcher heard: forgotten, as its removal would have been)
+                forget_path(path.string());
+                continue;
+            }
         }
         Departure departure;
         {
@@ -3811,13 +3816,18 @@ void ModelRegistry::withdraw_unreadable() {
             const auto it = by_path_.find(path.string());
             // (only a Ready entry: one being read fails by its own read; one unknown is no file of ours)
             if (it == by_path_.end() || it->second->status != HashStatus::Ready) continue;
+            // (a READ that failed of a file that opens: withdrawn only while it is still the file the entry
+            // is of, the bytes that would not read; a file put there since is its own events' to answer)
+            if (opened_version && (!it->second->file_version ||
+                                   !same_written_bytes(*opened_version, *it->second->file_version)))
+                continue;
             fail_entry_locked(it->second, std::nullopt, departure);
         }
         if (auto* cache = cache_for_dir(path.parent_path())) cache->erase_entry(path.filename().string());
         withdrawn_[path.string()] = Withdrawn{std::chrono::steady_clock::now() + kWithdrawnFirstTry,
                                               kWithdrawnFirstTry};
-        spdlog::warn("registry: {} cannot be read ({}): withdrawn until a read of it succeeds",
-                     path.string(), std::generic_category().message(err));
+        spdlog::warn("registry: {} cannot be read ({}): withdrawn until a read of it succeeds", path.string(),
+                     err ? std::generic_category().message(err) : std::string("a read of it failed"));
         publish_departure(departure);
     }
 }
@@ -3828,12 +3838,22 @@ std::vector<std::filesystem::path> ModelRegistry::readable_again() {
     for (auto it = withdrawn_.begin(); it != withdrawn_.end();) {
         if (now < it->second.next) { ++it; continue; }
         bool still_withdrawn = false;
+        bool side_unit = false;
         {
             std::shared_lock lock(mu_);
             const auto entry = by_path_.find(it->first);
             still_withdrawn = entry != by_path_.end() && entry->second->status == HashStatus::Failed;
+            side_unit = still_withdrawn && side_kind(entry->second->kind);
         }
         if (!still_withdrawn) { it = withdrawn_.erase(it); continue; }
+        // (what the watcher does not track itself, a side unit or a file not .safetensors (a .pth upscaler,
+        // say), is the sweep's: it reads a failed one again, with its sidecars and its kind)
+        if (side_unit || std::filesystem::path(it->first).extension() != ".safetensors" ||
+            under_side_root(it->first)) {
+            request_reconcile(std::chrono::milliseconds(0), /*full=*/false);
+            it = withdrawn_.erase(it);
+            continue;
+        }
         if (const int fd = ::open(it->first.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
             ::close(fd);
             spdlog::info("registry: {} opens again: read again once it settles", it->first);

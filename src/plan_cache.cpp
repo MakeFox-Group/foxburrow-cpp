@@ -1057,7 +1057,7 @@ std::vector<StageResourcePlan> unbuilt(const PlanRequest& request, const std::st
 
 void check_forecast(const std::string& stage_id, int slot, const at::Tensor& tensor) {
     const auto running = StageResourcePlanScope::current();
-    if (!running || running->outputs.empty()) return;
+    if (!running) return;
     const auto& op = StageResourcePlanScope::current_stage_op();
     if (op.empty()) return;   // (no stage runs under this plan: a planner's selection)
     const auto list = [](const auto& numbers) {
@@ -1065,6 +1065,16 @@ void check_forecast(const std::string& stage_id, int slot, const at::Tensor& ten
         for (const auto n : numbers) l += (l.empty() ? "" : ",") + std::to_string(n);
         return l;
     };
+    if (running->outputs.empty()) {
+        // (a plan that declares nothing: its consumers are planned when ready, GET /plan ahead
+        //  producer_outputs_undeclared; what it published is said here, for whoever declares it)
+        if (tensor.defined())
+            spdlog::debug("[plan] undeclared output: stage={} op={} slot={} dtype {} sizes {} strides {} offset {} "
+                          "bytes {} {}", stage_id, op, slot, static_cast<int>(tensor.scalar_type()),
+                          list(tensor.sizes()), list(tensor.strides()), tensor.storage_offset(),
+                          tensor.storage().nbytes(), tensor.is_contiguous() ? "contiguous" : "strided");
+        return;
+    }
     const auto text = [&](int dtype, const auto& sizes, const auto& strides, std::int64_t offset, std::int64_t bytes) {
         return fmt::format("dtype {} sizes [{}] strides [{}] offset {} bytes {}", dtype, list(sizes), list(strides),
                            offset, bytes);

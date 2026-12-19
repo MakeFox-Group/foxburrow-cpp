@@ -489,7 +489,8 @@ Work is engine-first within a tier so one build and one test round cover as much
       publish like every forecast. STILL OPEN 2.4-a: the SDXL VAE encodes' latent (a shared-model
       trace of the VAE alone, whose stage output is made after it) is not declared, so
       `sdxl_denoise_hires` is planned when ready. Its declaration needs the encode's published layout
-      read from one real run (T4's forecast lines give it). Also merged: the Anima and MOSS upscale
+      read from one real run (the `[plan] undeclared output:` debug line `check_forecast` now writes for a
+      plan that declares nothing gives it). Also merged: the Anima and MOSS upscale
       stages' two identical planners into `device_image_upscale_plans`.
     - step 6 WRITTEN: `plan::check_forecast` in `StageBus::publish`; per stage op `checks` / `misses` in
       GET /api/v1/plan `forecasts`; a miss is logged at its first and at each doubling. NOT as designed:

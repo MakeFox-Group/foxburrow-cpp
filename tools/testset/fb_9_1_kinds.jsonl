@@ -1,4 +1,4 @@
-{"kind": "upscale", "model": "RealESRGAN_x2plus", "upscaler": "RealESRGAN_x2plus", "width": 512, "height": 768, "_case": "t2-0-upscale"}
+{"kind": "upscale", "upscaler": "RealESRGAN_x2plus", "_case": "t2-0-upscale"}
 {"kind": "bgremove", "model": "RMBG-2.0", "_case": "t2-1-bgremove"}
 {"_case": "t2-2-tag", "_input_height": 512, "_input_width": 512, "kind": "tag", "model": "JTP-3", "threshold": 0, "top_k": 50}
 {"_case": "t2-3-text_3w", "kind": "embed", "text": "friends talked by"}

@@ -679,6 +679,7 @@ def main():
                     f"status_update {position}: grouped {cap} seats exceed scalar idle capacity")
     successful_ids = {result["job_id"] for result in results
                       if result.get("status") == "ok"}
+    kinds_by_id = {result["job_id"]: result.get("kind") for result in results}
     # A non-empty window can still belong to an unrelated process. Each
     # successful daemon job must identify itself in its own telemetry window.
     for job_id in sorted(successful_ids):
@@ -770,8 +771,12 @@ def main():
                         if result["job_id"] in line and pattern.search(line)]
             if matching:
                 assertion_failures.append(f"{case}: forbidden log pattern matched {len(matching)} lines")
+    # weights-done: a video job's weighted work is over and only its encode is held on the card (it holds no lane
+    # or slot; 0911b15e, c92bd84b): from then on the next job may start beside it, so it no longer counts toward
+    # the video/image exclusion, but its release is still owed.
     reservation_re = re.compile(
-        r"\[job-reservation\] action=(acquire|release) job=(\S+) attempt=(\d+) family=(\S+) cuda=(\d+)")
+        r"\[job-reservation\] action=(acquire|release|weights-done) job=(\S+) attempt=(\d+) family=(\S+) "
+        r"cuda=(\d+)")
     if cfg.getboolean("assert_reservations", fallback=False):
         active = collections.defaultdict(dict)
         acquisitions = collections.Counter()
@@ -784,6 +789,13 @@ def main():
                 continue
             action, job_id, attempt_id, family, cuda = match.groups()
             key = (job_id, attempt_id)
+            if action == "weights-done":
+                if active[cuda].get(key) != family:
+                    assertion_failures.append(
+                        f"weights-done without a held {family} reservation for {job_id}@{attempt_id} on cuda:{cuda}")
+                else:
+                    active[cuda][key] = "encode:" + family
+                continue
             if action == "acquire":
                 seen += 1
                 acquisitions[job_id] += 1
@@ -812,6 +824,8 @@ def main():
             else:
                 releases[job_id] += 1
                 prior = active[cuda].get(key)
+                if prior is not None and prior.startswith("encode:"):
+                    prior = prior[len("encode:"):]
                 if prior is None:
                     assertion_failures.append(
                         f"reservation release without acquire for {job_id}@{attempt_id} on cuda:{cuda}")
@@ -834,7 +848,9 @@ def main():
                 for job, attempt, family, cuda in sorted(leaked_rows))
             assertion_failures.append("unreleased job reservations at end of run: " + leaked)
         for job_id in sorted(successful_ids):
-            if acquisitions[job_id] == 0:
+            # (a tag job runs on its card's seated tagger, whose standing reservation is the seat's own: the
+            # dispatcher runs a tagger only where a GPU section pins it, so no tag job takes a job reservation)
+            if acquisitions[job_id] == 0 and kinds_by_id.get(job_id) != "tag":
                 assertion_failures.append(
                     f"{job_id}: successful GPU job emitted no reservation acquire")
             if acquisitions[job_id] != releases[job_id]:

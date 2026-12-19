@@ -1,5 +1,5 @@
-#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/cuda_graph_session.hpp"
+#include "foxburrow/failure_throw.hpp"
 
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/vmm_space.hpp"

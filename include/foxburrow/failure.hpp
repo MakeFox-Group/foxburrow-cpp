@@ -166,6 +166,19 @@ constexpr std::string_view to_wire(ErrorReason reason) { return error_reason_row
 constexpr ErrorClass wire_class(ErrorReason reason) { return error_reason_row(reason).wire_class; }
 constexpr CardEffect card_effect(ErrorReason reason) { return error_reason_row(reason).card; }
 constexpr RunnerAction runner_action(ErrorReason reason) { return error_reason_row(reason).runner; }
+// The card leaves rotation for it: a corrupt context (local, process recreation), a hardware fault (announced,
+// probed) or a library quarantined until restart. The runner's offline gate, the module guard's event poison
+// and the requeue's "never migrate inputs off this card" all ask this one question.
+constexpr bool takes_card_offline(ErrorReason reason) {
+    const auto effect = card_effect(reason);
+    return effect == CardEffect::OfflineSticky || effect == CardEffect::OfflineHardware ||
+           effect == CardEffect::Quarantine;
+}
+// The card, its CUDA context or a library on it reported the failure (a CUDA or library status, or the arena
+// abandoning a dying context), out-of-memory aside: what a withdrawn job's failure must still be judged as
+// (the next job must not inherit the card), what a card already offline turns into a dead-card bounce, and what
+// the runner's memory forensics are printed for. A validation error, a refusal or an invariant is not.
+bool device_failure(ErrorReason reason) noexcept;
 
 // What travels from the catch to the bot.
 struct Failure {

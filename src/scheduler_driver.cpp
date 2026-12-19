@@ -4307,7 +4307,7 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s,
         // too, though this stage is not marked yet.
         const bool cancel_signal = dynamic_cast<const CancelledSignal*>(&e) != nullptr;
         const auto job = wq.get_job_for_stage(s->id());
-        const bool marked = withdrawn_failure(s.get(), e.what()) != WithdrawnFailure::NotWithdrawn;
+        const bool marked = work_withdrawn(*s);
         if (marked || (cancel_signal && job && terminal_job(job))) {
             std::string how = marked ? withdrawn_state(*s)
                                      : std::string(job->state() == JobState::Cancelled ? "Cancelled" : "Failed");

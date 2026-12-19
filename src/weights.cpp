@@ -1,5 +1,5 @@
-#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/weights.hpp"
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/numa.hpp"
 
 #include "foxburrow/content_digest.hpp"

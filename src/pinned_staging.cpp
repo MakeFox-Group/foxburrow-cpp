@@ -1,5 +1,5 @@
-#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/pinned_staging.hpp"
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/h2d_transfer_scope.hpp"
 #include "foxburrow/io_meter.hpp"
 #include "foxburrow/vmm_space.hpp"
@@ -9,7 +9,6 @@
 #include <sys/resource.h>
 
 #include "foxburrow/numa.hpp"
-#include "foxburrow/events.hpp"    // is_sticky_gpu_fault
 #include "foxburrow/shared_module_guard.hpp"   // poison_device on a sticky H2D fault
 #include "foxburrow/gpus.hpp"      // local sticky-fault exclusion
 
@@ -85,7 +84,7 @@ void note_staging_cuda_error(int device_index, const char* what, cudaError_t e) 
                 // announce=false → LOCAL exclusion (audit B3): the scheduler skips the
                 // card and capacity shrinks, but the whole burrow is NOT marked down.
                 g->go_offline(std::string("sticky CUDA fault in staging ring: ") + msg,
-                              /*announce=*/false);
+                              /*announce=*/false, /*restart=*/true);
             }
         }
     } catch (...) { /* never let health bookkeeping throw out of the copy path */ }

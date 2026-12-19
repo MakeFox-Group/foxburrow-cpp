@@ -14,10 +14,11 @@
 namespace foxburrow {
 
 // A MODEL FILE THE BURROW CANNOT OPEN OR READ (gone since it was found, no permission, an I/O error): it is
-// not ready here, whatever the registry last said. Its message starts with kModelFileUnreadable, which
-// classify_error maps to ModelNotFound (the bot sends the job to a burrow that has the file ready, or ends it
-// as one no burrow has), and the path joins the unreadable list, which the registry's watcher takes and
-// withdraws (until a read of it succeeds again: the sweep reads a file that failed with no defect again).
+// not ready here, whatever the registry last said. Its type is its reason (ModelFileUnreadable, wire
+// model_not_found: the bot sends the job to a burrow that has the file ready, or ends it as one no burrow
+// has); its message starts with kModelFileUnreadable for the logs. The path joins the unreadable list, which
+// the registry's watcher takes and withdraws (until a read of it succeeds again: the sweep reads a file that
+// failed with no defect again).
 inline constexpr std::string_view kModelFileUnreadable = "model file unreadable: ";
 
 class ModelFileUnreadable : public std::system_error {

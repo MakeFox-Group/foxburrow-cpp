@@ -882,10 +882,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // A pin must NOT override the card's deny_ops (defense-in-depth alongside
         // the HTTP gate): tag pinned to a deny_ops=tag card is rejected, never run.
         if (!gpu_op_allowed(idx, sch.op_tag) || !models_allowed(idx)) {
-            // Wording matters (F5): "denies op" classifies Capacity (routing
-            // miss → re-route). A USER PIN to a card that cannot run the op
-            // is a deterministic config error, so it must not carry that
-            // token — the bot should terminalise, not bounce it forever.
+            // (F5) A lane's "denies op" is OpDenied, capacity (routing miss →
+            // re-route). A USER PIN to a card that cannot run the op is a
+            // deterministic request error, RequestInvalid — the bot should
+            // terminalise, not bounce it forever.
             return RejectReason{"pinned_gpu cannot run op " + sch.op_tag
                                 + " (user pin; invalid for this op)", false, false, ErrorReason::RequestInvalid};
         }

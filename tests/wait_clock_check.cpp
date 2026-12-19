@@ -1,5 +1,5 @@
 // Design 1.2 tests T1 and T2 (docs/plans/plan-missed-items-2026-12-18.md): the job's wait clock on a fake
-// `now`, to the millisecond, and the withdrawn-failure classifier on the texts the fleet has produced.
+// `now`, to the millisecond, and the withdrawn-failure classifier on the failure reasons (DESIGN 9.2 E4).
 // No card, no daemon; under a second.
 #include "foxburrow/events.hpp"
 #include "foxburrow/job_wait_clock.hpp"
@@ -153,39 +153,46 @@ public:
 };
 
 void classifier_checks() {
-    const std::string capacity = "CUDA out of memory: the arena could not seat 512 MiB on cuda:0 [fb-class=capacity]\n#0 frame";
-    const std::string byte_gate = "CUDA out of memory: 5 MiB refused with the bytes in hand [fb-class=byte-gate]";
-    const std::string cublas_alloc = "CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling `cublasCreate(handle)`";
-    const std::string illegal = "CUDA error: an illegal memory access was encountered";
-    const std::string dead = "arena cuda:1: memory is poisoned (dying context)";
-    const std::string sticky = "CUDA error: unspecified launch failure";
-    const std::string prep_order = "SDXL GPU execution preceded CPU preparation";
-    const std::string argument = "Expected hidden.dim() == 3 to be true, but got false.";
-    struct Case { const std::string* text; WithdrawnFailure withdrawn; };
+    using foxburrow::ErrorReason;
+    // A withdrawn job's failure is its cancel unless the card or a library on it reported it (device_failure).
+    struct Case { ErrorReason reason; WithdrawnFailure withdrawn; };
     const Case cases[] = {
-        {&capacity, WithdrawnFailure::Cancel},   {&byte_gate, WithdrawnFailure::Cancel},
-        {&cublas_alloc, WithdrawnFailure::Cancel}, {&illegal, WithdrawnFailure::CardFault},
-        {&dead, WithdrawnFailure::CardFault},    {&sticky, WithdrawnFailure::CardFault},
-        {&prep_order, WithdrawnFailure::Cancel}, {&argument, WithdrawnFailure::Cancel},
+        {ErrorReason::ArenaRefusalCapacity, WithdrawnFailure::Cancel},
+        {ErrorReason::ArenaRefusalByteGate, WithdrawnFailure::Cancel},
+        {ErrorReason::DeviceOom, WithdrawnFailure::Cancel},   // (a cuBLAS handle's allocation too)
+        {ErrorReason::CudaStickyFault, WithdrawnFailure::CardFault},
+        {ErrorReason::CardContextDead, WithdrawnFailure::CardFault},
+        {ErrorReason::HardwareFault, WithdrawnFailure::CardFault},
+        {ErrorReason::CudaTransient, WithdrawnFailure::CardFault},
+        {ErrorReason::LibraryInternal, WithdrawnFailure::CardFault},
+        {ErrorReason::Invariant, WithdrawnFailure::Cancel},   // ("SDXL GPU execution preceded CPU preparation")
+        {ErrorReason::RequestInvalid, WithdrawnFailure::Cancel},
+        {ErrorReason::Displaced, WithdrawnFailure::Cancel},
     };
-    require(foxburrow::is_sticky_gpu_fault(sticky), "the sticky text of this check is not one the engine knows");
     for (const auto state : {StageState::Cancelled, StageState::Failed}) {
         for (const auto& c : cases) {
+            const std::string word(foxburrow::to_wire(c.reason));
             const auto live = std::make_shared<TestStage>();
-            require(foxburrow::withdrawn_failure(live.get(), *c.text) == WithdrawnFailure::NotWithdrawn,
-                    "live work classed as withdrawn: " + *c.text);
+            require(foxburrow::withdrawn_failure(live.get(), c.reason) == WithdrawnFailure::NotWithdrawn,
+                    "live work classed as withdrawn: " + word);
             const auto gone = std::make_shared<TestStage>();
             require(gone->set_state(state), "the test stage refused its terminal state");
-            require(foxburrow::withdrawn_failure(gone.get(), *c.text) == c.withdrawn,
-                    std::string("withdrawn (") + foxburrow::withdrawn_state(*gone) + ") work misclassed: " + *c.text);
+            require(foxburrow::withdrawn_failure(gone.get(), c.reason) == c.withdrawn,
+                    std::string("withdrawn (") + foxburrow::withdrawn_state(*gone) + ") work misclassed: " + word);
         }
     }
-    require(foxburrow::withdrawn_failure(nullptr, capacity) == WithdrawnFailure::NotWithdrawn, "no work is not withdrawn");
-    require(foxburrow::failure_head(capacity).find('\n') == std::string::npos
-                && foxburrow::failure_head(capacity).find("[fb-class=capacity]") != std::string::npos,
+    require(foxburrow::withdrawn_failure(nullptr, ErrorReason::DeviceOom) == WithdrawnFailure::NotWithdrawn,
+            "no work is not withdrawn");
+    const std::string backtraced = "CUDA out of memory. Tried to allocate 512 MiB (reason budget)\n#0 frame";
+    require(foxburrow::failure_head(backtraced) == "CUDA out of memory. Tried to allocate 512 MiB (reason budget)",
             "the failure head is not the first line");
-    require(foxburrow::is_oom_text(capacity) && foxburrow::is_oom_text(cublas_alloc) && !foxburrow::is_oom_text(illegal),
-            "the OOM text test");
+    // The runner's offline gate and the module guard's poison ask one question.
+    require(foxburrow::takes_card_offline(ErrorReason::CudaStickyFault) &&
+                foxburrow::takes_card_offline(ErrorReason::HardwareFault) &&
+                foxburrow::takes_card_offline(ErrorReason::LibraryDriverExec) &&
+                !foxburrow::takes_card_offline(ErrorReason::CudaTransient) &&
+                !foxburrow::takes_card_offline(ErrorReason::DeviceOom),
+            "the offline question");
 }
 }  // namespace
 

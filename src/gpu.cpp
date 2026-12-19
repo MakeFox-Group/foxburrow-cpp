@@ -3285,8 +3285,8 @@ std::size_t Gpu::resident_model_bytes() const {
     return residency_of(device().index()).bytes_resident();
 }
 
-void Gpu::go_offline(std::string reason, bool announce) {
-    if (is_sticky_gpu_fault(reason)) GpuRecovery::request(cuda_index_);
+void Gpu::go_offline(std::string reason, bool announce, bool restart) {
+    if (restart) GpuRecovery::request(cuda_index_);
     // Quiet exclusions can originate in storage destructors under other
     // ownership locks. They only remove capacity and must not wait behind an
     // announced transition which is taking a queue snapshot.
@@ -3355,7 +3355,7 @@ void Gpu::mark_runner_unavailable(std::string reason) {
         runner_unavailable_ = true;
     }
     recovery_probe_stop_.store(true, std::memory_order_release);
-    go_offline(std::move(reason));
+    go_offline(std::move(reason), /*announce=*/true, /*restart=*/false);   // (asked for above, before the flag)
 }
 
 void Gpu::go_online() {
@@ -3399,12 +3399,11 @@ void Gpu::go_online() {
     }
 }
 
-bool Gpu::record_execution_failure(const std::string& reason) {
-    if (!GpuRecovery::execution_error(reason)) return false;
+bool Gpu::record_execution_failure(const Failure& failure) {
+    if (card_effect(failure.reason) != CardEffect::CountExecutionFailure) return false;
     if (execution_failures_.fetch_add(1) + 1 < GpuRecovery::execution_failures.load())
         return false;
-    go_offline("repeated GPU execution failure: " + reason, false);
-    GpuRecovery::request(cuda_index_);
+    go_offline("repeated GPU execution failure: " + failure.message, /*announce=*/false, /*restart=*/true);
     return true;
 }
 
@@ -3632,8 +3631,8 @@ namespace {
 constexpr auto kPulseInterval = std::chrono::seconds(5);
 // Beats that came back with an error, in a row, before the card is taken to
 // have stopped answering. Half a minute of nothing but errors: a launch that
-// fails once under driver starvation is not that ("CUDA error: unknown error",
-// see is_sticky_gpu_fault), and the card serves right through it.
+// fails once under driver starvation is not that (cudaErrorUnknown, the reason
+// CudaTransient), and the card serves right through it.
 constexpr int kPulseBadBeats = 6;
 // Beats answered without error, in a row, before a card the pulse took offline
 // is brought back.

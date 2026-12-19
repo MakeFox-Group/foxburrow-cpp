@@ -11,7 +11,7 @@
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/scheduler.hpp"
 #include "foxburrow/stage_failure.hpp"
-#include "foxburrow/events.hpp"       // classify_error / ErrorClass::GpuFault (#66 hardware-fault offline)
+#include "foxburrow/events.hpp"
 #include "foxburrow/model_cache.hpp"  // HostCapacityUnavailable (host pool full mid-stage)
 #include "foxburrow/shared_module_guard.hpp"   // poison_device at the offline gate
 #include "foxburrow/gpus.hpp"              // lane->ordinal mapping (audit F3)
@@ -431,7 +431,7 @@ void GpuRunner::loop() {
                             host_preparation->quarantine(host_preparation);
                     if (auto* arena = lane.card().arena()) arena->mark_completion_failed();
                     foxburrow::poison_device(lane.card().cuda_index());
-                    try { lane.card().go_offline("stage claim completion failed", false); } catch (...) {}
+                    try { lane.card().go_offline("stage claim completion failed", false, false); } catch (...) {}
                     success = false;
                     retry = false;
                     try { fail_execution_members(stage, {ErrorReason::CardContextDead,
@@ -988,10 +988,9 @@ void GpuRunner::loop() {
         // cancel unwound the job's SDXL preparation, and the encode threw
         // "SDXL GPU execution preceded CPU preparation". The runner logged a
         // GPU failure and charged the card's health with it. Such an error is
-        // the cancel. A torch/CUDA error (c10::Error), or any error whose text
-        // is CUDA-class, a dying context or a GPU fault (the native-kernel and
-        // poisoned-context throws are plain runtime_errors), still says
-        // something about the card, so it keeps its own path: the offline
+        // the cancel. A failure the card or a library on it reported
+        // (device_failure: a CUDA or library status, a dying context) still
+        // says something about the card, so it keeps its own path: the offline
         // gate, the dead-card bounce and the health score need it.
         auto run_and_finish = [&]() {
             try {
@@ -999,30 +998,27 @@ void GpuRunner::loop() {
             } catch (const foxburrow::CancelledSignal&) {
                 throw;
             } catch (const std::exception& e) {   // (c10::Error too: a withdrawn job's OOM is one)
-                const std::string what = e.what();
-                if (withdrawn_failure(w.get(), what) != WithdrawnFailure::Cancel) throw;
+                if (withdrawn_failure(w.get(), foxburrow::failure_of(e).reason) != WithdrawnFailure::Cancel) throw;
                 spdlog::info("[gpu-{}] stage {} of withdrawn job {} ({}) ended with \"{}\": taken as its cancel",
-                             lane_.index(), w->op_tag(), w->job_id(), withdrawn_state(*w), failure_head(what));
+                             lane_.index(), w->op_tag(), w->job_id(), withdrawn_state(*w), failure_head(e.what()));
                 throw foxburrow::CancelledSignal{};
             }
         };
 
-        // A BYTE-GATE refusal: the arena's throw_oom tags every refusal with
-        // its class, and "byte-gate" means the card demonstrably had the
-        // bytes (admissible >= ask, driver free beyond the rescue quantum)
-        // and the ladder still could not reach them — a cuMemMap that failed
-        // with the memory in hand, a peer-busy wait, a fence. No eviction and
-        // no torch can fix that; the owner rule from the torch-cascade canary
-        // (byte-gate refusals must NEVER torch) had no implementation on this
-        // path until this tag. Such a refusal still takes the ordinary
-        // evict+retry (cheap, and it may clear a peer window) but is barred
-        // from the R2 torch terminal below and goes to requeue instead.
-        auto is_byte_gate = [](const std::exception& e) {
-            const std::string m = e.what();
-            return m.find("[fb-class=byte-gate]") != std::string::npos;
+        // EVERY DECISION BELOW IS THE FAILURE'S REASON (failure.hpp: the one
+        // table), never its words. An out-of-memory is the reasons whose runner
+        // action is EvictAndRetry: DeviceOom (a torch or library OOM, NVENC's)
+        // and the arena's two refusals. A BYTE-GATE refusal
+        // (ArenaRefusalByteGate) means the card demonstrably had the bytes and
+        // the ladder still could not reach them — a cuMemMap that failed with
+        // the memory in hand, a peer-busy wait, a fence. No eviction and no
+        // torch can fix that (the owner rule from the torch-cascade canary:
+        // byte-gate refusals must NEVER torch). Such a refusal still takes the
+        // ordinary evict+retry (cheap, and it may clear a peer window) but is
+        // barred from the R2 torch terminal below and goes to requeue instead.
+        const auto oom_reason = [](foxburrow::ErrorReason reason) {
+            return foxburrow::runner_action(reason) == foxburrow::RunnerAction::EvictAndRetry;
         };
-        // (c10::OutOfMemoryError, or any error whose message carries an OOM text: is_oom_text)
-        auto is_oom = [](const std::exception& e) { return is_oom_text(e.what()); };
 
         try {
             run_and_finish();
@@ -1071,7 +1067,7 @@ void GpuRunner::loop() {
                     "stage now (host RAM full) — reassign to another burrow: ") + e.what()});
         } catch (const std::bad_alloc&) {
             // D45: HOST capacity, not VRAM. bad_alloc's what() is
-            // "std::bad_alloc" — it matches none of the is_oom() strings, so
+            // "std::bad_alloc" — it matched none of the old OOM strings, so
             // it used to fall through to the generic handler and fail the job
             // as an anonymous error while the actual cause (the machine is
             // out of host RAM, the disease §5.7 documents) went unnamed.
@@ -1125,43 +1121,44 @@ void GpuRunner::loop() {
             // hard evict + retry" and terminalised as a FAILURE, turning a user
             // pressing cancel into a spurious job error.
             bool cancelled_in_retry = false;
-            // Refusal class of the LAST failure (re-assigned from e2 in the
-            // retry handlers) — the torch gate reads these, never `e`.
-            bool cls_oom       = is_oom(e);
-            bool cls_byte_gate = is_byte_gate(e);
-            // And the LAST failure's text, for every decision below that
-            // used to read `e`: the sticky-fault offline gate, fail_msg, and
-            // the non-OOM log. A first OOM followed by a retry that died
-            // with an illegal-address fault left the card Online because
-            // the offline gate tested the first exception (round-5 audit).
-            std::string cls_msg = e.what();
-            foxburrow::Failure cls_failure = foxburrow::failure_of(e);   // (its reason, beside cls_msg)
-            // A DEAD-CARD refusal (Arena::allocate's typed abandoned_ guard →
-            // "memory is poisoned (dying context)"). Not an OOM by text, so
-            // it skipped the OOM recovery and the local re-queue and failed
-            // the whole job as Retryable — a visible user error for a card
-            // that main.cpp is already taking offline. (Every poisoned exit
-            // through the SHIM — entry guard, both mid-ladder re-checks and
-            // throw_oom's head — carries this text; raw_alloc_with_stream
-            // callers see a nullptr instead and fail on their own terms.)
-            // Routed to the CAPACITY BOUNCE
-            // below — never a local re-queue, see the branch there.
-            bool cls_dead = dead_card_text(cls_msg);
+            // The LAST failure (re-taken from e2 and e3 in the retry handlers):
+            // every decision below reads it, never `e`. A first OOM followed
+            // by a retry that died with an illegal-address fault left the card
+            // Online because the offline gate tested the first exception
+            // (round-5 audit). Its out-of-memory and byte-gate classes are the
+            // torch gate's input.
+            foxburrow::Failure cls = foxburrow::failure_of(e);
+            bool cls_oom       = oom_reason(cls.reason);
+            bool cls_byte_gate = cls.reason == foxburrow::ErrorReason::ArenaRefusalByteGate;
+            // A DEAD-CARD refusal (CardContextDead: the arena's poisoned
+            // guards, a dying context). Not an OOM, so it skips the OOM
+            // recovery and the local re-queue, and it is routed to the
+            // CAPACITY BOUNCE below — never a local re-queue, see the branch
+            // there — rather than a visible user error for a card that
+            // main.cpp is already taking offline.
+            bool cls_dead = cls.reason == foxburrow::ErrorReason::CardContextDead;
+            const auto take_last = [&](const std::exception& last) {
+                cls           = foxburrow::failure_of(last);
+                cls_oom       = oom_reason(cls.reason);
+                cls_byte_gate = cls.reason == foxburrow::ErrorReason::ArenaRefusalByteGate;
+                cls_dead      = cls.reason == foxburrow::ErrorReason::CardContextDead;
+            };
             // A CARD THAT WAS ALREADY OFFLINE WHEN THIS FAILURE ARRIVED is a
             // dead card for this work, whatever the text says: a peer lane's
             // sticky fault, the D52 reaper or a hardware fault took it down
             // and this lane's stage merely died on the poisoned context
-            // after that. The text test above cannot see it (the failure may
-            // read as an OOM, a byte-gate refusal, "unknown error" or the
-            // PEER's sticky text) and every branch below then misfires: the
+            // after that. Its own reason cannot say so (the failure may be an
+            // OOM, a byte-gate refusal, a transient CUDA error or the PEER's
+            // sticky fault) and every branch below then misfires: the
             // evict+retry ladder and the R2 torch run against a dead card, a
             // non-fault last failure re-queues the stage LOCALLY with cached
             // inputs on the poisoned context (the round-7 hazard through a
             // door the text cannot close), and a peer's sticky text is kept
             // as this job's own fault — ParamInvalid on the wire, a terminal
-            // error at a user whose job did nothing wrong. Only CUDA-class
-            // or refusal-class failures are overridden: a validation error
-            // thrown before any CUDA op still fails once, as itself.
+            // error at a user whose job did nothing wrong. Only an OOM or a
+            // failure the device reported (device_failure) is overridden: a
+            // validation error thrown before any CUDA op still fails once, as
+            // itself.
             // ATTRIBUTION IS BEST-EFFORT on multi-lane cards: a sticky error
             // is context-wide and whichever lane's next runtime call lands
             // first reaches this handler first, so the true offender can
@@ -1169,13 +1166,15 @@ void GpuRunner::loop() {
             // bounded by the bot's capacity-retry ceiling (round-9 audit).
             const bool card_was_offline =
                 lane_.card().power_status() == Gpu::Power::Offline;
-            if (card_was_offline && !cls_dead &&
-                (cls_oom || cls_byte_gate || cuda_failure_text(cls_msg))) {
+            const auto dead_card_bounce = [&] {
+                return !cls_dead && (cls_oom || foxburrow::device_failure(cls.reason));
+            };
+            if (card_was_offline && dead_card_bounce()) {
                 spdlog::warn("[gpu-{}] work failed on a card that was ALREADY offline "
                              "({}) — treated as a dead-card bounce, not as this "
-                             "job's own fault: {}",
-                             lane_.index(), lane_.card().offline_reason(),
-                             cls_msg.substr(0, std::min<std::size_t>(cls_msg.size(), 200)));
+                             "job's own fault ({}): {}",
+                             lane_.index(), lane_.card().offline_reason(), foxburrow::to_wire(cls.reason),
+                             cls.message.substr(0, std::min<std::size_t>(cls.message.size(), 200)));
                 cls_dead = true;
             }
             // Was the ORIGINAL failure an OOM? The re-queue below must not
@@ -1183,36 +1182,36 @@ void GpuRunner::loop() {
             // with a device fault flips cls_oom false, and gating the re-queue
             // on it alone terminalised a job that was one re-queue from
             // succeeding on a sibling card (round-7 audit). The offline gate
-            // still reads cls_msg, so the bricked card is not re-picked.
+            // still reads the last failure, so the bricked card is not re-picked.
             const bool oom_origin = cls_oom;
             // WORK WITHDRAWN WHILE THE LADDER RUNS (design 1.3). Nothing below is owed to a job nobody
             // wants: asked at the top and again before each rung (the inventory and teardown, the in-place
-            // retry, the torch, the requeue and bounce), on the LAST failure's text. Cancel: the failure
+            // retry, the torch, the requeue and bounce), on the LAST failure's reason. Cancel: the failure
             // is taken as the cancel (cancelled_in_retry: no retry, torch, requeue, failure or health
             // mark). CardFault: the card itself faulted, so only the card-health tail runs (the error
             // count, the escalation and the offline gate): the next job must not get a poisoned card.
             bool withdrawn_fault = false;
             const auto left_withdrawn = [&]() -> bool {
                 if (cancelled_in_retry || withdrawn_fault) return true;
-                switch (withdrawn_failure(w.get(), cls_msg)) {
+                switch (withdrawn_failure(w.get(), cls.reason)) {
                     case WithdrawnFailure::NotWithdrawn: return false;
                     case WithdrawnFailure::Cancel:
                         cancelled_in_retry = true;
                         spdlog::info("[gpu-{}] stage {} of withdrawn job {} ({}) ended with \"{}\": taken as "
                                      "its cancel, no recovery run", lane_.index(), w->op_tag(), w->job_id(),
-                                     withdrawn_state(*w), failure_head(cls_msg));
+                                     withdrawn_state(*w), failure_head(cls.message));
                         return true;
                     case WithdrawnFailure::CardFault:
                         withdrawn_fault = true;
                         spdlog::warn("[gpu-{}] stage {} of withdrawn job {} ({}) ended with a card fault: no "
                                      "recovery for the job, the card's health is still judged: {}",
                                      lane_.index(), w->op_tag(), w->job_id(), withdrawn_state(*w),
-                                     failure_head(cls_msg));
+                                     failure_head(cls.message));
                         return true;
                 }
                 return false;
             };
-            if (is_oom(e) && !card_was_offline && !left_withdrawn()) {
+            if (oom_origin && !card_was_offline && !left_withdrawn()) {
                 // THE INVENTORY (owner-requested): every OOM prints what is
                 // actually on the card — named components with sizes, the
                 // unnamed rollup, arena bands, stock, driver — so "that VAE
@@ -1379,11 +1378,7 @@ void GpuRunner::loop() {
                         spdlog::info("[gpu-{}] stage {} cancelled during OOM retry — "
                                      "unwinding", lane_.index(), (*sp)->op_tag());
                     } catch (const std::exception& e2) {
-                        cls_oom       = is_oom(e2);
-                        cls_byte_gate = is_byte_gate(e2);
-                        cls_msg       = e2.what();
-                        cls_failure   = foxburrow::failure_of(e2);
-                        cls_dead      = dead_card_text(cls_msg);
+                        take_last(e2);
                         spdlog::warn("[gpu-{}] stage {} retry attempt {} failed: {} — "
                                      "escalating (torch → re-queue → bounce)",
                                      lane_.index(), (*sp)->op_tag(),
@@ -1409,33 +1404,21 @@ void GpuRunner::loop() {
             // once more on the cleared card. Only a denied grant or a failed
             // post-torch retry reaches the requeue/reassign below, which is
             // now the honest "physics" exit, not the first resort.
-            // BYTE-GATE REFUSALS DO NOT TORCH. See is_byte_gate: the card had
+            // BYTE-GATE REFUSALS DO NOT TORCH. See oom_reason: the card had
             // the bytes and the ladder could not reach them. Torching strips
             // peers for a fault that is not capacity — maltose dev=8 killed 4
             // peer jobs, dropped 0 MiB, and the post-torch retry failed on
             // 5 MiB. Those go straight to the requeue/reassign exit below.
             if (!recovered) (void)left_withdrawn();   // before the torch
             if (!recovered && !cancelled_in_retry && !withdrawn_fault && cls_oom && cls_byte_gate && !card_was_offline) {
-                // HEAD plus the tag, never the tail: the arena's refusal is a
-                // c10::Error whose what() carries the full backtrace AFTER
-                // the tag, so "the last 220 chars" was 220 chars of frame
-                // lines and the one useful part (the head, with the reason)
-                // was dropped. The last failure's text, not the first's.
-                // Cut at the END of the tag: the arena's text is ~186 chars
-                // and the tag is its last token, so a fixed 220-char head ran
-                // into the backtrace (which begins with a newline) and then
-                // printed the tag a second time. One record, one line.
-                const std::string& m = cls_msg;
-                const auto tagp = m.find("[fb-class=");
-                const auto tage = tagp != std::string::npos ? m.find(']', tagp)
-                                                           : std::string::npos;
-                const std::size_t cut = tage != std::string::npos
-                    ? tage + 1 : std::min<std::size_t>(m.size(), 220);
+                // The HEAD, never the tail: the arena's refusal is a c10::Error
+                // whose what() carries the full backtrace after its first line
+                // (which names the refusing rung), so "the last 220 chars" was
+                // 220 chars of frame lines. The last failure's, not the first's.
                 spdlog::warn("[gpu-{}] OOM was a BYTE-GATE refusal (card had "
                              "the bytes) — torch terminal SKIPPED, "
-                             "re-queueing instead: {}{}",
-                             lane_.index(), m.substr(0, cut),
-                             cut < m.size() ? " ..." : "");
+                             "re-queueing instead: {}",
+                             lane_.index(), failure_head(cls.message));
             }
             if (!recovered && !cancelled_in_retry && !withdrawn_fault && cls_oom && !cls_byte_gate && !card_was_offline) {
                 auto* sp = &w;
@@ -1491,11 +1474,7 @@ void GpuRunner::loop() {
                         // the last-failure class — so a sticky fault after a
                         // torch left cls_oom true, the offline gate silent,
                         // and the stage re-queued onto a bricked card.
-                        cls_oom       = is_oom(e3);
-                        cls_byte_gate = is_byte_gate(e3);
-                        cls_msg       = e3.what();
-                        cls_failure   = foxburrow::failure_of(e3);
-                        cls_dead      = dead_card_text(cls_msg);
+                        take_last(e3);
                         // Truthful on denial (gate #5 B3): a cooldown-denied
                         // torch left the card exactly as the ladder found it,
                         // and logging it as TORCHED sent the last two
@@ -1521,28 +1500,18 @@ void GpuRunner::loop() {
             if (cancelled_in_retry) drop_retry_cache();
             if (!recovered && !cancelled_in_retry) {
                 if (!cls_oom) {
-                    spdlog::error("[gpu-{}] runner: work failed: {}",
-                                  lane_.index(), cls_msg);
-                    // CUDA-CLASS FAILURES ONLY. The first cut fired on every
-                    // non-OOM exception and printed cudaMalloc advice under a
-                    // plain user-input validation error ("invalid sampler
-                    // 'er_sde'", 08:31 the same morning) — a forensics line
-                    // that misleads is worse than none. A validation error's
-                    // memory state is noise; a CUDA/cuBLAS/cuDNN error's is
-                    // the whole point.
-                    // MATCH ERROR SIGNATURES, NOT THE WORD "cuda". The first
-                    // narrowing tested for the bare substrings "CUDA"/"cuda",
-                    // which matches the DEVICE NAME every message carries:
-                    // "gate admission timeout: no admission grant within 2s on
-                    // cuda:0" (2026-08-25, glucose) printed the full cudaMalloc
-                    // forensics and asserted the GEMM had died on an internal
-                    // allocation, when nothing had reached a GEMM at all and
-                    // driver-free was a healthy 491 MiB. That is the same
-                    // misleading-forensics failure the narrowing was added to
-                    // stop, just one level further in. Name the signatures a
-                    // real CUDA/cuBLAS/cuDNN fault actually carries.
-                    const bool cuda_class = cuda_failure_text(cls_msg);
-                    if (cuda_class) {
+                    spdlog::error("[gpu-{}] runner: work failed ({}): {}",
+                                  lane_.index(), foxburrow::to_wire(cls.reason), cls.message);
+                    // DEVICE FAILURES ONLY (device_failure: a CUDA or library
+                    // status). The first cut fired on every non-OOM exception
+                    // and printed cudaMalloc advice under a plain user-input
+                    // validation error ("invalid sampler 'er_sde'") — a
+                    // forensics line that misleads is worse than none. A
+                    // validation error's memory state is noise; a
+                    // CUDA/cuBLAS/cuDNN error's is the whole point. (The text
+                    // tests that came before matched the device name every
+                    // message carries, "cuda:0", 2026-08-25 glucose.)
+                    if (foxburrow::device_failure(cls.reason)) {
                     // FAILURE-INSTANT FORENSICS (2026-08-24 cublas bursts).
                     // CUBLAS_STATUS_INTERNAL_ERROR / "unknown error" from a
                     // GEMM is very often a DRIVER-side cudaMalloc failing
@@ -1613,7 +1582,7 @@ void GpuRunner::loop() {
                                       "itself failed: {}",
                                       lane_.index(), fe.what());
                     }
-                    }   // cuda_class
+                    }   // device_failure
                 }
                 // UNRECOVERABLE OOM on a STAGE: re-pool it rather than cascade-failing the
                 // job. In-place retry (and with_oom_recovery's drain/evict/teardown ladder)
@@ -1628,24 +1597,20 @@ void GpuRunner::loop() {
                 // landing mid-ladder) would otherwise keep the peer's text as
                 // this job's own fault. The solo offender is unaffected — its
                 // own offline gate runs below this point (round-9 audit).
-                if (!cls_dead &&
-                    lane_.card().power_status() == Gpu::Power::Offline &&
-                    (cls_oom || cls_byte_gate || cuda_failure_text(cls_msg))) {
+                if (lane_.card().power_status() == Gpu::Power::Offline && dead_card_bounce()) {
                     spdlog::warn("[gpu-{}] card went offline during this work's "
-                                 "retries ({}) — treated as a dead-card bounce: {}",
-                                 lane_.index(), lane_.card().offline_reason(),
-                                 cls_msg.substr(0, std::min<std::size_t>(cls_msg.size(), 200)));
+                                 "retries ({}) — treated as a dead-card bounce ({}): {}",
+                                 lane_.index(), lane_.card().offline_reason(), foxburrow::to_wire(cls.reason),
+                                 cls.message.substr(0, std::min<std::size_t>(cls.message.size(), 200)));
                     cls_dead = true;
                 }
-                foxburrow::Failure fail_msg = cls_failure;
-                // A stage whose LAST failure was a device fault is in the
+                foxburrow::Failure fail_msg = cls;
+                // A stage whose LAST failure takes the card offline is in the
                 // same position as a dead-card stage: its cached inputs sit
                 // on a card whose context is poisoned, and migrating them
                 // would fault the next card too. Same rule: bounce, never
                 // re-queue locally. The offline gate below still runs.
-                const bool cls_fault = !cls_oom && !cls_dead &&
-                    (foxburrow::classify_error(cls_msg) == foxburrow::ErrorClass::GpuFault
-                     || foxburrow::is_sticky_gpu_fault(cls_msg));
+                const bool cls_fault = !cls_oom && !cls_dead && foxburrow::takes_card_offline(cls.reason);
                 if (!withdrawn_fault && (oom_origin || cls_oom || cls_dead)) {
                     // A DEAD CARD'S STAGE IS NEVER RE-QUEUED LOCALLY. Its
                     // cached inputs are tensors on the dying device, and
@@ -1703,7 +1668,7 @@ void GpuRunner::loop() {
                                         "capacity: card could not seat this stage now "
                                         "(transient co-residency/fragmentation) — "
                                         "reassign to another burrow"};
-                        // else: cls_msg stands (fault / terminal), true class.
+                        // else: the last failure stands (fault / terminal), its own reason.
                     }
                 }
                 if (withdrawn_fault) {
@@ -1737,22 +1702,20 @@ void GpuRunner::loop() {
                 }
                 // Escalate repeated non-sticky library/launch failures after normal
                 // recovery. Invalid parameters and ordinary OOMs do not restart.
-                lane_.card().record_execution_failure(cls_msg);
-                // Context faults immediately exclude the card and request supervised
-                // process recreation; hardware faults first receive bounded probes.
-                // ON THE LAST FAILURE (cls_msg), never the first `e`: a first
-                // OOM whose hard-evict retry died with an illegal-address
-                // fault left the card Online and idle-preferred, because this
-                // gate tested the OOM and never saw the fault.
-                if (!cls_oom
-                    && (foxburrow::classify_error(cls_msg) == foxburrow::ErrorClass::GpuFault
-                        || foxburrow::is_sticky_gpu_fault(cls_msg))) {
+                lane_.card().record_execution_failure(cls);
+                // Context faults and quarantined libraries immediately exclude the card and
+                // request supervised process recreation; hardware faults first receive bounded
+                // probes. ON THE LAST FAILURE, never the first `e`: a first OOM whose hard-evict
+                // retry died with an illegal-address fault left the card Online and
+                // idle-preferred, because this gate tested the OOM and never saw the fault.
+                if (!cls_oom && foxburrow::takes_card_offline(cls.reason)) {
                     const bool hardware =
-                        (foxburrow::classify_error(cls_msg) == foxburrow::ErrorClass::GpuFault);
-                    spdlog::error("[gpu-{}] {} fault — taking GPU offline{}: {}",
+                        foxburrow::card_effect(cls.reason) == foxburrow::CardEffect::OfflineHardware;
+                    spdlog::error("[gpu-{}] {} fault ({}) — taking GPU offline{}: {}",
                                   lane_.index(), hardware ? "HARDWARE" : "sticky-context",
+                                  foxburrow::to_wire(cls.reason),
                                   hardware ? " (announced + recovery probe)" : " (local-only, no broadcast)",
-                                  cls_msg);
+                                  cls.message);
                     // Same latch the fences set themselves, taken here
                     // because this lane may have thrown from outside any
                     // guard: expired slots (shed/evicted components) holding
@@ -1761,7 +1724,8 @@ void GpuRunner::loop() {
                     // recovery probe's go_online clears it on the hardware
                     // path (round-9 audit).
                     foxburrow::poison_device(lane_.card().cuda_index());
-                    lane_.card().go_offline(std::string("lane_fault: ") + cls_msg, /*announce=*/hardware);
+                    lane_.card().go_offline(std::string("lane_fault: ") + cls.message, /*announce=*/hardware,
+                                            /*restart=*/!hardware);
                     if (hardware) {
                         lane_.card().start_recovery_probe(/*probe_interval_s=*/30);
                     } else {

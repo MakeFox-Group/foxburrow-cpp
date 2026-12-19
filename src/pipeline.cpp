@@ -1155,7 +1155,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     //
     // Gated on the PARSERS, not on the advertised menu: the parsers accept every
     // alias the menu does plus historical spellings, so this rejects only what
-    // genuinely cannot run. "invalid" makes classify_error mark it ParamInvalid
+    // genuinely cannot run. It is RequestInvalid (wire param_invalid)
     // — terminal, never re-queued, so a permanent mismatch cannot drive a retry
     // loop. An EMPTY string still takes the default, which is what a request
     // that simply omits the field means.

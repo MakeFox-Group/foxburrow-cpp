@@ -6801,7 +6801,7 @@ void handle_one_request(
                         //
                         // These are PER-BURROW policy (a 32 GiB card serves
                         // 8192; a busy generation burrow stays at 4096) and
-                        // they were never advertised, so classify_error had to
+                        // they were never advertised, so the error classifier had to
                         // treat an over-ceiling upscale as oom_hard and let it
                         // BOUNCE from burrow to burrow until it happened to
                         // land somewhere that allowed it. Prod, with glucose

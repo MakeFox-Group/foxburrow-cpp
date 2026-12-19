@@ -835,7 +835,7 @@ void TenancyPins::release() noexcept {
                               device_, held_.size());
                 if (Gpus::initialised())
                     Gpus::instance().card(device_).go_offline(
-                        "pinned model stream completion failed", false);
+                        "pinned model stream completion failed", false, false);
             } catch (...) {}
             held_.clear();
             streams_.clear();

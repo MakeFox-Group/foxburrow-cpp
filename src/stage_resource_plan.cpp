@@ -1,5 +1,5 @@
-#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/aggregate_fields.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_cache.hpp"

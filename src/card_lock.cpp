@@ -1,5 +1,5 @@
-#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/card_lock.hpp"
+#include "foxburrow/failure_throw.hpp"
 
 #include "foxburrow/file_publish.hpp"   // FileLock: the one lock file mechanism
 

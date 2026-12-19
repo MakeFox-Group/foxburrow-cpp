@@ -455,9 +455,9 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
 }
 
 // The OOM contract (WORKING_PLAN 2.5.e). After the ladder, a commit_oom
-// becomes a GENUINE c10::OutOfMemoryError whose what() contains the exact
-// text "CUDA out of memory" — the gpu_runner is_oom substring classifier and
-// the by-type catches in sdxl_helpers/image_ops both key on it — and any
+// becomes a GENUINE c10::OutOfMemoryError (an ArenaOutOfMemory, whose type
+// classify_failure reads; the by-type catches in sdxl_helpers/image_ops catch
+// it as the OutOfMemoryError it is) — and any
 // attached OutOfMemoryObserver fires first (the reactive OOM strategy
 // depends on that). The loud stock-oom-style inventory line survives here.
 [[noreturn]] void throw_oom(Arena* a, int dev, Lifetime lt, size_t n,
@@ -580,7 +580,7 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
         static_cast<int64_t>(n), st.va_live, st.committed,
         c10::Device(c10::DeviceType::CUDA, static_cast<c10::DeviceIndex>(dev)));
     // REFUSAL CLASS, MACHINE-READABLE, ON THE EXCEPTION. The runner's torch
-    // terminal decides on is_oom(e), a substring test on this very text, and
+    // terminal once decided on a substring test of this very text, and
     // this function mints "CUDA out of memory" for EVERY refusal class —
     // budget, driver shortfall, a cuMemMap that failed with the bytes in
     // hand, a peer-busy wait. So a refusal carrying driver_free=16 GiB and
@@ -592,10 +592,10 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     // admissible below the ask, or the driver within a rescue quantum of
     // empty. Anything else is a BYTE-GATE refusal: the bytes exist and the
     // ladder could not reach them, which no torch can fix. The runner reads
-    // the tag with is_byte_gate() and routes those to requeue instead.
+    // the reason (ArenaRefusalByteGate) and routes those to requeue instead.
     //
     // CLASSIFIED FROM THE TERMINAL THAT REFUSED, NOT RE-MEASURED. The first
-    // form of this tag was `admissible < n || driver_free < n + rescue`, and
+    // form of this class was `admissible < n || driver_free < n + rescue`, and
     // the second term re-armed the torch on every committed card: driver-
     // free is small BY DESIGN once the arena owns the card (the budget is
     // most of it), so `fr < n + 512 MiB` was true for essentially every ask
@@ -613,17 +613,16 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     //               reach any of those.
     // Unknown (Reason::none) is byte-gate: the destructive default was the
     // old bug; the non-destructive default costs one requeue.
-    using R = VmmSpace::Reason;
-    const bool capacity = reason == R::budget || reason == R::driver_shortfall ||
-                          reason == R::va_exhausted;
-    // (the arena's refusal as its own type: still a c10::OutOfMemoryError, and the rung that refused rides with it)
+    // The arena's refusal as its own type (ArenaOutOfMemory::capacity() holds
+    // that split, and classify_failure reads it): still a c10::OutOfMemoryError,
+    // and the rung that refused rides with it. The text names the rung for the
+    // logs; nothing reads it.
     throw ::foxburrow::ArenaOutOfMemory(reason, {__func__, __FILE__, static_cast<std::uint32_t>(__LINE__)}, c10::str(
         "CUDA out of memory. Tried to allocate ", n >> 20,
         " MiB on device ", dev, " (fb arena: budget ", st.budget >> 20,
         " MiB, live ", st.va_live >> 20, " MiB, ", admissible_now >> 20,
         " MiB admissible, driver free ", fr >> 20, " MiB, reason ",
-        VmmSpace::reason_name(reason), ") [fb-class=",
-        capacity ? "capacity" : "byte-gate", "]"));
+        VmmSpace::reason_name(reason), ")"));
 }
 }  // namespace
 
@@ -705,8 +704,8 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // reap on this code for the same reason. Short-circuiting past
                 // both meant a transient or a cuDNN workspace that hit it
                 // killed the job with ZERO reclamation attempted — and because
-                // "VA reservation exhausted (restart required)" matches none of
-                // gpu_runner's is_oom keys, the runner did not retry it either.
+                // "VA reservation exhausted (restart required)" matched none of
+                // gpu_runner's old OOM text keys, the runner did not retry it either.
                 // Two independent recovery mechanisms, both skipped, for a
                 // condition that is now routine rather than terminal.
                 static std::atomic<std::uint64_t> nva{0};

@@ -130,9 +130,8 @@ std::vector<ComposableSubprompt> parse_composable(std::string_view prompt);
 // burrow it was sent to, five attempts, and the user was told nothing they
 // could act on (production job 33133821, 2026-10-08).
 //
-// Throws std::runtime_error whose text classifies as an invalid request
-// (terminal, never retried). The text names the number and not the prompt,
-// which is user text and could read as another class of error.
+// Throws RequestInvalid (terminal, never retried). The text names the number
+// and not the prompt, which is user text.
 void require_computable_weights(const std::vector<ComposableSubprompt>& subprompts, double cfg_scale);
 // The refusal's text for one weight.
 std::string prompt_weight_refusal(float weight, double cfg_scale);

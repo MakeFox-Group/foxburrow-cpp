@@ -21,6 +21,7 @@
 
 #include <deque>
 
+#include "foxburrow/failure.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/vmm_space.hpp"
 #include "foxburrow/cpu_meter.hpp"
@@ -999,7 +1000,10 @@ public:
     // a genuine HARDWARE fault). announce=false: mark the card Offline locally (the scheduler stops placing
     // on it) WITHOUT the broadcast — for a sticky context-corrupting fault on one card of a healthy burrow,
     // so the bot fails just the one job (via the ParamInvalid result) and the burrow stays up (audit B3).
-    void                go_offline(std::string reason, bool announce = true);
+    // restart=true also asks for the supervised process recreation (GpuRecovery::request): the card's context
+    // is corrupt (a sticky CUDA fault, a quarantined library) and no probe can bring it back. The caller knows
+    // which it is from the failure's reason (takes_card_offline / card_effect), never from these words.
+    void                go_offline(std::string reason, bool announce, bool restart);
     // A stopped execution thread cannot be recovered by a device probe.
     void                mark_runner_unavailable(std::string reason);
     void                go_online();
@@ -1008,7 +1012,10 @@ public:
     void                record_error();
     // Shared across lanes: successful GPU execution breaks a failure streak.
     void record_execution_success() noexcept { execution_failures_.store(0); }
-    bool record_execution_failure(const std::string& reason);
+    // A failure whose card effect is CountExecutionFailure counts toward the streak that takes the card offline
+    // for recreation (GpuRecovery::execution_failures in a row). Any other failure is not counted. True when this
+    // one took the card offline.
+    bool record_execution_failure(const Failure& failure);
 
 
 private:

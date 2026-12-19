@@ -49,17 +49,6 @@ struct GpuRecovery {
     static bool requested() noexcept {
         return requested_device.load(std::memory_order_acquire) >= 0;
     }
-    static bool execution_error(std::string_view error) noexcept {
-        return error.find("CUDNN_STATUS_EXECUTION_FAILED") != error.npos
-            || error.find("CUBLAS_STATUS_EXECUTION_FAILED") != error.npos
-            || error.find("CUDNN_STATUS_INTERNAL_ERROR") != error.npos
-            || error.find("CUBLAS_STATUS_INTERNAL_ERROR") != error.npos
-            || error.find("CUDA_ERROR_CONTEXT_IS_DESTROYED") != error.npos
-            || error.find("CUDA_ERROR_INVALID_CONTEXT") != error.npos
-            || error.find("CUDA_ERROR_UNKNOWN") != error.npos
-            || error.find("CUDA_ERROR_LAUNCH_FAILED") != error.npos
-            || error.find("CUDA error: unknown error") != error.npos;
-    }
 };
 
 } // namespace foxburrow

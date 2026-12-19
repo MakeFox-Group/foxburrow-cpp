@@ -649,7 +649,7 @@ int main(int argc, char** argv) {
                                 "producer completion failed, " +
                                     std::to_string(a->poisoned_bytes() >> 20) +
                                     " MiB quarantined (D52)",
-                                /*announce=*/true);
+                                /*announce=*/true, /*restart=*/false);
                         }
                         if (!quiesce_started[d]) {
                             // QUIESCE THEN TEARDOWN (design steps 2 + 4-6,

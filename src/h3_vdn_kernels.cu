@@ -1,5 +1,5 @@
-#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/h3_vdn_kernels.hpp"
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/plan_access.hpp"
 
 #include <ATen/cuda/CUDAContext.h>

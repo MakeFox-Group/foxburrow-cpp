@@ -1,6 +1,6 @@
 #include <spdlog/spdlog.h>
 #include "foxburrow/shared_module_guard.hpp"
-#include "foxburrow/events.hpp"
+#include "foxburrow/failure.hpp"
 
 #include <c10/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -90,23 +90,17 @@ void poison_dev(int dev) noexcept {
     if (dev >= 0 && dev < kGuardMaxDevices)
         g_dev_poisoned[static_cast<std::size_t>(dev)].store(true, std::memory_order_release);
 }
-// POISON ONLY ON THE STICKY CLASSES THE REPO ALREADY CODIFIES. Called from
-// inside a catch handler. "Anything but bad_alloc" was the wrong test
-// (round-8 audit): `CUDA error: unknown error` is documented in events.hpp
-// as transient driver starvation the card serves right through, and a
-// cudaEventCreate OOM is a c10::Error, not a bad_alloc — either latched a
-// healthy card into leaking one event per module release for the process
-// life. This is the same whitelist the runner's offline gate uses, so the
-// two decisions cannot disagree about which card is dead.
+// POISON ONLY FOR A FAILURE THAT TAKES THE CARD OFFLINE. Called from inside a
+// catch handler. "Anything but bad_alloc" was the wrong test (round-8 audit):
+// cudaErrorUnknown is transient driver starvation the card serves right
+// through (CudaTransient), and a cudaEventCreate OOM is a c10::Error, not a
+// bad_alloc — either latched a healthy card into leaking one event per module
+// release for the process life. The same question the runner's offline gate
+// asks (takes_card_offline of the failure's reason), so the two decisions
+// cannot disagree about which card is dead.
 void poison_if_sticky(int dev) noexcept {
-    try { throw; }
-    catch (const std::exception& e) {
-        const char* w = e.what();
-        if (w && (foxburrow::is_sticky_gpu_fault(w) ||
-                  foxburrow::classify_error(w) == foxburrow::ErrorClass::GpuFault))
-            poison_dev(dev);
-    }
-    catch (...) {}
+    if (foxburrow::takes_card_offline(foxburrow::classify_failure(std::current_exception()).reason))
+        poison_dev(dev);
 }
 // Was the exception a host allocation failure? Used only to word the
 // operator line honestly.

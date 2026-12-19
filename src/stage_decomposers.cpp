@@ -62,7 +62,8 @@ namespace {
 // A video is encoded at its output size on the card's retained NVENC session, whose geometry is fixed at boot
 // ([defaults] nvenc_max_width/height). A video larger than that would fail at the encoder after its whole render
 // (H3 caps only the area, so a long, thin request keeps its long edge): it is refused here, when the job is taken.
-// (WontFitForever, see classify_error: never here again, while a burrow configured larger may still take it.)
+// (VideoTooLargeForEncoder, wire wont_fit_forever: never here again, while a burrow configured larger may still
+// take it.)
 //
 // A video smaller than the floor ([defaults] nvenc_min_width/height) is refused here too, as an invalid request
 // (ParamInvalid: no burrow makes it). NVENC's own minimum would otherwise fail it after the whole render, and

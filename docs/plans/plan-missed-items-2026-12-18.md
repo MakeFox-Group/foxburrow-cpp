@@ -10549,6 +10549,58 @@ built, because it rewrites the same functions.
   delete `classify_error`, `is_sticky_gpu_fault`, `cuda_failure_text`, `dead_card_text`, `is_oom`,
   `is_byte_gate`, `GpuRecovery::execution_error`, the `[fb-class=]` tag, the texts' "rewritten to be matched"
   comments.
+  - **E4 WRITTEN 12-19.** Nothing in the engine judges a failure by its words any more. A rescan of `src/`
+    for `.find("…")` on error texts finds only torch's own graph-capture message and a driver-log diagnostic.
+    - **Two reason predicates in `failure.hpp`, each answering a question several places asked:**
+      - `takes_card_offline(reason)` is `card_effect` ∈ {OfflineSticky, OfflineHardware, Quarantine}. It is
+        asked by the runner's offline gate, the requeue's "never migrate inputs off this card" (`cls_fault`)
+        and the module guard's event poison (`poison_if_sticky`), so the three cannot disagree.
+        - Quarantine (`LibraryDriverExec`) is in it, because `is_sticky_gpu_fault` listed
+          `CUDNN_STATUS_EXECUTION_FAILED_CUDA_DRIVER`.
+      - `device_failure(reason)` (a `switch` over every enumerator, `-Wswitch`) is true for CardContextDead,
+        every Cuda* reason, KernelUnavailable, HardwareFault and every Library* reason. It is the failure the
+        card or a library on it reported, with OOM set aside. Three places ask it:
+        - `withdrawn_failure`, for CardFault versus Cancel. This is wider than the design's list (which had
+          only the card effects plus CudaJobFault and LibraryInternal) because `cuda_failure_text` called
+          every CUDA or library text a card fault. The reasons CudaTransient, CudaContextInvalid,
+          KernelUnavailable, LibraryRefused and CardContextDead keep that.
+        - The dead-card override ("a card already offline"), together with the OOM reasons.
+        - The runner's memory forensics line.
+    - **The runner** reads one `Failure cls` per attempt. `take_last(e2/e3)` re-takes it after each retry,
+      replacing three copies of five assignments.
+      - `cls_oom` means `runner_action == EvictAndRetry`, `cls_byte_gate` means `ArenaRefusalByteGate`, and
+        `cls_dead` means `CardContextDead`.
+      - The ladder entry is `oom_origin`, the first failure's out-of-memory class. The torch gate is
+        `cls_oom && !cls_byte_gate`, which is DeviceOom or ArenaRefusalCapacity, as designed.
+      - The byte-gate log prints the failure's first line, since the tag it used to cut at is gone.
+      - The non-OOM log and the dead-card logs name the reason's word.
+      - Requeue, bounce, the CardFull/CardContextDead rewrites and FailNow are unchanged in shape. Every
+        input to them is now a reason.
+    - **`Gpu::go_offline(reason, announce, restart)`.**
+      - The supervised restart used to be requested when `is_sticky_gpu_fault(reason text)` matched. The
+        caller now says it, from the failure's reason.
+      - The runner's gate passes `restart = !hardware`, and the staging ring's sticky fault passes `true`.
+      - The completion and D52 paths pass `false`. Their texts never matched.
+      - `mark_runner_unavailable` already asks first.
+      - `record_execution_failure(const Failure&)` counts `card_effect == CountExecutionFailure`, which
+        replaces `GpuRecovery::execution_error`'s list of status words. On its streak it goes offline with
+        `restart = true` instead of a second `request`.
+    - **`withdrawn_failure(const Stage*, ErrorReason)`.** `run_and_finish` passes `failure_of(e).reason`.
+      `run_prep_on_cpu` asked only "was it withdrawn", so it calls `work_withdrawn` directly.
+    - **Deleted:**
+      - `classify_error` and `is_sticky_gpu_fault`; `events.hpp` loses its `wire_words.hpp` include, which
+        now comes through `failure.hpp`;
+      - `cuda_failure_text`, `dead_card_text` and `is_oom_text`; `stage_failure.hpp` keeps only the
+        withdrawal helpers;
+      - `GpuRecovery::execution_error`;
+      - the runner's `is_oom` and `is_byte_gate`;
+      - the arena's `[fb-class=]` tag and its now-unused local. The text names the refusing rung for the
+        logs.
+      - Comments that described a text rule now name the reason: block_prefetcher, stage_decomposers,
+        pipeline's sampler check, gpu.cpp's pulse, `model_file_unreadable.hpp`, scheduler's pin, tokenization,
+        the allocator's OOM contract.
+    - **`wait_clock_check` (design 1.2's T2)** runs on reasons. It checks the withdrawn classification of
+      eleven reasons, live work never withdrawn, the failure head, and the offline question.
 - E5. `RefusalCode`, `ClaimKind`, `build_job`, the frame parser, `train_picture` handler, REST filters,
   `TrafficKind` words.
 - E6. `WorkClass`, `ParallelKey`, `HintState`, `GpuHealth`, `BurrowFeature`, `FrameType`, `JobState` words.

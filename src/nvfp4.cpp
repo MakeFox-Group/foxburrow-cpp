@@ -1,5 +1,5 @@
-#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/nvfp4.hpp"
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 

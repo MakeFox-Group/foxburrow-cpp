@@ -345,6 +345,55 @@ ErrorReason library_status_reason(Library library, int status) noexcept {
     return ErrorReason::Invariant;
 }
 
+bool device_failure(ErrorReason reason) noexcept {
+    switch (reason) {   // (every enumerator: -Wswitch says where a new one belongs)
+        case ErrorReason::CardContextDead:
+        case ErrorReason::CudaTransient:
+        case ErrorReason::CudaStickyFault:
+        case ErrorReason::CudaContextInvalid:
+        case ErrorReason::CudaJobFault:
+        case ErrorReason::KernelUnavailable:
+        case ErrorReason::HardwareFault:
+        case ErrorReason::LibraryInternal:
+        case ErrorReason::LibraryDriverExec:
+        case ErrorReason::LibraryRefused:
+            return true;
+        case ErrorReason::Unclassified:
+        case ErrorReason::Invariant:
+        case ErrorReason::RequestInvalid:
+        case ErrorReason::ModelUnknown:
+        case ErrorReason::ModelFileUnreadable:
+        case ErrorReason::ModelUnusable:
+        case ErrorReason::LoraFamilyMismatch:
+        case ErrorReason::BakeNonFinite:
+        case ErrorReason::ConditioningNonFinite:
+        case ErrorReason::OutputNonFinite:
+        case ErrorReason::VideoEncoderRefused:
+        case ErrorReason::AcceptRefused:
+        case ErrorReason::CardFull:
+        case ErrorReason::HostFull:
+        case ErrorReason::PlanOverdraft:
+        case ErrorReason::StreamRingUnfunded:
+        case ErrorReason::CardUnavailable:
+        case ErrorReason::Torched:
+        case ErrorReason::TooLargeHere:
+        case ErrorReason::WontFitForever:
+        case ErrorReason::VideoTooLargeForEncoder:
+        case ErrorReason::OpDenied:
+        case ErrorReason::ScheduleStall:
+        case ErrorReason::RunStall:
+        case ErrorReason::Displaced:
+        case ErrorReason::DeviceOom:
+        case ErrorReason::ArenaRefusalCapacity:
+        case ErrorReason::ArenaRefusalByteGate:
+        case ErrorReason::TrainPicturesMissing:
+        case ErrorReason::SchedulerDown:
+        case ErrorReason::Cancelled:
+            return false;
+    }
+    return false;   // (a value outside the enum)
+}
+
 ErrorReason cuda_error_reason(int cuda_error) noexcept {
     switch (static_cast<cudaError_t>(cuda_error)) {
         case cudaSuccess:

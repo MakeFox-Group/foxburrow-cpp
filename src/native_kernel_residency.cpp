@@ -1,5 +1,5 @@
-#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
+#include "foxburrow/failure_throw.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
 #include "foxburrow/cuda_thread.hpp"

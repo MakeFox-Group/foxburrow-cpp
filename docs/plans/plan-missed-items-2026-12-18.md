@@ -533,8 +533,14 @@ Work is engine-first within a tier so one build and one test round cover as much
       needs inputs of the probed size: the producer's own template evaluated at the probe's sizes
       (`PlannedOutput`), as a phantom. Until then B covers those stages (their producers' run is their
       window) and probes cover the SDXL base pass, which has no input and no producer to wait for.
-    - OWED: step 8b (the stage's probe entry, the scheduler's Probe tasks), step 9's measurement, the audit
-      of steps 5 to 7 (running), an audit of step 8 and of audit 1's fixes, one build, T1 to T8.
+    - step 8b WRITTEN: `Stage::probe_support` / `probe_resource_plans` (the SDXL first pass from noise:
+      width, height and steps by symbol name; the pixel-ceiling ask is left to the job's own build),
+      `resource_plans_for_inputs(..., probe)` (no book, nothing returned), the scheduler's Probe tasks:
+      queued by the ordinary build that traced, one per uncovered tuple of the history, deduplicated
+      (`probe_queued_`), run only while the job lives, its card answers, no training segment captures and
+      a job of those sizes would still be traced; a refused probe stops its stage's (`probe_refused_`).
+    - OWED: step 9's measurement, the audits of steps 5 to 7 and of step 8 with audit 1's fixes (both
+      running), one build, T1 to T8.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

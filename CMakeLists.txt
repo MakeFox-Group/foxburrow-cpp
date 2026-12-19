@@ -437,6 +437,7 @@ add_library(foxburrow_core STATIC
     src/model.cpp
     src/model_base.cpp
     src/model_cache.cpp
+    src/model_loader.cpp
     src/host_warmer.cpp
     src/model_type.cpp
     src/numa.cpp

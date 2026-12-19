@@ -1,0 +1,4 @@
+{"kind":"generate","width":1024,"height":1024,"steps":8,"cfg":6,"sampler":"euler_a","seed":1,"model":"no_such_model_tier3","prompt":"a fox","_case":"unknown-model"}
+{"kind":"generate","width":1024,"height":1024,"steps":8,"cfg":6,"sampler":"euler_a","seed":1,"model":"novaFurryXL_V160","prompt":"a fox <lora:no_such_lora_tier3:0.5>","_case":"unknown-lora"}
+{"kind":"generate","width":1024,"height":1024,"steps":8,"cfg":6,"sampler":"euler_a","seed":1,"model":"novaFurryXL_V160","prompt":"a fox <lora:XKS06543Z7KCQXDDCQ8VW7CFF0:0.5>","_case":"wrong-family-lora"}
+{"kind":"generate","width":1024,"height":1024,"steps":8,"cfg":6,"sampler":"euler_a","seed":1,"model":"novaFurryXL_V160","prompt":"a fox <lora:papercut_sdxl:0.5>","_case":"ready-lora-runs","_max_wall_s":180}

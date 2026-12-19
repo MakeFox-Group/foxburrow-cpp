@@ -11732,3 +11732,11 @@ Tests owed for stage 1 (glucose, after build 70 + restart): T-a a job naming an 
 at once with the old text; T-b a LoRA file touched to an older `cv` in a scratch dir goes Rereading, is not
 listed, is refused, then listed after its reread, and the second ask runs; T-c a wrong-family LoRA is refused
 `bad_params` at intake; T-d a normal round (round44_cohort.ini) still 6/6.
+
+### Tier 3 stage 1, TEST 1 (build 70, glucose restarted 23:55:27; `tier3_refusals.ini`, then `round44_cohort.ini`)
+- Start: 3065 files, 3065 cached, 0 to hash, 0 to read again, in 194 ms. No error line.
+- T-a PASS: unknown model and unknown LoRA refused at intake with today's texts.
+- T-c PASS: a Z-Image LoRA on an SDXL job refused at intake: `lora '...' arch=zimage doesn't match sdxl`.
+- A ready LoRA job ran (ok). T-d PASS: round44 6/6, 0 tripwires.
+- T-b (a Rereading file) OWED: needs a cache row of an older revision; run with AUDIT 21's fixes.
+- Found: the scan's summary line still says files of an older classifier are "listed"; fix with the audit's.

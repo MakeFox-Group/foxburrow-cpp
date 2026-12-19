@@ -654,6 +654,22 @@ glucose that stays up; that window starts when Tier 3 stage 2's last build is up
 every forecast op 0 misses (sdxl_vae_decode_final 111 checks, sdxl_denoise_base 66, h3_dit_sample 28, the LTX
 ops 3 each). No item closed: the 5.5 build restarts glucose next, and the window with it.
 
+**P3 READING 12-19 07:13 (glucose up since 06:03 on the 5.5 build, 0a78d8d5; window 70 minutes, with the 5.5
+fence tests T1-T10 and the canonical testset (started 07:0x, running) in it).** 0 `[plan]` discard lines and 0
+`[plan]` warning or error lines since 06:03 (the 32 discard lines in the log's tail are all of 12-18's builds,
+before items E15-E20 closed). `/api/v1/plan` at 13:13Z: settle_checks 1232, differences 0, refusals 0, errors 0,
+failures 0; forecasts 652 checks, 0 misses; keys 1074, variants 1442, traces 3746, evaluations 9007, memo hits
+57463; 0 discards on all 28 ops. Full traces per ten minutes (snapshots): 187, 539, 698, 969, 421, 108, 253; the
+peaks are T1-T10 and the testset's first shapes, the trough (108) is the quiet 06:50-07:00 interval. Template
+answer share per op (answered / answered + traces): tagger 1.00 (5040), moss_init_latent 0.92, moss_dit_sample
+0.86, moss_text_encode 0.86, ltx_connect 0.74, ltx_text_encode 0.70, moss_vae_decode 0.63, anima_dit_sample
+0.61, sdxl vae_decode 0.52 (526 keys), rrdb 0.46, vae_encode 0.42, denoise_base 0.41, ltx_image_encode 0.38,
+h3 ops 0.00-0.29, ltx_dit_sample 0.20, sdxl text_encode 0.19 (exact by design: 48 keys, 15 periodic checks),
+denoise_hires 0.14, ltx_vae_decode 0.13 (68 "no variant applies" over 48 keys: LTX decode shapes are each new
+in the testset's video lines), anima_vae_decode 0.00 (73 keys, each its first trace). Every R3 trace was served
+by a further variant. No item closed: items 3, 4, 5, 8, 9, 11, 12 need hours of 0 discards with the trace rate
+settled on serving traffic; this window is 70 minutes and test-driven. Next reading after the testset ends.
+
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

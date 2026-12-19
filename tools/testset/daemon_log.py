@@ -138,6 +138,26 @@ def _run_boot(directory: Path, name: str, newest: bool) -> Optional[str]:
     return found.group(1).decode("ascii", errors="replace")
 
 
+def _refused(directory: Path, later: list[tuple[tuple[str, int], str]],
+             newest: Optional[str]) -> set[tuple[str, int]]:
+    """The segments among `later` the engine refused and could not remove (log_sink.cpp: its header could not be
+    written, and the unlink failed too; the next rotation takes the next number). Such a file holds at most part of
+    a header and no line of the log, and nothing names it as a successor: it is passed over, never read and never
+    a gap. The newest segment is never one (its header may still be being written)."""
+    out = set()
+    for k, name in later:
+        if name == newest:
+            continue
+        try:
+            with open(directory / name, "rb") as f:
+                header = f.readline(HEADER_MAX)
+        except FileNotFoundError:
+            continue   # (removed: the gap rules judge it)
+        if not header.endswith(b"\n"):
+            out.add(k)
+    return out
+
+
 def _this_boots_runs(directory: Path, listed: list[tuple[tuple[str, int], str]],
                      everything: list[tuple[tuple[str, int], str]], foreign: set[str]) -> list[tuple[tuple[str, int], str]]:
     """The listed segments of the runs this boot wrote; the runs of another boot are added to `foreign`. The newest
@@ -184,12 +204,17 @@ def mark_from_token(token: str, path: Path | str | None = None) -> Mark:
     return Mark(resolve(path).parent, parts[0], int(parts[1]), parts[2])
 
 
-def _check_runs(later: list[tuple[tuple[str, int], str]], after: Optional[tuple[str, int]]) -> None:
-    """Within a run SEQ has no gaps and a run starts at 0001: a gap is a removed segment."""
+def _check_runs(later: list[tuple[tuple[str, int], str]], after: Optional[tuple[str, int]],
+                refused: frozenset[tuple[str, int]] = frozenset()) -> None:
+    """Within a run SEQ has no gaps and a run starts at 0001: a gap is a removed segment (a refused one passed over,
+    _refused, is not)."""
     expected = after
     for (run, seq), name in later:
         continuing = expected is not None and run == expected[0]
-        if seq != (expected[1] + 1 if continuing else 1):
+        want = expected[1] + 1 if continuing else 1
+        while (run, want) in refused:
+            want += 1
+        if seq != want:
             since = f"{expected[0]}-{expected[1]:04d}" if expected else "the mark"
             raise WindowLost(f"segment(s) between {since} and {name} were removed before they were read")
         expected = (run, seq)
@@ -236,11 +261,15 @@ def advance(m: Mark) -> tuple[str, Mark]:
     listed = _segments(m.directory)
     start = _key(m.segment)
     foreign: set[str] = set()   # runs another boot wrote: never this window's, and never proof of a writer gone
+    newest_name = listed[-1][1] if listed else None
+    refused = frozenset(_refused(m.directory, [(k, name) for k, name in listed if start is None or k > start],
+                                 newest_name))
+    listed = [(k, name) for k, name in listed if k not in refused]
     if start is None:
         later = [(k, name) for k, name in listed if k[0] >= m.stamp] if m.segment == DEFAULT_PATH.name else []
         if m.stamp == EVERY_RUN:
             later = _this_boots_runs(m.directory, later, listed, foreign)
-        _check_runs(later, None)
+        _check_runs(later, None, refused)
     else:
         later = [(k, name) for k, name in listed if k > start]
         # (the marked run's own segments are this boot's by the mark; a run after it is judged by its header, so
@@ -254,7 +283,7 @@ def advance(m: Mark) -> tuple[str, Mark]:
         if later and not any(name == m.segment for _, name in listed) and later[0][0] != (start[0], start[1] + 1):
             raise WindowLost(f"the marked segment {m.segment} and what followed it in its run were removed before "
                              "they were read")
-        _check_runs(later, start)
+        _check_runs(later, start, refused)
     # A window goes on into the next segment only past a closed one (its successor's lines come after its own).
     listed = [(k, name) for k, name in listed if k[0] not in foreign]
     if _key(m.segment) is not None and not _closed(m.directory, m.segment, listed):

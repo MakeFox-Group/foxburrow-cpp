@@ -202,10 +202,14 @@ ModelSource text_embedder_source(const ModelEntry& unit) {
     return ModelSource(content_identity(unit, unit.path.parent_path() / "model.safetensors"));
 }
 
-ContentKey text_embedder_key(const ModelEntry& unit, const ModelSource& source) {
+ContentKey text_embedder_key_of(const ModelEntry& unit, bool int8) {
     // (the file's content names it; the tag says which of the two forms it is)
     return unit_key(unit, ModelSubkind::Qwen3TextEmbedder, c10::kBFloat16,
-                    text_embedder_int8(source) ? "qwen3_text_embedder_int8" : "qwen3_text_embedder");
+                    int8 ? "qwen3_text_embedder_int8" : "qwen3_text_embedder");
+}
+
+ContentKey text_embedder_key(const ModelEntry& unit, const ModelSource& source) {
+    return text_embedder_key_of(unit, text_embedder_int8(source));
 }
 
 std::shared_ptr<ModelBase> produce_text_embedder(const ModelEntry& unit, const ModelSource& source,
@@ -437,7 +441,9 @@ std::shared_ptr<ModelBase> prepare_text_embedder(const std::string& name) {
 
 bool text_embedder_is_warm(const std::string& name) {
     const auto unit = ready_unit_or_default(ModelKind::TextEmbedder, name);
-    return unit && prepared_is_warm(text_embedder_key(*unit, text_embedder_source(*unit)));
+    // (asked per scheduling pass: by both forms' keys, with no read of the file's header; one file has one form)
+    return unit && (prepared_is_warm(text_embedder_key_of(*unit, true)) ||
+                    prepared_is_warm(text_embedder_key_of(*unit, false)));
 }
 
 Qwen3Model text_embedder_on(torch::Device device, const std::string& name) {

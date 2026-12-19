@@ -574,6 +574,26 @@ bool CardResidency::pin(TenantId t, std::uintptr_t* slot_base, bool policy) {
     return true;
 }
 
+bool CardResidency::pin_policy_once(TenantId t) {
+    std::string tenant;
+    {
+        DeviceState& s = state(device_);
+        std::lock_guard<std::mutex> lk(s.mu);
+        auto it = s.rows.find(t);
+        if (it == s.rows.end() || !it->second.live || it->second.retiring) return false;
+        // ONE POLICY PIN PER ROW: configuration pins a (kind, label) from two places (the card's pin_policy over
+        // the rows already registered, the loader's re-check after registering one), and a second count would
+        // outlive the one unpin that releases it.
+        if (it->second.e.pinned_by_policy) return true;
+        it->second.e.pinned_by_policy = true;
+        tenant = it->second.e.tenant;
+        ++it->second.pins;
+        it->second.used = Clock::now();
+    }
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) (void)a->pin_tenant(tenant, /*policy=*/true);
+    return true;
+}
+
 // Retirement is a THREE-STATE answer and callers need all three: absent (the
 // row is gone -- reload), retiring (the hook is running -- wait, the answer is
 // about to change), live (pinnable). Collapsing the last two into pin()'s
@@ -622,6 +642,11 @@ void CardResidency::unpin(TenantId t, std::uintptr_t slot_base, bool policy) {
         // module-less slot that plan_fill refuses to reuse for the same
         // tenant (double footprint on reload) and is_resident calls warm.
         tenant = it->second.e.tenant;   // the one allocation, BEFORE the counters move
+        if (policy) {
+            // (the policy pin is one per row: pin_policy_once)
+            if (!it->second.e.pinned_by_policy) return;
+            it->second.e.pinned_by_policy = false;
+        }
         --it->second.pins;
         ++it->second.unpinning;
     }

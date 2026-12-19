@@ -244,6 +244,9 @@ public:
     // the row mid-stage, and a name-keyed release can then resolve to a
     // different slot of the same layout (the 4898 MiB orphan pin, glucose
     // 2026-08-31).
+    // Configuration's pin on a row: at most one per row (a second is a no-op returning true); false for an
+    // absent, dead or retiring row. unpin(t, 0, true) releases it.
+    [[nodiscard]] bool pin_policy_once(TenantId t);
     [[nodiscard]] bool pin(TenantId t, std::uintptr_t* slot_base = nullptr,
                            bool policy = false);
     // True only while a row for t EXISTS and its unload hook is in flight.

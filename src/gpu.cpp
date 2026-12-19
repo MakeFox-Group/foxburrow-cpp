@@ -3154,7 +3154,7 @@ void Gpu::pin_model(TenantId t, bool pinned, bool policy) {
         // and taking those as stage pins left policy_pins_ = 0 — so
         // max_admissible_bytes advertised their bytes as obtainable and
         // admission overcommitted the utility cards.
-        if (!r.pin(t, nullptr, policy)) {
+        if (!(policy ? r.pin_policy_once(t) : r.pin(t, nullptr, false))) {
             spdlog::warn("[gpu] dev={} pin_model: pin did not land on token={} "
                          "(stale or retiring); caller believes it is pinned",
                          device().index(), static_cast<unsigned long long>(t));

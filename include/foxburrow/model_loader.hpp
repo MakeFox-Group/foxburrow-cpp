@@ -97,7 +97,8 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
 
     // 4. A master built from the source file on first device use, exactly once across every card.
     if (recipe.host && !master()) {
-        const LoadContext build_ctx{g, device, spec_.dtype, tenant, copy_lane, nullptr};
+        const std::shared_ptr<const Weights> no_master;   // (a named null: LoadContext holds a reference)
+        const LoadContext build_ctx{g, device, spec_.dtype, tenant, copy_lane, no_master};
         const auto installed = install_master_once([&] { return recipe.host(build_ctx); });
         spdlog::info("loader: {} '{}' host master built from source: {:.0f} MiB (later loads read RAM)",
                      row_subkind, spec_.label, installed->bytes() / (1024.0 * 1024.0));
@@ -235,6 +236,9 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
             return !owner || owner->drop_copy_slot_idx(idx, copy_lane);
         };
         copy.set_token(g.register_model(std::move(row)));
+        // (configuration may have pinned this kind and label between the read above and the registration: the
+        // card's pin_policy saw no row then. A policy pin is one per row, so whichever lands it, it lands once.)
+        if (copy.token() && g.policy_pinned(spec_.subkind, spec_.label)) g.pin_model(copy.token(), true, /*policy=*/true);
     }
     return copy;
 }

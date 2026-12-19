@@ -815,7 +815,8 @@ public:
     }
 
 
-    // Slot granularity for THIS model. streamed() is the whole decision.
+    // Slot granularity for THIS model: one copy per lane when it needs a private copy (LoadSpec::private_copy),
+    // otherwise the one copy every lane shares.
     [[nodiscard]] ResidencySlot slot_of(const Gpu& g, int lane_slot) const noexcept {
         return ResidencySlot{model_card_index(g),
                              this->needs_private_copy() ? lane_slot : 0};

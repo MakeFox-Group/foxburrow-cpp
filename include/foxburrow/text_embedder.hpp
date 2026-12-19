@@ -22,7 +22,6 @@
 // the vision towers ("text_embedders"; job kind text_embed), so a burrow with
 // text embedders alone is never sent an image to encode.
 
-#include "foxburrow/content_key.hpp"
 #include "foxburrow/qwen3_encoder.hpp"
 #include "foxburrow/qwen3_geometry.hpp"
 
@@ -31,10 +30,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
-#include <shared_mutex>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace foxburrow {
@@ -49,12 +45,6 @@ struct StageResourcePlan;
 constexpr std::int64_t kTextEmbedMaxTokens = 3072;
 // <|endoftext|>, appended to every text (Qwen3-Embedding's pooling token).
 constexpr std::int64_t kTextEmbedEndToken = 151643;
-
-// One card's copy of a text embedder.
-struct LoadedTextEmbedder {
-    Qwen3Model model{nullptr};
-    std::size_t bytes = 0;
-};
 
 // Whether `dir` holds a text embedder (above: a Qwen3 in sentence-transformers'
 // layout).
@@ -93,32 +83,14 @@ std::vector<std::int64_t> text_embedder_tokens(const std::shared_ptr<ModelBase>&
 // is [B, T] int64 on the card, each row a text's tokens padded after its end
 // token; `last` [B] int64 on the card, each row's end token's position. Runs
 // under the stage's admitted plan.
-torch::Tensor text_embed(LoadedTextEmbedder& embedder, const torch::Tensor& ids, const torch::Tensor& last);
+torch::Tensor text_embed(Qwen3Model& embedder, const torch::Tensor& ids, const torch::Tensor& last);
 
-class TextEmbedderCache {
-public:
-
-    // Names of all discoverable text embedders.
-    std::vector<std::string> available_names() const;
-
-    // CPU preparation: resolves the files and produces the host master (and the
-    // tokenizer). An empty name takes the first embedder found.
-    std::shared_ptr<ModelBase> prepare(const std::string& name);
-    // True when prepare(name) will not read the disk.
-    bool is_warm(const std::string& name) const;
-
-    // The card's copy, from this stage's admitted plan.
-    std::shared_ptr<LoadedTextEmbedder> get(const std::string& name, torch::Device device);
-
-    void pin_model(const std::string& name, torch::Device device);
-    bool is_pinned(const std::string& name, torch::Device device) const;
-
-private:
-    mutable std::shared_mutex meta_mu_;
-    std::unordered_set<std::string> pinned_;
-    std::unordered_map<std::string, ContentKey> prepared_keys_;   // name -> last pooled key
-};
-
-TextEmbedderCache& global_text_embedder_cache();
+// THE TEXT-EMBEDDER KIND (plan 9.1; model_loader.hpp is the loader). An empty name is the kind's default.
+// CPU preparation: the Ready unit's host master, tokenizer and identity, pooled by content.
+std::shared_ptr<ModelBase> prepare_text_embedder(const std::string& name);
+// Whether prepare_text_embedder(name) would read no disk.
+bool text_embedder_is_warm(const std::string& name);
+// This stage's prepared embedder on `device` (loaded when absent). Inside a GPU stage whose preparation owned it.
+Qwen3Model text_embedder_on(torch::Device device, const std::string& name);
 
 }  // namespace foxburrow

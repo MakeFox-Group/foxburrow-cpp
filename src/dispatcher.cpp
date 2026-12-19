@@ -356,7 +356,7 @@ void Dispatcher::warm_pinned_models() {
                     if (upscalers_avail.count(m)) (void)prepare_upscaler(m);
                     else if (bgrs_avail.count(m)) (void)prepare_bgremover(m);
                     else if (embedders_avail.count(m)) (void)prepare_embedder(m);
-                    else (void)global_text_embedder_cache().prepare(m);
+                    else (void)prepare_text_embedder(m);
                     spdlog::info("dispatcher: prepared {} auxiliary source '{}'", mode, m);
                 } catch (const std::exception& error) {
                     spdlog::warn("dispatcher: auxiliary source '{}' preparation failed: {}; stage preparation will retry",

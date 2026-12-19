@@ -705,7 +705,7 @@ StageResourcePlan text_embed_plan(const std::shared_ptr<ModelBase>& prepared, co
 std::vector<torch::Tensor> text_embed_rows(Lane& lane, const std::shared_ptr<ModelBase>& prepared,
                                            const std::vector<torch::Tensor>& rows, std::int64_t budget) {
     const auto device = lane.card().device();
-    const auto embedder = global_text_embedder_cache().get(prepared->key().ref.label, device);
+    auto embedder = text_embedder_on(device, prepared->key().ref.label);
     std::vector<std::int64_t> tokens;
     tokens.reserve(rows.size());
     for (const auto& row : rows) tokens.push_back(row.size(0));
@@ -723,7 +723,7 @@ std::vector<torch::Tensor> text_embed_rows(Lane& lane, const std::shared_ptr<Mod
         }
         const auto started = std::chrono::steady_clock::now();
         const auto out = transfer_prepared_tensor(
-            text_embed(*embedder, transfer_prepared_tensor(ids, device), transfer_prepared_tensor(last, device)),
+            text_embed(embedder, transfer_prepared_tensor(ids, device), transfer_prepared_tensor(last, device)),
             torch::Device(torch::kCPU)).contiguous();
         spdlog::info("[text-embed] {} cuda={} forward of {}x{} tokens in {:.1f} ms", prepared->key().ref.label,
                      lane.card().cuda_index(), batch, ids.size(1),
@@ -941,7 +941,7 @@ public:
         declare_output({0, 1});
     }
     StageRole role() const override { return StageRole::Prep; }
-    bool prep_is_warm() const override { return global_text_embedder_cache().is_warm(model_ref().label); }
+    bool prep_is_warm() const override { return text_embedder_is_warm(model_ref().label); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();
@@ -950,7 +950,7 @@ public:
         std::vector<TextEmbedText> texts;
         auto storage = std::make_shared<PreparedHostStorage>();
         try {
-            storage->owners.push_back(global_text_embedder_cache().prepare(model_ref().label));
+            storage->owners.push_back(prepare_text_embedder(model_ref().label));
             const auto* data = reinterpret_cast<const char*>(texts_.data());
             std::size_t offset = 0;
             texts.reserve(sizes_.size());

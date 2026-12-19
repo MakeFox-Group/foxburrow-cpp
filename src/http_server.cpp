@@ -749,7 +749,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
     // one now, and it waits for one). A card counts when placement would put
     // a text embed there: the embed op allowed and some text embedder within
     // its model allow list.
-    if (const auto text_embedders = foxburrow::global_text_embedder_cache().available_names();
+    if (const auto text_embedders = foxburrow::ready_unit_names(foxburrow::ModelKind::TextEmbedder);
         !text_embedders.empty()) {
         std::set<int> text_cards;
         if (foxburrow::Gpus::initialised()) {

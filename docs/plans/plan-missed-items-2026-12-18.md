@@ -8448,6 +8448,46 @@ This design includes searching every bit of code for duplication and correcting 
 - At the end, the canonical testset runs once (the milestone run). Its window spans at least one rotation at the
   default budget only if the run writes more than 256 MiB. That is not required; T2 proved the crossing.
 
+#### Test results and findings (2026-12-19)
+- [ ] **T6 FIRST ATTEMPT FOUND THREE DEFECTS AND CAUSED AN INCIDENT (12:19-12:22).** The scratchpad INI copy
+  had `log_dir`/`log_keep_gib = notanumber` inserted above the first `[section]`. Nothing reads keys there, so they
+  were dropped without a word, and the copy was otherwise the live INI. Five hand runs each started a full daemon
+  beside the live one: logs went to `<cwd>/logs`, contexts were made on both cards, and the 12:20:06 run found
+  22.7 GB free on cuda:0 and carved it all. The live daemon's `ltx_vae_decode` (testset job 29) then OOM'd at
+  12:20:03 and was retried in place; the hand run stopped only when the HTTP bind failed. The other runs died in
+  `Lane::Lane` with an `AcceleratorError` (context OOM) → terminate handler → `_exit(134)`. That was the "exit
+  134, no output" seen: it went to `<cwd>/logs`, not to the T6 directory. Defects:
+  1. **Nothing stopped a second process on a card.** The "tools never carve beside the daemon" rule was discipline
+     only. FIXED a1efeae0 with `hold_card`: an exclusive flock on `/dev/shm/foxburrow-card-<uuid>.lock`, taken by
+     `main` for every card (and the LLM card) before any context, and by `carve_all` for each card it carves, so
+     every carving tool takes it too. A second process exits 2 before touching the card, naming the holder's pid
+     and command (from `/proc/locks`).
+  2. **Nothing stopped a second daemon in one log directory.** The only guard was the same-second segment-name
+     clash. A second daemon would retarget `foxburrowd.log` and reap by its own settings. FIXED a1efeae0 with
+     `log::open`, which takes `<log_dir>/foxburrowd.lock` exclusively before touching the directory.
+  3. **Unread INI keys were silent** (misspelt, removed, in the wrong section, before any section): "never fall
+     back silently". FIXED a1efeae0: `Section::values` records each key looked up, and every key never read is
+     warned by file and line after the load. Warned, not refused, because a prod INI still carrying a removed key
+     must keep starting (refusing would break the next restart of a burrow whose config the owner has not ordered
+     changed).
+  - Shared mechanism: `FileLock` in `file_publish` replaces `plan_store`'s `GcLock` and raw build-lock fd (the only
+    other flock code). It opens read-only, creates only when absent and with `O_EXCL`, uses `O_CLOEXEC`, and offers
+    lock-then-verify (`current()`). While converting it, a pre-existing race was fixed: `configure` made its
+    directory and locked it, but another build's sweep can remove that directory under its own exclusive lock. The
+    process then held a lock on an unlinked file, so `configure` now verifies its lock and redoes the directory.
+  - Research: flock(2) says a lock belongs to the open file description, is released when the last descriptor is
+    closed (so on any process death), survives `execve` (hence `O_CLOEXEC`), and needs no write access
+    (https://man7.org/linux/man-pages/man2/flock.2.html). `fs.protected_regular = 1` (set on glucose and sucrose)
+    refuses an `O_CREAT` open of another user's regular file in a world-writable sticky directory, which is why
+    the helper opens without `O_CREAT` first (Kees Cook's patch, https://lore.kernel.org/lkml/20180416175918.GA13494@beast/;
+    `Documentation/admin-guide/sysctl/fs.rst`). `/run/lock` is root:root 0755 on both hosts, so `/dev/shm`
+    (tmpfs, cleared at boot) holds the card locks. A pid file was rejected because it goes stale on SIGKILL.
+  - Rerun owed after the build: a non-log key error (for example `[server] port = x`) in a scratchpad INI whose
+    `log_dir` is under `[server]`. Expected: exit 2, the error in a new segment there. A second hand run with the
+    live INI must exit 2 at the log lock, and with its own `log_dir` at the card lock, without touching a card
+    (`nvidia-smi` shows no new process). A `log_keep_gib` error can only reach stdout, because the log is not open
+    yet; that is by design.
+
 #### Risks
 - **Legacy rename on a prod host fails** (different ownership or sticky directory): the daemon refuses to start, with
   the reason in the journal. Prevented by owner decision 1's operator step, done before the new binary starts.

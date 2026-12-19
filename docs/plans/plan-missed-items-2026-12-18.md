@@ -1506,6 +1506,12 @@ Bot:
   once (`ninja -k 0` over the list CMake gives), repair each against today's types or remove the ones whose
   subject is gone, and add a target `checks` that builds them all, built with every engine build so the next
   rot is a build error.
+  WRITTEN 12-19 (engine, this commit; built with the next glucose build): `job_lifetime_test.cpp` repaired
+  (`JobResult`'s `meta` field; two real `Lane`s on card 0, as `model_ownership_check` takes a card); a `checks`
+  target collected from the directory's own EXCLUDE_FROM_ALL executables (a new tool joins without a list), part
+  of the ordinary build where `FB_BUILD_CHECKS=ON` (glucose's build directory; OFF by default so no fleet build
+  can fail on a bench it never runs). TO DO at the next build: configure glucose's build with
+  `-DFB_BUILD_CHECKS=ON`, build with `-k 0`, repair or remove every target that fails.
 
 ### Tier 8: the unverified section, SETTLED 12-18 (each checked; what is left is an action here or above)
 Closed, nothing to do:

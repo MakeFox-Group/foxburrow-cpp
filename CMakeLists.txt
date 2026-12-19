@@ -1342,3 +1342,27 @@ target_link_libraries(gemma4_engine_bench PRIVATE foxburrow_core Threads::Thread
 # shapes on random weights, graph-replayed, against a plain read's rate.
 add_executable(gemma4_gemv_bench EXCLUDE_FROM_ALL tools/gemma4_gemv_bench.cpp)
 target_link_libraries(gemma4_gemv_bench PRIVATE foxburrow_core Threads::Threads)
+
+# checks — every check tool and bench above (each EXCLUDE_FROM_ALL, so an ordinary build never compiles them and
+# they rotted unseen: video_encoder_check did not link for 11 days, job_lifetime_check did not compile; plan 7.8).
+# Collected from the directory's own targets, so a new tool is in it without being listed. `ninja checks` builds
+# them all; with FB_BUILD_CHECKS (glucose's build directory) every ordinary build does, so the next rot is a build
+# error there. Off by default: the fleet's builds make only the daemon.
+option(FB_BUILD_CHECKS "Build every check tool and bench with the ordinary build" OFF)
+get_property(_fb_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+set(_fb_checks)
+foreach(_t IN LISTS _fb_targets)
+    get_target_property(_fb_excluded ${_t} EXCLUDE_FROM_ALL)
+    get_target_property(_fb_type ${_t} TYPE)
+    if(_fb_excluded AND _fb_type STREQUAL "EXECUTABLE")
+        list(APPEND _fb_checks ${_t})
+    endif()
+endforeach()
+if(FB_BUILD_CHECKS)
+    add_custom_target(checks ALL)
+else()
+    add_custom_target(checks)
+endif()
+if(_fb_checks)
+    add_dependencies(checks ${_fb_checks})
+endif()

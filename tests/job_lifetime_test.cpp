@@ -1,4 +1,8 @@
 #include "foxburrow/job.hpp"
+#include "foxburrow/event_bus.hpp"
+#include "foxburrow/gpu.hpp"
+#include "foxburrow/lane.hpp"
+#include <cuda_runtime.h>
 #include "foxburrow/stage.hpp"
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/work_queue.hpp"
@@ -39,19 +43,26 @@ int main(int argc, char** argv) {
         const auto hold = std::chrono::milliseconds(config.get<int>("lifetime.hold_ms"));
         const int rounds = config.get<int>("lifetime.rounds");
         check(hold.count() > 0 && rounds > 0, "test configuration must be positive");
+        // Two execution lanes for the migration case: a lane is a slot of a real card (lane.hpp), so the
+        // check takes card 0 as the ownership check does.
+        cudaDeviceProp props{};
+        check(cudaGetDeviceProperties(&props, 0) == cudaSuccess, "CUDA device 0 enumerable");
+        EventBus bus;
+        Gpu card(0, "job-lifetime-check-0", props.name, props, &bus);
+        Lane lane7(7, card, 0, 1), lane8(8, card, 0, 1);
         auto& queue = WorkQueue::instance();
         queue.set_accepting(true);
         auto old = std::make_shared<ProbeJob>("reused");
         queue.submit(old);
         auto old_stage = std::make_shared<ProbeStage>(old->id());
         check(queue.admit_stage_dag(*old, {old_stage}), "old DAG admitted");
-        old_stage->set_job_result(JobResult{{1}, "image/png", 0, {}});
+        old_stage->set_job_result(JobResult{{1}, "image/png", {}, 0, {}});
         check(queue.cancel(*old), "old attempt cancelled");
         auto replacement = std::make_shared<ProbeJob>(old->id());
         queue.submit(replacement);
         check(!queue.cancel(*old), "old cancellation cannot mutate replacement");
         queue.on_stage_complete(old_stage->id());
-        queue.on_job_complete(*old, JobResult{{2}, "image/png", 0, {}});
+        queue.on_job_complete(*old, JobResult{{2}, "image/png", {}, 0, {}});
         queue.on_job_failed(*old, "late old error");
         check(queue.get_job_for_stage(old_stage->id()) == nullptr, "old stage cannot resolve replacement");
         check(replacement->state() == JobState::Queued && replacement->result().bytes.empty(),
@@ -65,7 +76,7 @@ int main(int argc, char** argv) {
         queue.on_stage_complete(first->id());
         check(final->state() == StageState::Ready, "producer completion releases consumer");
         final->set_state(StageState::Running);
-        final->set_job_result(JobResult{{5}, "image/png", 0, {}});
+        final->set_job_result(JobResult{{5}, "image/png", {}, 0, {}});
         check(final->state() == StageState::Running && replacement->result().bytes.empty(),
               "prepared payload does not publish premature success");
         queue.on_stage_complete(final->id());
@@ -84,13 +95,13 @@ int main(int argc, char** argv) {
         auto source = std::make_shared<ProbeStage>(migrating->id());
         auto destination = std::make_shared<ProbeStage>(migrating->id(), true);
         check(queue.admit_stage_dag(*migrating, {source, destination}), "migration DAG admitted");
-        check(queue.assign_stage(*source, 7, 1), "source inbox assigned");
+        check(queue.assign_stage(*source, lane7, 1), "source inbox assigned");
         const auto old_placement = queue.jobs_on_execution_lane(7);
         check(old_placement.size() == 1 && old_placement.front() == migrating,
               "offline snapshot includes assigned work before start event");
         source->set_state(StageState::Running);
         queue.on_stage_complete(source->id());
-        check(queue.assign_stage(*destination, 8, 2), "destination inbox assigned");
+        check(queue.assign_stage(*destination, lane8, 2), "destination inbox assigned");
         check(queue.jobs_on_execution_lane(7).empty(), "completed stage no longer owns old lane");
         check(!queue.cancel(*old_placement.front(), 7), "old lane cannot cancel migrated work");
         check(queue.cancel(*migrating, 8), "current lane cancels its actual attempt");
@@ -100,7 +111,7 @@ int main(int argc, char** argv) {
         auto cancelled_stage = std::make_shared<ProbeStage>(cancelled->id());
         check(queue.admit_stage_dag(*cancelled, {cancelled_stage}), "cancellation DAG admitted");
         cancelled_stage->set_state(StageState::Running);
-        cancelled_stage->set_job_result(JobResult{{7}, "image/png", 0, {}});
+        cancelled_stage->set_job_result(JobResult{{7}, "image/png", {}, 0, {}});
         check(queue.cancel(*cancelled), "active attempt cancelled");
         queue.on_stage_complete(cancelled_stage->id());
         check(cancelled->state() == JobState::Cancelled && cancelled->result().bytes.empty(),
@@ -111,7 +122,7 @@ int main(int argc, char** argv) {
         auto failed_stage = std::make_shared<ProbeStage>(failed->id());
         check(queue.admit_stage_dag(*failed, {failed_stage}), "failure DAG admitted");
         failed_stage->set_state(StageState::Running);
-        failed_stage->set_job_result(JobResult{{8}, "image/png", 0, {}});
+        failed_stage->set_job_result(JobResult{{8}, "image/png", {}, 0, {}});
         queue.on_stage_failed(failed_stage->id(), "producer completion failed");
         queue.on_stage_complete(failed_stage->id());
         check(failed->state() == JobState::Failed && failed->result().bytes.empty(),

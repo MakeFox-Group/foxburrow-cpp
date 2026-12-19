@@ -1628,7 +1628,15 @@ void ModelRegistry::watch_loop() {
                 const bool judged_defect = kit->second->status == HashStatus::Failed && kit->second->defect_version &&
                                            cur_version && same_file(*cur_version, *kit->second->defect_version, written);
                 const bool failed = kit->second->status == HashStatus::Failed;
-                if ((!failed || judged_defect) && !changed) return;
+                if ((!failed || judged_defect) && !changed) {
+                    // (the same file: its recorded version follows its change time, so a later write-strict
+                    // look, the removal hand-off after a move out and back say, does not take a link,
+                    // rename or chmod for a rewrite)
+                    if (cur_version && kit->second->file_version && !(*cur_version == *kit->second->file_version))
+                        kit->second->file_version = cur_version;
+                    if (judged_defect && cur_version) kit->second->defect_version = cur_version;
+                    return;
+                }
                 if (changed && kit->second->status != HashStatus::Failed)
                     spdlog::info("registry: '{}' was REPLACED on disk ({} -> {} bytes) "
                                  "— re-hashing rather than serving the old identity",
@@ -1649,8 +1657,8 @@ void ModelRegistry::watch_loop() {
                 withdraw_name_locked(false, name_key(*kit->second), kit->second, promoted);
                 by_path_.erase(kit);
                 if (failed)
-                    spdlog::info("registry: '{}' changed after a failed hash — "
-                                 "will retry once it settles", full.stem().string());
+                    spdlog::info("registry: '{}' failed to read before — "
+                                 "read again once it settles", full.stem().string());
             }
         }
         if (departed_name) {
@@ -3794,12 +3802,16 @@ bool ModelRegistry::known_file(const std::filesystem::path& path) const {
 }
 
 bool ModelRegistry::refused_as_lora(const std::filesystem::path& path) const {
+    // (a verdict of the file on disk only: an entry of a file the path had before says nothing of it)
+    const auto now = FileVersion::read(path);
+    if (!now) return false;
     std::shared_lock lock(mu_);
     const auto it = by_path_.find(path.string());
     if (it == by_path_.end()) return false;
     const auto& e = *it->second;
-    return (e.status == HashStatus::Ready && e.kind != ModelKind::LoRA) ||
-           (e.status == HashStatus::Failed && e.defect_version.has_value());
+    const auto of_it = [&](const std::optional<FileVersion>& v) { return v && same_written_bytes(*now, *v); };
+    return (e.status == HashStatus::Ready && e.kind != ModelKind::LoRA && of_it(e.file_version)) ||
+           (e.status == HashStatus::Failed && of_it(e.defect_version));
 }
 
 bool ModelRegistry::read_failed_file(const std::filesystem::path& path) const {
@@ -4038,6 +4050,14 @@ Adoption ModelRegistry::adopt_written(const std::filesystem::path& file, const S
         return Adoption::Refused;
     };
     auto e = entry();
+    // (an entry of another file, the one the path had before, while the file on disk is these bytes: the
+    // watcher has not seen the change yet; the stale entry is dropped and these bytes registered now)
+    if (e && !ours(e->file_version) && !ours(e->defect_version)) {
+        if (const auto now = FileVersion::read(file); now && same_written_bytes(*now, hashes.file_version)) {
+            forget_path(spelled, e);
+            e = entry();
+        }
+    }
     if (!e) {
         scan_file(*dir, false, ModelKind::LoRA, /*only_new=*/false, file, file.stem().string(), {}, &hashes);
         e = entry();

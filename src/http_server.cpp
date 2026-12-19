@@ -5445,10 +5445,15 @@ bool handle_private_lora_upload(tcp::socket& socket,
         if (!entry) return std::nullopt;   // (not Ready: being read)
         return entry->kind == foxburrow::ModelKind::LoRA && entry->sha256 == sha256;
     };
+    // THE ONE TEST of a file at the place that will never be this LoRA (the early answer and a duplicate
+    // upload's answer both): held as never a LoRA, or Ready as anything but this LoRA.
+    const auto never_this_lora = [&]() {
+        return foxburrow::refused_as_lora(dest) || ready_lora() == std::optional<bool>(false);
+    };
     std::error_code fec;
     if (std::filesystem::exists(dest, fec)) {
         const auto ready = ready_lora();
-        if (ready && !*ready) {
+        if (never_this_lora()) {
             // (a file of another kind at the place, one a refusal could not remove: not this LoRA)
             send(http::status::unprocessable_entity, false,
                  err_json("a file that is no LoRA is kept under this hash here", "bad_file"));
@@ -5542,8 +5547,7 @@ bool handle_private_lora_upload(tcp::socket& socket,
     // (a file another upload linked that is Ready as another kind, or that its adoption refused and removed
     // already, will never be this LoRA: the same bytes, by the name; refused as the early answer refuses it)
     // (gone: only when the stat says not found, never on another error of it)
-    if (!linked && (foxburrow::refused_as_lora(dest) || ready_lora() == std::optional<bool>(false) ||
-                    (!std::filesystem::exists(dest, fec) && !fec))) {
+    if (!linked && (never_this_lora() || (!std::filesystem::exists(dest, fec) && !fec))) {
         spdlog::warn("http[{}] {} upload {} refused: the same bytes, linked by another upload, are no LoRA",
                      conn_id, what, sha256);
         send(http::status::unprocessable_entity, keep_alive, err_json("the upload is not a LoRA", "bad_file"));

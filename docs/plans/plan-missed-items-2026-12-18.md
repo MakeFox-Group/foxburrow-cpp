@@ -8656,7 +8656,7 @@ Each item of 8.5, re-read in today's code (bot master 9ea8cd4e + f033280b, engin
   exists in the bot (`grep lora_down\|hada_w1 src/makefoxsrv`). The availability rule (R6) has one function.
 
 Steps (status):
-1. [x] (cc727415; audit 91 fixed in 43feaa17, audit 92 running) engine: lora_structure.hpp/.cpp; the classify answer's `structure_error`; revision 17 row (rereads
+1. [x] (cc727415; audit 91 fixed in 43feaa17; the fresh audit's findings fixed in 82188f20, 7159765e) engine: lora_structure.hpp/.cpp; the classify answer's `structure_error`; revision 17 row (rereads
    nothing); `parse_safetensors_header_text` replaces the handler-only `classify_safetensors_header_text`; CMake.
 2. [x] (bot, 2026-12-19) R1 deletions (and LoraFinding.Found: an older engine's finding is not taken at all);
    R2 validator trimmed to container integrity + hash, `StructureRevision = 17` for the classify call and the
@@ -8666,7 +8666,7 @@ Steps (status):
    against `ReadyArchitectures(burrow)` (`Compatible` and `FitsAny` share one rule, `FitsPicture`); a name with
    no catalogue row (a private LoRA's hash) cannot be judged and stays listed (never stripped); R7 stats.md
    documents both forms of GetWorkerStatus, loras.md the availability rule.
-3. [ ] audit; glucose build test: a real LoRA's header to /loras/classify answers no structure_error; the same
+3. [x] (DONE 12-19 13:50) audit; glucose build test: a real LoRA's header to /loras/classify answers no structure_error; the same
    header with one factor's shape changed answers the reason; no LoRA row is re-read at boot for revision 17.
    - [x] **Build test PASSED (13:00, build 7a84e873):**
      - the 6.1 LoRA's real header (`77be895c...`) answers `{"arch":"sdxl","kind":"lora","classifier_revision":17}`
@@ -8686,6 +8686,10 @@ Steps (status):
        scalar diff with a DoRA magnitude, the old code threw `IndexOutOfRangeException` where the port refuses.
        The check adds three cases of its own (80 in all): a cut long key, a UTF-8 cut, and a bare-suffix key.
        (The commit message of 82188f20 says 79: a miscount, caught by its audit.)
+     - Audit of 82188f20: 1 LOW (that count) and 3 NITs (a stale comment, "first reason" said loosely, a test
+       comment), all fixed in 7159765e.
+     - **RUN 13:48 (build of 82188f20):** `lora_structure_check: 80 cases, 0 failed`; `lora_classify` on a real
+       library LoRA prints its fifth column (`-`, no structure error).
      - LOW `docs/LORA_CLASSIFIER.md` did not list `structure_error`. FIXED: the answer now lists it, with what
        it means. The revision-17 rollback effect is documented (a build older than 17 rereads files read under
        17 once).

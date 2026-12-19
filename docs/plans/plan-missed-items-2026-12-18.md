@@ -12622,7 +12622,23 @@ through the one rule and the one key below.
   - FOUND by T8's first try: `<emb:NAME>` was refused "Unknown wildcard: <emb:zzt8probe>": FoxWildcards took
     every <...> other than a LoRA tag as a wildcard, so the explicit embedding tag (11-23) never worked, on prod
     too (prod carries FoxEmbeddings). Fixed bot 5f4103b4: FoxEmbeddings.IsExplicitTag, skipped by the expander
-    as LoRA tags are. Audit 50 running. T8 to run again on it.
+    as LoRA tags are.
+  - [x] AUDIT 50 (of 5f4103b4): 1 HIGH, 1 LOW, 2 NIT. HIGH the prompt filter blanked every <...> tag, and the
+    "Unknown wildcard" error had been all that kept an `<emb:WORDS>` naming no embedding (sent to the model as
+    the words) from bypassing it: fixed bot fab64e60, the filter judges the tag's name as words, its weight left
+    out; one spelling (FoxEmbeddings.ExplicitName, also NIT "allocates per call"). NIT the predicate is looser
+    than Find: each divergence reaches the burrow as words, now judged. LOW Prompt Assist does not carry
+    `<emb:...>` across its rewrite as it does LoRA tags: Prompt Assist is edited only on the owner's named
+    change: FOR THE OWNER. Audit 51 (of fab64e60) running.
+  - [x] T8 PASSED (2026-12-19 04:59, Arden, test bot at 5f4103b4): four plain jobs then `<emb:zzt8probe>`; the
+    probe embedding (a copy of lazypos with one metadata key changed: a hash no other namespace has, test
+    catalogue row id 999664) was moved out of glucose's ns/test at 04:59:53.6 (my left-over T6 watcher moved it
+    on the first new row, 1.8 s before the probe job was sent: the bot still placed it, because glucose's
+    registry learns a side root's removal by the sweep 1.5 s after the event (by design: a side unit is several
+    files) and said "is gone" at 55.118, after the bot's view). Glucose refused the claim (55.46 `[claim]
+    REFUSED code=model_not_ready — embedding 'sha256=4fdf...' is not available on this burrow`); the bot:
+    "what it chose is ready on no online burrow — ending it now: ❌ These models are currently unavailable:
+    zzt8probe" (CANCELLED, no retry). No "sent as words" line (0 in the bot's log).
   - Seen in T11: the bot's delete of the continued job's old private result (ee08aef4..., made 12-18 before
     the test bot had a namespace) answered 404: it lies in the DEFAULT namespace's loras/private/, which a
     `test` request must never delete (correct). A pre-namespace leftover: on the owner's leaked-files list (Q5).

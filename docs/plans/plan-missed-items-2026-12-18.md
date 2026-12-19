@@ -1448,6 +1448,33 @@ Bot:
   moss-prompt-assist-research (research, not a plan).
 - 7.6 `docs` in both repositories: skim every file, propose to the owner what goes and what stays, then
   remove what is no longer directly relevant.
+  SKIMMED 12-19 (every file's head, its last change, and how many other files name it). PROPOSAL for the owner
+  (nothing removed until answered; git history keeps every removed file):
+  ENGINE, KEEP (current reference or owner rulings): OPERATIONS.md, REQUIREMENTS.md, LORA_CLASSIFIER.md,
+  GPU_RECOVERY.md, STAGE_OUTPUT_FINGERPRINTS.md (a live INI switch), VIDEO_CAPACITY.md and WORK_ACCOUNTING.md
+  (owner rulings 10-16), VIDEO_INPUT_DESIGN.md (12-08), SDXL_CUDA_GRAPHS_DESIGN.md (kept by its own verdict for a
+  future card), SCHEDULER_WARMTH_RESEARCH_20261028.md (parked scheduler redesign's evidence), LLM_DESIGN.md,
+  redesign/BURROW_ENGINE_PLAN.md, plans/* (the live plans).
+  ENGINE, REMOVE (session logs and checkpoints of finished or superseded work, Aug-Sep): EXECUTION_LIFETIME_PROGRESS,
+  HOST_MEMORY_PROGRESS, STAGE_PLAN_PROGRESS, OPERATOR_MEMORY_PROGRESS (each "source checkpoint, unbuilt");
+  HOST_PREPARATION_COMPOSITION, IMAGE_HOST_PREPARATION, SDXL_HOST_ADMISSION (Sept designs the host-recipe work
+  replaced); CONTEXT_RETENTION_FIXES_20260919, STARTUP_WARNING_FIXES_20260918, VIDEO_FAILURE_FIXES_20260918 (dated
+  incident notes); performance/* (23 Sept measurement files, 6,000 lines, numbers from builds long gone);
+  research/2026-09-18-runtime-research.md; model_cache_redesign.md (Jul) and model_cache_rewrite_plan.md (Nov;
+  superseded by the unified loader, plan 9.1); redesign/ABANDON_DEVICE_QUIESCE, P6_DEMOLITION_ORDER,
+  SETTLE_TRUTH_REBUILD, TRACER_TO_LEDGER (August arena-era inventories); html/* (a Sept 7 rendering of docs that
+  have moved on); SOAK_RUNBOOK.md (runs 167-208 practice, `run<N>.log` launching, pre-segment log). The few
+  references to these (a doc naming another) are removed with them.
+  ENGINE, DECIDE: cuda_allocator_design.md (4,654 lines, Aug; code comments cite its D-numbers) and
+  VRAM_REDESIGN.md (2,552, Sept): keep as the record those comments cite, or remove and drop the citations;
+  LLM_PROGRESS.md (2,383, Oct): a work log, its decisions in LLM_DESIGN.
+  BOT, KEEP: docs/web/api/* (the API reference, current), moderation/* (runbook and measurement), operations/
+  image-archive.md, lora-upload-requirements.md, lora-upload-verification.md, paypal-crypto-test.md,
+  design/LLM_MEMORY_V2.md, design/*.prompt.txt (the personas' prompts).
+  BOT, REMOVE: operations/image-archive-audit.html, lora-upload-hand-audit.md, lora-upload-progress.md,
+  paypal-crypto-reuse-audit.md, paypal-crypto-security-audit.md (one-off audits and a progress log, Sept);
+  design/PROMPT_ASSIST_QUEUE_AND_CONTENT_FILTER.md (1,042 lines: the build is done and its open decisions are
+  plan 7.8's list).
 
 - 7.7 READ 12-18: (b) CLOSED, already so: a ring that cannot be made is classed as capacity and re-routed
   (`events.hpp` classify_error names both `block_prefetcher.cpp` messages; a ring entry the arena will not

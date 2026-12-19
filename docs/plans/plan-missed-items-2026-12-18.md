@@ -1214,6 +1214,11 @@ Work is engine-first within a tier so one build and one test round cover as much
   cancellable_job_id, both WS and REST), since a floor for an id never seen is raised and the floors are
   bounded; DELETE /jobs/<id>/<anything but result> is a 404; the fence's header comment names `retired`; the
   wrong-type bad_frame names the job too.
+  Audit 62 (12-19, of 3067b2df; no HIGH). Fixed: claims are held to the same job id shape (a claim could
+  carry an id its cancel then refused: claimable_job_id now gates the claim too, bad_frame), one reader of a
+  client's job id for claim and cancel (wire_job_id: a string or an integer, so a cancel naming the job by
+  number is read as the claim's is), a bad id on REST is its own `bad_job_id`, and the REST path's id is
+  percent-decoded.
   Bot steps 8-11 next.
 - 5.6 NuGet packages updated where safe.
 

@@ -336,10 +336,19 @@ std::optional<foxburrow::Epoch> parse_wire_epoch(const nlohmann::json& value) {
     return epoch;
 }
 
-// Whether a cancel naming an attempt may name this job id: what a client's job id is (the bot's are numbers;
-// a tool's, short words), and not just any string. A cancel of an id never seen raises a floor, and the floors
-// are bounded: one sent for arbitrary strings would push real ones out.
-bool cancellable_job_id(std::string_view id) {
+// A CLIENT'S JOB ID, as a claim or a cancel names it: a string, or an integer written as one ("" when it is
+// neither). Whether it is one a claim may carry: letters, digits and -_.: up to 64 (the bot's are numbers; a
+// tool's, short words). Claims and the cancels naming their attempts are held to the same shape, so every
+// claimed job can be cancelled by attempt, and the bounded fence is not filled with arbitrary strings.
+std::string wire_job_id(const nlohmann::json& frame) {
+    const auto it = frame.find("job_id");
+    if (it == frame.end()) return {};
+    if (it->is_string()) return it->get<std::string>();
+    if (it->is_number_unsigned()) return std::to_string(it->get<std::uint64_t>());
+    if (it->is_number_integer()) return std::to_string(it->get<std::int64_t>());
+    return {};
+}
+bool claimable_job_id(std::string_view id) {
     if (id.empty() || id.size() > 64) return false;
     return std::all_of(id.begin(), id.end(), [](unsigned char c) {
         return std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == ':';
@@ -6002,7 +6011,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         if (rejected) a["rejected"] = rejected;
         session->push_json(a);
     } else if (type == "cancel") {
-        const std::string jid = jstr(j, "job_id");
+        const std::string jid = wire_job_id(j);
         std::optional<CancelOutcome> outcome;
         std::string refusal;
         const auto epoch_it = j.find("attempt_epoch");
@@ -6010,7 +6019,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         const auto scope = jstr(j, "scope");
         if (jid.empty()) {
             refusal = "missing job_id";
-        } else if (epoch && !cancellable_job_id(jid)) {
+        } else if (epoch && !claimable_job_id(jid)) {
             refusal = "job_id is not one a claim could carry (letters, digits and -_.: up to 64)";
         } else if (jbad_str(j, "scope") || (scope == "current" && epoch_it != j.end())
                    || (!scope.empty() && scope != "current")) {
@@ -6380,8 +6389,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                 e["type"]    = "claim_error";
                 e["req_id"]  = req_id;
                 e["code"]    = "bad_frame";
-                if (const auto jid = j.find("job_id"); jid != j.end() && (jid->is_string() || jid->is_number_integer()))
-                    e["job_id"] = jid->is_string() ? jid->get<std::string>() : jid->dump();
+                if (const auto jid = wire_job_id(j); !jid.empty()) e["job_id"] = jid;
                 e["message"] = "claim: a field has the wrong JSON type "
                                "(req_id/kind string, payload_bytes/reply_within_ms/gen/seq "
                                "number, params object)";
@@ -6394,24 +6402,17 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         nlohmann::json params = nlohmann::json::object();
         if (auto it = j.find("params"); it != j.end() && it->is_object()) params = *it;
         // job_id is the bot's stable id (string or number).
-        std::string job_id;
-        if (auto it = j.find("job_id"); it != j.end()) {
-            if (it->is_string()) job_id = it->get<std::string>();
-            else if (it->is_number_unsigned())
-                job_id = std::to_string(it->get<std::uint64_t>());
-            else if (it->is_number_integer())
-                job_id = std::to_string(it->get<std::int64_t>());
-        }
+        const std::string job_id = wire_job_id(j);
         const auto epoch_it = j.find("attempt_epoch");
         const auto parsed_epoch = epoch_it == j.end() ? std::nullopt : parse_wire_epoch(*epoch_it);
-        if (job_id.empty() || !parsed_epoch) {
+        if (!claimable_job_id(job_id) || !parsed_epoch) {
             nlohmann::json e;
             e["type"] = "claim_error";
             e["req_id"] = req_id;
             e["code"] = "bad_frame";
             if (!job_id.empty()) e["job_id"] = job_id;
-            e["message"] = "claim requires a stable job_id and a valid real attempt_epoch (integers, at or above "
-                           "the genesis epoch)";
+            e["message"] = "claim requires a stable job_id (letters, digits and -_.: up to 64) and a valid real "
+                           "attempt_epoch (integers, at or above the genesis epoch)";
             session->push_json(e);
             return;
         }
@@ -7842,10 +7843,10 @@ void handle_one_request(
                 std::string id;
                 bool want_result = false;
                 if (auto slash = rest.find('/'); slash != std::string::npos) {
-                    id = rest.substr(0, slash);
+                    id = url_decode(rest.substr(0, slash));
                     want_result = (rest.substr(slash + 1) == "result");
                 } else {
-                    id = rest;
+                    id = url_decode(rest);
                 }
 
                 // /jobs/<kind> with the wrong method (e.g. GET in a browser).
@@ -7896,11 +7897,18 @@ void handle_one_request(
                         foxburrow::Epoch parsed;
                         if (!parse_epoch_part("epoch_gen", parsed.gen)
                             || !parse_epoch_part("epoch_seq", parsed.seq)
-                            || parsed < foxburrow::GENESIS_EPOCH || !cancellable_job_id(id)) {
+                            || parsed < foxburrow::GENESIS_EPOCH) {
+                            auto r = make_error_response(req.version(), req.keep_alive(),
+                                http::status::bad_request, "cancel requires valid epoch_gen and epoch_seq", "bad_epoch");
+                            write_http(socket, r, ec);
+                            if (ec || !req.keep_alive()) break;
+                            continue;
+                        }
+                        if (!claimable_job_id(id)) {
                             auto r = make_error_response(req.version(), req.keep_alive(),
                                 http::status::bad_request,
-                                "cancel requires valid epoch_gen and epoch_seq, and a job id a claim could carry",
-                                "bad_epoch");
+                                "a cancel naming an attempt names a job id a claim could carry (letters, digits and "
+                                "-_.: up to 64)", "bad_job_id");
                             write_http(socket, r, ec);
                             if (ec || !req.keep_alive()) break;
                             continue;

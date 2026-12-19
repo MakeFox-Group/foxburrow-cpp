@@ -8412,6 +8412,66 @@ This design includes searching every bit of code for duplication and correcting 
 
 ## DESIGN 9.1: the unified loader (one Model<> materialise, LoadSpec and LoadRecipe, the six caches removed)
 
+### Design 8.5: the model-types audit's LOW and NIT items, each re-read (2026-12-19)
+
+The design includes searching every bit of code for duplication and correcting it (owner rule).
+
+Each item of 8.5, re-read in today's code (bot master 9ea8cd4e + f033280b, engine main), with what it is now:
+
+- **R1 compatibility paths (FIX: delete).** `FoxBurrowWords.IsRetired` (the word `wan_components`) and
+  `FoxModelTypes.Architecture.OldEngineClassifies` (EffectiveType's step 3, the rule for an engine that sends no
+  classifier revision). Their removal trigger was "every burrow runs an engine past them". Verified 2026-12-19:
+  glucose, sucrose, maltose, carbohydrate and the LLM VM all run engine 4787983c or later (memory
+  model-types-cutover: each verified by exe hash; sucrose's process started 12-14 22:03, maltose 12-16 04:21,
+  carbohydrate 12-16 04:09); `git merge-base` shows 4787983c contains f04334a2 (`classifier_revision` in the
+  welcome) and 4384215c (the engine no longer says `wan_components`). After the deletion an engine without a
+  revision has its LoRA findings unused (the label decides): `Found` already marks them, so step 3 simply goes.
+- **R2 the bot's adapter-suffix list (FIX: one check, in the engine).** `FoxLoraUploadValidation.cs:83-230` holds
+  a second copy of the adapter formats (44 suffixes and every module type's factor-shape rule) beside the
+  engine's `kLoraAdapterSuffixes` (`lora_keys.hpp`) and `reconstruct_lora` (`lora.cpp`). The 12-14 reason for
+  keeping it ("it must judge a file before any burrow is asked") no longer holds: since 12-14 an upload is
+  accepted only on a burrow's classify answer (`ClassifyHeaderAsync`; no burrow able to answer = the upload waits
+  in Retry). Design:
+  - engine: `adapter_structure_error(header)` (new `include/foxburrow/lora_structure.hpp`, `src/lora_structure.cpp`)
+    — the bot's rules ported once, on the header's shapes and dtypes only, the suffixes from
+    `kLoraAdapterSuffixes` (the one list). The classifier calls it for every file it finds to be a LoRA: a LoRA
+    whose modules do not fit together is Unknown with the check's reason. That is a change of what classify()
+    makes of a file: classifier revision 17, rereading every LoRA row (the table, `model_registry.hpp`). Gain
+    beyond the upload: a damaged LoRA already on a burrow's disk is no longer advertised (it failed jobs before).
+  - bot: the validator keeps the container's integrity (header JSON, descriptors, dtype widths, offsets covering
+    the data exactly, size limits) and the hash; the module rules and the suffix list are deleted. Uploads ask
+    only a burrow of revision 17 or later (`FoxBurrowWorker.StructureRevision = 17`, used by
+    `ClassifyHeaderAsync` and the retry trigger): with only older engines online the upload waits in Retry,
+    never accepted unchecked (no silent fallback). `FoundRevision` (13, the belief in findings) is unchanged.
+  - rollout order (owner): engines first, then the bot.
+- **R3 `Supported` from a static flag (CLOSED by Tier 3.2).** `FoxWebModelTypes.cs:47` is now
+  `RunsHere && available.Contains(type)`, `available` from `FoxModel.GetAvailableModels()` (some serving burrow
+  has a model of it ready, f033280b). `RunsHere` stays: it is whether the bot can drive the architecture.
+- **R4 "Labelled Unknown" cannot be set (CLOSED 12-14).** Fixed in the model-types work (its third table:
+  `Loras:Update` labels only when the id sent differs; docs `loras.md:374`).
+- **R5 an upload retry re-hashes the whole file (DECIDED: kept).** A retry happens only when no burrow could
+  classify (all offline or older); its re-inspection also re-validates the staged bytes whole before they are
+  archived. Keeping the first inspection needs a store the hash cannot be (`file_sha256` non-null means
+  "imported", `FoxLoraUploads.cs:481,513,574`): a new column on prod or a sidecar, for seconds of hashing on a
+  rare event. Not worth a prod schema change.
+- **R6 LoRAs of architectures nothing runs are listed (FIX).** `FoxPlacement.AvailableLoraNames()` is "some
+  serving burrow holds the file": a Wan LoRA on glucose is listed as available though no Wan model is ready
+  anywhere. A job runs on one burrow holding the model and every LoRA (`FoxPlacement.LackOn`), so a LoRA is
+  available only where a model it can be used with is ready ON THE SAME burrow: a picture LoRA, a ready
+  checkpoint it is `FoxModelTypes.Compatible` with; a video LoRA, its architecture's checkpoint group listed
+  there. The one function changes; its readers (web lists, counts, search) follow.
+- **R7 `UnknownWords` undocumented (FIX).** Shown on the dashboard (`admin-dashboard.js:200`). The live form of
+  `Stats:GetWorkerStatus` (`LiveOnly`, default true: `LiveWorkerStatus`) is not documented at all in
+  `docs/web/api/stats.md`, which describes only the DB form: both forms documented, `UnknownWords` in the live one.
+- Duplication search: the adapter formats (R2) were the duplicate; no other copy of the suffixes or factor rules
+  exists in the bot (`grep lora_down\|hada_w1 src/makefoxsrv`). The availability rule (R6) has one function.
+
+Steps (status):
+1. [ ] engine: lora_structure.hpp/.cpp; classifier call; revision 17 row; CMake.
+2. [ ] bot: R1 deletions; R2 validator trimmed + StructureRevision; R6; R7 docs.
+3. [ ] audit; glucose build test (a malformed LoRA header to /loras/classify answers unknown with the reason; the
+   re-read of glucose's LoRAs at revision 17 reports how many it now calls Unknown, each read by name).
+
 ### Design: the unified loader (action plan 9.1, list A.1), 2026-12-18
 
 This design includes searching every bit of code for duplication and correcting it.

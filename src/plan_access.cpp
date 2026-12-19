@@ -694,7 +694,7 @@ PlanRepeatCount::~PlanRepeatCount() { repeat_counts = outer_; }
 const PlanRepeatCount* PlanRepeatCount::innermost() noexcept { return repeat_counts; }
 
 void plan_repeat(const std::string& name, const Dim& loop_count, const std::function<void(std::int64_t)>& body,
-                 RepeatPasses kind) {
+                 RepeatPasses kind, std::int64_t tail_reach) {
     const auto passes = loop_count.traced_value();
     auto* trace = PlanTrace::active();
     // (a count bound to a symbol: PlanRepeatCount)
@@ -718,10 +718,10 @@ void plan_repeat(const std::string& name, const Dim& loop_count, const std::func
     // pooled trace every pass runs.
     auto* planning = kind == RepeatPasses::InPlace && foxburrow::meta_pool_active()
         ? foxburrow::MetaOperatorPlanningScope::current() : nullptr;
-    constexpr std::int64_t tail_kept = 4;
+    const std::int64_t tail_kept = std::max<std::int64_t>(4, tail_reach);   // (the caller's own tail runs too)
     constexpr int settled_needed = 2;
     const std::int64_t last_settling_pass = trace ? 5 : passes;
-    const auto id = trace ? trace->begin_repeat(name, count) : 0u;
+    const auto id = trace ? trace->begin_repeat(name, count, tail_reach) : 0u;
     int settled = 0;
     try {
         for (std::int64_t pass = 0; pass < passes; ++pass) {

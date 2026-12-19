@@ -720,11 +720,15 @@ private:
         //  the lower-order final steps, at most 4. A loop shorter than head + tail + 2 stays exact. The tail is at
         //  least what the loop's escaping last passes need (tail_need, from bound_free); with none that fits, the
         //  least tail, and bound_free pins as before.)
+        // (a loop whose own code makes more of its last passes differ says so, RepeatRecord::tail_reach: a
+        //  streamed stack's prefetch depth. Its tail may be that long; any other loop's at most 4, which keeps
+        //  two passes that merely happen to be alike from being taken for a middle.)
+        const auto largest_tail = std::max<std::int64_t>(4, trace_.repeats()[loop.repeat].tail_reach);
         const auto search = [&](std::int64_t least_tail) {
-            for (std::int64_t total = least_tail; total <= 12 && !found; ++total) {
+            for (std::int64_t total = least_tail; total <= 8 + largest_tail && !found; ++total) {
                 for (std::int64_t h = 0; h <= std::min<std::int64_t>(8, total - least_tail) && !found; ++h) {
                     const auto t = total - h;
-                    if (t > 4 || h + t + 2 > n) continue;
+                    if (t > largest_tail || h + t + 2 > n) continue;
                     bool same = true;
                     for (auto p = h + 1; p < n - t && same; ++p) same = tokens[p] == tokens[h];
                     if (!same) continue;

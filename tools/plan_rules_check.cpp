@@ -1030,6 +1030,28 @@ void check_step_loops() {
             ring.clear();
             return out;
         }, false, keep > 4 ? -1 : keep, keep > 4});
+    // (a streamed stack at a prefetch depth of 6, StreamedBlockSequence::run: `depth` blocks loaded before
+    //  the loop, each pass consuming one and loading one more while any is left, so the last 6 passes load
+    //  nothing. The loop says so, fb::plan_repeat's tail_reach, and must be decided with a tail of 6 and one
+    //  middle body, serving every count: plan item 2.5a. Without it the largest tail is 4 and every pass
+    //  would be its own body.)
+    stages.push_back({"stream 6", [](const at::Tensor& x, std::int64_t steps) {
+        constexpr std::int64_t depth = 6;
+        std::deque<at::Tensor> ring;
+        std::int64_t submitted = 0;
+        const auto load = [&] {
+            ring.push_back(fb::empty({1, 8, fb::dim(x, 2), fb::dim(x, 3)}, kF));
+            ++submitted;
+        };
+        while (submitted < std::min(depth, steps)) load();
+        auto y = x * 2.0;
+        fb::plan_repeat("sampler_steps", plan::Dim(steps), [&](std::int64_t) {
+            y = y * 2.0;
+            ring.pop_front();
+            if (submitted < steps) load();
+        }, fb::RepeatPasses::Kept, depth);
+        return y;
+    }, false, 6});
     for (const auto& st : stages) {
         try {
             const Stage traced40 = [&](const at::Tensor& x) { return st.run(x, 40); };

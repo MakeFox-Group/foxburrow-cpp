@@ -768,10 +768,11 @@ void PlanTrace::note_workspace(std::uint32_t id) {
     state_->uses[use].workspaces.push_back(id);
 }
 
-std::uint32_t PlanTrace::begin_repeat(std::string name, const Dim& count) {
+std::uint32_t PlanTrace::begin_repeat(std::string name, const Dim& count, std::int64_t tail_reach) {
     const auto id = static_cast<std::uint32_t>(state_->repeats.size());
     RepeatRecord r;
     r.name = std::move(name);
+    r.tail_reach = std::max<std::int64_t>(tail_reach, 0);
     r.count = count.is_symbolic() ? count.expr() : pool_.constant(count.traced_value());
     r.count_value = count.traced_value();
     r.begin = static_cast<std::uint32_t>(state_->events.size());

@@ -429,7 +429,7 @@ void StreamedBlockSequence::run(std::size_t begin, std::size_t end,
             forward(index);
             release(index);
             if (submitted < end) { load(submitted); ++submitted; }
-        });
+        }, fb::RepeatPasses::Kept, static_cast<std::int64_t>(depth));   // (the last `depth` passes load nothing)
     } catch (...) {
         // An interrupted forward can leave prefetched, unconsumed blocks.
         // Retire their copies before dropping bindings; ring destruction also

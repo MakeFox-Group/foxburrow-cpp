@@ -115,6 +115,11 @@ struct TraceAllocation {
     std::int64_t asked = 0;       // bytes asked of the allocator (aligned), at the trace's sizes
     std::uint32_t body = 0;       // which TraceBody counts it
     ExprId formula = kNoExpr;     // its expression once explained (a constant has a Const node)
+    // The bytes of the tensor an operator made it for, before the alignment (explain): what that tensor's
+    // storage holds on a card, where `formula` is what the allocator is asked. kNoExpr: a planned
+    // allocation (its aligned formula is all it has), or not explained.
+    ExprId span = kNoExpr;
+    std::int64_t span_bytes = 0;
     std::int32_t use = -1;        // >= 0: a workspace of this operator use (§5.5)
     std::uint32_t maker = 0;      // the innermost operator open when it was made (name id)
     bool explained = false;

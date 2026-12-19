@@ -869,7 +869,8 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         // Every answer: the components are the job's (the DiT master's: the key's snapshot), and the DiT
         // master rides each attempt's plans.
         const auto components = AnimaPipeline::stage_components(op, request);
-        if (dit_op && !anima_dit) throw std::logic_error("Anima plan lost prepared DiT ownership");
+        // (planned ahead of the stage's weight preparation: the typed answer, the stage is planned when ready)
+        if (dit_op && !anima_dit) throw PlannedBeforePreparation("Anima DiT planning preceded weight preparation");
         plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
             for (auto& plan : plans) {
                 plan.retained_components = AnimaPipeline::plan_components(stage, request, components, anima_dit, plan);

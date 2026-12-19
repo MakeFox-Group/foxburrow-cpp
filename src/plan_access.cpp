@@ -877,14 +877,13 @@ Dim output_storage_bytes(PlanTrace* trace, const at::Tensor& t, bool published =
     if (published) {
         const auto span = foxburrow::plan::storage_bytes(trace->layout_of(t), t.element_size());
         if (span.traced_value() == nbytes) return span;
-        // (a tensor made by a planned allocation: its Meta storage has the bytes asked of the allocator,
-        //  the span rounded up to the trace's alignment, where the card's has the span itself: glucose
-        //  12-18, h3_dit_sample slot 0, planned 7,292,416, published 7,292,160)
+        // (a view of a larger storage an operator made: the storage holds the bytes of the tensor it was
+        //  made for, the allocation's span, where its formula is those bytes rounded up for the allocator:
+        //  glucose 12-18, h3_dit_sample slot 0, a [1,24,72,26,40] float view (7,188,480 bytes) of a
+        //  7,292,160-byte storage, planned 7,292,416)
         if (const auto id = foxburrow::plan::detail::traced_allocation_id(t)) {
             const auto& a = trace->allocations().at(*id);
-            if (a.asked == nbytes && span.traced_value() <= nbytes && nbytes - span.traced_value() < 512 &&
-                t.storage_offset() == 0)
-                return span;
+            if (a.span != foxburrow::plan::kNoExpr && a.span_bytes == nbytes) return Dim::symbolic(nbytes, a.span);
         }
     }
     if (const auto id = foxburrow::plan::detail::traced_allocation_id(t)) {

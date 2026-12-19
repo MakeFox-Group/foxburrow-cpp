@@ -323,6 +323,8 @@ void explain(PlanTrace::State& state, ExprPool& pool, std::uint32_t id, const Di
         return;
     }
     a.formula = aligned.is_symbolic() ? aligned.expr() : pool.constant(aligned.traced_value());
+    a.span = bytes.is_symbolic() ? bytes.expr() : pool.constant(bytes.traced_value());
+    a.span_bytes = bytes.traced_value();
     a.explained = true;
 }
 

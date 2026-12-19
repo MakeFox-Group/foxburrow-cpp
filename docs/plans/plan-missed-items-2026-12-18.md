@@ -12629,7 +12629,32 @@ through the one rule and the one key below.
     out; one spelling (FoxEmbeddings.ExplicitName, also NIT "allocates per call"). NIT the predicate is looser
     than Find: each divergence reaches the burrow as words, now judged. LOW Prompt Assist does not carry
     `<emb:...>` across its rewrite as it does LoRA tags: Prompt Assist is edited only on the owner's named
-    change: FOR THE OWNER. Audit 51 (of fab64e60) running.
+    change: FOR THE OWNER.
+  - [x] AUDIT 51 (of fab64e60): 1 HIGH, 2 LOW, 2 NIT. HIGH the filter dropped the tag's weight, while an
+    unresolved tag reaches the model with it as words (`<emb:aged:12>` reads "aged 12"): fixed 482ff106 (the
+    whole inside). LOW backtracking and NIT `\d`: gone with that expression. LOW TagCount counts an embedding
+    tag: accepted (padding was already possible with words). NIT the doc line wrapped.
+  - [x] AUDIT 52 (of 482ff106): 1 HIGH, 3 MEDIUM (one pre-existing), 1 LOW, 1 NIT, one cause: the filter
+    re-implemented the burrow copy's tag grammar and differed from it (`<<emb:loli>>` re-wrapped and then
+    blanked; a newline inside the tag; padding spaces `<emb:lo>li`; and, from before, `<[^<>]*>` blanked every
+    <...> such as `<loli>`). Fixed bot 5cb5ef7f: ONE function, FoxEmbeddings.WordsAsRead, runs the burrow copy's
+    own walker (AppendDisarmed: every <emb:> as one naming no embedding) and then FoxLORAs'
+    StripLoraTagsKeepLines (every LoRA-like tag); the filter judges that, then drops attention weights. LOW an
+    embedding's own name is judged as words: intended (the stricter reading). Audit 53 running.
+  - [x] 4.2 ENCODE OVERLAP UNDER LOAD PASSED (2026-12-19 05:03, Arden: three /tv videos and two pictures at
+    once, test bot fab64e60, glucose build 99; glucose was also serving prod's H3 videos). Glucose's video
+    990011733: `[encode-hold] action=take` 05:03:26.269 with `[job-reservation] action=weights-done ... it holds
+    no lane or slot`, `commit` .271, `[execution-fit] owner=encode:... planned=0/2097152/0 peak=0/779264/0` (no
+    overdraft), `release reason=claim-ended` .347; INSIDE that window (.315) the next H3 video (prod's 35626611)
+    started on the same card (`[video-drain]`): the overlap. The test's third video, offered at .316, was
+    refused `wont_fit ... 'h3' (1 in flight, cap 1)` (correct: one H3 card, busy with prod's) and the bot ran it
+    on worker 43 (done 05:04:11). No `[starving]`, no `NVENC has no free session`, no [error] line in the
+    window; the bot's ledger never showed more busy than lanes. (Video 2 ran on worker 43, the pictures on 40.)
+  - Cleanup 2026-12-19: probes zz_t6/zz_t7/zz_t7b and the embedding probe removed, test catalogue row 999664
+    deleted; test `lora_servers` row 1 (maltose) given the design's path `/usr/foxburrow/models/loras/ns/test`
+    and KEPT DISABLED until maltose runs a namespace engine (its old engine would read ns/test as default
+    files: prod would see the test bot's LoRAs). Row 2 is the design's `.../loras/ns/test`. FOR THE OWNER:
+    enable row 1 after maltose's rollout. Test user 125 stays ADMIN for the remaining Arden tests.
   - [x] T8 PASSED (2026-12-19 04:59, Arden, test bot at 5f4103b4): four plain jobs then `<emb:zzt8probe>`; the
     probe embedding (a copy of lazypos with one metadata key changed: a hash no other namespace has, test
     catalogue row id 999664) was moved out of glucose's ns/test at 04:59:53.6 (my left-over T6 watcher moved it

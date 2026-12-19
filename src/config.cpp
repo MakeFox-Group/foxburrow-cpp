@@ -179,7 +179,8 @@ std::set<GateOp> parse_gate_ops(const std::vector<std::string>& words, const std
         const auto op = value_of(kGateOpWords, word);
         if (!op) {
             std::string known;
-            for (const auto& row : kGateOpWords) known += std::string(known.empty() ? "" : ", ") + std::string(row.word);
+            for (const auto& row : kGateOpWords)
+                known += std::string(known.empty() ? "" : ", ") + std::string(row.word);
             for (const auto& group : kGateOpGroups) known += ", " + std::string(group.word);
             throw std::runtime_error(where + " contains unknown op '" + word + "' (known: " + known + ")");
         }

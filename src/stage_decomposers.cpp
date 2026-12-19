@@ -2821,9 +2821,10 @@ private:
 
 class AnimaInpaintEncodeStage final : public Stage {
 public:
-    AnimaInpaintEncodeStage(JobId jid, SchedulingClass sc, ModelRef model,
-                           OutputRef after, int width, int height)
-        : Stage(jid, StageOp{ModelFamily::Anima, StageStep::InpaintEncode}, sc, std::move(model)), width_(width), height_(height) {
+    AnimaInpaintEncodeStage(JobId jid, SchedulingClass sc, ModelRef model, OutputRef after, int width, int height)
+        : Stage(jid, StageOp{ModelFamily::Anima, StageStep::InpaintEncode}, sc, std::move(model)),
+          width_(width),
+          height_(height) {
         declare_after(after);
         declare_output({kSlotAnimaClean, 1});
         declare_output({kSlotAnimaKeep, 1});
@@ -3016,14 +3017,16 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // text_encode conditioning is consumed by the base dit_sample AND, in txt2img-hires,
     // the hires dit_sample (2 consumers); enhance has no base pass (1).
     const int te_consumers = (hires && !enhance) ? 2 : 1;
-    const int te = push(std::make_shared<AnimaTextEncodeStage>(
-        jid, StageOp{ModelFamily::Anima, StageStep::TextEncode}, g.sched_class(), mk(ModelSubkind::AnimaQwen3), te_consumers));
+    const int te =
+        push(std::make_shared<AnimaTextEncodeStage>(jid, StageOp{ModelFamily::Anima, StageStep::TextEncode},
+                                                    g.sched_class(), mk(ModelSubkind::AnimaQwen3), te_consumers));
 
     if (!hires) {
         // txt2img / img2img base — init_latent + dit_sample read req.init_image
         // themselves, so one linear chain serves both (no branch).
-        const int il  = push(std::make_shared<AnimaInitLatentStage>(
-            jid, StageOp{ModelFamily::Anima, StageStep::InitLatent}, g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h, inpaint));
+        const int il = push(std::make_shared<AnimaInitLatentStage>(
+            jid, StageOp{ModelFamily::Anima, StageStep::InitLatent}, g.sched_class(), mk(ModelSubkind::AnimaDit),
+            /*consumers=*/1, w, h, inpaint));
         const int dit = push(std::make_shared<AnimaDitSampleStage>(
             jid, StageOp{ModelFamily::Anima, StageStep::DitSample}, g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
             OutputRef{te, kSlotAnimaQh},
@@ -3053,11 +3056,13 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         int base_pix, base_pix_slot;
         if (enhance) {
             base_pix = push(std::make_shared<AnimaEnhanceSourceStage>(
-                jid, StageOp{ModelFamily::Anima, StageStep::EnhanceSource}, g.sched_class(), mk(ModelSubkind::AnimaVae), /*consumers=*/1));
+                jid, StageOp{ModelFamily::Anima, StageStep::EnhanceSource}, g.sched_class(), mk(ModelSubkind::AnimaVae),
+                /*consumers=*/1));
             base_pix_slot = kSlotAnimaBasePix;
         } else {
-            const int il  = push(std::make_shared<AnimaInitLatentStage>(
-                jid, StageOp{ModelFamily::Anima, StageStep::InitLatent}, g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h, inpaint));
+            const int il = push(std::make_shared<AnimaInitLatentStage>(
+                jid, StageOp{ModelFamily::Anima, StageStep::InitLatent}, g.sched_class(), mk(ModelSubkind::AnimaDit),
+                /*consumers=*/1, w, h, inpaint));
             const int dit = push(std::make_shared<AnimaDitSampleStage>(
                 jid, StageOp{ModelFamily::Anima, StageStep::DitSample}, g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
                 OutputRef{te, kSlotAnimaQh},
@@ -3081,11 +3086,13 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         int base_lat, base_lat_slot;
         if (enhance) {
             base_lat = push(std::make_shared<AnimaEnhanceEncodeStage>(
-                jid, StageOp{ModelFamily::Anima, StageStep::EnhanceEncode}, g.sched_class(), mk(ModelSubkind::AnimaVae), /*consumers=*/1));
+                jid, StageOp{ModelFamily::Anima, StageStep::EnhanceEncode}, g.sched_class(), mk(ModelSubkind::AnimaVae),
+                /*consumers=*/1));
             base_lat_slot = kSlotAnimaInit;
         } else {
-            const int il  = push(std::make_shared<AnimaInitLatentStage>(
-                jid, StageOp{ModelFamily::Anima, StageStep::InitLatent}, g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h, inpaint));
+            const int il = push(std::make_shared<AnimaInitLatentStage>(
+                jid, StageOp{ModelFamily::Anima, StageStep::InitLatent}, g.sched_class(), mk(ModelSubkind::AnimaDit),
+                /*consumers=*/1, w, h, inpaint));
             base_lat = push(std::make_shared<AnimaDitSampleStage>(
                 jid, StageOp{ModelFamily::Anima, StageStep::DitSample}, g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
                 OutputRef{te, kSlotAnimaQh},
@@ -3156,7 +3163,8 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
     // (a coverage probe asks nothing of the card's ceiling: request_pixel_ceiling)
     if (plan::PlanProbeScope::current()) return;
     try {
-        if (!stage.op().is(ModelFamily::Moss, StageStep::DitSample) || inputs.size() != 2 || width < 16 || height < 16) return;
+        if (!stage.op().is(ModelFamily::Moss, StageStep::DitSample) || inputs.size() != 2 || width < 16 || height < 16)
+            return;
         for (const auto& input : inputs)
             if (!input.defined()) return;
         const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage.model_identity());
@@ -3322,7 +3330,9 @@ private:
 class MossFinalizeStage final : public Stage {
 public:
     MossFinalizeStage(JobId jid, SchedulingClass sc, ModelRef m, OutputRef image)
-        : Stage(std::move(jid), StageOp{ModelFamily::Moss, StageStep::Finalize}, sc, std::move(m)) { declare_input(image); }
+        : Stage(std::move(jid), StageOp{ModelFamily::Moss, StageStep::Finalize}, sc, std::move(m)) {
+        declare_input(image);
+    }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>& inputs) const override {
         return {image_pack_resource_plan(inputs, 1)};
@@ -3343,7 +3353,9 @@ public:
 class MossEsrganStage final : public Stage {
 public:
     MossEsrganStage(JobId jid, SchedulingClass sc, ModelRef m, OutputRef base, int hr_w, int hr_h)
-        : Stage(std::move(jid), StageOp{ModelFamily::Moss, StageStep::Esrgan}, sc, std::move(m)), hr_w_(hr_w), hr_h_(hr_h) {
+        : Stage(std::move(jid), StageOp{ModelFamily::Moss, StageStep::Esrgan}, sc, std::move(m)),
+          hr_w_(hr_w),
+          hr_h_(hr_h) {
         declare_input(base);
         declare_output({kSlotMossImage, 1});
     }
@@ -3429,17 +3441,21 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     }
 
     const auto init_latent = [&]() {
-        auto il = stage(StageOp{ModelFamily::Moss, StageStep::InitLatent}, params.init_image.empty() ? S::Unknown : S::MossVae, w, h, true,
-            [inpaint](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
-                auto out = p.stage_init_latent(r);
-                s.publish(bus, kSlotMossInit, std::move(out.noise), d);
-                if (inpaint) {
-                    s.publish(bus, kSlotMossClean, std::move(out.inpaint.clean), d);
-                    s.publish(bus, kSlotMossKeep, std::move(out.inpaint.keep), d);
-                }
-            });
+        auto il = stage(StageOp{ModelFamily::Moss, StageStep::InitLatent},
+                        params.init_image.empty() ? S::Unknown : S::MossVae, w, h, true,
+                        [inpaint](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
+                            auto out = p.stage_init_latent(r);
+                            s.publish(bus, kSlotMossInit, std::move(out.noise), d);
+                            if (inpaint) {
+                                s.publish(bus, kSlotMossClean, std::move(out.inpaint.clean), d);
+                                s.publish(bus, kSlotMossKeep, std::move(out.inpaint.keep), d);
+                            }
+                        });
         il->output(kSlotMossInit, 1);
-        if (inpaint) { il->output(kSlotMossClean, 1); il->output(kSlotMossKeep, 1); }
+        if (inpaint) {
+            il->output(kSlotMossClean, 1);
+            il->output(kSlotMossKeep, 1);
+        }
         return push(il);
     };
     const auto denoise = [&](StageOp op, int init_stage, int init_slot, int width, int height,
@@ -3483,7 +3499,8 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
 
     if (!hires) {
         const int il = init_latent();
-        const int dit = denoise(StageOp{ModelFamily::Moss, StageStep::DitSample}, il, kSlotMossInit, w, h, inpaint ? il : -1, false);
+        const int dit = denoise(StageOp{ModelFamily::Moss, StageStep::DitSample}, il, kSlotMossInit, w, h,
+                                inpaint ? il : -1, false);
         finalize(decode(dit, w, h));
         return stages;
     }
@@ -3501,7 +3518,8 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             base_pixels = push(source);
         } else {
             const int il = init_latent();
-            const int dit = denoise(StageOp{ModelFamily::Moss, StageStep::DitSample}, il, kSlotMossInit, w, h, inpaint ? il : -1, false);
+            const int dit = denoise(StageOp{ModelFamily::Moss, StageStep::DitSample}, il, kSlotMossInit, w, h,
+                                    inpaint ? il : -1, false);
             base_pixels = decode(dit, w, h);
         }
         const int esrgan = push(std::make_shared<MossEsrganStage>(jid, g.sched_class(), mk(S::MossVae),
@@ -3525,7 +3543,8 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             base_slot = kSlotMossInit;
         } else {
             const int il = init_latent();
-            base_latent = denoise(StageOp{ModelFamily::Moss, StageStep::DitSample}, il, kSlotMossInit, w, h, inpaint ? il : -1, false);
+            base_latent = denoise(StageOp{ModelFamily::Moss, StageStep::DitSample}, il, kSlotMossInit, w, h,
+                                  inpaint ? il : -1, false);
             base_slot = kSlotMossLatent;
         }
         auto upscale = stage(StageOp{ModelFamily::Moss, StageStep::HiresLatent}, S::Unknown, hr_w, hr_h, false,
@@ -3549,7 +3568,8 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         conditioning->output(kSlotMossKeep, 1);
         inpaint_stage = push(conditioning);
     }
-    const int dh = denoise(StageOp{ModelFamily::Moss, StageStep::DitSampleHires}, hr_init, kSlotMossInit, hr_w, hr_h, inpaint_stage, true);
+    const int dh = denoise(StageOp{ModelFamily::Moss, StageStep::DitSampleHires}, hr_init, kSlotMossInit, hr_w, hr_h,
+                           inpaint_stage, true);
     finalize(decode(dh, hr_w, hr_h));
     return stages;
 }
@@ -4201,8 +4221,8 @@ MinimaxH3StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ct
     const bool two_pass = MinimaxH3Pipeline::two_pass_for(g.params());
     const int denoises = two_pass ? 2 : 1;
 
-    auto text_stage = std::make_shared<H3TextEncodeStage>(
-        jid, StageOp{ModelFamily::MinimaxH3, StageStep::TextEncode}, g.sched_class(), mk(ModelSubkind::H3Text), denoises);
+    auto text_stage = std::make_shared<H3TextEncodeStage>(jid, StageOp{ModelFamily::MinimaxH3, StageStep::TextEncode},
+                                                          g.sched_class(), mk(ModelSubkind::H3Text), denoises);
     const int te = push(text_stage);
 
     std::optional<OutputRef> cond_ref;

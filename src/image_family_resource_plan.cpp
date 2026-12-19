@@ -279,7 +279,8 @@ ImageTemplate anima_template(const StageOp& op, const GenerateParams& request,
     };
     // (the init latent from noise is the decomposer's noise plan, never this planner's; from a source picture,
     // the picture enters at the canvas, fb::prepared_input)
-    if (op.step == StageStep::InitLatent || op.step == StageStep::InpaintEncode || op.step == StageStep::EnhanceEncode) {
+    if (op.step == StageStep::InitLatent || op.step == StageStep::InpaintEncode ||
+        op.step == StageStep::EnhanceEncode) {
         if (!real.empty() || request.init_image.empty()) return {};
         t.templated = true;
     } else if (op.step == StageStep::EnhanceSource) {

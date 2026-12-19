@@ -148,8 +148,9 @@ int main(int argc, char** argv) {
                 }
                 for (const auto family : families)
                     for (const auto modifier : {foxburrow::StageModifier::None, foxburrow::StageModifier::Load}) {
-                        const StageOp op{family, row.step, modifier,
-                                         static_cast<std::uint8_t>(row.step == foxburrow::StageStep::RefEncode ? 3 : 0)};
+                        const StageOp op{
+                            family, row.step, modifier,
+                            static_cast<std::uint8_t>(row.step == foxburrow::StageStep::RefEncode ? 3 : 0)};
                         const auto back = foxburrow::stage_op_from_tag(foxburrow::op_tag(op));
                         require(back && *back == op, "op tag '" + foxburrow::op_tag(op) + "' does not read back");
                     }

@@ -4003,10 +4003,12 @@ private:
 
 class SdxlTrainSampleDecodeStage final : public Stage {
 public:
-    SdxlTrainSampleDecodeStage(JobId job, SchedulingClass scheduling, ModelRef model,
-                               OutputRef latent, int sample, std::string tag)
-        : Stage(std::move(job), StageOp{ModelFamily::SDXL, StageStep::TrainPreviewDecode}, scheduling, std::move(model)),
-          sample_(sample), tag_(std::move(tag)) {
+    SdxlTrainSampleDecodeStage(JobId job, SchedulingClass scheduling, ModelRef model, OutputRef latent, int sample,
+                               std::string tag)
+        : Stage(std::move(job), StageOp{ModelFamily::SDXL, StageStep::TrainPreviewDecode}, scheduling,
+                std::move(model)),
+          sample_(sample),
+          tag_(std::move(tag)) {
         declare_input(latent);
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
@@ -4216,7 +4218,8 @@ public:
 class AnimaTrainCacheContextStage final : public Stage {
 public:
     AnimaTrainCacheContextStage(JobId job, SchedulingClass scheduling, ModelRef model, OutputRef text)
-        : Stage(std::move(job), StageOp{ModelFamily::Anima, StageStep::TrainCacheContext}, scheduling, std::move(model)) {
+        : Stage(std::move(job), StageOp{ModelFamily::Anima, StageStep::TrainCacheContext}, scheduling,
+                std::move(model)) {
         declare_after(text);
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
@@ -4313,10 +4316,13 @@ public:
 
 class AnimaTrainCacheLatentsStage final : public Stage {
 public:
-    AnimaTrainCacheLatentsStage(JobId job, SchedulingClass scheduling, ModelRef model,
-                                OutputRef prepared, int bucket, int width, int height)
-        : Stage(std::move(job), StageOp{ModelFamily::Anima, StageStep::TrainEncodeLatents}, scheduling, std::move(model)),
-          bucket_(bucket), width_(width), height_(height) {
+    AnimaTrainCacheLatentsStage(JobId job, SchedulingClass scheduling, ModelRef model, OutputRef prepared, int bucket,
+                                int width, int height)
+        : Stage(std::move(job), StageOp{ModelFamily::Anima, StageStep::TrainEncodeLatents}, scheduling,
+                std::move(model)),
+          bucket_(bucket),
+          width_(width),
+          height_(height) {
         declare_after(prepared);
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
@@ -5199,10 +5205,12 @@ private:
 
 class AnimaTrainSampleDecodeStage final : public Stage {
 public:
-    AnimaTrainSampleDecodeStage(JobId job, SchedulingClass scheduling, ModelRef model,
-                                OutputRef latent, int sample, std::string tag)
-        : Stage(std::move(job), StageOp{ModelFamily::Anima, StageStep::TrainPreviewDecode}, scheduling, std::move(model)),
-          sample_(sample), tag_(std::move(tag)) {
+    AnimaTrainSampleDecodeStage(JobId job, SchedulingClass scheduling, ModelRef model, OutputRef latent, int sample,
+                                std::string tag)
+        : Stage(std::move(job), StageOp{ModelFamily::Anima, StageStep::TrainPreviewDecode}, scheduling,
+                std::move(model)),
+          sample_(sample),
+          tag_(std::move(tag)) {
         declare_input(latent);
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override {

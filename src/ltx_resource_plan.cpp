@@ -292,7 +292,8 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
     key.count("dtype", static_cast<std::int64_t>(dtype));
     key.count("inputs", static_cast<std::int64_t>(inputs.size()));
     // (the templated ops and the image encode key their inputs themselves: their sizes are the symbols)
-    if (step != StageStep::VaeDecode && step != StageStep::ImageEncode && step != StageStep::Connect && step != StageStep::DitSample)
+    if (step != StageStep::VaeDecode && step != StageStep::ImageEncode && step != StageStep::Connect &&
+        step != StageStep::DitSample)
         for (std::size_t i = 0; i < inputs.size(); ++i) (void)plan_request.tensor("input." + std::to_string(i), inputs[i]);
     std::deque<StageResourcePlan> traced;   // (alive until plan_stage returns: draft_of)
     // Each op's trace and finish capture its own block's locals by reference: plan_stage runs inside that

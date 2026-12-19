@@ -2110,7 +2110,8 @@ std::vector<Dispatcher::TaggerStatus> Dispatcher::taggers() const {
             if (w->health.load(std::memory_order_relaxed) != Worker::Health::Quarantined
                 && !w->warming_up.load(std::memory_order_relaxed)) {
                 std::shared_lock lock(w->gpu_mu);
-                permitted = gpu_allows_op(w->gpu, StageOp{.step = StageStep::Tag}) && gpu_allows_model(w->gpu, status.model);
+                permitted =
+                    gpu_allows_op(w->gpu, StageOp{.step = StageStep::Tag}) && gpu_allows_model(w->gpu, status.model);
             }
         }
         status.ready = permitted && card.tagger_ready() && !card.defragging();
@@ -2220,7 +2221,8 @@ bool Dispatcher::capability_runnable(Capability cap, std::optional<int> pin) con
             if (index < 0 || static_cast<std::size_t>(index) >= workers_.size()) continue;
             const auto& w = workers_[static_cast<std::size_t>(index)];
             std::shared_lock lk(w->gpu_mu);
-            if (gpu_allows_op(w->gpu, StageOp{.step = StageStep::Tag}) && gpu_allows_model(w->gpu, lane->card().tagger_model()))
+            if (gpu_allows_op(w->gpu, StageOp{.step = StageStep::Tag}) &&
+                gpu_allows_model(w->gpu, lane->card().tagger_model()))
                 return true;
         }
         return false;

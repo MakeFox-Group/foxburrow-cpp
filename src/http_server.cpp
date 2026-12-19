@@ -64,6 +64,7 @@
 #include <openssl/rand.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cctype>
@@ -139,8 +140,9 @@ std::mutex& job_delivery_mutex(const std::string& id) {
 //    whether that session takes durable delivery (`result_rest_v1`, the bot's);
 //  - g_claim_floor: the epoch at or below which every claim of the job is refused as superseded. Either the
 //    accepted attempt's, moved here at its terminal (a delayed replay of a finished attempt is never run
-//    again; `accepted`), or one a cancel named before any claim of it was seen here (the claim its bot gave
-//    up on, still being handled or not yet read, is refused when it gets here; plan 5.5 §1).
+//    again), or one a cancel named above any claim of it seen here (the claim its bot gave up on, still being
+//    handled or not yet read, is refused when it gets here; plan 5.5 §1). Beside it, `retired`: the accepted
+//    attempt whose terminal was reached here, whose kept result and outbox record are its owner's.
 // The fence's highest epoch is the greater of the two: a floor a cancel raised stands beside an older live
 // attempt.
 // Both change only with job_delivery_mutex(id) held, then g_claim_fence_mu: under that mutex "the accepted
@@ -332,6 +334,16 @@ std::optional<foxburrow::Epoch> parse_wire_epoch(const nlohmann::json& value) {
     const foxburrow::Epoch epoch{gen->get<std::uint32_t>(), seq->get<std::uint32_t>()};
     if (epoch < foxburrow::GENESIS_EPOCH) return std::nullopt;
     return epoch;
+}
+
+// Whether a cancel naming an attempt may name this job id: what a client's job id is (the bot's are numbers;
+// a tool's, short words), and not just any string. A cancel of an id never seen raises a floor, and the floors
+// are bounded: one sent for arbitrary strings would push real ones out.
+bool cancellable_job_id(std::string_view id) {
+    if (id.empty() || id.size() > 64) return false;
+    return std::all_of(id.begin(), id.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == ':';
+    });
 }
 
 // ── Terminal outbox: AT-LEAST-ONCE terminal delivery ─────────────────────────
@@ -5998,6 +6010,8 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         const auto scope = jstr(j, "scope");
         if (jid.empty()) {
             refusal = "missing job_id";
+        } else if (epoch && !cancellable_job_id(jid)) {
+            refusal = "job_id is not one a claim could carry (letters, digits and -_.: up to 64)";
         } else if (jbad_str(j, "scope") || (scope == "current" && epoch_it != j.end())
                    || (!scope.empty() && scope != "current")) {
             refusal = "cancel scope must be current without attempt_epoch, or omitted with attempt_epoch";
@@ -6366,6 +6380,8 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                 e["type"]    = "claim_error";
                 e["req_id"]  = req_id;
                 e["code"]    = "bad_frame";
+                if (const auto jid = j.find("job_id"); jid != j.end() && (jid->is_string() || jid->is_number_integer()))
+                    e["job_id"] = jid->is_string() ? jid->get<std::string>() : jid->dump();
                 e["message"] = "claim: a field has the wrong JSON type "
                                "(req_id/kind string, payload_bytes/reply_within_ms/gen/seq "
                                "number, params object)";
@@ -6405,7 +6421,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         std::optional<std::chrono::milliseconds> reply_within;
         if (const auto it = j.find("reply_within_ms"); it != j.end() && it->is_number()) {
             const double within = it->get<double>();
-            if (within > 0)
+            if (within >= 1)   // (under a millisecond is no deadline a claim could meet: read as none)
                 reply_within = std::chrono::milliseconds(static_cast<long long>(std::min(within, 3'600'000.0)));
         }
         const std::size_t cbytes =
@@ -7852,6 +7868,14 @@ void handle_one_request(
                     continue;
                 }
 
+                // (DELETE /jobs/<id>/<anything but result>: no such resource)
+                if (is_jobs_del && !want_result && rest.find('/') != std::string::npos) {
+                    auto r = make_error_response(req.version(), req.keep_alive(),
+                        http::status::not_found, "no such resource", "not_found");
+                    write_http(socket, r, ec);
+                    if (ec || !req.keep_alive()) break;
+                    continue;
+                }
                 if (is_jobs_del && !want_result) {
                     // Bare DELETE is the operator's current-job action. Bot
                     // fallback requests carry both epoch fields, including
@@ -7872,9 +7896,11 @@ void handle_one_request(
                         foxburrow::Epoch parsed;
                         if (!parse_epoch_part("epoch_gen", parsed.gen)
                             || !parse_epoch_part("epoch_seq", parsed.seq)
-                            || parsed < foxburrow::GENESIS_EPOCH) {
+                            || parsed < foxburrow::GENESIS_EPOCH || !cancellable_job_id(id)) {
                             auto r = make_error_response(req.version(), req.keep_alive(),
-                                http::status::bad_request, "cancel requires valid epoch_gen and epoch_seq", "bad_epoch");
+                                http::status::bad_request,
+                                "cancel requires valid epoch_gen and epoch_seq, and a job id a claim could carry",
+                                "bad_epoch");
                             write_http(socket, r, ec);
                             if (ec || !req.keep_alive()) break;
                             continue;

@@ -1208,6 +1208,12 @@ Work is engine-first within a tier so one build and one test round cover as much
     run_detached throws if a frame detaches twice, and work a frame detached is dropped if its handling
     throws; the take-up comment names `expired`. Timing (`queued_ms`/`handled_ms`) is on every answer to a
     well-formed claim; a malformed frame's bad_frame and submit_inflight answers carry none.
+  Audit 61 (12-19, of c5169218; no HIGH, the retired record proven never to let a cancel touch another
+  attempt). Fixed: a `reply_within_ms` under 1 ms is read as none (it truncated to a 0 ms deadline); a cancel
+  naming an attempt must name a job id a claim could carry (letters, digits and -_.: up to 64:
+  cancellable_job_id, both WS and REST), since a floor for an id never seen is raised and the floors are
+  bounded; DELETE /jobs/<id>/<anything but result> is a 404; the fence's header comment names `retired`; the
+  wrong-type bad_frame names the job too.
   Bot steps 8-11 next.
 - 5.6 NuGet packages updated where safe.
 

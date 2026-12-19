@@ -1478,6 +1478,16 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 // (asked ahead before: nothing of it is worked out again; a cohort's candidate is offered)
                 // (its cards are still asked: one that refused the job then, was offline, or whose build ended
                 //  ahead of the job's preparation is asked now; a card asked already costs a lookup)
+                // (one planned from a producer not placed then, all of whose producers are placed now: worked
+                //  out once more, from the cards they were placed on, which a cohort's key depends on)
+                if (const auto asked = asked_ahead_.find(stage->id());
+                    asked != asked_ahead_.end() && asked->second.chained &&
+                    std::ranges::all_of(stage->inputs(), [&](const auto& ref) {
+                        const auto producer = by_id.find(ref.producer_stage_id);
+                        return producer != by_id.end() && (producer->second->state() == StageState::Running ||
+                                                           producer->second->state() == StageState::Done);
+                    }))
+                    asked_ahead_.erase(asked);
                 if (const auto asked = asked_ahead_.find(stage->id()); asked != asked_ahead_.end()) {
                     if (asked->second.cohort) cohort_forecasts.push_back({stage, asked->second.inputs, job->pinned_gpu()});
                     for (auto queued = ask(stage, job, PlanTaskClass::Ahead, &asked->second.inputs, true); queued; --queued)
@@ -1488,7 +1498,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 // its producer's planned output otherwise.
                 std::vector<torch::Tensor> inputs;
                 try { inputs = stage->retained_inputs(bus_); } catch (...) { continue; }
-                bool eligible = inputs.size() == stage->inputs().size(), phantoms = false;
+                bool eligible = inputs.size() == stage->inputs().size(), phantoms = false, chained = false;
                 // (No rule on its control dependencies: a stage's own host preparation, GenerateStageStoragePrep,
                 // is itself held until the stage's producers are done, declare_after_target, so "every
                 // preparation done" is never true ahead: builds 2 and 3 of 12-18 asked no MOSS, Anima, H3
@@ -1521,7 +1531,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                             inputs[index] = fb::phantom_input(planned->first, planned->first.host ? torch::Device(torch::kCPU)
                                 : torch::Device(torch::kCUDA, static_cast<c10::DeviceIndex>(planned->second)));
                         } catch (const std::exception&) { eligible = false; break; }
-                        phantoms = true;
+                        phantoms = chained = true;
                         continue;
                     }
                     if (state != StageState::Running && state != StageState::Done) { eligible = false; break; }
@@ -1555,6 +1565,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 try {
                     AskedAhead remembered;
                     remembered.cohort = cohort;
+                    remembered.chained = chained;
                     for (const auto& input : inputs) remembered.inputs.push_back(fb::likeness(input));
                     asked_ahead_.insert_or_assign(stage->id(), std::move(remembered));
                 } catch (const std::exception&) {}
@@ -1630,17 +1641,20 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                     if (card.power_status() != Gpu::Power::Online || cards.count(card.cuda_index())) continue;
                     if (leader.stage->oom_devices().count(card.cuda_index())) continue;
                     std::vector<std::shared_ptr<Stage>> members{leader.stage};
+                    std::vector<std::vector<torch::Tensor>> member_inputs{leader.inputs};
                     for (const auto* peer : peers) {
                         if (members.size() >= width) break;
                         if (gpu_stage_allowed(lane, *peer->stage) && (!peer->pin || *peer->pin == lane) &&
-                            !peer->stage->oom_devices().count(card.cuda_index()))
+                            !peer->stage->oom_devices().count(card.cuda_index())) {
                             members.push_back(peer->stage);
+                            member_inputs.push_back(peer->inputs);
+                        }
                     }
                     if (members.size() < 2) continue;   // (another lane of the card may take more of them)
                     cards.insert(card.cuda_index());
                     // (in a set only once a card was asked for it: one no card takes may lead its own)
                     for (const auto& member : members) in_a_set.insert(member->id());
-                    plan_cohort_ahead(members, lane, leader.inputs, true);
+                    plan_cohort_ahead(members, lane, member_inputs, true);
                 }
             }
         }
@@ -1917,8 +1931,34 @@ std::optional<std::pair<PlannedOutput, int>> SchedulerDriver::planned_output_of(
 }
 
 void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>>& stages, int lane,
-                                        const std::vector<torch::Tensor>& first_inputs, bool forecast) {
-    if (stages.size() < 2 || lane < 0) return;
+                                        const std::vector<std::vector<torch::Tensor>>& member_inputs, bool forecast) {
+    if (stages.size() < 2 || lane < 0 || member_inputs.empty()) return;
+    const auto& first_inputs = member_inputs.front();
+    // Each member's inputs: its own where it is ready, else what the asker forecast for it, else the first
+    // member's (the fusion rules give every member the first's sizes). WHERE each arrives from is part of the
+    // key (a latent encoded on the other card is copied across: test 10's cohort, one member's encode on
+    // cuda 1, asked another key than the one built ahead from the leader's likeness for all three), so each
+    // member's own is used, and the cards they arrive from are part of what was asked.
+    std::vector<std::vector<torch::Tensor>> sources;
+    std::string arrivals;
+    try {
+        for (std::size_t m = 0; m < stages.size(); ++m) {
+            auto own = stages[m]->state() == StageState::Ready ? stages[m]->retained_inputs(bus_)
+                                                                : std::vector<torch::Tensor>{};
+            const auto whole = [&](const std::vector<torch::Tensor>& inputs) {
+                return inputs.size() == first_inputs.size() &&
+                    std::ranges::all_of(inputs, [](const torch::Tensor& input) { return input.defined(); });
+            };
+            if (!whole(own)) own = m < member_inputs.size() && whole(member_inputs[m]) ? member_inputs[m] : first_inputs;
+            if (!whole(own)) return;   // (the first member's input is not published: nothing to plan from yet)
+            arrivals += '/';
+            for (const auto& input : own)
+                arrivals += input.is_cuda() ? std::to_string(input.get_device()) : std::string("h");
+            sources.push_back(std::move(own));
+        }
+    } catch (const std::exception&) {
+        return;   // (a member no longer queued: nothing of a build made ahead may end the pass)
+    }
     const int cuda = Gpus::instance().lane(lane).card().cuda_index();
     // (every width the pass that forms it may place: all of them, then one fewer each time a card refuses)
     for (auto width = stages.size(); width >= 2; --width) {
@@ -1929,6 +1969,7 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
         std::ranges::sort(ids);
         std::string asked = (forecast ? "f" : "b") + std::to_string(cuda) + "@";
         for (const auto& id : ids) asked += ":" + id;
+        asked += arrivals;   // (asked again when a member's input turns out to arrive from another card)
         const auto now = std::chrono::steady_clock::now();
         // (a cohort that could not be queued is tried again after this long, not at every pass)
         constexpr auto retry = std::chrono::milliseconds(50);
@@ -1966,21 +2007,11 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
             // (a composite reads its members' requests and conditioning, which a peer has from its text
             //  stage on; it changes none of them)
             const auto composite = make_sdxl_denoise_composite(members, std::vector<std::uint64_t>(width, 0));
-            // Each member's inputs as likenesses, so a queued build keeps no latent alive: of its own where it
-            // is ready, else of the first member's (the fusion rules give every member the first's sizes).
-            // Exact ones (fb::likeness: sizes, strides, offset, storage, element type, device), so the key is
-            // the one the formed cohort asks.
+            // As likenesses, so a queued build keeps no latent alive; exact ones (fb::likeness: sizes, strides,
+            // offset, storage, element type, device), so the key is the one the formed cohort asks.
             std::vector<torch::Tensor> inputs;
-            for (const auto& member : members) {
-                auto own = member->state() == StageState::Ready ? member->retained_inputs(bus_)
-                                                                : std::vector<torch::Tensor>{};
-                const bool whole = own.size() == first_inputs.size() &&
-                    std::ranges::all_of(own, [](const torch::Tensor& input) { return input.defined(); });
-                for (std::size_t i = 0; i < first_inputs.size(); ++i) {
-                    if (!first_inputs[i].defined()) throw SdxlCohortUnavailable("the first member's input is not published");
-                    inputs.push_back(fb::likeness(whole ? own[i] : first_inputs[i]));
-                }
-            }
+            for (std::size_t m = 0; m < width; ++m)
+                for (const auto& input : sources[m]) inputs.push_back(fb::likeness(input));
             // (its key being built for another cohort: asked again shortly. Refused, the key given up until a
             //  cohort reads it -- this card has a lane and planning runs, or the pass had ended above: asked
             //  again after a second, by when one may have)
@@ -3642,7 +3673,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                         std::vector<std::shared_ptr<Stage>> waited;
                         for (const auto& member : best.members) waited.push_back(member.stage);
                         for (const auto& peer : best.future) waited.push_back(peer);
-                        plan_cohort_ahead(waited, best.lane, original_inputs, false);
+                        plan_cohort_ahead(waited, best.lane, {original_inputs}, false);
                     }
                     std::lock_guard lock(mu_);
                     if (!admitted_barrier

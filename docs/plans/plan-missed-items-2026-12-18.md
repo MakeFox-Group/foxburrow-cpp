@@ -948,6 +948,15 @@ Work is engine-first within a tier so one build and one test round cover as much
     it only as the stage's last build); the recorded plan is the least of {streamed, tiled}, the
     selector's own tie-break; comments, include order. Not defects (traced by the audit): one spare
     wake for a time already taken up; the end-of-pass erase.
+  - **TEST 10 (build 0387ff59, 23:02, a prod video running beside it) 6/6, settle 0 differences,
+    forecasts 0 misses; `sdxl_cohort` hit 2: round 2 placed at width 3, round 1 at width 2.** Round 1's
+    width 3 was built ahead (key e51dab3face03709) and the formed cohort asked b43646f3f5a4c058: one
+    member's encode had run on cuda 1, so its latent arrives from the other card, which is part of the
+    key, and the build ahead gave every pending member the leader's likeness. FIX WRITTEN: each member
+    is planned from its own forecast inputs; the cards they arrive from are part of what was asked (so
+    a change asks again); a likeness made from a producer not yet placed is worked out once more when
+    its producers are placed. Limit, stated: a cohort whose members arrive from different cards has a
+    key per ORDER of its members, and one order is built ahead.
   - **AUDIT 15 (91354290, 957caf6c) 12-18: 0 CRITICAL, 0 HIGH; 1 MEDIUM, 3 LOW, 2 NIT.** Confirmed: the
     three declared pictures equal what their stages publish. Fixed: a stage remembered as asked ahead
     still has its cards asked every pass (a card that refused then, or was offline, was never asked);

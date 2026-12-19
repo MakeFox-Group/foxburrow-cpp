@@ -390,13 +390,14 @@ private:
     // A cohort that may form: its composites, at every width from all of `stages` down to two (a cohort
     // narrows to what a card takes), are planned on `lane`'s card before it forms, so the pass that forms
     // it reads a built plan (plan item 2.5c). Asked where a cohort can be seen coming: while its members'
-    // producers still run (the pass that plans pending stages ahead: `first_inputs` the first member's
-    // forecast inputs), and while it waits for peers at its barrier (`stages`: the ready members, then the
+    // producers still run (the pass that plans pending stages ahead), and while it waits for peers at its barrier (`stages`: the ready members, then the
     // peers it waits for).
     // `forecast`: asked from the pass that plans ahead; each of the two askers keeps its own entry of
     // cohort_ahead_asked_, so what one could not have built yet is still asked by the other.
+    // `member_inputs`: per member of `stages`, the inputs the asker knows for it (the first's always; a
+    // member with none takes the first's, and a ready member its own from the bus).
     void plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>>& stages, int lane,
-                           const std::vector<torch::Tensor>& first_inputs, bool forecast);
+                           const std::vector<std::vector<torch::Tensor>>& member_inputs, bool forecast);
     // (tick thread only) Pairs of pending stages found to fuse (sdxl_denoise_fusion_compatible: a pair that
     // fuses stays so), so the pass that plans ahead asks each pair once; and the pairs found not to, each
     // with when it is compared again (a peer's prompt may have been encoded since).
@@ -408,6 +409,7 @@ private:
     struct AskedAhead {
         std::vector<torch::Tensor> inputs;   // (kept for what asks again: every likeness exact, fb::likeness)
         bool cohort = false;
+        bool chained = false;   // (an input the likeness of a producer not placed then: its card was a guess)
     };
     static constexpr int kAheadUnpreparedAsks = 5;
     std::unordered_map<StageId, AskedAhead> asked_ahead_;

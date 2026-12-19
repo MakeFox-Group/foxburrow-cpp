@@ -3139,7 +3139,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             // (the pool trace's other half: a smaller request taking a block of the traced size is invisible to
             //  the growth record, and it is what makes the NEXT request of that size grow the pool. Logged once
             //  the reuse is complete; a record that fails is lost, never the allocation.)
-            if (pool.execution_workspace && block.span.bytes > bytes)
+            if (pool.execution_workspace && block.span.bytes > reuse_asked)
                 if (const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
                     threshold && block.span.bytes >= threshold) {
                     try {

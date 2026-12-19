@@ -1,6 +1,7 @@
 // Training job stages. See train_job.hpp for how a training job relates to a
 // generation job, and train_state.hpp for the trainable state.
 
+#include "foxburrow/model_file_unreadable.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/train_job.hpp"
@@ -5274,7 +5275,7 @@ private:
 // the job: a file that trains well and loads wrong is not a result.
 void verify_export(const TrainJob& job, const std::filesystem::path& path, const TrainState& state) {
     torch::NoGradGuard no_grad;
-    const auto file = SafetensorsFile::open(path);
+    const auto file = read_own_file([&] { return SafetensorsFile::open(path); });
     if (!file) throw std::runtime_error("training export cannot be read back");
     auto lora = std::make_shared<Weights>(path.filename().string(), "", torch::kHalf, -1);
     lora->set_storage_allocator(file->storage_allocator());

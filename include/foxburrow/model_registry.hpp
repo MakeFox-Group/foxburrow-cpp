@@ -398,8 +398,9 @@ enum class LoraVerdict {
     Ready,     // Ready as a LoRA with the asked hash
     Never,     // will never be that LoRA: Ready as another kind or another hash, or failed with a defect of
                // these bytes
-    Pending,   // anything else: being read, a read that failed and is retried, an entry of another file, no
-               // entry, no file
+    Unreadable,  // these bytes could not be read here (Failed with no defect: withdrawn, or a read that failed;
+                 // tried again by the sweep and, if withdrawn, when it opens again)
+    Pending,   // anything else: being read, an entry of another file, no entry, no file
 };
 
 // Where a path is visible: its namespace, whether it is a private LoRA, and whether its place is one
@@ -887,11 +888,24 @@ private:
                            Departure& departure);
     // Says a departure (ModelRemoved for the name, the promotions). With mu_ released.
     void publish_departure(const Departure& departure);
-    // The files a job could not open or read (model_file_unreadable.hpp's hook), withdrawn by the watcher
-    // thread when they still cannot be opened (withdraw_unreadable).
-    std::mutex                         unreadable_mu_;
-    std::vector<std::filesystem::path> unreadable_q_;
+    // THE FILES A JOB COULD NOT OPEN OR READ (model_file_unreadable.hpp's list), taken by the watcher thread
+    // at each turn: one still unopenable is withdrawn (a Ready entry Failed with no defect, its fpcache row
+    // dropped, so only a READ brings it back, never the row that vouched for the bytes); one gone from its
+    // path is forgotten. Each withdrawn file is tried again by the watcher (readable_again) from
+    // kWithdrawnFirstTry, the wait doubling to kWithdrawnLongestWait, besides every sweep's retry of a failed
+    // read. Both, and `withdrawn_`, are the watcher thread's alone.
+    struct Withdrawn {
+        std::chrono::steady_clock::time_point next;
+        std::chrono::seconds wait;
+    };
+    static constexpr std::chrono::seconds kWithdrawnFirstTry{10};
+    static constexpr std::chrono::seconds kWithdrawnLongestWait{30 * 60};
+    std::unordered_map<std::string, Withdrawn> withdrawn_;
     void withdraw_unreadable();
+    // The withdrawn files whose time has come and that open now (the watcher tracks each as a file written
+    // there, so it is read again once it settles); one gone from its path is forgotten, one Ready again by
+    // another road (its own events) is let go.
+    std::vector<std::filesystem::path> readable_again();
 
     // Hashing-progress reporter. `note_hash_enqueued` is called once per file
     // pushed onto the hash queue (bumps the batch total + opens a batch if one

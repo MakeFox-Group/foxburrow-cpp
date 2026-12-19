@@ -1,5 +1,6 @@
 #include "foxburrow/train_state.hpp"
 
+#include "foxburrow/model_file_unreadable.hpp"
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/component_id.hpp"
@@ -886,7 +887,7 @@ std::int64_t read_train_state_step(const TrainParams& params) {
     std::error_code error;
     if (!std::filesystem::exists(path, error))
         throw std::runtime_error("no committed training state for job '" + params.resume_job + "'");
-    const auto file = SafetensorsFile::open_header(path);
+    const auto file = read_own_file([&] { return SafetensorsFile::open_header(path); });
     if (!file) throw std::runtime_error("training state of job '" + params.resume_job + "' is unreadable");
     if (state_field(*file, "request_digest") != params.request_digest)
         throw std::runtime_error("the committed training state of job '" + params.resume_job
@@ -907,7 +908,7 @@ std::int64_t read_train_state_step(const TrainParams& params) {
 }
 
 void load_train_state(const TrainParams& params, TrainState& state) {
-    const auto file = SafetensorsFile::open(train_state_path(params.resume_job));
+    const auto file = read_own_file([&] { return SafetensorsFile::open(train_state_path(params.resume_job)); });
     if (!file) throw std::runtime_error("training state of job '" + params.resume_job + "' is unreadable");
     if (state_field(*file, "request_digest") != params.request_digest
         || state_field(*file, "layout_digest") != layout_digest(state))

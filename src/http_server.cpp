@@ -5443,7 +5443,14 @@ bool handle_private_lora_upload(tcp::socket& socket,
     // answer, a duplicate upload's answer and the readiness said alike.
     const auto verdict = [&]() { return foxburrow::lora_verdict(dest, sha256); };
     std::error_code fec;
+    // (a file at the place this burrow cannot read is REPLACED by the upload: the bytes sent are the ones it
+    // lacks; a copy it wrote itself and still cannot read is refused below, so a sender's wait ends)
+    bool replace_unreadable = false;
     if (std::filesystem::exists(dest, fec)) {
+        const auto found = verdict();
+        replace_unreadable = found == foxburrow::LoraVerdict::Unreadable;
+    }
+    if (!replace_unreadable && std::filesystem::exists(dest, fec)) {
         const auto found = verdict();
         if (found == foxburrow::LoraVerdict::Never) {
             // (a file at the place that will never be this LoRA, one a refusal could not remove)
@@ -5516,9 +5523,11 @@ bool handle_private_lora_upload(tcp::socket& socket,
         return keep_alive;
     }
     // Publish without clobber. EEXIST means a concurrent upload of the same
-    // content landed first, which is the same bytes by construction.
-    const bool linked = ::link(tmp.c_str(), dest.c_str()) == 0;
-    if (!linked && errno != EEXIST) {
+    // content landed first, which is the same bytes by construction. (An unreadable file there is
+    // replaced: by these verified bytes, over it.)
+    const bool linked = replace_unreadable ? ::rename(tmp.c_str(), dest.c_str()) == 0
+                                           : ::link(tmp.c_str(), dest.c_str()) == 0;
+    if (!linked && (replace_unreadable || errno != EEXIST)) {
         const int e = errno;
         std::filesystem::remove(tmp, fec);
         send(http::status::internal_server_error, keep_alive,
@@ -5546,7 +5555,15 @@ bool handle_private_lora_upload(tcp::socket& socket,
         return keep_alive;
     }
     // (a file another upload linked: ready only as a Ready LoRA of this hash, never as any Ready entry)
-    const bool ready = adoption == foxburrow::Adoption::Ready || verdict() == foxburrow::LoraVerdict::Ready;
+    const auto now_verdict = verdict();
+    if (adoption != foxburrow::Adoption::Ready && now_verdict == foxburrow::LoraVerdict::Unreadable) {
+        spdlog::warn("http[{}] {} upload {} refused: this burrow cannot read the copy it wrote ({})",
+                     conn_id, what, sha256, dest.string());
+        send(http::status::unprocessable_entity, keep_alive,
+             err_json("this burrow cannot read the " + what + " it stored", "unreadable"));
+        return keep_alive;
+    }
+    const bool ready = adoption == foxburrow::Adoption::Ready || now_verdict == foxburrow::LoraVerdict::Ready;
     spdlog::info("http[{}] {} upload {} ({:.1f} MiB) -> {} ({})",
                  conn_id, what, sha256, total / 1048576.0, dest.string(), ready ? "ready" : "not ready yet");
     // (said stored only when ready, as the public upload: a concurrent upload's file still being read may

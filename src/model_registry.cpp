@@ -25,7 +25,6 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <fstream>
 #include <limits>
 #include <set>
@@ -1210,7 +1209,6 @@ ModelRegistry::~ModelRegistry() {
     // kernel holds that stat(). Bounding that needs async or timeout-wrapped
     // I/O, which the walk does not have; what is fixed is the common case,
     // where the wait was the whole remaining tier rather than one entry.
-    if (watch_thread_.joinable()) set_model_file_unreadable_hook({});
     if (scan_thread_.joinable()) scan_thread_.join();
     for (auto& t : hashers_) if (t.joinable()) t.join();
     reconcile_cv_.notify_all();
@@ -1459,11 +1457,6 @@ void ModelRegistry::start() {
             add_watch_tree_locked(d);
         }
         watch_thread_ = std::thread(&ModelRegistry::watch_loop, this);
-        // (a file a job could not open or read is withdrawn by the watcher thread: withdraw_unreadable)
-        set_model_file_unreadable_hook([this](const std::filesystem::path& path) {
-            std::lock_guard lock(unreadable_mu_);
-            unreadable_q_.push_back(path);
-        });
     } else {
         spdlog::warn("registry: inotify_init1 failed; live model discovery disabled");
     }
@@ -1719,6 +1712,7 @@ void ModelRegistry::watch_loop() {
             break;
         }
         withdraw_unreadable();
+        for (const auto& again : readable_again()) do_track_create(again, /*written=*/true);
         if (r == 0) { sweep_settled(); sweep_pending_moves(); continue; }
         ssize_t n = ::read(inotify_fd_, buf, sizeof(buf));
         if (n <= 0) { sweep_settled(); sweep_pending_moves(); continue; }
@@ -3798,18 +3792,19 @@ void ModelRegistry::publish_departure(const Departure& departure) {
 }
 
 void ModelRegistry::withdraw_unreadable() {
-    std::vector<std::filesystem::path> paths;
-    {
-        std::lock_guard lock(unreadable_mu_);
-        paths.swap(unreadable_q_);
-    }
-    for (const auto& path : paths) {
+    for (const auto& path : take_model_files_unreadable()) {
         // (readable now: a failure of a moment, or a file written there since, whose own events answer)
         if (const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
             ::close(fd);
             continue;
         }
         const int err = errno;
+        if (machine_errno(err)) continue;   // (the machine's failure says nothing of the file: kept)
+        if (err == ENOENT || err == ENOTDIR) {
+            // (gone from its path, whatever its watcher heard: forgotten, as its removal would have been)
+            forget_path(path.string());
+            continue;
+        }
         Departure departure;
         {
             std::unique_lock lock(mu_);
@@ -3818,10 +3813,44 @@ void ModelRegistry::withdraw_unreadable() {
             if (it == by_path_.end() || it->second->status != HashStatus::Ready) continue;
             fail_entry_locked(it->second, std::nullopt, departure);
         }
-        spdlog::warn("registry: {} cannot be read ({}): withdrawn until a read of it succeeds (the sweep "
-                     "reads it again)", path.string(), std::strerror(err));
+        if (auto* cache = cache_for_dir(path.parent_path())) cache->erase_entry(path.filename().string());
+        withdrawn_[path.string()] = Withdrawn{std::chrono::steady_clock::now() + kWithdrawnFirstTry,
+                                              kWithdrawnFirstTry};
+        spdlog::warn("registry: {} cannot be read ({}): withdrawn until a read of it succeeds",
+                     path.string(), std::generic_category().message(err));
         publish_departure(departure);
     }
+}
+
+std::vector<std::filesystem::path> ModelRegistry::readable_again() {
+    std::vector<std::filesystem::path> again;
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = withdrawn_.begin(); it != withdrawn_.end();) {
+        if (now < it->second.next) { ++it; continue; }
+        bool still_withdrawn = false;
+        {
+            std::shared_lock lock(mu_);
+            const auto entry = by_path_.find(it->first);
+            still_withdrawn = entry != by_path_.end() && entry->second->status == HashStatus::Failed;
+        }
+        if (!still_withdrawn) { it = withdrawn_.erase(it); continue; }
+        if (const int fd = ::open(it->first.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
+            ::close(fd);
+            spdlog::info("registry: {} opens again: read again once it settles", it->first);
+            again.emplace_back(it->first);
+            it = withdrawn_.erase(it);
+            continue;
+        }
+        if (errno == ENOENT || errno == ENOTDIR) {
+            forget_path(it->first);
+            it = withdrawn_.erase(it);
+            continue;
+        }
+        it->second.wait = std::min(it->second.wait * 2, kWithdrawnLongestWait);
+        it->second.next = now + it->second.wait;
+        ++it;
+    }
+    return again;
 }
 
 std::optional<ModelEntry> ModelRegistry::ready_file(const std::filesystem::path& path) const {
@@ -3850,6 +3879,7 @@ LoraVerdict ModelRegistry::lora_verdict(const std::filesystem::path& path, std::
     if (e.status == HashStatus::Ready && of_it(e.file_version))
         return e.kind == ModelKind::LoRA && ascii_iequals(e.sha256, sha256) ? LoraVerdict::Ready : LoraVerdict::Never;
     if (e.status == HashStatus::Failed && of_it(e.defect_version)) return LoraVerdict::Never;
+    if (e.status == HashStatus::Failed && !e.defect_version && of_it(e.file_version)) return LoraVerdict::Unreadable;
     return LoraVerdict::Pending;
 }
 

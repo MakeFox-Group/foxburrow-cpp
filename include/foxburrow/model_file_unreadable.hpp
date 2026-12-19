@@ -1,35 +1,62 @@
 #pragma once
 
+#include <cerrno>
 #include <filesystem>
-#include <functional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 namespace foxburrow {
 
 // A MODEL FILE THE BURROW CANNOT OPEN OR READ (gone since it was found, no permission, an I/O error): it is
 // not ready here, whatever the registry last said. Its message starts with kModelFileUnreadable, which
 // classify_error maps to ModelNotFound (the bot sends the job to a burrow that has the file ready, or ends it
-// as one no burrow has), and the registry is told through the hook, so it withdraws the file until a read of
-// it succeeds again (the sweep retries a read that failed with no defect).
+// as one no burrow has), and the path joins the unreadable list, which the registry's watcher takes and
+// withdraws (until a read of it succeeds again: the sweep reads a file that failed with no defect again).
 inline constexpr std::string_view kModelFileUnreadable = "model file unreadable: ";
 
 class ModelFileUnreadable : public std::system_error {
 public:
-    ModelFileUnreadable(int err, std::filesystem::path path, const std::string& what)
-        : std::system_error(err, std::generic_category(), what), path_(std::move(path)) {}
+    // (`operation`: "op(path)"; the message is kModelFileUnreadable + operation + the errno's words)
+    ModelFileUnreadable(int err, std::filesystem::path path, std::string operation)
+        : std::system_error(err, std::generic_category(), std::string(kModelFileUnreadable) + operation),
+          path_(std::move(path)), operation_(std::move(operation)) {}
     const std::filesystem::path& path() const noexcept { return path_; }
+    const std::string& operation() const noexcept { return operation_; }
 
 private:
     std::filesystem::path path_;
+    std::string operation_;
 };
 
-// The registry's hook (one at a time; an empty function clears it). Called on the failing thread with no lock
-// of the thrower's held; it must only queue the path.
-void set_model_file_unreadable_hook(std::function<void(const std::filesystem::path&)> hook);
+// An errno of the MACHINE, not of the file (descriptors or memory run out, a call interrupted): a failure of
+// a moment that says nothing of the file, so never "not ready here" (prod 2026-08-16: descriptors ran out and
+// every job failed "Too many open files"; read as a file's failure, every model would have been withdrawn).
+constexpr bool machine_errno(int err) noexcept {
+    return err == EMFILE || err == ENFILE || err == ENOMEM || err == ENOBUFS || err == EINTR || err == EAGAIN;
+}
 
-// Tells the hook, then throws ModelFileUnreadable for `op` ("open", "pread") of `path` with `err`.
-[[noreturn]] void throw_model_file_unreadable(int err, const std::filesystem::path& path, std::string_view op);
+// THE ONE THROW of a failed open or read of a model file (`op`: "open", "pread", "stat"): with an errno of the
+// file, the path joins the unreadable list and ModelFileUnreadable is thrown; with one of the machine, a plain
+// std::system_error ("op(path)"), as any failure a retry may get past.
+[[noreturn]] void throw_model_file_error(int err, const std::filesystem::path& path, std::string_view op);
+
+// Takes the unreadable list (each path once, however many reads of it failed), leaving it empty. The
+// registry's watcher, the one taker.
+std::vector<std::filesystem::path> take_model_files_unreadable();
+
+// READS ONE OF THE BURROW'S OWN FILES (a training's committed state, its export) through the model-file
+// readers: a failure to read it is that work's, a fault a retry may get past, never "a model this burrow
+// lacks" (which would end the training and release its dataset and state).
+template <class Read>
+auto read_own_file(Read&& read) -> decltype(read()) {
+    try {
+        return std::forward<Read>(read)();
+    } catch (const ModelFileUnreadable& unreadable) {
+        throw std::system_error(unreadable.code(), unreadable.operation());
+    }
+}
 
 }  // namespace foxburrow

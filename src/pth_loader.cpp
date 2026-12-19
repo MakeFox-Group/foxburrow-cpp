@@ -31,7 +31,7 @@ public:
                        std::optional<FileVersion> expected)
         : path_(path) {
         fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd_ < 0) throw_model_file_unreadable(errno, path_, "open");
+        if (fd_ < 0) throw_model_file_error(errno, path_, "open");
         try {
             const auto version = FileVersion::read_descriptor(fd_);
             if (!version || !std::in_range<std::size_t>(version->size) ||
@@ -61,7 +61,7 @@ public:
                                        static_cast<off_t>(position + done));
             if (count < 0) {
                 if (errno == EINTR) continue;
-                throw std::system_error(errno, std::generic_category(), "read(" + path_.string() + ")");
+                throw_model_file_error(errno, path_, "pread");
             }
             if (count == 0)
                 throw std::runtime_error("pth source truncated while reading: " + path_.string());
@@ -70,7 +70,9 @@ public:
         return done;
     }
     void require_unchanged() const {
-        if (FileVersion::read_descriptor(fd_) != version_ || FileVersion::read(path_) != version_)
+        const auto now = FileVersion::read(path_);
+        if (!now) throw_model_file_error(ENOENT, path_, "stat");   // (gone from its path while read)
+        if (FileVersion::read_descriptor(fd_) != version_ || *now != version_)
             throw std::runtime_error("pth source changed while reading: " + path_.string());
     }
 

@@ -1,4 +1,5 @@
 #include "foxburrow/ascii_case.hpp"
+#include "foxburrow/model_file_unreadable.hpp"
 #include "foxburrow/prompt_embeddings.hpp"
 
 #include <nlohmann/json.hpp>
@@ -22,11 +23,14 @@ constexpr std::uint64_t kMaxHeaderBytes = 16 * 1024 * 1024;
 constexpr std::uintmax_t kMaxFileBytes = kMaxPromptEmbeddingBytes;
 
 std::vector<char> read_file(const std::filesystem::path& path) {
-    const auto size = std::filesystem::file_size(path);
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (error) throw_model_file_error(error.value(), path, "stat");
     if (size < 8 || size > kMaxFileBytes)
         throw NotAPromptEmbedding("size " + std::to_string(size) + " is not that of an embedding");
     std::vector<char> bytes(static_cast<std::size_t>(size));
     std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) throw_model_file_error(errno, path, "open");
     if (!in.read(bytes.data(), static_cast<std::streamsize>(size)) || in.peek() != std::char_traits<char>::eof())
         throw std::runtime_error("read failed (or the file changed while it was read)");
     return bytes;

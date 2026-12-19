@@ -29,6 +29,7 @@
 #include <unordered_set>
 #include <thread>
 #include <mutex>
+#include <set>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -115,27 +116,29 @@ std::shared_ptr<SafetensorsFile> shared_source_file(const std::string& content,
 }
 
 
-std::mutex unreadable_hook_mu;
-std::function<void(const std::filesystem::path&)> unreadable_hook;
+// THE UNREADABLE LIST (model_file_unreadable.hpp): each path once, until the registry's watcher takes it
+std::mutex unreadable_mu;
+std::set<std::filesystem::path> unreadable_paths;
 
 }  // namespace
 
-void set_model_file_unreadable_hook(std::function<void(const std::filesystem::path&)> hook) {
-    std::lock_guard lock(unreadable_hook_mu);
-    unreadable_hook = std::move(hook);
+void throw_model_file_error(int err, const std::filesystem::path& path, std::string_view op) {
+    std::string operation = std::string(op) + "(" + path.string() + ")";
+    if (machine_errno(err)) throw std::system_error(err, std::generic_category(), operation);
+    try {
+        std::lock_guard lock(unreadable_mu);
+        unreadable_paths.insert(path);
+    } catch (...) {}   // (out of memory noting it: the failure itself is still said)
+    throw ModelFileUnreadable(err, path, std::move(operation));
 }
 
-void throw_model_file_unreadable(int err, const std::filesystem::path& path, std::string_view op) {
-    std::function<void(const std::filesystem::path&)> hook;
+std::vector<std::filesystem::path> take_model_files_unreadable() {
+    std::set<std::filesystem::path> taken;
     {
-        std::lock_guard lock(unreadable_hook_mu);
-        hook = unreadable_hook;
+        std::lock_guard lock(unreadable_mu);
+        taken.swap(unreadable_paths);
     }
-    if (hook) {
-        try { hook(path); } catch (...) {}   // (telling the registry never replaces the failure itself)
-    }
-    throw ModelFileUnreadable(err, path,
-                              std::string(kModelFileUnreadable) + std::string(op) + "(" + path.string() + ")");
+    return {taken.begin(), taken.end()};
 }
 
 std::shared_ptr<SafetensorsFile> ModelSource::read() const {
@@ -532,7 +535,7 @@ SafetensorsReadSession::SafetensorsReadSession(std::filesystem::path path,
     : path_(std::move(path)), header_(std::move(header)) {
     if (!header_) throw std::invalid_argument("bounded source reader requires verified metadata");
     fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd_ < 0) throw_model_file_unreadable(errno, path_, "open");
+    if (fd_ < 0) throw_model_file_error(errno, path_, "open");
     const auto version = FileVersion::read_descriptor(fd_);
     if (!version || *version != header_->source_version()) {
         ::close(fd_); fd_ = -1;
@@ -578,7 +581,7 @@ void SafetensorsReadSession::read_into(std::string_view key,
             const auto count = ::pread(fd_, target + done, bytes - done,
                                       static_cast<off_t>(offset + read + done));
             if (count < 0 && errno == EINTR) continue;
-            if (count < 0) throw_model_file_unreadable(errno, path_, "pread");
+            if (count < 0) throw_model_file_error(errno, path_, "pread");
             if (!count) throw std::runtime_error("short bounded source read: " + path_.string());
             done += static_cast<std::size_t>(count);
         }
@@ -641,7 +644,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
     // out of that buffer -- never a stream that faults back into host RAM behind
     // our back.
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) throw_model_file_unreadable(errno, path, "open");
+    if (fd < 0) throw_model_file_error(errno, path, "open");
     struct FdCloser {
         int fd;
         ~FdCloser() { if (fd >= 0) ::close(fd); }
@@ -771,7 +774,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
                                                     off + static_cast<off_t>(begin + done));
                         if (got < 0) {
                             if (errno == EINTR) continue;
-                            throw_model_file_unreadable(errno, path, "pread");
+                            throw_model_file_error(errno, path, "pread");
                         }
                         if (got == 0)
                             throw std::runtime_error("unexpected EOF reading " + path.string());

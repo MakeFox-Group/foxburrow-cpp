@@ -1151,10 +1151,11 @@ std::vector<std::shared_ptr<Stage>> UpscaleJob::decompose(const StageDecomposerC
 // ============================================================================
 
 WorkClass work_class_of(const Job& job, const Stage& stage) {
+    // The kind first: a training run is a GenerateJob of its model's family, and is of no family (it counts
+    // under the train group, and is no image family's work for the drains and the image_families limit).
+    if (job.kind() != JobKind::Generate && job.kind() != JobKind::Unknown) return {job.kind(), ModelFamily::Unknown};
     if (const auto* generate = dynamic_cast<const GenerateJob*>(&job)) return {job.kind(), generate->family()};
-    if (job.kind() == JobKind::Generate || job.kind() == JobKind::Unknown)
-        return {job.kind(), stage.model_ref().family};
-    return {job.kind(), ModelFamily::Unknown};
+    return {job.kind(), stage.model_ref().family};
 }
 
 GenerateJob::GenerateJob(JobId id, ModelFamily family, GenerateParams params)

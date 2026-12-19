@@ -257,7 +257,8 @@ torch::Tensor lanczos_resize_u8(const torch::Tensor& src, int new_h, int new_w) 
 
     unfunded_allocation_failed = false;
     if (!stbir_resize_extended(&r)) {
-        // (its arguments were checked above: what it can still fail on is its own allocation, the host's)
+        // (its arguments were checked above, and its sizes are bounded by the engine's edge limits, far below
+        // what its int arithmetic refuses: what it can still fail on is its own allocation, the host's)
         if (std::exchange(unfunded_allocation_failed, false))
             throw foxburrow::JobFailure(foxburrow::ErrorReason::HostFull, "image resize: out of host memory");
         throw std::logic_error("stbir_resize_extended failed with its arguments checked and its memory given");

@@ -314,7 +314,6 @@ std::size_t Gpu::evict_foreign_video_dits(ModelSubkind keep) {
     return freed;
 }
 
-
 TenancyPins Gpu::pin(const std::vector<TenantId>& tenants) {
     return TenancyPins(device().index(), tenants);
 }
@@ -974,7 +973,7 @@ std::vector<TenantId> Gpu::tokens_for(const std::vector<ContentKey>& keys) const
 // nowhere. It was not joinable, and this is the missing half.
 bool Gpu::key_matches_entry(const ContentKey& k, const ResidentComponent& e) noexcept {
     if (k.hash.valid()) return e.payload.valid() && k.hash == e.payload;
-    if (k.ref.label.empty() || e.label != k.ref.label) return false;
+    if (k.ref.label.empty() || e.label != k.ref.label || k.ref.subkind == ModelSubkind::Unknown) return false;
     // (by the row's TYPED kind, the loaders' own: the strings a row is spelled by for /vram -- "unet" for
     // SdxlUnet, "qwen3" for AnimaQwen3, the SDXL VAE's family "vae" -- are display only and disagreed with the
     // enum's names, which this compared through a prefix-stripping accommodation)
@@ -2341,7 +2340,7 @@ bool Gpu::claim_tag_stage(const Stage& stage, const std::vector<torch::Tensor>& 
     if (!seat_plan || !seat_plan->complete) { reason = "this card's tagger is not loaded in its seat"; return false; }
     auto plan = *seat_plan;
     // (its execution is the seat's, read under the lock below)
-    auto made = make_stage_claim_(stage, "tag", inputs, nullptr, reason);
+    auto made = make_stage_claim_(stage, WorkClass{JobKind::Tag, ModelFamily::Unknown}, inputs, nullptr, reason);
     if (!made) return false;
     StageClaim claim = std::move(*made);
     claim.budget = fb::VmmSpace::ExecutionBudget{{plan.durable_bytes(), plan.workspace_bytes(),
@@ -2669,7 +2668,7 @@ void Gpu::EncodeHold::release() noexcept {
     earmark = 0;
 }
 
-std::optional<Gpu::StageClaim> Gpu::make_stage_claim_(const Stage& stage, const std::string& family,
+std::optional<Gpu::StageClaim> Gpu::make_stage_claim_(const Stage& stage, WorkClass work,
     const std::vector<torch::Tensor>& inputs, std::shared_ptr<const std::string> execution,
     std::string& reason) const {
     StageClaim claim;

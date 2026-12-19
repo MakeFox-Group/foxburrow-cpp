@@ -302,7 +302,8 @@ constexpr std::string_view to_wire(ParallelKey key) {
 constexpr std::optional<ParallelKey> parallel_key_from_wire(std::string_view word) {
     if (word == "tags") word = "tag";
     if (const auto group = value_of(kParallelGroupWords, word)) return ParallelKey::group_of(*group);
-    if (const auto family = family_from_string(word); family != ModelFamily::Unknown) return ParallelKey::of(family);
+    // (a family this daemon runs: a LoRA architecture's name caps nothing)
+    if (const auto family = family_from_string(word); family_has_pipeline(family)) return ParallelKey::of(family);
     return std::nullopt;
 }
 using ParallelLimits = std::map<ParallelKey, int>;

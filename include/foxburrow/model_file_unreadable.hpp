@@ -67,10 +67,12 @@ std::vector<UnreadableFile> take_model_files_unreadable();
 std::optional<FileVersion> model_file_version_now(const std::filesystem::path& path);
 
 // READS OR WRITES ONE OF THE BURROW'S OWN FILES (a training's committed state, its checkpoints and export)
-// through the model-file readers and the writer: a failure is that work's, OwnFileFailed, a fault a retry here
-// may get past (retried and charged, the state being here). Never "a model this burrow lacks" (which would end
-// the training and release its dataset and state), and never the disk's DiskWriteFailed (a capacity bounce,
-// uncharged, to a burrow that has none of the run's state).
+// through the model-file readers and the writer: a failure is that work's, OwnFileFailed. Where it reaches the
+// job (the resume's reads, the export's write), a retry here may get past it (retried and charged, the state
+// being here). Never "a model this burrow lacks" (which would end the training and release its dataset and
+// state), and never the disk's DiskWriteFailed (a capacity bounce, uncharged, to a burrow that has none of the
+// run's state). (The committed state's write runs on the saver thread, which logs a failure under this reason
+// and goes on: the last state written stays the one a resume picks up.)
 template <class Access>
 auto own_file(Access&& access) -> decltype(access()) {
     try {

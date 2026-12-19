@@ -772,7 +772,7 @@ public:
     // card is the same file every checkpoint wants. Matching on payload answers
     // the question directly instead of by string comparison.
     // Key->entry predicate: CONTENT when the key carries a payload, REFERENCE
-    // (family, subkind, label) when it does not. See the definition in gpu.cpp
+    // (label, typed subkind) when it does not. See the definition in gpu.cpp
     // for why both forms exist and which caller wants which.
     [[nodiscard]] static bool key_matches_entry(const ContentKey& k,
                                                 const ResidentComponent& e) noexcept;

@@ -445,7 +445,7 @@ sdxl_keep_keys(const Stage& stage, std::initializer_list<SdxlComp> comps)
 // stubs and the keep_set -> tokens_for -> reserve chain was unjoinable.
 //
 // A key with no payload resolves through Gpu::key_matches_entry's REFERENCE arm
-// (family, subkind, label). That is the right predicate here: a stage is not
+// (label, typed subkind). That is the right predicate here: a stage is not
 // asking whether someone else's byte-identical copy would do, it is asking not
 // to have its own weights evicted mid-forward.
 inline std::vector<foxburrow::ContentKey>
@@ -910,8 +910,8 @@ private:
 // hires (run hires_denoise_only on ctx->hires_x_pre_noise, consuming the supplied-latent marker); absent →
 // base (generate_base_no_decode rolls noise). Both write x_final to the ctx + publish a marker for the
 // downstream vae_decode. The op_tag carries the base/hires split (sdxl_denoise_base / sdxl_denoise_hires)
-// so queue_stages timing AND the live label stay exactly as before — stage_kind_from_op_tag strips the
-// family prefix and maps each — with no runtime kind override needed (hires is known at decompose time,
+// so queue_stages timing AND the live label stay exactly as before — each step's row gives its kind —
+// with no runtime kind override needed (hires is known at decompose time,
 // unlike the VRAM-driven VAE_DECODE_TILED).
 class SdxlDenoiseStage : public Stage {
 public:

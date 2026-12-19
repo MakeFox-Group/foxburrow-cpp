@@ -66,6 +66,7 @@ SYNC_TIMEOUT_SECONDS=20
 READ_TIMEOUT_SECONDS=2
 NVSMI_TIMEOUT_SECONDS=15
 LOG_READER=/usr/local/lib/gpu-bus-watchdog/daemon_log.py
+LOG_READ_TIMEOUT_SECONDS=10
 KERNEL_PATTERN='NVRM: (Xid \(PCI:[0-9A-Fa-f:.]+\): (79|119|120), |Xid \(PCI:[0-9A-Fa-f:.]+\): 154, GPU recovery action changed from .* to 0x[0-9A-Fa-f]+ \((OS|Node) Reboot\)|.*GPU has fallen off the bus|.*requiring os reboot to recover|.*NV_ERR_GPU_IS_LOST|.*Check whether GPU is present on the bus|.*(GSP RM|LibOS) heartbeat timed out|.*Consistently Bad TimeLo value ffffffff)'
 BURROW_PATTERN='Returning 999 \(CUDA_ERROR_UNKNOWN\) from cuInit|no CUDA devices available'
 
@@ -122,16 +123,23 @@ for dev in /sys/bus/pci/devices/*; do
 done
 # The burrow log is read from where it ended when the watchdog started (it
 # outlives reboots; older lines are other boots'): a mark of the reader's, moved
-# on at each poll. No mark yet (the log not there yet) means the next poll takes
-# one; a window the reader cannot give whole is said in the journal and the
-# mark taken again (never a reboot on it).
-if [ -n "$BURROW_LOG" ] && [ ! -r "$LOG_READER" ]; then
-    echo "--burrow-log needs the log reader at $LOG_READER (install tools/testset/daemon_log.py there)" >&2
-    exit 2
-fi
+# on at each poll. A log not there yet is marked at its start (--absent-ok), so
+# whatever the burrow writes once it appears is read, its first lines included.
+# A poll the reader cannot answer keeps the mark and says so in the journal; a
+# window the reader reports lost (exit 3: segments removed unread) is said and
+# marked again. Never a reboot on a reader's failure, never on an old line.
+# Without the reader installed the burrow check is OFF, said at start and in
+# --check-once; every other check still runs.
 BURROW_MARK=""
-burrow_mark() { BURROW_MARK=$(python3 -I "$LOG_READER" mark "$BURROW_LOG" 2>/dev/null) || BURROW_MARK=""; }
-[ -n "$BURROW_LOG" ] && burrow_mark
+BURROW_CHECK_OFF=""
+if [ -n "$BURROW_LOG" ] && [ ! -r "$LOG_READER" ]; then
+    BURROW_CHECK_OFF="burrow log check OFF: no log reader at $LOG_READER (install tools/testset/daemon_log.py there)"
+    logger -t gpu-bus-watchdog -p user.crit "$BURROW_CHECK_OFF"
+    echo "$BURROW_CHECK_OFF" >&2
+fi
+burrow_read() { timeout "$LOG_READ_TIMEOUT_SECONDS" python3 -I "$LOG_READER" "$@"; }
+burrow_mark() { BURROW_MARK=$(burrow_read mark --absent-ok "$BURROW_LOG" 2>/dev/null) || BURROW_MARK=""; }
+[ -n "$BURROW_LOG" ] && [ -z "$BURROW_CHECK_OFF" ] && burrow_mark
 
 # Sets SIGNAL to the first bad signal found, or to "". Runs in this shell (not
 # a $(...) subshell) so the burrow-log offset advances between polls.
@@ -180,25 +188,27 @@ check_signals() {
     fi
     hit=$(journalctl -k -b 0 SYSLOG_FACILITY=0 --no-pager -q -o cat 2>/dev/null | kernel_match)
     if [ -n "$hit" ]; then SIGNAL="kernel: '$hit'"; return; fi
-    if [ -n "$BURROW_LOG" ]; then
+    if [ -n "$BURROW_LOG" ] && [ -z "$BURROW_CHECK_OFF" ]; then
         if [ -z "$BURROW_MARK" ]; then
-            burrow_mark   # (from now: what was written before the log could be marked is not read)
+            burrow_mark
         else
             local out rc
-            out=$(python3 -I "$LOG_READER" advance "$BURROW_MARK" "$BURROW_LOG" 2>&1); rc=$?
+            out=$(burrow_read advance "$BURROW_MARK" "$BURROW_LOG" 2>&1); rc=$?
             if [ "$rc" = 0 ]; then
                 BURROW_MARK=${out%%$'\n'*}
                 hit=$(printf '%s' "${out#*$'\n'}" | grep -a -m1 -E "$BURROW_PATTERN")
                 if [ -n "$hit" ]; then SIGNAL="burrow: '$hit'"; return; fi
-            else
-                logger -t gpu-bus-watchdog -p user.warning "burrow log not read this poll (${out:0:300}); marking it again"
+            elif [ "$rc" = 3 ]; then
+                logger -t gpu-bus-watchdog -p user.warning "burrow log window lost (${out:0:300}); marking it again"
                 burrow_mark
+            else
+                logger -t gpu-bus-watchdog -p user.warning "burrow log not read this poll (exit $rc: ${out:0:300}); the mark is kept"
             fi
         fi
     fi
 }
 
-describe="config space, link and AER of: ${GPUS[*]:-none}; nvidia-smi -L; kernel log${BURROW_LOG:+; burrow log $BURROW_LOG}"
+describe="config space, link and AER of: ${GPUS[*]:-none}; nvidia-smi -L; kernel log${BURROW_LOG:+; burrow log $BURROW_LOG}${BURROW_CHECK_OFF:+ ($BURROW_CHECK_OFF)}"
 
 if [ "$CHECK_ONCE" = 1 ]; then
     echo "checks: $describe"

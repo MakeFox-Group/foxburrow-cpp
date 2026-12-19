@@ -8,7 +8,7 @@ ensure_daemon
 # Mark log offset so we only inspect lines from THIS test.
 LOG=$(daemon_log)
 [ -e "$LOG" ] || flunk "daemon log not at $LOG"
-mark=$(log_mark)
+mark=$(log_mark) || flunk "cannot mark the daemon log"
 
 # SDXL t2i — must produce sdxl_text_encode + sdxl_init_latent + sdxl_denoise_base
 # + sdxl_vae_decode_final + sdxl_finalize stage events.
@@ -23,7 +23,7 @@ code=${r%% *}
 [ "$code" = "200" ] || flunk "Z-Image t2i submit failed: http=$code"
 
 # Slice the log to only lines added during this test.
-new=$(log_since "$mark")
+new=$(log_since "$mark") || flunk "the daemon log\'s window is not whole"
 
 missing=()
 for tag in sdxl_text_encode sdxl_init_latent sdxl_denoise_base sdxl_vae_decode_final sdxl_finalize \

@@ -9,7 +9,8 @@ require_grep "tile" "$TS"
 # Live: foxd.log shows "VAE decode OOM after recovery — fallback to tile=" line
 # from the SDXL 1024² bench earlier.
 LOG=$(daemon_log)
-if grep -qE 'VAE decode OOM after recovery — fallback to tile=' <(log_run); then
+run=$(log_run) || flunk "the daemon's current run is not whole"
+if grep -qE 'VAE decode OOM after recovery — fallback to tile=' <<<"$run"; then
     pass "vae_tile_selector + tile-halve fallback observed live in daemon log"
 fi
 mixed "tile selector declared; no live tile-halve fallback this session"

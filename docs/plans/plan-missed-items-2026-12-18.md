@@ -1587,6 +1587,20 @@ New or folded actions:
   segment-name regex (a static a teardown log line could reach destroyed) is a hand parser. NITs: the loss report
   is written before the line it precedes; README, OPERATIONS, BURROW_ENGINE_PLAN, the unit comment corrected;
   test_parallel_gen checks its mark. Mark tokens now carry the mark's UTC time (`segment:offset:stamp`).
+  AUDIT 90 (Sonnet, on df762f64): all 11 findings fixed. The reader's "listed successor = closed" claim was false
+  (the engine opens the next segment and writes its header BEFORE the old one's closing line and the fd move): a
+  segment is now read past only once it is closed, proven by its own closing line ("[log] segment continues in
+  <next>") or by a later run existing (its writer is gone); the marked file is read once more before the next
+  segment's lines (a raw fd-2 write racing the move). Watchdog: a burrow log not there at start is marked at its
+  start (`mark --absent-ok`: a plain-name offset-0 mark that follows every run started since), so a boot-time
+  cuInit 999 in the first seconds is read (the old code read from byte 0; the first fix had lost it); a reader
+  failure keeps the mark (exit 3, window lost, alone re-marks), each read under `timeout`; a missing reader turns
+  only the burrow check OFF, loudly (journal crit, stderr, --check-once), never the whole watchdog (it used to exit
+  2 into a restart loop with every check off). SEGMENT is `fullmatch` with ASCII digits (the C++ parser's rule
+  exactly). The docstring says what a token mark of the plain file can and cannot follow. Audit tests: every mark,
+  window and run is taken with `|| flunk` (a failed reader inside `<(...)` used to count 0 and pass);
+  test_parallel_gen defines `red` before using it; `grep -q` reads a here-string. Sink: partial writes count in
+  the segment size, the status atomic follows the report, and a line is not written after a report that failed.
 - 8.5 The 12-14 model-types audit's LOW and NIT items still in today's code (each re-read, then fixed):
   the compatibility paths with no removal trigger (`FoxBurrowWords.cs:258` IsRetired, `FoxModelTypes`
   OldEngineClassifies: every burrow now runs an engine past them, to confirm, then delete); the bot's own

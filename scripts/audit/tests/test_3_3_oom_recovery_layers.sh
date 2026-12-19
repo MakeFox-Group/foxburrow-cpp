@@ -12,7 +12,8 @@ require_grep "hard_teardown" "$OOM"
 # Live: induce one OOM if possible by querying for a previously-failed render.
 # We already saw the cascade fire during the SDXL hires bench.
 LOG=$(daemon_log)
-if grep -qE 'OOM phase-3: HARD TEARDOWN' <(log_run); then
+run=$(log_run) || flunk "the daemon's current run is not whole"
+if grep -qE 'OOM phase-3: HARD TEARDOWN' <<<"$run"; then
     pass "all 3 OOM-recovery phases declared in oom_recovery.hpp AND observed live in daemon log"
 fi
 mixed "all 3 phases declared but no live evidence yet (none have fired this session)"

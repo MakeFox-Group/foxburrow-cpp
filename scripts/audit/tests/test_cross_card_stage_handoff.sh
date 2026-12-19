@@ -26,14 +26,15 @@ fi
 # 1. Run /jobs/upscale (no pin) → upscaler lands on whichever card the
 # scheduler picks. Capture which one.
 LOG=$(daemon_log)
-mark=$(log_mark)
+mark=$(log_mark) || flunk "cannot mark the daemon log"
 curl -s -o /dev/null --max-time 90 -X POST \
     -H "Content-Type: image/png" \
     --data-binary @"$INPUT" \
     "${BASE}/jobs/upscale?wait_timeout=60000&upscaler=${UPSC}" \
     >/dev/null || flunk "upscale submit failed"
 
-upscaler_gpu=$(log_since "$mark" \
+window=$(log_since "$mark") || flunk "the daemon log's window is not whole"
+upscaler_gpu=$(printf '%s\n' "$window" \
     | grep -oE 'upscale: gpu=[0-9]+' | head -1 | grep -oE '[0-9]+')
 [ -n "$upscaler_gpu" ] || flunk "couldn't identify which GPU ran upscale"
 other_gpu=$((1 - upscaler_gpu))
@@ -57,13 +58,13 @@ curl -s -o /dev/null --max-time 90 -X POST \
 
 # 3. Run unpinned hires — scheduler should land base stages on the
 # UNet card and dispatch esrgan to the upscaler card.
-mark=$(log_mark)
+mark=$(log_mark) || flunk "cannot mark the daemon log"
 curl -s -o /dev/null --max-time 240 -X POST \
     "${BASE}/jobs/generate?wait_timeout=180000&model=${MODEL}&width=640&height=768&steps=20&cfg=3.5&seed=$(($$+1))&sampler=dpmpp_2m_sde&scheduler=karras&prompt=fox&hires_upscale=2&hires_steps=12&hires_denoise=0.45&hires_upscaler=${UPSC}" \
     2>/dev/null || flunk "unpinned hires submit failed"
 
 # Capture esrgan placement.
-new=$(log_since "$mark")
+new=$(log_since "$mark") || flunk "the daemon log\'s window is not whole"
 esrgan_gpu=$(echo "$new" | grep -oE '\[gpu-[0-9]+\] stage sdxl_esrgan' | head -1 | grep -oE '[0-9]+')
 denoise_gpu=$(echo "$new" | grep -oE '\[gpu-[0-9]+\] stage sdxl_denoise_base' | head -1 | grep -oE '[0-9]+')
 
@@ -87,11 +88,11 @@ read upsc_here upsc_other <<<"$state"
     || flunk "$UPSC evicted from cuda:${upscaler_gpu} after hires — should have stayed (other card has plenty of free VRAM)"
 
 # 5. Repeat the unpinned hires → confirm NO model loads happened (full reuse).
-mark=$(log_mark)
+mark=$(log_mark) || flunk "cannot mark the daemon log"
 curl -s -o /dev/null --max-time 240 -X POST \
     "${BASE}/jobs/generate?wait_timeout=180000&model=${MODEL}&width=640&height=768&steps=20&cfg=3.5&seed=$(($$+2))&sampler=dpmpp_2m_sde&scheduler=karras&prompt=fox&hires_upscale=2&hires_steps=12&hires_denoise=0.45&hires_upscaler=${UPSC}" \
     2>/dev/null || flunk "repeat hires submit failed"
-new=$(log_since "$mark")
+new=$(log_since "$mark") || flunk "the daemon log\'s window is not whole"
 loaded_upsc=$(echo "$new" | grep -cE "UpscalerCache: loaded $UPSC" || true)
 loaded_unet=$(echo "$new" | grep -cE "loaded UNet \($MODEL\)" || true)
 loaded_upsc=${loaded_upsc:-0}; loaded_unet=${loaded_unet:-0}

@@ -13,12 +13,18 @@ run, does it here.
     iter_current_run(path)      every segment of the newest run, in order, as chunks of bytes; WindowLost if the
                                 run's first segments were removed
 
-A plain file (an acceptance-*.log, or the single log of an engine older than the segments) reads as one file; a
+A plain file (an acceptance-*.log, or the single log of an engine older than the segments) reads as one file. A
 mark on the plain foxburrowd.log also follows into the runs that started after the mark (the first start of a
-segmenting engine sets that file aside and starts a run).
+segmenting engine sets that file aside and starts a run): an in-process mark reads the set-aside file's rest
+through its kept descriptor; a token mark of that file at an offset past 0 cannot find it again and says
+WindowLost, while one at offset 0 (taken with --absent-ok before any log existed) loses nothing and follows.
+
+A segment is read past only once it is closed: its own last engine line names its successor ("[log] segment
+continues in <name>", log_sink.cpp rotate_locked_), or a later run exists (its writer is gone). Until then a
+window ends in it, however many segments are listed after it.
 
 CLI (for shell scripts):
-    daemon_log.py mark [path]             prints a token
+    daemon_log.py mark [--absent-ok] [path]   prints a token (--absent-ok: a log not there yet is marked at its start)
     daemon_log.py since TOKEN [path]      prints what was written since the token
     daemon_log.py advance TOKEN [path]    prints the next token on the first line, then what was written since
     daemon_log.py run [path]              prints the current run
@@ -36,7 +42,7 @@ from pathlib import Path
 from typing import BinaryIO, Iterator, Optional
 
 # The segment name (src/log_sink.cpp is_segment_name: the same rule).
-SEGMENT = re.compile(r"^foxburrowd-(\d{8}T\d{6}Z)-(\d{4,})\.log$")
+SEGMENT = re.compile(r"foxburrowd-([0-9]{8}T[0-9]{6}Z)-([0-9]{4,})\.log", re.ASCII)
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "logs" / "foxburrowd.log"
 CHUNK = 1 << 20
 
@@ -46,7 +52,7 @@ class WindowLost(RuntimeError):
 
 
 def _key(name: str) -> Optional[tuple[str, int]]:
-    m = SEGMENT.match(name)
+    m = SEGMENT.fullmatch(name)
     return (m.group(1), int(m.group(2))) if m else None
 
 
@@ -83,8 +89,12 @@ def _segments(directory: Path) -> list[tuple[tuple[str, int], str]]:
     return found
 
 
-def mark(path: Path | str | None = None) -> Mark:
+def mark(path: Path | str | None = None, absent_ok: bool = False) -> Mark:
+    """absent_ok: a log not there yet is marked at its start (offset 0 of the plain name, now): everything that
+    appears from now on is in the window."""
     target = resolve(path)
+    if absent_ok and not target.exists() and not target.is_symlink():
+        return Mark(target.parent, target.name, 0, _utc_stamp())
     stream = open(target, "rb")
     offset = os.fstat(stream.fileno()).st_size
     return Mark(target.parent, target.name, offset, _utc_stamp(), stream)
@@ -92,7 +102,7 @@ def mark(path: Path | str | None = None) -> Mark:
 
 def mark_from_token(token: str, path: Path | str | None = None) -> Mark:
     parts = token.rsplit(":", 2)
-    if len(parts) != 3 or not parts[1].isdigit() or not re.fullmatch(r"\d{8}T\d{6}Z", parts[2]):
+    if len(parts) != 3 or not re.fullmatch(r"[0-9]+", parts[1]) or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", parts[2]):
         raise ValueError(f"not a mark token: {token!r}")
     return Mark(resolve(path).parent, parts[0], int(parts[1]), parts[2])
 
@@ -114,7 +124,9 @@ def _read_from(m: Mark) -> bytes:
         m.stream.seek(m.offset)
         return m.stream.read()
     path = m.directory / m.segment
-    if _key(m.segment) is None and path.is_symlink():
+    if _key(m.segment) is None and (path.is_symlink() or not path.exists()):
+        if m.offset == 0:
+            return b""   # (marked before it held anything, or before it existed: nothing of it is missed)
         raise WindowLost(f"the plain log {m.segment} was set aside by the engine since the mark")
     try:
         with open(path, "rb") as f:
@@ -124,11 +136,26 @@ def _read_from(m: Mark) -> bytes:
         raise WindowLost(f"the marked file {m.segment} was removed before it was read")
 
 
+def _closed(directory: Path, name: str, listed: list[tuple[tuple[str, int], str]]) -> bool:
+    """Whether segment `name` takes no more lines: its last engine line names the next segment, or a later run
+    exists (the process that wrote it is gone)."""
+    k = _key(name)
+    if k is None:
+        return True
+    if any(key[0] > k[0] for key, _ in listed):
+        return True
+    successor = f"[log] segment continues in foxburrowd-{k[0]}-{k[1] + 1:04d}.log"
+    try:
+        with open(directory / name, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 4096))
+            return successor.encode() in f.read()
+    except FileNotFoundError:
+        return True   # (removed: closed long since; the gap rules judge the window)
+
+
 def advance(m: Mark) -> tuple[str, Mark]:
-    """Everything written after the mark up to the newest segment (by name: the symlink may lag a crash), and the
-    mark of where it ended."""
-    # The listing first, the marked file after it: whatever the listing names after the marked file was closed
-    # before the marked file is read, so nothing written to it before its successor began is missed.
+    """Everything written after the mark up to the newest closed segment and the live one after it (by name: the
+    symlink may lag a crash), and the mark of where it ended."""
     listed = _segments(m.directory)
     start = _key(m.segment)
     if start is None:
@@ -143,9 +170,21 @@ def advance(m: Mark) -> tuple[str, Mark]:
             raise WindowLost(f"the marked segment {m.segment} and what followed it in its run were removed before "
                              "they were read")
         _check_runs(later, start)
+    # A window goes on into the next segment only past a closed one (its successor's lines come after its own).
+    if _key(m.segment) is not None and not _closed(m.directory, m.segment, listed):
+        later = []
+    else:
+        for i, (_, name) in enumerate(later[:-1]):
+            if not _closed(m.directory, name, listed):
+                later = later[:i + 1]
+                break
     first = _read_from(m)
     parts = [first]
     end = Mark(m.directory, m.segment, m.offset + len(first), m.stamp, m.stream)
+    if later:
+        # (a raw write to fd 2 racing the engine's move of its descriptors lands just after the closing line:
+        # read once more before the next segment's lines)
+        parts.append(_read_from(end))
     for _, name in later:
         try:
             with open(m.directory / name, "rb") as f:
@@ -187,7 +226,9 @@ def _main(argv: list[str]) -> int:
         return 2
     try:
         if argv[0] == "mark":
-            print(mark(argv[1] if len(argv) > 1 else None).token)
+            absent_ok = "--absent-ok" in argv[1:]
+            rest = [a for a in argv[1:] if a != "--absent-ok"]
+            print(mark(rest[0] if rest else None, absent_ok).token)
         elif argv[0] in ("since", "advance"):
             if len(argv) < 2:
                 print(f"{argv[0]} needs a token", file=sys.stderr)

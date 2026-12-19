@@ -78,18 +78,22 @@ std::string segment_name(const std::string& run, unsigned seq) {
     return "foxburrowd-" + run + "-" + text + ".log";
 }
 
-// The whole buffer, looping on short writes and EINTR; 0 or the errno that stopped it.
-int write_all(int fd, const char* data, std::size_t size) {
-    while (size > 0) {
-        const auto n = ::write(fd, data, size);
+// The whole buffer, looping on short writes and EINTR; 0 or the errno that stopped it. `written` (when given)
+// gets the bytes that did reach the file, a failed write's part included.
+int write_all(int fd, const char* data, std::size_t size, std::size_t* written = nullptr) {
+    std::size_t done = 0;
+    int err = 0;
+    while (done < size) {
+        const auto n = ::write(fd, data + done, size - done);
         if (n < 0) {
             if (errno == EINTR) continue;
-            return errno;
+            err = errno;
+            break;
         }
-        data += n;
-        size -= static_cast<std::size_t>(n);
+        done += static_cast<std::size_t>(n);
     }
-    return 0;
+    if (written) *written = done;
+    return err;
 }
 
 class SegmentSink final : public spdlog::sinks::sink {
@@ -216,13 +220,26 @@ private:
             formatter_->format(spdlog::details::log_msg("", spdlog::level::warn,
                 "[log] " + std::to_string(unreported_lines_) + " line(s), " + std::to_string(unreported_bytes_) +
                 " bytes lost before this line: " + std::strerror(last_errno_)), report);
-            if (write_all(STDOUT_FILENO, report.data(), report.size()) == 0) {
-                segment_bytes_ += report.size();
-                unreported_lines_ = 0;
-                unreported_bytes_ = 0;
+            std::size_t written = 0;
+            const int err = write_all(STDOUT_FILENO, report.data(), report.size(), &written);
+            segment_bytes_ += written;   // (a part that reached the file counts; the whole report is retried)
+            segment_bytes_atomic_.store(segment_bytes_, std::memory_order_relaxed);
+            if (err != 0) {
+                // The line is not written after a report that was not: "lost before this line" stays true.
+                lost_lines_.fetch_add(1, std::memory_order_relaxed);
+                lost_bytes_.fetch_add(size, std::memory_order_relaxed);
+                ++unreported_lines_;
+                unreported_bytes_ += size;
+                last_errno_ = err;
+                return;
             }
+            unreported_lines_ = 0;
+            unreported_bytes_ = 0;
         }
-        if (const int err = write_all(STDOUT_FILENO, data, size); err != 0) {
+        std::size_t written = 0;
+        if (const int err = write_all(STDOUT_FILENO, data, size, &written); err != 0) {
+            segment_bytes_ += written;
+            segment_bytes_atomic_.store(segment_bytes_, std::memory_order_relaxed);
             lost_lines_.fetch_add(1, std::memory_order_relaxed);
             lost_bytes_.fetch_add(size, std::memory_order_relaxed);
             ++unreported_lines_;

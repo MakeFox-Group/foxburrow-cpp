@@ -60,12 +60,12 @@ A reader with no other context should be able to resume the work from here.
 
 ### 1.3 Logs and observation
 
-- **Live log**: the daemon's stdout/stderr is piped to
-  `~/dev/tmp/run<N>.log`, N incrementing per restart. Find the current one
-  via `ls -t ~/dev/tmp/run[0-9]*.log | head -1` or
-  `/proc/$(pgrep -x foxburrowd)/fd/1`. The file `foxburrowd.log` in the repo
-  root is a stale artifact of the old fixed-name scheme — ignore it.
-- **Crash log**: `foxburrowd.crash.log` (repo root) — fatal-signal reports
+- **Live log** (since 2026-12-19, plan 8.4): the daemon writes its own log,
+  `logs/foxburrowd-<RUN>-<SEQ>.log` segments with `logs/foxburrowd.log` the
+  symlink to the live one; read runs and windows with
+  `tools/testset/daemon_log.py` (`docs/OPERATIONS.md`). (Before: stdout piped
+  to `~/dev/tmp/run<N>.log`.)
+- **Crash log**: `logs/foxburrowd.crash.log` — fatal-signal reports
   with in-flight work and backtraces. SIGTERM entries are restarts, not
   faults.
 - **Thermal trace**: `logs/gpu_thermal.csv`.

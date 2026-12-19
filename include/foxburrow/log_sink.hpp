@@ -28,8 +28,9 @@ namespace foxburrow::log {
 // foxburrowd-legacy-<its mtime>.log, opens the run's first segment, points
 // fds 1 and 2 and the symlink at it, opens the crash log beside it, and makes
 // the segment sink spdlog's default logger with the one pattern and the level.
-// Throws std::runtime_error with the reason on any failure: there is no
-// fallback to the inherited stdout (main exits 2 with the reason on stderr).
+// Throws std::runtime_error with the reason on any failure, always before
+// fds 1 and 2 move: there is no fallback to the inherited output (main exits 2
+// with the reason on it: the journal under systemd).
 void open(const std::filesystem::path& config_path);
 
 // The log's state for GET /api/v1/status: dir, run, segment, segment_bytes,

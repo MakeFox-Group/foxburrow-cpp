@@ -18,9 +18,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <regex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <fcntl.h>
@@ -37,11 +37,20 @@ constexpr const char* kPattern = "[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] %v";
 constexpr const char* kLink = "foxburrowd.log";
 constexpr std::uint64_t kDefaultCap = 256ull << 20;   // the default budget's 32nd: log_keep_gib = 0's segment size
 
-// A segment's name: owned by the engine and the reader (daemon_log.py) alike. Nothing else is ever read as one,
-// counted or removed.
-const std::regex& segment_pattern() {
-    static const std::regex pattern(R"(^foxburrowd-(\d{8}T\d{6}Z)-(\d{4,})\.log$)");
-    return pattern;
+// A segment's name, foxburrowd-YYYYmmddTHHMMSSZ-NNNN.log (four or more digits): owned by the engine and the reader
+// (daemon_log.py's SEGMENT) alike. Nothing else is ever read as one, counted or removed. Parsed by hand: no
+// static object (a regex) that a log line during static teardown could reach after its destruction.
+bool is_segment_name(std::string_view name) {
+    constexpr std::string_view head = "foxburrowd-", tail = ".log";
+    if (name.size() < head.size() + 16 + 1 + 4 + tail.size() || !name.starts_with(head) || !name.ends_with(tail))
+        return false;
+    const auto digits = [](std::string_view s) {
+        return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
+    };
+    const auto run = name.substr(head.size(), 16);
+    if (!digits(run.substr(0, 8)) || run[8] != 'T' || !digits(run.substr(9, 6)) || run[15] != 'Z') return false;
+    const auto rest = name.substr(head.size() + 16, name.size() - head.size() - 16 - tail.size());
+    return rest.size() >= 5 && rest[0] == '-' && digits(rest.substr(1));
 }
 
 std::string utc_stamp(std::time_t t) {
@@ -104,14 +113,18 @@ public:
         seq_ = 1;
         segment_ = name;
         segment_bytes_ = write_header_(fd, "none");
+        // The symlink first, fds 1 and 2 last: a failure before the move is said on the inherited output.
+        if (!point_link_(name)) {
+            const int err = errno;
+            ::close(fd);
+            throw std::runtime_error("cannot point " + (dir_ / kLink).string() + " at " + name + ": " + std::strerror(err));
+        }
         if (::dup2(fd, STDOUT_FILENO) < 0 || ::dup2(fd, STDERR_FILENO) < 0) {
             const int err = errno;
             ::close(fd);
             throw std::runtime_error(std::string("cannot point stdout and stderr at the log segment: ") + std::strerror(err));
         }
         ::close(fd);
-        if (!point_link_(name))
-            throw std::runtime_error("cannot point " + (dir_ / kLink).string() + " at " + name + ": " + std::strerror(errno));
         segment_bytes_atomic_.store(segment_bytes_, std::memory_order_relaxed);
         reap_due_.store(true, std::memory_order_relaxed);
     }
@@ -196,6 +209,19 @@ private:
     std::uint64_t next_rotation_at_() const { return segment_cap_ * (1 + failed_attempts_); }
 
     void write_line_locked_(const char* data, std::size_t size) {
+        if (unreported_lines_ > 0) {
+            // After a loss, the first write that works is the report of it, then the line (cumulative counts are
+            // in status). A report that cannot be written is tried again before the next line.
+            spdlog::memory_buf_t report;
+            formatter_->format(spdlog::details::log_msg("", spdlog::level::warn,
+                "[log] " + std::to_string(unreported_lines_) + " line(s), " + std::to_string(unreported_bytes_) +
+                " bytes lost before this line: " + std::strerror(last_errno_)), report);
+            if (write_all(STDOUT_FILENO, report.data(), report.size()) == 0) {
+                segment_bytes_ += report.size();
+                unreported_lines_ = 0;
+                unreported_bytes_ = 0;
+            }
+        }
         if (const int err = write_all(STDOUT_FILENO, data, size); err != 0) {
             lost_lines_.fetch_add(1, std::memory_order_relaxed);
             lost_bytes_.fetch_add(size, std::memory_order_relaxed);
@@ -205,14 +231,6 @@ private:
             return;
         }
         segment_bytes_ += size;
-        if (unreported_lines_ > 0) {
-            // The first line that could be written after a loss says so (cumulative counts are in status).
-            segment_bytes_ += write_raw_line_(STDOUT_FILENO, spdlog::level::warn,
-                "[log] " + std::to_string(unreported_lines_) + " line(s), " + std::to_string(unreported_bytes_) +
-                " bytes lost before this line: " + std::strerror(last_errno_));
-            unreported_lines_ = 0;
-            unreported_bytes_ = 0;
-        }
         segment_bytes_atomic_.store(segment_bytes_, std::memory_order_relaxed);
     }
 
@@ -287,11 +305,19 @@ private:
     // Never waits: a reap already running (another thread's, or this thread's own, when a removal line it logs
     // rotates the segment) leaves the request pending for the next line.
     void reap_() {
+        // (this thread's own reap: a try_lock of a mutex the caller holds is undefined, so it is never made)
+        static thread_local bool reaping = false;
+        if (reaping) {
+            reap_due_.store(true, std::memory_order_relaxed);
+            return;
+        }
         std::unique_lock<std::mutex> scan(scan_mu_, std::try_to_lock);
         if (!scan.owns_lock()) {
             reap_due_.store(true, std::memory_order_relaxed);
             return;
         }
+        reaping = true;
+        struct Done { bool& flag; ~Done() { flag = false; } } done{reaping};
         std::string live;
         std::uint64_t live_bytes = 0;
         {
@@ -304,7 +330,7 @@ private:
         std::error_code ec;
         for (std::filesystem::directory_iterator it(dir_, ec), end; !ec && it != end; it.increment(ec)) {
             const auto name = it->path().filename().string();
-            if (name == live || !std::regex_match(name, segment_pattern())) continue;
+            if (name == live || !is_segment_name(name)) continue;
             std::error_code size_ec, time_ec;
             const auto bytes = std::filesystem::file_size(it->path(), size_ec);
             const auto mtime = std::filesystem::last_write_time(it->path(), time_ec);
@@ -387,8 +413,11 @@ void open(const std::filesystem::path& config_path) {
     }
 
     auto sink = std::make_shared<SegmentSink>(dir, dirfd, run, static_cast<std::uint64_t>(settings.log_keep_gib) << 30);
+    // The crash log before the segment takes fds 1 and 2: a failure here is still said on the inherited output.
+    if (const int err = crash::open_crash_log((dir / "foxburrowd.crash.log").c_str()); err != 0)
+        throw std::runtime_error("cannot open the crash log " + (dir / "foxburrowd.crash.log").string() + ": " +
+                                 std::strerror(err));
     sink->start();
-    crash::open_crash_log((dir / "foxburrowd.crash.log").c_str());
     auto logger = std::make_shared<spdlog::logger>("", sink);
     logger->set_level(spdlog::level::from_str(settings.log_level));
     spdlog::set_default_logger(std::move(logger));

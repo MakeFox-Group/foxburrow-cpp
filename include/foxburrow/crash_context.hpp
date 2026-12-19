@@ -26,6 +26,7 @@
 // acceptable: a slightly garbled slot still names the model and stage.
 
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <csignal>
@@ -77,9 +78,13 @@ inline void clear(int gpu) {
 // this file is neither, so a post-mortem outlives the log's kept history.
 inline std::atomic<int>& crash_fd() { static std::atomic<int> fd{-1}; return fd; }
 
-inline void open_crash_log(const char* path) {
+// Opens (creates, appends to) the crash log; 0, or the errno that stopped it (the caller says so: a crash log
+// that is not there is never silent).
+inline int open_crash_log(const char* path) {
     const int fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-    if (fd >= 0) crash_fd().store(fd, std::memory_order_release);
+    if (fd < 0) return errno;
+    crash_fd().store(fd, std::memory_order_release);
+    return 0;
 }
 
 // write(2) only — safe from a signal handler. Goes to stderr AND the crash log.

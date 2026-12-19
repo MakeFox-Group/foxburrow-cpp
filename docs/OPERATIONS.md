@@ -49,7 +49,7 @@ from 0001 within the run, each opening with a header line (pid, host,
 executable and its mtime, the previous segment) and each closed one ending with
 the name of its successor. A segment closes at a 32nd of `log_keep_gib`
 (default 8 GiB, so 256 MiB) and the oldest closed segments are removed past the
-budget (`[log] removed` lines); 0 keeps everything. `foxburrowd.crash.log` sits
+budget (`[log] reaped ...` lines, then a `[log] cache ...` total); 0 keeps everything. `foxburrowd.crash.log` sits
 beside them and is never rotated or removed. `GET /api/v1/status` has a `log`
 object (run, live segment, kept bytes, lost lines). Read a run or a window with
 `tools/testset/daemon_log.py` (`run`, `mark`, `since`), never by byte offsets

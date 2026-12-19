@@ -313,8 +313,8 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    // No fallback to the inherited stdout: a log that cannot be opened stops the daemon, its reason on stderr
-    // (the journal).
+    // No fallback to the inherited output: a log that cannot be opened stops the daemon, its reason on the
+    // inherited stdout (the journal under systemd: every failure in log::open comes before fds 1 and 2 move).
     try {
         foxburrow::log::open(config_path);
     } catch (const std::exception& e) {

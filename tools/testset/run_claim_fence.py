@@ -27,14 +27,20 @@ JOB = {"model": "novaFurryXL_V160", "prompt": "a red fox sitting in snow, detail
        "width": 832, "height": 1216, "steps": 12, "cfg": 6, "sampler": "euler_a", "scheduler": "normal",
        "seed": 5505}
 GEN = 1_900_000_000   # (above any real bot gen, and its own: nothing of a bot's is near it)
-# Every check reads what the daemon wrote since this script started, across the log's segments (daemon_log.py).
-LOG_MARK = daemon_log.mark()
+# Every check reads what the daemon wrote since this script started, across the log's segments (daemon_log.py):
+# the mark is taken in main and advanced at each read, the text read so far kept.
+LOG = {"mark": None, "text": ""}
 
 
 def log_lines(needle, *also):
-    """The daemon log's lines since the start holding every one of the words."""
-    text = daemon_log.read_since(LOG_MARK)
-    return [line for line in text.splitlines() if needle in line and all(a in line for a in also)]
+    """The daemon log's lines since the start holding every one of the words. A window that is not whole fails
+    the check (AssertionError, as every other check)."""
+    try:
+        text, LOG["mark"] = daemon_log.advance(LOG["mark"])
+    except daemon_log.WindowLost as lost:
+        raise AssertionError(f"the daemon log's window is not whole: {lost}")
+    LOG["text"] += text
+    return [line for line in LOG["text"].splitlines() if needle in line and all(a in line for a in also)]
 
 
 def job_state(job_id):
@@ -272,6 +278,7 @@ async def main():
 
 
 if __name__ == "__main__":
+    LOG["mark"] = daemon_log.mark()
     try:
         asyncio.run(main())
     except AssertionError as failed:

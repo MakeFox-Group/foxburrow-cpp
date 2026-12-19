@@ -6,7 +6,7 @@ require_file "$REPO_ROOT/src/block_prefetcher.cpp"
 
 # Live: previous Z-Image run logged "BlockPrefetcher[cuda:X]: lookahead=2".
 LOG=$(daemon_log)
-if grep -qE 'BlockPrefetcher\[cuda:[01]\]: lookahead=2' "$LOG"; then
+if grep -qE 'BlockPrefetcher\[cuda:[01]\]: lookahead=2' <(log_run); then
     pass "BlockPrefetcher engaged with D=2 observed in daemon log"
 fi
 mixed "BlockPrefetcher present; no D=2 log line in this session"

@@ -8,7 +8,7 @@ set -u
 N=${N:-4}
 ROOT=$(cd "$(dirname "$0")"/.. && pwd)
 BASE_URL=http://127.0.0.1:15888/api/v1/jobs/generate
-MARK=$(python3 "$ROOT/tools/testset/daemon_log.py" mark)   # the daemon log, across segments
+MARK=$(python3 "$ROOT/tools/testset/daemon_log.py" mark) || { red "cannot mark the daemon log"; exit 1; }   # across segments
 
 red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }

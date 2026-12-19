@@ -94,6 +94,8 @@ daemon_log(){ echo "$REPO_ROOT/logs/foxburrowd.log"; }
 # (tools/testset/daemon_log.py, the one reader; a segment removed inside the window fails the read).
 log_mark(){ python3 "$REPO_ROOT/tools/testset/daemon_log.py" mark "$(daemon_log)"; }
 log_since(){ python3 "$REPO_ROOT/tools/testset/daemon_log.py" since "$1" "$(daemon_log)"; }
+# log_run — the daemon's current run whole (its boot lines are in its first segment, not the live one).
+log_run(){ python3 "$REPO_ROOT/tools/testset/daemon_log.py" run "$(daemon_log)"; }
 
 # count_grep <regex> <file>      — safe int (0 if no match, no spurious newlines).
 # Use this everywhere instead of `grep -cE ... || echo 0` which appends "0\n0"

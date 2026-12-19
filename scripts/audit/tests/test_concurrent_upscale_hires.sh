@@ -136,7 +136,7 @@ status_code=$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/status")
 
 # Surface OOM count as info — non-fatal as long as recovery completed
 # and the job succeeded above.
-oom_count=$(grep -cE 'OOM caught' "$LOG" || true)
+oom_count=$(grep -cE 'OOM caught' <(log_since "$mark0") || true)
 oom_count=${oom_count:-0}
 
 pass "5x /upscale loop on cuda:0 completed without crash; concurrent hires ran in ${hires_wall}s with esrgan dispatched to cuda:1 (parallel, not serialized); ${oom_count} OOM events recovered cleanly"

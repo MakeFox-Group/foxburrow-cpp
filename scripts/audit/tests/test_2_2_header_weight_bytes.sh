@@ -9,7 +9,7 @@ hit=$(grep -rlE 'real_size_for|safetensors.*header|tensor_count.*bytes|size_from
 
 # Live evidence: ModelLoaded events in daemon log carry real bytes.
 LOG=$(daemon_log)
-if grep -qE 'vram-registry: \+ .* \(.*MiB\)' "$LOG"; then
+if grep -qE 'vram-registry: \+ .* \(.*MiB\)' <(log_run); then
     pass "header-derived weight sizing present; vram-registry log shows real bytes (e.g. UNet 5152 MiB)"
 fi
 flunk "header sizing code present but no live ModelLoaded with bytes observed in log"

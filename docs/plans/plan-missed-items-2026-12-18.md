@@ -1568,6 +1568,25 @@ New or folded actions:
   (d) the symlink temp takes publish_file's temp naming so the existing `remove_stale_temps` clears a crash's
   leftover (my own sweeper deleted: duplication). Step 10 (glucose's installed unit) and owner decisions 1-3
   (prod units, legacy rename on prod) remain.
+  AUDIT 89 (Sonnet, on the six commits): all 13 findings fixed. HIGH: `tools/ops/gpu-bus-watchdog.sh` (sucrose,
+  root) still read the log by byte offset; through the symlink `stat -c %s` is the link's length, so every poll
+  would grep the live segment from byte 41 and could REBOOT the host on an old line. Now it reads through the one
+  reader with an advancing mark (`daemon_log.py advance`); the reader is installed root-owned with the script
+  (`/usr/local/lib/gpu-bus-watchdog/daemon_log.py`, run `python3 -I`: root never runs a file from a user's
+  checkout); a window not whole is logged and re-marked, never a reboot. ROLLOUT ORDER (for the owner): sucrose's
+  watchdog and its reader are installed BEFORE sucrose's engine takes 8.4. MEDIUM: (1) `read_since` read the marked
+  segment before listing its successors (lines written in between were lost silently): the listing comes first now;
+  (2) a symlink failure in `start()` came after the dup2, so its reason went into the segment, not the journal: the
+  crash log and the symlink now come before fds 1 and 2 move. LOW: `current_run` loaded a whole run into memory and
+  returned a partial run silently: now `iter_current_run` streams and raises WindowLost when the run's first
+  segments were reaped; a mark on the plain legacy file now follows into the runs started since (a token mark whose
+  plain file was set aside says WindowLost); a same-thread `try_lock` (undefined) replaced by a thread-local
+  re-entry flag; `open_crash_log` returns the errno and `log::open` throws on it (never silent); the audit tests
+  that grep boot lines read `log_run` (the whole run), test_8_1 counts in a mark window; WindowLost caught in
+  workload_driver, h3_modes_bench, warm_h2d and run_claim_fence (whose mark now advances, taken in main); the
+  segment-name regex (a static a teardown log line could reach destroyed) is a hand parser. NITs: the loss report
+  is written before the line it precedes; README, OPERATIONS, BURROW_ENGINE_PLAN, the unit comment corrected;
+  test_parallel_gen checks its mark. Mark tokens now carry the mark's UTC time (`segment:offset:stamp`).
 - 8.5 The 12-14 model-types audit's LOW and NIT items still in today's code (each re-read, then fixed):
   the compatibility paths with no removal trigger (`FoxBurrowWords.cs:258` IsRetired, `FoxModelTypes`
   OldEngineClassifies: every burrow now runs an engine past them, to confirm, then delete); the bot's own
@@ -8336,7 +8355,8 @@ This design includes searching every bit of code for duplication and correcting 
   - expected: several segments; each closed one ends with "continues in" and is at most cap + one message; the next
     begins with a header naming the previous; the run passes with a valid window spanning rotations;
   - restore the INI afterwards and restart.
-- T3, reaping: in the same run, once more than 32 segments exist, the oldest are removed with `[log] removed` lines.
+- T3, reaping: in the same run, once more than 32 segments exist, the oldest are removed with `[log] reaped` lines (AS BUILT: the shared
+  `reap_oldest_used` lines, not the `[log] removed` wording of step 3 of section 2).
   Total apparent bytes of pattern files are at most the budget plus one segment. The legacy file, `acceptance-*.log`,
   `gpu_thermal.csv` and `plan_snapshots/` are untouched (`ls -la` before and after).
 - T4, stderr rotates: a libtorch `[W ...]` warning appears in the live segment after a rotation, checked with

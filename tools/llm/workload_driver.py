@@ -680,7 +680,11 @@ if samples:
     if waits:
         print(f"  waiting: max {max(waits)}, nonzero in {sum(1 for w in waits if w) / len(waits):.3f} of samples")
 if args.log:
-    tail = daemon_log.read_since(log_mark)   # across the log's segments; WindowLost if one was removed
+    try:
+        tail = daemon_log.read_since(log_mark)   # across the log's segments
+    except daemon_log.WindowLost as lost:
+        print(f"  daemon: WINDOW LOST ({lost}): the daemon's counts below are not read")
+        tail = ""
     ends = [(int(p), int(c), float(q), float(ft)) for p, c, q, ft in
             re.findall(r" end: .*?; prompt (\d+) \((\d+) cached\).*?queued ([0-9.]+) s, first token (-?[0-9.]+) s", tail)]
     line("daemon: queued (s)", [q for _, _, q, _ in ends])

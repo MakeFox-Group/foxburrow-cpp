@@ -286,8 +286,9 @@ daemon. Once configuration is ready:
 sudo systemctl enable --now foxburrow
 ```
 
-The unit appends output to `/usr/foxburrow/logs/foxburrowd.log` and uses the
-installation prefix as its working directory. Driver and system-library
+The daemon writes its own log under the installation prefix's `logs/`
+(segments, with `logs/foxburrowd.log` the symlink to the live one; see
+`docs/OPERATIONS.md`), and the unit uses the prefix as its working directory. Driver and system-library
 dependencies still need to be installed on the target host.
 
 ## Client interface

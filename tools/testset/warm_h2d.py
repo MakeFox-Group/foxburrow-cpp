@@ -129,7 +129,11 @@ def main():
                 for j, ok in zip(jobs, ex.map(run, jobs)):
                     if not ok:
                         print(f"  ! {j['model']} failed")
-        got = restores_since(off)
+        try:
+            got = restores_since(off)
+        except daemon_log.WindowLost as lost:
+            print(f"  ! daemon log window lost ({lost}): pass {rnd} not counted")
+            continue
         tag = "COLD (discarded)" if rnd == 0 else f"warm pass {rnd}"
         print(f"[pass {rnd}] {tag}: {len(got)} restore(s) in {time.time()-t0:.0f}s")
         if rnd > 0:

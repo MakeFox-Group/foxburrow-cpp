@@ -20,8 +20,8 @@ WorkingDirectory=@FB_PREFIX@
 ExecStart=@FB_PREFIX@/bin/foxburrowd --config @FB_PREFIX@/conf/settings.ini
 
 # No StandardOutput/StandardError: the daemon opens its own log first thing and
-# points stdout and stderr at it (log_sink.hpp). The journal gets only the few
-# lines before that, and a reason the log could not be opened.
+# points stdout and stderr at it (log_sink.hpp). The journal gets only what
+# comes before that: a usage error, or the reason the log could not be opened.
 
 # Auto-recover on crash only (never restarts a healthy-but-stuck daemon -- the
 # process stays up on a stuck job, so this won't scythe it). ~20 s gives the CUDA

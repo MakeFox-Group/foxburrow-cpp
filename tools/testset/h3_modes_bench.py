@@ -98,7 +98,11 @@ def run_one(mode, label, frames, timeout=1800):
         info = json.loads(p.stdout)
     except Exception:
         info = {}
-    blob = daemon_log.read_since(off)
+    try:
+        blob = daemon_log.read_since(off)
+    except daemon_log.WindowLost as lost:
+        print(f"  ! daemon log window lost ({lost}): this run's log figures are not read")
+        blob = ""
 
     stages = {}
     for m in STAGE.finditer(blob):

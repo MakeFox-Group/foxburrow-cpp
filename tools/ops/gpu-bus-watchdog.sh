@@ -41,9 +41,16 @@
 #
 #  Userspace (--burrow-log FILE, lines written after the watchdog started):
 #   9. cuInit returned CUDA_ERROR_UNKNOWN (999), or "no CUDA devices available".
+#   The burrow's log is segments behind a symlink (plan 8.4); it is read across
+#   them by the one reader, tools/testset/daemon_log.py, INSTALLED with this
+#   script as LOG_READER (root-owned: root never runs a file from a user's
+#   checkout), run isolated (python3 -I).
 #
 # On a signal: log it, sync (bounded, so a hung disk cannot block the reset),
 # then reboot immediately through sysrq.
+#
+# Install (as root): this script to /usr/local/sbin/gpu-bus-watchdog.sh, the
+# reader to LOG_READER, the unit from gpu-bus-watchdog.service.
 #
 #   gpu-bus-watchdog.sh [--burrow-log FILE]   run (as root, from systemd)
 #   gpu-bus-watchdog.sh --check-once [--burrow-log FILE]
@@ -58,6 +65,7 @@ POLL_SECONDS=5
 SYNC_TIMEOUT_SECONDS=20
 READ_TIMEOUT_SECONDS=2
 NVSMI_TIMEOUT_SECONDS=15
+LOG_READER=/usr/local/lib/gpu-bus-watchdog/daemon_log.py
 KERNEL_PATTERN='NVRM: (Xid \(PCI:[0-9A-Fa-f:.]+\): (79|119|120), |Xid \(PCI:[0-9A-Fa-f:.]+\): 154, GPU recovery action changed from .* to 0x[0-9A-Fa-f]+ \((OS|Node) Reboot\)|.*GPU has fallen off the bus|.*requiring os reboot to recover|.*NV_ERR_GPU_IS_LOST|.*Check whether GPU is present on the bus|.*(GSP RM|LibOS) heartbeat timed out|.*Consistently Bad TimeLo value ffffffff)'
 BURROW_PATTERN='Returning 999 \(CUDA_ERROR_UNKNOWN\) from cuInit|no CUDA devices available'
 
@@ -112,16 +120,24 @@ for dev in /sys/bus/pci/devices/*; do
         done
     done
 done
-# The burrow log is read from where it ended when the watchdog started (the
-# file outlives reboots; older lines are other boots').
-BURROW_OFFSET=0
-[ -n "$BURROW_LOG" ] && [ -f "$BURROW_LOG" ] && BURROW_OFFSET=$(stat -c %s "$BURROW_LOG")
+# The burrow log is read from where it ended when the watchdog started (it
+# outlives reboots; older lines are other boots'): a mark of the reader's, moved
+# on at each poll. No mark yet (the log not there yet) means the next poll takes
+# one; a window the reader cannot give whole is said in the journal and the
+# mark taken again (never a reboot on it).
+if [ -n "$BURROW_LOG" ] && [ ! -r "$LOG_READER" ]; then
+    echo "--burrow-log needs the log reader at $LOG_READER (install tools/testset/daemon_log.py there)" >&2
+    exit 2
+fi
+BURROW_MARK=""
+burrow_mark() { BURROW_MARK=$(python3 -I "$LOG_READER" mark "$BURROW_LOG" 2>/dev/null) || BURROW_MARK=""; }
+[ -n "$BURROW_LOG" ] && burrow_mark
 
 # Sets SIGNAL to the first bad signal found, or to "". Runs in this shell (not
 # a $(...) subshell) so the burrow-log offset advances between polls.
 SIGNAL=""
 check_signals() {
-    local bdf dev v ps width speed node kind file now base hit size
+    local bdf dev v ps width speed node kind file now base hit
     SIGNAL=""
     for bdf in "${GPUS[@]}"; do
         dev=/sys/bus/pci/devices/$bdf
@@ -164,12 +180,21 @@ check_signals() {
     fi
     hit=$(journalctl -k -b 0 SYSLOG_FACILITY=0 --no-pager -q -o cat 2>/dev/null | kernel_match)
     if [ -n "$hit" ]; then SIGNAL="kernel: '$hit'"; return; fi
-    if [ -n "$BURROW_LOG" ] && [ -f "$BURROW_LOG" ]; then
-        size=$(stat -c %s "$BURROW_LOG")
-        [ "$size" -lt "$BURROW_OFFSET" ] && BURROW_OFFSET=0   # rotated / truncated
-        hit=$(tail -c +$((BURROW_OFFSET + 1)) "$BURROW_LOG" 2>/dev/null | grep -a -m1 -E "$BURROW_PATTERN")
-        BURROW_OFFSET=$size
-        if [ -n "$hit" ]; then SIGNAL="burrow: '$hit'"; return; fi
+    if [ -n "$BURROW_LOG" ]; then
+        if [ -z "$BURROW_MARK" ]; then
+            burrow_mark   # (from now: what was written before the log could be marked is not read)
+        else
+            local out rc
+            out=$(python3 -I "$LOG_READER" advance "$BURROW_MARK" "$BURROW_LOG" 2>&1); rc=$?
+            if [ "$rc" = 0 ]; then
+                BURROW_MARK=${out%%$'\n'*}
+                hit=$(printf '%s' "${out#*$'\n'}" | grep -a -m1 -E "$BURROW_PATTERN")
+                if [ -n "$hit" ]; then SIGNAL="burrow: '$hit'"; return; fi
+            else
+                logger -t gpu-bus-watchdog -p user.warning "burrow log not read this poll (${out:0:300}); marking it again"
+                burrow_mark
+            fi
+        fi
     fi
 }
 

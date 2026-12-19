@@ -42,7 +42,36 @@ void require(bool condition, const std::string& reason) {
 }
 }  // namespace
 
+// `--capabilities <ini>...`: what this build derives from each configuration, per card (the section's uuid
+// and label, then its capabilities as the wire spells them), the known capabilities, and the error a bad
+// capability word gets: the side of a comparison with what a burrow running an older build advertises.
+int print_capabilities(int argc, char** argv) {
+    std::cout << "known: " << foxburrow::to_wire_list(foxburrow::known_capabilities(), " ") << '\n';
+    try {
+        ConfigFixture fixture;
+        static_cast<void>(fixture.parse("[GPU-fixture]\nallow_capabilities=no_such_capability"));
+        std::cout << "bad word: accepted\n";
+    } catch (const std::exception& error) {
+        std::cout << "bad word: " << error.what() << '\n';
+    }
+    for (int i = 2; i < argc; ++i) {
+        const auto config = foxburrow::load_config_from_ini(argv[i]);
+        for (const auto& gpu : config.gpus)
+            std::cout << argv[i] << " " << gpu.uuid << " (" << gpu.name << ")" << (gpu.enabled ? "" : " disabled")
+                      << ": " << foxburrow::to_wire_list(gpu.capabilities_derived, " ") << '\n';
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--capabilities") {
+        try {
+            return print_capabilities(argc, argv);
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     try {
         ConfigFixture fixture;
         for (const std::string value : {"true", "yes", "1", "on", "TRUE", "YeS", " On "}) {

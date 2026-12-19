@@ -988,6 +988,17 @@ Work is engine-first within a tier so one build and one test round cover as much
     has a key per order of its members, and one order is built ahead; a job's first cohort after its
     model is prepared is asked from the encode's placement on (about 0.5 s; test 13's first cohort
     was built 25 ms before it formed). Audit 20 of the last commit runs.
+  - **TEST 14 (build 4d2e8517 with audit 20's fixes, 23:32) 6/6, settle 0 differences, forecasts 0
+    misses; `sdxl_cohort` asked 10, built 10, hit 1. The two stated limits, seen, no new defect.**
+    Round 1, the first hires cohort after the restart: asked 540 ms before it formed (from the encodes'
+    placement: the encode cannot be planned ahead until the model's prepared metadata exists, so
+    nothing chains before it), built in 627 and 673 ms, 93 and 135 ms late; narrowed to single jobs.
+    Test 13's same cohort was 25 ms early: this one is a race the build wins or loses by a tenth of a
+    second, once per model after a restart. Round 2: asked 1.3 s ahead, built in time; the third
+    job's encode ran 0.8 s after the others, the barrier did not wait for it, and the two ready
+    members were placed as a cohort of 2 from the plan built ahead (the hit). NOT DONE, on purpose:
+    holding a formed cohort for a build known to be a tenth of a second from done is a scheduling
+    decision (an accepted job waiting), which belongs to the parked scheduler redesign, not here.
   - **AUDIT 20 (78dea2e9) 12-18: 0 CRITICAL, 0 HIGH, 0 MEDIUM; 2 LOW, 2 NIT.** Confirmed: a wrong
     forecast of the arrival card is another key, never a plan run. Fixed: which inputs are chained is
     kept per input (every device input of a member with one chained input was re-stood); a throw

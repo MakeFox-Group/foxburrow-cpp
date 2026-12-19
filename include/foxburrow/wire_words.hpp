@@ -17,6 +17,8 @@
 // strings it replaces was: a capability list is written in the same order.
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
@@ -33,6 +35,75 @@ namespace foxburrow {
 // the generic writers of a list of words call (wire_array, wire_words_json.hpp,
 // for a card's drain families).
 constexpr std::string_view to_wire(ModelFamily family) { return family_to_string(family); }
+
+// ── Error classes ───────────────────────────────────────────────────────────
+// Failure classification for JobFailed / job_event state=failed wire
+// frames. Bot dispatch uses this to decide retry vs fail-fast.
+//
+//   - Retryable:        transient — re-queue with preserveQueuePosition.
+//   - ParamInvalid:     bad parameters in the submit (mask wrong size,
+//                       unsupported steps, etc) — terminal, fail-fast.
+//   - ModelNotFound:    model name doesn't resolve — terminal, fail-fast.
+//   - OutOfMemoryHard:  three-tier OOM recovery exhausted on this GPU.
+//                       Re-queue (different GPU may succeed).
+//   - GpuFault:         CUDA/PCIe error on the GPU. GPU goes offline;
+//                       job re-queues.
+//   - Cancelled:        user-initiated cancel. Terminal, no retry.
+//   - Capacity:         the burrow ACCEPTED the job but could not seat it
+//                       within the admission-gate ceiling (~2s). Not a
+//                       defect in the job and not this card being broken —
+//                       the card is simply full right now. The bot re-routes
+//                       to another burrow (or re-queues here after a short
+//                       cooldown) with NO retry-count charge, exactly like
+//                       OutOfMemoryHard, but distinguished so the burrow's
+//                       own slot-learning can see how often it over-promised.
+//   - Unknown:          legacy / unclassified — bot treats as Retryable
+//                       once with capped backoff.
+// The coarse class of a failure, as the bot has always been sent it (job_event error_class, result_ready,
+// the outbox, the welcome's error_classes). The engine's own reason is ErrorReason (failure.hpp), whose table
+// gives each reason one of these.
+enum class ErrorClass : std::uint8_t {
+    Unknown          = 0,
+    Retryable        = 1,
+    ParamInvalid     = 2,
+    ModelNotFound    = 3,
+    OutOfMemoryHard  = 4,
+    GpuFault         = 5,
+    Cancelled        = 6,
+    Capacity         = 7,
+    // No card of THIS burrow can ever run the job, whatever else it is doing:
+    // every card allowed the work has no execution plan that fits its arena,
+    // none was merely busy, none was offline. A burrow with larger cards may
+    // still run it, so the bot offers it nowhere it was already refused and
+    // ends the job once every capable burrow has refused it.
+    WontFitForever   = 8,
+};
+
+struct ErrorClassWord {
+    ErrorClass       error_class;
+    std::string_view word;
+};
+// In enum order: the welcome's error_classes list is written from it.
+inline constexpr std::array<ErrorClassWord, 9> kErrorClassWords{{
+    {ErrorClass::Unknown,         "unknown"},
+    {ErrorClass::Retryable,       "retryable"},
+    {ErrorClass::ParamInvalid,    "param_invalid"},
+    {ErrorClass::ModelNotFound,   "model_not_found"},
+    {ErrorClass::OutOfMemoryHard, "oom_hard"},
+    {ErrorClass::GpuFault,        "gpu_fault"},
+    {ErrorClass::Cancelled,       "cancelled"},
+    {ErrorClass::Capacity,        "capacity"},
+    {ErrorClass::WontFitForever,  "wont_fit_forever"},
+}};
+static_assert([] {
+    for (std::size_t i = 0; i < kErrorClassWords.size(); ++i)
+        if (static_cast<std::size_t>(kErrorClassWords[i].error_class) != i) return false;
+    return static_cast<std::size_t>(ErrorClass::WontFitForever) + 1 == kErrorClassWords.size();
+}(), "kErrorClassWords: one row per ErrorClass, in enum order");
+
+constexpr std::string_view to_wire(ErrorClass error_class) {
+    return kErrorClassWords[static_cast<std::size_t>(error_class)].word;
+}
 
 // ── Advertised job kinds ────────────────────────────────────────────────────
 // The kinds of work a burrow says it runs (its `job_kinds`). Not JobKind

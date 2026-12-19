@@ -1,8 +1,5 @@
 // events.hpp — concrete event-type catalogue for the in-process EventBus.
 //
-// ErrorClass — classifies failures so the bot can decide between
-// re-queue and terminal fail-fast per EXPECTATIONS.md §8 line 332.
-//
 // Every state change in the daemon that another subsystem might want to
 // react to gets a typed struct here. Subscribe to a type, publish a value
 // — the bus handles the rest (see event_bus.hpp).
@@ -15,6 +12,7 @@
 
 #include "foxburrow/model.hpp"  // ModelRef
 #include "foxburrow/stage_kind.hpp"  // StageKind (stage-timing records)
+#include "foxburrow/wire_words.hpp"  // ErrorClass
 
 #include <cstdint>
 
@@ -27,60 +25,6 @@
 namespace foxburrow {
 
 class Job;
-
-// Failure classification for JobFailed / job_event state=failed wire
-// frames. Bot dispatch uses this to decide retry vs fail-fast.
-//
-//   - Retryable:        transient — re-queue with preserveQueuePosition.
-//   - ParamInvalid:     bad parameters in the submit (mask wrong size,
-//                       unsupported steps, etc) — terminal, fail-fast.
-//   - ModelNotFound:    model name doesn't resolve — terminal, fail-fast.
-//   - OutOfMemoryHard:  three-tier OOM recovery exhausted on this GPU.
-//                       Re-queue (different GPU may succeed).
-//   - GpuFault:         CUDA/PCIe error on the GPU. GPU goes offline;
-//                       job re-queues.
-//   - Cancelled:        user-initiated cancel. Terminal, no retry.
-//   - Capacity:         the burrow ACCEPTED the job but could not seat it
-//                       within the admission-gate ceiling (~2s). Not a
-//                       defect in the job and not this card being broken —
-//                       the card is simply full right now. The bot re-routes
-//                       to another burrow (or re-queues here after a short
-//                       cooldown) with NO retry-count charge, exactly like
-//                       OutOfMemoryHard, but distinguished so the burrow's
-//                       own slot-learning can see how often it over-promised.
-//   - Unknown:          legacy / unclassified — bot treats as Retryable
-//                       once with capped backoff.
-enum class ErrorClass : std::uint8_t {
-    Unknown          = 0,
-    Retryable        = 1,
-    ParamInvalid     = 2,
-    ModelNotFound    = 3,
-    OutOfMemoryHard  = 4,
-    GpuFault         = 5,
-    Cancelled        = 6,
-    Capacity         = 7,
-    // No card of THIS burrow can ever run the job, whatever else it is doing:
-    // every card allowed the work has no execution plan that fits its arena,
-    // none was merely busy, none was offline. A burrow with larger cards may
-    // still run it, so the bot offers it nowhere it was already refused and
-    // ends the job once every capable burrow has refused it.
-    WontFitForever   = 8,
-};
-
-inline const char* to_string(ErrorClass ec) {
-    switch (ec) {
-        case ErrorClass::Retryable:        return "retryable";
-        case ErrorClass::ParamInvalid:     return "param_invalid";
-        case ErrorClass::ModelNotFound:    return "model_not_found";
-        case ErrorClass::OutOfMemoryHard:  return "oom_hard";
-        case ErrorClass::GpuFault:         return "gpu_fault";
-        case ErrorClass::Cancelled:        return "cancelled";
-        case ErrorClass::Capacity:         return "capacity";
-        case ErrorClass::WontFitForever:   return "wont_fit_forever";
-        case ErrorClass::Unknown:
-        default:                           return "unknown";
-    }
-}
 
 // Best-effort classification of an exception's `what()` string. Used
 // where the failure call site only has the legacy unstructured error

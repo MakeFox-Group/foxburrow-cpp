@@ -2519,7 +2519,7 @@ void ws_push_result_ready(WSSession& session,
         // GpuFault branch on the result path was otherwise dead — a result_ready-first failure (no
         // preceding job_event) would classify as retryable and never trip burrow-down. Derived from the
         // message the same way on_job_failed classifies it, so both wires agree.
-        meta["error_class"] = std::string(foxburrow::to_string(foxburrow::classify_error(err)));
+        meta["error_class"] = std::string(foxburrow::to_wire(foxburrow::classify_error(err)));
         session.push_json(meta);
         return;
     }
@@ -6866,17 +6866,7 @@ void handle_one_request(
                         // ErrorClass.cs matches this list at startup;
                         // mismatch logs a loud warning.
                         nlohmann::json ec_list = nlohmann::json::array();
-                        for (auto ec : {foxburrow::ErrorClass::Unknown,
-                                        foxburrow::ErrorClass::Retryable,
-                                        foxburrow::ErrorClass::ParamInvalid,
-                                        foxburrow::ErrorClass::ModelNotFound,
-                                        foxburrow::ErrorClass::OutOfMemoryHard,
-                                        foxburrow::ErrorClass::GpuFault,
-                                        foxburrow::ErrorClass::Cancelled,
-                                        foxburrow::ErrorClass::Capacity,
-                                        foxburrow::ErrorClass::WontFitForever}) {
-                            ec_list.push_back(foxburrow::to_string(ec));
-                        }
+                        for (const auto& row : foxburrow::kErrorClassWords) ec_list.push_back(std::string(row.word));
                         welcome["error_classes"] = std::move(ec_list);
                         // FEATURE ADVERT: the additive frames/fields this
                         // daemon speaks, so a bot gates each new behaviour on
@@ -9492,7 +9482,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["kind"]        = kind;
         f["new_state"]   = "failed";
         f["error"]       = ev.error;
-        f["error_class"] = foxburrow::to_string(ev.error_class);
+        f["error_class"] = std::string(foxburrow::to_wire(ev.error_class));
         f["waited_ms"]   = waited_here_ms(*j);
         f["served_ms"]   = served_here_ms(*j);
         if (const auto named = attempt_epoch_field(term_epoch); named.is_object()) f.update(named);
@@ -9512,7 +9502,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         }
         // After the live delivery — see the JobDone note (audit HIGH).
         outbox_note_terminal(ev.job_id, "failed", term_epoch, waited_here_ms(*j), served_here_ms(*j), ev.error,
-                             std::string(foxburrow::to_string(ev.error_class)));
+                             std::string(foxburrow::to_wire(ev.error_class)));
         // A failure a retry could resume keeps the dataset and the committed
         // state; one that no retry can change releases them now. (A model file
         // this burrow could not READ is no such failure: it may read again, an

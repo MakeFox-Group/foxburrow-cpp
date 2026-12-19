@@ -541,6 +541,7 @@ add_library(foxburrow_core STATIC
     src/file_publish.cpp
     src/log_sink.cpp
     src/lora_structure.cpp
+    src/failure.cpp
     src/safetensors_writer.cpp
     src/fp8_weight_cache.cpp
     src/weight_disk_cache.cpp
@@ -845,6 +846,21 @@ target_link_libraries(config_check PRIVATE spdlog::spdlog_header_only nlohmann_j
 add_executable(log_sink_check tests/log_sink_check.cpp src/log_sink.cpp src/config.cpp src/file_publish.cpp)
 target_include_directories(log_sink_check PRIVATE include)
 target_link_libraries(log_sink_check PRIVATE spdlog::spdlog_header_only nlohmann_json::nlohmann_json)
+
+# failure_check — the error model (plan DESIGN 9.2 §1): the reason table against the wire classes the bot has
+# always been sent, the classifier by type for every branch, only OOM reasons take the ladder. Host-only, under
+# a second; in the default target so it cannot rot.
+# (Its own sources only, not foxburrow_core: the error model is checked without rebuilding the engine.)
+add_executable(failure_check tests/failure_check.cpp src/failure.cpp src/vmm_driver.cpp)
+target_include_directories(failure_check PRIVATE include)
+target_include_directories(failure_check SYSTEM PRIVATE third_party)
+target_link_libraries(failure_check PRIVATE
+    ${TORCH_LIBRARIES}
+    CUDA::cudart
+    spdlog::spdlog_header_only
+    ${CMAKE_DL_LIBS}
+    Threads::Threads
+)
 
 # lora_structure_check — the uploaded-LoRA structure check (adapter_structure_error) against the verdicts of the
 # bot validator it was ported from (plan 8.5 R2). Host-only, seconds; in the default target so it cannot rot.

@@ -7605,7 +7605,20 @@ Consequences for the design (replacing what the Summary, Risks and Owner decisio
     set up once with `EnableCache = false` (bot e89d2e43, 3107735e).
   - Found by test D2 (outside 5.6, fixed at once): a declined card on the web was answered 500 and logged as the
     bot's error with a stack, although LogFailedPayment writes it as everyday. Now 402 with the issuer's words, one
-    helper for the membership and donation paths (bot 81c788bf).
+    helper for the membership and donation paths (bot 81c788bf). Audits 82-85 widened it into one classifier
+    (`FoxPayments.Classify`: Declined / OrderMismatch / Other) that picks the buyer's words, the web status (402 / 409 /
+    500) and the log level together (234ac8df, 8f89b9b9, bf305168): PayPal declines count (HTTP 422 whose every issue
+    is INSTRUMENT_DECLINED, per https://developer.paypal.com/api/rest/integration/orders-api/errors , or a capture
+    status DECLINED) and void the authorization hold at once; a Stripe charge not captured is a decline only when
+    Stripe says `failed`; an answer that also names another issue (ORDER_ALREADY_CAPTURED may mean money moved) is never
+    told to the buyer as a decline.
+  - Found by test A4 (pre-existing, SmartFormat's rule unchanged 3.6.1 -> 3.7.0): Russian durations with a fraction
+    read "7,63 секунд"; Russian takes the genitive singular ("7,63 секунды", CLDR's `other` category for ru).
+    SmartFormat's `PluralRules.RussianSerboCroatian` sends every fraction to its third form (read in
+    axuno/SmartFormat src/SmartFormat/Utilities/PluralRules.cs, `BetweenWithoutFraction`). The bot now wraps the ru
+    rule once: a fraction takes the second form, integers keep SmartFormat's rule (bot 9ea8cd4e).
+  - Side note for the owner (not 5.6): the tagger's answer for one picture can hold contradictory tags (female and
+    male, safe and questionable, feral and anthro), each tag passing its own threshold.
 - Tests (12-19, test bot on net10.0, Debug build, runtime 10.0.10 shared):
   - [x] Build gate: Release and Debug exit 0; the only warnings are ImageSharp 3.1.12's six advisories (batch B).
   - [x] C1: `/proc/<pid>/maps` shows `shared/Microsoft.NETCore.App/10.0.10`.
@@ -7624,12 +7637,17 @@ Consequences for the design (replacing what the Summary, Risks and Owner decisio
   - [x] C3 (pages): https://test.makefox.bot/ and /cs/membership.html 200 through the proxy.
   - [x] C5 publish: `dotnet publish -c Release -r linux-x64` into the scratchpad: the single file bundles
     `runtimepack.Microsoft.NETCore.App.Runtime.linux-x64/10.0.16` and the ASP.NET Core 10.0.16 pack (the pin works);
-    `libOpenCvSharpExtern.so` sits beside it. Running it as the test bot, with a video tag (A2), is next.
-  - [ ] A2: video tagging (OpenCvSharp 4.14). A user's uploaded video is not stored by the bot, so `/tags` on it
-    answers "doesn't contain an image or video" (the reply path takes only stored media; not a regression). The test
-    uses a bot-made video (Animate) instead.
-  - [ ] A4: a ru plural string; an SFTP LoRA operation.
-  - [ ] C3 websocket (web chat) connect and reconnect.
+    `libOpenCvSharpExtern.so` sits beside it. Run as the test bot (pid 969126, exe the published file): routable to
+    every burrow, Arden's generate + Animate + `/tags` on the video answered (500 ms), no DllNotFoundException.
+  - [x] A2: video tagging (OpenCvSharp 4.14) on the Debug build (418 ms) and the published one (500 ms). A user's
+    uploaded video is not stored by the bot, so `/tags` on it answers "doesn't contain an image or video" (the reply
+    path takes only stored media; pre-existing, not a regression).
+  - [x] A4 ru: Arden in Russian: statuses, "Шаги", decimal comma right; the fraction plural was wrong (fixed above).
+    SFTP/SSH (SSH.NET 2026.0.1): the bot's LoRA-server disk sweep at startup connects and measures with no warning;
+    an SFTP copy writes onto a library server and is not run as a test.
+  - [x] C3 websocket: wss://test.makefox.bot/ws on the published build: Ready, a call answered, closed, connected
+    again and answered.
+  - [ ] Re-run of the decline test and a ru duration on the build carrying 9ea8cd4e and bf305168.
 
 #### Step-by-step implementation plan
 

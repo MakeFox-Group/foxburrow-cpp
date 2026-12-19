@@ -12292,3 +12292,14 @@ through the one rule and the one key below.
   (startup and every new directory); an existing LoRA subfolder named `ns` is now a namespace root (by
   design; none exists on the fleet: to be checked at rollout).
 - AUDIT 32 (of 1208bcc9) launched with build 86.
+
+### TEST 10 (build 86 = C2 + C3 + audit 30 + audit 31 fixes; glucose restarted 12-19 03:24:02): PASSED
+- `ns_test.py` 16/16: a file copied into `ns/test/` (the watcher's road, overwriting the walk-found copy)
+  is seen in `test` by list, name and hash (its own copy first), not in the default; `ns/Bad/` refused
+  and logged once; invalid and empty headers 400; private PUT in `test` 201 `stored` `ready: true` in
+  0.19 s under `ns/test/private`; a second PUT with the body sent unasked gets its `present` answer (the
+  lingering close); a third with `Expect: 100-continue` is answered with no body sent; the default's
+  DELETE does not reach `test`'s file, `test`'s removes it.
+- Targeted sets as TEST 8: families 4 ok + 3 refused as written; refusals 3 + 1; cohort 6/6. Glucose's
+  only `[error]` line since the restart is the expected `ns/Bad` refusal.
+- C2 and C3: BUILT (86) AND TESTED on glucose. Fleet: at the owner's rollout.

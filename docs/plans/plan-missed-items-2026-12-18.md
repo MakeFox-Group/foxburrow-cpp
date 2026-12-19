@@ -9234,7 +9234,22 @@ the bgremover holder declared `const` (a `ModuleHolder`'s `forward` is non-const
   restart. The VAE dtypes: main.cpp copies the INI's `[vae]` values over `DispatcherConfig`'s defaults (1471-1472).
   "Stage preparation will retry" (dispatcher.cpp:360) is on the `prepare_*` path, which preparation does call
   again; `prepared_from_plan` is not on it.
-- Follow-up audit of the build fixes and 4e29fd5f: running.
+**Follow-up audit (Sonnet, 12-19) of the build fixes and 4e29fd5f; fixed in 189713ed:**
+- [x] HIGH, the reader would STALL behind a refused segment: `_closed` demanded the footer name seq + 1, while
+  the engine's footer names the next number it opened. A segment is now closed by a footer naming ANY later
+  segment of its run (this also ends the older stall behind an orphan a failed descriptor move leaves).
+- [x] MEDIUM, `adopt`'s replace path took the new registration's `pinned_by_policy` while keeping the row's pins:
+  a row could claim a policy pin it did not hold (then `pin_policy_once` declined to land it). The replace keeps
+  the row's own flag; a pin still owed is landed by the loader's re-check.
+- [x] LOW, the refused rule now also governs the marked-segment check and `_current_run_files` (both raised a
+  false WindowLost); a refusal is recognised only as a partial header with nothing after it (a first line filling
+  HEADER_MAX is real data, judged as before); an unreadable header is a WindowLost naming the error.
+- Accepted, recorded: the loader's re-check can re-pin a row a torch unpinned in the instants between its
+  registration and the re-check; the configured pin then holds, which is configuration's intent, and the torch
+  takes its next victim.
+
+**Second build (12-19): links failed: `model_loader.cpp` was never in the core source list** (fixed 27d468d3;
+every `src/*.cpp`/`.cu` checked listed). Third build running.
 
 
 #### Tests (glucose; each proves one point; minutes)

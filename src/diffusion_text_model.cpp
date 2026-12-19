@@ -1,3 +1,4 @@
+#include "foxburrow/safetensors.hpp"   // master_from_file
 #include "foxburrow/diffusion_text_model.hpp"
 
 #include "foxburrow/pinned_staging.hpp"
@@ -103,18 +104,13 @@ ComponentLoaded<Qwen3Model> load_diffusion_qwen3(
                                     model->register_buffer("adapter_storage_" + std::to_string(index++), tensor);
             }
         };
+    // (finalized, as every file master is: this one was not, and its bytes() read 0)
     recipe.host = [source](const LoadContext& ctx) {
-            const auto target_dtype = ctx.dtype;
             const auto file = source.read();
-            Weights prepared("diffusion-qwen3", "model.", target_dtype, file->home_node());
-            prepared.set_storage_allocator(file->storage_allocator());
-            for (const auto& key : file->keys()) {
-                if (!key.starts_with("model.")) continue;
-                auto tensor = file->materialize_ready(key, qwen_host_tensor_dtype(*file, key, target_dtype));
-                prepared.retain_storage(file->storage_for(tensor.const_data_ptr()));
-                prepared.insert(key, std::move(tensor));
-            }
-            return prepared;
+            return master_from_file(*file, "diffusion-qwen3", "model.", ctx.dtype,
+                {.dtype = [&f = *file, dtype = ctx.dtype](const std::string& key, c10::ScalarType) {
+                    return qwen_host_tensor_dtype(f, key, dtype);
+                }});
         };
     return component_on<Qwen3Model>(payload, device,
         LoadSpec{.subkind = diffusion_qwen3_kind(family), .label = label, .dtype = dtype,

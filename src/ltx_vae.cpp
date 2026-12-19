@@ -1,3 +1,4 @@
+#include "foxburrow/safetensors.hpp"   // master_from_file
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/video_frames.hpp"
@@ -589,9 +590,7 @@ Weights ltx_vae_host_weights(const ModelSource& source, c10::ScalarType dtype) {
     Weights weights(source.path().stem().string(), "", dtype, file->home_node());
     weights.set_storage_allocator(file->storage_allocator());
     const auto bind = [&](const std::string& module, const std::string& key, c10::ScalarType type) {
-        auto tensor = file->materialize_ready(key, type);
-        weights.retain_storage(file->storage_for(tensor.const_data_ptr()));
-        weights.insert(module, std::move(tensor));
+        take_file_tensor(weights, *file, module, key, type);
     };
     const auto conv = [&](const std::string& module, const std::string& key) {
         bind(module + ".weight", key + ".weight", dtype);

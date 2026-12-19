@@ -602,16 +602,8 @@ std::shared_ptr<PreparedAnimaWeights> prepare_anima_dit_weights(
     auto& pool = ModelCache::system().pool_for(ModelType::of(key.ref));
     auto result = pool.get_or_prepare(key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
         const auto file = source.read();
-        Weights clean(prepared.label, "", dtype, file->home_node());
-        clean.set_storage_allocator(file->storage_allocator());
-        for (const auto& name : file->keys()) {
-            const auto module_name = anima_dit_module_name(name);
-            if (!module_name) continue;
-            const auto stored = safetensors_dtype_to_torch(file->get(name)->dtype);
-            auto value = file->materialize_ready(name, c10::isFloatingType(stored) ? dtype : stored);
-            clean.retain_storage(file->storage_for(value.const_data_ptr()));
-            clean.insert(*module_name, std::move(value));
-        }
+        auto clean = master_from_file(*file, prepared.label, "", dtype,
+                                      {.name = anima_dit_module_name, .dtype = floating_as(dtype)});
         const auto loras = anima_dit_loras(prepared, anima_dit_block_count(clean));
         std::vector<const void*> protected_sources;
         const auto protect = [&](const Weights& weights) {
@@ -788,17 +780,10 @@ QwenImageVAE& AnimaPipeline::load_vae() {
                     throw std::logic_error("Anima VAE prepared master is incomplete");
             }
         };
+    // (finalized, as every file master is: this one was not, and its bytes() read 0)
     recipe.host = [source](const LoadContext& ctx) {
-            const auto dtype = ctx.dtype;
             const auto file = source.read();
-            Weights prepared("Anima-VAE", "", dtype, file->home_node());
-            prepared.set_storage_allocator(file->storage_allocator());
-            for (const auto& name : file->keys()) {
-                auto tensor = file->materialize_ready(name, dtype);
-                prepared.retain_storage(file->storage_for(tensor.const_data_ptr()));
-                prepared.insert(name, std::move(tensor));
-            }
-            return prepared;
+            return master_from_file(*file, "Anima-VAE", "", ctx.dtype, {.dtype = every_as(ctx.dtype)});
         };
     auto loaded = component_on<QwenImageVAE>(payload, impl_->device,
         LoadSpec{.subkind = ModelSubkind::AnimaVae, .label = stage_model_or("Anima-VAE"), .dtype = torch::kFloat32,

@@ -1,6 +1,7 @@
 // Training job stages. See train_job.hpp for how a training job relates to a
 // generation job, and train_state.hpp for the trainable state.
 
+#include "foxburrow/safetensors.hpp"   // master_from_file
 #include "foxburrow/model_file_unreadable.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/plan_access.hpp"
@@ -5277,14 +5278,8 @@ void verify_export(const TrainJob& job, const std::filesystem::path& path, const
     torch::NoGradGuard no_grad;
     const auto file = read_own_file([&] { return SafetensorsFile::open(path); });
     if (!file) throw std::runtime_error("training export cannot be read back");
-    auto lora = std::make_shared<Weights>(path.filename().string(), "", torch::kHalf, -1);
-    lora->set_storage_allocator(file->storage_allocator());
-    for (const auto& key : file->keys()) {
-        auto value = file->materialize(key);
-        lora->retain_storage(file->storage_for(value.const_data_ptr()));
-        lora->insert(key, std::move(value));
-    }
-    lora->finalize();
+    // (the file's own form, as the loader that serves it reads it)
+    auto lora = std::make_shared<Weights>(master_from_file(*file, path.filename().string(), "", torch::kHalf));
     const auto stems = lora_module_stems(WeightSource(*lora));
     if (stems.size() != state.adapters.size())
         throw std::runtime_error("training export carries " + std::to_string(stems.size())

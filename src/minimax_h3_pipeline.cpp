@@ -1,3 +1,4 @@
+#include "foxburrow/safetensors.hpp"   // master_from_file
 #include "foxburrow/ascii_case.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/model_registry.hpp"
@@ -776,18 +777,12 @@ c10::ScalarType h3_prepared_tensor_dtype(std::string_view key, c10::ScalarType s
 }
 Weights h3_prepared_host_weights(const ModelSource& source, ModelSubkind component,
                                 c10::ScalarType inference) {
+    // (each tensor's prepared dtype from its key and its header dtype: no tensor is read to learn its type)
     const auto file = source.read();
-    Weights weights(std::string(to_string(component)), "", inference, file->home_node());
-    weights.set_storage_allocator(file->storage_allocator());
-    for (const auto& key : file->keys()) {
-        const auto raw = file->materialize(key);
-        auto tensor = file->materialize_ready(key,
-            h3_prepared_tensor_dtype(key, raw.scalar_type(), component, inference));
-        weights.retain_storage(file->storage_for(tensor.const_data_ptr()));
-        weights.insert(key, std::move(tensor));
-    }
-    weights.finalize();
-    return weights;
+    return master_from_file(*file, std::string(to_string(component)), "", inference,
+        {.dtype = [component, inference](const std::string& key, c10::ScalarType stored) {
+            return h3_prepared_tensor_dtype(key, stored, component, inference);
+        }});
 }
 ComponentPayloadHash h3_component_payload(const PreparedGenerateHost& prepared,
     ModelSubkind component, bool streamed, int depth) {

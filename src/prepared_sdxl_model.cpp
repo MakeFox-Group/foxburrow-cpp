@@ -1,3 +1,4 @@
+#include "foxburrow/safetensors.hpp"   // master_from_file
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/host_block_source.hpp"
 #include "foxburrow/job.hpp"
@@ -46,20 +47,13 @@ void prepare_sdxl_vae_host(PreparedSdxlWeights& prepared) {
         if (!prepared.external_vae_master)
             throw std::logic_error("SDXL external VAE source has no prepared owner");
         const auto file = prepared.verified_vae_source.read();
-        auto weights = std::make_shared<Weights>(prepared.vae_label, "",
-            prepared.vae_dtype, file->home_node());
-        for (const auto& name : file->keys()) {
-            if (!prepared.verified_vae_source.includes_tensor(name)) continue;
-            const auto entry = file->get(name);
-            if (!entry) throw std::logic_error("prepared VAE tensor disappeared: " + name);
-            const auto source_dtype = safetensors_dtype_to_torch(entry->dtype);
-            const auto dtype = at::isFloatingType(source_dtype) ? prepared.vae_dtype : source_dtype;
-            const auto& tensor = file->materialize_ready(name, dtype);
-            weights->retain_storage(file->storage_for(tensor.const_data_ptr()));
-            weights->insert(name, tensor);
-        }
-        weights->finalize();
-        prepared.vae_representation = std::move(weights);
+        const auto& source = prepared.verified_vae_source;
+        prepared.vae_representation = std::make_shared<Weights>(master_from_file(*file, prepared.vae_label, "",
+            prepared.vae_dtype,
+            {.name = [&source](const std::string& name) -> std::optional<std::string> {
+                 return source.includes_tensor(name) ? std::optional<std::string>{name} : std::nullopt;
+             },
+             .dtype = floating_as(prepared.vae_dtype)}));
         return;
     }
     const auto source = prepared.checkpoint->vae;

@@ -60,6 +60,23 @@
 
 namespace foxburrow {
 
+namespace {
+// An LTX file's host master (every tensor under `prefix`, by its full key), each at ltx_host_tensor_dtype.
+// (The master's own prefix stays empty: a block source reads it as the component's, and these keys are whole.)
+Weights ltx_source_master(const ModelSource& source, std::string label, c10::ScalarType dtype,
+                          const std::string& prefix = {}) {
+    const auto file = source.read();
+    FileMasterRule rule{.dtype = [&f = *file, dtype](const std::string& key, c10::ScalarType) {
+        return ltx_host_tensor_dtype(f, key, dtype);
+    }};
+    if (!prefix.empty())
+        rule.name = [prefix](const std::string& key) -> std::optional<std::string> {
+            return key.starts_with(prefix) ? std::optional<std::string>{key} : std::nullopt;
+        };
+    return master_from_file(*file, std::move(label), "", dtype, rule);
+}
+}  // namespace
+
 int64_t ltx_latent_frames(int frames) {
     // F = 8N - 7  =>  N = (F + 7) / 8
     return std::max<int64_t>(1, (static_cast<int64_t>(frames) + 7) / 8);
@@ -554,19 +571,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
         // HOST MASTER for Gemma at FILE dtype -- it is packed NVFP4 and the per-arch dequant-vs-packed fork happens
         // inside load(), so the master must hold the file's own bytes and let that fork run per card. Same rule as
         // the LTX DiT. The master OWNS its bytes, so the file dies right here.
-        recipe.host = [gs](const LoadContext& ctx) {
-                const auto dt = ctx.dtype;
-                auto f = gs.read();
-                Weights weights("ltx:gemma", "", dt, f->home_node());
-                weights.set_storage_allocator(f->storage_allocator());
-                for (const auto& key : f->keys()) {
-                    auto tensor = f->materialize_ready(key, ltx_host_tensor_dtype(*f, key, dt));
-                    weights.retain_storage(f->storage_for(tensor.const_data_ptr()));
-                    weights.insert(key, std::move(tensor));
-                }
-                weights.finalize();
-                return weights;
-            };
+        recipe.host = [gs](const LoadContext& ctx) { return ltx_source_master(gs, "ltx:gemma", ctx.dtype); };
         // (its LOAD_TEXT_ENCODER row is named by the actual file, so the queue log shows which encoder, nvfp4 or
         // fp8, this job used)
         auto loaded = component_on<LtxTextEncoder>(payload, device_,
@@ -583,23 +588,6 @@ LtxTextEncoder& LtxPipeline::load_text() {
 void LtxPipeline::unload_text() { text_token_ = kNoTenant; text_ = LtxTextEncoder{nullptr}; }
 bool LtxPipeline::text_loaded() const { return static_cast<bool>(text_); }
 
-namespace {
-Weights ltx_source_master(const ModelSource& source, c10::ScalarType dtype,
-                          const std::string& prefix = {}) {
-    const auto file = source.read();
-    Weights weights("ltx:source", "", dtype, file->home_node());
-    weights.set_storage_allocator(file->storage_allocator());
-    for (const auto& key : file->keys()) {
-        if (!prefix.empty() && !key.starts_with(prefix)) continue;
-        auto tensor = file->materialize_ready(key, ltx_host_tensor_dtype(*file, key, dtype));
-        weights.retain_storage(file->storage_for(tensor.const_data_ptr()));
-        weights.insert(key, std::move(tensor));
-    }
-    weights.finalize();
-    return weights;
-}
-}
-
 LtxConnector& LtxPipeline::load_conn() {
     const auto source = bundle_.text_connectors;
     TORCH_CHECK(source, "LTX connector has no prepared source");
@@ -611,7 +599,7 @@ LtxConnector& LtxPipeline::load_conn() {
         model->load(WeightSource(*ctx.master), ctx.device, ctx.dtype);
     };
     recipe.host = [source](const LoadContext& ctx) {
-        return ltx_source_master(source, ctx.dtype, "model.diffusion_model.video_embeddings_connector.");
+        return ltx_source_master(source, "ltx:source", ctx.dtype, "model.diffusion_model.video_embeddings_connector.");
     };
     const auto loaded = component_on<LtxConnector>(payload, device_,
         LoadSpec{.subkind = ModelSubkind::LtxConnector, .label = "LTX-Connector", .dtype = dtype_,
@@ -635,7 +623,7 @@ LtxConnector& LtxPipeline::load_audio_conn() {
         model->load(WeightSource(*ctx.master), ctx.device, ctx.dtype);
     };
     recipe.host = [source](const LoadContext& ctx) {
-        return ltx_source_master(source, ctx.dtype, "model.diffusion_model.audio_embeddings_connector.");
+        return ltx_source_master(source, "ltx:source", ctx.dtype, "model.diffusion_model.audio_embeddings_connector.");
     };
     const auto loaded = component_on<LtxConnector>(payload, device_,
         LoadSpec{.subkind = ModelSubkind::LtxAudioConnector, .label = "LTX-AudioConnector", .dtype = dtype_,
@@ -677,7 +665,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                 for (const auto& module : model->modules(false))
                     if (auto* linear = dynamic_cast<nn::LinearImpl*>(module.get())) linear->compact_loras();
         };
-    recipe.host = [source](const LoadContext& ctx) { return ltx_source_master(source, ctx.dtype); };
+    recipe.host = [source](const LoadContext& ctx) { return ltx_source_master(source, "ltx:source", ctx.dtype); };
     // The label names the representation and, with LoRAs fused, the stack in the bake form (baked_label): a
     // LoRA'd DiT is pooled and weighed as a bake, one user's variant, as SDXL's and Anima's are.
     const auto loaded = component_on<LtxDiT>(payload, device_,

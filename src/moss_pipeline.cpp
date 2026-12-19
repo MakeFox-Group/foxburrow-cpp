@@ -682,9 +682,7 @@ Weights alias_master(const std::string& label, torch::nn::Module& shape, Pick&& 
         }
         if (!entry || entry->shape != fb::weight_sizes(like))
             throw std::runtime_error("MOSS " + label + ": tensor missing or of the wrong shape: " + file_key);
-        auto tensor = file->materialize_ready(file_key, stored);
-        weights->retain_storage(file->storage_for(tensor.const_data_ptr()));
-        weights->insert(module_key, std::move(tensor));
+        take_file_tensor(*weights, *file, module_key, file_key, stored);
     }
     return std::move(*weights);
 }
@@ -1364,9 +1362,7 @@ std::shared_ptr<PreparedMossWeights> prepare_moss_text_weights(const PreparedGen
                     throw std::runtime_error("MOSS text encoder has no embedding table");
                 continue;
             }
-            auto tensor = file->materialize_ready(key, safetensors_dtype_to_torch(entry->dtype));
-            weights.retain_storage(file->storage_for(tensor.const_data_ptr()));
-            weights.insert(name, std::move(tensor));
+            take_file_tensor(weights, *file, name, key, safetensors_dtype_to_torch(entry->dtype));
         }
         if (const auto quant = file->get(std::string(kQwen35Prefix) + "embed_tokens.comfy_quant")) {
             const auto blob = file->materialize_ready(std::string(kQwen35Prefix) + "embed_tokens.comfy_quant",
@@ -1497,16 +1493,11 @@ std::shared_ptr<const PreparedLoraFactors> plan_factors(const std::shared_ptr<co
 // The VAE's master: the file at fp32, without the batch-norm step counter.
 Weights vae_master(const ModelSource& source) {
     const auto file = source.read();
-    Weights prepared("MOSS-VAE", "", torch::kFloat32, file->home_node());
-    prepared.set_storage_allocator(file->storage_allocator());
-    for (const auto& name : file->keys()) {
-        if (name == "bn.num_batches_tracked") continue;
-        auto tensor = file->materialize_ready(name, torch::kFloat32);
-        prepared.retain_storage(file->storage_for(tensor.const_data_ptr()));
-        prepared.insert(name, std::move(tensor));
-    }
-    prepared.finalize();
-    return prepared;
+    return master_from_file(*file, "MOSS-VAE", "", torch::kFloat32,
+        {.name = [](const std::string& name) -> std::optional<std::string> {
+             return name == "bn.num_batches_tracked" ? std::nullopt : std::optional<std::string>{name};
+         },
+         .dtype = every_as(torch::kFloat32)});
 }
 }  // namespace
 

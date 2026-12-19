@@ -10959,6 +10959,68 @@ built, because it rewrites the same functions.
       - three words that name no op refused.
     - The audit of the E7 commits runs in the background (record below when it returns).
 - E8. `Sampler`/`SigmaScheduler`/video enums in `GenerateParams`; `DiscardReason`.
+  - **S1 SAMPLER INVENTORY, READ 12-19.**
+    - **The request keeps two strings.** `GenerateParams::sampler` defaults to "euler_a" and `scheduler`
+      defaults to "karras". `scheduler_requested` marks an explicit scheduler. Every family re-reads them:
+      - SDXL/SD15 (`pipeline.cpp:1162-1168`, `sdxl_resource_plan.cpp:837,969`, `stage_decomposers.cpp:1641-1664`)
+        parses them. An unknown word is refused (RequestInvalid).
+      - Anima matches er_sde by its normalised text and otherwise uses `parse_sampler(...).value_or(Euler)`.
+        Its schedule (`build_anima_schedule_core`) runs beta57 or karras, and ANY other word, garbage
+        included, runs the default SGM-uniform ladder. **A silent fallback.**
+      - MOSS refuses any scheduler but normal/sgm_uniform (and their aliases). Its sampler is the request's
+        text.
+      - H3 runs the beta ladder for any word starting "beta". An unknown sampler logs a warning and **runs
+        res_multistep: a silent fallback.** The bot once sent nothing, the default "euler_a" reached H3, and
+        every H3 job ran the fallback (FoxBurrowWorker.cs:6773-6778).
+      - LTX: `ltx_eta_for` applies the `[ltx] eta` for an empty sampler or one containing "ancestral". The
+        bot sends "" for LTX, which the intake leaves as the default "euler_a", so **the eta setting can
+        never apply: a latent defect.** It is harmless today: no burrow sets `[ltx] eta` (glucose and
+        maltose read 12-19), and its default is 0. The scheduler is "ltxv" (and two aliases) or the
+        manual ladder; the bot sends `VideoScheduler`, "ltxv" or "manual".
+      - Z-Image and Flux2 run a fixed Euler.
+    - **The bot's words** (FoxSampler.WirePair): an advertised combo's canonical words, with "normal" for an
+      empty scheduler. Otherwise the user's saved words, which may be friendly names that no burrow runs
+      ("lms", "exponential", ...).
+  - **DECISION (best), sampler and scheduler typed at intake.**
+    - **The vocabulary** follows ComfyUI's canonical names (comfy/samplers.py `KSAMPLER_NAMES` /
+      `SCHEDULER_NAMES`, mirrored at https://huggingface.co/spaces/wifi-lover/sdxl-image/blame/main/comfy_extras/nodes_custom_sampler.py).
+      beta57 is RES4LYF's (https://civitai.com/articles/19156).
+      - `Sampler` gains `ErSde`, `ResMultistep` and `Lcm`.
+      - `SigmaScheduler` gains `Beta`, `Beta57`, `Simple`, `SgmUniform`, `Ltxv` and `Manual`. LTX's manual
+        ladder is a word the bot sends, so it must parse.
+      - Each enum has one parse table and one `to_string`. The aliases stay: normal/default/linear/linspace;
+        "sgm uniform"; ltxv/ltxvscheduler/ltxv_scheduler; and every sampler spelling `normalize_sampler_key`
+        folds.
+    - **The request** holds `std::optional<Sampler> sampler` and `std::optional<SigmaScheduler> scheduler`.
+      "Not named" is the empty optional, which replaces `scheduler_requested` and the SDXL defaults that
+      every other family had to see past.
+      - `parse_generate_query` parses both once, after the A1111 "DPM++ 2M Karras" split.
+      - A word that names nothing is refused there as `bad_param`. Before, SDXL refused it as
+        RequestInvalid, and other families ran something else.
+    - **Each family reads the enum and refuses what it does not run (RequestInvalid).** There are no
+      fallbacks:
+      - SDXL/SD15: the sampler from the menu set, default EulerA; the scheduler Normal or Karras, default
+        Karras.
+      - Anima: its menu's samplers, default EulerA (what an unnamed request ran before, through the
+        "euler_a" default). Its schedulers: none, Normal or SgmUniform give the default ladder; Beta57;
+        Karras. Anything else is refused.
+      - MOSS: as before, but typed. A sampler outside its menu is now refused.
+      - H3: Euler, ResMultistep and Lcm, default ResMultistep. None, Simple or Normal give the simple
+        ladder; Beta gives beta. Anything else is refused.
+      - LTX: none, EulerA or DPMPP_2S_A (the ancestral ones) take the `[ltx] eta`; any other sampler runs
+        eta 0. Ltxv selects the LTXV ladder; None or Manual the manual one; anything else is refused.
+      - Z-Image and Flux2: Euler or none.
+    - **The menu (`SamplerOption`) holds the enums.** Its wire words come from `to_string`, so the welcome
+      sends the same words. `sampler_supported(family, Sampler)` reads it.
+    - **Keys stay the same text:**
+      - `dit_fit_record`'s "sampler=a/b" writes the effective words (`euler_a`/`karras` when not named), so
+        its records keep matching.
+      - The plan keys choose by `to_string`.
+    - **Behaviour changes** (for the owner's restart notes):
+      - An unknown sampler or scheduler word is refused at intake, for every family.
+      - Anima refuses a scheduler it does not run (it ran the default).
+      - H3 refuses a sampler it does not run (it ran res_multistep).
+      - An unnamed LTX sampler takes `[ltx] eta`, as its comment always said. This is still 0 on every burrow.
 - E9. Code audit (the owner's rule: audit at stopping points), fixes, then the one build.
 
 **Bot**

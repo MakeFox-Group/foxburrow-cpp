@@ -10269,6 +10269,46 @@ built, because it rewrites the same functions.
 - E1. `failure.hpp/.cpp`: `ErrorReason`, the table, `Failure`, `JobFailure`, `RequestInvalid`,
   `ArenaOutOfMemory`, `LibraryFailure`, `classify_failure`, `cuda_error_reason` (switch written from the CUDA
   13.3 `driver_types.h`), `foreign_library_reason`. `ErrorClass` moves to `wire_words.hpp` (no `default`).
+  - **E1 reading 12-19 13:40 (HEAD c66659ab): today's class of EVERY CUDA error, measured, not read.** A
+    host program (`$S/e1/today.cpp`) printed `cudaGetErrorString` for each of the 137 `cudaError`
+    enumerators of CUDA 13.3 `driver_types.h`, and `cuGetErrorString` for each of the 103 `CUresult`
+    enumerators of `cuda.h`. Neither enum has an alias (no two names share a value), so both switches can
+    be exhaustive. Each text, as c10 carries it ("CUDA error: <text>"; libtorch 2.13's non-ROCm
+    `AT_CUDA_DRIVER_CHECK` writes "CUDA driver error: <cuGetErrorString text>", `ATen/cuda/Exceptions.h:183-196`),
+    went through today's `classify_error` and `is_sticky_gpu_fault`, copied verbatim from `events.hpp`.
+    - Runtime codes: 111 are param_invalid and not sticky. 10 are sticky (53, 700, 702, 710, 714-719); 10 are
+      gpu_fault (4, 34, 35, 36, 46, 49, 100, 214, 220, 803); 4 are model_not_found (221, 301, 302, 500, by the
+      "not found" rule); 2 is oom_hard and 999 capacity.
+    - Driver codes: 88 of 103 are gpu_fault because every text contains "driver". Only 1, 2, 221, 301, 302, 500,
+      700, 710, 716 and 719 escape that rule. So today a driver-API job error (an `AT_CUDA_DRIVER_CHECK`) takes
+      a healthy card offline.
+    - **Corrections to the table above, from the measurement:**
+      - 53 (`cudaErrorPriorLaunchFailure`) is sticky today (by "unspecified launch failure"), so it joins
+        CudaStickyFault.
+      - 101 (invalid device ordinal) and 201 (`cudaErrorDeviceUninitialized`, the driver's
+        `CUDA_ERROR_INVALID_CONTEXT`, text "invalid device context") are job errors today, not hardware. 201 is
+        709's family (no or a destroyed context). Both are CudaJobFault, as today; the design had them as
+        HardwareFault, wrongly.
+      - The HardwareFault set is today's gpu_fault set: 4, 34, 35, 36, 46, 49, 100, 214, 220, 803. Added:
+        802 `cudaErrorSystemNotReady` ("verify ... all required driver daemons are actively running": no CUDA
+        work can run on the card). Today it is param_invalid, so every job sent to the card would fail at its
+        user. As HardwareFault it is offlined and probed. A deliberate change.
+      - 226 `cudaErrorContained` becomes CudaStickyFault. NVIDIA's reference for it says "This leaves the
+        process in an inconsistent state and any further CUDA work will return the same error. To continue
+        using CUDA, the process must be terminated and relaunched", the sticky contract. Today it is
+        param_invalid and the card stays on. Its wire class is unchanged (param_invalid).
+      - 221, 301, 302 and 500 (JIT compiler, file, shared-object symbol, or symbol not found: the card cannot
+        load an engine kernel or library) are model_not_found today, by the overbroad "not found" rule. The
+        outcome is right: the bot routes the job to another burrow, which may have the kernel. So they get
+        their own reason, **`KernelUnavailable`** (wire model_not_found, card None, FailNow), appended to
+        the enum.
+      - Driver codes take the same reasons as their runtime twins, through an exhaustive `CUresult` switch
+        (`cu_result_reason`). The adapter turns the driver text back into its code by exact equality with the
+        `cuGetErrorString` texts, built once. This ends the "driver" substring rule's card offlining: a
+        deliberate change, listed with the others.
+    - `Failure` has no `missing` member. 3.1 as built refuses a job whose parts are not ready at intake, with a
+      text (`bundle_resolve.cpp` `missing`); no job terminal carries a list. The member is added with its
+      first producer.
 - E2. `Failure` through `WorkQueue` (`on_stage_failed`, `on_job_failed`, 30 callers), `Job`, `JobFailed`,
   `TerminalSnapshot`, `TerminalRecord`, the frames (`error_reason`, `vocabularies`, feature), REST words and
   the test tools.

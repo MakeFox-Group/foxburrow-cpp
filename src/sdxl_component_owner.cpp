@@ -611,9 +611,12 @@ AutoencoderKL SDXLPipeline::get_vae() {
         // the GENERAL set_stage_model override, and get_vae also runs inside non-VAE stages
         // (img2img init encode during a denoise), which relabeled every later row of that stage —
         // job 31956731 (lactose) logged LOAD_UNET and DENOISE_BASE rows as "sdxl-vae-fp16-fix".
-        set_stage_vae_model(vae_override_->path().stem().string());
+        const std::string vae_name = vae_override_->path().stem().string();
+        set_stage_vae_model(vae_name);
+        // (the row is named by the VAE itself: one standalone VAE serves every checkpoint, and naming it by the
+        // first checkpoint that loaded it put a checkpoint's name on a VAE in /vram and the loader's lines)
         handle = vae_on(payload_hash_of(vae_override_.content_tag() + ":vae"), /*standalone=*/true, device_,
-            label_, dtype, prepared_unet_->vae_representation, streamed, lane_slot());
+            vae_name, dtype, prepared_unet_->vae_representation, streamed, lane_slot());
     } else if (sdxl_ckpt_ && sdxl_ckpt_->vae) {
         handle = vae_on(sdxl_ckpt_->vae_payload.valid() ? sdxl_ckpt_->vae_payload : component_payload(*sdxl_ckpt_->vae),
             /*standalone=*/false, device_, label_, dtype, prepared_unet_->vae_representation, streamed, lane_slot());

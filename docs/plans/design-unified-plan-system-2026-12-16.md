@@ -746,6 +746,18 @@ item 6 (the embedder, served only by burrows not yet on this build).
     records). The trace is off again (conf restored from the copy taken before it); glucose restarted at
     11:26 without it. Rule for the next use: a threshold high enough to log only the sizes in question, and
     only with no prod jobs on the card.
+  - **FINDING (12-19 11:29): the placement stalls were the diagnostic too.** With pool_trace on, placements
+    held the scheduler 0.3-2 s (`[tick-slow]`) while other stages planned. Rerun on the 11:26 boot, trace off:
+    8 MOSS jobs at 8 new sizes (fb_diag_moss_sizes.jsonl), 203 template+verify plans, 0 `[tick-slow]`, and
+    perf on the scheduler thread (-F 199, the whole burst) took 98 samples, about 0.5 s of CPU. Verification
+    runs on the plan workers as designed; the trace's backtraces (taken under the arena's lock, and in
+    plan-side traces) were what held placement. Closed: not a defect of the plan system.
+- **E22 (H3 text encode overdraft): NOT REPRODUCED on a fresh boot (12-19 11:29).** A long prompt (91 words,
+  fb_diag_h3_long.jsonl, 25 frames, 4 steps, cuda:0) on the 11:26 boot: text encode planned 14,497,611,776 /
+  910,163,968 against peak 14,496,561,664 / 910,027,264 (1.1 MB unused), every stage inside its plan. The
+  reading it came from was on a long-running daemon, where the unbounded reuse that caused E21 makes any
+  stage's layout depend on what the run happened to allocate. E22 stays open until the P3 readings on the
+  E21 build show no H3 overdraft.
 - [ ] **E22** (FOUND 12-19, OPEN) **h3_text_encode text-only: plans of 750-762 MiB are 170.2 MiB short, every
   time** (17 stages 12-18 10:28 to 12-19 09:34, cuda:0, peak 920-932 MiB). The stage holds three 250 MiB spans
   (262,144,000) and plans counting three (906-972 MiB) fit; those miss by 0.1-0.4 MiB, also a defect (a second,

@@ -117,7 +117,8 @@ int main() {
                     for (int in = 1; in <= 3; ++in) {
                         const bool found = texts[in - 1].find(marker + "\n") != std::string::npos;
                         const char* verdict = in == written ? " is in " : " is not in ";
-                        expect(found == (in == written), "T4: " + marker + verdict + segments[in - 1].filename().string());
+                        const auto segment = segments[in - 1].filename().string();
+                        expect(found == (in == written), "T4: " + marker + verdict + segment);
                     }
                 }
             // T2: footers are each closed segment's last line, and only there; headers chain.

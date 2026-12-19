@@ -957,6 +957,16 @@ Work is engine-first within a tier so one build and one test round cover as much
     a change asks again); a likeness made from a producer not yet placed is worked out once more when
     its producers are placed. Limit, stated: a cohort whose members arrive from different cards has a
     key per ORDER of its members, and one order is built ahead.
+  - **TEST 11 (build 150ed318, 23:09) 6/6, settle 0 differences, forecasts 0 misses: both hires
+    cohorts placed at width 3 from plans built ahead** (`sdxl_cohort` asked 7, built 7, hit 2). Round
+    2 shows the correction at work: asked 1.9 s ahead from chained likenesses (keys 9092.., 9761..),
+    asked again when the encodes were placed (474b76.., 85469f..: the keys the cohort then read).
+  - **AUDIT 18 (be7d9f4e, 0387ff59, 150ed318) 12-18: 0 CRITICAL, 0 HIGH; 2 MEDIUM, 4 LOW, 1 NIT.**
+    Fixed: what was remembered of a stage stays, and is still offered to the cohort pass, until the
+    new likeness is worked out (it was erased first: a recompute that found a producer's plan not yet
+    committed dropped the stage from its cohort); only a cohort's candidate is worked out again; the
+    arrivals in what was asked are those of the members at that width, sorted with their ids; the
+    sources are kept as likenesses (no latent held through the function); comments.
   - **AUDIT 15 (91354290, 957caf6c) 12-18: 0 CRITICAL, 0 HIGH; 1 MEDIUM, 3 LOW, 2 NIT.** Confirmed: the
     three declared pictures equal what their stages publish. Fixed: a stage remembered as asked ahead
     still has its cards asked every pass (a card that refused then, or was offline, was never asked);

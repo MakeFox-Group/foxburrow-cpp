@@ -390,8 +390,8 @@ private:
     // A cohort that may form: its composites, at every width from all of `stages` down to two (a cohort
     // narrows to what a card takes), are planned on `lane`'s card before it forms, so the pass that forms
     // it reads a built plan (plan item 2.5c). Asked where a cohort can be seen coming: while its members'
-    // producers still run (the pass that plans pending stages ahead), and while it waits for peers at its barrier (`stages`: the ready members, then the
-    // peers it waits for).
+    // producers still run (the pass that plans pending stages ahead), and while it waits for peers at its
+    // barrier (`stages` then: the ready members, then the peers it waits for).
     // `forecast`: asked from the pass that plans ahead; each of the two askers keeps its own entry of
     // cohort_ahead_asked_, so what one could not have built yet is still asked by the other.
     // `member_inputs`: per member of `stages`, the inputs the asker knows for it (the first's always; a

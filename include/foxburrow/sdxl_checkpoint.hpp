@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/checkpoint.hpp"     // polymorphic Checkpoint base (shared cache pool)
+#include "foxburrow/clip_l.hpp"         // clip_l_reads: the CLIP-L keys SDXL reads
 #include "foxburrow/component_id.hpp"   // §7.6.2 ComponentPayloadHash
 #include "foxburrow/weights.hpp"
 
@@ -9,9 +10,28 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace foxburrow {
+
+// An SDXL checkpoint's component prefixes: keys under one are that
+// component's tensors, its module's names once the prefix is stripped. THE one
+// list (the loader, the host recipe and the component owner read it).
+inline constexpr const char* kSdxlPrefixUnet  = "model.diffusion_model.";
+inline constexpr const char* kSdxlPrefixClipL = "conditioner.embedders.0.transformer.text_model.";
+inline constexpr const char* kSdxlPrefixClipG = "conditioner.embedders.1.model.";
+inline constexpr const char* kSdxlPrefixVae   = "first_stage_model.";
+
+// Whether checkpoint key `key` is a tensor of the component under `prefix`
+// that the engine reads: under the prefix, and for CLIP-L one of the layers
+// SDXL runs (clip_l.hpp: its last layer and final norm never run). Everything
+// that sizes, reads, routes, describes, plans or quotes a component asks this,
+// so all of them hold the same keys.
+inline bool sdxl_reads_key(std::string_view prefix, std::string_view key) {
+    if (key.substr(0, prefix.size()) != prefix) return false;
+    return prefix != std::string_view{kSdxlPrefixClipL} || clip_l_reads(key.substr(prefix.size()));
+}
 
 // The vectors of one textual-inversion embedding bundled in a LoRA (A1111's
 // "bundle_emb.<name>.clip_l" / ".clip_g"): host fp32, [vectors, 768] and

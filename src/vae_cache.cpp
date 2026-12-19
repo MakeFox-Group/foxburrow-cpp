@@ -247,7 +247,7 @@ LoadedVAE VAECache::load_or_get_internal(
     Key k{identity, qualifier, device.str(), streamed, static_cast<int>(vae_dtype)};
 
     const bool is_standalone = qualifier.empty();
-    const bool is_embedded   = (qualifier == "embedded" || qualifier == "first_stage_model.");
+    const bool is_embedded   = (qualifier == "embedded" || qualifier == kSdxlPrefixVae);
     const char* subkind = is_standalone ? "standalone" : (is_embedded ? "embedded" : "?");
 
     // Identity is the FILE (or the checkpoint's VAE payload), qualified by

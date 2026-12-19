@@ -2247,6 +2247,15 @@ struct ResidentBakePlanningScope {
     ~ResidentBakePlanningScope() { resident_bake_planning = previous; }
 };
 
+// A bake plan row's clean tensor. The plan is made from the checkpoint's
+// description and run on its loaded bags; the two hold the same keys
+// (sdxl_reads_key), and a row the bag lacks is a broken invariant, thrown as
+// one rather than dereferenced.
+const torch::Tensor& planned_clean(const Weights& clean, const std::string& key) {
+    const auto* tensor = clean.get(key);
+    if (!tensor) throw std::logic_error("bake plan row '" + key + "' is not in the loaded bag '" + clean.label() + "'");
+    return *tensor;
+}
 }  // namespace
 
 // The GPU bake's device workspace: the stage's execution pool reuses freed
@@ -2303,7 +2312,7 @@ std::size_t plan_gpu_bake_workspace(const std::vector<GpuBakeStep>& steps,
         std::deque<torch::Tensor> held;
         for (const auto& row : step.plan->rows) {
             if (!row.touched) continue;
-            const auto& source = *step.clean->get(row.key);
+            const auto& source = planned_clean(*step.clean, row.key);
             auto input = torch::empty(source.sizes(), source.options().device(torch::kMeta));
             auto result = gpu_bake_row(input, row.key, step.prefix, stack, step.clip_g, source.scalar_type());
             if (!result.output.defined())
@@ -2355,7 +2364,7 @@ HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::
     std::sort(keys.begin(), keys.end());
     std::vector<std::size_t> peaks;
     for (const auto& key : keys) {
-        const auto& source = *clean.get(key);
+        const auto& source = planned_clean(clean, key);
         if ((!source.device().is_cpu() && !source.is_meta()) || !source.is_contiguous())
             throw std::logic_error("LoRA host planning requires contiguous CPU or metadata weights");
         auto metadata = fb::meta_like(source);
@@ -2687,7 +2696,7 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
         std::vector<std::size_t> order;
         for (std::size_t i = 0; i < plan.rows.size(); ++i) {
             if (plan.rows[i].touched) order.push_back(i);
-            else outputs[i] = *clean.get(plan.rows[i].key);   // untouched rows share the clean storage
+            else outputs[i] = planned_clean(clean, plan.rows[i].key);   // untouched rows share the clean storage
         }
         const auto slots = bounce.slots();
         std::vector<std::binary_semaphore*> up_free, up_ready, down_free, down_ready;
@@ -2720,7 +2729,7 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
                     up_free[slot]->acquire();
                     if (abort.load(std::memory_order_acquire)) return;
                     bounce.wait_up(slot);   // the slot's previous upload has left it
-                    const auto& source = *clean.get(plan.rows[order[n]].key);
+                    const auto& source = planned_clean(clean, plan.rows[order[n]].key);
                     const auto t0 = std::chrono::steady_clock::now();
                     parallel_memcpy(bounce.up(slot), source.const_data_ptr(), source.nbytes());
                     memcpy_up_ns += ns_elapsed(t0);
@@ -2763,7 +2772,7 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
         for (std::size_t n = 0; n < order.size(); ++n) {
             const auto i = order[n];
             const auto& row = plan.rows[i];
-            const auto& source = *clean.get(row.key);
+            const auto& source = planned_clean(clean, row.key);
             if (!source.is_contiguous())
                 throw std::logic_error("GPU LoRA bake needs a dense host row: " + row.key);
             const auto slot = n % slots;
@@ -2817,7 +2826,7 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
             if (!row.touched) continue;
             const bool* flag = flags + i * 3;
             if (flag[0]) continue;
-            const auto& source = *clean.get(row.key);
+            const auto& source = planned_clean(clean, row.key);
             auto input = at::empty(source.sizes(), source.options().device(*device));
             input.copy_(source);
             auto redo = gpu_bake_row(input, row.key, prefix, stack, clip_g, source.scalar_type());
@@ -2848,7 +2857,7 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
         std::size_t touched = 0;
         for (std::size_t i = next.fetch_add(1); i < plan.rows.size(); i = next.fetch_add(1)) {
             const auto& row = plan.rows[i];
-            const auto& source = *clean.get(row.key);
+            const auto& source = planned_clean(clean, row.key);
             auto result = bake_host_row(source, row.key, prefix, stack, clip_g);
             if (result.defined() != row.touched)
                 throw std::logic_error("LoRA reconstruction changed from its preparation plan: " + row.key);

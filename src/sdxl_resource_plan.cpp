@@ -68,7 +68,7 @@ struct SdxlVaeShape {
 SdxlVaeShape make_sdxl_vae_shape(const PreparedSdxlWeights& prepared, bool encode) {
     std::unordered_map<std::string, Shape> shapes;
     const auto add = [&](std::string key, Shape shape) {
-        if (key.starts_with("first_stage_model.")) key.erase(0, 18);
+        if (key.starts_with(kSdxlPrefixVae)) key.erase(0, std::string_view{kSdxlPrefixVae}.size());
         shapes.emplace(std::move(key), std::move(shape));
     };
     if (!prepared.embedded_vae && prepared.verified_vae_source) {

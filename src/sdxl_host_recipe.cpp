@@ -21,9 +21,7 @@
 
 namespace foxburrow {
 namespace {
-constexpr std::array<const char*, 4> prefixes{
-    "model.diffusion_model.", "conditioner.embedders.0.transformer.text_model.",
-    "conditioner.embedders.1.model.", "first_stage_model."};
+constexpr std::array<const char*, 4> prefixes{kSdxlPrefixUnet, kSdxlPrefixClipL, kSdxlPrefixClipG, kSdxlPrefixVae};
 
 ContentKey lora_key(const SdxlRecipeLora& lora) {
     return {{ModelFamily::SDXL, ModelSubkind::Lora, lora.name},
@@ -156,7 +154,7 @@ SdxlHostRecipe SdxlHostRecipe::describe(PreparedSdxlWeights seed,
     bool convert_vae = false;
     std::size_t vae_destination = 0;
     for (const auto& name : result.header->keys()) for (std::size_t i = 0; i < components.size(); ++i) {
-        if (!components[i] || !name.starts_with(prefixes[i])) continue;
+        if (!components[i] || !sdxl_reads_key(prefixes[i], name)) continue;
         const auto entry = result.header->get(name);
         const auto stored = safetensors_dtype_to_torch(entry->dtype);
         const auto target = c10::isFloatingType(stored) ? result.seed.inference_dtype : stored;
@@ -279,7 +277,7 @@ std::size_t SdxlHostRecipe::minimum_full_peak() const {
     bool needs_read_window = false;
     for (const auto& name : header->keys()) {
         const bool selected = std::any_of(prefixes.begin(), prefixes.begin() + (seed.embedded_vae ? 4 : 3),
-            [&](const auto* prefix) { return name.starts_with(prefix); });
+            [&](const auto* prefix) { return sdxl_reads_key(prefix, name); });
         if (!selected) continue;
         const auto stored = safetensors_dtype_to_torch(header->get(name)->dtype);
         needs_read_window |= c10::isFloatingType(stored) && stored != seed.inference_dtype;
@@ -358,7 +356,7 @@ ModelSource::PreparationOutput SdxlHostRecipe::output(SdxlHostReadOptions option
                 }
                 missing = checked_resource_add(missing, recipe.component_bytes[i]);
                 for (const auto& name : recipe.header->keys()) {
-                    if (!name.starts_with(prefixes[i])) continue;
+                    if (!sdxl_reads_key(prefixes[i], name)) continue;
                     const auto entry = recipe.header->get(name);
                     const auto stored = safetensors_dtype_to_torch(entry->dtype);
                     if (c10::isFloatingType(stored) && stored != recipe.seed.inference_dtype)

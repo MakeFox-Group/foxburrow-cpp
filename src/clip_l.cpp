@@ -4,6 +4,7 @@
 #include "foxburrow/block_prefetcher.hpp"
 
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace foxburrow {
@@ -122,7 +123,8 @@ int layer_after(std::string_view key, std::string_view prefix) {
     int n = 0;
     std::size_t i = prefix.size();
     if (i >= key.size() || key[i] < '0' || key[i] > '9') return -1;
-    for (; i < key.size() && key[i] >= '0' && key[i] <= '9'; ++i) n = n * 10 + (key[i] - '0');
+    // (capped: a number past any layer count reads as past the layers read, and never overflows)
+    for (; i < key.size() && key[i] >= '0' && key[i] <= '9'; ++i) n = std::min(n * 10 + (key[i] - '0'), 1000000);
     return n;
 }
 }  // namespace

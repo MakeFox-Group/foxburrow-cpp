@@ -1,4 +1,5 @@
 #include "foxburrow/sdxl_host_blocks.hpp"
+#include "foxburrow/sdxl_checkpoint.hpp"   // kSdxlPrefix*: the SDXL component prefixes
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/module_load.hpp"
@@ -27,7 +28,7 @@ std::shared_ptr<const HostBlockManifest> describe_sdxl_unet_host_blocks(
         });
     }
     auto header = SafetensorsFile::open_header_selected(source.path,
-        {"model.diffusion_model."}, source.version);
+        {kSdxlPrefixUnet}, source.version);
     ShapeModuleConstructionScope construction;
     SDXLUNet model;
     std::vector<HostBlockDescriptor> blocks;
@@ -38,7 +39,7 @@ std::shared_ptr<const HostBlockManifest> describe_sdxl_unet_host_blocks(
                 const auto& target = entry.value();
                 if (!target.defined() || !target.numel()) continue;
                 const auto name = prefix + entry.key();
-                const auto key = "model.diffusion_model." + name;
+                const auto key = kSdxlPrefixUnet + name;
                 const auto input = header->get(key);
                 if (!input || input->shape != target.sizes().vec())
                     throw std::logic_error("SDXL block metadata shape mismatch: " + key);

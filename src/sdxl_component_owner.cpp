@@ -49,10 +49,10 @@ constexpr ComponentKind kAllComponents[] = {
 
 const char* prefix_for(ComponentKind k) {
     switch (k) {
-        case ComponentKind::CLIP_L: return "conditioner.embedders.0.transformer.text_model.";
-        case ComponentKind::CLIP_G: return "conditioner.embedders.1.model.";
-        case ComponentKind::UNet:   return "model.diffusion_model.";
-        case ComponentKind::VAE:    return "first_stage_model.";
+        case ComponentKind::CLIP_L: return kSdxlPrefixClipL;
+        case ComponentKind::CLIP_G: return kSdxlPrefixClipG;
+        case ComponentKind::UNet:   return kSdxlPrefixUnet;
+        case ComponentKind::VAE:    return kSdxlPrefixVae;
     }
     return "";
 }
@@ -782,7 +782,7 @@ std::size_t sdxl_component_bytes_on_device(
     const std::size_t tgt_size = c10::elementSize(inference_dtype);
     std::size_t total = 0;
     for (const auto& key : file.keys()) {
-        if (*prefix && !starts_with(key, prefix)) continue;
+        if (*prefix && !sdxl_reads_key(prefix, key)) continue;
         auto entry = file.get(key);
         if (!entry) continue;
         const bool is_fp = (entry->dtype == "F16" || entry->dtype == "F32" ||

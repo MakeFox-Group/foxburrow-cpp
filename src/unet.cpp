@@ -1,4 +1,5 @@
 #include "foxburrow/anima_fused.hpp"
+#include "foxburrow/sdxl_checkpoint.hpp"   // kSdxlPrefix*: the SDXL component prefixes
 #include "foxburrow/attention_plan.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/unet.hpp"
@@ -1244,7 +1245,7 @@ SDXLUNet build_unet_from_safetensors(SafetensorsFile& weights, torch::Device dev
     auto t_load = std::chrono::steady_clock::now();
     auto stats = load_state_dict_with_prefix(
         *m, weights,
-        "model.diffusion_model.",
+        kSdxlPrefixUnet,
         device, dtype);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);

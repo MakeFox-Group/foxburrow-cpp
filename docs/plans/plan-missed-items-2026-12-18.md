@@ -2048,6 +2048,16 @@ Each is answered with a recommendation where there is one; none holds any work t
   TEST owed with the next glucose build: an SDXL picture with a LoRA carrying te1 layer-11 modules (no "matched
   no weight" for them), the `sdxl_checkpoint ... clip_l N params` line (about 116.0M, was 123.1M), no
   `[bake] ... non-finite clean weights` line, a picture identical to one made before at the same seed.
+  AUDIT 87 (Sonnet on 3f52a001): one CRITICAL, fixed in the next commit: the host recipe's description of the
+  checkpoint (`sdxl_host_recipe.cpp`, the bake plan's source and the admission quote) still walked every CLIP-L key,
+  so every LoRA bake would have met plan rows its loaded bag no longer has (a null dereference). The SDXL prefixes
+  were written out in five places (loader, recipe, component owner, UNet loader, host blocks, VAE shape, VAE
+  cache): now one list in `sdxl_checkpoint.hpp` (`kSdxlPrefix*`) and one predicate, `sdxl_reads_key`, asked by
+  the loader's sizing and routing, the recipe's description, read-window and conversion-window walks, and the
+  owner's component-size walk. Every bake row's clean tensor is taken through one guarded lookup
+  (`planned_clean`: a missing row throws `logic_error`, never dereferenced). `layer_after` capped against
+  overflow. Kept: the old `clip_l` digest rows stay in the registry unread (harmless; dropped with the next
+  re-hash of each file).
 - 6.3 DONE (engine bf5882f1, built into glucose's 12-19 binary): the Z-Image / Flux2 hires size goes through
   `hires_ratio_size(…, 16)` (nearest 16, as Anima and MOSS; it was floor-16), held inside the 8192 edge.
 - `[training] pool_trace` / `pool_trace_mib` (the TEMPORARY 10-13 diagnostic) removed from glucose's INI 12-18.

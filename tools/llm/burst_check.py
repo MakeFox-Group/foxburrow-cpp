@@ -13,8 +13,8 @@ the tool.
 The daemon must serve the burst alone: its park line names no request, so a
 park in the window is counted as the burst's. Idle before (refused to start
 otherwise) and after, on its models list, and no other request's end line
-in the window; the log not rotated or truncated during the burst (the 4 KiB
-before the mark unchanged); every answered request's end line found, and
+in the window; the log's window read whole across its segments (no segment
+removed before it was read: daemon_log.py); every answered request's end line found, and
 named (its stream's id); no send or read failed. Otherwise the counts are
 said to be incomplete and the exit status is 1.
 
@@ -28,6 +28,9 @@ import re
 import statistics
 import sys
 import threading
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "testset"))
+import daemon_log   # the engine log across its segments (tools/testset)
 import time
 import urllib.error
 import urllib.request
@@ -59,18 +62,7 @@ idle = load()
 if idle != (0, 0):
     sys.exit("the daemon is not idle (running, waiting: %s): a park in the window could be another's" % (idle,))
 
-log_stat = os.stat(log_path)
-log_mark = log_stat.st_size
-
-
-def before_mark():
-    """The 4 KiB of the log before the mark (a truncation rewrites or drops them)."""
-    with open(log_path, "rb") as f:
-        f.seek(max(0, log_mark - 4096))
-        return f.read(min(4096, log_mark))
-
-
-log_head = before_mark()
+log_mark = daemon_log.mark(log_path)
 results = [None] * n
 start = threading.Barrier(n, timeout=60)
 
@@ -125,13 +117,12 @@ time.sleep(1)   # (the daemon's end lines written after the streams close)
 with open(out_path, "w", encoding="utf-8") as out:
     for r in results:
         out.write(json.dumps(r) + "\n")
-now = os.stat(log_path)
-rotated = now.st_ino != log_stat.st_ino or now.st_size < log_mark or before_mark() != log_head
-tail = ""
-if not rotated:
-    with open(log_path, encoding="utf-8", errors="replace") as f:
-        f.seek(log_mark)
-        tail = f.read()
+window_lost = ""
+try:
+    tail = daemon_log.read_since(log_mark)   # across the log's segments
+except daemon_log.WindowLost as lost:
+    tail, window_lost = "", str(lost)
+rotated = bool(window_lost)
 ends = {m.group(1): (float(m.group(2)), float(m.group(3)))
         for m in re.finditer(r"llm\[(\S+)\] end: .*?queued ([0-9.]+) s, first token (-?[0-9.]+) s", tail)}
 parks = re.findall(r"a reply parked at (\d+) tokens", tail)
@@ -160,7 +151,7 @@ def med(v):
 print(f"{n} conversations at once: {len(ok)} answered, {len(refused)} refused"
       + (f" {sorted({(r['status'], r.get('error')) for r in refused})}" if refused else "")
       + (f", {len(failed)} failed to send or read: {sorted({r.get('error') for r in failed})}" if failed else ""))
-print(f"  the daemon's log: {'ROTATED or truncated during the burst, not read' if rotated else f'{len(found)} of {len(ok)} answered requests end lines found'}"
+print(f"  the daemon's log: {'WINDOW LOST (' + window_lost + '), not read' if rotated else f'{len(found)} of {len(ok)} answered requests end lines found'}"
       + (f"; {len(unnamed)} answered requests whose stream named no id (other clients not judged:"
          f" {len(set(ends) - ours)} end lines not ours by id, theirs or unnamed ones)" if unnamed else "")
       + (f"; {len(others)} other requests ended in the window" if others else "")

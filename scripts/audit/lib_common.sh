@@ -88,8 +88,12 @@ require_grep_count(){
     [ "$c" -ge "$3" ] || flunk "pattern '$1' in $2: got $c, need >= $3"
 }
 
-# daemon_log_path — find the live daemon log (defaults to /tmp/foxd.log)
-daemon_log(){ echo "${FOXBURROW_LOG:-/tmp/foxd.log}"; }
+# daemon_log — the live daemon log: the repository's logs/foxburrowd.log, the symlink to the live segment.
+daemon_log(){ echo "$REPO_ROOT/logs/foxburrowd.log"; }
+# log_mark / log_since MARK — what the daemon wrote after a mark, across its log's segments
+# (tools/testset/daemon_log.py, the one reader; a segment removed inside the window fails the read).
+log_mark(){ python3 "$REPO_ROOT/tools/testset/daemon_log.py" mark "$(daemon_log)"; }
+log_since(){ python3 "$REPO_ROOT/tools/testset/daemon_log.py" since "$1" "$(daemon_log)"; }
 
 # count_grep <regex> <file>      — safe int (0 if no match, no spurious newlines).
 # Use this everywhere instead of `grep -cE ... || echo 0` which appends "0\n0"

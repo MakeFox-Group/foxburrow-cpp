@@ -25,7 +25,7 @@ fi
 [ -s "$INPUT" ] || skip "couldn't obtain seed image"
 
 LOG=$(daemon_log)
-mark0=$(wc -l < "$LOG")
+mark0=$(log_mark)
 
 # Step 1: prime upscaler onto cuda:0 via a pinned /upscale.
 echo "prime upscaler onto cuda:0" >&2
@@ -55,7 +55,7 @@ curl -s -o /dev/null --max-time 90 -X POST \
 # back-to-back curls let the runner go briefly idle between calls and
 # the scheduler races saw cuda:0 as "ready" at the moment of hires
 # placement; piling them in keeps pending_work > 0 for the duration.
-mark_loop=$(wc -l < "$LOG")
+mark_loop=$(log_mark)
 LOOP_PIDS=()
 for i in 1 2 3 4 5; do
     curl -s -o /tmp/up_${i}.png --max-time 180 -X POST \
@@ -69,7 +69,7 @@ echo "5 parallel upscale curls launched: ${LOOP_PIDS[*]}" >&2
 # Wait for the runner inbox to actually carry depth — at least one
 # upscale should have started (or completed) before we submit hires.
 for s in $(seq 1 30); do
-    cnt=$(tail -n +$((mark_loop+1)) "$LOG" | grep -cE 'upscale: gpu=0' || true)
+    cnt=$(log_since "$mark_loop" | grep -cE 'upscale: gpu=0' || true)
     cnt=${cnt:-0}
     pending=$(curl -s "${BASE}/gpus" | python3 -c "
 import json, sys
@@ -90,7 +90,7 @@ done
 # the upscaler onto cuda:1 for esrgan rather than queueing behind the
 # loop on cuda:0.
 echo "submit unpinned hires while upscale loop is running" >&2
-mark_hires=$(wc -l < "$LOG")
+mark_hires=$(log_mark)
 t0=$(date +%s)
 curl -s -o /tmp/hires_parallel.png --max-time 240 -X POST \
     "${BASE}/jobs/generate?wait_timeout=180000&model=${MODEL}&width=640&height=768&steps=20&cfg=3.5&seed=$(($$+9))&sampler=dpmpp_2m_sde&scheduler=karras&prompt=fox&hires_upscale=2&hires_steps=12&hires_denoise=0.45&hires_upscaler=${UPSC}" \
@@ -118,7 +118,7 @@ file /tmp/hires_parallel.png 2>/dev/null | grep -q 'PNG image data' \
 
 # The esrgan stage MUST have run on cuda:1 (the not-busy card). Running
 # on cuda:0 would mean we serialized behind the upscale loop.
-new=$(tail -n +$((mark_hires+1)) "$LOG")
+new=$(log_since "$mark_hires")
 esrgan_gpu=$(echo "$new" | grep -oE '\[gpu-[0-9]+\] stage sdxl_esrgan' | head -1 | grep -oE '[0-9]+')
 [ "$esrgan_gpu" = "1" ] \
     || flunk "esrgan ran on cuda:${esrgan_gpu} (busy with upscale loop) instead of cuda:1 (idle) — scheduler serialized behind the slow card"

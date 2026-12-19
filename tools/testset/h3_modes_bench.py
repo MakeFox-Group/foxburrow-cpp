@@ -36,9 +36,11 @@ Usage:
 """
 import argparse, json, os, re, subprocess, sys, time
 
+import daemon_log   # the engine log across its segments (this directory)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 WSGEN = os.path.expanduser("~/dev/tmp/wsgen.py")
-LOG = os.path.join(HERE, "..", "..", "logs", "foxburrowd.log")
+LOG = daemon_log.DEFAULT_PATH
 
 # frames are the SNAPPED values (n = 5 mod 17) for each requested length at
 # 24 fps, written out so the bench cannot disagree with the daemon about which
@@ -80,17 +82,6 @@ FIT   = re.compile(r"h3_dit fit:.*-> (RESIDENT|STREAM)")
 FBC   = re.compile(r"fbcache: skipped (\d+)/(\d+) steps")
 
 
-def log_size():
-    try:    return os.path.getsize(LOG)
-    except OSError: return 0
-
-
-def slice_since(off):
-    with open(LOG, "rb") as fh:
-        fh.seek(off)
-        return fh.read().decode("utf-8", "replace")
-
-
 def run_one(mode, label, frames, timeout=1800):
     cfg = MODES[mode]
     w, h = cfg["frame"](label)
@@ -99,7 +90,7 @@ def run_one(mode, label, frames, timeout=1800):
             "--fbcache", cfg["fbcache"], "--steps", str(cfg["steps"]),
             "--width", str(w), "--height", str(h), "--frames", str(frames),
             "--out", "/dev/null"]
-    off = log_size()
+    off = daemon_log.mark(LOG)
     t0 = time.time()
     p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     wall = time.time() - t0
@@ -107,7 +98,7 @@ def run_one(mode, label, frames, timeout=1800):
         info = json.loads(p.stdout)
     except Exception:
         info = {}
-    blob = slice_since(off)
+    blob = daemon_log.read_since(off)
 
     stages = {}
     for m in STAGE.finditer(blob):

@@ -3,7 +3,7 @@
 source "$(dirname "$0")/../lib_common.sh"
 # Spot-check: every env var referenced in src/ has a corresponding INI key
 # OR is a logging-only shortcut.
-allowed=(FOXBURROW_LOG FOXBURROW_PREFETCH_DEPTH)
+allowed=(FOXBURROW_PREFETCH_DEPTH)
 envs=$(grep -rh 'std::getenv' "$REPO_ROOT/src" 2>/dev/null | grep -oE '"[A-Z_]+"' | sort -u | tr -d '"')
 for e in $envs; do
     case " ${allowed[*]} " in *" $e "*) continue ;; esac

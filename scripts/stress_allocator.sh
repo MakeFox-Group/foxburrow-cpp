@@ -31,7 +31,7 @@
 set -u
 
 BASE=${BASE:-localhost:15888/api/v1}
-LOG=${LOG:-/home/makefoxbot/dev/tmp/h3run.log}
+LOG="$(cd "$(dirname "$0")/.." && pwd)/logs/foxburrowd.log"   # the daemon log symlink (live segment)
 OUT=${OUT:-/home/makefoxbot/dev/tmp/stress}
 GPU=${GPU:-0}
 mkdir -p "$OUT"
@@ -42,7 +42,7 @@ d=json.load(sys.stdin)
 print('\n'.join(c['name'] for c in d['checkpoints'] if c.get('kind')=='sdxl'))")
 [ ${#MODELS[@]} -ge 4 ] || { echo "need >=4 sdxl checkpoints, found ${#MODELS[@]}"; exit 1; }
 
-# Phase boundaries are recorded as the daemon log's LINE COUNT at that moment,
+# Phase boundaries are recorded as a position in the daemon log at that moment,
 # not as a marker written into the log. Writing a marker looked simpler and did
 # not work: the daemon holds the file open and appending from another process
 # does not survive, so every since_mark() returned 0 and the counters below
@@ -50,8 +50,11 @@ print('\n'.join(c['name'] for c in d['checkpoints'] if c.get('kind')=='sdxl'))")
 # like 41 loads instead of 6 -- a broken measurement quietly producing
 # plausible numbers, which is worse than one that errors.
 declare -A MARKS
-MARK() { MARKS[$1]=$(wc -l < "$LOG"); }
-since_mark() { echo "$(( ${MARKS[$1]:-0} + 1 ))"; }
+# A mark is a daemon_log.py token (segment:offset); since() reads across the log's segments and fails when a
+# segment inside the window was removed.
+DLOG="$(cd "$(dirname "$0")/.." && pwd)/tools/testset/daemon_log.py"
+MARK() { MARKS[$1]=$(python3 "$DLOG" mark "$LOG"); }
+since() { python3 "$DLOG" since "${MARKS[$1]}" "$LOG"; }
 
 # gen <tag> <model> <w> <h> <steps> <seed> -> prints "code ms"
 gen() {
@@ -129,15 +132,13 @@ for k in $(seq 0 $((N-1))); do
     read -r code ms < <(gen "p3a_$k" "${MODELS[$k]}" 768 768 6 7)
     note "pass A ${MODELS[$k]:0:28}" "$code ${ms}ms"
 done
-a_line=$(since_mark P3A)
-loads_a=$(tail -n +$a_line "$LOG" | grep -c "loaded UNet")
+loads_a=$(since P3A | grep -c "loaded UNet")
 MARK P3B
 for k in $(seq 0 $((N-1))); do
     read -r code ms < <(gen "p3b_$k" "${MODELS[$k]}" 768 768 6 7)
     note "pass B ${MODELS[$k]:0:28}" "$code ${ms}ms"
 done
-b_line=$(since_mark P3B)
-loads_b=$(tail -n +$b_line "$LOG" | grep -c "loaded UNet")
+loads_b=$(since P3B | grep -c "loaded UNet")
 note "UNet cold loads: pass A=$loads_a pass B=$loads_b (N=$N models)" ""
 # The right bar is the THEORETICAL MINIMUM, not "no worse than pass A".
 #
@@ -323,8 +324,7 @@ fi
 # ---------------------------------------------------------------- allocator health
 echo
 echo "-- allocator health over the whole run --"
-p1_line=$(since_mark P1)
-tail -n +$p1_line "$LOG" > "$OUT/run.log"
+since P1 > "$OUT/run.log"
 ooms=$(grep -c "ALLOCATOR OOM" "$OUT/run.log")
 dirty=$(grep -c "did NOT drain" "$OUT/run.log")
 teardowns=$(grep -c "defrag teardown" "$OUT/run.log")

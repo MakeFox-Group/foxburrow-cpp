@@ -10,7 +10,6 @@ their attempts are listed only to themselves and no bot sees them. Exits non-zer
 """
 import argparse
 import asyncio
-import os
 import hashlib
 import json
 import random
@@ -21,19 +20,20 @@ from urllib.request import urlopen
 
 import websockets
 
+import daemon_log   # the engine log across its segments (this directory)
+
 NAMESPACE = "fencetest"
 JOB = {"model": "novaFurryXL_V160", "prompt": "a red fox sitting in snow, detailed fur", "negative": "blurry",
        "width": 832, "height": 1216, "steps": 12, "cfg": 6, "sampler": "euler_a", "scheduler": "normal",
        "seed": 5505}
 GEN = 1_900_000_000   # (above any real bot gen, and its own: nothing of a bot's is near it)
-LOG = os.path.expanduser("~/dev/foxburrow-cpp/logs/foxburrowd.log")
+# Every check reads what the daemon wrote since this script started, across the log's segments (daemon_log.py).
+LOG_MARK = daemon_log.mark()
 
 
 def log_lines(needle, *also):
-    """The daemon log's recent lines (its last 32 MB) holding every one of the words."""
-    with open(LOG, "rb") as f:
-        f.seek(max(0, os.path.getsize(LOG) - 32 * 1024 * 1024))
-        text = f.read().decode("utf-8", "replace")
+    """The daemon log's lines since the start holding every one of the words."""
+    text = daemon_log.read_since(LOG_MARK)
     return [line for line in text.splitlines() if needle in line and all(a in line for a in also)]
 
 

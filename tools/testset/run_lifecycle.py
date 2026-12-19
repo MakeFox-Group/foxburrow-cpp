@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import time
 import uuid
+
+import daemon_log   # the engine log across its segments (this directory)
 from urllib.parse import urlparse, quote
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -248,8 +250,7 @@ def main():
         cfg[key] = str((base / cfg[key]).resolve())
     out = Path(cfg['output_dir']) / uuid.uuid4().hex
     out.mkdir(parents=True)
-    log_path = Path(cfg['daemon_log'])
-    before = log_path.stat()
+    log_mark = daemon_log.mark(cfg['daemon_log'])
     summary = {'ok': False}
     evidence, results = [], []
     summary['cancellations'] = results
@@ -259,10 +260,11 @@ def main():
     except Exception as exc:
         summary['error'] = f'{type(exc).__name__}: {exc}'
     finally:
-        after = log_path.stat()
-        with log_path.open('rb') as log:
-            log.seek(before.st_size)
-            window = log.read().decode(errors='replace')
+        try:
+            window, window_lost = daemon_log.read_since(log_mark), None
+        except daemon_log.WindowLost as lost:
+            window, window_lost = '', str(lost)
+        summary['window_lost'] = window_lost
         (out / 'daemon.log').write_text(window)
         (out / 'events.json').write_text(json.dumps(evidence, indent=2))
         summary['tripwires'] = [line for line in window.splitlines() if workload.TRIPWIRE.search(line)]
@@ -298,7 +300,7 @@ def main():
         if not results:
             reservation_errors.append('no completed cancellation cases')
         summary['reservation_errors'] = reservation_errors
-        if summary['tripwires'] or after.st_ino != before.st_ino or after.st_size < before.st_size:
+        if summary['tripwires'] or window_lost or not window:
             summary['ok'] = False
         if reservation_errors:
             summary['ok'] = False

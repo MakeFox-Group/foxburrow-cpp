@@ -7,9 +7,8 @@
 set -u
 N=${N:-4}
 ROOT=$(cd "$(dirname "$0")"/.. && pwd)
-LOG=/tmp/foxd.log
 BASE_URL=http://127.0.0.1:15888/api/v1/jobs/generate
-MARK=$(date +%s)
+MARK=$(python3 "$ROOT/tools/testset/daemon_log.py" mark)   # the daemon log, across segments
 
 red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -41,12 +40,11 @@ green "Wall clock: ${wall}s for $N jobs"
 # Per-worker distribution since MARK
 echo
 blue "Worker assignments (since this run started):"
-awk -v mark="$MARK" '
+python3 "$ROOT/tools/testset/daemon_log.py" since "$MARK" | awk '
     /scheduler: job/ && /generate/ {
-        # crude: just count routing decisions since the script started
         if (printed[$0] == 0) { print; printed[$0]=1 }
     }
-' "$LOG" 2>/dev/null | tail -$((N+2))
+' | tail -$((N+2))
 
 echo
 blue "Result PNG sizes:"

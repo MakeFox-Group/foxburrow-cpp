@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import time
 import uuid
+
+import daemon_log   # the engine log across its segments (this directory)
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
@@ -174,8 +176,7 @@ def main():
         cfg[key] = str((base / cfg[key]).resolve())
     out = Path(cfg['output_dir']) / uuid.uuid4().hex
     out.mkdir(parents=True)
-    log_path = Path(cfg['daemon_log'])
-    before = log_path.stat()
+    log_mark = daemon_log.mark(cfg['daemon_log'])
     evidence, summary = [], {'ok': False, 'configuration': dict(cfg)}
     try:
         asyncio.run(exercise(cfg, out, evidence, summary))
@@ -183,10 +184,11 @@ def main():
     except Exception as exc:
         summary['error'] = f'{type(exc).__name__}: {exc}'
     finally:
-        after = log_path.stat()
-        with log_path.open('rb') as log:
-            log.seek(before.st_size)
-            window = log.read().decode(errors='replace')
+        try:
+            window, window_lost = daemon_log.read_since(log_mark), None
+        except daemon_log.WindowLost as lost:
+            window, window_lost = '', str(lost)
+        summary['window_lost'] = window_lost
         (out / 'daemon.log').write_text(window)
         (out / 'events.json').write_text(json.dumps(evidence, indent=2))
         expected = {1: 'CUDA error: an illegal memory access was encountered [TEST]',
@@ -213,7 +215,7 @@ def main():
             expected_jobs.add(prefix + '-recovered')
         errors.extend('missing reservation telemetry: ' + job for job in sorted(expected_jobs - seen_jobs))
         summary['reservation_errors'] = errors
-        if not summary['injection_observed'] or summary['unexpected_tripwires'] or errors or after.st_ino != before.st_ino or after.st_size < before.st_size:
+        if not summary['injection_observed'] or summary['unexpected_tripwires'] or errors or window_lost or not window:
             summary['ok'] = False
         (out / 'summary.json').write_text(json.dumps(summary, indent=2))
         print(json.dumps({'output': str(out), **summary}, indent=2))

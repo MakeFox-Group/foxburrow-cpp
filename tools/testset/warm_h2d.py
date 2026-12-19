@@ -22,9 +22,11 @@ Usage:
 """
 import argparse, os, re, subprocess, sys, time, collections
 
+import daemon_log   # the engine log across its segments (this directory)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 WSGEN = os.path.expanduser("~/dev/tmp/wsgen.py")
-LOG = os.path.join(HERE, "..", "..", "logs", "foxburrowd.log")
+LOG = daemon_log.DEFAULT_PATH
 
 # Cycles chosen so the working set exceeds VRAM (forcing eviction) while every
 # host master still fits in the sysRAM pool (so the return trip is a restore,
@@ -66,25 +68,16 @@ REST = re.compile(
     r"([\d.]+) MiB H2D in (\d+) ms = ([\d.]+) GB/s(?: \[(\d+)% of ([\d.]+) link\])?")
 
 
-def log_size():
-    try:
-        return os.path.getsize(LOG)
-    except OSError:
-        return 0
-
-
-def restores_since(off):
+def restores_since(mark):
     out = []
-    with open(LOG, "rb") as fh:
-        fh.seek(off)
-        for raw in fh.read().decode("utf-8", "replace").splitlines():
-            m = REST.search(raw)
-            if m:
-                out.append(dict(kind=m.group(1), label=m.group(2), dev=m.group(3),
-                                mib=float(m.group(4)), ms=int(m.group(5)),
-                                gbps=float(m.group(6)),
-                                pct=int(m.group(7)) if m.group(7) else None,
-                                ceil=float(m.group(8)) if m.group(8) else None))
+    for raw in daemon_log.read_since(mark).splitlines():
+        m = REST.search(raw)
+        if m:
+            out.append(dict(kind=m.group(1), label=m.group(2), dev=m.group(3),
+                            mib=float(m.group(4)), ms=int(m.group(5)),
+                            gbps=float(m.group(6)),
+                            pct=int(m.group(7)) if m.group(7) else None,
+                            ceil=float(m.group(8)) if m.group(8) else None))
     return out
 
 
@@ -124,7 +117,7 @@ def main():
 
     samples = []
     for rnd in range(a.rounds + 1):
-        off = log_size()
+        off = daemon_log.mark(LOG)
         t0 = time.time()
         if a.parallel <= 1:
             for j in jobs:

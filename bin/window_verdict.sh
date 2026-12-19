@@ -4,7 +4,14 @@
 # named gate(s) failed. This is the command the Band/arena deletion decisions
 # and the fleet flip cite — the gates' criteria, encoded once.
 set -u
-L=${1:-$(ls -t ~/dev/tmp/run*.log | head -1)}
+# With no argument, the daemon's current run, across its segments (tools/testset/daemon_log.py).
+if [ $# -ge 1 ]; then
+    L=$1
+else
+    L=$(mktemp)
+    trap 'rm -f "$L"' EXIT
+    python3 "$(dirname "$0")/../tools/testset/daemon_log.py" run > "$L" || { echo "cannot read the daemon's current run"; exit 9; }
+fi
 [ -r "$L" ] || { echo "no log: $L"; exit 9; }
 echo "== window verdict: $L"
 fail=0

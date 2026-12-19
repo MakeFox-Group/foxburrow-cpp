@@ -52,11 +52,11 @@ roomier_free=$(echo "$roomier" | awk '{print $2}')
 echo "roomier card at submit: cuda:${roomier_idx} (${roomier_free} bytes free)" >&2
 
 LOG=$(daemon_log)
-mark=$(wc -l < "$LOG")
+mark=$(log_mark)
 curl -s --max-time 90 -o /dev/null -X POST \
     "${BASE}/jobs/generate?wait_timeout=60000&model=xavier_v10&width=1024&height=1024&steps=8&cfg=3.5&seed=$$&prompt=fox" 2>/dev/null || true
 
-new=$(tail -n +$((mark+1)) "$LOG")
+new=$(log_since "$mark")
 g0=$(echo "$new" | grep -cE '\[gpu-0\] stage sdxl_denoise_base' || true)
 g1=$(echo "$new" | grep -cE '\[gpu-1\] stage sdxl_denoise_base' || true)
 g0=${g0:-0}; g1=${g1:-0}

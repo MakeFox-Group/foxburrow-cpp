@@ -88,6 +88,9 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "testset"))
+import daemon_log   # the engine log across its segments (tools/testset)
+
 MAX_TOKENS = 2500          # FoxLLMRequest.MaxOutputTokens
 STATIC_TOKENS = 2560       # prod's smallest prompts (p0.5 of 30 days): the static blocks, the tools and a short message
 CONDENSE_KEEP = 4000       # FetchConversationAsync: CondenseConversationAsync(keepRecentTokens: 4000)
@@ -599,7 +602,7 @@ for r in warm:
     c.prod_last = r["input"]
     c.replied = reply_tokens(r)
     send(c, None, "prewarm", max_tokens=1)
-log_mark = pathlib.Path(args.log).stat().st_size if args.log else 0
+log_mark = daemon_log.mark(args.log) if args.log else None
 
 # ---- the window
 W0 = time.time() - T0
@@ -677,9 +680,7 @@ if samples:
     if waits:
         print(f"  waiting: max {max(waits)}, nonzero in {sum(1 for w in waits if w) / len(waits):.3f} of samples")
 if args.log:
-    with open(args.log, encoding="utf-8", errors="replace") as f:
-        f.seek(log_mark)
-        tail = f.read()
+    tail = daemon_log.read_since(log_mark)   # across the log's segments; WindowLost if one was removed
     ends = [(int(p), int(c), float(q), float(ft)) for p, c, q, ft in
             re.findall(r" end: .*?; prompt (\d+) \((\d+) cached\).*?queued ([0-9.]+) s, first token (-?[0-9.]+) s", tail)]
     line("daemon: queued (s)", [q for _, _, q, _ in ends])

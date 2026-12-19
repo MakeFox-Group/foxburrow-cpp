@@ -5,7 +5,7 @@ source "$(dirname "$0")/../lib_common.sh"
 ensure_daemon
 
 LOG=$(daemon_log)
-mark=$(wc -l < "$LOG")
+mark=$(log_mark)
 
 # SDXL.
 r=$(post_sync generate "gpu=0&model=xavier_v10&width=512&height=512&steps=8&cfg=3.5&seed=3&prompt=fox")
@@ -15,7 +15,7 @@ code=${r%% *}; [ "$code" = "200" ] || flunk "SDXL: http=$code"
 r=$(post_sync generate "gpu=1&model=z_image_turbo_bf16&width=1024&height=1024&steps=4&cfg=1.0&seed=3&prompt=fox")
 code=${r%% *}; [ "$code" = "200" ] || flunk "Z-Image: http=$code"
 
-new=$(tail -n +$((mark+1)) "$LOG")
+new=$(log_since "$mark")
 
 # For each family we should see ≥3 distinct stage tags executed.
 for fam in sdxl zimage; do

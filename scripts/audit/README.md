@@ -53,12 +53,12 @@ Run specific rows or a section:
 
 - Daemon running on `$FOXBURROW_PORT` (default 15888). Start with:
   ```bash
-  ~/dev/foxburrow-cpp/build/foxburrowd --config ~/dev/foxburrow-cpp/foxburrow.ini \
-      > /tmp/foxd.log 2>&1 &
+  ~/dev/foxburrow-cpp/build/foxburrowd --config ~/dev/foxburrow-cpp/foxburrow.ini &
   ```
-- `$FOXBURROW_LOG` pointing at the live daemon log (default `/tmp/foxd.log`).
-  Several tests grep the log for evidence (OOM cascades, BlockPrefetcher
-  engagement, stage-execution events).
+- The daemon writes its own log (`logs/foxburrowd.log`, the symlink to the live
+  segment, relative to its working directory). Several tests read what it wrote
+  during the test (OOM cascades, BlockPrefetcher engagement, stage-execution
+  events) through `log_mark` / `log_since` (lib_common.sh), across segments.
 - For full coverage you also need `python3` (stdlib only — no PIL or
   external deps) and `curl`.
 
@@ -81,7 +81,8 @@ Run specific rows or a section:
 | `count_grep <re> <file>`        | safe int — replaces `grep -c \|\| echo 0` (newline bug)  |
 | `require_file <path>`           | pass-or-flunk file existence                             |
 | `require_grep <re> <file>`      | pass-or-flunk regex match (use unescaped `\|` carefully) |
-| `daemon_log`                    | returns log path (defaults to `/tmp/foxd.log`)           |
+| `daemon_log`                    | returns the log path (`logs/foxburrowd.log`)             |
+| `log_mark` / `log_since MARK`   | what the daemon wrote after a mark, across segments      |
 | `pass`/`flunk`/`skip`/`mixed`   | exit with status + colored output                        |
 
 ## Known framework gotchas (paid for in the first round)

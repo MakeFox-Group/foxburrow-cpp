@@ -1167,9 +1167,10 @@ Work is engine-first within a tier so one build and one test round cover as much
   setting is written; the prod bot reads settings at start or on the admin reload command.
   With it (bot 6b444981, awaiting its audit): the embedding-removal defects C1-C4 fixed; a type with no
   embedding at all removes every catalogued name by rule.
-- 5.5 A claim reply after the bot gave up: cancelled on the burrow by attempt, only if proven safe for the
+- [x] 5.5 A claim reply after the bot gave up: cancelled on the burrow by attempt, only if proven safe for the
   good copy; otherwise left, with the reason recorded (list F.45a).
-  IN PROGRESS 12-19. Engine steps 1-7 WRITTEN (0c658559, audit 58 running). Notes from writing it:
+  DONE 12-19 07:30: T1-T10 passed; audits 58-80 fixed; the milestone canonical testset passed (below).
+  Was IN PROGRESS 12-19. Engine steps 1-7 WRITTEN (0c658559, audit 58 running). Notes from writing it:
   - The REST DELETE keeps its own query parse (epoch_gen/epoch_seq are query strings, not the JSON {gen,seq}
     shape): parse_wire_epoch serves the two JSON readers (cancel, claim), as the duplication table meant.
   - The three event sites that read the fence for a frame's attempt_epoch (weights_done, stage progress, train
@@ -1343,6 +1344,14 @@ Work is engine-first within a tier so one build and one test round cover as much
   attempt 1797685403.3 on burrow 43; cancelled there`; glucose `[cancel] ... outcome=cancelled`; its failed
   result dropped (`older than the one it runs ... not the job's failure`); the job FINISHED on sucrose,
   row worker 43, retry_count 0, one picture.
+  MILESTONE PASSED 12-19 07:08-07:19: the canonical testset, unchanged (fb_testset_v1, 278 jobs, parallel 3),
+  on glucose's 5.5 build with prod traffic alongside: RESULT passed, 278/278 ok, 0 tripwires, 0 `[nan-retry]`,
+  0 `[error]` lines in the window. The 5.5 gates: every `[cancel]` line since the build's start (33) at INFO;
+  0 `[claim] answered after its deadline` lines (no claim reply past its deadline, so none past 1,000 ms). The
+  33 claim refusals were `wont_fit` at the burrow's 5-job cap (the set's parallel jobs plus prod), each with the
+  owner-requested card inventory. Plan system on the same window: 0 discards, settle 0/0/0 (design file P3
+  reading 07:13).
+  Bot state for the owner's prod restart: every 5.5 bot commit through 04a67587 (and cc4e3bfb's csproj fix).
 - 5.6 NuGet packages updated where safe.
 
 ### Tier 6: smaller fixes (each still a valid finding in today's code)

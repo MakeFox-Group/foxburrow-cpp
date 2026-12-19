@@ -324,7 +324,9 @@ public:
 };
 
 struct TemplateUnsupported : std::runtime_error {
-    using std::runtime_error::runtime_error;
+    explicit TemplateUnsupported(const std::string& why, bool design = false)
+        : std::runtime_error(why), by_design(design) {}
+    bool by_design;   // the trace was planned with plain sizes on purpose (PlanTrace::failed_by_design)
 };
 
 // R3's signature of one evaluation: the entries the job exhibits (§4).

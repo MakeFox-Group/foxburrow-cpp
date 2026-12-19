@@ -295,13 +295,28 @@ struct PlanComparison { const char* first; const char* second; std::uint64_t ove
 inline constexpr PlanComparison kTemplateComparison{"template", "trace", kTemplateToleranceBytes};
 // The exact tier's check: a remembered plan against a fresh trace of the same key (any amount over is safe).
 inline constexpr PlanComparison kExactComparison{"remembered", "fresh", UINT64_MAX};
-// R3's symbol rule (§4 R3, E19): empty when `binding` is covered by `seen`, the values R4 agreed at (a value
+// Why a key is traced in full (plan DESIGN 9.2 E8): set where the reason is made, its word GET /plan's
+// `full_traces` count (kTraceReasonWords, plan_cache.cpp), its detail only in the log.
+enum class TraceReason {
+    NoVariantYet, NoVariantApplies, VariantReplaced, R3Unreadable, R3DivisionEntry, R3LoopCountClass,
+    R3SymbolRange, R3SymbolValues, SettleCheck, SettleCheckCouldNotReplay, PeriodicCheck,
+    // (the exact tier's: a key no template serves)
+    ExactUnshared, ExactNewBinding, ExactPeriodicCheck,
+};
+// What R3 lacks for an evaluation: none (`why` empty) when it is covered, else its kind and words.
+struct R3Gap {
+    TraceReason kind = TraceReason::PeriodicCheck;   // (meaningful only when `why` is not empty)
+    std::string why;
+    [[nodiscard]] bool empty() const noexcept { return why.empty(); }
+};
+// R3's symbol rule (§4 R3, E19): none when `binding` is covered by `seen`, the values R4 agreed at (a value
 // verified itself, or one inside the verified range once kR3Values distinct values are verified, fewer when the
-// symbol has fewer legal values); else the reason, naming an unread symbol as such. One rule for every symbol.
+// symbol has fewer legal values); else the gap (R3SymbolRange or R3SymbolValues), naming an unread symbol as
+// such. One rule for every symbol.
 inline constexpr std::int64_t kR3Values = 2;
 std::int64_t r3_values_needed(const SymbolInfo& symbol);
-std::string r3_symbol_missing(const std::set<std::int64_t>& seen, std::int64_t binding, const SymbolInfo& symbol,
-                              bool read);
+R3Gap r3_symbol_missing(const std::set<std::int64_t>& seen, std::int64_t binding, const SymbolInfo& symbol,
+                        bool read);
 
 // R4 (§4) and the exact tier's check: `templated` against `traced`. Empty when they agree: every byte field
 // never under and at most `how.over_bytes` over, every other field equal, the same alternatives, the same

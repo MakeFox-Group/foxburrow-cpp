@@ -16,6 +16,7 @@
 #include "foxburrow/train_autograd.hpp"   // train::DeterministicScope: carried to a pool thread
 #include "foxburrow/train_job.hpp"   // ahead_plan_replay: carried to a pool thread (PlanThreadContext)
 #include "foxburrow/weights.hpp"
+#include "foxburrow/wire_words.hpp"
 #include <ATen/ThreadLocalState.h>
 #include <ATen/core/Tensor.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -453,30 +454,32 @@ struct TemplateEntry {
 // fixed by the model (owner 12-18: "If you're waiting for more, they will not come"), so a key's verification
 // ends within its first few jobs of a build. The periodic check stays (kCheckInterval).
 std::int64_t r3_values_needed(const SymbolInfo& symbol) { return std::min<std::int64_t>(kR3Values, legal_values(symbol)); }
-std::string r3_symbol_missing(const std::set<std::int64_t>& seen, std::int64_t binding, const SymbolInfo& symbol,
-                           bool read) {
+R3Gap r3_symbol_missing(const std::set<std::int64_t>& seen, std::int64_t binding, const SymbolInfo& symbol,
+                        bool read) {
     if (seen.contains(binding)) return {};
     const std::string name = "symbol " + symbol.name + (read ? "" : " (unread)");
     const auto need = r3_values_needed(symbol);
     // (the range first, as before E19, so GET /plan's reason kinds keep their meaning; an empty set has no range)
     if (!seen.empty() && (binding < *seen.begin() || binding > *seen.rbegin()))
-        return name + " outside its verified range";
+        return {TraceReason::R3SymbolRange, name + " outside its verified range"};
     if (seen.empty() || static_cast<std::int64_t>(seen.size()) < need)
-        return name + " verified at " + std::to_string(seen.size()) + " of " + std::to_string(std::max<std::int64_t>(need, 1)) +
-               " values";
+        return {TraceReason::R3SymbolValues, name + " verified at " + std::to_string(seen.size()) + " of " +
+                                                 std::to_string(std::max<std::int64_t>(need, 1)) + " values"};
     return {};
 }
 
 namespace {
 
 // What the R3 state says about one evaluation: whether it may skip the full trace.
-std::string r3_missing(const VariantState& s, const Signature& sig, std::span<const std::int64_t> bindings,
-                       const ExprPool& pool) {
+R3Gap r3_missing(const VariantState& s, const Signature& sig, std::span<const std::int64_t> bindings,
+                 const ExprPool& pool) {
     for (std::size_t d = 0; d < sig.division_class.size(); ++d)
-        if (!(s.division_seen.at(d) & (1u << sig.division_class[d]))) return "division entry " + std::to_string(d);
+        if (!(s.division_seen.at(d) & (1u << sig.division_class[d])))
+            return {TraceReason::R3DivisionEntry, "division entry " + std::to_string(d)};
     for (std::size_t l = 0; l < sig.count_class.size(); ++l)
         if (!(s.class_seen.at(l) & (1u << sig.count_class[l])))
-            return "loop count class " + std::to_string(sig.count_class[l]) + " of loop " + std::to_string(l);
+            return {TraceReason::R3LoopCountClass,
+                    "loop count class " + std::to_string(sig.count_class[l]) + " of loop " + std::to_string(l)};
     const auto& symbols = pool.symbols();
     // (a value verified itself: S3's key constant, a size always the same, included; whether the variant reads the
     //  symbol only names it in the reason, and decides the memo key's star, templated_memo_key)
@@ -497,11 +500,47 @@ void r3_pass(VariantState& s, const Signature& sig, std::span<const std::int64_t
     for (std::size_t k = 0; k < bindings.size(); ++k) s.verified[k].insert(bindings[k]);
 }
 
+// The words GET /plan counts full traces under (TraceReason, plan_cache.hpp): each reason's kind, never its
+// text, which names a symbol or an index and is only logged. The words are the ones the counts have always had.
+constexpr std::array<WireWord<TraceReason>, 14> kTraceReasonWords{{
+    {TraceReason::NoVariantYet, "no variant yet"},
+    {TraceReason::NoVariantApplies, "no variant applies"},
+    {TraceReason::VariantReplaced, "variant replaced"},
+    {TraceReason::R3Unreadable, "R3 coverage could not be read"},
+    {TraceReason::R3DivisionEntry, "R3: a division entry"},
+    {TraceReason::R3LoopCountClass, "R3: a loop count class"},
+    {TraceReason::R3SymbolRange, "R3: a symbol's range"},
+    {TraceReason::R3SymbolValues, "R3: a symbol's values"},
+    {TraceReason::SettleCheck, "settle check"},
+    {TraceReason::SettleCheckCouldNotReplay, "settle check could not replay"},
+    {TraceReason::PeriodicCheck, "periodic check"},
+    {TraceReason::ExactUnshared, "exact: an unshared key"},
+    {TraceReason::ExactNewBinding, "exact: a new binding"},
+    {TraceReason::ExactPeriodicCheck, "exact: periodic check"},
+}};
+static_assert(words_in_enum_order(kTraceReasonWords, TraceReason::ExactPeriodicCheck));
+
+// Why a template is discarded and its key served by exact traces (plan DESIGN 9.2 E8): set where the reason is
+// made, its word what GET /plan's `discards` counts (an exact-by-design path is not a fault: logged at info,
+// not counted), its detail only in the log and the persisted entry.
+enum class DiscardReason { SettleCheck, PeriodicCheck, Verification, NoTemplate, ExactByDesign, SelfCheck, VariantLimit };
+constexpr std::array<WireWord<DiscardReason>, 7> kDiscardReasonWords{{
+    {DiscardReason::SettleCheck, "settle check"},
+    {DiscardReason::PeriodicCheck, "periodic check"},
+    {DiscardReason::Verification, "verification"},
+    {DiscardReason::NoTemplate, "no template"},
+    {DiscardReason::ExactByDesign, "exact by design"},
+    {DiscardReason::SelfCheck, "self-check"},
+    {DiscardReason::VariantLimit, "variant limit"},
+}};
+static_assert(words_in_enum_order(kDiscardReasonWords, DiscardReason::VariantLimit));
+
 struct Traced {
     std::vector<StageResourcePlan> plans;
     std::size_t nonzero = 0;
     std::shared_ptr<PlanVariant> variant;   // null when the trace could not be compiled
     std::string reason;                      // why not
+    bool by_design = false;                  // not compiled because the path is planned exact on purpose
     int cuda = -1;                           // the card it was traced for: its plans' operators are that device's
 };
 
@@ -700,9 +739,9 @@ public:
     }
     // A full trace about to run (counted as it starts, inside the single flight: one count a trace run, the
     // failed ones included), by its reason's kind.
-    void count_trace(const PlanRequest& request, const std::string& kind) {
+    void count_trace(const PlanRequest& request, TraceReason kind) {
         std::lock_guard lock(mu_);
-        ++op_records_[{request.key.family(), request.key.op()}].full_traces[kind];
+        ++op_records_[{request.key.family(), request.key.op()}].full_traces[std::string(word_of(kTraceReasonWords, kind))];
     }
     // A published output checked against its plan's forecast; true when this miss is to be logged (the
     // first of its op, then each time the count doubles: a wrong mapping misses on every job).
@@ -881,6 +920,7 @@ Traced template_trace(const PlanRequest& request) {
                 }
         } catch (const TemplateUnsupported& e) {
             out.reason = e.what();
+            out.by_design = e.by_design;
         } catch (const std::exception& e) {
             out.reason = std::string("compiling the trace threw: ") + e.what();
         }
@@ -914,14 +954,15 @@ void persist(const TemplateEntry& e, const std::string& key) {
     store::save(key, std::move(state));
 }
 
-void discard_template(TemplateEntry& e, const PlanRequest& request, const std::string& why) {
+void discard_template(TemplateEntry& e, const PlanRequest& request, DiscardReason reason, const std::string& detail) {
+    const auto why = std::string(word_of(kDiscardReasonWords, reason)) + ": " + detail;
     e.exact_only = true;
     e.reason = why;
     e.variants.clear();
     ++e.generation;   // every memo entry of the older generation is stale at once
     persist(e, request.key.text());
     // (a path planned with plain sizes on purpose is the design, not a fault)
-    if (why.find(PlanTrace::kExactByDesign) != std::string::npos) {
+    if (reason == DiscardReason::ExactByDesign) {
         spdlog::info("[plan] family={} op={} cuda={} {}: the key is served by exact traces: {}",
                      request.key.family(), request.key.op(), request.key.cuda_index(), request.detail, why);
         return;
@@ -930,10 +971,8 @@ void discard_template(TemplateEntry& e, const PlanRequest& request, const std::s
                   request.key.family(), request.key.op(), request.key.cuda_index(), request.detail, why);
     std::lock_guard lock(Cache::instance().mu_);
     ++Cache::instance().stats_.failures;
-    // (the reason's kind: its text before the first ':' or " (", at most 48 characters so a caller without a
-    //  delimiter cannot grow the map without bound)
     ++Cache::instance().op_records_[{request.key.family(), request.key.op()}]
-          .discards[why.substr(0, std::min({why.find(':'), why.find(" ("), std::size_t{48}}))];
+          .discards[std::string(word_of(kDiscardReasonWords, reason))];
 }
 
 // The memo and the in-flight builds are per card index: a built plan holds operator plans prepared for its
@@ -1389,7 +1428,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             return finished(request, memo->plans);
         }
         if (cache.unshared(memo_key)) {
-            cache.count_trace(request, "exact: an unshared key");
+            cache.count_trace(request, TraceReason::ExactUnshared);
             trace_reason = "exact: an unshared key";
             auto own = exact_trace(request);
             log("exact-unshared");
@@ -1407,7 +1446,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 return memo->plans;
             }
             const auto started = std::chrono::steady_clock::now();
-            cache.count_trace(request, "exact: a new binding");
+            cache.count_trace(request, TraceReason::ExactNewBinding);
             trace_reason = "exact: a new binding";
             auto built = exact_trace(request);
             Memo memo{0, built, 0, true};
@@ -1440,7 +1479,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             } check_end{memo_key, kind};
             std::optional<std::vector<StageResourcePlan>> fresh;
             try {
-                cache.count_trace(request, "exact: periodic check");
+                cache.count_trace(request, TraceReason::ExactPeriodicCheck);
                 trace_reason = "exact: periodic check";
                 fresh = exact_trace(request);
             } catch (const std::exception& e) {
@@ -1610,17 +1649,17 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     }
 
     // A full trace: no variant applies, R3 asks for verification, or the periodic check is due.
-    std::string verify_reason;
+    R3Gap verify;   // (why this answer is verified by a full trace; none when it is not)
     if (answer && used) {
         std::lock_guard lock(entry->mu);
         try {
             if (used_index < entry->variants.size() && entry->variants[used_index].variant == used)
-                verify_reason = r3_missing(entry->variants[used_index], used_signature, request.bindings, used->pool());
+                verify = r3_missing(entry->variants[used_index], used_signature, request.bindings, used->pool());
             else
-                verify_reason = "variant replaced";
+                verify = {TraceReason::VariantReplaced, "the variant was replaced"};
         } catch (const std::exception& e) {
             // (a verification state that cannot be read asks for verification: the full trace below)
-            verify_reason = std::string("R3 coverage could not be read: ") + e.what();
+            verify = {TraceReason::R3Unreadable, e.what()};
         } catch (...) {
             end_check();   // (anything else is not ours to recover from: the check this call holds ends)
             throw;
@@ -1640,7 +1679,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     // can fail for the card's reasons): it asks for the trace, whose R4 decides, and is said and counted.
     std::optional<std::vector<StageResourcePlan>> unskipped;   // (a differing settle check's every-pass answer)
     std::string settle_diff;   // (a proven disagreement: discards the variant)
-    if (answer && used && verify_reason.empty() && !check_due && answer_skipped > 0) {
+    if (answer && used && verify.empty() && !check_due && answer_skipped > 0) {
         const auto settling = std::chrono::steady_clock::now();
         const auto prepared_before = operator_preparation_ms();
         std::string threw;
@@ -1670,29 +1709,24 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
         if (!settle_diff.empty()) {
             settle_diff += " (" + std::to_string(answer_skipped) + " passes skipped)";
-            verify_reason = "settle check: " + settle_diff;   // (said once, by the discard that follows)
+            verify = {TraceReason::SettleCheck, settle_diff};   // (said once, by the discard that follows)
         } else if (!threw.empty()) {
-            verify_reason = "settle check could not replay: " + threw;
+            verify = {TraceReason::SettleCheckCouldNotReplay, threw};
             spdlog::warn("[plan] family={} op={} cuda={} {}: the settle check's unskipped replay threw ({}): the full "
                          "trace verifies this answer", request.key.family(), request.key.op(),
                          request.key.cuda_index(), request.detail, bounded_text(threw, 400));
         }
     }
-    if (!answer || !verify_reason.empty() || check_due) {
-        // (the reason's kind, not its text: a symbol's name or an index would split one reason many ways; a
-        //  due check that also lacks R3 coverage is counted as the coverage: one trace serves both)
-        const auto trace_kind = !answer ? std::string(variants_seen ? "no variant applies" : "no variant yet")
-                : verify_reason.starts_with("division entry") ? std::string("R3: a division entry")
-                : verify_reason.starts_with("loop count class") ? std::string("R3: a loop count class")
-                : verify_reason.ends_with("outside its verified range") ? std::string("R3: a symbol's range")
-                : verify_reason.starts_with("symbol ") ? std::string("R3: a symbol's values")
-                : verify_reason.starts_with("settle check:") ? std::string("settle check")
-                : verify_reason.starts_with("settle check could not replay") ? std::string("settle check could not replay")
-                : !verify_reason.empty() ? verify_reason.substr(0, std::min(verify_reason.find(':'), std::size_t{48}))
-                : std::string("periodic check");
-        trace_reason = !verify_reason.empty() ? trace_kind + ": " + verify_reason
-                     : !answer && !refusals.empty() ? trace_kind + ": " + refusals
-                     : trace_kind;
+    if (!answer || !verify.empty() || check_due) {
+        // (the reason's kind, set where it was found: a due check that also lacks R3 coverage is counted as the
+        //  coverage, one trace serving both)
+        const auto trace_kind = !answer ? (variants_seen ? TraceReason::NoVariantApplies : TraceReason::NoVariantYet)
+                              : !verify.empty() ? verify.kind
+                              : TraceReason::PeriodicCheck;
+        const std::string kind_word(word_of(kTraceReasonWords, trace_kind));
+        trace_reason = !verify.empty() ? kind_word + ": " + verify.why
+                     : !answer && !refusals.empty() ? kind_word + ": " + refusals
+                     : kind_word;
         // (one line, one quoted field: quotes become apostrophes and control characters spaces, the length bounded
         //  at a UTF-8 character boundary)
         for (auto& c : trace_reason) {
@@ -1747,7 +1781,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 end_check();
                 // (the settle check's disagreement is proven without the trace: the variant is discarded here too)
                 if (!settle_diff.empty() && entry->generation == generation && !entry->exact_only) {
-                    discard_template(*entry, request, "settle check: " + settle_diff);
+                    discard_template(*entry, request, DiscardReason::SettleCheck, settle_diff);
                     served_generation = entry->generation;
                 }
             }
@@ -1914,21 +1948,24 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             const auto& diff = r4_diff;
             if (!diff.empty()) {
                 // (a settle disagreement is named as one, R4's own difference beside it when the trace differs too)
-                discard_template(*entry, request, (!settle_diff.empty() ? "settle check: " + settle_diff +
-                                                                              (settle_only ? "" : "; and against the trace: ")
-                                                   : check_due ? "periodic check: " : "verification: ") +
-                                                      (settle_only ? "" : diff) +
-                                                      (replays.empty() ? "" : " [replays: " + replays + "]"));
+                const auto reason = !settle_diff.empty() ? DiscardReason::SettleCheck
+                                  : check_due ? DiscardReason::PeriodicCheck : DiscardReason::Verification;
+                discard_template(*entry, request, reason,
+                                 (!settle_diff.empty() ? settle_diff + (settle_only ? "" : "; and against the trace: ")
+                                                       : std::string()) +
+                                     (settle_only ? "" : diff) +
+                                     (replays.empty() ? "" : " [replays: " + replays + "]"));
             } else if (used && used_index < entry->variants.size() && entry->variants[used_index].variant == used) {
                 r3_pass(entry->variants[used_index], used_signature, request.bindings);
                 persist(*entry, key);
             }
         } else if (!traced.variant) {
-            discard_template(*entry, request, "no template: " + traced.reason);
+            discard_template(*entry, request,
+                             traced.by_design ? DiscardReason::ExactByDesign : DiscardReason::NoTemplate, traced.reason);
         } else if (served_meanwhile) {
             // (the variant another job added serves these bindings; its verification follows on later jobs)
         } else if (!fresh_diff.empty()) {
-            discard_template(*entry, request, "self-check: " + fresh_diff);
+            discard_template(*entry, request, DiscardReason::SelfCheck, fresh_diff);
         } else if (const auto made_for = [&] {
                        // (the newest variants' causes first: what the earlier variants did not already split on;
                        // cut at a cause's end, never inside one)
@@ -1952,7 +1989,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             std::string split;
             for (std::size_t i = 1; i < entry->variants.size(); ++i)
                 split += fmt::format("{}{}: {}", split.empty() ? "" : "; ", i + 1, entry->variants[i].created_by);
-            discard_template(*entry, request,
+            discard_template(*entry, request, DiscardReason::VariantLimit,
                              fmt::format("variant {} (the limit is {}); the variants split on: {}; {}: {}",
                                          entry->variants.size() + 1, kMaxVariants, split, entry->variants.size() + 1,
                                          made_for));

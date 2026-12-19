@@ -1025,7 +1025,7 @@ public:
 }  // namespace
 
 std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::vector<PlanDraft> drafts) {
-    if (!trace.failure().empty()) throw TemplateUnsupported(trace.failure());
+    if (!trace.failure().empty()) throw TemplateUnsupported(trace.failure(), trace.failed_by_design());
     auto v = std::make_shared<PlanVariant>();
     v->pool_ = trace.pool();
     v->drafts_ = std::move(drafts);

@@ -901,7 +901,7 @@ void check_safety() {
                 const auto why = plan::r3_symbol_missing(c.seen, c.binding, *c.sym, read);
                 if (why.empty() != c.covered)
                     fail(std::string("safety: R3's rule, ") + c.what + (read ? "" : " (unread)") + ": " +
-                         (why.empty() ? "covered" : "not covered (" + why + ")") + ", expected " +
+                         (why.empty() ? "covered" : "not covered (" + why.why + ")") + ", expected " +
                          (c.covered ? "covered" : "not covered"));
             }
         ++checks;

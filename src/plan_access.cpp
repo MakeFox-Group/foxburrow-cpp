@@ -793,7 +793,7 @@ void plan_repeat(const std::string& name, const Dim& loop_count, const std::func
 }
 
 void exact_only(const std::string& why) {
-    if (auto* trace = PlanTrace::active()) trace->fail(std::string(PlanTrace::kExactByDesign) + why);
+    if (auto* trace = PlanTrace::active()) trace->fail(why, /*by_design=*/true);
 }
 
 void plan_time_windows(const std::string& name, const Dim& total, const Dim& window, std::int64_t halo,

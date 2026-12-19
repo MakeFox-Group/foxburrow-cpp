@@ -142,6 +142,7 @@ struct PlanTrace::State {
     std::size_t alignment = 1;
     std::string label;
     std::string failure;
+    bool by_design = false;   // (the first failure was fb::exact_only's: PlanTrace::failed_by_design)
     std::vector<TraceEvent> events;
     std::vector<TraceAllocation> allocations;
     std::vector<OperatorUse> uses;
@@ -182,9 +183,10 @@ struct PlanTrace::State {
         return it->second;
     }
     void push(EventKind kind, std::uint32_t a) { events.push_back({kind, a}); }
-    void fail(const std::string& why) {
+    void fail(const std::string& why, bool design = false) {
         if (failure.empty()) {
-            failure = why;
+            failure = design ? std::string(PlanTrace::kExactByDesign) + why : why;
+            by_design = design;
             spdlog::debug("[plan-trace] {}: no template: {}", label, why);
         }
     }
@@ -954,7 +956,8 @@ void PlanTrace::record_guard(const Guard& guard, const void* site) {
 }
 
 const std::string& PlanTrace::failure() const noexcept { return state_->failure; }
-void PlanTrace::fail(const std::string& why) { state_->fail(why); }
+bool PlanTrace::failed_by_design() const noexcept { return state_->by_design; }
+void PlanTrace::fail(const std::string& why, bool by_design) { state_->fail(why, by_design); }
 const std::vector<TraceEvent>& PlanTrace::events() const noexcept { return state_->events; }
 const std::vector<TraceAllocation>& PlanTrace::allocations() const noexcept { return state_->allocations; }
 const std::vector<OperatorUse>& PlanTrace::uses() const noexcept { return state_->uses; }

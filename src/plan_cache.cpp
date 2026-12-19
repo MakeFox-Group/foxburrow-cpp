@@ -22,8 +22,8 @@
 #include <ATen/Context.h>
 #include <spdlog/spdlog.h>
 
-#include <cstdio>
 #include <algorithm>
+#include <cstdio>
 #include <array>
 #include <bit>
 #include <cerrno>

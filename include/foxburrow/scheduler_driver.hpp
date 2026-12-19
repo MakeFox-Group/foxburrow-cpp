@@ -208,6 +208,9 @@ private:
     // Earliest outstanding SDXL coalescing deadline. Guarded by mu_; the
     // event loop includes it in its condition-variable wake time.
     std::optional<std::chrono::steady_clock::time_point> next_cohort_deadline_;
+    // The earliest time a build made ahead of its job's preparation is asked again (steady clock ticks; 0:
+    // none), set by each pass for the loop's wait.
+    std::atomic<std::chrono::steady_clock::rep> ahead_again_wake_{0};
     // Owned CPU tasks release their lane permits before waking placement.
     std::atomic<std::size_t> bake_in_flight_{0};
     std::size_t              bake_lane_limit_{2};
@@ -248,8 +251,8 @@ private:
         // cards whose build from phantoms ended with plans: the ordinary build that follows says whether the
         // forecast planned the sizes the stage really got (GET /plan ahead: hit, retraced)
         std::unordered_set<int> forecast_built;
-        // cuda index -> the outputs of the plan a build that ended with plans made first (the alternative
-        // placement prefers), from likenesses or real inputs: what a stage after this one is planned from
+        // cuda index -> the outputs of the plan placement takes when the card has room (neither streamed nor
+        // tiled, else the first), of the build that ended last with plans, from likenesses or real inputs: what a stage after this one is planned from
         // while this one is not placed (planned_output_of)
         std::unordered_map<int, std::vector<PlannedOutput>> planned_outputs;
         std::size_t outstanding = 0;           // replays queued or running
@@ -409,7 +412,7 @@ private:
     static constexpr int kAheadUnpreparedAsks = 5;
     std::unordered_map<StageId, AskedAhead> asked_ahead_;
     // What a stage not placed yet will publish in `slot`: the output the stage itself declares
-    // (Stage::declared_output), else what the plan its last build made first declares (PlanBuild::
+    // (Stage::declared_output), else what the plan placement takes with room declares (PlanBuild::
     // planned_outputs), on `first_cuda` if a build ended there, else on its lowest card. None otherwise, and
     // `why` says which: "producer_not_planned" (no build of it has ended with plans),
     // "producer_outputs_undeclared" (that plan declares no such slot). (tick thread.)

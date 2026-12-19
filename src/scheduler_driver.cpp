@@ -348,6 +348,12 @@ void SchedulerDriver::loop() {
                 if (const auto asked = lane->card().tagger_seat_asked_at();
                     asked && *asked > std::chrono::steady_clock::now())
                     wake_at = std::min(wake_at, *asked);
+        // A build made ahead of its job's preparation is asked again at a set time (PlanBuild::ahead_again_at),
+        // which no event marks. (Only a time still to come, as above.)
+        if (const auto due = ahead_again_wake_.load(std::memory_order_acquire); due > 0) {
+            const std::chrono::steady_clock::time_point at{std::chrono::steady_clock::duration{due}};
+            if (at > std::chrono::steady_clock::now()) wake_at = std::min(wake_at, at);
+        }
         {
             std::unique_lock lk(mu_);
             if (next_cohort_deadline_)
@@ -1143,6 +1149,9 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     auto& gpus = Gpus::instance();
     // Cards on which a stage's replay made ahead of its turn did not succeed.
     std::unordered_map<StageId, std::unordered_set<int>> ahead_failed;
+    // (cards waiting to be asked ahead again, PlanBuild::ahead_again_at: a stage ready meanwhile does not wait)
+    std::unordered_map<StageId, std::unordered_set<int>> ahead_waiting;
+    std::chrono::steady_clock::time_point ahead_again_first = std::chrono::steady_clock::time_point::max();
     // Cards on which a stage's background replay threw (PlanBuild::background_failed), and, filled by `ask`,
     // the cards each pooled stage may run on that refuse it now: replayed in the background, never waited for.
     std::unordered_map<StageId, std::unordered_set<int>> background_failed, refusing, accepting;
@@ -1202,7 +1211,11 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 const auto now = std::chrono::steady_clock::now();
                 const auto asked = plan_asked_.find(id);
                 std::erase_if(build.ahead_again_at, [&](const auto& due) {
-                    if (due.second > now) return false;
+                    if (due.second > now) {
+                        ahead_waiting[id].insert(due.first);
+                        ahead_again_first = std::min(ahead_again_first, due.second);
+                        return false;
+                    }
                     if (asked != plan_asked_.end()) asked->second.erase(due.first);
                     return true;
                 });
@@ -1210,6 +1223,8 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             if (!build.ahead_failed.empty()) ahead_failed.emplace(id, build.ahead_failed);
             if (!build.background_failed.empty()) background_failed.emplace(id, build.background_failed);
         }
+        ahead_again_wake_.store(ahead_again_first == std::chrono::steady_clock::time_point::max()
+                                    ? 0 : ahead_again_first.time_since_epoch().count(), std::memory_order_release);
         // (a composite's build out on an offline card written off the same way: built again if it comes back)
         if (!offline.empty())
             std::erase_if(detached_builds_, [&](const auto& entry) { return offline.count(entry.second.cuda) > 0; });
@@ -1239,7 +1254,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     ended_probes.clear();
     // (stage, card) pairs whose ahead failure has been taken up by an ordinary ask; and whose background
     // failure has (the card takes the job now).
-    std::vector<std::pair<StageId, int>> taken_up, background_taken_up;
+    std::vector<std::pair<StageId, int>> taken_up, background_taken_up, waiting_taken_up;
     // A training segment still capturing its step graphs (its first kAheadReplayAfterPct): a capture cannot
     // begin while any thread holds the driver for a convolution plan (the gate is process-wide), so
     // background replays wait until none is (the rule ahead replays keep, below).
@@ -1264,6 +1279,15 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         // A replay made ahead that did not succeed is not made ahead again;
         // once the stage is ready it is asked for like any other, with the
         // retries and the giving up that an ordinary replay has.
+        // (nor does a ready stage wait for the time a build ahead of its job's preparation is asked again)
+        if (const auto waiting = ahead_waiting.find(stage->id()); !ahead && waiting != ahead_waiting.end()) {
+            auto& asked_cards = plan_asked_[stage->id()];
+            for (const int cuda : waiting->second) {
+                asked_cards.erase(cuda);
+                waiting_taken_up.emplace_back(stage->id(), cuda);
+            }
+            ahead_waiting.erase(waiting);
+        }
         if (const auto failed = ahead_failed.find(stage->id()); failed != ahead_failed.end()) {
             if (ahead) return queued_here;
             auto& asked_cards = plan_asked_[stage->id()];
@@ -1697,6 +1721,9 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     for (const auto& [id, cuda] : taken_up)
         if (const auto found = plan_builds_.find(id); found != plan_builds_.end())
             found->second.ahead_failed.erase(cuda);
+    for (const auto& [id, cuda] : waiting_taken_up)
+        if (const auto found = plan_builds_.find(id); found != plan_builds_.end())
+            found->second.ahead_again_at.erase(cuda);
     for (const auto& [id, cuda] : background_taken_up)
         if (const auto found = plan_builds_.find(id); found != plan_builds_.end()) {
             found->second.background_failed.erase(cuda);
@@ -1868,10 +1895,10 @@ std::optional<std::pair<PlannedOutput, int>> SchedulerDriver::planned_output_of(
     // (a picture in host memory is the stage's to say, with no plan)
     if (auto declared = producer.declared_output(slot)) return std::pair{std::move(*declared), first_cuda};
     why = "producer_not_planned";
-    // (what the build of it that ended last on a card planned first: StageResourcePlans come in the order
-    //  placement prefers them, and the SDXL encode's untiled plan publishes its latent row-major where its
-    //  tiled one publishes it channels-last, so "what all its plans agree on" is nothing. A forecast that
-    //  turns out another alternative is a miss, counted, never a plan run on other sizes.)
+    // (of the plan placement takes when the card has room, recorded by the build of it that ended last on a
+    //  card: the SDXL encode's untiled plan publishes its latent row-major where its tiled one publishes it
+    //  channels-last, so "what all its plans agree on" is nothing. A forecast that turns out another
+    //  alternative is a miss, counted, never a plan run on other sizes.)
     std::lock_guard lock(plan_mu_);
     const auto build = plan_builds_.find(producer.id());
     if (build == plan_builds_.end() || build->second.planned_outputs.empty()) return std::nullopt;
@@ -2454,7 +2481,16 @@ void SchedulerDriver::plan_worker() {
             try {
                 const auto plans = task.stage->resource_plans_for_inputs(
                     Gpus::instance().lane(task.lane).card(), task.inputs);
-                if (!plans.empty()) preferred_outputs = plans.front().outputs;
+                // (the plan placement takes when the card has room: it chooses by priced cost, and between
+                //  equals the one neither streamed nor tiled, select_stage_resource_plan. What the card
+                //  holds when the stage is placed is not known here; a forecast of another alternative is a
+                //  miss, counted.)
+                if (!plans.empty()) {
+                    const auto simplest = std::ranges::find_if(plans, [](const StageResourcePlan& plan) {
+                        return !plan.streamed && !plan.tiled();
+                    });
+                    preferred_outputs = (simplest == plans.end() ? plans.front() : *simplest).outputs;
+                }
                 // (A replay made ahead that comes back with no plan was made
                 // before the stage could be planned. It is not "built": left
                 // so, nothing would ask again at the stage's turn, and the
@@ -3790,8 +3826,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // thread stops every placement for its length (an ESRGAN tile trace on lane 0, which held another
             // job's reservation, stalled glucose from 18:05 to its SIGTERM, 2026-12-16). Read without tracing
             // (PlanNoTraceScope): a built plan the cache no longer answers is built again by a worker. A
-            // composite made above is planned by no worker and replayed here, on cards where every member's
-            // plan was built (so never on a card the workers passed over).
+            // composite made above is read here on cards where every member's plan was built, or where every
+            // member was asked, none given up, and the composite's own key has a book (so never on a card the
+            // workers passed over). A book that does not answer this cohort's sizes is a miss: built by a worker.
             PlacementPlans plans;
             if (stage->id() == original_stage->id()) {
                 const auto pooled_id = original_stage->id();
@@ -3809,9 +3846,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 std::set<int> asked_of_all;
                 for (const auto* card : Gpus::instance().all()) {
                     const int cuda = card->cuda_index();
+                    // (nor one a member's own build was given up on: its planner threw there)
                     if (std::ranges::all_of(members, [&](const StageId& id) {
                             const auto asked = plan_asked_.find(id);
-                            return asked != plan_asked_.end() && asked->second.count(cuda) > 0;
+                            return asked != plan_asked_.end() && asked->second.count(cuda) > 0 && !plan_given_up(id, cuda);
                         }))
                         asked_of_all.insert(cuda);
                 }

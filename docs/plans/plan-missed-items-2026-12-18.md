@@ -926,6 +926,16 @@ Work is engine-first within a tier so one build and one test round cover as much
     alternative), not two plans of one answer, and a book has no order. FIX WRITTEN: each build records
     the outputs of the plan it made first (`PlanBuild::planned_outputs`, per card; plans come in the
     order placement prefers), and a pending producer's output is read from that, not from its book.
+  - **AUDIT 16 (06c28249..0fc874d3) 12-18: 0 CRITICAL, 0 HIGH; 2 MEDIUM, 3 LOW, 3 NIT.** Confirmed: a
+    cohort's run reads nothing of its members' single plans (claim, reservation, fit, release), so the
+    new gate is memory-safe; cards the workers passed over are never in `plan_asked_`. Fixed: the gate
+    drops a card a member's build was given up on; "the first plan is placement's choice" was false
+    (placement picks by priced cost, the simpler between equals), so the recorded output is the plan
+    neither streamed nor tiled and the comments say what it is; the loop wakes at the earliest
+    `ahead_again_at` and a stage ready meanwhile is asked at once; stale comment; include order.
+    Left, noted in the code: the gate tests that the composite key has a book, not that the book
+    answers this cohort's sizes (the read is that test; a miss is the same build the old gate reached
+    after the members' builds, bounded by `composite_misses_`).
   - **AUDIT 15 (91354290, 957caf6c) 12-18: 0 CRITICAL, 0 HIGH; 1 MEDIUM, 3 LOW, 2 NIT.** Confirmed: the
     three declared pictures equal what their stages publish. Fixed: a stage remembered as asked ahead
     still has its cards asked every pass (a card that refused then, or was offline, was never asked);

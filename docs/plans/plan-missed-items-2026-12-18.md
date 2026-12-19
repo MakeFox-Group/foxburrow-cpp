@@ -10668,6 +10668,54 @@ built, because it rewrites the same functions.
       "expired", which the list had missed.
     - `refusal_code_from_wire` belongs to the bot, which reads these words. The engine never parses one,
       so it has none (no unused function).
+  - **E5b WRITTEN 12-19 (commit 1bc48bef).** `ClaimKind` and one `build_job`.
+    - **`ClaimKind`** (`kClaimKindWords`, `claim_kind_from_wire`) in `wire_words.hpp`. The frame dispatcher
+      parses a claim's `kind` and a `submit_<kind>`'s suffix once. An unknown word is answered `unknown_kind`
+      at once (it was answered only after the binary part arrived). Its announced binary part is read and
+      dropped (`WSSession::Awaiting::Discard`), so it is not answered a second time as `unexpected_binary`.
+      `kind_str` is gone from every signature.
+    - **`build_job(ClaimKind, params, payload, BuildContext&)`** → `variant<shared_ptr<Job>, Refusal>`, with
+      `BuildContext{dispatcher, id, IntakePath, ns, params, hint_registered (out)}`. Written once: the
+      payload checks, the tag refusal, the side units, embed, generate (with the claim's host-cache gate,
+      `claim_host_cache_gate`), training (claim only: `build_train_job`, moved verbatim), the `gpu` pin,
+      unread keys, priority, scheduling fields, and the structural refusals (pixel ceiling, no lane,
+      training hold). `Refusal{code, message, retry_after_ms, state}`.
+      - **The design's `BuildContext` gains `ns`**, because the three paths read the requester's namespace
+        from different places (session, session, `request_viewer`), and **`params`**, because the training
+        request reads its nested JSON itself.
+      - **`gate_op_of` is not written.** REST's `kKindOp` refused a pinned job whose card denied
+        `unet_sample`. That is wrong for every non-SDXL family, whose defining stage is another op. The
+        replacement is per lane: `Dispatcher::capability_runnable(cap, pin)` asks only the pinned lane, and
+        `refused_no_lane` passes the job's pin. A pinned tag job asks its card's op "tag", which keeps the
+        protection REST had ("never load JTP-3 on a deny_ops=tag card").
+      - **`job_kind_of` is not written either**: nothing needs it (`job_kind_from_wire` serves the filter).
+    - **The claim's feasibility call is gone.** `Broker::admit` was fed pass sentinels for every AOC cap and
+      for the lattice's fit and horizon levels. The comment beside it said so. The only decision it could
+      make was the pixel ceiling, so `pixel_ceiling_refusal` asks that directly and is the one pixel gate
+      for all three paths (each path had its own copy). With its one caller gone, `Broker::admit`,
+      `AdmitDecision`, `aoc.hpp`, `eviction_horizon.hpp` and the lattice half of `feasibility.hpp` were
+      removed. `ForceCandidate`/`ForceTarget` stay, because forcing uses them.
+    - `train_picture`'s pending record is its own (`Awaiting::Picture`, `picture_sha256`). It never was a
+      job kind. `is_claim`/`is_picture` are gone.
+    - **Wire changes (to tell the owner):**
+      - An id-less claim's local id names its kind (it was always "-gen").
+      - REST refusals are one shape: `{"status":"rejected","code":<refusal word>, error, error_class,
+        reason}`, 400 or 503 with `X-Foxburrow-Reject`. REST now refuses unknown query keys, as the socket
+        always did (`wait_timeout` is accepted), and a missing payload for tag, upscale and bgremove. REST
+        can post `embed`.
+      - A pinned job on a card that denies its capability is refused `wont_fit_forever` on every path.
+        It was accepted and failed at its first stage on the socket, and refused `op_denied` on REST only
+        for SDXL ops.
+      - A `gpu` pin out of range is `bad_params` "gpu lane N is out of range (0..M)".
+      - The claim's generate pixel refusal reads "exceeds the largest GPU's ... generate limit" (the
+        submit's words). The claim's unreachable `wont_fit` + 5000 ms branch is gone.
+      - A malformed scheduling field (`tier`, `urgency_budget_ms`, ...) is now `bad_params`. It used to
+        escape to the frame's catch-all with no answer at all.
+  - **E5c WRITTEN 12-19 (commit 465c12f8).** `to_wire(JobKind)` (was `to_string`), `job_kind_from_wire`,
+    `to_wire(JobState)` and `job_state_from_wire`, one table each in `job.cpp`. `GET /jobs?state=&kind=`
+    read through them. A word that names nothing is now refused with 400; before, it was ignored and
+    every job was listed. embed and train can be filtered. `job_kind_str` is deleted, and
+    `to_wire(TrafficKind)` reads `kTrafficKindWords`.
 - E6. `WorkClass`, `ParallelKey`, `HintState`, `GpuHealth`, `BurrowFeature`, `FrameType`, `JobState` words.
 - E7. `StageOp`, `StageStep` table, `GateOp`, the 108 comparisons, progress bands; delete `classify_stage`,
   `canonical_gate_op`, `known_op_tags`, `stage_kind_from_op_tag`'s substring code.

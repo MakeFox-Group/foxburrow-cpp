@@ -234,7 +234,8 @@ static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::MossTextEncoder, "ms_te"}, {ModelKind::Upscaler, "upscaler"},
     {ModelKind::Tagger, "tagger"}, {ModelKind::BgRemover, "bgremover"},
     {ModelKind::VisionEmbedder, "embed_vision"}, {ModelKind::TextEmbedder, "embed_text"},
-    {ModelKind::StandaloneVAE, "vae"}, {ModelKind::Embedding, "embedding"}
+    {ModelKind::StandaloneVAE, "vae"}, {ModelKind::Embedding, "embedding"},
+    {ModelKind::NamedFile, "file"}
 };
 
 std::optional<ModelKind> cached_kind(std::string_view token) {
@@ -1014,6 +1015,10 @@ ModelRegistry::ModelRegistry(Config cfg) : cfg_(std::move(cfg)) {
             if (!prefix.empty()) side_root_prefixes_.push_back(std::move(prefix));
         }
     }
+    for (const auto& root : cfg_.roots)
+        if (!side_role(root.role) && under_side_root(root.path))
+            spdlog::error("registry: {} lies inside a directory of side units and is NOT walked as a model "
+                          "directory: give it a place of its own", root.path.string());
     for (const auto& dir : lora_dirs_) {
         const auto private_dir = dir / kPrivateLoraDirName;
         for (const auto& spelling : {private_dir, private_dir.lexically_normal()}) {
@@ -1677,7 +1682,7 @@ void ModelRegistry::watch_loop() {
             // A side root's units are several files each and are found by the sweep, which also sees
             // one changed or gone: any event under such a root asks for it.
             if (under_side_root(full)) {
-                request_reconcile(std::chrono::milliseconds(1500));
+                request_reconcile(std::chrono::milliseconds(1500), /*full=*/false);
                 continue;
             }
             if (!is_dir && full.extension() != ".safetensors") continue;
@@ -1738,10 +1743,11 @@ void ModelRegistry::watch_loop() {
     }
 }
 
-void ModelRegistry::request_reconcile(std::chrono::milliseconds defer) {
+void ModelRegistry::request_reconcile(std::chrono::milliseconds defer, bool full) {
     {
         std::lock_guard<std::mutex> lk(reconcile_mu_);
         reconcile_requested_ = true;
+        if (full) reconcile_full_ = true;
         const auto not_before = std::chrono::steady_clock::now() + defer;
         if (not_before > reconcile_not_before_) reconcile_not_before_ = not_before;
     }
@@ -1752,6 +1758,7 @@ void ModelRegistry::reconcile_loop() {
     const auto every = std::chrono::minutes(std::max(0, cfg_.reconcile_minutes));
     for (;;) {
         bool on_request = false;
+        bool full = true;
         {
             std::unique_lock<std::mutex> lk(reconcile_mu_);
             // With the timer disabled this still waits on the condvar, so an
@@ -1774,13 +1781,15 @@ void ModelRegistry::reconcile_loop() {
                 if (stopping_.load(std::memory_order_acquire)) return;
             }
             reconcile_requested_ = false;
+            full = !on_request || reconcile_full_;
+            reconcile_full_ = false;
         }
         // Never race the boot walk over the same files: it is already reading
         // the whole tree, and only_new would turn every one of our findings
         // into a no-op anyway. Pure wasted I/O on a box mid-scan.
         if (!discovery_done_.load(std::memory_order_acquire)) continue;
         if (stopping_.load(std::memory_order_acquire)) return;
-        reconcile(on_request ? "requested" : "periodic");
+        reconcile(!on_request ? "periodic" : full ? "requested" : "side units", full);
     }
 }
 
@@ -1798,7 +1807,7 @@ void ModelRegistry::reconcile_loop() {
 // There is no way to make inotify lossless, so the fix is not to depend on it
 // being lossless: walk the tree and register whatever is missing. Runs on
 // overflow, when a new directory appears, and on a timer.
-std::size_t ModelRegistry::reconcile(const char* why) {
+std::size_t ModelRegistry::reconcile(const char* why, bool full) {
     const auto t0 = std::chrono::steady_clock::now();
     std::size_t before = 0;
     { std::shared_lock lock(mu_); before = by_path_.size(); }
@@ -1806,6 +1815,7 @@ std::size_t ModelRegistry::reconcile(const char* why) {
 
     for (const auto& root : cfg_.roots) {
         if (stopping_.load(std::memory_order_acquire)) break;
+        if (!full && !side_role(root.role)) continue;
         try {
             scan_root(root, /*only_new=*/true);
         } catch (const std::exception& ex) {
@@ -1817,7 +1827,12 @@ std::size_t ModelRegistry::reconcile(const char* why) {
 
     // What this sweep listed or dropped without hashing anything reaches no hash drain: the gates and
     // the advertisement are refreshed here.
-    if (sweep_changed_.exchange(false, std::memory_order_acq_rel)) fire_inventory_settled();
+    // (gates first, then the push, as at the hash drain: a bot that reads the inventory reads the gates
+    // of the same moment)
+    if (sweep_changed_.exchange(false, std::memory_order_acq_rel)) {
+        fire_inventory_settled();
+        if (EventBus* bus = bus_.load(std::memory_order_acquire)) bus->publish(RegistryInventorySettled{"sweep"});
+    }
 
     std::size_t after = 0;
     { std::shared_lock lock(mu_); after = by_path_.size(); }
@@ -1864,7 +1879,8 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
     std::error_code ec;
     // A root that is not there holds no units: an ordinary, empty walk (what it held is dropped below),
     // said once and once more when it is back. One that cannot be looked at proves nothing.
-    const bool missing = !fs::is_directory(root.path, ec);
+    const bool missing = root.role == RootRole::Files ? !fs::is_regular_file(root.path, ec)
+                                                      : !fs::is_directory(root.path, ec);
     if (missing && ec && ec != std::errc::no_such_file_or_directory) {
         spdlog::error("registry: cannot look at {}: {}", root.path.string(), ec.message());
         return;
@@ -1889,6 +1905,8 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
         std::vector<Sidecar> sidecars;
     };
     std::map<std::string, Unit> units;   // by name
+    if (!missing && root.role == RootRole::Files)
+        units[root.path.stem().string()] = Unit{root.path, ModelKind::NamedFile, {}};
     const auto exists = [](const fs::path& p) { std::error_code e; return fs::is_regular_file(p, e); };
     const auto sidecar = [](const fs::path& p) { return Sidecar{p, std::nullopt, {}}; };
     // (the first .safetensors of a directory by name: a directory's own order is not one)
@@ -1918,7 +1936,8 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
             units[p.lexically_relative(root.path).replace_extension().string()] = Unit{p, ModelKind::Embedding, {}};
         }
     }
-    for (fs::directory_iterator it = missing || root.role == RootRole::Embeddings ? fs::directory_iterator()
+    for (fs::directory_iterator it = missing || root.role == RootRole::Embeddings || root.role == RootRole::Files
+                                         ? fs::directory_iterator()
                                                                                  : fs::directory_iterator(root.path, ec),
                                 end;
          !ec && it != end; it.increment(ec)) {
@@ -1985,7 +2004,8 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
     if (ec) return;
     std::string prefix = root.path.lexically_normal().string();
     if (prefix.empty()) return;
-    if (prefix.back() != '/') prefix.push_back('/');
+    // (a Files root is its one file: the range below is that path alone)
+    if (prefix.back() != '/' && root.role != RootRole::Files) prefix.push_back('/');
     // Only what THIS root registers: its role's kinds, and nothing under another side root nested in it.
     const auto in_nested_root = [&](const std::string& path) {
         for (const auto& other : side_root_prefixes_)
@@ -2058,7 +2078,9 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         // (a configured "/x/moss/" has an empty filename(): its last component)
         return is_moss_dir_name(root.has_filename() ? root.filename() : root.parent_path().filename());
     }();
-    const bool nests_side_root = !side_root_prefixes_.empty() && !under_side_root(dir);
+    // (a whole-tree root that lies INSIDE a side root is that root's, said at construction: not walked)
+    if (under_side_root(dir)) return;
+    const bool nests_side_root = !side_root_prefixes_.empty();
     for (; it != end; it.increment(ec)) {
         if (ec) {                                 // ITERATOR error only
             spdlog::error("registry: walk of {} stopped early: {} — models past "
@@ -2074,8 +2096,9 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         const auto& de = *it;
         std::error_code fec;                      // per-file stat ec: MUST NOT pollute the loop-top
         // A side root nested in this tree is its own root's: its units are not this walk's files.
-        if (nests_side_root && under_side_root(de.path())) {
-            if (de.is_directory(fec)) it.disable_recursion_pending();
+        // (asked of directories only: a file under one is never reached once its directory is passed by)
+        if (nests_side_root && de.is_directory(fec) && under_side_root(de.path())) {
+            it.disable_recursion_pending();
             continue;
         }
         if (!de.is_regular_file(fec)) continue;   // break, or one unreadable file silently truncates
@@ -2135,7 +2158,9 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
                           file.string());
             return;
         }
-
+    }
+    // (a side unit's at the start's walk too: it has no watcher that would hold it until it settles)
+    if (only_new || side_kind(hint)) {
         // SETTLE GATE. The inotify path holds a newly-seen file until its
         // size has been stable for 2 s, because hashing a file that is
         // still being written produces a hash of a PARTIAL file -- and
@@ -2161,7 +2186,8 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
                           file.string(), (now_ns - mt) / 1e9);
             // (a side unit has no watcher holding it until it settles: its next sweep is asked for here)
             if (side_kind(hint))
-                request_reconcile(std::chrono::milliseconds((kSettleNs - (now_ns - mt)) / 1000000 + 500));
+                request_reconcile(std::chrono::milliseconds((kSettleNs - (now_ns - mt)) / 1000000 + 500),
+                                  /*full=*/false);
             return;
         }
     }
@@ -2984,14 +3010,20 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
 std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) const {
     const std::string lname = to_lower(std::string(name));
     std::optional<ModelEntry> variant;
+    const auto distill_files = moss_distill_files();   // (read before the lock: its own lock is another's)
     {
         std::shared_lock lock(mu_);
         auto it = ckpt_by_lname_.find(lname);
         if (it != ckpt_by_lname_.end()) return *it->second;
+        const bool distill_ready = !distill_files.empty() &&
+            std::all_of(distill_files.begin(), distill_files.end(), [&](const std::filesystem::path& file) {
+                const auto held = by_path_.find(file.string());
+                return held != by_path_.end() && held->second->status == HashStatus::Ready;
+            });
         // A MOSS-Image DiT's 8-step distilled variant: the same file under
         // "<stem><distill_suffix>" when the distillation files are present. The
         // entry keeps the requested name; the pipeline reads the variant from it.
-        if (const auto base = moss_distilled_base(std::string(name)); !base.empty() && moss_distill_available()) {
+        if (const auto base = moss_distilled_base(std::string(name)); !base.empty() && distill_ready) {
             auto found = ckpt_by_lname_.find(to_lower(base));
             if (found != ckpt_by_lname_.end() && found->second->kind == ModelKind::MossDiT) {
                 variant = *found->second;
@@ -3530,6 +3562,19 @@ std::vector<std::string> ModelRegistry::unit_names(ModelKind kind) const {
     return {names.begin(), names.end()};
 }
 
+std::optional<ModelEntry> ModelRegistry::ready_file(const std::filesystem::path& path) const {
+    std::shared_lock lock(mu_);
+    const auto it = by_path_.find(path.string());
+    if (it == by_path_.end() || it->second->status != HashStatus::Ready) return std::nullopt;
+    return *it->second;
+}
+
+bool ModelRegistry::known_file(const std::filesystem::path& path) const {
+    std::shared_lock lock(mu_);
+    const auto it = by_path_.find(path.string());
+    return it != by_path_.end() && it->second->status != HashStatus::Failed;
+}
+
 std::optional<ModelEntry> ModelRegistry::find_embedding(std::string_view sha256) const {
     std::string key(sha256);
     for (auto& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -3568,6 +3613,16 @@ std::optional<ModelEntry> ready_unit(ModelKind kind, std::string_view name) {
 std::vector<std::string> ready_unit_names(ModelKind kind) {
     const auto* registry = g_unit_registry.load(std::memory_order_acquire);
     return registry ? registry->ready_names(kind) : std::vector<std::string>{};
+}
+
+std::optional<ModelEntry> ready_file(const std::filesystem::path& path) {
+    const auto* registry = g_unit_registry.load(std::memory_order_acquire);
+    return registry ? registry->ready_file(path) : std::nullopt;
+}
+
+bool known_file(const std::filesystem::path& path) {
+    const auto* registry = g_unit_registry.load(std::memory_order_acquire);
+    return registry && registry->known_file(path);
 }
 
 std::string default_unit_name(ModelKind kind) {

@@ -895,7 +895,7 @@ std::shared_ptr<const PreparedAnimaText> prepare_anima_text(
     };
     const auto base = build_anima_schedule(req, req.steps > 0 ? req.steps : 30);
     schedule(std::max(1, static_cast<int>(base.size()) - 1), result->base);
-    if (req.hires_upscale > 1.001f) {
+    if (req.wants_hires()) {
         const auto hires = build_anima_hires_schedule(req);
         schedule(std::max(1, static_cast<int>(hires.size()) - 1), result->hires);
     }

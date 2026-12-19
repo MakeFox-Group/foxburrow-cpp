@@ -279,7 +279,7 @@ torch::Tensor apply_inpaint_blend(const torch::Tensor& denoised,
 }
 
 bool inpaint_only_masked(const GenerateParams& req) {
-    return !req.init_image.empty() && !req.init_mask.empty() && req.inpaint_full_res && req.hires_upscale <= 1.001f;
+    return !req.init_image.empty() && !req.init_mask.empty() && req.inpaint_full_res && !req.wants_hires();
 }
 
 }  // namespace foxburrow

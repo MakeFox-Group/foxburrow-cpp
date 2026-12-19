@@ -132,7 +132,7 @@ std::optional<std::array<plan::PlanSize, 4>> key_prepared_inpaint(plan::PlanRequ
         {"encode_image", &inpaint->encode_image}};
     for (const auto& [name, t] : pictures) plan_request.key_layout(std::string("inpaint.") + name, *t);
     // (the decode pastes only without hires: sdxl_vae_decode_pixels)
-    const bool pastes = inpaint->active && inpaint->full_res && request.hires_upscale <= 1.001f;
+    const bool pastes = inpaint->active && inpaint->full_res && !request.wants_hires();
     key.flag("inpaint.pastes", pastes);
     if (!pastes) return std::nullopt;
     return std::array<plan::PlanSize, 4>{plan_request.size("inpaint.box.x1", inpaint->x1),
@@ -251,7 +251,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             key.flag("prepared_pixels", source_prepared_pixels).count("overlap", overlap);
             key.flag("stream_always", streamed).count("prefetch_depth", depths.maximum).flag("prefetch_forced", depths.forced);
             // The decode's paste-back (hires off) and the crop follow the prepared inpaint.
-            key.flag("hires", request.hires_upscale > 1.001f);
+            key.flag("hires", request.wants_hires());
             const auto inpaint_box_sizes = key_prepared_inpaint(plan_request, request);
             // (the tile and the batch are constants of the tiling code, TileAxis: key fields)
             key.count("tile", tile).count("batch", batch);

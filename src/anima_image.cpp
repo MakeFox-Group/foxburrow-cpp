@@ -37,7 +37,7 @@ ContentKey image_key(const GenerateParams& req, int width, int height, bool box_
     digest.field(std::string_view(reinterpret_cast<const char*>(req.init_mask.data()),req.init_mask.size()));
     digest.integer(width); digest.integer(height); digest.integer(req.mask_invert);
     digest.integer(req.mask_blur); digest.integer(req.inpaint_full_res); digest.integer(req.inpaint_full_res_padding);
-    digest.integer(req.hires_upscale > 1.001f);
+    digest.integer(req.wants_hires());
     return {ModelRef{ModelFamily::Anima, ModelSubkind::AnimaVae, box_only ? "Anima mask box" : "Anima image inputs"},
         payload_hash_of(digest.finish())};
 }

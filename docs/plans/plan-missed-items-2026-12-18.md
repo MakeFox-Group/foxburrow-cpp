@@ -11843,3 +11843,27 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
 - Refusal set: 3 refused + 1 ok (as expected). Cohort round: 6/6, 0 tripwires. (A first run started
   within a second of the restart found the daemon not yet listening and is not counted.)
 - AUDIT 23 (of the fixes) running.
+
+### AUDIT 23 (of the audit 22 fixes): 10 findings + 2 nits, fixed; in the next build
+- A1 a sweep that changed the listing ran the gates but pushed nothing to the bots: it also publishes
+  `RegistryInventorySettled{"sweep"}` (gates, then the push, as at the hash drain).
+- A2 + A7 the family checks (`validate_init_image_support`, `validate_enhance_upscaler`) ran before intake
+  wrote the default model on two of three submit paths, and after `note_used` on the third: both are now
+  called INSIDE `validate_models_ready`, once, with the family of the model the job runs, before anything
+  is noted as used. The three submitters' own copies are gone.
+- A3 the settle gate asked for a sweep of the WHOLE library every few seconds while a side unit was being
+  written: side-unit requests (the gate's and the watcher's) now sweep the side roots only
+  (`request_reconcile(defer, full=false)`, `reconcile(why, full)`).
+- A4 `embed` is advertised by what the burrow has ON DISK (`unit_names`, known from the start), not by
+  what is hashed: no window in either direction; a job before the hash is refused at intake.
+- A5 the hires test was `> 1.001f` in some places and `> 1.001` (double) in others: ONE predicate,
+  `GenerateParams::wants_hires()`, at all 27 sites.
+- A6 BY DESIGN, not changed: an upscaler this burrow does not have is answered `model_not_ready` like a
+  checkpoint or LoRA it does not have (one code for "not usable here now"; the bot's `Absent` outcome,
+  bot item 3.3, reads it). Embed keeps its older `wont_fit_forever` for "no such embedder on disk".
+- A8 with no ready unit of a kind and none named, the ones on disk are moved to the front of the queue.
+- A9 MOVED to 2.5: `first_ready` scans the whole map (0.2 to 2 ms at 37k files); it reads the one
+  readiness snapshot when that exists.
+- A10 a model directory configured INSIDE a side directory is not walked and is said as an error at start.
+- Nits: the nested-side-root test is asked of directories only; a side unit met by the start's walk
+  passes the settle gate too.

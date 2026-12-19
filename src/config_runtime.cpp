@@ -212,15 +212,14 @@ void apply_gpu_model_gates(
         }
     }
     // EMBED likewise: no vision tower and no text embedder ([dirs] embedders),
-    // nothing to encode. The roster is the registry's ready units, so, as for H3
-    // above, it is a verdict only once the scan is whole. (Which of the two a
-    // burrow has is the bot's to read: job kinds embed and text_embed, groups
-    // "embedders" and "text_embedders".)
-    if (g.capabilities_derived.count(kCapEmbed) && registry.discovery_complete()) {
-        const auto towers = groups.find(kGroupEmbedders);
-        const auto texts = groups.find(kGroupTextEmbedders);
-        const bool any_tower = towers != groups.end() && !towers->second.empty();
-        const bool any_text = texts != groups.end() && !texts->second.empty();
+    // nothing to encode. By what the burrow HAS on disk (the registry's units, known
+    // from the moment it starts), not by what is hashed yet: one still being hashed
+    // is this burrow's embedder, and a job that comes before it is ready is refused
+    // at intake like any unready file's. (Which of the two a burrow has is the bot's
+    // to read: job kinds embed and text_embed, groups "embedders" and "text_embedders".)
+    if (g.capabilities_derived.count(kCapEmbed)) {
+        const bool any_tower = !registry.unit_names(ModelKind::VisionEmbedder).empty();
+        const bool any_text = !registry.unit_names(ModelKind::TextEmbedder).empty();
         if (!any_tower && !any_text) {
             g.capabilities_derived.erase(kCapEmbed);
             if (warn) {

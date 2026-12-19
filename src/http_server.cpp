@@ -1429,7 +1429,9 @@ std::pair<long, long> priced_generate_size(const RequestParams& q,
     const double up = std::max(1.0, static_cast<double>(get_or<float>(q, "hires_upscale", 1.0f)));
     const int width  = get_or<int>(q, "width",  kDefaultGenWidth);
     const int height = get_or<int>(q, "height", kDefaultGenHeight);
-    const bool hires = up > 1.001;
+    GenerateParams asked;
+    asked.hires_upscale = static_cast<float>(up);
+    const bool hires = asked.wants_hires();
     std::optional<ModelFamily> family;
     if (auto entry = dispatcher.registry().find_checkpoint(get_or<std::string>(q, "model", std::string{})))
         family = family_of(entry->kind);
@@ -2427,14 +2429,7 @@ void ws_handle_submit(WSSession& session,
             // Enhance + latent/empty upscaler is unrunnable — reject here, now
             // that init_image/init_mask are populated (they are not inside
             // parse_generate_query).
-            // Family FIRST — the enhance rule is SDXL-specific (see the
-            // validator), and resolving it after the check is what let it reject
-            // Anima's implemented latent-enhance path.
-            foxburrow::ModelFamily fam_for_validate = foxburrow::ModelFamily::SDXL;
-            if (auto e0 = dispatcher.registry().find_checkpoint(p.model))
-                fam_for_validate = family_of(e0->kind);
-            validate_init_image_support(p, fam_for_validate);
-            validate_enhance_upscaler(p, fam_for_validate);
+            // (Intake checks them: validate_models_ready, with the family of the model the job runs.)
             // Reject work for unhashed/unknown models before queuing.
             if (auto why = validate_models_ready(dispatcher.registry(), p)) {
                 return err(why->code, why->text);
@@ -2878,8 +2873,6 @@ void ws_handle_claim(WSSession& session,
             foxburrow::ModelFamily family = foxburrow::ModelFamily::SDXL;
             if (auto entry = dispatcher.registry().find_checkpoint(p.model))
                 family = family_of(entry->kind);
-            validate_init_image_support(p, family);
-            validate_enhance_upscaler(p, family);
             // CLAIM-TIME HOST-CACHE GATE (owner directive 3: a job must NEVER
             // occupy a GPU — or a slot, an accept pin, a fence — waiting on a
             // checkpoint disk read). SDXL only: it is the one family whose bag
@@ -4549,7 +4542,7 @@ void validate_enhance_upscaler(const GenerateParams& p, ModelFamily family) {
     // all (in which case nothing reaches here) or has one that accepts a latent
     // upscaler, so gating on SDXL is both necessary and sufficient.
     if (family != ModelFamily::SDXL) return;
-    const bool enhance = p.hires_upscale > 1.001f
+    const bool enhance = p.wants_hires()
                       && !p.init_image.empty() && p.init_mask.empty();
     if (!enhance) return;
     if (!p.hires_upscaler.empty() && p.hires_upscaler != "latent") return;
@@ -4731,7 +4724,7 @@ GenerateParams parse_generate_query(
     // width*hires (and width*height*channels at the hires resolution) can't
     // overflow. A normal hires (e.g. 1024 * 2.0 = 2048) passes; a hostile
     // combination (huge width * large upscale) is rejected here.
-    if (g.hires_upscale > 1.001f) {
+    if (g.wants_hires()) {
         const double up = static_cast<double>(g.hires_upscale);
         // (the rounded size, as the pre-checks price it: a ratio of hires_width/width
         // read as a float lands a hair over an exact edge, 2048.00002)
@@ -4756,7 +4749,7 @@ GenerateParams parse_generate_query(
             g.hires_width > lim || g.hires_height > lim)
             throw BadParamError("hires_width",
                 "hires_width/hires_height must both be positive multiples of 16 up to " + std::to_string(lim), 0);
-        if (g.hires_upscale <= 1.001f)
+        if (!g.wants_hires())
             throw BadParamError("hires_width", "hires_width/hires_height need hires_upscale > 1", 0);
         if (g.hires_width < g.width || g.hires_height < g.height)
             throw BadParamError("hires_width", "hires_width/hires_height may not be smaller than the base size", 0);
@@ -4959,11 +4952,16 @@ std::optional<IntakeRefusal> validate_models_ready(
         family = family_of(default_model->kind);
         used.push_back(default_model->path);
     }
+    // What the request asks of its family (a source image, references, an enhance pass): here, with
+    // the family of the model the job RUNS, the default one's when it named none; and before anything
+    // of the job is noted as used. (Both throw BadParamError, which every submitter answers.)
+    validate_init_image_support(p, *family);
+    validate_enhance_upscaler(p, *family);
     // The pixel upscaler of a hires pass, in the families whose hires pass runs one: a unit like the
     // rest, named by the request ("latent" and no name are the latent pass, which uses none).
     const bool upscaler_stage = (*family == foxburrow::ModelFamily::SDXL || *family == foxburrow::ModelFamily::Anima ||
                                  *family == foxburrow::ModelFamily::Moss) &&
-                                p.hires_upscale > 1.001f && !p.hires_upscaler.empty() &&
+                                p.wants_hires() && !p.hires_upscaler.empty() &&
                                 p.hires_upscaler != "latent";
     if (upscaler_stage) {
         if (auto why = resolve_side_unit(reg, foxburrow::ModelKind::Upscaler, "upscaler", p.hires_upscaler))
@@ -5006,8 +5004,11 @@ std::optional<IntakeRefusal> resolve_side_unit(ModelRegistry& reg, foxburrow::Mo
                                                std::string_view word, std::string& name)
 {
     if (name.empty()) name = foxburrow::default_unit_name(kind);
-    if (name.empty())
+    if (name.empty()) {
+        // (none ready: whichever are on disk go to the front of the hash queue)
+        for (const auto& on_disk : reg.unit_names(kind)) reg.prioritize_known(on_disk);
         return IntakeRefusal{"model_not_ready", "no " + std::string(word) + " is available on this burrow"};
+    }
     if (reg.find_ready(kind, name)) return std::nullopt;
     reg.prioritize_known(name);
     return IntakeRefusal{"model_not_ready", std::string(word) + " '" + name +
@@ -7220,15 +7221,7 @@ void handle_one_request(
                             // BadParamError, caught by this handler's own wrapper
                             // and rendered as a 400 naming the parameter. Family
                             // first: the rule is SDXL-specific.
-                            {
-                                foxburrow::ModelFamily fam_v =
-                                    foxburrow::ModelFamily::SDXL;
-                                if (auto e0 = dispatcher.registry()
-                                        .find_checkpoint(p.model))
-                                    fam_v = family_of(e0->kind);
-                                validate_init_image_support(p, fam_v);
-                                validate_enhance_upscaler(p, fam_v);
-                            }
+                            // (checked by intake, below, with the family of the model the job runs)
                             // Reject work for unhashed/unknown models before queuing.
                             if (auto why = validate_models_ready(
                                     dispatcher.registry(), p)) {

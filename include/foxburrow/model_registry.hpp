@@ -159,11 +159,12 @@ enum class ModelKind {
     TextEmbedder,      // <root>/<name>/model.safetensors + tokenizer.json, a text embedder's directory
     StandaloneVAE,     // <root>/<name>.safetensors
     Embedding,         // any .safetensors under the root that is a prompt embedding (prompt_embeddings.hpp)
+    NamedFile,         // one file the configuration names by path, outside every directory root
 };
 inline bool side_kind(ModelKind k) {
     return k == ModelKind::Upscaler || k == ModelKind::Tagger || k == ModelKind::BgRemover ||
            k == ModelKind::VisionEmbedder || k == ModelKind::TextEmbedder || k == ModelKind::StandaloneVAE ||
-           k == ModelKind::Embedding;
+           k == ModelKind::Embedding || k == ModelKind::NamedFile;
 }
 
 // Map a ModelKind to its top-level family.
@@ -309,15 +310,20 @@ enum class RootRole {
     Checkpoints, ZImage, Flux2, Anima, Ltx, H3, Moss,           // walked whole; each .safetensors classified
     Upscalers, Taggers, BgRemovers, Embedders, Vaes,            // units of a side kind
     Embeddings,                                                 // units too: one a file, known by its sha256
+    Files,                                                      // the root IS one file (a part named by path)
     Loras,                                                      // walked whole, last: the bulk of the tree
 };
 inline bool side_role(RootRole r) {
     return r == RootRole::Upscalers || r == RootRole::Taggers || r == RootRole::BgRemovers ||
-           r == RootRole::Embedders || r == RootRole::Vaes || r == RootRole::Embeddings;
+           r == RootRole::Embedders || r == RootRole::Vaes || r == RootRole::Embeddings ||
+           r == RootRole::Files;
 }
 // The side roots walked before ModelRegistry::start() returns: those whose units decide what the caller
-// builds at once. (Not the embeddings: a thousand files nothing is built from.)
-inline bool walked_at_start(RootRole r) { return side_role(r) && r != RootRole::Embeddings; }
+// builds at once. (Not the embeddings, a thousand files nothing is built from, nor the parts named by
+// path.)
+inline bool walked_at_start(RootRole r) {
+    return side_role(r) && r != RootRole::Embeddings && r != RootRole::Files;
+}
 // Whether a side root of this role is what registers units of this kind (and so what may drop them).
 inline bool role_makes(RootRole r, ModelKind k) {
     switch (r) {
@@ -327,6 +333,7 @@ inline bool role_makes(RootRole r, ModelKind k) {
         case RootRole::Embedders: return k == ModelKind::VisionEmbedder || k == ModelKind::TextEmbedder;
         case RootRole::Vaes: return k == ModelKind::StandaloneVAE;
         case RootRole::Embeddings: return k == ModelKind::Embedding;
+        case RootRole::Files: return k == ModelKind::NamedFile;
         default: return false;
     }
 }
@@ -625,6 +632,13 @@ public:
     // name belongs to, which card is a tagging card. Nothing that USES a file may ask it.
     std::vector<std::string> unit_names(ModelKind kind) const;
 
+    // The file at `path`, of ANY kind, when it is Ready: how a part the configuration names by its
+    // path (a family's text encoder, VAE, adapter) is asked for. And whether a file is registered at
+    // all, ready or not (not one that failed): for a PREFERENCE between two files a burrow may hold
+    // (which is by what is on disk; whether the preferred one can be used yet is ready_file's).
+    std::optional<ModelEntry> ready_file(const std::filesystem::path& path) const;
+    bool known_file(const std::filesystem::path& path) const;
+
     // The standalone prompt embeddings ([dirs] embeddings), which are known by content: the Ready one
     // of a sha256 (lower case; the first by path when two files are the same bytes), and the set of
     // them, sorted, with a stamp that differs when the set does.
@@ -661,7 +675,9 @@ private:
     // Walk every configured directory and register anything the registry does
     // not already know about. The safety net under inotify, which can and does
     // lose events. Returns the number of files newly registered.
-    std::size_t reconcile(const char* why);
+    // `full` = every root; else the side roots only (their units have no watcher of their own, so a
+    // change to one is seen by a sweep, which must not cost a walk of the whole library).
+    std::size_t reconcile(const char* why, bool full);
 
     void hasher_loop();
     void process_entry(std::shared_ptr<ModelEntry> e);
@@ -816,6 +832,7 @@ private:
     std::mutex                      reconcile_mu_;
     std::condition_variable         reconcile_cv_;
     bool                            reconcile_requested_ = false;
+    bool                            reconcile_full_ = false;   // the pending request asks for every root
     // Earliest time the pending request may run (see request_reconcile's
     // `defer`). Guarded by reconcile_mu_; the latest request wins.
     std::chrono::steady_clock::time_point reconcile_not_before_{};
@@ -832,7 +849,7 @@ public:
     // falls apart into a removal plus a re-hash, and the model vanishes from
     // advertisement for the length of the hash. Pairs settle within the
     // 200 ms pairing window; a short deferral lets them.
-    void request_reconcile(std::chrono::milliseconds defer = std::chrono::milliseconds(0));
+    void request_reconcile(std::chrono::milliseconds defer = std::chrono::milliseconds(0), bool full = true);
 private:
 
     // Hashing-progress accounting. Totals are cumulative for the daemon's
@@ -878,6 +895,8 @@ private:
 void set_unit_registry(const ModelRegistry* registry);
 std::optional<ModelEntry> ready_unit(ModelKind kind, std::string_view name);   // nullopt: unknown or not ready
 std::vector<std::string> ready_unit_names(ModelKind kind);
+std::optional<ModelEntry> ready_file(const std::filesystem::path& path);   // (ModelRegistry::ready_file)
+bool known_file(const std::filesystem::path& path);                        // (ModelRegistry::known_file)
 // THE unit a request that names none is given: the kind's usual one when it is ready (RealESRGAN_x2plus for
 // an upscaler, JTP-3 for a tagger, RMBG-2.0 for a background remover), else the first ready by name. Empty
 // when the kind has no ready unit. The one empty-name rule for the side kinds.

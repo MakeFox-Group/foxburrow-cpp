@@ -1,4 +1,5 @@
 #include "foxburrow/weights.hpp"
+#include "foxburrow/model_registry.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 
@@ -298,8 +299,9 @@ std::filesystem::path h3_video_vae_path() {
     // decoder transformer linears at int8 (1.5x decode in ComfyUI's testing),
     // and ~2 GiB less resident. Boxes without the file keep fp16 -- the
     // preference is per-machine by construction.
+    // (present = the registry knows the file: one answer for the choice and for its readiness)
     const auto int8 = g_h3_dir / "vae" / "minimax_h3_video_vae_int8_convrot.safetensors";
-    if (std::filesystem::exists(int8)) return int8;
+    if (known_file(int8)) return int8;
     return g_h3_dir / "vae" / "minimax_h3_video_vae_fp16.safetensors";
 }
 std::filesystem::path h3_audio_vae_path() {

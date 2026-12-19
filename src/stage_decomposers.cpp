@@ -1810,7 +1810,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1));
         prep_ref = OutputRef{prep, kSlotSdxlLoadReady};
     }
-    const bool hires = g.params().hires_upscale > 1.001;
+    const bool hires = g.params().wants_hires();
     // Enhance = hires applied to a SUPPLIED image: the input IS the base, so
     // there's no base generation — decode it, ESRGAN-upscale, hires-refine.
     // (Inpaint+hires keeps the masked base pass.) A txt2img+hires request has
@@ -3041,7 +3041,7 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // Hires / enhance discriminators (mirror SDXL): hires adds an ESRGAN-upscale +
     // re-denoise pass above native res; enhance is hires where the SUPPLIED image is
     // the base (no base sampling). hr dims snap to /16 pixels (even latent).
-    const bool hires   = g.params().hires_upscale > 1.001f;
+    const bool hires   = g.params().wants_hires();
     const bool enhance = hires && !g.params().init_image.empty()
                                &&  g.params().init_mask.empty();
     const auto [hr_w, hr_h] = AnimaPipeline::hires_size(g.params());
@@ -3202,7 +3202,7 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
         {
             // (read in place: nothing of the request is copied unless the asking is taken up)
             const auto& peek = owner->params();
-            if (!peek.init_image.empty() || !peek.init_mask.empty() || peek.hires_upscale > 1.001f) return;
+            if (!peek.init_image.empty() || !peek.init_mask.empty() || peek.wants_hires()) return;
         }
         // The starting latent: 128 channels, a sixteenth of the picture a side,
         // exactly as the pipeline rounds it.
@@ -3417,7 +3417,7 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const int w = MossPipeline::latent_extent(params.width) * 16;
     const int h = MossPipeline::latent_extent(params.height) * 16;
     const bool inpaint = !params.init_image.empty() && !params.init_mask.empty();
-    const bool hires = params.hires_upscale > 1.001f;
+    const bool hires = params.wants_hires();
     const bool enhance = hires && !params.init_image.empty() && params.init_mask.empty();
     const auto [hr_w, hr_h] = MossPipeline::hires_size(params);
     const auto prepared = std::make_shared<PreparedGenerateModel>(mk(S::Unknown));

@@ -1,4 +1,5 @@
 #include "foxburrow/weights.hpp"
+#include "foxburrow/model_registry.hpp"
 #include "foxburrow/ltx_host_weights.hpp"
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/fp8_quant.hpp"
@@ -371,15 +372,10 @@ ComponentPayloadHash ltx_text_payload(const ModelSource& gemma, const ModelSourc
 // dedicated LTX cache pool, rather than each being opened per job off disk.
 std::filesystem::path ltx_proj_path() { return g_ltx_dir / kProjFile; }
 std::filesystem::path ltx_vae_path()  { return g_ltx_dir / kTaeFile;  }
-std::filesystem::path ltx_dit_path()  {
-    const auto nv = g_ltx_dir / kDitFileNvfp4;
-    if (std::filesystem::exists(nv)) return nv;
-    return g_ltx_dir / kDitFileFp8;
-}
-
 std::filesystem::path ltx_gemma_path() {
+    // (the NVFP4 build where this burrow holds it: by the registry's knowledge of the directory)
     const auto nv = g_ltx_dir / kGemmaFileNvfp4;
-    if (std::filesystem::exists(nv)) return nv;
+    if (known_file(nv)) return nv;
     return g_ltx_dir / kGemmaFile;
 }
 

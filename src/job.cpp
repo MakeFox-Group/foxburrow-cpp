@@ -1229,7 +1229,7 @@ GenerateJob::GenerateJob(JobId id, JobKind kind, SchedulingClass scheduling,
         params_.height = round8(params_.height);
     }
     if ((family_ == ModelFamily::ZImage || family_ == ModelFamily::Flux2)
-        && params_.hires_upscale > 1.001) {
+        && params_.wants_hires()) {
         // (the HTTP boundary already rejects an out-of-range width*hires with a 400; the clamps here
         // guard any other construction path)
         // The size is the one hires formula's (pipeline.cpp hires_ratio_size, the nearest 16 here as the

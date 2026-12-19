@@ -172,7 +172,7 @@ InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device, con
 std::shared_ptr<const PreparedInpaint> prepare_sdxl_inpaint_host(const GenerateParams& req,
     c10::ScalarType dtype) {
     auto prepared = std::make_shared<PreparedInpaint>(prepare_inpaint(req, torch::kCPU));
-    if (req.init_image.empty() || (req.hires_upscale > 1.001f && req.init_mask.empty())) return prepared;
+    if (req.init_image.empty() || (req.wants_hires() && req.init_mask.empty())) return prepared;
     if (!prepared->img_proc_hwc.defined()) {
         auto pixels = decode_image_bytes(req.init_image, false);
         const auto picture = fb::weight_sizes(pixels);   // (a host picture)
@@ -745,7 +745,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     // a time and it stays held across the forward — closing the parallel-job
     // over-subscription race. Released when this function returns.
     TenancyPins vram_hold;
-    if (resume_mode && req.hires_upscale <= 1.001f) {
+    if (resume_mode && !req.wants_hires()) {
         throw std::invalid_argument(
             "sdxl_generate_impl: resume mode requires hires_upscale > 1.0 "
             "(nothing to do otherwise)");
@@ -1708,7 +1708,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     // ---------- Optional hires-fix pass (latent or ESRGAN upscale + img2img refine) ----------
     int out_width  = req.width;
     int out_height = req.height;
-    if (req.hires_upscale > 1.001f) {
+    if (req.wants_hires()) {
         // Multiple of 64 (NOT 8): the SDXL UNet's 3× latent downsample needs
         // the latent (image/8) divisible by 8, else the upsample skip-cat
         // size-mismatches (168 vs 167) and crashes. See the matching note in
@@ -1980,7 +1980,7 @@ torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
     SdxlSplitDecodeOut output;
     SdxlHiresLatentResume resume{input, width, height};
     if (!hires) {
-        if (request.hires_upscale > 1.001f) request.inpaint_full_res = false;
+        if (request.wants_hires()) request.inpaint_full_res = false;
         request.hires_upscale = 1.0f;
     }
     (void)sdxl_generate_impl(pipeline, request, &output, &conditioning,
@@ -2328,11 +2328,11 @@ SDXLPipeline::generate_base_no_decode(const GenerateParams& req,
                                       const EncodedPrompts* pre, const torch::Tensor& initial_latent) {
     apply_vae_dtype(req);
     GenerateParams patched = req;
-    const bool is_hires_job = req.hires_upscale > 1.001f;
+    const bool is_hires_job = req.wants_hires();
     patched.hires_upscale = 1.0f;
     // Clearing hires_upscale marks this as "the base pass", but it also
     // defeats the inpaint_full_res guard, which reads
-    // `req.inpaint_full_res && req.hires_upscale <= 1.001f` to mean "not a
+    // `req.inpaint_full_res && !req.wants_hires()` to mean "not a
     // hires job". On an inpaint+hires request the base pass would then crop
     // to the padded mask bbox and Lanczos-blow that crop up to the full
     // canvas; the final decode still sees the ORIGINAL hires_upscale > 1 and
@@ -2414,7 +2414,7 @@ torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GeneratePar
     // active (Enhance): the whole-frame base composite + hires refine already
     // yield masked=inpaint + unmasked=original-enhanced; pasting the raw
     // (bilinear-upscaled) original back would un-enhance the unmasked region.
-    if (req.hires_upscale <= 1.001f) {
+    if (!req.wants_hires()) {
         // (the decode is at the request's size: SDXL sizes are multiples of 8, the latent's eighth, so the
         // prepared pictures enter at the decoded canvas and the box needs no scaling)
         const auto Hout = fb::dim(img_01, 2), Wout = fb::dim(img_01, 3);
@@ -2496,7 +2496,7 @@ GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
     // to the requested hires target. Returns the upscaled RGB image so
     // it can flow over the StageBus to a hires_post stage on another
     // (possibly different) worker.
-    if (req.hires_upscale <= 1.001f) {
+    if (!req.wants_hires()) {
         throw std::invalid_argument(
             "generate_hires_pre called with hires_upscale <= 1");
     }
@@ -2554,7 +2554,7 @@ SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
     SDXLPipeline::HandleScope handles{this};
     apply_vae_dtype(req);
     const auto [width, height] = hires_ratio_size(req, 64);
-    if (req.hires_upscale <= 1.001f || width != upscaled.width || height != upscaled.height)
+    if (!req.wants_hires() || width != upscaled.width || height != upscaled.height)
         throw std::invalid_argument("hires VAE encode image does not match requested geometry");
     if (upscaled.rgb.size() != static_cast<std::size_t>(width) * height * 3)
         throw std::invalid_argument("hires VAE encode image byte count does not match geometry");
@@ -2584,7 +2584,7 @@ SDXLPipeline::hires_denoise_only(const torch::Tensor& x_hr_cpu,
                                  const GenerateParams& req,
                                  const EncodedPrompts* pre)
 {
-    if (req.hires_upscale <= 1.001f) {
+    if (!req.wants_hires()) {
         throw std::invalid_argument(
             "hires_denoise_only called with hires_upscale <= 1");
     }

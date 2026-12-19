@@ -132,15 +132,20 @@ struct MossFullPrecisionFiles {
 };
 // The job's full-precision source as its host preparation read it.
 std::shared_ptr<const MossFullPrecisionFiles> read_moss_full_precision(const PreparedGenerateHost& prepared);
-// Every MOSS DiT in [dirs] moss has a full-precision source whose files are
-// there (throws naming what is missing), and their content is hashed in the
-// background so the first LoRA job after a start does not wait on it.
+// Every file [moss-full-precision] names, resolved, each once. They are the registry's (roots of their
+// own where they lie outside [dirs] moss): found, hashed and kept across restarts as every file is.
+std::vector<std::filesystem::path> moss_full_precision_files();
+// Throws, naming it, when [moss-full-precision] names a file that is not there (a configuration error,
+// said at start). That a DiT has an entry at all is asked when a job needs it (resolve_bundle).
 void check_moss_full_precision();
 std::filesystem::path moss_path(const std::string& relative);
 // The distilled variant's own step count (its data space has one code per step).
 inline constexpr int kMossDistillSteps = 8;
 // The distilled variant's base DiT stem, or empty when `name` is no distilled name.
 std::string moss_distilled_base(const std::string& name);
+// The three files of the run-time distillation (empty when it is not configured), and whether the
+// registry holds all three ready.
+std::vector<std::filesystem::path> moss_distill_files();
 bool moss_distill_available();
 // Whether this burrow reads MOSS reference pictures: its edit adapter is
 // configured and the file is there. The adapter rides the LoRA stack of every

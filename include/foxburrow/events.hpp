@@ -708,7 +708,7 @@ struct ModelReady {
 // needed this because a bot could not connect before discovery had finished;
 // the background scan made that ordering go away.
 struct RegistryInventorySettled {
-    std::string reason;     // "discovery" | "hashing"
+    std::string reason;     // "discovery" | "hashing" | "sweep"
 };
 
 // Published when a name owner moves and also owns its destination name.

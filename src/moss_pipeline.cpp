@@ -7,6 +7,7 @@
 // plans that are an exact Meta replay of those methods.
 
 #include "foxburrow/moss_pipeline.hpp"
+#include "foxburrow/model_registry.hpp"
 #include "foxburrow/anima_image.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_operator.hpp"
@@ -105,13 +106,17 @@ std::filesystem::path moss_path(const std::string& relative) {
     return settings.dir / relative;
 }
 
-bool moss_distill_available() {
+std::vector<std::filesystem::path> moss_distill_files() {
     const auto& settings = moss_settings();
-    if (settings.dir.empty() || settings.distill_dir.empty() || settings.distill_suffix.empty()) return false;
+    if (settings.dir.empty() || settings.distill_dir.empty() || settings.distill_suffix.empty()) return {};
     const auto dir = settings.dir / settings.distill_dir;
-    return std::filesystem::exists(dir / "lora.safetensors") &&
-           std::filesystem::exists(dir / "time_embedding.safetensors") &&
-           std::filesystem::exists(dir / "dataspace.safetensors");
+    return {dir / "lora.safetensors", dir / "time_embedding.safetensors", dir / "dataspace.safetensors"};
+}
+
+bool moss_distill_available() {
+    const auto files = moss_distill_files();
+    return !files.empty() && std::all_of(files.begin(), files.end(),
+                                         [](const std::filesystem::path& file) { return ready_file(file).has_value(); });
 }
 
 std::filesystem::path moss_edit_adapter() { return moss_path(moss_settings().edit_adapter); }
@@ -144,102 +149,24 @@ std::shared_ptr<const MossFullPrecisionFiles> read_moss_full_precision(const Pre
     return full;
 }
 
-namespace {
-// A full-precision source's content identity, kept across starts in an
-// .fpcache beside it (the registry's rows, schema 3: a digest is reused only at
-// the exact file version it was computed for), so a start hashes a file once.
-// Adopts the digest stored for this exact version of `file`; false when there is none.
-bool adopt_full_precision_identity(const std::filesystem::path& file) {
-    const auto version = FileVersion::read(file);
-    if (!version) throw std::runtime_error("cannot read " + file.string());
-    const auto stamp = [](const std::string& token) {   // (the device is not compared: see the registry)
-        const auto colon = token.find(':');
-        return colon == std::string::npos ? token : token.substr(colon + 1);
-    };
-    FpCache cache(file.parent_path());
-    cache.load();
-    const auto row = cache.get(file.filename().string());
-    if (!row || row->sha256.empty()) return false;
-    const auto v = row->extras.find("v");
-    const auto stored = row->extras.find("file_version");
-    if (v == row->extras.end() || v->second != "3" || stored == row->extras.end() ||
-        stamp(stored->second) != stamp(version->token()))
-        return false;
-    remember_file_content_identity(file, *version, row->sha256);
-    return true;
-}
-
-// Hashes `file` and stores the digest beside it.
-void hash_full_precision_identity(const std::filesystem::path& file, spdlog::logger& log) {
-    const auto name = file.filename().string();
-    const auto begin = std::chrono::steady_clock::now();
-    const auto identity = file_content_identity(file);
-    FpRow row;
-    row.file = name;
-    row.size = static_cast<std::uintmax_t>(identity.version.size);
-    row.mtime_ns = static_cast<std::int64_t>(identity.version.modified.tv_sec) * 1000000000LL +
-                   identity.version.modified.tv_nsec;
-    row.sha256 = identity.sha256;
-    row.extras = {{"v", "3"}, {"file_version", identity.version.token()}};
-    FpCache cache(file.parent_path());
-    cache.load();
-    cache.put(row);
-    log.info("[moss-bake] full-precision source {} hashed in {:.1f}s", file.string(),
-             std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
-}
-}  // namespace
-
-void check_moss_full_precision() {
+std::vector<std::filesystem::path> moss_full_precision_files() {
     const auto settings = moss_settings();
-    if (settings.dir.empty()) return;
-    std::error_code error;
-    if (!std::filesystem::is_directory(settings.dir, error)) return;   // (no MOSS files on this burrow)
-    // The MOSS DiTs the registry serves: INT8 block weights by their header (a
-    // full-precision source, a LoRA or an adapter kept beside them is none).
     std::vector<std::filesystem::path> files;
-    for (auto it = std::filesystem::recursive_directory_iterator(
-             settings.dir, std::filesystem::directory_options::skip_permission_denied, error);
-         !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
-        std::error_code entry_error;
-        if (!it->is_regular_file(entry_error) || it->path().extension() != ".safetensors") continue;
-        bool dit = false;
-        try {
-            const auto entry = ModelSource(it->path()).get("layers.0.proj.qkv.weight");
-            dit = entry && entry->dtype == "I8";
-        } catch (const std::exception&) {
-            continue;   // (not a readable safetensors file: the registry reports it)
-        }
-        if (!dit) continue;
-        const auto full = moss_full_precision_of(it->path());
-        if (!full)
-            throw std::runtime_error("[moss-full-precision] has no entry for the MOSS DiT " +
-                it->path().filename().string() + " (the full-precision weights a LoRA or an edit is merged into)");
+    for (const auto& [dit, source] : settings.full_precision) {
+        const auto full = moss_full_precision_of(dit);
         files.push_back(full->weights.path());
         for (const auto& [lora, strength] : full->loras) files.push_back(lora.path());
     }
-    if (error) throw std::runtime_error("cannot list [dirs] moss " + settings.dir.string() + ": " + error.message());
-    for (const auto& file : files)
-        if (!std::filesystem::is_regular_file(file, error))
-            throw std::runtime_error("[moss-full-precision] names " + file.string() + ", which is not there");
     std::sort(files.begin(), files.end());
     files.erase(std::unique(files.begin(), files.end()), files.end());
-    // Known digests are taken at once; a file not hashed before is hashed in
-    // the background (the first merge would otherwise wait on it). The thread
-    // holds its own logger: spdlog's registry may be shut down before it ends.
-    std::vector<std::filesystem::path> unknown;
-    auto log = spdlog::default_logger();
-    for (const auto& file : files)
-        if (!adopt_full_precision_identity(file)) unknown.push_back(file);
-    if (unknown.empty()) return;
-    std::thread([unknown, log] {
-        for (const auto& file : unknown) {
-            try {
-                hash_full_precision_identity(file, *log);
-            } catch (const std::exception& e) {
-                log->error("[moss-bake] full-precision source {} cannot be hashed: {}", file.string(), e.what());
-            }
-        }
-    }).detach();
+    return files;
+}
+
+void check_moss_full_precision() {
+    std::error_code error;
+    for (const auto& file : moss_full_precision_files())
+        if (!std::filesystem::is_regular_file(file, error))
+            throw std::runtime_error("[moss-full-precision] names " + file.string() + ", which is not there");
 }
 
 std::string moss_full_precision_identity(const MossFullPrecision& full) {
@@ -255,12 +182,13 @@ std::string moss_full_precision_identity(const MossFullPrecision& full) {
 bool moss_edit_available() {
     const auto& settings = moss_settings();
     if (settings.dir.empty() || settings.edit_adapter.empty()) return false;
-    // (an unreadable or missing adapter is an absent one, never a throw: plan keys ask too; but never
-    // silently: a configured adapter that is not there, or not readable, is logged once per cause)
-    std::error_code error;
+    // The adapter is the registry's file like every part: usable when it is ready there. (An absent one
+    // is never a throw: plan keys ask too. But never silently: a configured adapter that is not on the
+    // disk at all is logged once per cause; one still being hashed is not an error.)
     const auto path = settings.dir / settings.edit_adapter;
-    const bool found = std::filesystem::exists(path, error);
-    if (!found) {
+    const bool found = ready_file(path).has_value();
+    std::error_code error;
+    if (!found && !std::filesystem::exists(path, error)) {
         static std::mutex mutex;
         static std::set<std::string> logged;
         const auto message = path.string() + ": " + (error ? error.message() : std::string("not found"));
@@ -571,7 +499,7 @@ std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& 
     // is enforced below, never refused (owner, 2026-11-24).
     if (distilled && !req.init_image.empty())
         throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant does not support img2img, enhance or inpaint");
-    if (distilled && req.hires_upscale > 1.001f)
+    if (distilled && req.wants_hires())
         throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant has no hires pass");
     const auto subprompts = parse_composable(req.positive_prompt);
     result->composable = subprompts.size() > 1;
@@ -616,7 +544,7 @@ std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& 
         ? kMossDistillSteps
         : std::max(1, static_cast<int>(moss_schedule_for(req, false, fixed_steps, distilled).size()) - 1);
     schedule(base_steps, result->base);
-    if (req.hires_upscale > 1.001f)
+    if (req.wants_hires())
         schedule(std::max(1, static_cast<int>(moss_schedule_for(req, true, fixed_steps, distilled).size()) - 1),
                  result->hires);
     if (result->composable) {

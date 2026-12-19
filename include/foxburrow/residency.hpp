@@ -81,11 +81,14 @@ struct ComponentTenancy {
     int                  copy_lane = -1;
     std::size_t           bytes = 0;
     double                evict_priority = 1.0;
-    // Adopt already pinned, for components pinned by POLICY rather than by a
-    // running stage -- the tagger, whose retained MemPool must survive between
-    // tags. Distinct from a stage pin: nothing releases this one, so it holds
-    // until the tenancy is forgotten. The other timestamps and counters are the
-    // residency's own and are NOT caller-supplied.
+    // Adopt already pinned, for components pinned by POLICY (configuration's
+    // `pinned =`) rather than by a running stage. At most one policy pin per
+    // row (CardResidency::pin_policy_once); released only by unpin(t, 0, true)
+    // (a torch, the tagger's unseat). Honoured on a FRESH row only: a
+    // registration that replaces a live row keeps that row's own flag and pins,
+    // and a pin still owed is landed by the caller after registering (the
+    // loader re-checks Gpu::policy_pinned). The other timestamps and counters
+    // are the residency's own and are NOT caller-supplied.
     bool                  pinned_by_policy = false;
     // Called when this tenancy is displaced, so the owner drops its module and
     // releases the tensors. MUST run BEFORE the slot's bytes are reused --

@@ -140,10 +140,10 @@ def _run_boot(directory: Path, name: str, newest: bool) -> Optional[str]:
 
 def _refused(directory: Path, later: list[tuple[tuple[str, int], str]],
              newest: Optional[str]) -> set[tuple[str, int]]:
-    """The segments among `later` the engine refused and could not remove (log_sink.cpp: its header could not be
-    written, and the unlink failed too; the next rotation takes the next number). Such a file holds at most part of
-    a header and no line of the log, and nothing names it as a successor: it is passed over, never read and never
-    a gap. The newest segment is never one (its header may still be being written)."""
+    """The segments among `later` the engine abandoned and could not remove (log_sink.cpp: its header could not be
+    written, or the move of the descriptors onto it failed, and the unlink failed too; the next rotation takes the
+    next number). Such a file holds at most its header and no line of the log, and no footer names it: it is passed
+    over, never read and never a gap. The newest segment is never one (its header may still be being written)."""
     out = set()
     for k, name in later:
         if name == newest:
@@ -156,9 +156,11 @@ def _refused(directory: Path, later: list[tuple[tuple[str, int], str]],
             continue   # (removed: the gap rules judge it)
         except OSError as e:
             raise WindowLost(f"{name} could not be read: {e}")
-        # (only a partial header and nothing after it: a first line that fills HEADER_MAX, or bytes after an
-        # unterminated line, is not what a refusal leaves; _run_boot and the reads judge those)
-        if not header.endswith(b"\n") and len(header) < HEADER_MAX and size == len(header):
+        # A file that holds at most its header and nothing after it holds no line of the log: a partial header is a
+        # refusal (the header write failed), a whole one an orphan (the descriptor move failed and the unlink too;
+        # a real segment that is not the newest always ends with its footer, written when the engine moved on).
+        # A first line that fills HEADER_MAX, or bytes after the first line, is data, judged by the reads.
+        if size == len(header) and (header.endswith(b"\n") or len(header) < HEADER_MAX):
             out.add(k)
     return out
 
@@ -253,8 +255,10 @@ def _closed(directory: Path, name: str, listed: list[tuple[tuple[str, int], str]
         return True
     # (the successor named is any later segment of the run, not only seq + 1: a refused segment the engine could
     # not remove, or an orphan left by a failed descriptor move, keeps its number and the next one is named)
-    successor = re.compile(rb"\[log\] segment continues in foxburrowd-" + re.escape(k[0].encode()) +
-                           rb"-([0-9]{4,})\.log")
+    # (a whole engine line in log_sink's pattern, "[time] [info] [log] segment continues in ...", never a copy of
+    # one quoted inside another line)
+    successor = re.compile(rb"(?m)^\[[^\]\n]*\] \[info\] \[log\] segment continues in foxburrowd-" +
+                           re.escape(k[0].encode()) + rb"-([0-9]{4,})\.log\r?$")
     try:
         with open(directory / name, "rb") as f:
             f.seek(max(0, os.fstat(f.fileno()).st_size - CLOSED_TAIL))

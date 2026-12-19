@@ -84,14 +84,14 @@ std::vector<double> flow_sgm_uniform_sigmas(int steps, double shift) {
     return sig;
 }
 
-// Normalize a user-supplied sampler name: lowercase, strip {-, _, ' '}, and FOLD
+// Normalize a user-supplied sampler name: lowercase, strip {-, _, ' ', tab}, and FOLD
 // '+' → 'p'. Folds a few synonyms.
 //
 // '+' is folded to 'p', NOT stripped. In the A1111 display spelling the "++" of
 // "DPM++ 2M" IS the "pp" of the canonical "dpmpp_2m" — so "dpm++2m" must normalize
 // to "dpmpp2m" (stripping would give the wrong key "dpm2m", matching nothing).
 // No canonical name contains '+', so the fold collides with nothing. The one
-// folding both parsers use (whitespace is dropped as space is) (parse_sampler, parse_scheduler), at the intake.
+// folding both parsers use (parse_sampler, parse_scheduler), at the intake.
 static std::string normalize_sampler_key(const std::string& s) {
     std::string out;
     out.reserve(s.size());
@@ -381,11 +381,13 @@ const std::map<ModelFamily, std::vector<SamplerOption>>& sampler_menu() {
         // is an ordinary flow latent on the video schedule (sigma*noise +
         // (1-sigma)*scale*x0, minimax_h3_dit.cpp), so re-noising it with unit noise
         // at the next video sigma is what LCM's CONST noise scaling does.
-        m[ModelFamily::MinimaxH3]     = { {Sampler::Euler, std::nullopt, "Euler",                false},
-                        {Sampler::Euler,        SigmaScheduler::Beta, "Euler (Beta)",         false},
-                        {Sampler::ResMultistep, std::nullopt,         "RES Multistep",        false},
-                        {Sampler::ResMultistep, SigmaScheduler::Beta, "RES Multistep (Beta)", false},
-                        {Sampler::Lcm, std::nullopt, "LCM",                  false} };
+        m[ModelFamily::MinimaxH3] = {
+            {Sampler::Euler,        std::nullopt,         "Euler",                false},
+            {Sampler::Euler,        SigmaScheduler::Beta, "Euler (Beta)",         false},
+            {Sampler::ResMultistep, std::nullopt,         "RES Multistep",        false},
+            {Sampler::ResMultistep, SigmaScheduler::Beta, "RES Multistep (Beta)", false},
+            {Sampler::Lcm,          std::nullopt,         "LCM",                  false},
+        };
         return m;
     }();
     return kMenu;

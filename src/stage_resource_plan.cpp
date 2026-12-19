@@ -429,13 +429,14 @@ template <class T>
     requires(std::is_integral_v<T> || std::is_enum_v<T>)
 void key_param(plan::PlanKey& key, std::string_view name, T v) { key.count(name, static_cast<std::int64_t>(v)); }
 void key_param(plan::PlanKey& key, std::string_view name, const EncodedImageBytes& v) { key.flag(name, !v.empty()); }
-// A sampler or schedule as one text: its canonical word, else the word no vocabulary names, else the default an
-// unnamed request has always been keyed by. (Unnamed and the named default are one key, as they were when the
-// request carried the default's text; each family's own reading of an unnamed one is keyed by its own plan.)
+// A sampler or schedule as one text: its canonical word, else the word no vocabulary names, else `unnamed`'s.
+// (Unnamed and the named default are one key, as they were when the request carried the default's text. The
+// defaults are the k-diffusion families': SDXL's Euler a with Karras; Anima and MOSS also run Euler a unnamed,
+// and their schedule's default is keyed by `unnamed` alike. H3 and LTX key their own reading in their plans.)
 template <class T>
 void key_word(plan::PlanKey& key, std::string_view name, const std::optional<T>& value, const std::string& word,
-              std::string_view unnamed) {
-    key.choice(name, value ? std::string(to_string(*value)) : !word.empty() ? word : std::string(unnamed));
+              T unnamed) {
+    key.choice(name, std::string(value ? to_string(*value) : !word.empty() ? word.c_str() : to_string(unnamed)));
 }
 void key_param(plan::PlanKey& key, std::string_view name, const std::vector<EncodedImageBytes>& v) {
     key.count(name, static_cast<std::int64_t>(v.size()));
@@ -466,8 +467,8 @@ void key_generate_request(plan::PlanKey& key, const GenerateParams& r, bool size
 #define FB_PARAM_KEY(name, how) key_field<ParamPlan::how>(key, #name, r.name, sizes);
     FB_GENERATE_PARAMS_PLAN(FB_PARAM_KEY)
 #undef FB_PARAM_KEY
-    key_word(key, "sampler", r.sampler, r.sampler_word, "euler_a");
-    key_word(key, "scheduler", r.scheduler, r.scheduler_word, "karras");
+    key_word(key, "sampler", r.sampler, r.sampler_word, Sampler::EulerA);
+    key_word(key, "scheduler", r.scheduler, r.scheduler_word, SigmaScheduler::Karras);
 }
 #undef FB_GENERATE_PARAMS_PLAN
 

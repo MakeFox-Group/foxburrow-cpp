@@ -3363,7 +3363,8 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   LTX request's eta (ltx_eta_for, now exported), MOSS's fbcache settings, edit layout and adapter, the LTX
   inputs' storage bytes, the connector's sage flag, a full-res inpaint's request size; plan::key_file (one
   memoised header hash for a weights file named by a setting: H3 upscaler and VEDA predictor, LTX upsampler);
-  fb::exact_only's reason is marked PlanTrace::kExactByDesign and logged at info, not counted as a failure;
+  fb::exact_only's trace fails by design (PlanTrace::failed_by_design, DiscardReason::ExactByDesign) and is
+  logged at info, not counted as a failure;
   plan_repeat's InPlace skip only with a pooled trace (meta_pool_active); PoolSimulation::allocate strongly
   exception-safe, the evaluator's release checks the free list's bound, the Meta allocator's rollback lowers
   the peak back (cancel); pick_rrdbnet_tile_size on rrdb_tile_grid (the fourth copy); one

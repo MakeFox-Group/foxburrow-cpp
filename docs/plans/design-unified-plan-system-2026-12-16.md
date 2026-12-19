@@ -649,6 +649,11 @@ discard). Too short a window for a rate, and build 77 (audit 25's fixes) restart
 items 3, 4, 5, 8, 9, 11, 12 close after hours of 0 discards with the trace rate settled, which needs a
 glucose that stays up; that window starts when Tier 3 stage 2's last build is up.
 
+**P3 READING 12-19 05:55 (glucose up since 04:51:32, the window an hour old):** 0 `[plan]` discard lines;
+`/api/v1/plan` at 11:49Z: settle_checks 421, differences 0, refusals 0, errors 0, failures 0; traces 2,310;
+every forecast op 0 misses (sdxl_vae_decode_final 111 checks, sdxl_denoise_base 66, h3_dit_sample 28, the LTX
+ops 3 each). No item closed: the 5.5 build restarts glucose next, and the window with it.
+
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

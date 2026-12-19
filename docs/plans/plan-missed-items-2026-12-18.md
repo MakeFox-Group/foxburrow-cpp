@@ -12680,7 +12680,11 @@ through the one rule and the one key below.
     folded a line break to one line, Search found it by its words, 400 characters was refused "Short description
     too long (max 100 characters).", null cleared it; the served lora-examples.js equals the repository's. The
     card's rendering in a browser is not testable here (no browser): FOR THE OWNER at a glance. 82027285 (welcome
-    and terms texts): /start through Arden running.
+    and terms texts) TESTED 2026-12-19 05:15 through Arden: /start's welcome lists the terms as the terms message
+    has them (Age Verification, Content Policy with its link, Legal Compliance, responsibility), names
+    @TooManyFoxes, drops the copyright and realistic-human lines; links resolve on the test site
+    ("Supported LORAs List" -> /cs/lora-viewer.html 200, "Content Policy" -> /cs/help/en/safety-faq.html 200);
+    no literal {placeholder}. PASSED (English; the other four languages share the tokens).
   - [x] T8 PASSED (2026-12-19 04:59, Arden, test bot at 5f4103b4): four plain jobs then `<emb:zzt8probe>`; the
     probe embedding (a copy of lazypos with one metadata key changed: a hash no other namespace has, test
     catalogue row id 999664) was moved out of glucose's ns/test at 04:59:53.6 (my left-over T6 watcher moved it

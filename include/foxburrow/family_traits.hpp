@@ -2,10 +2,10 @@
 
 // FamilyTraits — per-family facts in ONE place, registered rather than switched.
 //
-// Today these facts are scattered across files that do not know about each
-// other: family_defining_stage() lives in an anonymous namespace in
-// dispatcher.cpp, the component list of a family is implicit in whichever pipeline loads it. Adding a family means finding all of them, and missing one
-// does not fail to build -- it wedges that family's jobs in `queued`, silently.
+// Scattered, these facts lived in files that did not know about each other
+// (the component list of a family was implicit in whichever pipeline loads it).
+// Adding a family meant finding all of them, and missing one did not fail to
+// build -- it wedged that family's jobs in `queued`, silently.
 //
 // Registration replaces the switches. A family that forgets to register is
 // caught at startup by validate(), not by a user waiting on a job that will
@@ -23,6 +23,7 @@
 #include "foxburrow/model.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model_type.hpp"
+#include "foxburrow/stage_op.hpp"
 
 #include <cstddef>
 #include <string>
@@ -37,8 +38,8 @@ struct FamilyTraits {
     // The stage that means "this card is running a job of this family", as
     // opposed to assisting someone else's. Lane counting keys on it: a card
     // that can only run ltx_vae_decode is not an LTX card, and counting it as
-    // one over-advertises video capacity.
-    const char* defining_stage = nullptr;
+    // one over-advertises video capacity. Its op is defining_op().
+    StageStep defining_step = StageStep::DitSample;
 
     // The capabilities the bot routes by, which map onto this family: its own
     // and its hires pass's, because they share a defining stage.
@@ -79,6 +80,8 @@ struct FamilyTraits {
     // residency spells it), else reserve_fallback when none is resident.
     const char* reserve_subkind = nullptr;
     std::size_t reserve_fallback = 0;
+
+    StageOp defining_op() const { return StageOp{family, defining_step}; }
 };
 
 class FamilyRegistry {
@@ -93,13 +96,12 @@ public:
     [[nodiscard]] const FamilyTraits* find(ModelFamily) const noexcept;
 
     // Reverse lookups the dispatcher needs.
-    [[nodiscard]] const FamilyTraits* find_by_defining_stage(std::string_view) const noexcept;
     [[nodiscard]] const FamilyTraits* find_by_capability(Capability) const noexcept;
 
     [[nodiscard]] std::vector<ModelFamily> families() const;
 
     // Called once at startup. Throws naming the offending family if one is
-    // registered without a defining stage or components.
+    // registered without components.
     void validate() const;
 
 private:

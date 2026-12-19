@@ -370,10 +370,10 @@ void Dispatcher::warm_pinned_models() {
     }
 }
 
-std::set<int> Dispatcher::devices_allowing_op(const std::string& op_tag) const {
+std::set<int> Dispatcher::devices_allowing_op(const StageOp& op) const {
     std::set<int> out;
     for (const auto& w : workers_)
-        if (w->device.is_cuda() && gpu_allows_op(w->gpu, op_tag)) out.insert(w->device.index());
+        if (w->device.is_cuda() && gpu_allows_op(w->gpu, op)) out.insert(w->device.index());
     return out;
 }
 
@@ -1994,8 +1994,8 @@ void Dispatcher::reload_gpu_policy(const foxburrow::Config& config) {
             if (!checked_cards.insert(device).second) continue;
             const auto& replacement = by_uuid.at(worker->gpu.uuid);
             const auto& card = Gpus::instance().card(device);
-            int required = gpu_allows_op(replacement, "h3_encode_video")
-                || gpu_allows_op(replacement, "ltx_encode_video")
+            int required = gpu_allows_op(replacement, StageOp{ModelFamily::MinimaxH3, StageStep::EncodeVideo})
+                || gpu_allows_op(replacement, StageOp{ModelFamily::LTX, StageStep::EncodeVideo})
                 ? static_cast<int>(card.lane_indices().size()) : 0;
             const auto caps = eff_max_parallel(replacement, config.defaults);
             if (const auto cap = caps.find(ParallelKey::group_of(ParallelGroup::Video));
@@ -2022,7 +2022,7 @@ void Dispatcher::reload_gpu_policy(const foxburrow::Config& config) {
     // at least one permitted destination (or its one explicitly pinned lane).
     auto replacement_allows = [](const GpuConfig& gpu, const Stage& stage,
                                  const Gpu& card) {
-        if (!gpu_allows_op(gpu, stage.op_tag())) return false;
+        if (!gpu_allows_op(gpu, stage.op())) return false;
         for (const auto& key : stage.keep_set(card))
             if (!key.ref.label.empty() && !gpu_allows_model(gpu, key.ref.label)) return false;
         const auto& model = stage.model_ref();
@@ -2110,7 +2110,7 @@ std::vector<Dispatcher::TaggerStatus> Dispatcher::taggers() const {
             if (w->health.load(std::memory_order_relaxed) != Worker::Health::Quarantined
                 && !w->warming_up.load(std::memory_order_relaxed)) {
                 std::shared_lock lock(w->gpu_mu);
-                permitted = gpu_allows_op(w->gpu, "tag") && gpu_allows_model(w->gpu, status.model);
+                permitted = gpu_allows_op(w->gpu, StageOp{.step = StageStep::Tag}) && gpu_allows_model(w->gpu, status.model);
             }
         }
         status.ready = permitted && card.tagger_ready() && !card.defragging();
@@ -2194,9 +2194,9 @@ namespace {
 // WS welcome correctly said ltx=1.
 // The capability -> defining-stage map now lives in FamilyRegistry, beside the
 // rest of that family's facts, so adding a family cannot silently miss it here.
-const char* family_defining_stage(Capability cap) {
+std::optional<StageOp> family_defining_op(Capability cap) {
     const auto* t = FamilyRegistry::instance().find_by_capability(cap);
-    return t ? t->defining_stage : nullptr;
+    return t ? std::optional<StageOp>(t->defining_op()) : std::nullopt;
 }
 }  // namespace
 
@@ -2219,16 +2219,16 @@ bool Dispatcher::capability_runnable(Capability cap, std::optional<int> pin) con
             if (index < 0 || static_cast<std::size_t>(index) >= workers_.size()) continue;
             const auto& w = workers_[static_cast<std::size_t>(index)];
             std::shared_lock lk(w->gpu_mu);
-            if (gpu_allows_op(w->gpu, "tag")) return true;
+            if (gpu_allows_op(w->gpu, StageOp{.step = StageStep::Tag})) return true;
         }
         return false;
     }
-    const char* defining = family_defining_stage(cap);
+    const auto defining = family_defining_op(cap);
     for (const auto& w : workers_) {
         // (workers are one per scheduler lane: main.cpp expands a card's parallel_stages into as many)
         if (!w || (pin && *pin != w->index)) continue;
         std::shared_lock lk(w->gpu_mu);
-        if (w->gpu.capabilities_derived.count(cap) && (!defining || gpu_allows_op(w->gpu, defining)))
+        if (w->gpu.capabilities_derived.count(cap) && (!defining || gpu_allows_op(w->gpu, *defining)))
             return true;
     }
     return false;
@@ -2300,7 +2300,7 @@ std::size_t Dispatcher::max_concurrent_for_capability(
 std::size_t Dispatcher::lane_overprovision_budget(Capability cap,
                                                   bool resident) const {
     // main_lane is the ONE honest single-GPU-pool lane the bot's dispatch ceiling gates on (every
-    // (family_defining_stage is defined just above this function.)
+    // (family_defining_op is defined just above this function.)
     // per-capability lane is backed by the SAME physical cards, so summing per-card budgets across them
     // over-provisions Nx). Its overprovision is therefore a FLAT per-burrow buffer from the INI
     // ([scheduler] overprovision_slots, default 2) — NOT the per-card sum below. Resident jobs may burst
@@ -2330,8 +2330,7 @@ std::size_t Dispatcher::lane_overprovision_budget(Capability cap,
         const bool capable = (cap == kLaneMain)
             ? has_main_lane_capability(caps)
             : (caps.count(cap) > 0
-               && (!family_defining_stage(cap)
-                   || gpu_allows_op(w->gpu, family_defining_stage(cap))));
+               && (!family_defining_op(cap) || gpu_allows_op(w->gpu, *family_defining_op(cap))));
         if (!capable) continue;
         const int v = resident
             ? eff_overprovision_resident(w->gpu, config_.defaults)
@@ -2410,7 +2409,7 @@ std::size_t Dispatcher::total_for_kind(TrafficKind kind) const {
 
 bool Dispatcher::held_by_training(Capability cap, const std::string& model,
                                   std::optional<int> pin) const {
-    const char* defining = family_defining_stage(cap);
+    const auto defining = family_defining_op(cap);
     bool training = false;
     for (const auto& w : workers_) {
         // (The cards total_for_capability counts, and those it leaves out for
@@ -2424,7 +2423,7 @@ bool Dispatcher::held_by_training(Capability cap, const std::string& model,
         {
             std::shared_lock lk(w->gpu_mu);
             if (!w->gpu.capabilities_derived.count(cap)) continue;
-            if (defining && !gpu_allows_op(w->gpu, defining)) continue;
+            if (defining && !gpu_allows_op(w->gpu, *defining)) continue;
             if (!model.empty() && !gpu_allows_model(w->gpu, model)) continue;
         }
         if (card.training_owner().empty()) return false;   // a card that could run it is free
@@ -2448,7 +2447,7 @@ std::size_t Dispatcher::total_for_capability(Capability cap,
                                              bool subtract_running) const {
     if (cap == kCapTag || cap == kCapTags)
         return subtract_running ? max_concurrent(TrafficKind::Tag) : total_for_kind(TrafficKind::Tag);
-    const char* defining = family_defining_stage(cap);
+    const auto defining = family_defining_op(cap);
     // COUNT PER CARD, then apply that card's per-type cap.
     //
     // This counted capable LANES and returned the raw total, so a card with
@@ -2471,7 +2470,7 @@ std::size_t Dispatcher::total_for_capability(Capability cap,
         if (!w->gpu.capabilities_derived.count(cap)) continue;
         // Capability alone is not a slot — the card must be able to run the
         // family's defining stage, or it is only an assistant to someone else's job.
-        if (defining && !gpu_allows_op(w->gpu, defining)) continue;
+        if (defining && !gpu_allows_op(w->gpu, *defining)) continue;
         ++per_card[w->device.index()];
     }
 
@@ -2640,9 +2639,9 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         for (auto member : kVideoFamilies) {
             const auto capability = Capability::of(member);
             auto& served = out[device].video_caps;
-            const char* defining = family_defining_stage(capability);
+            const auto defining = family_defining_op(capability);
             if (worker->gpu.capabilities_derived.count(capability)
-                && (!defining || gpu_allows_op(worker->gpu, defining))
+                && (!defining || gpu_allows_op(worker->gpu, *defining))
                 && std::find(served.begin(), served.end(), capability) == served.end())
                 served.push_back(capability);
         }
@@ -2672,8 +2671,8 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
             // which is the very thing that is not true of it. The taggers are
             // advertised on their own (tag_slots, slots["tag"], taggers).
             if (capability == kCapTag || capability == kCapTags) continue;
-            const char* defining = family_defining_stage(capability);
-            if (!defining || gpu_allows_op(worker->gpu, defining))
+            const auto defining = family_defining_op(capability);
+            if (!defining || gpu_allows_op(worker->gpu, *defining))
                 capabilities[device].insert(capability);
         }
     }
@@ -2977,13 +2976,12 @@ Dispatcher::residency_of(const std::string& model_id) const
 }
 
 
-// Static SDXL activation-budget pixel ceiling for ONE worker, gated on the
-// given op tag. Shared by pixel_limits() (max across cards) and
+// Static SDXL activation-budget pixel ceiling for ONE worker, gated on its
+// unet_sample op. Shared by pixel_limits() (max across cards) and
 // worker_generate_pixels() (one card) so there is exactly one coefficient home
 // + one budget formula. Returns 0 if the card can't host SDXL or denies the
 // op. Caller holds the worker's gpu_mu shared lock.
-std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
-                                                    const char* op_tag, bool hires) {
+std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w, bool hires) {
     // EXPECTATIONS implicit §17: pixel limit must derive from the activation
     // memory model, not hardcoded constants.
     //
@@ -2998,7 +2996,7 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
     constexpr double bytes_per_pixel = vram_coeff::kSdxlUnetGateBpp;   // 1280
 
     if (!w.device.is_cuda() || !card_for_device(w.device).has_residency()) return 0;
-    if (!gpu_allows_op(w.gpu, op_tag)) return 0;
+    if (!gpu_allows_gate(w.gpu, GateOp::UnetSample)) return 0;
 
     // STATIC capability ceiling derived from TOTAL VRAM (not live free VRAM):
     // a generate is allowed to CAUSE eviction, so the budget assumes maximal
@@ -3037,12 +3035,12 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
 // geometries reality hasn't visited; the measured term never lowers it, only
 // lifts it where completed runs prove the coefficient shy.
 std::size_t Dispatcher::worker_family_pixel_ceiling_locked(
-    const Worker& w, const FamilyTraits& t, const char* op_tag, bool hires) {
+    const Worker& w, const FamilyTraits& t, bool hires) {
     if (t.gate_bpp <= 0.0) return 0;   // family advertises no pixel ceiling
     if (!w.device.is_cuda()) return 0;   // card_for_device throws on a non-CUDA worker
     auto& card = card_for_device(w.device);
     if (!card.has_residency()) return 0;
-    if (!gpu_allows_op(w.gpu, op_tag)) return 0;
+    if (!gpu_allows_op(w.gpu, t.defining_op())) return 0;
 
     // Same sanity ceiling as SDXL's: past ~8 MP the binding constraint is
     // decode tiling, not the defining stage's activations.
@@ -3076,7 +3074,7 @@ std::size_t Dispatcher::worker_family_pixel_ceiling_locked(
     // measured term can lift a row above it, and a bot that routes by the row
     // would then send what the pair had kept away).
     if (t.family == ModelFamily::SDXL)
-        if (const auto plain = worker_pixel_ceiling_locked(w, "unet_sample", hires)) ceiling = std::min(ceiling, plain);
+        if (const auto plain = worker_pixel_ceiling_locked(w, hires)) ceiling = std::min(ceiling, plain);
     return ceiling;
 }
 
@@ -3097,7 +3095,7 @@ Dispatcher::worker_family_pixels(int worker_index) const {
         for (const auto& cap : t.capabilities) {
             if (w->gpu.capabilities_derived.count(cap) == 0) continue;
             const std::size_t px =
-                worker_family_pixel_ceiling_locked(*w, t, t.defining_stage, cap.use == CapabilityUse::Hires);
+                worker_family_pixel_ceiling_locked(*w, t, cap.use == CapabilityUse::Hires);
             if (px > 0) out.emplace_back(cap, px);
         }
     }
@@ -3118,24 +3116,24 @@ Dispatcher::PixelLimits Dispatcher::pixel_limits() const
 {
     // Returns the maximum across all workers that allow the op tag — i.e.
     // "any single card can fit a job up to N pixels".
-    auto max_pixels_for_kind = [&](const char* op_tag, bool hires) -> std::size_t {
+    auto max_pixels_for_kind = [&](bool hires) -> std::size_t {
         std::size_t best = 0;
         for (const auto& w : workers_) {
             if (w->warming_up.load()) continue;
             std::shared_lock lk(w->gpu_mu);
-            best = std::max(best, worker_pixel_ceiling_locked(*w, op_tag, hires));
+            best = std::max(best, worker_pixel_ceiling_locked(*w, hires));
         }
         return best;
     };
 
     PixelLimits out;
-    out.generate_pixels       = max_pixels_for_kind("unet_sample", false);
+    out.generate_pixels       = max_pixels_for_kind(false);
     // The hires pass is the same UNet at the higher resolution, and by the
     // formula its limit is the first pass's. By the cards' exact plans it is
     // not: at one size the hires denoise plans well over twice the workspace
     // (maltose 2026-11-17: 2048x2048 hires is the most a 12 GB card places,
     // where a first pass of 8 megapixels still fits).
-    out.generate_hires_pixels = max_pixels_for_kind("unet_sample", true);
+    out.generate_hires_pixels = max_pixels_for_kind(true);
     return out;
 }
 
@@ -3146,7 +3144,7 @@ std::size_t Dispatcher::worker_generate_pixels(int worker_index) const
     const auto& w = workers_[worker_index];
     if (w->warming_up.load()) return 0;
     std::shared_lock lk(w->gpu_mu);
-    return worker_pixel_ceiling_locked(*w, "unet_sample");
+    return worker_pixel_ceiling_locked(*w, false);
 }
 
 Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
@@ -3163,10 +3161,10 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
                != Worker::Health::Quarantined;
     };
     const bool tags_available = tagging_available();
-    for (const auto& op : known_op_tags()) {
+    for (const auto& [op, word] : kGateOpWords) {
         // (the tag op is the burrow's when one of its taggers is loaded)
-        if (op == "tag") {
-            if (tags_available) ad.ops_available.insert(op);
+        if (op == GateOp::Tag) {
+            if (tags_available) ad.ops_available.emplace(word);
             continue;
         }
         for (const auto& w : workers_) {
@@ -3174,8 +3172,8 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
             // gpu_mu: the registry-settle writer rewrites w->gpu's derived
             // capability lists; reading them unlocked here was a data race.
             std::shared_lock<std::shared_mutex> glk(w->gpu_mu);
-            if (gpu_allows_op(w->gpu, op)) {
-                ad.ops_available.insert(op);
+            if (gpu_offers_gate(w->gpu, op)) {
+                ad.ops_available.emplace(word);
                 break;
             }
         }
@@ -3258,8 +3256,8 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
 
     // Job-kind derivation: every op a job needs must be in
     // ops_available, AND a matching model family must be present.
-    const auto have_op = [&](const char* o) {
-        return ad.ops_available.count(o) > 0;
+    const auto have_op = [&](GateOp op) {
+        return ad.ops_available.count(std::string(to_wire(op))) > 0;
     };
     // Whether the burrow lists any model under a group. (It also puts the group
     // in the advertisement, empty when it has none: the groups asked here are
@@ -3286,30 +3284,30 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         || any_of(ModelGroup::components_of(ModelFamily::Anima))
         || any_of(ModelGroup::checkpoints_of(ModelFamily::Moss));
     const bool generate =
-        have_op("clip_l_encode")
-        && have_op("unet_sample")
-        && have_op("vae_decode")
+        have_op(GateOp::ClipLEncode)
+        && have_op(GateOp::UnetSample)
+        && have_op(GateOp::VaeDecode)
         && any_image_model;
     set_kind(AdvertisedJobKind::Generate, generate);
     set_kind(AdvertisedJobKind::GenerateHires,
         generate
-        && have_op("vae_encode")
-        && have_op("esrgan")
-        && have_op("bicubic")
+        && have_op(GateOp::VaeEncode)
+        && have_op(GateOp::Esrgan)
+        && have_op(GateOp::Bicubic)
         && any_of(kGroupUpscalers));
-    set_kind(AdvertisedJobKind::Tag, have_op("tag") && any_of(kGroupTaggers));
-    set_kind(AdvertisedJobKind::Upscale, have_op("esrgan") && any_of(kGroupUpscalers));
-    set_kind(AdvertisedJobKind::BgRemove, have_op("bgremove") && any_of(kGroupBgRemovers));
-    set_kind(AdvertisedJobKind::Embed, have_op("embed") && any_of(kGroupEmbedders));
+    set_kind(AdvertisedJobKind::Tag, have_op(GateOp::Tag) && any_of(kGroupTaggers));
+    set_kind(AdvertisedJobKind::Upscale, have_op(GateOp::Esrgan) && any_of(kGroupUpscalers));
+    set_kind(AdvertisedJobKind::BgRemove, have_op(GateOp::BgRemove) && any_of(kGroupBgRemovers));
+    set_kind(AdvertisedJobKind::Embed, have_op(GateOp::Embed) && any_of(kGroupEmbedders));
     // A picture made from reference pictures (a MOSS edit): the generate ops
     // plus the VAE encode of each reference, a MOSS DiT, and the edit adapter.
     set_kind(AdvertisedJobKind::Edit,
         generate
-        && have_op("vae_encode")
+        && have_op(GateOp::VaeEncode)
         && any_of(ModelGroup::checkpoints_of(ModelFamily::Moss))
         && moss_edit_available());
     // Text vectors: the same op, its own models, its own kind.
-    set_kind(AdvertisedJobKind::TextEmbed, have_op("embed") && any_of(kGroupTextEmbedders));
+    set_kind(AdvertisedJobKind::TextEmbed, have_op(GateOp::Embed) && any_of(kGroupTextEmbedders));
     // Video is its OWN job kind, not a flavour of generate: it needs the NVENC
     // leaf on top of the diffusion ops, and it produces an MP4. Deriving it
     // from generate would advertise video on cards that can denoise but cannot
@@ -3317,11 +3315,11 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
     // ANY video family satisfies it: a burrow with only one of them must still
     // advertise the kind, or the bot will not dispatch to it.
     set_kind(AdvertisedJobKind::Video,
-        have_op("clip_l_encode")
-        && have_op("unet_sample")
-        && have_op("vae_encode")
-        && have_op("vae_decode")
-        && have_op("video_encode")
+        have_op(GateOp::ClipLEncode)
+        && have_op(GateOp::UnetSample)
+        && have_op(GateOp::VaeEncode)
+        && have_op(GateOp::VaeDecode)
+        && have_op(GateOp::VideoEncode)
         && (any_of(ModelGroup::checkpoints_of(ModelFamily::LTX))
             || any_of(ModelGroup::checkpoints_of(ModelFamily::MinimaxH3))));
     return ad;

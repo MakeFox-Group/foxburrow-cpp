@@ -1428,6 +1428,10 @@ bool gpu_allows_gate(const GpuConfig& g, GateOp gate);
 // Whether this card may run a stage of the op: its deny_stages, the fences of a
 // denied family, training or standalone-job capability, then its gate.
 bool gpu_allows_op(const GpuConfig& g, const StageOp& op);
+// Whether the card offers the op: its gate passes, and for a standalone job's op
+// (tag, bgremove, embed, esrgan) its capability is not denied (the burrow's
+// ops_available).
+bool gpu_offers_gate(const GpuConfig& g, GateOp gate);
 
 // Check whether this card is permitted to use the named model.
 // `model_id` can be a top-level label (e.g. "yiffymix_v61XL",

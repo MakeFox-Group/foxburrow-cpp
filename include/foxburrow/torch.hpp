@@ -9,6 +9,7 @@
 #include <string>
 
 #include "foxburrow/job.hpp"
+#include "foxburrow/stage_op.hpp"
 
 namespace foxburrow {
 
@@ -33,8 +34,7 @@ bool drain_lane_streams(int dev, std::chrono::milliseconds deadline,
 // How many ONLINE physical cards can run this op — the scarcity measurement
 // that replaces any hardcoded "never kill <family>" list. Computed from the
 // installed gpu_op_allowed predicate x power state; no guessed constant.
-// Empty op_tag answers SIZE_MAX ("runs anywhere").
-std::size_t capable_online_cards(const std::string& op_tag);
+std::size_t capable_online_cards(const StageOp& op);
 
 // Torch `dev`: kill every non-scarcer peer job homed there, strip residency
 // (policy pins included), flush pools/stock to the driver. Returns residency
@@ -48,6 +48,6 @@ std::size_t capable_online_cards(const std::string& op_tag);
 // TORCHED when it was not (B3). A denial is indistinguishable from a real
 // torch that freed 0 bytes by return value alone, hence the out-param.
 std::size_t torch_card(int dev, const JobId& own_job,
-                       const std::string& own_op, bool* denied = nullptr);
+                       const StageOp& own_op, bool* denied = nullptr);
 
 }  // namespace foxburrow

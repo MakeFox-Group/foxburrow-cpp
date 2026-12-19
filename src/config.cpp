@@ -84,6 +84,10 @@ bool gpu_allows_gate(const GpuConfig& g, GateOp gate) {
     return g.allow_ops.empty() || g.allow_ops.count(gate) > 0;
 }
 
+bool gpu_offers_gate(const GpuConfig& g, GateOp gate) {
+    return gpu_allows_gate(g, gate) && !aux_capability_denied(g, gate);
+}
+
 bool gpu_allows_op(const GpuConfig& g, const StageOp& op) {
     // Stage-level deny first: the operator's stage list.
     if (g.deny_stages.count(op) > 0) return false;

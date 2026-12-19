@@ -305,8 +305,8 @@ public:
     std::map<int, std::string> pinned_taggers() const;
     std::set<int> devices_with_pinned_tagger() const;
     // CUDA devices whose op policy (allow_ops / deny_ops / deny_capabilities)
-    // permits `op_tag`.
-    std::set<int> devices_allowing_op(const std::string& op_tag) const;
+    // permits a stage of `op`.
+    std::set<int> devices_allowing_op(const StageOp& op) const;
 
 
     torch::Device worker_device(int worker_index) const;
@@ -450,8 +450,7 @@ private:
     // `hires`: the ceiling of a hires pass, which the card's exact figure
     // (pixel_ceiling.hpp) tells apart from a first pass: at one size the
     // hires denoise plans well over twice the workspace.
-    static std::size_t worker_pixel_ceiling_locked(const Worker& w,
-                                                   const char* op_tag, bool hires = false);
+    static std::size_t worker_pixel_ceiling_locked(const Worker& w, bool hires = false);
 
     // The family-generic form (D14): the SAME budget formula fed by the
     // family's OWN registered gate coefficient and weights reserve
@@ -460,7 +459,7 @@ private:
     // that advertise no pixels-only ceiling (gate_bpp == 0), cards without
     // residency, or denied ops. Caller must hold w.gpu_mu (shared).
     static std::size_t worker_family_pixel_ceiling_locked(
-        const Worker& w, const struct FamilyTraits& t, const char* op_tag, bool hires = false);
+        const Worker& w, const struct FamilyTraits& t, bool hires = false);
 
 public:
     // Install a callback fired whenever something happens that

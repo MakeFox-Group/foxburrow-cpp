@@ -23,9 +23,8 @@
 
 namespace foxburrow {
 
-std::size_t capable_online_cards(const std::string& op_tag) {
-    if (!Gpus::initialised() || op_tag.empty())
-        return std::numeric_limits<std::size_t>::max();  // small ops: anywhere
+std::size_t capable_online_cards(const StageOp& op) {
+    if (!Gpus::initialised()) return std::numeric_limits<std::size_t>::max();
     std::size_t n = 0;
     std::set<int> counted;   // physical cards, not lanes
     auto& g = Gpus::instance();
@@ -33,7 +32,7 @@ std::size_t capable_online_cards(const std::string& op_tag) {
         auto& card = g.lane(static_cast<int>(i)).card();
         if (card.power_status() != Gpu::Power::Online) continue;
         if (!counted.insert(card.cuda_index()).second) continue;
-        if (gpu_op_allowed(static_cast<int>(i), op_tag)) ++n;
+        if (gpu_op_allowed(static_cast<int>(i), op)) ++n;
     }
     return n;
 }
@@ -42,7 +41,7 @@ std::size_t capable_online_cards(const std::string& op_tag) {
 // stages' ops (audit C9: the instantaneous Running stage alone made a video
 // job between stages read as infinitely-capable and killable — its scarcest
 // PENDING stage is what actually cannot re-route). SIZE_MAX only when the
-// job genuinely has no tagged non-terminal stages.
+// job has no non-terminal stages.
 static std::size_t job_scarcity_of(WorkQueue& wq, const JobId& job) {
     std::size_t scarcest = std::numeric_limits<std::size_t>::max();
     for (const auto& s : wq.stages_of(job)) {
@@ -50,7 +49,7 @@ static std::size_t job_scarcity_of(WorkQueue& wq, const JobId& job) {
         const auto st = s->state();
         if (st == StageState::Done || st == StageState::Failed
             || st == StageState::Cancelled) continue;
-        scarcest = std::min(scarcest, capable_online_cards(s->op_tag()));
+        scarcest = std::min(scarcest, capable_online_cards(s->op()));
     }
     return scarcest;
 }
@@ -138,7 +137,7 @@ bool drain_lane_streams(int dev, std::chrono::milliseconds deadline_ms,
 }
 
 std::size_t torch_card(int dev, const JobId& own_job,
-                       const std::string& own_op, bool* denied) {
+                       const StageOp& own_op, bool* denied) {
     if (denied) *denied = false;
     // STORM BRAKE (canary 2026-09-01): 20 torches in 3 minutes fratricided
     // every job on the split 5090 and ended in a dead CUDA context. The

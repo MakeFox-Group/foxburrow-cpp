@@ -2152,7 +2152,8 @@ int main(int argc, char** argv) {
         // carve_all floors. The dispatcher knows which pins name a tagger.
         req.tagger_devices = dispatcher.devices_with_pinned_tagger();
         // The hires floor applies only where hires may run.
-        req.hires_devices = dispatcher.devices_allowing_op("sdxl_denoise_hires");
+        req.hires_devices = dispatcher.devices_allowing_op(
+            foxburrow::StageOp{foxburrow::ModelFamily::SDXL, foxburrow::StageStep::DenoiseHires});
 
         // Pin cacheInfo to a CONSTANT before the first conv runs.
         //
@@ -2501,27 +2502,20 @@ int main(int argc, char** argv) {
     // They are not carried forward as fields, because a knob that silently does
     // nothing is worse than one that is gone: the operator who sets it believes
     // it took effect. The config parser names each as retired (config.cpp).
-    // Scheduler deny_ops enforcement (auto-route + pin): map atomic-job kinds to
-    // their op tag (stage op_tags pass through), then consult per-card gpu_allows_op.
-    foxburrow::install_gpu_op_allowed([&dispatcher](int idx, const std::string& op) -> bool {
-        static const std::unordered_map<std::string, std::string> kindop = {
-            {"tag", "tag"}, {"upscale", "esrgan"},
-            {"bgremove", "bgremove"}, {"generate", "unet_sample"}, {"img2img", "unet_sample"},
-            {"train", "train_step"}};
-        auto it = kindop.find(op);
-        const std::string tag = (it != kindop.end()) ? it->second : op;
+    // Scheduler deny_ops enforcement (auto-route + pin): the per-card gpu_allows_op.
+    foxburrow::install_gpu_op_allowed([&dispatcher](int idx, const foxburrow::StageOp& op) -> bool {
         // FAIL CLOSED. gpu_config throws out_of_range for an index outside the
         // worker set, and returning true there means "allow every op on a card
         // we cannot identify" — the opposite of what a deny gate is for, and
         // silent. A gate that cannot evaluate must refuse, and say so once.
-        try { return foxburrow::gpu_allows_op(dispatcher.gpu_config(idx), tag); }
+        try { return foxburrow::gpu_allows_op(dispatcher.gpu_config(idx), op); }
         catch (const std::exception& e) {
             static std::atomic<bool> warned{false};
             if (!warned.exchange(true))
                 spdlog::error("op gate: cannot resolve GPU config for lane {} ({}) — "
                               "denying '{}' and every later unresolvable op. This means "
                               "a lane index escaped the worker set; placement is not "
-                              "trustworthy until it is fixed.", idx, e.what(), tag);
+                              "trustworthy until it is fixed.", idx, e.what(), foxburrow::op_tag(op));
             return false;
         }
     });
@@ -2530,7 +2524,7 @@ int main(int argc, char** argv) {
         catch (...) { return false; }
     });
     foxburrow::install_gpu_placement_preference([&dispatcher](
-        int lane, const std::string& op, const foxburrow::ModelRef& model) {
+        int lane, const foxburrow::StageOp& op, const foxburrow::ModelRef& model) {
         return foxburrow::gpu_placement_preference(dispatcher.gpu_config(lane), op,
             std::string(foxburrow::family_to_string(model.family)), model.label);
     });
@@ -2575,8 +2569,10 @@ int main(int argc, char** argv) {
         for (auto* card : foxburrow::Gpus::instance().all()) {
             int count = 0;
             for (const int lane : card->lane_indices())
-                if (foxburrow::gpu_op_allowed(lane, "h3_encode_video") ||
-                    foxburrow::gpu_op_allowed(lane, "ltx_encode_video")) ++count;
+                if (foxburrow::gpu_op_allowed(lane, {foxburrow::ModelFamily::MinimaxH3,
+                                                     foxburrow::StageStep::EncodeVideo}) ||
+                    foxburrow::gpu_op_allowed(lane, {foxburrow::ModelFamily::LTX, foxburrow::StageStep::EncodeVideo}))
+                    ++count;
             const int video_limit =
                 card->max_parallel_for(foxburrow::ParallelKey::group_of(foxburrow::ParallelGroup::Video));
             if (video_limit >= 0) count = std::min(count, video_limit);

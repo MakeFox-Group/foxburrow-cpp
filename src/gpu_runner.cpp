@@ -1445,8 +1445,7 @@ void GpuRunner::loop() {
                     bool torch_denied = false;
                     (void)foxburrow::torch_card(lane_.card().cuda_index(),
                                                 (*sp)->job_id(),
-                                                std::string((*sp)->op_tag()),
-                                                &torch_denied);
+                                                (*sp)->op(), &torch_denied);
                     // A cooldown denial must not burn this work's futility
                     // stamp — no torch ran, so its NEXT request at the same
                     // progress must still be grantable (gate #5 re-check).

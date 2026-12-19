@@ -11813,7 +11813,7 @@ STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.
       advertisement); a Flux2 VAE under a MOSS root is MOSS's and not Flux2's `first_ready` (F9); the
       pipelines' own `bundle_.x ? bundle_.x : ModelSource(path())` fallbacks removed (a daemon pipeline
       always has its bundle).
-- [ ] 2.5 (2.5a WRITTEN 12-19, not built; 2.5b the deltas' dependants is open) `ready_inventory()`: one snapshot for the ops advertisement, the card gates, `ws_push_inventory`,
+- [ ] 2.5 (a, b, c WRITTEN 12-19, in build 80; T6 the snapshot's cost is to be measured) `ready_inventory()`: one snapshot for the ops advertisement, the card gates, `ws_push_inventory`,
       REST lists, welcome and status; delta dependants (E5).
 - [ ] 2.6 Job-path hashing removed (C1/C2): `ModelSource` from an entry; `content_digest` cache deleted.
 - [ ] 2.7 E8: `find_known`, `/loras/detail?include_unhashed=1`; `list_all` folded in.

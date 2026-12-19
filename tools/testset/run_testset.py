@@ -252,6 +252,11 @@ def run_job_id(run_id, i):
     return run_job_prefix(run_id) + str(i)
 
 
+def job_mention(job_id):
+    """Matches the job's id and not a longer one it prefixes (job 1 is not job 10)."""
+    return re.compile(re.escape(job_id) + r"(?!\d)")
+
+
 def validate_inline_result(job, job_id, result):
     if job["kind"] == "tag":
         validate_tag_result(result, job)
@@ -692,7 +697,7 @@ def main():
     # A non-empty window can still belong to an unrelated process. Each
     # successful daemon job must identify itself in its own telemetry window.
     for job_id in sorted(successful_ids):
-        if job_id not in log:
+        if not job_mention(job_id).search(log):
             assertion_failures.append(
                 f"{job_id}: absent from daemon telemetry window")
     for job, result in zip(jobs, results):
@@ -776,8 +781,9 @@ def main():
                     assertion_failures.append(f"{case}: expected {expected_slots} host slots, observed {slots}")
         if job.get("_forbid_log_regex"):
             pattern = re.compile(str(job["_forbid_log_regex"]), re.IGNORECASE)
+            mention = job_mention(result["job_id"])
             matching = [line for line in log.splitlines()
-                        if result["job_id"] in line and pattern.search(line)]
+                        if mention.search(line) and pattern.search(line)]
             if matching:
                 assertion_failures.append(f"{case}: forbidden log pattern matched {len(matching)} lines")
     # weights-done: a video job's weighted work is over and only its encode is held on the card (it holds no lane

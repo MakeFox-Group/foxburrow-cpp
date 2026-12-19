@@ -7589,7 +7589,47 @@ Consequences for the design (replacing what the Summary, Risks and Owner decisio
   the Pkcs lift, 8 unused) and `SixLabors.Fonts` (unused; Drawing brings it); the 12 dead usings deleted; the two lifts
   commented; MySqlConnector 3.0.0, Stripe.net 53.3.0, Tiktoken 3.1.5, AsyncKeyedLock 8.1.7.
 - [ ] Batch B: waits for the owner's Six Labors community key (Owner decision 1).
-- [ ] Build gate, tests A1-A4, C1-C5, D1-D4 on the one build; audits.
+- Findings while building and testing (each fixed in the pass):
+  - NuGet pruning on net10.0 does NOT remove PDFsharp's transitive Pkcs 8.0.1 (the first net10 build still raised
+    GHSA-846f/GHSA-2fmv; `dotnet nuget why` shows PDFsharp 6.2.4 -> 8.0.1; SDK 10.0.110's PackageOverrides.txt does not
+    list it). The Research note above was wrong on this point. The 10.0.16 lift is kept on net10 (bot 85d05849), no
+    NU1510.
+  - An XML comment may not hold `--` (04a67587 broke the csproj; fixed cc4e3bfb). The test bot was down ~3 minutes
+    because the restart chain killed it although the build had failed: restarts now run only on a successful build.
+  - Audit 80: `bin/restart_testbot.sh` (git-ignored, local) killed by `pkill -f` patterns naming net9.0: rewritten to
+    kill exact pids (`pgrep -u makefoxbot -x makefoxsrv`); the SIGTERM registration moved to the first line of Main
+    (a stop during the startup waits flushed too); FoxMain's ProcessExit handler flushes its own lines.
+  - Audit 80/81: Tiktoken 3 hands out one process-wide encoder per encoding whose CoreBPE FastCache and
+    FastCacheCounts (ConcurrentDictionary, no eviction, read in tryAGI/Tiktoken src/libs/Tiktoken.Core/CoreBPE.cs) keep
+    every piece ever counted: one helper, `LlmTokenizer.For`, now serves all eight counting sites, each model's encoder
+    set up once with `EnableCache = false` (bot e89d2e43, 3107735e).
+  - Found by test D2 (outside 5.6, fixed at once): a declined card on the web was answered 500 and logged as the
+    bot's error with a stack, although LogFailedPayment writes it as everyday. Now 402 with the issuer's words, one
+    helper for the membership and donation paths (bot 81c788bf).
+- Tests (12-19, test bot on net10.0, Debug build, runtime 10.0.10 shared):
+  - [x] Build gate: Release and Debug exit 0; the only warnings are ImageSharp 3.1.12's six advisories (batch B).
+  - [x] C1: `/proc/<pid>/maps` shows `shared/Microsoft.NETCore.App/10.0.10`.
+  - [x] A1 + D4: Arden `/start`, a `/generate`, its Enhance button (an IMG2IMG at 2048x2048), two `/generate` back to
+    back: every picture arrived once, queue rows FINISHED (990011748-751).
+  - [x] D3 + A1's Guid path: an LLM chat round with memory: reply arrived, `llm_rounds` row 830 with its CHAR(36)
+    round_uuid read back; the conversation trimmed by token count ("2568/44000 tokens") through Tiktoken 3.
+  - [x] C2: SIGTERM to the test bot: exited in 2 s, `System termination detected. Initiating shutdown...` written.
+  - [x] A3: a receipt built fresh by PDFsharp 6.2.4 through https://test.makefox.bot/cs/api/receipt (the kept copy
+    of MFG-2026-000018 moved aside for the request and restored): 200, application/pdf, 18 KB, EIN line present.
+  - [x] D1 + D2 (Stripe.net 53.3.0, MySqlConnector 3.0.0, API pin endive) through the web API with Stripe test tokens:
+    `tok_chargeDeclined` -> "Your card was declined." (the issuer's words), invoice keeps `last_error`, no charge;
+    `tok_visa` on plan 8 (400 tokens) -> recorded, tokens granted; `tok_visa` on plan 1 -> 7 days, premium date
+    extended; both invoices `date_charged` set.
+  - [x] C4: `/info` answers (uptime, memory, cache, user stats).
+  - [x] C3 (pages): https://test.makefox.bot/ and /cs/membership.html 200 through the proxy.
+  - [x] C5 publish: `dotnet publish -c Release -r linux-x64` into the scratchpad: the single file bundles
+    `runtimepack.Microsoft.NETCore.App.Runtime.linux-x64/10.0.16` and the ASP.NET Core 10.0.16 pack (the pin works);
+    `libOpenCvSharpExtern.so` sits beside it. Running it as the test bot, with a video tag (A2), is next.
+  - [ ] A2: video tagging (OpenCvSharp 4.14). A user's uploaded video is not stored by the bot, so `/tags` on it
+    answers "doesn't contain an image or video" (the reply path takes only stored media; not a regression). The test
+    uses a bot-made video (Animate) instead.
+  - [ ] A4: a ru plural string; an SFTP LoRA operation.
+  - [ ] C3 websocket (web chat) connect and reconnect.
 
 #### Step-by-step implementation plan
 

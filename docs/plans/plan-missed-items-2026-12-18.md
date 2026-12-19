@@ -12640,7 +12640,20 @@ through the one rule and the one key below.
     <...> such as `<loli>`). Fixed bot 5cb5ef7f: ONE function, FoxEmbeddings.WordsAsRead, runs the burrow copy's
     own walker (AppendDisarmed: every <emb:> as one naming no embedding) and then FoxLORAs'
     StripLoraTagsKeepLines (every LoRA-like tag); the filter judges that, then drops attention weights. LOW an
-    embedding's own name is judged as words: intended (the stricter reading). Audit 53 running.
+    embedding's own name is judged as words: intended (the stricter reading).
+  - [x] AUDIT 53 (of 5cb5ef7f): 1 HIGH, 1 MEDIUM, 2 LOW, 1 NIT. HIGH the LoRA strip (StripLoraTagsKeepLines, wide
+    on purpose for Prompt Assist) removed tags a burrow reads as text (`<lora:loli:>`, `<lora::loli>`, an
+    upper-case `<LORA::x>`). MEDIUM tools/prompt-rules-check no longer compiled (since fab64e60). LOW quadratic
+    cost on many unclosed `<lora:` (the filter runs before the length check; the web page sends any length).
+    LOW a wildcard's <name> is now judged and counted as one tag: accepted (its expansion is the admins'). All
+    fixed in bot 0b91ae56 + 0bc992cd: THE PROMPT'S TAG GRAMMAR IN ONE DEPENDENCY-FREE FILE, FoxPromptTags: the
+    LoRA tag exactly as a burrow's extract_loras takes it (five copies of that regex in FoxLORAs, FoxSendQueue
+    and FoxBurrowWorker are now this one; Prompt Assist's own are left, owner rule), RandomLora and LoRA-like
+    tags, the embedding tag, a Reader whose LoRA rule is the burrow's and whose cost is linear in the text (the
+    next '>' and ':' remembered), the disarming walker (moved from FoxEmbeddings), and WordsAsRead (the filter's
+    input, linear, no regex). The check tool compiles it and carries 17 new cases (malformed LoRA tags, embedding
+    tags inside and out, stray brackets, a newline, wildcards, RandomLora): 114 passed, 0 failed. Audit 54
+    running. Test bot at 0bc992cd.
   - [x] 4.2 ENCODE OVERLAP UNDER LOAD PASSED (2026-12-19 05:03, Arden: three /tv videos and two pictures at
     once, test bot fab64e60, glucose build 99; glucose was also serving prod's H3 videos). Glucose's video
     990011733: `[encode-hold] action=take` 05:03:26.269 with `[job-reservation] action=weights-done ... it holds
@@ -12655,6 +12668,19 @@ through the one rule and the one key below.
     and KEPT DISABLED until maltose runs a namespace engine (its old engine would read ns/test as default
     files: prod would see the test bot's LoRAs). Row 2 is the design's `.../loras/ns/test`. FOR THE OWNER:
     enable row 1 after maltose's rollout. Test user 125 stays ADMIN for the remaining Arden tests.
+  - [x] 4.2 TOO-SMALL-VIDEO REFUSAL PASSED (2026-12-19 05:08, Arden, test bot 5cb5ef7f): a 96x184 photo, then
+    "/video a fox waving": the bot answered in about 3 s "❌ That picture is too small to make a video from: it
+    would be 96×184, and a video is at least 256×256. Please choose a larger picture." No job queued (no row
+    after 990011737), so no generation spent and nothing retried; the engine's own 256x256 floor (f66d4d21) is
+    behind it for any request that gets past the bot.
+  - 4.2 NON-OWNER ANIMATE REFUSAL: not reachable by Arden (one Telegram account; pressing Animate on another
+    user's picture needs a second). FOR THE OWNER (or a second test account) to press once.
+  - 4.2 THE TWO 12-14 BOT ROUNDS: 8a569752 (LoRA viewer) TESTED 2026-12-19 through the proxy with the test user's
+    session: Search returns ShortDescription and PromptExampleLabels; Update of LoRA 17014's short description
+    folded a line break to one line, Search found it by its words, 400 characters was refused "Short description
+    too long (max 100 characters).", null cleared it; the served lora-examples.js equals the repository's. The
+    card's rendering in a browser is not testable here (no browser): FOR THE OWNER at a glance. 82027285 (welcome
+    and terms texts): /start through Arden running.
   - [x] T8 PASSED (2026-12-19 04:59, Arden, test bot at 5f4103b4): four plain jobs then `<emb:zzt8probe>`; the
     probe embedding (a copy of lazypos with one metadata key changed: a hash no other namespace has, test
     catalogue row id 999664) was moved out of glucose's ns/test at 04:59:53.6 (my left-over T6 watcher moved it

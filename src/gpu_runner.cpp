@@ -617,7 +617,7 @@ void GpuRunner::loop() {
                     accounting_members.emplace_back(member->id(), member->job_id());
                 set_stage_timing_members(std::move(accounting_members));
                 StageTimingScope accounting(stage.id(), stage.job_id(), lane_.index(),
-                    stage_kind_or(stage_kind_from_op_tag(stage.op_tag())), stage.model_ref().label);
+                    stage_kind_or(stage.op().kind()), stage.model_ref().label);
                 const std::int64_t t0_wall = foxburrow::now_utc_ms();
                 const auto t0 = std::chrono::steady_clock::now();
                 // Load baseline PER INVOCATION: the thread-local load total
@@ -709,10 +709,9 @@ void GpuRunner::loop() {
                         // that was cancelled or put back in the queue from another thread is still
                         // here until its next cancel check, and its job has been told otherwise)
                         const auto tell = [&](const foxburrow::Stage& s) {
-                            if (!foxburrow::op_tag_is_sampling(s.op_tag())
-                                || s.state() != foxburrow::StageState::Running) return;
+                            if (!s.op().sampling() || s.state() != foxburrow::StageState::Running) return;
                             foxburrow::publish_stage_progress(foxburrow::StageProgress{
-                                s.id(), s.job_id(), s.attempt_id(), progress_lane, s.op_tag(), step, total});
+                                s.id(), s.job_id(), s.attempt_id(), progress_lane, s.op(), step, total});
                         };
                         if (members.empty()) tell(stage);
                         else for (const auto& member : members) tell(*member);

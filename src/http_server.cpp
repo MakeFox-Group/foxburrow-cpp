@@ -8683,53 +8683,13 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     // `job_event` frame on the catch-all `jobs` topic and the per-id
     // `job:<id>` topic; terminal transitions also push `result_ready`
     // point-to-point to the submitting session.
-    // Monotonic, stage-granular progress for the bot's progress bar.
-    // Maps a stage op tag to the cumulative % complete when that stage
-    // STARTS. Ordering follows the canonical SDXL/Z-Image/Flux2 DAGs
-    // (text_encode → init → denoise_base → [hires: esrgan → vae_encode →
-    // denoise_hires →] vae_decode → finalize). Unknown ops report -1
-    // (omitted from the frame). Within a sampling stage the bar moves by
-    // its steps: the StageProgress subscriber below.
-    auto stage_progress_pct = [](const std::string& op) -> int {
-        // HIRES-TAIL STAGES FIRST. These are substring tests, and the hires op
-        // tags CONTAIN the base-pass ones: `anima_dit_sample_hires` contains
-        // "dit_sample", so it matched the 20 branch and reported 20% for a stage
-        // that is nearly done — the bar ran 10 -> 20 -> 92 -> 70 -> 20 -> 92 -> 98
-        // against the "never jumps backward" contract below. stage_kind_from_op_tag
-        // already orders the hires tests first for exactly this reason; mirror it.
-        const bool is_hires = op.find("_hires") != std::string::npos;
-        if (is_hires) {
-            if (op.find("hires_encode") != std::string::npos
-                || op.find("vae_encode") != std::string::npos) return 80;
-            if (op.find("dit_sample")   != std::string::npos
-                || op.find("denoise")   != std::string::npos) return 88;
-        }
-        // base-pass stages
-        if (op.find("text_encode") != std::string::npos) return 8;
-        if (op.find("init_latent") != std::string::npos) return 10;
-        if (op.find("dit_sample")  != std::string::npos) return 20;   // Z-Image/Flux2
-        if (op.find("denoise_base") != std::string::npos) return 25;
-        // A decode is scored as the BASE-pass decode, because no tag in the tree
-        // distinguishes the two. Anima emits `anima_vae_decode` for both, and
-        // SDXL's `sdxl_vae_decode_final` is one stage class used twice — the
-        // "final" in that name is a misnomer. Scoring a decode near-done pinned
-        // the high-water mark at 92% from the base decode onward on every hires
-        // DAG: monotonic (see the clamp below) but useless, the bar frozen for
-        // the entire hires half.
-        //
-        // Minting a distinct `*_vae_decode_base` tag WOULD rank them, and was
-        // deliberately not done: op tags are the raw key operators write in
-        // `deny_stages`, so a rename silently stops an existing deny matching the
-        // stage it was written for. A conservative number on a plain job (60 then
-        // finalize's 98, one stage apart) is a far smaller cost than that.
-        if (op.find("esrgan") != std::string::npos || op.find("hires_pre") != std::string::npos) return 70;
-        if (op.find("vae_encode") != std::string::npos) return 80;
-        if (op.find("image_encode") != std::string::npos) return 12;   // Wan I2V conditioning
-        if (op.find("vae_decode") != std::string::npos) return 60;
-        if (op.find("encode_video") != std::string::npos) return 96;  // Wan NVENC mux
-        if (op.find("finalize")   != std::string::npos) return 98;
-        return -1;
-    };
+    // Monotonic, stage-granular progress for the bot's progress bar: each
+    // step's band (stage_op.hpp, kStageSteps) is the cumulative % complete
+    // when a stage of it STARTS, following the canonical DAGs (text_encode →
+    // init → denoise_base → [hires: esrgan → vae_encode → denoise_hires →]
+    // vae_decode → finalize). A step without one reports -1 (omitted from the
+    // frame). Within a sampling stage the bar moves by its steps: the
+    // StageProgress subscriber below.
 
     // Canonical job_event schema (ARCHITECTURE.md §1.9 / EXPECTATIONS §7):
     //   job_id, kind, old_state, new_state, [gpu_index], [stage],
@@ -8860,21 +8820,18 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     // "Generating → Upscaling → Refining → Decoding" transitions + a moving
     // progress bar without per-denoise-step plumbing. `stage_id` is
     // "<job_id>.<op>"; we surface the op tag as the stage label.
-    bus.subscribe<StageStarted>([frame_for, stage_progress_pct](const StageStarted& ev) {
+    bus.subscribe<StageStarted>([frame_for](const StageStarted& ev) {
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job_for_stage(ev.stage_id);
         if (!j || terminal_job_state(j->state())) return;
         const std::string kind =
             j ? std::string(foxburrow::to_wire(j->kind())) : "?";
-        // The op TYPE rides the event (ev.op_tag) so the live label is independent of the stage_id
-        // FORMAT — positional ids ("<job_id>#<index>") carry no '.'-delimited op to parse.
-        const std::string& op = ev.op_tag;
-        // Wire the canonical StageKind (ALL_CAPS) as the live stage label; stage_progress_pct still
-        // keys off the raw op tag. The bot/web format the enum for display.
+        // The op rides the event, so the live label is independent of the stage_id FORMAT —
+        // positional ids ("<job_id>#<index>") carry no op to parse. Its StageKind (ALL_CAPS) is the
+        // live stage label, which the bot and web format for display; its band's start is the bar.
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, foxburrow::JobState::Running, foxburrow::JobState::Assigned, ev.gpu_index,
-                      foxburrow::to_string(foxburrow::stage_kind_from_op_tag(op)),
-                      stage_progress_pct(op)));
+                      foxburrow::to_string(ev.op.kind()), ev.op.band().start));
         StatusBroadcaster::get().notify_dirty();
     });
     // JobWeightsDone -> a `running` job_event carrying only weights_done: the
@@ -8897,15 +8854,15 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         StatusBroadcaster::get().notify_dirty();
     });
     // StageProgress → a `running` job_event that moves the bar WITHIN a sampling
-    // stage: from the stage's own number (stage_progress_pct, what StageStarted
-    // sent) toward the next stage's, by the share of steps done. The base pass
-    // runs to the decode's 60, a hires pass to finalize's 98. (Only sampling
-    // stages publish it: op_tag_is_sampling.)
-    bus.subscribe<StageProgress>([frame_for, stage_progress_pct](const StageProgress& ev) {
+    // stage: across its band (StageStepRow::band), from the stage's own number
+    // (what StageStarted sent) toward the next stage's, by the share of steps
+    // done. The base pass runs to the decode's 60, a hires pass to finalize's
+    // 98. (Only sampling stages publish it: StageOp::sampling.)
+    bus.subscribe<StageProgress>([frame_for](const StageProgress& ev) {
         if (ev.total <= 0) return;
-        const int from = stage_progress_pct(ev.op_tag);
-        if (from < 0 || !foxburrow::op_tag_is_sampling(ev.op_tag)) return;
-        const int to = ev.op_tag.find("_hires") != std::string::npos ? 98 : 60;
+        const auto band = ev.op.band();
+        const int from = band.start, to = band.end;
+        if (from < 0 || !ev.op.sampling()) return;
         if (to <= from) return;
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job_for_stage(ev.stage_id);
@@ -8923,7 +8880,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, std::string(foxburrow::to_wire(j->kind())), foxburrow::JobState::Running,
                       foxburrow::JobState::Running, ev.gpu_index,
-                      foxburrow::to_string(foxburrow::stage_kind_from_op_tag(ev.op_tag)), percent,
+                      foxburrow::to_string(ev.op.kind()), percent,
                       static_cast<double>(waited_here_ms(*j)), static_cast<double>(served_here_ms(*j)), extra));
     });
     // TrainProgress → a `running` job_event carrying where the training is:

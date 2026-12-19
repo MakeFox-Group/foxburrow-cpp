@@ -32,6 +32,7 @@
 #include "foxburrow/model_cache.hpp"
 #include "foxburrow/weight_disk_cache.hpp"
 #include "foxburrow/pipeline.hpp"
+#include "foxburrow/stage_op.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/plan_template.hpp"
@@ -345,7 +346,7 @@ public:
         bool merging = false;
         ContentKey identity;
     };
-    static Masters masters(const PreparedGenerateHost& prepared, const std::string& op, const GenerateParams& request);
+    static Masters masters(const PreparedGenerateHost& prepared, const StageOp& op, const GenerateParams& request);
     // One draft per alternative. `metadata`: the stage's inputs on Meta (fb::meta_input at the template's sizes,
     // or fb::meta_like); `sizes`: the trace's MossStageSizes (null: the request's own). `traced`: the plans
     // the drafts were traced into, alive until plan_stage returns (draft_of). A denoise draft's compute and
@@ -363,7 +364,7 @@ public:
         const TileCandidate* only = nullptr, PlanMeasurement* measured = nullptr);
     // The tiling candidates of `op`'s stage for this request (tile_candidates over its VAE's ladder; the one
     // untiled candidate for a stage that runs no VAE). A reference is encoded at its own picture's size.
-    static std::vector<TileCandidate> plan_candidates(const std::string& op, const Gpu& card,
+    static std::vector<TileCandidate> plan_candidates(const StageOp& op, const Gpu& card,
                                                       const GenerateParams& request, int width, int height);
     // A denoise plan's replay scaled to the run (resource_plans): its compute and invocations by the run's
     // forwards over the replay's (its forward_count), but their once-a-stage part (the reference pass), and the
@@ -407,8 +408,8 @@ public:
     static constexpr int kReferenceEdge = 1024;
     static constexpr int kMaxReferenceEdge = 2048;
     // The operation of the stage that encodes reference `index`, and the index of such an operation (-1: not one).
-    static std::string reference_op(std::size_t index);
-    static int reference_index(const std::string& op);
+    static StageOp reference_op(std::size_t index);
+    static int reference_index(const StageOp& op);
     torch::Tensor stage_vae_decode(const GenerateParams& req, const torch::Tensor& latent);
     GeneratedImage stage_pack_image(const GenerateParams& req, const torch::Tensor& image);
     torch::Tensor stage_decode_init_pixels(const GenerateParams& req);

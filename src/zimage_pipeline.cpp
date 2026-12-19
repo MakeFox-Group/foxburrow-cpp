@@ -938,14 +938,14 @@ std::vector<ContentKey> ZImagePipeline::plan_components(const Stage& stage, cons
                                                         const StageResourcePlan& plan) {
     if (!request.prepared_host) throw std::logic_error("Z-Image planning has no prepared host metadata");
     const auto& bundle = request.prepared_host->bundle;
-    const auto& op = stage.op_tag();
+    const auto& op = stage.op();
     std::vector<ContentKey> keys;
-    if (op == "zimage_dit_sample") {
+    if (op.step == StageStep::DitSample) {
         auto reference = stage.model_ref(); reference.subkind = ModelSubkind::ZImageS3Dit;
         keys.push_back({reference, component_representation_hash(
             zimage_dit_payload(bundle.primary.content_tag(), plan.streamed ? plan.prefetch_depth : 0),
             family_fixed_dtype(ModelFamily::ZImage).value(), "s3_dit")});
-    } else if (op == "zimage_vae_decode") {
+    } else if (op.step == StageStep::VaeDecode) {
         auto reference = stage.model_ref(); reference.subkind = ModelSubkind::ZImageVae;
         keys.push_back({reference, component_representation_hash(zimage_vae_payload(bundle.vae.content_tag()),
                                                                  c10::kFloat, "vae")});
@@ -959,8 +959,8 @@ std::vector<plan::PlanDraft> ZImagePipeline::resource_plans(const Stage& stage, 
     if (!request.prepared_host) throw std::logic_error("Z-Image planning has no prepared host metadata");
     const auto& prepared = *request.prepared_host;
     const auto& op = stage.op_tag();
-    const bool denoise = op == "zimage_dit_sample";
-    const bool decode = op == "zimage_vae_decode";
+    const bool denoise = stage.op().step == StageStep::DitSample;
+    const bool decode = stage.op().step == StageStep::VaeDecode;
     if (!denoise && !decode) throw std::logic_error("Z-Image operation has no resource implementation: " + op);
     if (metadata.size() != (denoise ? std::size_t{2} : std::size_t{1}))
         throw std::logic_error("Z-Image " + op + " retained-input declaration is incomplete");

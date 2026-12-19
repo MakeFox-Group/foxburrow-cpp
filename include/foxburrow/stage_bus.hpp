@@ -195,7 +195,7 @@ std::string stage_compute_model_or(StageKind kind, const std::string& fallback);
 
 // Per-stage kind override for the timing row: a stage that decides its kind at runtime (the VAE decode
 // → VAE_DECODE_TILED only when it actually tiled — VRAM-driven, not base-vs-hires) calls set_stage_kind;
-// the gpu_runner uses stage_kind_or(stage_kind_from_op_tag(op_tag)). Reset by set_stage_load_context.
+// the gpu_runner uses stage_kind_or(stage.op().kind()). Reset by set_stage_load_context.
 void set_stage_kind(StageKind kind);
 StageKind stage_kind_or(StageKind fallback);
 

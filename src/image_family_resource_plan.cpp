@@ -172,7 +172,7 @@ MossStageSizes moss_sizes(const std::vector<plan::Dim>& flat, const ImageSizeLay
     read_picture_sizes(sizes, flat, at, layout);
     return sizes;
 }
-ImageTemplate moss_template(const std::string& op, const GenerateParams& request,
+ImageTemplate moss_template(const StageOp& op, const GenerateParams& request,
                             const std::vector<torch::Tensor>& real) {
     const auto sizes = MossPipeline::request_sizes(request);
     const auto base = [](const MossStageSizes& s) { return plan::Shape{1, 128, s.latent_h, s.latent_w}; };
@@ -183,20 +183,20 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
     };
     std::vector<std::pair<std::int64_t, std::int64_t>> references;   // (a denoise's reference latents: h, w)
     const bool reference = MossPipeline::reference_index(op) >= 0;
-    if (op == "moss_text_encode") t.templated = true;
-    else if (op == "moss_init_latent") {
+    if (op.step == StageStep::TextEncode) t.templated = true;
+    else if (op.step == StageStep::InitLatent) {
         // (with or without a source picture: the picture enters at the canvas, fb::prepared_input)
         if (!real.empty()) return {};
         t.templated = true;
-    } else if (op == "moss_inpaint_encode" || op == "moss_enhance_encode") {
+    } else if (op.step == StageStep::InpaintEncode || op.step == StageStep::EnhanceEncode) {
         if (!real.empty()) return {};
         t.templated = true;
-    } else if (op == "moss_enhance_source" || reference) {
+    } else if (op.step == StageStep::EnhanceSource || reference) {
         // (the stage's picture at its own size: a reference is encoded there, an enhance source passed on)
         if (!real.empty() || !request.prepared_anima_image) return {};
         t.templated = true;
         t.layout.picture = true;
-    } else if (op == "moss_dit_sample" || op == "moss_dit_sample_hires") {
+    } else if (op.step == StageStep::DitSample || op.step == StageStep::DitSampleHires) {
         // The packed text, the latent, an inpaint's clean latent and keep mask at the canvas, then each reference
         // latent at its own size (MossPipeline::resource_plans reads them in that order; the reference pass's
         // work is once a stage, plan::OnceWorkScope, so the plan's finish scales the forwards around it).
@@ -207,7 +207,7 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
             if (real[r].dim() != 4 || real[r].size(0) != 1) return {};
         const auto hidden = real[0].size(2);
         const auto channels = fixed < real.size() ? real[fixed].size(1) : 0;
-        const bool is_hires = op == "moss_dit_sample_hires";
+        const bool is_hires = op.step == StageStep::DitSampleHires;
         t.templated = true;
         t.counts.emplace_back("moss.text_hidden", hidden);
         t.counts.emplace_back("moss.reference_channels", channels);
@@ -222,19 +222,19 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
             for (const auto& [h, w] : s.references) out.push_back({1, channels, h, w});
             return out;
         };
-    } else if (op == "moss_vae_decode") {
+    } else if (op.step == StageStep::VaeDecode) {
         if (real.size() != 1) return {};
         const bool is_hires = plan::traced_values(base(sizes)) != real[0].sizes().vec();   // (the base's first)
         t.templated = true;
         t.layout.box = inpaint_only_masked(request) && sizes.box.has_value();   // (the "only masked" paste)
         t.counts.emplace_back("moss.decode_hires", is_hires);
         shapes = [=](const MossStageSizes& s) { return std::vector<plan::Shape>{is_hires ? high(s) : base(s)}; };
-    } else if (op == "moss_hires_encode") {
+    } else if (op.step == StageStep::HiresEncode) {
         t.templated = true;
         shapes = [](const MossStageSizes& s) {
             return std::vector<plan::Shape>{{1, 3, s.hires_h * 16, s.hires_w * 16}};
         };
-    } else if (op == "moss_hires_latent") {
+    } else if (op.step == StageStep::HiresLatent) {
         t.templated = true;
         shapes = [=](const MossStageSizes& s) { return std::vector<plan::Shape>{base(s)}; };
     }
@@ -266,7 +266,7 @@ AnimaStageSizes anima_sizes(const std::vector<plan::Dim>& flat, const ImageSizeL
     read_picture_sizes(sizes, flat, 4 + 2 * layout.prompts, layout);
     return sizes;
 }
-ImageTemplate anima_template(const std::string& op, const GenerateParams& request,
+ImageTemplate anima_template(const StageOp& op, const GenerateParams& request,
                              const std::vector<torch::Tensor>& real) {
     const auto sizes = AnimaPipeline::request_sizes(request);
     const auto base = [](const AnimaStageSizes& s) { return plan::Shape{1, 16, s.grid_h * 2, s.grid_w * 2}; };
@@ -279,39 +279,39 @@ ImageTemplate anima_template(const std::string& op, const GenerateParams& reques
     };
     // (the init latent from noise is the decomposer's noise plan, never this planner's; from a source picture,
     // the picture enters at the canvas, fb::prepared_input)
-    if (op == "anima_init_latent" || op == "anima_inpaint_encode" || op == "anima_enhance_encode") {
+    if (op.step == StageStep::InitLatent || op.step == StageStep::InpaintEncode || op.step == StageStep::EnhanceEncode) {
         if (!real.empty() || request.init_image.empty()) return {};
         t.templated = true;
-    } else if (op == "anima_enhance_source") {
+    } else if (op.step == StageStep::EnhanceSource) {
         // (the source at its own size, passed on to the upscaler)
         if (!real.empty() || !request.prepared_anima_image) return {};
         t.templated = true;
         t.layout.picture = true;
-    } else if (op == "anima_dit_sample" || op == "anima_dit_sample_hires") {
+    } else if (op.step == StageStep::DitSample || op.step == StageStep::DitSampleHires) {
         // (regional prompting too: its region count and prompts are key fields, its masks follow the latent's
         // symbols, its rectangles are contents)
         if (real.size() != 4 || real[0].dim() != 3) return {};
         const auto hidden = real[0].size(2);
-        const bool is_hires = op == "anima_dit_sample_hires";
+        const bool is_hires = op.step == StageStep::DitSampleHires;
         t.templated = true;
         t.counts.emplace_back("anima.text_hidden", hidden);
         shapes = [=](const AnimaStageSizes& s) {
             const auto q = s.qwen_offset(s.qwen_tokens.size()), t5 = s.t5_offset(s.t5_tokens.size());
             return std::vector<plan::Shape>{{1, q, hidden}, {1, t5}, {1, t5}, is_hires ? high(s) : base(s)};
         };
-    } else if (op == "anima_vae_decode") {
+    } else if (op.step == StageStep::VaeDecode) {
         if (real.size() != 1) return {};
         const bool is_hires = plan::traced_values(base(sizes)) != real[0].sizes().vec();   // (the base's first)
         t.templated = true;
         t.layout.box = inpaint_only_masked(request) && sizes.box.has_value();   // (the "only masked" paste)
         t.counts.emplace_back("anima.decode_hires", is_hires);
         shapes = [=](const AnimaStageSizes& s) { return std::vector<plan::Shape>{is_hires ? high(s) : base(s)}; };
-    } else if (op == "anima_hires_encode") {
+    } else if (op.step == StageStep::HiresEncode) {
         t.templated = true;
         shapes = [](const AnimaStageSizes& s) {
             return std::vector<plan::Shape>{{1, 3, s.hires_grid_h * 16, s.hires_grid_w * 16}};
         };
-    } else if (op == "anima_hires_latent") {
+    } else if (op.step == StageStep::HiresLatent) {
         t.templated = true;
         shapes = [=](const AnimaStageSizes& s) { return std::vector<plan::Shape>{base(s)}; };
     }
@@ -643,8 +643,9 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage.model_identity());
     const auto prepared = identity ? identity->snapshot() : nullptr;
     if (!prepared) throw std::logic_error("image resource planning preceded host metadata preparation");
-    const auto& op = stage.op_tag();
-    const bool text_op = op.find("text_encode") != std::string::npos;
+    const auto& op = stage.op();
+    const auto& tag = stage.op_tag();
+    const bool text_op = op.step == StageStep::TextEncode;
     // (a text stage of every family but MOSS, whose replay is its own: the one text entry, one cached plan)
     if (text_op && prepared->family != ModelFamily::Moss) return diffusion_text_resource_plans(stage, card, *prepared);
     const auto* dispatcher = dispatcher_for_generate();
@@ -652,12 +653,12 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     const auto dtype = family_compute_dtype(prepared->family, dispatcher->config().inference_dtype);
     const auto depths = card_streaming_depths(card);
     const auto factors = prepared->text_lora_factors ? prepared->text_lora_factors->snapshot() : nullptr;
-    const bool dit_op = op.find("dit_sample") != std::string::npos;
+    const bool dit_op = op.sampling();
     // The key names what the builders read: the settings below, the weights' and masters' layouts, the
     // prepared prompt layout and source picture, the stage's inputs, and the job's settings for the replays
     // that read the job.
     // (The Anima and MOSS replays size their operators against the card's whole memory: the key's workspace.)
-    plan::PlanRequest plan_request{plan::PlanKey("image", op, card.cuda_index(), card.total_vram_bytes())};
+    plan::PlanRequest plan_request{plan::PlanKey("image", tag, card.cuda_index(), card.total_vram_bytes())};
     // What each family's trace finishes with, as its stage publishes it (stage_decomposers.cpp): Z-Image and
     // Flux2 one tensor at slot 0; MOSS and Anima the stage's tensor at slot 0 and an inpaint's clean latent
     // and keep mask at slots 1 and 2 (kSlot*Clean, kSlot*Keep; an inpaint-encode stage publishes only those
@@ -665,7 +666,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     if (prepared->family == ModelFamily::ZImage || prepared->family == ModelFamily::Flux2)
         plan_request.output_slots = {0};
     else if (prepared->family == ModelFamily::Moss || prepared->family == ModelFamily::Anima)
-        plan_request.output_slots = {op.find("inpaint_encode") != std::string::npos ? -1 : 0, 1, 2};
+        plan_request.output_slots = {op.step == StageStep::InpaintEncode ? -1 : 0, 1, 2};
     auto& key = plan_request.key;
     plan_request.detail = "width=" + std::to_string(width) + " height=" + std::to_string(height);
     key.count("dtype", static_cast<std::int64_t>(dtype)).count("max_depth", depths.maximum)
@@ -767,7 +768,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
                 return image_family_resource_plans(stage, card, probed, width, height);
             }
             if (!matches) {
-                spdlog::warn("[plan] {}: the stage's inputs differ from the request's sizes; planned exactly", op);
+                spdlog::warn("[plan] {}: the stage's inputs differ from the request's sizes; planned exactly", tag);
                 image_template = {};
             }
         }
@@ -846,7 +847,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         // once a stage, kept); the components are the job's; the prepared masters (and the DiT's LoRA factors)
         // ride each attempt's plans, the loaders reading them from the committed plan.
         std::vector<std::shared_ptr<ModelBase>> owners;
-        if (op == "moss_text_encode") {
+        if (op.step == StageStep::TextEncode) {
             if (!moss_masters.text) throw std::logic_error("MOSS plan lost prepared text ownership");
             owners.push_back(moss_masters.text);
         } else if (dit_op) {
@@ -855,7 +856,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             if (factors_moss) owners.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors_moss));
         }
         plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
-            if (dit_op) MossPipeline::scale_denoise_plans(plans, request, op == "moss_dit_sample_hires");
+            if (dit_op) MossPipeline::scale_denoise_plans(plans, request, op.step == StageStep::DitSampleHires);
             for (auto& plan : plans) {
                 plan.retained_components = MossPipeline::plan_components(stage, request, selection, plan);
                 for (const auto& held : owners) plan.prepared_models.push_back(held);

@@ -263,7 +263,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                                                 const std::vector<torch::Tensor>& inputs) {
     // (the encoder's plan reads the card's live NVENC pool -- an idle session, the measured session size --
     // so it is never a shared plan; it costs nothing to make)
-    if (stage.op_tag() == "ltx_encode_video")
+    if (stage.op().step == StageStep::EncodeVideo)
         return std::vector<StageResourcePlan>{video_encoder_resource_plan(inputs, card.cuda_index())};
     const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage.model_identity());
     const auto prepared = identity ? identity->snapshot() : nullptr;
@@ -275,6 +275,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
     const auto dtype = family_compute_dtype(ModelFamily::LTX, dispatcher->config().inference_dtype);
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     const auto& op = stage.op_tag();
+    const auto step = stage.op().step;
     const auto geometry = LtxPipeline::geometry_for(request);
     // The plans are the burrow's, shared by every job whose key matches (plan_stage): the key names what the
     // builders read. The weights through their layouts (the component keys, which name the contents and the
@@ -291,7 +292,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
     key.count("dtype", static_cast<std::int64_t>(dtype));
     key.count("inputs", static_cast<std::int64_t>(inputs.size()));
     // (the templated ops and the image encode key their inputs themselves: their sizes are the symbols)
-    if (op != "ltx_vae_decode" && op != "ltx_image_encode" && op != "ltx_connect" && op != "ltx_dit_sample")
+    if (step != StageStep::VaeDecode && step != StageStep::ImageEncode && step != StageStep::Connect && step != StageStep::DitSample)
         for (std::size_t i = 0; i < inputs.size(); ++i) (void)plan_request.tensor("input." + std::to_string(i), inputs[i]);
     std::deque<StageResourcePlan> traced;   // (alive until plan_stage returns: draft_of)
     // Each op's trace and finish capture its own block's locals by reference: plan_stage runs inside that
@@ -301,7 +302,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         return plan::plan_stage(plan_request);
     };
 
-    if (op == "ltx_text_encode") {
+    if (step == StageStep::TextEncode) {
         const auto storage = stage.retain_host_preparation();
         if (!storage || storage->prepared_inputs.size() != 1)
             throw PlannedBeforePreparation("LTX text plan requires CPU-prepared embeddings");
@@ -349,7 +350,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
             }
         };
         return run();
-    } else if (op == "ltx_connect") {
+    } else if (step == StageStep::Connect) {
         TORCH_CHECK(inputs.size() == 1, "LTX connectors require one context");
         plan::key_source(key, "text_connectors", prepared->bundle.text_connectors);
         key.flag("sage", runtime_tuning().ltx_sage);   // (LtxAttention: long self-attention)
@@ -369,7 +370,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                     component_key(stage, source.content_tag() + ":ltx_aconn", dtype, ModelSubkind::LtxAudioConnector, "ltx_audio_connector")};
         };
         return run();
-    } else if (op == "ltx_dit_sample") {
+    } else if (step == StageStep::DitSample) {
         TORCH_CHECK(!inputs.empty() && inputs.size() <= 2, "LTX DiT plan takes a context and an optional guide");
         const auto& tuning = runtime_tuning();
         plan::key_source(key, "dit", prepared->bundle.primary);
@@ -427,8 +428,8 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         choices.graph = ltx_cuda_graph_enabled() && !geometry.two_stage() && !(tuning.ltx_fbcache && request.steps > 12);
         {
             const auto gpu_config = card_gpu_config(card);
-            choices.resident_only = gpu_config.resident_stages.count(op) > 0;
-            choices.stream_gated = gpu_config.stream_when_best.count(op) > 0;
+            choices.resident_only = gpu_config.resident_stages.count(stage.op()) > 0;
+            choices.stream_gated = gpu_config.stream_when_best.count(stage.op()) > 0;
         }
         // (LTX's own measured ceiling, 4, unless the card's INI or the override names one)
         choices.depths = card_streaming_depths(card, 4);
@@ -485,10 +486,10 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
             }
         };
         return run();
-    } else if (op == "ltx_image_encode" || op == "ltx_vae_decode") {
+    } else if (step == StageStep::ImageEncode || step == StageStep::VaeDecode) {
         if (inputs.size() != 1 || !inputs.front().defined())
             throw std::logic_error("LTX VAE plan has no declared tensor input");
-        const bool encode = op == "ltx_image_encode";
+        const bool encode = step == StageStep::ImageEncode;
         const auto& input = inputs.front();
         const auto shape = fb::weight_sizes(input);   // (the job's tensor)
         if (input.dim() != 5 || shape[0] <= 0 || shape[1] <= 0 || shape[3] <= 0 || shape[4] <= 0 ||

@@ -7,8 +7,9 @@ namespace foxburrow {
 
 // Canonical, family-agnostic stage taxonomy. The ALL_CAPS to_string() names MUST stay in lockstep
 // with the `queue_stages.stage` MariaDB ENUM (bot side) — adding a stage means updating both the
-// enum here and `ALTER TABLE queue_stages MODIFY stage ENUM(...)`. UNKNOWN is the catch-all for an
-// op_tag we don't recognise, so an insert never fails.
+// enum here and `ALTER TABLE queue_stages MODIFY stage ENUM(...)`. A stage's kind is its step's
+// (stage_op.hpp, kStageSteps); UNKNOWN is the catch-all a record without one carries, so an insert
+// never fails.
 enum class StageKind {
     // model loads (cold checkpoint disk read / component H2D / LoRA file open) — own timed rows
     LOAD_CHECKPOINT, LOAD_UNET, LOAD_VAE, LOAD_CLIP_L, LOAD_CLIP_G, LOAD_LORA, LOAD_ESRGAN,
@@ -54,13 +55,5 @@ enum class StageKind {
 // ALL_CAPS name matching the queue_stages ENUM. Never throws; total over the enum.
 const char* to_string(StageKind k);
 
-// Map a daemon stage op_tag (e.g. "sdxl_denoise_base", "zimage_dit_sample") to a StageKind. The
-// family prefix (sdxl_/zimage_/flux2_/sd15_) is stripped first; an unrecognised op → UNKNOWN.
-StageKind stage_kind_from_op_tag(std::string_view op_tag);
-
-// Whether the op is a sampling loop, whose steps move a job's progress bar
-// within the stage (StageProgress). Other stages report steps too (training,
-// caching, previews); those have no span of the bar of their own.
-bool op_tag_is_sampling(std::string_view op_tag);
 
 }  // namespace foxburrow

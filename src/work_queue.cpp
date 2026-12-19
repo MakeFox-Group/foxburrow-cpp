@@ -571,7 +571,7 @@ void WorkQueue::on_stage_started(const StageId& id, int gpu_index) {
         // Liveness stamp for the stall watchdog — see StageBookkeeping.
         it->second.started_at = std::chrono::steady_clock::now();
         it->second.op_tag     = op_tag;
-        if (bus_) bus_->publish(StageStarted{id, job_id, gpu_index, op_tag});
+        if (bus_) bus_->publish(StageStarted{id, job_id, gpu_index, it->second.stage->op()});
     }
 }
 
@@ -619,8 +619,7 @@ bool WorkQueue::start_stage_cohort(
         book->exec_gpu = gpu_index;
         book->started_at = std::chrono::steady_clock::now();
         book->op_tag = stage->op_tag();
-        if (bus_) bus_->publish(StageStarted{stage->id(), stage->job_id(),
-                                             gpu_index, stage->op_tag()});
+        if (bus_) bus_->publish(StageStarted{stage->id(), stage->job_id(), gpu_index, stage->op()});
     }
     return true;
 }

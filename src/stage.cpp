@@ -178,7 +178,7 @@ std::string stage_compute_model_or(StageKind kind, const std::string& fallback) 
 
 // Per-stage kind override: a stage that resolves its own kind at runtime (the VAE decode reports
 // VAE_DECODE_TILED only when it actually tiled — VRAM-driven, not a base-vs-hires property) calls
-// set_stage_kind(); the gpu_runner reads it via stage_kind_or(stage_kind_from_op_tag(op_tag)).
+// set_stage_kind(); the gpu_runner reads it via stage_kind_or(stage.op().kind()).
 void set_stage_kind(StageKind k) { t_stage_kind_override = k; }
 StageKind stage_kind_or(StageKind fallback) {
     return t_stage_kind_override == StageKind::UNKNOWN ? fallback : t_stage_kind_override;
@@ -697,123 +697,6 @@ const char* to_string(StageKind k) {
     return "UNKNOWN";
 }
 
-bool op_tag_is_sampling(std::string_view op_tag) {
-    return op_tag.find("dit_sample") != std::string_view::npos
-        || op_tag.find("denoise") != std::string_view::npos;
-}
-
-StageKind stage_kind_from_op_tag(std::string_view op) {
-    // Training stages are train_<family>_<what>.
-    if (constexpr std::string_view train{"train_"}; op.substr(0, train.size()) == train) {
-        const auto ends_with = [&](std::string_view suffix) {
-            return op.size() >= suffix.size() && op.substr(op.size() - suffix.size()) == suffix;
-        };
-        // The host-storage preparation ahead of a GPU stage (<stage op>_load).
-        if (ends_with("_load"))           return StageKind::LOAD_CHECKPOINT;
-        if (ends_with("_prep"))           return StageKind::TRAIN_PREP;
-        if (ends_with("_segment"))        return StageKind::TRAIN;
-        if (ends_with("_cache_latents") ||
-            ends_with("_encode_latents")) return StageKind::VAE_ENCODE;
-        if (ends_with("_cache_text") ||
-            ends_with("_cache_context"))  return StageKind::TEXT_ENCODE;
-        if (ends_with("_preview_decode")) return StageKind::VAE_DECODE;
-        if (ends_with("_preview") ||
-            ends_with("_validate"))       return StageKind::DENOISE_BASE;
-        // (the LoRA written out: at the end, and after an epoch whose LoRA is kept)
-        if (ends_with("_export") ||
-            ends_with("_snapshot"))       return StageKind::FINALIZE;
-        return StageKind::UNKNOWN;
-    }
-    // EVERY family prefix must be listed. A missing one is silent: the tag keeps
-    // its prefix, no suffix below matches, and the stage reports UNKNOWN -- which
-    // is exactly what a "where did the time go" analysis has to throw away. `h3_`
-    // was absent, so every MiniMax-H3 stage logged UNKNOWN despite all of its
-    // suffixes (text_encode, dit_sample, vae_decode, image_encode, encode_video)
-    // already being mapped below.
-    for (std::string_view p : {std::string_view{"sdxl_"}, std::string_view{"zimage_"},
-                               std::string_view{"flux2_"}, std::string_view{"sd15_"},
-                               std::string_view{"anima_"}, std::string_view{"wan_"},
-                               std::string_view{"ltx_"},  std::string_view{"h3_"},
-                               // (absent until 2026-11-26: every MOSS stage logged, and told the
-                               // bot, UNKNOWN)
-                               std::string_view{"moss_"}}) {
-        if (op.size() >= p.size() && op.substr(0, p.size()) == p) {
-            op.remove_prefix(p.size());
-            break;
-        }
-    }
-    if (op == "text_encode")             return StageKind::TEXT_ENCODE;
-    // LTX embeddings-connector compute stage (text ctx -> DiT conditioning).
-    if (op == "connect")                 return StageKind::CONNECT;
-    if (op == "init_latent")             return StageKind::INIT_LATENT;
-    if (op == "denoise_base")            return StageKind::DENOISE_BASE;
-    if (op == "denoise_hires")           return StageKind::DENOISE_HIRES;
-    if (op == "dit_sample")              return StageKind::DIT_SAMPLE;
-    // The hires DiT denoise reports as DENOISE_HIRES so the base vs hires sampling passes are
-    // distinguishable in the stage log (both run the same DiT; only the pass differs).
-    if (op == "dit_sample_hires")        return StageKind::DENOISE_HIRES;
-    // Every VAE-ENCODE op_tag → VAE_ENCODE. Anima names them hires_encode (VAE-encode the ESRGAN
-    // output) and enhance_encode (VAE-encode the init image for the latent-enhance path); older
-    // families used vae_encode / vae_encode_hires.
-    if (op == "vae_encode_hires" ||
-        op == "vae_encode" ||
-        op == "hires_encode" ||
-        op == "enhance_encode" ||
-        // (an inpaint's source and mask into latents: MOSS and Anima)
-        op == "inpaint_encode" ||
-        // (a MOSS reference picture into its clean latent: ref_encode0..3)
-        op.starts_with("ref_encode") ||
-        // Wan I2V: the reference image → the clean conditioning latent frame.
-        op == "image_encode")            return StageKind::VAE_ENCODE;
-    // Wan's NVENC stage IS its finalize (it publishes the job result), and
-    // StageKind must stay in lockstep with the bot's queue_stages ENUM — so it
-    // reports FINALIZE rather than minting a kind the DB would reject.
-    if (op == "encode_video")            return StageKind::FINALIZE;
-    // All VAE-decode op_tags map to VAE_DECODE; the decode reports VAE_DECODE_TILED at runtime via
-    // set_stage_kind() when it actually tiled (VRAM-driven, not a base-vs-hires property).
-    if (op == "vae_decode_final_hires" ||
-        op == "vae_decode_final" ||
-        // H3 decodes two streams from one job: the video VAE and, separately,
-        // the audio VAE. Both are VAE decodes, and VAE_DECODE is already in the
-        // bot's queue_stages ENUM -- minting an AUDIO_DECODE kind here would
-        // make the DB reject the row, which is the same lockstep constraint that
-        // makes Wan's NVENC stage report FINALIZE.
-        op == "audio_decode" ||
-        op == "vae_decode")              return StageKind::VAE_DECODE;
-    // Pipeline-prepare (resolve + materialise the checkpoint bag) and the LoRA
-    // bake. BOTH were unmapped, so every SDXL job emitted an UNKNOWN
-    // queue_stages row for its heaviest cold step — and UNKNOWN is precisely
-    // what a "LOAD_* share of stage-seconds" analysis has to discard, which is
-    // this plan's primary metric. The kinds already existed; only the two
-    // strings were missing.
-    if (op == "load")                    return StageKind::LOAD_CHECKPOINT;
-    // gpu_bake: the SDXL GPU LoRA bake stage. Its per-LoRA LOAD_LORA/BAKE_LORA
-    // rows carry the bake time; this row holds only the remainder.
-    if (op == "bake" || op == "gpu_bake") return StageKind::BAKE_LORA;
-    if (op == "esrgan")                  return StageKind::ESRGAN;
-    if (op == "finalize")                return StageKind::FINALIZE;
-    if (op == "enhance_source")          return StageKind::ENHANCE_SOURCE;
-    // Latent-space hires upscale (the ESRGAN alternative: bilinear-upscale the base latent + renoise).
-    if (op == "hires_latent")            return StageKind::UPSCALE;
-    if (op == "upscale")                 return StageKind::UPSCALE;
-    if (op == "tag")                     return StageKind::TAG;
-    if (op == "bgremove")                return StageKind::BGREMOVE;
-    if (op == "embed_load")              return StageKind::LOAD_EMBED;
-    if (op == "embed")                   return StageKind::EMBED;
-    // The host-storage preparation ahead of a GPU stage (<stage op>_load:
-    // GenerateStageStoragePrep, and the tag, bgremove and upscale preps). It
-    // reads what the stage needs into host memory on the CPU lane. Unmapped, it
-    // was the largest group of UNKNOWN rows there is: 1,452 of the CPU lane's
-    // 1,558 rows in the test bot's last 140 jobs (2026-11-26), 148 s of work
-    // with no name. Last, so that a named load above keeps its own kind.
-    // (the two preparations whose model has a load kind of its own)
-    if (op == "bgremove_load")           return StageKind::LOAD_BGREMOVE;
-    if (op == "upscale_load")            return StageKind::LOAD_ESRGAN;
-    if (constexpr std::string_view load{"_load"};
-        op.size() > load.size() && op.substr(op.size() - load.size()) == load)
-        return StageKind::LOAD_CHECKPOINT;
-    return StageKind::UNKNOWN;
-}
 
 namespace {
 // A slot's tensor is about to be freed on the calling thread, which may never

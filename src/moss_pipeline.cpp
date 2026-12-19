@@ -1839,13 +1839,12 @@ std::pair<int, int> MossPipeline::reference_size(int width, int height, int limi
     return {aligned(width), aligned(height)};
 }
 
-std::string MossPipeline::reference_op(std::size_t index) { return "moss_ref_encode" + std::to_string(index); }
+StageOp MossPipeline::reference_op(std::size_t index) {
+    return StageOp{ModelFamily::Moss, StageStep::RefEncode, StageModifier::None, static_cast<std::uint8_t>(index)};
+}
 
-int MossPipeline::reference_index(const std::string& op) {
-    constexpr std::string_view stem = "moss_ref_encode";
-    if (!op.starts_with(stem) || op.size() != stem.size() + 1) return -1;
-    const char digit = op.back();
-    return digit >= '0' && digit < static_cast<char>('0' + kMaxReferences) ? digit - '0' : -1;
+int MossPipeline::reference_index(const StageOp& op) {
+    return op.is(ModelFamily::Moss, StageStep::RefEncode) && op.reference < kMaxReferences ? op.reference : -1;
 }
 
 torch::Tensor MossPipeline::stage_ref_encode(const GenerateParams& req) {
@@ -2426,19 +2425,21 @@ struct MossRoles {
     bool text = false, denoise = false, decode = false, encode = false, reference = false;
     [[nodiscard]] bool vae() const { return decode || encode; }
 };
-MossRoles moss_roles(const std::string& op, const GenerateParams& request) {
+MossRoles moss_roles(const StageOp& op, const GenerateParams& request) {
     MossRoles roles;
-    roles.text = op == "moss_text_encode";
-    roles.denoise = op.find("dit_sample") != std::string::npos;
-    roles.decode = op.find("vae_decode") != std::string::npos;
+    const auto step = op.step;
+    roles.text = step == StageStep::TextEncode;
+    roles.denoise = op.sampling();
+    roles.decode = step == StageStep::VaeDecode;
     roles.reference = MossPipeline::reference_index(op) >= 0;
-    roles.encode = op == "moss_hires_encode" || op == "moss_enhance_encode" || op == "moss_inpaint_encode" ||
-                   roles.reference || (op == "moss_init_latent" && !request.init_image.empty());
+    roles.encode = step == StageStep::HiresEncode || step == StageStep::EnhanceEncode ||
+                   step == StageStep::InpaintEncode || roles.reference ||
+                   (step == StageStep::InitLatent && !request.init_image.empty());
     return roles;
 }
 }  // namespace
 
-MossPipeline::Masters MossPipeline::masters(const PreparedGenerateHost& prepared, const std::string& op,
+MossPipeline::Masters MossPipeline::masters(const PreparedGenerateHost& prepared, const StageOp& op,
                                             const GenerateParams& request) {
     const auto roles = moss_roles(op, request);
     Masters selection;
@@ -2469,7 +2470,7 @@ std::vector<ContentKey> MossPipeline::plan_components(const Stage& stage, const 
     const Masters& dit, const StageResourcePlan& plan) {
     if (!request.prepared_host) throw std::logic_error("MOSS planning has no prepared host metadata");
     const auto& prepared = *request.prepared_host;
-    const auto roles = moss_roles(stage.op_tag(), request);
+    const auto roles = moss_roles(stage.op(), request);
     const auto dtype = c10::kBFloat16;
     auto reference = stage.model_ref();
     std::vector<ContentKey> components;
@@ -2513,12 +2514,14 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     PlanMeasurement* measured) {
     if (!request.prepared_host) throw std::logic_error("MOSS planning has no prepared host metadata");
     const auto& prepared = *request.prepared_host;
-    const auto op = stage.op_tag();
+    const auto& op = stage.op();
+    const auto& tag = stage.op_tag();
     const auto dtype = c10::kBFloat16;
     const auto roles = moss_roles(op, request);
     const bool text = roles.text, denoise = roles.denoise, decode = roles.decode;
     const bool is_reference = roles.reference;
-    const bool hires = op.find("hires") != std::string::npos;
+    const bool hires = op.step == StageStep::DitSampleHires || op.step == StageStep::HiresEncode
+        || op.step == StageStep::HiresLatent;
     // A reference is encoded at its own size (the CPU stage's prepared picture), not the request's.
     if (is_reference) {
         if (!request.prepared_anima_image) throw std::logic_error("MOSS reference planning has no prepared picture");
@@ -2610,7 +2613,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     for (const auto [tile, batch] : candidates) {
       {
         auto& plan = traced.emplace_back();
-        plan.representation = "moss:" + op + ":" + std::to_string(tile) + ":" + std::to_string(batch);
+        plan.representation = "moss:" + tag + ":" + std::to_string(tile) + ":" + std::to_string(batch);
         plan.tile_width = plan.tile_height = tile;
         plan.tile_batch = batch;
         plan.complete = true;
@@ -2692,19 +2695,19 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
                 : pipeline.stage_dit_sample(meta_request, metadata[0], metadata[1], inpaint, references);
         } else if (text) output = pipeline.stage_text_encode(meta_request);
         else if (decode) output = pipeline.stage_vae_decode(meta_request, metadata.at(0));
-        else if (op == "moss_hires_encode") output = pipeline.stage_hires_encode(meta_request, metadata.at(0));
-        else if (op == "moss_enhance_encode") output = pipeline.stage_encode_init_only(meta_request);
+        else if (op.step == StageStep::HiresEncode) output = pipeline.stage_hires_encode(meta_request, metadata.at(0));
+        else if (op.step == StageStep::EnhanceEncode) output = pipeline.stage_encode_init_only(meta_request);
         else if (is_reference) output = pipeline.stage_ref_encode(meta_request);
-        else if (op == "moss_init_latent") {
+        else if (op.step == StageStep::InitLatent) {
             auto initial = pipeline.stage_init_latent(meta_request);
             output = std::move(initial.noise);
             inpaint_output = std::move(initial.inpaint);
-        } else if (op == "moss_inpaint_encode") {
+        } else if (op.step == StageStep::InpaintEncode) {
             inpaint_output = pipeline.stage_inpaint_encode(meta_request, true);
             output = inpaint_output.clean;
-        } else if (op == "moss_hires_latent") output = pipeline.stage_hires_init(meta_request, metadata.at(0));
-        else if (op == "moss_enhance_source") output = pipeline.stage_decode_init_pixels(meta_request);
-        else throw std::logic_error("MOSS operation has no resource implementation: " + op);
+        } else if (op.step == StageStep::HiresLatent) output = pipeline.stage_hires_init(meta_request, metadata.at(0));
+        else if (op.step == StageStep::EnhanceSource) output = pipeline.stage_decode_init_pixels(meta_request);
+        else throw std::logic_error("MOSS operation has no resource implementation: " + tag);
         // (the one output / pool / activation arithmetic; each storage once)
         auto draft = fb::draft_of(plan);
         fb::finish_trace(draft, trace, {output, inpaint_output.clean, inpaint_output.keep});
@@ -2755,7 +2758,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     return alternatives;
 }
 
-std::vector<TileCandidate> MossPipeline::plan_candidates(const std::string& op, const Gpu& card,
+std::vector<TileCandidate> MossPipeline::plan_candidates(const StageOp& op, const Gpu& card,
                                                          const GenerateParams& request, int width, int height) {
     const auto roles = moss_roles(op, request);
     if (!roles.vae()) return {TileCandidate{}};

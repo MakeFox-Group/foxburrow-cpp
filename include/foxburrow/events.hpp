@@ -13,6 +13,7 @@
 #include "foxburrow/failure.hpp"  // Failure (JobFailed)
 #include "foxburrow/model.hpp"  // ModelRef
 #include "foxburrow/stage_kind.hpp"  // StageKind (stage-timing records)
+#include "foxburrow/stage_op.hpp"  // StageOp (StageStarted, StageProgress)
 
 #include <cstdint>
 
@@ -165,8 +166,8 @@ struct StageStarted {
     std::string stage_id;
     std::string job_id;
     int         gpu_index;
-    std::string op_tag;   // the stage's op TYPE — the live "Generating->Decoding" label derives from
-                          // this, NOT from parsing stage_id (so positional ids "<job>#<index>" are safe)
+    StageOp     op;       // the stage's op — the live "Generating->Decoding" label and the progress
+                          // band derive from this, NOT from parsing stage_id ("<job>#<index>")
 };
 
 // A running stage's progress within itself: the step its sampler is on. Published
@@ -179,7 +180,7 @@ struct StageProgress {
     std::string job_id;
     std::uint64_t attempt_id = 0;   // the stage's: progress of an attempt the job has left is dropped
     int         gpu_index = -1;
-    std::string op_tag;
+    StageOp     op;
     int         step = 0;     // steps done
     int         total = 0;
 };

@@ -1758,7 +1758,7 @@ std::vector<plan::PlanDraft> AnimaPipeline::resource_plans(const Stage& stage, c
     const std::vector<torch::Tensor>& metadata, const AnimaStageSizes* sizes, const GenerateParams& request,
     int width, int height, std::deque<StageResourcePlan>& traced, const std::shared_ptr<PreparedAnimaWeights>& dit,
     const TileCandidate* only) {
-    const auto op = stage.op_tag();
+    const auto& op = stage.op();
     auto components = stage_components(op, request);
     const bool denoise = components.dit;
     components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, InpaintConditioning& inpaint_output) {
@@ -1769,23 +1769,23 @@ std::vector<plan::PlanDraft> AnimaPipeline::resource_plans(const Stage& stage, c
             InpaintConditioning inpaint;
             if (has_inpaint) inpaint = {metadata[4], metadata[5]};
             TextCond conditioning{metadata[0], metadata[1], metadata[2]};
-            output = op.find("hires") != std::string::npos
+            output = op.step == StageStep::DitSampleHires
                 ? pipeline.stage_dit_sample_hires(request, conditioning, metadata[3], inpaint)
                 : pipeline.stage_dit_sample(request, conditioning, metadata[3], inpaint);
         } else if (components.vae_decode) output = pipeline.stage_vae_decode(request, metadata.at(0));
-        else if (op == "anima_hires_encode") output = pipeline.stage_hires_encode(request, metadata.at(0));
-        else if (op == "anima_enhance_encode") output = pipeline.stage_encode_init_only(request);
-        else if (op == "anima_init_latent") {
+        else if (op.step == StageStep::HiresEncode) output = pipeline.stage_hires_encode(request, metadata.at(0));
+        else if (op.step == StageStep::EnhanceEncode) output = pipeline.stage_encode_init_only(request);
+        else if (op.step == StageStep::InitLatent) {
             auto initial = pipeline.stage_init_latent(request);
             output = std::move(initial.noise);
             inpaint_output = std::move(initial.inpaint);
-        } else if (op == "anima_inpaint_encode") {
+        } else if (op.step == StageStep::InpaintEncode) {
             inpaint_output = pipeline.stage_inpaint_encode(request, true);
             output = inpaint_output.clean;
         }
-        else if (op == "anima_hires_latent") output = pipeline.stage_hires_init(request, metadata.at(0));
-        else if (op == "anima_enhance_source") output = pipeline.stage_decode_init_pixels(request);
-        else throw std::logic_error("Anima operation has no resource implementation: " + op);
+        else if (op.step == StageStep::HiresLatent) output = pipeline.stage_hires_init(request, metadata.at(0));
+        else if (op.step == StageStep::EnhanceSource) output = pipeline.stage_decode_init_pixels(request);
+        else throw std::logic_error("Anima operation has no resource implementation: " + stage.op_tag());
     };
     if (!request.prepared_host) throw std::logic_error("Anima planning has no prepared host metadata");
     const auto& weights = request.prepared_host->anima_dit_weights;
@@ -1815,14 +1815,16 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
     return plans;
 }
 
-AnimaPipeline::ComponentPlanRequest AnimaPipeline::stage_components(const std::string& op,
+AnimaPipeline::ComponentPlanRequest AnimaPipeline::stage_components(const StageOp& op,
                                                                     const GenerateParams& request) {
     ComponentPlanRequest components;
-    components.label = op;
-    components.dit = op.find("dit_sample") != std::string::npos;
-    components.vae_decode = op.find("vae_decode") != std::string::npos;
-    components.vae_encode = op.find("encode") != std::string::npos ||
-                            (op == "anima_init_latent" && !request.init_image.empty());
+    components.label = op_tag(op);
+    components.dit = op.sampling();
+    components.vae_decode = op.step == StageStep::VaeDecode;
+    // (the VAE encodes: hires, enhance and inpaint; an init latent's when the request has a picture. A text
+    // encode is planned before this, by diffusion_text_resource_plans)
+    components.vae_encode = op.gate() == GateOp::VaeEncode ||
+                            (op.step == StageStep::InitLatent && !request.init_image.empty());
     return components;
 }
 

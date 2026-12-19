@@ -158,7 +158,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                                                const std::vector<torch::Tensor>& inputs) {
     // (the encoder's plan reads the card's live NVENC pool -- an idle session, the measured session size --
     // so it is never a shared plan; it costs nothing to make)
-    if (stage.op_tag() == "h3_encode_video")
+    if (stage.op().step == StageStep::EncodeVideo)
         return std::vector<StageResourcePlan>{video_encoder_resource_plan(inputs, card.cuda_index())};
     const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage.model_identity());
     const auto prepared = identity ? identity->snapshot() : nullptr;
@@ -173,11 +173,12 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     const auto dtype = family_compute_dtype(ModelFamily::MinimaxH3, dispatcher->config().inference_dtype);
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     const auto& op = stage.op_tag();
+    const auto step = stage.op().step;
     const auto& tuning = runtime_tuning();
     const bool refining = dynamic_cast<const H3RefinePass*>(&stage) != nullptr;
 
     // The text encoder's cached embedding is plain arithmetic: no trace.
-    if (op == "h3_text_encode" && cpu.cached_text) {
+    if (step == StageStep::TextEncode && cpu.cached_text) {
         const auto& cached = *cpu.cached_text;
         const auto state_bytes = cached.states.nbytes();
         const auto tag_bytes = cached.tags.defined() ? cached.tags.nbytes() : 0;
@@ -194,7 +195,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     // (what each trace finishes with is what its stage publishes, stage_decomposers.cpp kSlotH3*: the decodes'
     //  clip and wave and the keyframe rows at slot 0; the text encoder's states and tags, and a sampling
     //  pass's video and audio latents, at slots 0 and 1)
-    request.output_slots = op == "h3_vae_decode" || op == "h3_audio_decode" || op == "h3_image_encode"
+    request.output_slots = step == StageStep::VaeDecode || step == StageStep::AudioDecode || step == StageStep::ImageEncode
         ? std::vector<int>{0} : std::vector<int>{0, 1};
     // The traces' plan objects: their drafts point at them (draft_of), and PlanVariant::compile reads those
     // pointers after the trace returns, so they live until plan_stage does.
@@ -222,7 +223,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         };
     };
 
-    if (op == "h3_vae_decode") {
+    if (step == StageStep::VaeDecode) {
         // Decode graphs depend on their latent and the VAE's layout, not the prompt, sampler or DiT factors
         // which produced that latent.
         if (inputs.size() != 1) throw std::logic_error("H3 video decode input geometry missing");
@@ -304,7 +305,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         return plan::plan_stage(request);
     }
 
-    if (op == "h3_audio_decode") {
+    if (step == StageStep::AudioDecode) {
         if (inputs.size() != 1) throw std::logic_error("H3 audio decode input geometry missing");
         plan::key_source(key, "audio_vae", prepared->bundle.audio_vae);
         const auto latent_sizes = request.tensor("latent", inputs.front());
@@ -336,7 +337,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         return plan::plan_stage(request);
     }
 
-    if (op == "h3_image_encode") {
+    if (step == StageStep::ImageEncode) {
         // Each pass's keyframes, then its ref2va references, as stage_image_encode runs them.
         plan::key_source(key, "video_vae", prepared->bundle.vae);
         plan::key_source(key, "dit", prepared->bundle.primary);
@@ -406,7 +407,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         return plan::plan_stage(request);
     }
 
-    if (op == "h3_text_encode") {
+    if (step == StageStep::TextEncode) {
         const auto& text = *cpu.text;
         plan::key_source(key, "text_encoder", prepared->bundle.text_encoder);
         key.flag("stream_text_encoder", tuning.h3_stream_text_encoder);
@@ -500,7 +501,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         return plan::plan_stage(request);
     }
 
-    if (op != "h3_dit_sample") throw std::logic_error("unknown H3 stage resource declaration: " + op);
+    if (step != StageStep::DitSample) throw std::logic_error("unknown H3 stage resource declaration: " + op);
 
     // ---- the DiT: one pass of the sampler, as MinimaxH3Pipeline::sample_pass runs it: the request's steps
     // at the base geometry, or (the second pass's own stage) the upscaler's copy and forward, the mix, and

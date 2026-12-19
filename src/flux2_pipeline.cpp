@@ -674,14 +674,14 @@ std::vector<ContentKey> Flux2Pipeline::plan_components(const Stage& stage, const
                                                        const StageResourcePlan& plan) {
     if (!request.prepared_host) throw std::logic_error("Flux2 planning has no prepared host metadata");
     const auto& bundle = request.prepared_host->bundle;
-    const auto& op = stage.op_tag();
+    const auto& op = stage.op();
     std::vector<ContentKey> keys;
-    if (op == "flux2_dit_sample") {
+    if (op.step == StageStep::DitSample) {
         auto reference = stage.model_ref(); reference.subkind = ModelSubkind::Flux2Dit;
         keys.push_back({reference, component_representation_hash(
             flux2_dit_payload(bundle.primary.content_tag(), plan.streamed ? plan.prefetch_depth : 0),
             family_fixed_dtype(ModelFamily::Flux2).value(), "flux2_dit")});
-    } else if (op == "flux2_vae_decode") {
+    } else if (op.step == StageStep::VaeDecode) {
         auto reference = stage.model_ref(); reference.subkind = ModelSubkind::Flux2Vae;
         keys.push_back({reference, component_representation_hash(flux2_vae_payload(bundle.vae.content_tag()),
                                                                  c10::kFloat, "vae")});
@@ -695,8 +695,8 @@ std::vector<plan::PlanDraft> Flux2Pipeline::resource_plans(const Stage& stage, c
     if (!request.prepared_host) throw std::logic_error("Flux2 planning has no prepared host metadata");
     const auto& prepared = *request.prepared_host;
     const auto& op = stage.op_tag();
-    const bool denoise = op == "flux2_dit_sample";
-    const bool decode = op == "flux2_vae_decode";
+    const bool denoise = stage.op().step == StageStep::DitSample;
+    const bool decode = stage.op().step == StageStep::VaeDecode;
     if (!denoise && !decode) throw std::logic_error("Flux2 operation has no resource implementation: " + op);
     if (metadata.size() != (denoise ? std::size_t{2} : std::size_t{1}))
         throw std::logic_error("Flux2 " + op + " retained-input declaration is incomplete");

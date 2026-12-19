@@ -851,6 +851,8 @@ Work is engine-first within a tier so one build and one test round cover as much
     a loop: copy unlocked, compare and exchange locked); the retry code is one lambda. Not changed:
     a cohort whose key is given up builds its composite once a second while it waits (the only cause
     of Refused that reaches there; no lane and a stopped planner return before the composite is made).
+  - **AUDIT 12 (a9380cd0) 12-18: 2 LOW fixed** (a newer book's answers now win over the older book's
+    in a full merge; the merge loop ends after four changes of the book), 1 NIT left (a harmless reset).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the
   head loop so a chunk's `delta_s` stays under a fixed 768 MiB. The plan charges the real bytes, so admission
   is not guessed; but the chunk is a fixed number where the stage's own activation budget exists (rule: no

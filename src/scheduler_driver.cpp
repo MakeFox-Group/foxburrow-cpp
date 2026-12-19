@@ -2172,13 +2172,18 @@ void SchedulerDriver::plan_worker() {
                                  error.what());
                 }
             };
-            for (;;) {
+            // (a book that replaced the one copied holds that one's answers already: the build's own answers
+            //  again, then the newer book's, so the newest win a full book. A key whose book changes four
+            //  times during one merge is taken as it stands.)
+            const auto own = book ? book->answers : decltype(book->answers){};
+            for (int pass = 0;; ++pass) {
                 lock.lock();
-                if (!book || book->answers.empty()) break;
+                if (!book || book->answers.empty() || pass == 4) break;
                 const auto found = composite_books_.find(key);
                 auto now_kept = found != composite_books_.end() ? found->second : nullptr;
                 if (!now_kept || now_kept == kept) break;
                 lock.unlock();
+                if (pass > 0) book->answers = own;
                 keep(*now_kept);
                 kept = std::move(now_kept);
             }

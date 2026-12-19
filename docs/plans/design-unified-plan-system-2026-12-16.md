@@ -598,6 +598,21 @@ store), the rest "no variant applies" by tile-loop passes (98), a guard (38), an
 15:53) is fixed and proven (plan-missed-items 2.3). No item closed: this build has 40 minutes; items 3, 4, 5,
 8, 9, 11, 12 close after hours of 0 discards with the trace rate settled.
 
+**P3 READING 12-18 19:13 (glucose restarted 18:59 on the third build of plan item 2.4; the window and the
+plan store restart with it: 14 minutes).** 0 template discards on all 27 ops, 0 `[plan]` discard lines, 0
+`[error]` lines; `/api/v1/plan`: settle_checks 124, differences 0, refusals 0, errors 0, failures 0; keys
+918, variants 1068, traces 1757, evaluations 5865, memo hits 6660. Per op (keys / traces / template answer
+share): sdxl vae_decode 257 / 660 / 0.90, vae_encode 84 / 236 / 0.83, denoise_base 24 / 86 / 0.54,
+denoise_hires 14 / 34 / 0.40, text_encode 22 / 22 / exact; upscale rrdb 76 / 202 / 1.00; tagger 4 / 11 /
+1.00 (5040 answers); ltx vae_decode 24 / 56 / 0.25, dit_sample 6 / 14 / 0.38; h3 dit_sample 3 / 6 / 0.33.
+Every R3 trace was served by a further variant (a symbol's range, a division entry, a loop count class).
+One known defect, not a discard: `h3_dit_sample` forecast 2 misses of 12 (the planned output's storage
+bytes rounded to the alignment; fix written in eefdefb3, in the fourth build now compiling).
+TO READ in step 9 of item 2.4 (key fragmentation): MOSS ops answered no template in this window and made
+one key per trace (`moss_vae_decode` 192 keys, `moss_hires_encode` 80, `moss_init_latent` 38,
+`anima_vae_decode` 23). No item closed: the window is 14 minutes and is about to restart with the fourth
+build.
+
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

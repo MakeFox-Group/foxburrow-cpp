@@ -841,6 +841,11 @@ Work is engine-first within a tier so one build and one test round cover as much
     50 ms (`DetachedAsk::Refused`). NIT: "unshared" said for a build none of whose answers a formed
     cohort reads; "asked" counted before a worker can count the outcome; `build_detached` holds its
     lock once.
+  - **AUDIT 10 (4399e87e) 12-18: 0 CRITICAL, 0 HIGH, 0 MEDIUM; 3 LOW, 2 NIT, all fixed.** A task not
+    queued is let go outside the lock; a key's book that changed while a build's merge was copied is
+    read again where it is replaced; a cohort refused because its key is given up until read is asked
+    again after a second; the task's id held in a local; a failed merge said and the build's own
+    answers kept.
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the
   head loop so a chunk's `delta_s` stays under a fixed 768 MiB. The plan charges the real bytes, so admission
   is not guessed; but the chunk is a fixed number where the stage's own activation budget exists (rule: no

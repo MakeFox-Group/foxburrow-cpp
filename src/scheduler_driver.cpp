@@ -1768,9 +1768,18 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
                                                                     : fb::phantom_like(like, like.sizes().vec()));
                 }
             }
-            // (its key being built for another cohort: asked again shortly; refused: not again)
-            if (build_detached(composite, std::move(inputs), cuda, std::move(members), &asked) == DetachedAsk::Busy)
-                again();
+            // (its key being built for another cohort: asked again shortly. Refused, the key given up until a
+            //  cohort reads it: asked again after a second, by when one may have)
+            switch (build_detached(composite, std::move(inputs), cuda, std::move(members), &asked)) {
+                case DetachedAsk::Queued: break;
+                case DetachedAsk::Busy: again(); break;
+                case DetachedAsk::Refused: {
+                    std::lock_guard lock(plan_mu_);
+                    if (const auto entry = cohort_ahead_asked_.find(asked); entry != cohort_ahead_asked_.end())
+                        entry->second.next = now + std::chrono::seconds(1);
+                    break;
+                }
+            }
         } catch (const SdxlCohortUnavailable& unavailable) {
             // (a peer whose conditioning is not published yet)
             spdlog::debug("[plan-build] cohort ahead not asked: {}", unavailable.what());
@@ -1792,7 +1801,8 @@ SchedulerDriver::DetachedAsk SchedulerDriver::build_detached(
         if (Gpus::instance().lane(static_cast<int>(index)).card().cuda_index() == cuda) lane = static_cast<int>(index);
     if (lane < 0 || !composite) return DetachedAsk::Refused;
     auto key = composite_key(*composite, cuda, members.size());
-    PlanTask superseded;   // (let go outside the lock)
+    // (both let go outside the lock, whichever way this ends: a task not queued holds the inputs)
+    PlanTask superseded, task;
     bool took_place = false;
     {
         std::lock_guard lock(plan_mu_);
@@ -1800,7 +1810,6 @@ SchedulerDriver::DetachedAsk SchedulerDriver::build_detached(
         // (none past the row's limit until it is read)
         if (const auto misses = composite_misses_.find(key);
             misses != composite_misses_.end() && misses->second >= kPlanReplayAttempts) return DetachedAsk::Refused;
-        PlanTask task;
         task.stage = std::move(composite);
         task.lane = lane;
         task.inputs = std::move(inputs);
@@ -1829,10 +1838,11 @@ SchedulerDriver::DetachedAsk SchedulerDriver::build_detached(
             took_place = true;
             try { plan::count_ahead("sdxl_cohort", "superseded"); } catch (...) {}
         } else {
-            task.id = ++plan_task_serial_;
+            const auto id = ++plan_task_serial_;
+            task.id = id;
             task.detached = key;
             plan_queue(task.klass).push_back(std::move(task));
-            detached_builds_.emplace(std::move(key), DetachedBuild{cuda, plan_task_serial_});
+            detached_builds_.emplace(std::move(key), DetachedBuild{cuda, id});
             // (counted before a worker can count what came of it)
             if (ahead) try { plan::count_ahead("sdxl_cohort", "asked"); } catch (...) {}
         }
@@ -2150,18 +2160,27 @@ void SchedulerDriver::plan_worker() {
             const auto cohort_asked = std::move(task.cohort_asked);
             task = {};   // (the stage, its members and inputs let go outside the lock)
             std::shared_ptr<const PlanBook> replaced;   // (let go outside the lock)
-            if (book && !book->answers.empty()) {
-                // (the key's other answers kept beside this build's: other cohorts' sizes and layouts. Copied
-                //  outside the lock; this is the key's one build, so the book read here is the one replaced)
-                std::shared_ptr<const PlanBook> kept;
-                lock.lock();
-                if (const auto found = composite_books_.find(key); found != composite_books_.end()) kept = found->second;
-                lock.unlock();
-                if (kept)
-                    for (const auto& [memo_key, answer] : kept->answers) {
+            // (the key's other answers kept beside this build's: other cohorts' sizes and layouts. Copied
+            //  outside the lock from the book the key has now; one that has changed by the time this build's
+            //  is put in its place -- a second build of the key, after a card's builds were written off -- is
+            //  read again there)
+            std::shared_ptr<const PlanBook> kept;
+            const auto keep = [&](const PlanBook& other) {
+                try {
+                    for (const auto& [memo_key, answer] : other.answers) {
                         if (book->answers.size() >= kCompositeBookAnswers) break;
                         book->answers.emplace(memo_key, answer);
                     }
+                } catch (const std::exception& error) {
+                    spdlog::warn("[plan-build] composite {}: its key's earlier answers not all kept: {}", key,
+                                 error.what());
+                }
+            };
+            if (book && !book->answers.empty()) {
+                lock.lock();
+                if (const auto found = composite_books_.find(key); found != composite_books_.end()) kept = found->second;
+                lock.unlock();
+                if (kept) keep(*kept);
             }
             lock.lock();
             // (one that ended with nothing for a reason that may pass -- a peer not prepared, a product not on
@@ -2195,7 +2214,11 @@ void SchedulerDriver::plan_worker() {
                 else
                     spdlog::debug("[plan-build] composite {}: still not read after a job end's build", key);
             }
-            if (book && !book->answers.empty()) replaced = std::exchange(composite_books_[key], std::move(book));
+            if (book && !book->answers.empty()) {
+                auto& slot = composite_books_[key];
+                if (slot && slot != kept) keep(*slot);
+                replaced = std::exchange(slot, std::move(book));
+            }
             lock.unlock();
             replaced.reset();
             wake();

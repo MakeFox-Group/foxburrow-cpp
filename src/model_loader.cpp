@@ -2,6 +2,8 @@
 
 #include "foxburrow/model_loader.hpp"
 
+#include "foxburrow/stage_resource_plan.hpp"   // StageResourcePlanScope: the plan's prepared masters
+
 #include <stdexcept>
 
 namespace foxburrow {
@@ -108,6 +110,52 @@ void drop_component(const ComponentPayloadHash& payload, torch::Device device, c
 bool resident_on(const ContentKey& key, const Gpu& card) {
     const auto master = ModelCache::system().find(key);
     return master && master->resident_on(card);
+}
+
+void require_preparation_thread(std::string_view what) {
+    if (fb::ExecutionScope::current())
+        throw std::logic_error(std::string(what) + " preparation cannot run inside a GPU execution");
+}
+
+std::optional<ModelEntry> ready_unit_or_default(ModelKind kind, const std::string& name) {
+    const std::string chosen = name.empty() ? default_unit_name(kind) : name;
+    if (chosen.empty()) return std::nullopt;
+    return ready_unit(kind, chosen);
+}
+
+ModelEntry ready_unit_named(ModelKind kind, const std::string& name, std::string_view what) {
+    auto unit = ready_unit_or_default(kind, name);
+    if (!unit)
+        throw std::runtime_error(name.empty() ? "no " + std::string(what) + " is installed"
+                                              : std::string(what) + " not found: '" + name + "'");
+    return std::move(*unit);
+}
+
+ContentKey unit_key(const ModelEntry& unit, ModelSubkind kind, c10::ScalarType dtype, std::string_view tag,
+                    std::string_view extra) {
+    if (unit.sha256.empty()) throw std::logic_error("unit_key: '" + unit.name + "' has no registered content");
+    ContentKey key;
+    key.ref = ModelRef{ModelFamily::Unknown, kind, unit.name};
+    const std::string payload = extra.empty() ? unit.sha256 : unit.sha256 + ":" + std::string(extra);
+    key.hash = component_representation_hash(payload_hash_of(payload), dtype,
+                                             tag.empty() ? std::string(kind_row(kind).subkind_name) : std::string(tag));
+    return key;
+}
+
+bool prepared_is_warm(const ContentKey& key) {
+    auto& pool = ModelCache::system().pool_for(key.type());
+    return static_cast<bool>(pool.get(key)) || pool.producing(key);
+}
+
+std::shared_ptr<ModelBase> prepared_from_plan(ModelSubkind kind, std::string_view label) {
+    const auto plan = StageResourcePlanScope::current();
+    if (!plan)
+        throw std::logic_error(std::string(to_string(kind)) + " GPU execution has no admitted resource plan");
+    for (const auto& candidate : plan->prepared_models)
+        if (candidate && candidate->key().ref.subkind == kind && (label.empty() || candidate->key().ref.label == label))
+            return candidate;
+    throw std::logic_error(std::string(to_string(kind)) + " GPU execution has no prepared master" +
+                           (label.empty() ? std::string{} : " '" + std::string(label) + "'"));
 }
 
 }  // namespace foxburrow

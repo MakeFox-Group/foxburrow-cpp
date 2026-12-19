@@ -104,7 +104,7 @@ torch::Tensor sdxl_esrgan_upscale(
         throw std::logic_error("SDXL upscale input was not transferred to its placed stage device");
     report_active_stage(esrgan_dev, PipelineStage::Upscaling);
 
-    auto slot = global_upscaler_cache().get_slot(upscaler_name, esrgan_dev);
+    auto slot = upscaler_on(esrgan_dev, upscaler_name);
     auto& net = slot.net;
 
     // CONSERVATIVE budget — this in-pipeline ESRGAN forward runs with the

@@ -2324,7 +2324,7 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
         lim["max_output_edge"] = foxburrow::max_output_edge_limit_value();
         lim["max_input_edge"]  = foxburrow::max_input_edge_limit();
         nlohmann::json sc = nlohmann::json::array();
-        for (const auto& nm : global_upscaler_cache().available_names())
+        for (const auto& nm : foxburrow::ready_unit_names(foxburrow::ModelKind::Upscaler))
             sc.push_back(nm);
         lim["upscalers"] = std::move(sc);
         head["limits"] = std::move(lim);
@@ -6815,7 +6815,7 @@ void handle_one_request(
                             // the bot picks the name ("RealESRGAN_x2plus") and so
                             // already knows the factor it implies.
                             nlohmann::json sc = nlohmann::json::array();
-                            for (const auto& nm : global_upscaler_cache().available_names())
+                            for (const auto& nm : foxburrow::ready_unit_names(foxburrow::ModelKind::Upscaler))
                                 sc.push_back(nm);
                             lim["upscalers"] = std::move(sc);
                             welcome["limits"] = std::move(lim);
@@ -8716,7 +8716,7 @@ void handle_one_request(
                 continue;
             }
             if (req.method() == http::verb::get && path_only == "/upscalers") {
-                auto names = global_upscaler_cache().available_names();
+                auto names = foxburrow::ready_unit_names(foxburrow::ModelKind::Upscaler);
                 std::sort(names.begin(), names.end());
                 nlohmann::json arr = nlohmann::json::array();
                 for (const auto& n : names) {

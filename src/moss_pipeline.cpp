@@ -2309,7 +2309,7 @@ torch::Tensor MossPipeline::stage_esrgan_upscale(const GenerateParams& req, cons
     const auto [hr_w, hr_h] = hires_size(req);
     auto image01 = ((base.to(device, torch::kFloat32).clamp(-1.0f, 1.0f) + 1.0f) * 0.5f).contiguous();
     // (this stage is built only for a job that names its upscaler)
-    auto slot = global_upscaler_cache().get_slot(req.hires_upscaler, device);
+    auto slot = upscaler_on(device, req.hires_upscaler);
     auto& net = slot.net;
     auto result = esrgan_tiled_upscale(device, device.is_cuda() ? &Gpus::instance().card(device.index()) : nullptr,
         slot, net, image01, {}, 0, 1, 10, false);

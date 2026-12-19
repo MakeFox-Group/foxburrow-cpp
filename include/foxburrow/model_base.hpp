@@ -317,6 +317,13 @@ public:
     // VAE's, a component's code default). Asked of the key, never answered by a subclass.
     [[nodiscard]] double evict_priority() const;
 
+    // What the kind derived once from its master and its callers read (an embedder's identity, a tagger's
+    // blueprint): empty for a model that carries none. Read through facts_of<T> (model_loader.hpp).
+    [[nodiscard]] virtual const std::any& facts() const noexcept {
+        static const std::any none;
+        return none;
+    }
+
     // Does this model BLOCK-STREAM its weights rather than hold them all
     // resident? (LTX DiT, Wan, Flux2/Z-Image DiT + Qwen3.)
     //
@@ -725,7 +732,7 @@ public:
           facts_(std::move(facts)), private_copy_(spec_.private_copy) {}
 
     [[nodiscard]] const LoadSpec& spec() const noexcept { return spec_; }
-    [[nodiscard]] const std::any& facts() const noexcept { return facts_; }
+    [[nodiscard]] const std::any& facts() const noexcept override { return facts_; }
     [[nodiscard]] bool streamed() const noexcept override { return spec_.streamed; }
     // Set once, never cleared: the slot decision is the same for every requester of this key.
     [[nodiscard]] bool needs_private_copy() const noexcept override {

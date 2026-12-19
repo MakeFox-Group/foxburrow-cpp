@@ -1040,13 +1040,13 @@ public:
         : Stage(target->job_id(), "upscale_load", SchedulingClass::Upscale, target->model_ref()),
           target_(target), image_(std::move(image)) { declare_output({0, 1}); }
     StageRole role() const override { return StageRole::Prep; }
-    bool prep_is_warm() const override { return global_upscaler_cache().is_warm(model_ref().label); }
+    bool prep_is_warm() const override { return upscaler_is_warm(model_ref().label); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();
         if (!target) throw std::logic_error("upscale preparation lost its target stage");
         auto storage = std::make_shared<PreparedHostStorage>();
-        storage->owners.push_back(global_upscaler_cache().prepare(model_ref().label));
+        storage->owners.push_back(prepare_upscaler(model_ref().label));
         auto image = decode_image_bytes(image_, false);
         if (image.dim() != 3 || image.size(2) < 3)
             throw std::invalid_argument("upscale needs an RGB image");

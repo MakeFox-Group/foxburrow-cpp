@@ -15,6 +15,7 @@
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_base.hpp"
 #include "foxburrow/model_cache.hpp"       // masters live in ModelPool
+#include "foxburrow/model_registry.hpp"    // ModelEntry: a unit kind's file
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/pcie_topology.hpp"
 #include "foxburrow/residency.hpp"
@@ -26,6 +27,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <any>
 #include <chrono>
 #include <cstddef>
 #include <memory>
@@ -305,5 +307,54 @@ void drop_component(const ComponentPayloadHash& payload, torch::Device device, c
 
 // Whether the master `key` names has a copy on `card` (VAECache::has_entry's replacement).
 bool resident_on(const ContentKey& key, const Gpu& card);
+
+// ---------------------------------------------------------------------------
+// Unit kinds: a model made from one Ready registry unit (the upscaler, the background remover, the two
+// embedders, the tagger). Each kind writes only its key and its produce; finding the file, the warm test,
+// the plan lookup and the device copy are these, once (the five caches each kept their own).
+
+// Disk preparation never occupies a GPU execution (REQUIREMENTS 17): throws std::logic_error naming `what`.
+void require_preparation_thread(std::string_view what);
+
+// The Ready unit `name` names (empty: the kind's default unit, default_unit_name), or nullopt.
+std::optional<ModelEntry> ready_unit_or_default(ModelKind kind, const std::string& name);
+// The same, or a std::runtime_error naming `what` and the name.
+ModelEntry ready_unit_named(ModelKind kind, const std::string& name, std::string_view what);
+
+// A unit-made master's identity: the unit's registered content (its sha256: nothing is hashed for a key), the
+// representation's dtype and tag (the kind's row subkind when empty), and further registered content the master
+// folds (`extra`: the tagger's labels file). Labelled by the unit's name.
+ContentKey unit_key(const ModelEntry& unit, ModelSubkind kind, c10::ScalarType dtype, std::string_view tag = {},
+                    std::string_view extra = {});
+
+// Whether preparing `key` reads no disk itself: pooled, or a peer producing it now (a latch wait). Asked by
+// key, so a name never prepared since boot answers truly.
+bool prepared_is_warm(const ContentKey& key);
+
+// The master this stage's committed plan prepared of `kind` (`label` empty: the only one). No plan, or no such
+// master, is a std::logic_error: a GPU stage never reads a disk for a model its preparation did not own.
+std::shared_ptr<ModelBase> prepared_from_plan(ModelSubkind kind, std::string_view label);
+
+// A prepared master as the kind it must be (a std::logic_error naming the key otherwise).
+template <class Module>
+std::shared_ptr<Model<Module>> model_of(const std::shared_ptr<ModelBase>& prepared) {
+    auto model = std::dynamic_pointer_cast<Model<Module>>(prepared);
+    if (!model) throw std::logic_error("loader: " + (prepared ? prepared->key().describe() : std::string("no model")) +
+                                       " is not a master of the kind asked");
+    return model;
+}
+
+// The facts a kind derived from its master (ModelBase::facts), as T, or a std::logic_error naming the key.
+template <class T>
+const T& facts_of(const ModelBase& model) {
+    const T* facts = std::any_cast<T>(&model.facts());
+    if (!facts) throw std::logic_error("loader: " + model.key().describe() + " carries no facts of the kind asked");
+    return *facts;
+}
+template <class T>
+const T& facts_of(const std::shared_ptr<ModelBase>& model) {
+    if (!model) throw std::logic_error("loader: facts asked of no model");
+    return facts_of<T>(*model);
+}
 
 }  // namespace foxburrow

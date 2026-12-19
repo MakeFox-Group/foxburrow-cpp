@@ -240,19 +240,25 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
         const auto& dev = config_.devices[i];
         const auto& gcfg = i < config_.per_gpu.size() ? config_.per_gpu[i] : GpuConfig{};
         for (const auto& m : gcfg.pinned_models) {
-            // Route pin to whichever cache owns this model name. A name
-            // could in principle exist in multiple caches; we pin in all
-            // matching ones so the operator can name freely in INI.
+            // Pinned as every kind with a unit of this name: the operator names freely in the INI.
             // (a pin is a NAME's policy: it is set for a unit on disk, ready or still to be hashed)
             const auto on_disk = [&](ModelKind kind) {
                 const auto names = registry_->unit_names(kind);
                 return std::find(names.begin(), names.end(), m) != names.end();
             };
-            if (on_disk(ModelKind::Upscaler)) { global_upscaler_cache().pin_model(m, dev); say("upscaler", m, dev); }
-            if (on_disk(ModelKind::Tagger)) { global_tagger_cache().pin_model(m, dev); say("tagger", m, dev); }
-            if (on_disk(ModelKind::BgRemover)) { global_bgremover_cache().pin_model(m, dev); say("bgremover", m, dev); }
-            if (on_disk(ModelKind::VisionEmbedder)) { global_embedder_cache().pin_model(m, dev); say("vision encoder", m, dev); }
-            if (on_disk(ModelKind::TextEmbedder)) { global_text_embedder_cache().pin_model(m, dev); say("text embedder", m, dev); }
+            // (the card keeps the pin by kind and name: the loader asks it of every copy it registers later)
+            Gpu& card = Gpus::instance().card(dev.index());
+            if (on_disk(ModelKind::Upscaler)) { card.pin_policy(ModelSubkind::Upscaler, m); say("upscaler", m, dev); }
+            if (on_disk(ModelKind::Tagger)) { card.pin_policy(ModelSubkind::Tagger, m); say("tagger", m, dev); }
+            if (on_disk(ModelKind::BgRemover)) { card.pin_policy(ModelSubkind::Bgremover, m); say("bgremover", m, dev); }
+            if (on_disk(ModelKind::VisionEmbedder)) {
+                card.pin_policy(ModelSubkind::Gemma4Vision, m);
+                say("vision encoder", m, dev);
+            }
+            if (on_disk(ModelKind::TextEmbedder)) {
+                card.pin_policy(ModelSubkind::Qwen3TextEmbedder, m);
+                say("text embedder", m, dev);
+            }
         }
     }
 
@@ -347,7 +353,7 @@ void Dispatcher::warm_pinned_models() {
             }
             if (upscalers_avail.count(m) || bgrs_avail.count(m) || embedders_avail.count(m) || texts_avail.count(m)) {
                 try {
-                    if (upscalers_avail.count(m)) (void)global_upscaler_cache().prepare(m);
+                    if (upscalers_avail.count(m)) (void)prepare_upscaler(m);
                     else if (bgrs_avail.count(m)) (void)global_bgremover_cache().prepare(m);
                     else if (embedders_avail.count(m)) (void)global_embedder_cache().prepare(m);
                     else (void)global_text_embedder_cache().prepare(m);

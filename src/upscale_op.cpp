@@ -39,7 +39,7 @@ UpscaleResult run_upscale(const UpscaleParams& params, torch::Device device,
     int eff_tile_batch = 1;
 
     // ---- Pick model + engine ---------------------------------------------
-    auto slot = global_upscaler_cache().get_slot(out.resolved_upscaler, device);
+    auto slot = upscaler_on(device, out.resolved_upscaler);
     auto& net = slot.net;
     out.model_scale = net->scale_;
 

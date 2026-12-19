@@ -339,9 +339,8 @@ public:
     //
     // `is_resident` is supplied by the caller — it knows which cache holds
     // the model. E.g. for an upscaler `RealESRGAN_x2plus`:
-    //     [](Device d) { return global_upscaler_cache().has("RealESRGAN_x2plus", d); }
-    // For the override VAE:
-    //     [](Device d) { return global_vae_cache().has_entry(file, "", d); }
+    //     [&](Device d) { return resident_on(key, Gpus::instance().card(d.index())); }
+    // with `key` the master's ContentKey (model_loader.hpp; the override VAE's likewise).
     //
     // `preferred_local` (optional) is the device the caller is already
     // running on. If set, ties between Tier-1 candidates break in favor

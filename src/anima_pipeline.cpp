@@ -69,7 +69,7 @@
 #include "foxburrow/vae_tile_selector.hpp"       // pick_vae_tile_encode/decode — cost-scored, driver-truth
 #include "foxburrow/fbcache.hpp"                 // First-Block-Cache — per-gen DiT block-skip acceleration
 #include "foxburrow/runtime_tuning.hpp"          // INI [anima] toggles (fp8, cfg-interval)
-#include "foxburrow/upscaler_cache.hpp"         // global_upscaler_cache (RealESRGAN hires)
+#include "foxburrow/upscaler_cache.hpp"         // upscaler_on (RealESRGAN hires)
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>   // at::cuda::getDeviceProperties (fp8 per-arch key)
@@ -1549,7 +1549,7 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
     auto img01 = ((base_pm1.to(dev, torch::kFloat32).clamp(-1.0f, 1.0f) + 1.0f) * 0.5f).contiguous();
 
     // (this stage is built only for a job that names its upscaler)
-    auto slot = global_upscaler_cache().get_slot(req.hires_upscaler, dev);
+    auto slot = upscaler_on(dev, req.hires_upscaler);
     auto& net = slot.net;
 
     auto up_res = esrgan_tiled_upscale(

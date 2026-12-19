@@ -5,6 +5,7 @@
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
 #include "foxburrow/residency.hpp"
 #include "foxburrow/upscaler_cache.hpp"
+#include "foxburrow/model_loader.hpp"
 
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/convolution_plan.hpp"
@@ -31,322 +32,123 @@
 
 namespace foxburrow {
 
-// One immutable, funded host representation serves every physical GPU.
-class UpscalerModel final : public Model<RRDBNet> {
-public:
-    // `pinned` is a PREDICATE over the target card, not a bool snapshot.
-    //
-    // A snapshot froze the pin state sampled at the FIRST get_slot into the
-    // master, and the pool producer does not re-run on a hit — so a pin
-    // registered afterwards never reached a copy materialised later, and a
-    // model that was evicted and reloaded came back unpinned. The ContentKey is
-    // device-independent while the pin set is keyed name|device, so the frozen
-    // flag also leaked sideways: a master first created pinned for cuda:0
-    // registered pinned=true on cuda:1.
-    using PinPredicate = std::function<bool(int cuda_index)>;
-    UpscalerModel(ContentKey key, FileContentIdentity source,
-                  std::string label, PinPredicate pinned)
-        : Model<RRDBNet>(std::move(key)),
-          source_(std::move(source)), label_(std::move(label)), pinned_(std::move(pinned)) {}
-
-    // host_bytes() now comes from Model<RRDBNet>'s default -- master_.bytes().
-
-public:
-    void produce_host_master(ModelPool::Preparation& preparation) {
-        if (master()) throw std::logic_error("upscaler master was already prepared");
-        // Inspect pickle tensor geometry without reading any weight payload.
-        // All source storages and final channels-last fp16 storage must fit
-        // together before the first physical weight allocation or disk read.
-        const auto plan = inspect_pth_state_dict(source_.path, source_.version);
-        const auto shape = build_rrdbnet_from_state_dict(plan.tensors, label_);
-        arch_ = Arch{shape->scale_, shape->num_feat_,
-                     static_cast<int>(shape->body->size()), shape->num_grow_ch_};
-        std::size_t destination_bytes = 0;
-        const auto measure = [&](const auto& named) {
-            for (const auto& kv : named) {
-                const auto elements = static_cast<std::size_t>(fb::weight_numel(kv.value()));
-                if (elements > SIZE_MAX / sizeof(std::uint16_t))
-                    throw std::overflow_error("upscaler master geometry overflow");
-                const auto bytes = HostWeightSlab::aligned_bytes(elements * sizeof(std::uint16_t));
-                if (bytes > SIZE_MAX - destination_bytes)
-                    throw std::overflow_error("upscaler master layout overflow");
-                destination_bytes += bytes;
-            }
-        };
-        measure(shape->named_parameters());
-        measure(shape->named_buffers());
-        if (plan.storage_bytes > SIZE_MAX - destination_bytes)
-            throw std::overflow_error("upscaler preparation peak overflow");
-        preparation.reserve(plan.storage_bytes + destination_bytes);
-        auto state = load_pth_state_dict(source_.path, source_.version,
-            [&](std::size_t bytes) { return preparation.storage(bytes); });
-        const auto net = build_rrdbnet_from_state_dict(state, label_);
-        auto weights = std::make_shared<Weights>(label_, "", torch::kHalf, -1);
-        weights->retain_preparation(preparation.storage(destination_bytes));
-        if (!weights->reserve_storage(destination_bytes))
-            throw std::runtime_error("upscaler master allocation failed");
-        const auto stash = [&](const auto& named) {
-            for (const auto& kv : named) {
-                // Copy and convert directly into the final slab. NHWC staging
-                // followed by a view produces channels-last without a second
-                // fp16 tensor or an unfunded temporary layout conversion.
-                const auto& tensor = kv.value();
-                auto stored = fb::weight_sizes(tensor).size() == 4
-                    ? weights->stage_host(tensor.permute({0, 2, 3, 1}), torch::kHalf)
-                        .permute({0, 3, 1, 2})
-                    : weights->stage_host(tensor, torch::kHalf);
-                weights->insert(kv.key(), std::move(stored));
-            }
-        };
-        stash(net->named_parameters());
-        stash(net->named_buffers());
-        weights->finalize();
-        set_master(std::move(weights));
-    }
-
-protected:
-    DeviceCopy materialise(Gpu& g) override {
-        fb::AllocOwnerScope _own(alloc_owner_ref());
-        // WEIGHTS lifetime + NAMED tenant — same hole, same fix as the
-        // bgremover (see bgremover_cache.cpp): without these the ESRGAN
-        // weights load as anonymous TRANSIENT bytes that VMM reclaims at
-        // stage boundaries out from under the retained DeviceCopy.
-        fb::LifetimeScope     _fb_weights(fb::Lifetime::Weights);
-        // "rrdbnet" to MATCH the ComponentTenancy row's subkind below — the
-        // arena slot is named by this tenant string and pin_tenant looks it
-        // up by the row's derivation; a mismatch re-creates the unprotected
-        // state with extra steps.
-        fb::WeightTenantScope _fb_tenant(component_tenant(label_, "rrdbnet"));
-        const torch::Device dev = g.device();
-        // Time the cold load as its own LOAD_ESRGAN row so it is not folded
-        // into the ESRGAN stage. No-op outside a stage run (e.g. prewarm).
-        ComponentLoadScope load_scope(StageKind::LOAD_ESRGAN, label_);
-        // The producer installed this. Absent means the master was published
-        // without its weights, and pouring garbage into a module would be far
-        // harder to diagnose than saying so here.
-        TORCH_CHECK(master(),
-                    "upscaler '", label_, "': host master is absent -- "
-                    "produce_host_master() did not run before materialise");
-
-        // PHASE B: build the shape, then pour the master in. No disk, no parse,
-        // no dtype conversion -- every tensor below is already what the card
-        // wants, so each copy_ is a straight H2D.
-        auto net = [&] {
-            ShapeModuleConstructionScope shape;
-            return std::make_shared<RRDBNet>(
-                arch_.scale, 3, 3, arch_.num_feat, arch_.num_block, arch_.num_grow_ch);
-        }();
-        (*net)->eval();
-        // Weights::load_into, NOT a hand-rolled copy_ loop: it DMAs through
-        // PinnedStagingRing::copy_h2d (a copy_ loop bypasses the pinned staging
-        // ring, which is the path this master exists to make fast) and reports
-        // missing/unused so a master that disagrees with its module says so
-        // instead of silently half-filling it.
-        {
-            torch::NoGradGuard ng;
-            const auto source = master();
-            for (auto& parameter : (*net)->named_parameters()) {
-                const auto* tensor = source->get(parameter.key());
-                TORCH_CHECK(tensor, "upscaler host source missing ", parameter.key());
-                bind_inference_tensor(parameter.value(), at::empty_strided(fb::weight_sizes(*tensor), fb::weight_strides(*tensor),
-                    tensor->options().device(dev)));
-            }
-            const auto st = source->load_into(**net, dev, torch::kHalf);
-            TORCH_CHECK(st.missing.empty(),
-                        "upscaler '", label_, "': host master is missing ",
-                        st.missing.size(), " tensor(s), first '",
-                        st.missing.front(), "' -- phase A and phase B disagree "
-                        "about the module's shape");
-        }
-        const std::size_t footprint = resident_module_bytes(**net, dev);
-
-        DeviceCopy copy(net, footprint);
-        // Register with the per-card ledger so eviction and /vram see it, and
-        // stamp the token onto the copy -- that is what the callers' keep-sets
-        // read. Residency is per-card, so the token belongs to the copy.
-        if (g.has_residency()) {
-            ComponentTenancy re;
-            re.family  = "upscaler";
-            re.subkind = "rrdbnet";
-            re.label   = label_;
-            // Asked at MATERIALISE time, per card — see the ctor. This is the
-            // config's "keep this upscaler resident on this card", which outlives
-            // any one stage, so it lives on the tenancy rather than in a guard.
-            re.pinned_by_policy = pinned_ && pinned_(g.cuda_index());
-            re.bytes   = footprint;
-            re.payload = key().hash;   // content identity, so two requests for the
-                                       // same file share one entry rather than two
-            // Must RELEASE, not merely report. The registry drops its Entry
-            // when the hook returns true, so without drop_copy() the DeviceCopy
-            // stays resident with nothing accounting for its bytes -- the
-            // ledger reports memory freed that is still allocated.
-            // weak_from_this(), not `this` — the pool can now reap a master, so a
-            // raw capture would leave this hook calling into freed memory.
-            std::weak_ptr<ModelBase> wself = this->weak_from_this();
-            re.unload  = [wself, idx = g.cuda_index()]() -> bool {
-                const auto self = wself.lock();
-                return !self || self->drop_copy_idx(idx);
-            };
-            copy.set_token(g.register_model(std::move(re)));
-        }
-        spdlog::info("upscaler: loaded {} on {} (fp16, channels_last, {:.1f} MiB)",
-                     label_, dev.str(), footprint / (1024.0 * 1024.0));
-        return copy;
-    }
-
-private:
-    // The ctor arguments phase B needs to rebuild the shape. Captured in phase A
-    // while the file is open, because HostWeights holds WEIGHTS, not structure.
-    struct Arch { int scale = 4, num_feat = 64, num_block = 23, num_grow_ch = 32; };
-
-    FileContentIdentity source_;
-    std::string           label_;
-    PinPredicate          pinned_;
-    Arch                  arch_{};
-};
-
-
 namespace {
 
-std::string key_of(const std::string& name, torch::Device device) {
-    return name + "|" + device.str();
+// THE KIND (plan 9.1): an RRDB net from one Ready .pth unit. Its master is made in preparation (one funded
+// peak: the pickle's storages and the final channels-last fp16 slab together, before the first weight read),
+// and every device copy is built and poured from it by the one loader (model_loader.hpp).
+ContentKey upscaler_key(const ModelEntry& unit) {
+    return unit_key(unit, ModelSubkind::Upscaler, torch::kHalf, "rrdbnet:channels-last");
+}
+
+std::shared_ptr<ModelBase> produce_upscaler(ModelPool::Preparation& preparation, const ModelEntry& unit,
+                                            const ContentKey& key) {
+    const auto source = content_identity(unit);
+    const std::string& label = unit.name;
+    // Inspect pickle tensor geometry without reading any weight payload. All source storages and final
+    // channels-last fp16 storage must fit together before the first physical weight allocation or disk read.
+    const auto plan = inspect_pth_state_dict(source.path, source.version);
+    const auto shape = build_rrdbnet_from_state_dict(plan.tensors, label);
+    // (the constructor arguments a device copy rebuilds the shape from: the master holds weights, not structure)
+    const int scale = shape->scale_, num_feat = shape->num_feat_, num_grow_ch = shape->num_grow_ch_;
+    const int num_block = static_cast<int>(shape->body->size());
+    std::size_t destination_bytes = 0;
+    const auto measure = [&](const auto& named) {
+        for (const auto& kv : named) {
+            const auto elements = static_cast<std::size_t>(fb::weight_numel(kv.value()));
+            if (elements > SIZE_MAX / sizeof(std::uint16_t))
+                throw std::overflow_error("upscaler master geometry overflow");
+            const auto bytes = HostWeightSlab::aligned_bytes(elements * sizeof(std::uint16_t));
+            if (bytes > SIZE_MAX - destination_bytes)
+                throw std::overflow_error("upscaler master layout overflow");
+            destination_bytes += bytes;
+        }
+    };
+    measure(shape->named_parameters());
+    measure(shape->named_buffers());
+    if (plan.storage_bytes > SIZE_MAX - destination_bytes)
+        throw std::overflow_error("upscaler preparation peak overflow");
+    preparation.reserve(plan.storage_bytes + destination_bytes);
+    auto state = load_pth_state_dict(source.path, source.version,
+        [&](std::size_t bytes) { return preparation.storage(bytes); });
+    const auto net = build_rrdbnet_from_state_dict(state, label);
+    auto weights = std::make_shared<Weights>(label, "", torch::kHalf, -1);
+    weights->retain_preparation(preparation.storage(destination_bytes));
+    if (!weights->reserve_storage(destination_bytes))
+        throw std::runtime_error("upscaler master allocation failed");
+    const auto stash = [&](const auto& named) {
+        for (const auto& kv : named) {
+            // Copy and convert directly into the final slab. NHWC staging followed by a view produces
+            // channels-last without a second fp16 tensor or an unfunded temporary layout conversion.
+            const auto& tensor = kv.value();
+            auto stored = fb::weight_sizes(tensor).size() == 4
+                ? weights->stage_host(tensor.permute({0, 2, 3, 1}), torch::kHalf).permute({0, 3, 1, 2})
+                : weights->stage_host(tensor, torch::kHalf);
+            weights->insert(kv.key(), std::move(stored));
+        }
+    };
+    stash(net->named_parameters());
+    stash(net->named_buffers());
+    weights->finalize();
+
+    LoadRecipe<RRDBNet> recipe;
+    recipe.build = [=](RRDBNet& model, const LoadContext&) {
+        ShapeModuleConstructionScope construction;
+        model = RRDBNet(scale, 3, 3, num_feat, num_block, num_grow_ch);
+        model->eval();
+    };
+    // Weights::load_into, NOT a hand-rolled copy_ loop: it DMAs through PinnedStagingRing::copy_h2d (the path
+    // this master exists to make fast) into tensors bound at the master's own (channels-last) strides, and says
+    // what is missing instead of silently half-filling the module.
+    recipe.pour = [label](RRDBNet& model, const LoadContext& ctx) {
+        for (auto& parameter : model->named_parameters()) {
+            const auto* tensor = ctx.master->get(parameter.key());
+            if (!tensor) throw std::runtime_error("upscaler '" + label + "' host master is missing " + parameter.key());
+            bind_inference_tensor(parameter.value(), at::empty_strided(fb::weight_sizes(*tensor),
+                fb::weight_strides(*tensor), tensor->options().device(ctx.device)));
+        }
+        auto stats = ctx.master->load_into(*model, ctx.device, torch::kHalf);
+        if (!stats.missing.empty())
+            throw std::runtime_error("upscaler '" + label + "': host master is missing " +
+                                     std::to_string(stats.missing.size()) + " tensor(s), first '" +
+                                     stats.missing.front() + "': the master and the module disagree on its shape");
+        return stats;
+    };
+    auto model = std::make_shared<Model<RRDBNet>>(key,
+        LoadSpec{.subkind = ModelSubkind::Upscaler, .label = label, .dtype = torch::kHalf,
+                 .load_stage = StageKind::LOAD_ESRGAN},
+        std::move(recipe));
+    model->set_master(std::move(weights));
+    return model;
 }
 
 }  // namespace
 
-std::vector<std::string> UpscalerCache::available_names() const {
-    return ready_unit_names(ModelKind::Upscaler);
-}
-
-std::filesystem::path UpscalerCache::resolve(const std::string& name) const {
-    const auto unit = ready_unit(ModelKind::Upscaler, name);
-    return unit ? unit->path : std::filesystem::path{};
-}
-
-std::shared_ptr<ModelBase> UpscalerCache::prepare(const std::string& requested) {
-    if (fb::ExecutionScope::current())
-        throw std::logic_error("upscaler disk preparation cannot run inside a GPU execution");
-    std::string name = requested;
-    if (name.empty()) {
-        name = default_unit_name(ModelKind::Upscaler);
-        if (name.empty()) throw std::runtime_error("no upscalers are installed");
-    }
-    const auto path = resolve(name);
-    if (path.empty()) throw std::runtime_error("upscaler not found: " + name);
-    if (path.extension() != ".pth" && path.extension() != ".pt")
-        throw std::runtime_error("unsupported RRDB source format: " + path.string());
-
-    // LIVE pin predicate, not a snapshot: the master outlives this call and is
-    // reused across cards and across evict/reload cycles, so it must ask the
-    // cache each time it materialises rather than carry whatever was true here.
-    UpscalerModel::PinPredicate pin_pred =
-        [this, name](int cuda_index) {
-            const std::string kk = key_of(name, torch::Device(torch::kCUDA, cuda_index));
-            std::shared_lock lk(meta_mu_);
-            return pinned_.count(kk) > 0;
-        };
-
-    // (the unit's registered identity: resolve() found it Ready a moment ago; gone now is the
-    // file removed since)
-    const auto unit = ready_unit(ModelKind::Upscaler, name);
-    if (!unit || unit->path != path) throw std::runtime_error("unknown model: " + name);
-    const auto source = content_identity(*unit);
-    ContentKey key;
-    key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler, name};
-    key.hash = payload_hash_of(source.sha256 + ":rrdbnet:fp16:channels-last");
-
-    auto master = ModelCache::system().pool_for(key.type()).get_or_prepare(
+std::shared_ptr<ModelBase> prepare_upscaler(const std::string& name) {
+    require_preparation_thread("upscaler disk");
+    const auto unit = ready_unit_named(ModelKind::Upscaler, name, "upscaler");
+    if (unit.path.extension() != ".pth" && unit.path.extension() != ".pt")
+        throw std::runtime_error("unsupported RRDB source format: " + unit.path.string());
+    const auto key = upscaler_key(unit);
+    return ModelCache::system().pool_for(key.type()).get_or_prepare(
         key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
-            auto model = std::make_shared<UpscalerModel>(key, source, name, pin_pred);
+            // (the .pth reader takes no ModelSource, so the disk gate is taken here)
             auto gate_token = model_loader_gate().acquire();
-            model->produce_host_master(preparation);
-            return model;
+            return produce_upscaler(preparation, unit, key);
         });
-
-    return master;
 }
 
-bool UpscalerCache::is_warm(const std::string& requested) {
-    std::string name = requested;
-    if (name.empty()) {
-        name = default_unit_name(ModelKind::Upscaler);
-        if (name.empty()) return false;
-    }
-    const auto unit = ready_unit(ModelKind::Upscaler, name);
-    if (!unit) return false;
-    // "Warm" means this prep will not read the disk itself: the master is in the pool, or a peer
-    // is producing it right now (the first hires jobs after a boot arrive together) and ours is a
-    // latch wait, not a read. The key is the unit's registered hash: nothing is hashed to ask.
-    ContentKey key;
-    key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler, name};
-    key.hash = payload_hash_of(unit->sha256 + ":rrdbnet:fp16:channels-last");
-    auto& pool = ModelCache::system().pool_for(key.type());
-    return static_cast<bool>(pool.get(key)) || pool.producing(key);
+bool upscaler_is_warm(const std::string& name) {
+    const auto unit = ready_unit_or_default(ModelKind::Upscaler, name);
+    return unit && prepared_is_warm(upscaler_key(*unit));
 }
 
-UpscalerSlot UpscalerCache::get_slot(const std::string& name, torch::Device device) {
+UpscalerSlot upscaler_on(torch::Device device, const std::string& name) {
     if (!device.is_cuda()) throw std::invalid_argument("upscaler device copy requires CUDA");
-    std::shared_ptr<ModelBase> master;
-    if (const auto plan = StageResourcePlanScope::current()) {
-        for (const auto& candidate : plan->prepared_models) {
-            if (candidate && candidate->key().ref.subkind == ModelSubkind::Upscaler &&
-                (name.empty() || candidate->key().ref.label == name)) {
-                master = candidate;
-                break;
-            }
-        }
-        if (!master) throw std::logic_error("upscaler GPU stage has no prepared source owner");
-    } else {
-        master = prepare(name);
-    }
-    auto& gpu = Gpus::instance().card(device.index());
-    UpscalerSlot out;
-    // OWNING copy — on() returns a reference into the master's map and releases
-    // its lock at return, so reading through it races an eviction erasing the node.
-    const DeviceCopy copy = master->copy_on(gpu);
-    out.net            = copy.as<RRDBNet>();
-    out.registry_token = copy.token();
-    out.tenant         = component_tenant(master->key().ref.label, "rrdbnet");
-    return out;
-}
-
-RRDBNet UpscalerCache::get(const std::string& name, torch::Device device) {
-    return get_slot(name, device).net;
-}
-
-void UpscalerCache::pin_model(const std::string& name, torch::Device device) {
-    const std::string k = key_of(name, device);
-    {
-        std::unique_lock wl(meta_mu_);
-        pinned_.insert(k);
-    }
-    // Pin whatever is already resident. A model not yet loaded picks the flag
-    // up at materialise() by ASKING pinned_ through the model's pin predicate, so
-    // pinning before OR after a load both work -- and, unlike the bool the model
-    // used to carry, so does a pin registered after the master already exists, a
-    // reload following an eviction, and a pin that applies to only one card.
-    Gpu& card = Gpus::instance().card(device.index());
-    for (const auto& e : card.residency_snapshot()) {
-        if (e.family == "upscaler" && e.label == name) card.pin_model(e.token, true, /*policy=*/true);
-    }
-}
-
-bool UpscalerCache::is_pinned(const std::string& name, torch::Device device) const {
-    std::shared_lock rl(meta_mu_);
-    return pinned_.count(key_of(name, device)) > 0;
-}
-
-bool UpscalerCache::has(const std::string& name, torch::Device device) const {
-    // Residency is the registry's answer now, not a parallel map that could
-    // disagree with it.
-    for (const auto& e : Gpus::instance().card(device.index()).residency_snapshot())
-        if (e.family == "upscaler" && e.label == name) return true;
-    return false;
-}
-
-UpscalerCache& global_upscaler_cache() {
-    static UpscalerCache inst;
-    return inst;
+    const auto master = model_of<RRDBNet>(prepared_from_plan(ModelSubkind::Upscaler, name));
+    // An OWNING copy: the master's map node may be erased by an eviction the moment its lock is released.
+    const DeviceCopy copy = device_copy(master, Gpus::instance().card(device.index()));
+    return {copy.as<RRDBNet>(), copy.token(), copy.tenant()};
 }
 
 std::vector<StageResourcePlan> upscaler_resource_plans(

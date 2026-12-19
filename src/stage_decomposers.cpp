@@ -331,7 +331,7 @@ public:
         try {
             if (target->op_tag().find("esrgan") != std::string::npos) {
                 // (an upscaler stage is built only for a job that names its upscaler, found ready at intake)
-                storage->owners.push_back(global_upscaler_cache().prepare(job->params().hires_upscaler));
+                storage->owners.push_back(prepare_upscaler(job->params().hires_upscaler));
             }
         } catch (const HostCapacityUnavailable& blocked) {
             if (!storage->can_admit_additional) throw;
@@ -355,7 +355,7 @@ public:
     }
     StageRole role() const override { return StageRole::Prep; }
     bool prep_is_warm() const override {
-        return global_upscaler_cache().is_warm(model_ref().label);
+        return upscaler_is_warm(model_ref().label);
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
@@ -369,7 +369,7 @@ public:
         const auto target = target_.lock();
         if (!target) throw std::logic_error("upscaler preparation lost its stage");
         auto storage = std::make_shared<PreparedHostStorage>();
-        storage->owners.push_back(global_upscaler_cache().prepare(target->model_ref().label));
+        storage->owners.push_back(prepare_upscaler(target->model_ref().label));
         target->set_host_preparation(std::move(storage));
     }
 private:

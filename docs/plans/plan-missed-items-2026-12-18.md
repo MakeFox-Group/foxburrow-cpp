@@ -12597,7 +12597,22 @@ through the one rule and the one key below.
     - Found by my own reading before the build: an entry judged corrupt after a re-read stayed on the retry
       list; an entry missing between its re-tracking and its settle was dropped (2333aa30; build 99 stopped
       and restarted for it).
-  - AUDIT 48 (of d3117ac7, 2333aa30, f795be1b) running; build 99 building.
+  - [x] AUDIT 48 (of d3117ac7, f795be1b): 0 HIGH, 0 MEDIUM, 4 LOW, 3 NIT; fixed (engine ac9f5018, bot e11038f7):
+    the judged entry and the settle window were already fixed by 2333aa30; the probe read fails on a SHORT read
+    (EIO) and reads a small file once; one sweep request per pass for every side unit that reads again;
+    a full stop followed by a closing mark ends a name. Answered: the probe reads only the ends (a failure in
+    the middle costs one more hash-and-fail turn); read_failed is set at the first withdrawal (a later failed
+    read is a new withdrawal of the same row, at worst open-only for one turn).
+  - [x] AUDIT 49 (of 2333aa30, ac9f5018, e11038f7): 0 HIGH, 0 MEDIUM, 2 LOW, 3 NIT; fixed (engine d5ea090c, bot
+    13f75637): a path that is now a directory or a loop is let go; the list's bound (one open per longest wait,
+    the files that ever failed a job's read) said in its comment; a full stop before , ; : ! ? and typographic
+    closing quotes ends a name. Size 0 reads as readable and is then judged (a defect), leaving the list.
+  - Build 99 (ac9f5018; its registry object compiled before d5ea090c, which the next build takes): ns_test
+    19/19. Test bot at 13f75637.
+  - [x] T11 PASSED (2026-12-19 04:55): job 211 continued one epoch through the page's API (proxy, test user's
+    session): Queued 04:55:20.6, Training 04:55:21.7; glucose installed the result in ns/test/private/ and hashed
+    it 04:55:41.17; the page's first look at the new result (04:55:42.37) listed it on Glucose, a list fed only
+    by burrows' deltas (FoxPlacement.ReadyOn). Before the run the old result was listed on Glucose too.
 - [x] T10 (12-19 04:07-04:12, Arden as admin): `BurrowNamespace` test -> test2 and `/admin reload settings`
   ("1 value(s) changed: BurrowNamespace: test → test2"): each of the five burrow sessions logged "the bot's
   namespace is now 'test2' ... reconnecting" once, glucose's hello said `namespace='test2'`, and a LoRA-missing

@@ -1091,6 +1091,15 @@ bool ModelRegistry::publish_name_locked(const std::shared_ptr<ModelEntry>& e,
     return false;
 }
 
+namespace {
+// The same bytes: the version hashes were computed at, and the file as it is now. A link or rename
+// since moves the change time only.
+bool same_written_bytes(const FileVersion& now, const FileVersion& hashed) {
+    return now.device == hashed.device && now.inode == hashed.inode && now.size == hashed.size &&
+           now.modified.tv_sec == hashed.modified.tv_sec && now.modified.tv_nsec == hashed.modified.tv_nsec;
+}
+}  // namespace
+
 void ModelRegistry::withdraw_name_locked(bool lora, const std::string& name,
                                          const std::shared_ptr<ModelEntry>& e,
                                          std::vector<ModelReady>& promoted) {
@@ -1553,11 +1562,26 @@ void ModelRegistry::watch_loop() {
     // IN_DELETE, an unpaired IN_MOVED_FROM (swept), and the fallback when a
     // paired move turns out not to be an in-place LoRA rename.
     auto do_delete_path = [&](const std::filesystem::path& full) {
-        settling.erase(full.string());
-        // (a file at the path again, written since the removal this event says: its own events and
-        // adoption answer for it; its entry is not the gone file's)
-        if (std::error_code ec; std::filesystem::exists(full, ec)) return;
-        forget_path(full.string());
+        const std::string spelled = full.string();
+        // A FILE AT THE PATH AGAIN, written since the removal this event says. Settling: its own events
+        // track it. Its entry of these bytes (adopted, or read already): kept. Else the entry is the gone
+        // file's: dropped, and the file found as new by a walk (an event that would have told of it may
+        // have been lost to an overflow).
+        if (std::error_code ec; std::filesystem::is_regular_file(full, ec)) {
+            if (settling.count(spelled)) return;
+            const auto now = FileVersion::read(full);
+            {
+                std::shared_lock lk(mu_);
+                const auto it = by_path_.find(spelled);
+                if (it == by_path_.end()) return;   // (unknown yet: its creation event tracks it)
+                if (now && it->second->file_version && same_written_bytes(*now, *it->second->file_version)) return;
+            }
+            forget_path(spelled);
+            request_reconcile(std::chrono::milliseconds(0), /*full=*/false);
+            return;
+        }
+        settling.erase(spelled);
+        forget_path(spelled);
     };
 
     // Start (or refresh) settle-tracking for a newly-appeared .safetensors.
@@ -2167,15 +2191,6 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         scan_file(dir, root_is_moss, hint, only_new, de.path(), de.path().stem().string(), {});
     }
 }
-
-namespace {
-// The same bytes: the version hashes were computed at, and the file as it is now. A link or rename
-// since moves the change time only.
-bool same_written_bytes(const FileVersion& now, const FileVersion& hashed) {
-    return now.device == hashed.device && now.inode == hashed.inode && now.size == hashed.size &&
-           now.modified.tv_sec == hashed.modified.tv_sec && now.modified.tv_nsec == hashed.modified.tv_nsec;
-}
-}  // namespace
 
 void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_is_moss, ModelKind hint,
                               bool only_new, const std::filesystem::path& file, std::string name,
@@ -3928,10 +3943,10 @@ void ModelRegistry::forget_path(const std::string& path, const std::shared_ptr<M
         if (!e->sha256.empty())      erase_index_if(by_sha256_, hash_key(*e, e->sha256), e);
         if (!e->sha256_data.empty()) erase_index_if(by_sha256_data_, hash_key(*e, e->sha256_data), e);
     }
-    if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
-        if (owned_name) bus->publish(ModelRemoved{std::string{}, std::string{}, e->name, e->ns});
-        // (an embedding owns no name: its list is told as a whole, as when one is read)
-        else if (e->kind == ModelKind::Embedding) bus->publish(EmbeddingsChanged{});
+    // (no embedding comes here: every event under a side root is a walk of it, which tells their list)
+    if (owned_name) {
+        if (EventBus* bus = bus_.load(std::memory_order_acquire))
+            bus->publish(ModelRemoved{std::string{}, std::string{}, e->name, e->ns});
     }
     publish_name_promotions(promoted);
     spdlog::info("registry: live removal '{}' ({})", e->name, path);
@@ -3952,8 +3967,10 @@ Adoption ModelRegistry::adopt_written(const std::filesystem::path& file, const S
     });
     std::error_code rec;
     if (dir == lora_dirs_.end()) {
-        // (not removed: a path outside every LoRA directory is no place this registry answers for)
-        spdlog::error("registry: {} was written by this burrow outside every LoRA directory: not registered", spelled);
+        // (not removed: a path outside every LoRA directory is no place this registry answers for; a
+        // configuration fault, as a private LoRA root under none)
+        spdlog::error("registry: {} was written by this burrow outside every LoRA directory: not registered "
+                      "(configuration: every place a LoRA is written must be under a LoRA directory)", spelled);
         return Adoption::Refused;
     }
     const auto entry = [&]() -> std::shared_ptr<ModelEntry> {

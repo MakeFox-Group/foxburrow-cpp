@@ -1503,8 +1503,15 @@ Bot:
   `UserMessage`), and the burrow takes its encoding from its vision-encoding cache, or encodes it as part of the
   request, inside the slot. 3 holds (`AssistRecord.SystemPromptSha1`: "the file is read at each attempt"). 6
   holds (the chain's next model; ends when none is left). 9 holds (`FoxQueue.Status.cs`: "typing…" only where a
-  Telegram wait is why the user sees nothing). 10 holds (`AssistNoWorkerError`). 4, 5, 7, 8, 11: NOT yet re-read
-  against today's code (to do before the question list goes to the owner).
+  Telegram wait is why the user sees nothing). 10 holds (`AssistNoWorkerError`). RE-READ 12-19 (bot 9ea8cd4e+):
+  4 holds (`FoxFreeLimits.GenerationIsFree`: admin or premium group only, so a member pays for a video;
+  `AssistIsFree`: members, admins, premium groups, and everyone on MOSS). 5 holds (`FoxTelegram.PendingNotice`:
+  "those waiting when the bot stops are lost with it"; the card's `onPosted` sets `date_held` when it is posted,
+  `FoxQueue.Assist.cs NoteContentWarningPostedAsync`, so the 10 minutes count from the posting). 7 holds
+  (`FoxGenerate.cs:1636-1652`: a WARN is remembered, the job keeps `doAssist` and is rewritten after Continue). 8
+  holds (`FoxGenerate.cs:1681-1693`: the low-balance question is asked first; the job, with its content warning
+  card, is made on Yes). 11 holds (`BurrowLlm.cs:414`: an estimate past a limit that the card could not count is
+  sent, the card decides). ALL ELEVEN CHECKED: the question list goes to the owner as they stand (2 as changed).
 
 - 7.8 OPEN (found 12-18 at the build): **check targets that no longer compile.** The check tools are outside
   the ordinary build (EXCLUDE_FROM_ALL), so they rot unseen: `video_encoder_check` had not linked since

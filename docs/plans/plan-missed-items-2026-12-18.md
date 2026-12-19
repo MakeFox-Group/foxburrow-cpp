@@ -1663,6 +1663,12 @@ New or folded actions:
   NITs fixed: `\'` in 14 test messages, a stale comment, includes. KEPT (NIT): a key that is exactly an adapter
   suffix (empty stem) is refused by the engine where the bot's old rule took it: strict by intent at upload, and no
   real trainer writes one.
+  **TESTED 2026-12-19 on glucose (build 7a84e873): T1-T7 and T9 PASSED.** Details are in the design's "Test
+  results and findings (2026-12-19)" block. T2, T5, T7 and T9 come from the 12:59-13:15 canonical run under
+  `log_keep_gib = 1`. T4 comes from `tests/log_sink_check` (be014b1b): no natural libtorch warning followed a
+  rotation. T3 and T6 come from hand runs. Engine side DONE. Left for the owner: step 10 (each prod unit's
+  `StandardOutput` and its log path) and owner decisions 1-3 (prod units, the legacy rename on prod), with the
+  rollout order: sucrose's watchdog and its reader before sucrose's engine.
 - 8.5 The 12-14 model-types audit's LOW and NIT items still in today's code (each re-read, then fixed):
   the compatibility paths with no removal trigger (`FoxBurrowWords.cs:258` IsRetired, `FoxModelTypes`
   OldEngineClassifies: every burrow now runs an engine past them, to confirm, then delete); the bot's own
@@ -8550,9 +8556,32 @@ This design includes searching every bit of code for duplication and correcting 
     - [x] **T3 PASSED at boot, twice:** five 256 MiB seeded copies (mtime 12-01) in an isolated `log_dir` with
       `log_keep_gib = 1`. Each boot reaped the oldest (`[log] reaped foxburrowd-20261201T000002Z-0001.log (255 MiB,
       least recently used)`, `cache 769 MiB after reaping 1 entry (cap 1023 MiB)`). Total ≤ budget + one segment.
-    - [ ] **T2/T4/T5 OWED:** 10 upscale jobs at debug wrote 330 KB, far short of a 32 MiB segment. They are moved into
-      the T9 canonical run under the same isolated settings (debug changes no numerics, so T9's NaN, tripwire and
-      image verdicts stand, and its stage timings against 12-19 07:19's canonical run are T7).
+    - [x] **T2/T4/T5 were owed:** 10 upscale jobs at debug wrote 330 KB, far short of a 32 MiB segment. They moved
+      into the T9 canonical run under the same isolated settings (debug changes no numerics, so T9's NaN, tripwire
+      and image verdicts stand, and its stage timings against 12-19 07:19's canonical run are T7). **Phase C,
+      12:59-13:15, build 7a84e873, `log_dir` on tmpfs, `log_keep_gib = 1`, debug:**
+      - **T2 PASSED:** the run wrote 14 segments (`foxburrowd-20261219T190000Z-0001` to `-0014`). Each closed one
+        ends `[log] segment continues in <next>` and each header names its predecessor (`previous=none` on 0001;
+        0003, 0007 and 0013 read). The testset's window spanned every rotation (`valid_log_window: true`).
+      - **T5 PASSED:** with segment 0002 removed by its literal path, `daemon_log.py since` exits 3 with
+        `WINDOW LOST: segment(s) between 20261219T190000Z-0001 and foxburrowd-20261219T190000Z-0003.log were
+        removed before they were read`.
+      - **T4: no natural libtorch warning after a rotation** (the one `[W ... OperatorEntry.cpp:208]` line is
+        boot-time, in 0001). So fd 2's rotation is proven by `tests/log_sink_check` (be014b1b, default target,
+        host-only). It opens the real sink on a temporary directory with `log_keep_gib = 1` and writes past two
+        rotations. Raw stderr by `fprintf`, `std::cerr` and `write(2)` after them lands in the live segment and
+        in no closed one; the line written before them is in 0001. Footers and headers chain, status shows 0
+        lost, 0 rotation failures and 0 footer failures. **RUN 14:19: passed, 0 failed (19 checks).**
+      - **T7 PASSED:** per-job running→terminal time against the 07:19 canonical run (a3972e35...), over the
+        same 278 jobs: median ratio 1.002 (mean 1.735, pulled up by queue-position outliers with prod traffic on
+        the same cards; sums 2651 s and 2758 s). Rotation and debug cost the hot path nothing measurable.
+      - **T9 (the canonical run itself) PASSED:** 278 of 278 ok, 0 tripwires, 0 error lines, 0 NaN/non-finite,
+        0 `[nan-retry]`. The 6.1 LoRA job before it was ok, with 0 "matched no weight" and its bake on the GPU.
+        Images against 07:19: same card 106 identical, 43 near (PSNR ≥ 40), 6 different (07:19's own comparison
+        was 112/36/5); other card 16/18/71. The same-card set of differences changes from run to run (07:19's
+        worst was job 231 at 30.7; this run's are 227 at 18.8 and 229 at 25.6). Both were viewed at full
+        resolution against 07:19's: the same composition and scene, clean, with small differences in the visor,
+        hoses, chest panel and fur. That is sampling divergence, not a defect.
     - The first Phase A attempt errored all 10 jobs: my boot wait matched `registry: discovered`, which comes before
       `http: listening`. That was a script fault, fixed in both restart scripts.
   - [x] The owed reruns were done in T6 above (runs 1-3). An error in the log keys themselves reaches only stdout, because

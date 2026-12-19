@@ -11770,3 +11770,21 @@ listed, is refused, then listed after its reread, and the second ask runs; T-c a
 - Start clean: 3065 ready from the cache, 0 to hash, 0 waiting; no error line.
 - The refusal set re-run on build 71: see below when it reports.
 STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.
+
+## Tier 3 stage 2: order of work and state (kept current)
+
+- [x] 2.1 `first_ready(kind, pick)` replaces six `first_*`; `default_checkpoint()` at intake, written into the
+      request; the dispatcher's two defaults removed (commit after 8f841bd8; NOT BUILT yet).
+- [ ] 2.2 Roots: `RegistryRoot{path, hint, single_file}` replaces the eight `*_dirs` (walk tiers, watch seed,
+      sweep) and adds the side roots. Side kinds `Upscaler`, `Tagger`, `BgRemover`, `VisionEmbedder`,
+      `TextEmbedder`, `StandaloneVAE`, `Embedding`: hashed by the registry (a `.pth/.pt` has no header: its
+      role is its root's), units with sidecars, `find_ready(kind, name)`, `default_ready(kind)`.
+- [ ] 2.3 The five side caches and EmbeddingStore take their files from the registry (listing, resolve,
+      default deleted from each); intake tests for upscale, bgremove, tag, embed and `<emb:>`.
+- [ ] 2.4 `resolve_bundle` (new `src/bundle_resolve.cpp`) from `dispatcher.cpp` resolve_generate_host_; H3,
+      LTX, MOSS parts found as Ready entries; MOSS steps in classification (revision 16); intake asks it.
+- [ ] 2.5 `ready_inventory()`: one snapshot for the ops advertisement, the card gates, `ws_push_inventory`,
+      REST lists, welcome and status; delta dependants (E5).
+- [ ] 2.6 Job-path hashing removed (C1/C2): `ModelSource` from an entry; `content_digest` cache deleted.
+- [ ] 2.7 E8: `find_known`, `/loras/detail?include_unhashed=1`; `list_all` folded in.
+Each step: written whole, committed, then ONE build per two or three steps, audit, targeted test on glucose.

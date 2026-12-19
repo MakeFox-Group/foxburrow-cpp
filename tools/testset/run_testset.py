@@ -789,6 +789,10 @@ def main():
                 continue
             action, job_id, attempt_id, family, cuda = match.groups()
             key = (job_id, attempt_id)
+            # (the burrow serves real jobs beside the run: one whose acquire came before the window opened is seen
+            # here only by its later lines, which judge nothing; the run's own jobs are judged in full)
+            if (action != "acquire" and key not in active[cuda] and not job_id.startswith("testset-")):
+                continue
             if action == "weights-done":
                 if active[cuda].get(key) != family:
                     assertion_failures.append(

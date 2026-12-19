@@ -709,6 +709,18 @@ item 6 (the embedder, served only by burrows not yet on this build).
   small term). Vision-path plans (800-1040) fit exactly, apart from one 189.5 MiB at plan 1012.8 (12-18 00:30). A
   short text-only prompt reproduces it on every run: the first test of the build carrying fe0dee3d.
 
+**P3 READING 12-19 11:12 local (glucose restarted 10:56 on f5c43eb3, the build carrying 9.1's VAE label fix and
+E21/E22's pool trace; the window and the plan store restart with it: 16 minutes, the E21/E22 diagnostic runs in
+it).** 0 `[plan]` discard lines and 0 `[plan]` warning or error lines in every log segment of the day's three
+daemons (10:25, 10:37, 10:56); `/api/v1/plan` at 17:09:50Z: settle_checks 344, differences 0, refusals 0, errors 0,
+failures 0; keys 60, variants 66, traces 197; 0 discards on every op. Overdrafts (now read): none in this window's 18
+stages so far; the 10:37 daemon's window: moss_text_encode 2 of 5 (E21's first-run case, my diagnostic runs). Traces
+in the window are all first ones ("no variant yet") for the H3 diagnostic; the 10:37 window (25 minutes of test bot
+traffic and diagnostics): moss_dit_sample 90% template answers, moss_init_latent and moss_text_encode 88%, the
+R3 traces each served by a further variant. (The reading's per-hour deltas across a restart are meaningless: the
+counters restart with the daemon; it now reads one daemon's window at a time.) No item closed: items 3, 4, 5, 8, 9,
+11, 12 need hours of 0 discards with the trace rate settled on serving traffic, and E21/E22 are open defects.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

@@ -20,6 +20,7 @@
 #include "foxburrow/host_warmer.hpp"   // cache_map / hint frames, claim-time cold gate, readiness
 #include "foxburrow/sdxl_components.hpp"   // SdxlCheckpointModel (warm_baked reads its value)
 #include "foxburrow/model_loader_gate.hpp"
+#include "foxburrow/model_file_unreadable.hpp"
 #include "foxburrow/birefnet.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/job.hpp"

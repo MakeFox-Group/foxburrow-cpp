@@ -16,7 +16,7 @@
 
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/component_id.hpp"
-#include "foxburrow/component_model.hpp"
+#include "foxburrow/model_loader.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/resource_liveness.hpp"
@@ -1458,12 +1458,9 @@ std::shared_ptr<const PreparedLoraFactors> prepare_moss_dit_lora(const PreparedG
     return prepare_lora_factors(plan, dit_lora_targets(prepared, false), prepared.loras);
 }
 
-// ---- component stores --------------------------------------------------------------
+// ---- components (through the one loader, model_loader.hpp) -------------------------
 
 namespace {
-ComponentStore<Qwen35TextEncoder>& moss_text_cache() { static ComponentStore<Qwen35TextEncoder> s; return s; }
-ComponentStore<MossDiT>& moss_dit_cache() { static ComponentStore<MossDiT> s; return s; }
-ComponentStore<Flux2VAE>& moss_vae_cache() { static ComponentStore<Flux2VAE> s; return s; }
 
 ComponentPayloadHash dit_payload(const ContentKey& master, bool streamed, int depth) {
     return streamed ? payload_hash_of(master.hash.digest.hex() + ":streamed:" + std::to_string(depth)) : master.hash;
@@ -1571,23 +1568,24 @@ Qwen35TextEncoder& MossPipeline::load_text(const PreparedGenerateHost& prepared)
     const auto master = plan_master(plan, ModelSubkind::MossText);
     if (!master) throw std::logic_error("MOSS text loading has no prepared master");
     const auto config = text_config_of(prepared.bundle.text_encoder);
-    ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, stage_model_or("MOSS-Qwen3.5"));
-    auto loaded = moss_text_cache().get(master->key().hash, impl_->device, impl_->dtype, "moss_text",
-        stage_model_or("MOSS-Qwen3.5"), 0.4,
-        [config](Qwen35TextEncoder& model, torch::Device device, c10::ScalarType dtype,
-                 const std::shared_ptr<const Weights>& host) {
-            if (!host) throw std::logic_error("MOSS text encoder has no prepared master");
-            model = shape_text(config);
-            const auto stats = restore_module_from_host(*model, *host, device, dtype);
-            if (!stats.missing.empty() || !stats.shape_mismatches.empty())
-                throw std::logic_error("MOSS text master and module disagree");
-            model->set_embedding_source(host);
-        }, "moss", nullptr, {}, {}, 0,
-        [owner = std::weak_ptr<PreparedMossWeights>(master)](torch::Device, c10::ScalarType) {
-            const auto current = owner.lock();
-            if (!current) throw std::logic_error("MOSS text master expired before loading");
-            return current->weights;
-        }, lane_slot());
+    LoadRecipe<Qwen35TextEncoder> recipe;
+    recipe.cold_load = [config](Qwen35TextEncoder& model, const LoadContext& ctx) {
+        if (!ctx.master) throw std::logic_error("MOSS text encoder has no prepared master");
+        model = shape_text(config);
+        const auto stats = restore_module_from_host(*model, *ctx.master, ctx.device, ctx.dtype);
+        if (!stats.missing.empty() || !stats.shape_mismatches.empty())
+            throw std::logic_error("MOSS text master and module disagree");
+        model->set_embedding_source(ctx.master);
+    };
+    recipe.host = [owner = std::weak_ptr<PreparedMossWeights>(master)](const LoadContext&) {
+        const auto current = owner.lock();
+        if (!current) throw std::logic_error("MOSS text master expired before loading");
+        return current->weights;
+    };
+    auto loaded = component_on<Qwen35TextEncoder>(master->key().hash, impl_->device,
+        LoadSpec{.subkind = ModelSubkind::MossText, .label = stage_model_or("MOSS-Qwen3.5"), .dtype = impl_->dtype,
+                 .load_stage = StageKind::LOAD_TEXT_ENCODER},
+        std::move(recipe), lane_slot());
     impl_->text = loaded.model;
     impl_->text_mu = loaded.mu;
     return impl_->text;
@@ -1670,11 +1668,11 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
     const auto config = dit_config_of(prepared.bundle.primary);
     std::size_t streamed_bytes = 0;
     if (streamed) streamed_bytes = master->weights.bytes_under("layers.");
-    ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("MOSS-DiT"));
-    auto loaded = moss_dit_cache().get(payload, impl_->device, impl_->dtype, "moss_dit",
-        stage_model_or("MOSS-DiT"), 0.5,
-        [config, streamed, baked_key](MossDiT& model, torch::Device device, c10::ScalarType dtype,
-                           const std::shared_ptr<const Weights>& host) {
+    LoadRecipe<MossDiT> recipe;
+    recipe.cold_load = [config, streamed, baked_key](MossDiT& model, const LoadContext& ctx) {
+            const auto device = ctx.device;
+            const auto dtype = ctx.dtype;
+            const auto& host = ctx.master;
             if (!host) throw std::logic_error("MOSS DiT has no prepared master");
             model = shape_dit(config);
             if (!streamed) {
@@ -1730,12 +1728,18 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
                     fb::weight_bytes(*source), at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
             }
             model->set_streaming_source(host, device, dtype, fb::WeightTenantScope::current());
-        }, "moss", nullptr, {}, {}, streamed_bytes,
-        [owner = std::weak_ptr<PreparedMossWeights>(master)](torch::Device, c10::ScalarType) {
-            const auto current = owner.lock();
-            if (!current) throw std::logic_error("MOSS DiT master expired before loading");
-            return current->weights;
-        }, lane_slot(), streamed);
+        };
+    recipe.host = [owner = std::weak_ptr<PreparedMossWeights>(master)](const LoadContext&) {
+        const auto current = owner.lock();
+        if (!current) throw std::logic_error("MOSS DiT master expired before loading");
+        return current->weights;
+    };
+    // (streamed: one copy per lane, its walk rebinds the blocks)
+    auto loaded = component_on<MossDiT>(payload, impl_->device,
+        LoadSpec{.subkind = ModelSubkind::MossDit, .label = stage_model_or("MOSS-DiT"), .dtype = impl_->dtype,
+                 .load_stage = StageKind::LOAD_DIT, .streamed = streamed, .stream_total_bytes = streamed_bytes,
+                 .private_copy = streamed},
+        std::move(recipe), lane_slot());
     impl_->dit = loaded.model;
     impl_->dit_mu = loaded.mu;
     impl_->dit_payload_held = payload;
@@ -1756,18 +1760,20 @@ Flux2VAE& MossPipeline::load_vae() {
     if (impl_->vae) return impl_->vae;
     const auto source = impl_->bundle.vae;
     if (!source) throw std::logic_error("MOSS has no VAE source");
-    ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("MOSS-VAE"));
-    auto loaded = moss_vae_cache().get(vae_payload(source), impl_->device, torch::kFloat32, "moss_vae",
-        stage_model_or("MOSS-VAE"), 1.0,
-        [](Flux2VAE& model, torch::Device device, c10::ScalarType dtype, const std::shared_ptr<const Weights>& host) {
-            if (!host) throw std::logic_error("MOSS VAE has no prepared master");
-            ShapeModuleConstructionScope shape;
-            model = Flux2VAE();
-            const auto stats = restore_module_from_host(*model, *host, device, dtype);
-            if (!stats.missing.empty() || !stats.shape_mismatches.empty())
-                throw std::logic_error("MOSS VAE master and module disagree");
-        }, "moss", nullptr, {}, {}, 0,
-        [source](torch::Device, c10::ScalarType) { return vae_master(source); }, lane_slot());
+    LoadRecipe<Flux2VAE> recipe;
+    recipe.cold_load = [](Flux2VAE& model, const LoadContext& ctx) {
+        if (!ctx.master) throw std::logic_error("MOSS VAE has no prepared master");
+        ShapeModuleConstructionScope shape;
+        model = Flux2VAE();
+        const auto stats = restore_module_from_host(*model, *ctx.master, ctx.device, ctx.dtype);
+        if (!stats.missing.empty() || !stats.shape_mismatches.empty())
+            throw std::logic_error("MOSS VAE master and module disagree");
+    };
+    recipe.host = [source](const LoadContext&) { return vae_master(source); };
+    auto loaded = component_on<Flux2VAE>(vae_payload(source), impl_->device,
+        LoadSpec{.subkind = ModelSubkind::MossVae, .label = stage_model_or("MOSS-VAE"), .dtype = torch::kFloat32,
+                 .load_stage = StageKind::LOAD_VAE},
+        std::move(recipe), lane_slot());
     impl_->vae = loaded.model;
     impl_->vae_mu = loaded.mu;
     return impl_->vae;

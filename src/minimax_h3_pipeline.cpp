@@ -5,7 +5,7 @@
 #include "foxburrow/cuda_allocator.hpp"
 
 #include "foxburrow/component_id.hpp"
-#include "foxburrow/component_model.hpp"
+#include "foxburrow/model_loader.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/cost_model.hpp"
@@ -55,21 +55,10 @@ constexpr std::size_t MiB = 1024ull * 1024;
 
 std::filesystem::path g_h3_dir = "models/minimax_h3";
 
-// One process-wide cache per component, so the VRAM ledger sees H3 residency and
-// can evict ACROSS families. Holding the modules privately on the pipeline is
-// what made LTX report tracked=0 against 14.7 GiB of untracked memory.
-ComponentStore<MinimaxH3TextEncoder>& h3_text_cache() {
-    static ComponentStore<MinimaxH3TextEncoder> inst; return inst;
-}
-ComponentStore<MinimaxH3DiT>& h3_dit_cache() {
-    static ComponentStore<MinimaxH3DiT> inst; return inst;
-}
-ComponentStore<MinimaxH3VideoVAE>& h3_vvae_cache() {
-    static ComponentStore<MinimaxH3VideoVAE> inst; return inst;
-}
-ComponentStore<MinimaxH3AudioVAE>& h3_avae_cache() {
-    static ComponentStore<MinimaxH3AudioVAE> inst; return inst;
-}
+// Every component loads through the one loader (model_loader.hpp), so the VRAM ledger sees H3 residency and can
+// evict ACROSS families (held privately on the pipeline, LTX once reported tracked=0 against 14.7 GiB untracked).
+// A component's key folds the pipeline's dtype whatever dtype its module runs in (the VAEs: fp16 and fp32), so
+// every load of one content names the one master.
 
 struct H3TextEmbedding {
     std::string key;
@@ -429,7 +418,7 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text(const PreparedGenerateHost& p
     // that no longer identifies the entry, so the pin protects nothing; a stale
     // mutex means each lane locks its own dead copy and the serialisation that
     // exists to stop cross-lane corruption silently does nothing.
-    if (const auto warm = h3_text_cache().resident_copy(payload, device_, dtype_, lane_slot());
+    if (const auto warm = resident_component(payload, device_, dtype_, ModelSubkind::H3Text, lane_slot());
         text_ && warm.valid()) {
         text_ = warm.as<MinimaxH3TextEncoder>();
         text_token_ = warm.token();
@@ -444,13 +433,11 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text(const PreparedGenerateHost& p
         // this load and may retain the warm DiT for the following stage.
         const bool stream_te = plan->streamed;
         const int te_depth = plan->prefetch_depth;
-        auto loaded = h3_text_cache().get(
-            payload, device_, dtype_, "h3_text", "H3-Qwen3VL",
-            /*evict_priority=*/0.4,
-            [ts, stream_te, te_depth, include_vision](MinimaxH3TextEncoder& m, torch::Device dev,
-                                      c10::ScalarType dt,
-                                      const std::shared_ptr<const Weights>& host_w) {
-                ComponentLoadScope _ls(StageKind::LOAD_TEXT_ENCODER, "H3-Qwen3VL");
+        LoadRecipe<MinimaxH3TextEncoder> recipe;
+        recipe.cold_load = [ts, stream_te, te_depth, include_vision](MinimaxH3TextEncoder& m, const LoadContext& ctx) {
+                const auto dev = ctx.device;
+                const auto dt = ctx.dtype;
+                const auto& host_w = ctx.master;
                 // MASTER FIRST. host_w is the WHOLE file at file dtype (host_fn
                 // below), so the resident embedding + vision tower AND the
                 // streamed decoder layers all come from RAM on every
@@ -463,24 +450,24 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text(const PreparedGenerateHost& p
                 config.include_vision = include_vision;
                 { ShapeModuleConstructionScope shape; m = MinimaxH3TextEncoder(config); }
                 m->load(src, dev, dt, stream_te, te_depth, host_w);
-            },
-            /*family=*/"h3", /*min_bytes=*/nullptr,
-            /*builder=*/{}, /*finish=*/{},
-            // Only the decoder layers stream; the embedding table + vision tower
-            // are resident, so the streamed total is the layers' span alone.
-            /*stream_total_bytes=*/stream_te ? ts->sum_bytes_with_prefix("model.layers.") : 0,
-            // HOST MASTER over the WHOLE file at FILE dtype (packed NVFP4 / int8
-            // stay packed -- nvfp4_weight_only / int8_convrot install the packed
-            // form). Whole file, not just the streamed span, and unconditionally:
-            // the master is the ONLY thing a re-materialise may read from, in
-            // either mode. It owns its bytes; the file dies right here.
-            /*host_fn=*/[ts](torch::Device, c10::ScalarType dt) {
-                return h3_prepared_host_weights(ts, ModelSubkind::H3Text, dt);
-            });
+            };
+        // HOST MASTER over the WHOLE file at FILE dtype (packed NVFP4 / int8 stay packed -- nvfp4_weight_only /
+        // int8_convrot install the packed form). Whole file, not just the streamed span, and unconditionally: the
+        // master is the ONLY thing a re-materialise may read from, in either mode. It owns its bytes.
+        recipe.host = [ts](const LoadContext& ctx) {
+                return h3_prepared_host_weights(ts, ModelSubkind::H3Text, ctx.dtype);
+            };
+        // (only the decoder layers stream; the embedding table and vision tower are resident, so the streamed
+        // total is the layers' span alone)
+        auto loaded = component_on<MinimaxH3TextEncoder>(payload, device_,
+            LoadSpec{.subkind = ModelSubkind::H3Text, .label = "H3-Qwen3VL", .dtype = dtype_,
+                     .load_stage = StageKind::LOAD_TEXT_ENCODER, .streamed = stream_te,
+                     .stream_total_bytes = stream_te ? ts->sum_bytes_with_prefix("model.layers.") : 0},
+            std::move(recipe));
         text_ = loaded.model;
         text_payload_ = payload;
         text_mu_ = loaded.mu;
-        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
+        // (writer fence: recorded by the loader's materialise before the copy is published)
         text_token_ = loaded.token;
     }
     return text_;
@@ -509,7 +496,7 @@ void MinimaxH3Pipeline::unload_text() {
     // Other lanes' phase exclusions are enforced by the shared claim planner;
     // an unsuffixed source hash cannot identify their prepared representations.
     if (text_payload_ != ComponentPayloadHash{})
-        h3_text_cache().drop(text_payload_, device_, dtype_);
+        drop_component(text_payload_, device_, dtype_, ModelSubkind::H3Text);
     text_payload_ = ComponentPayloadHash{};
 
     // PROVE IT CAME BACK -- but ask the ARENA, not the driver.
@@ -548,9 +535,11 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         const auto loras = req.prepared_host->loras;
         const bool streamed = plan->streamed;
         const int depth = plan->prefetch_depth;
-        auto loaded = h3_dit_cache().get(payload, device_, dtype_, "h3_dit", "H3-DiT", 0.5, [ds, sources, loras, streamed, depth](MinimaxH3DiT& model, torch::Device device,
-                c10::ScalarType dtype, const std::shared_ptr<const Weights>& host) {
-                ComponentLoadScope load_scope(StageKind::LOAD_DIT, "H3-DiT");
+        LoadRecipe<MinimaxH3DiT> recipe;
+        recipe.cold_load = [ds, sources, loras, streamed, depth](MinimaxH3DiT& model, const LoadContext& ctx) {
+                const auto device = ctx.device;
+                const auto dtype = ctx.dtype;
+                const auto& host = ctx.master;
                 if (!host) throw std::logic_error("H3 DiT has no prepared host master");
                 const WeightSource source(*host);
                 auto config = MinimaxH3DiTImpl::config_from_file(source);
@@ -576,11 +565,15 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 }
                 for (const auto& [weights, scale] : loras)
                     model->apply_lora(WeightSource(*weights), scale, device, dtype, grid);
-            }, "h3", nullptr, {}, {},
-            streamed ? ds->sum_bytes_with_prefix("blocks.") : 0,
-            [ds](torch::Device, c10::ScalarType dtype) {
-                return h3_prepared_host_weights(ds, ModelSubkind::H3Dit, dtype);
-            });
+            };
+        recipe.host = [ds](const LoadContext& ctx) {
+                return h3_prepared_host_weights(ds, ModelSubkind::H3Dit, ctx.dtype);
+            };
+        auto loaded = component_on<MinimaxH3DiT>(payload, device_,
+            LoadSpec{.subkind = ModelSubkind::H3Dit, .label = "H3-DiT", .dtype = dtype_,
+                     .load_stage = StageKind::LOAD_DIT, .streamed = streamed,
+                     .stream_total_bytes = streamed ? ds->sum_bytes_with_prefix("blocks.") : 0},
+            std::move(recipe));
         dit_ = loaded.model; dit_payload_ = payload; dit_mu_ = loaded.mu;
         dit_sig_ = loaded.sig; dit_token_ = loaded.token;
     }
@@ -599,9 +592,9 @@ void MinimaxH3Pipeline::unload_dit() {
         const ModelSource& ds = bundle_.primary;
         const auto tag = ds ? ds.known_content_tag() : std::nullopt;
         const auto want = tag ? payload_hash_of(*tag + ":h3_dit" + bundle_.h3_auxiliary_identity) : ComponentPayloadHash{};
-        if (want.valid()) h3_dit_cache().drop(want, device_, dtype_);
+        if (want.valid()) drop_component(want, device_, dtype_, ModelSubkind::H3Dit);
         if (dit_payload_ != ComponentPayloadHash{} && dit_payload_ != want)
-            h3_dit_cache().drop(dit_payload_, device_, dtype_);
+            drop_component(dit_payload_, device_, dtype_, ModelSubkind::H3Dit);
         dit_payload_ = ComponentPayloadHash{};
     }
 }
@@ -621,7 +614,7 @@ void MinimaxH3Pipeline::release_dit() {
 MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
     const ModelSource& vs = Bundle::part(bundle_.vae, "H3 video VAE");
     const auto payload = payload_hash_of(vs.content_tag() + ":h3_vvae");
-    if (const auto warm = h3_vvae_cache().resident_copy(payload, device_, dtype_, lane_slot());
+    if (const auto warm = resident_component(payload, device_, dtype_, ModelSubkind::H3VideoVae, lane_slot());
         vvae_ && warm.valid()) {
         vvae_ = warm.as<MinimaxH3VideoVAE>();
         vvae_token_ = warm.token();
@@ -631,12 +624,10 @@ MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
         unload_vvae();
     }
     if (!vvae_) {
-        auto loaded = h3_vvae_cache().get(
-            payload, device_, dtype_, "h3_video_vae", "H3-VideoVAE",
-            /*evict_priority=*/0.5,
-            [vs](MinimaxH3VideoVAE& m, torch::Device dev, c10::ScalarType,
-                 const std::shared_ptr<const Weights>& host_w) {
-                ComponentLoadScope _ls(StageKind::LOAD_VAE, "H3-VideoVAE");
+        LoadRecipe<MinimaxH3VideoVAE> recipe;
+        recipe.cold_load = [vs](MinimaxH3VideoVAE& m, const LoadContext& ctx) {
+                const auto dev = ctx.device;
+                const auto& host_w = ctx.master;
                 // MASTER FIRST; the file is read only on the first cold load.
                 std::shared_ptr<SafetensorsFile> vf;
                 if (!host_w) vf = vs.read();
@@ -647,18 +638,20 @@ MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
                 // 5.2 GiB buys nothing; the official stack likewise only forces
                 // fp32 for the norms, which this decoder already does.
                 m->load(src, dev, torch::kFloat16);
-            },
-            /*family=*/"h3", /*min_bytes=*/nullptr,
-            /*builder=*/{}, /*finish=*/{}, /*stream_total_bytes=*/0,
-            // HOST MASTER, whole file at file dtype: a VRAM eviction of the 4.9
-            // GiB VAE now costs an H2D from RAM, never a disk read.
-            /*host_fn=*/[vs](torch::Device, c10::ScalarType dt) {
-                return h3_prepared_host_weights(vs, ModelSubkind::H3VideoVae, dt);
-            });
+            };
+        // HOST MASTER, whole file at file dtype: a VRAM eviction of the 4.9 GiB VAE costs an H2D from RAM, never a
+        // disk read.
+        recipe.host = [vs](const LoadContext& ctx) {
+                return h3_prepared_host_weights(vs, ModelSubkind::H3VideoVae, ctx.dtype);
+            };
+        auto loaded = component_on<MinimaxH3VideoVAE>(payload, device_,
+            LoadSpec{.subkind = ModelSubkind::H3VideoVae, .label = "H3-VideoVAE", .dtype = dtype_,
+                     .load_stage = StageKind::LOAD_VAE},
+            std::move(recipe));
         vvae_ = loaded.model;
         vvae_payload_ = payload;
         vvae_mu_ = loaded.mu;
-        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
+        // (writer fence: recorded by the loader's materialise before the copy is published)
         vvae_token_ = loaded.token;
     }
     // The eager "make room for the decode's activations, keeping the VAE alive"
@@ -699,9 +692,9 @@ void MinimaxH3Pipeline::unload_vvae() {
         const ModelSource& vs = bundle_.vae;
         const auto tag = vs ? vs.known_content_tag() : std::nullopt;
         const auto want = tag ? payload_hash_of(*tag + ":h3_vvae") : ComponentPayloadHash{};
-        if (want.valid()) h3_vvae_cache().drop(want, device_, dtype_);
+        if (want.valid()) drop_component(want, device_, dtype_, ModelSubkind::H3VideoVae);
         if (vvae_payload_ != ComponentPayloadHash{} && vvae_payload_ != want)
-            h3_vvae_cache().drop(vvae_payload_, device_, dtype_);
+            drop_component(vvae_payload_, device_, dtype_, ModelSubkind::H3VideoVae);
         vvae_payload_ = ComponentPayloadHash{};
     }
 }
@@ -709,7 +702,7 @@ void MinimaxH3Pipeline::unload_vvae() {
 MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
     const ModelSource& as = Bundle::part(bundle_.audio_vae, "H3 audio VAE");
     const auto payload = payload_hash_of(as.content_tag() + ":h3_avae");
-    if (const auto warm = h3_avae_cache().resident_copy(payload, device_, dtype_, lane_slot());
+    if (const auto warm = resident_component(payload, device_, dtype_, ModelSubkind::H3AudioVae, lane_slot());
         avae_ && warm.valid()) {
         avae_ = warm.as<MinimaxH3AudioVAE>();
         avae_token_ = warm.token();
@@ -719,15 +712,12 @@ MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
         unload_avae();
     }
     if (!avae_) {
-        auto loaded = h3_avae_cache().get(
-            payload, device_, dtype_, "h3_audio_vae", "H3-AudioVAE",
-            // 0.6 GiB that runs once per job — but it is also the cheapest thing
-            // on the card to keep, so it sits mid-table rather than lowest.
-            /*evict_priority=*/0.35,
-            // The pipeline dtype is deliberately ignored: see the fp32 note below.
-            [as](MinimaxH3AudioVAE& m, torch::Device dev, c10::ScalarType,
-                 const std::shared_ptr<const Weights>& host_w) {
-                ComponentLoadScope _ls(StageKind::LOAD_VAE, "H3-AudioVAE");
+        // (0.6 GiB that runs once per job, and the cheapest thing on the card to keep: its kind's weight sits
+        // mid-table, ModelCache::evict_priority_for. The pipeline dtype is deliberately ignored: fp32 below.)
+        LoadRecipe<MinimaxH3AudioVAE> recipe;
+        recipe.cold_load = [as](MinimaxH3AudioVAE& m, const LoadContext& ctx) {
+                const auto dev = ctx.device;
+                const auto& host_w = ctx.master;
                 std::shared_ptr<SafetensorsFile> af;
                 if (!host_w) af = as.read();
                 const WeightSource src = host_w ? WeightSource(*host_w) : WeightSource(*af);
@@ -735,16 +725,18 @@ MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
                 // fp32 on disk and cheap; the vocoder's alias-free filters are
                 // numerically delicate enough that bf16 is a false economy here.
                 m->load(src, dev, torch::kFloat32);
-            },
-            /*family=*/"h3", /*min_bytes=*/nullptr,
-            /*builder=*/{}, /*finish=*/{}, /*stream_total_bytes=*/0,
-            /*host_fn=*/[as](torch::Device, c10::ScalarType dt) {
-                return h3_prepared_host_weights(as, ModelSubkind::H3AudioVae, dt);
-            });
+            };
+        recipe.host = [as](const LoadContext& ctx) {
+                return h3_prepared_host_weights(as, ModelSubkind::H3AudioVae, ctx.dtype);
+            };
+        auto loaded = component_on<MinimaxH3AudioVAE>(payload, device_,
+            LoadSpec{.subkind = ModelSubkind::H3AudioVae, .label = "H3-AudioVAE", .dtype = dtype_,
+                     .load_stage = StageKind::LOAD_VAE},
+            std::move(recipe));
         avae_ = loaded.model;
         avae_payload_ = payload;
         avae_mu_ = loaded.mu;
-        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
+        // (writer fence: recorded by the loader's materialise before the copy is published)
         avae_token_ = loaded.token;
     }
     return avae_;
@@ -761,9 +753,9 @@ void MinimaxH3Pipeline::unload_avae() {
         const ModelSource& as = bundle_.audio_vae;
         const auto tag = as ? as.known_content_tag() : std::nullopt;
         const auto want = tag ? payload_hash_of(*tag + ":h3_avae") : ComponentPayloadHash{};
-        if (want.valid()) h3_avae_cache().drop(want, device_, dtype_);
+        if (want.valid()) drop_component(want, device_, dtype_, ModelSubkind::H3AudioVae);
         if (avae_payload_ != ComponentPayloadHash{} && avae_payload_ != want)
-            h3_avae_cache().drop(avae_payload_, device_, dtype_);
+            drop_component(avae_payload_, device_, dtype_, ModelSubkind::H3AudioVae);
         avae_payload_ = ComponentPayloadHash{};
     }
 }

@@ -13,6 +13,7 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/inotify.h>
 #include <unistd.h>
 
@@ -3825,50 +3826,85 @@ void ModelRegistry::withdraw_unreadable() {
         }
         if (auto* cache = cache_for_dir(path.parent_path())) cache->erase_entry(path.filename().string());
         withdrawn_[path.string()] = Withdrawn{std::chrono::steady_clock::now() + kWithdrawnFirstTry,
-                                              kWithdrawnFirstTry};
+                                              kWithdrawnFirstTry, read_failed};
         spdlog::warn("registry: {} cannot be read ({}): withdrawn until a read of it succeeds", path.string(),
                      err ? std::generic_category().message(err) : std::string("a read of it failed"));
         publish_departure(departure);
     }
 }
 
+namespace {
+// Whether a withdrawn file can be read again, by the cheapest look that answers: it opens; and for one whose READ
+// failed, its first and its last block read too (a file that opens may still not read; the whole file is read
+// by the hash that follows). 0, or the errno that says no.
+int read_again_errno(const std::string& path, bool read_failed) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno;
+    int err = 0;
+    if (read_failed) {
+        struct stat st{};
+        char block[4096];
+        if (::fstat(fd, &st) != 0) {
+            err = errno;
+        } else {
+            const auto size = static_cast<std::uint64_t>(st.st_size);
+            const auto first = std::min<std::uint64_t>(size, sizeof block);
+            const auto last_at = size > sizeof block ? size - sizeof block : 0;
+            for (const auto at : {std::uint64_t{0}, last_at}) {
+                const auto want = static_cast<std::size_t>(at == 0 ? first : size - at);
+                if (want == 0) continue;
+                ssize_t got;
+                do { got = ::pread(fd, block, want, static_cast<off_t>(at)); } while (got < 0 && errno == EINTR);
+                if (got < 0) { err = errno; break; }
+            }
+        }
+    }
+    ::close(fd);
+    return err;
+}
+}  // namespace
+
 std::vector<std::filesystem::path> ModelRegistry::readable_again() {
     std::vector<std::filesystem::path> again;
     const auto now = std::chrono::steady_clock::now();
     for (auto it = withdrawn_.begin(); it != withdrawn_.end();) {
         if (now < it->second.next) { ++it; continue; }
-        bool still_withdrawn = false;
+        // (kept until the file is Ready again or gone: a read of it under way is waited for, one that failed
+        // again is tried again on the doubling wait)
+        std::optional<HashStatus> status;
         bool side_unit = false;
         {
             std::shared_lock lock(mu_);
-            const auto entry = by_path_.find(it->first);
-            still_withdrawn = entry != by_path_.end() && entry->second->status == HashStatus::Failed;
-            side_unit = still_withdrawn && side_kind(entry->second->kind);
+            if (const auto entry = by_path_.find(it->first); entry != by_path_.end()) {
+                status = entry->second->status;
+                side_unit = side_kind(entry->second->kind);
+            }
         }
-        if (!still_withdrawn) { it = withdrawn_.erase(it); continue; }
-        // (what the watcher does not track itself, a side unit or a file not .safetensors (a .pth upscaler,
-        // say), is the sweep's: it reads a failed one again, with its sidecars and its kind)
-        if (side_unit || std::filesystem::path(it->first).extension() != ".safetensors" ||
-            under_side_root(it->first)) {
-            request_reconcile(std::chrono::milliseconds(0), /*full=*/false);
-            it = withdrawn_.erase(it);
-            continue;
-        }
-        if (const int fd = ::open(it->first.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
-            ::close(fd);
-            spdlog::info("registry: {} opens again: read again once it settles", it->first);
-            again.emplace_back(it->first);
-            it = withdrawn_.erase(it);
-            continue;
-        }
-        if (errno == ENOENT || errno == ENOTDIR) {
+        if (!status || *status == HashStatus::Ready) { it = withdrawn_.erase(it); continue; }
+        const auto later = [&] {
+            it->second.wait = std::min(it->second.wait * 2, kWithdrawnLongestWait);
+            it->second.next = now + it->second.wait;
+            ++it;
+        };
+        if (*status != HashStatus::Failed) { later(); continue; }
+        const int err = read_again_errno(it->first, it->second.read_failed);
+        if (err == ENOENT || err == ENOTDIR) {
             forget_path(it->first);
             it = withdrawn_.erase(it);
             continue;
         }
-        it->second.wait = std::min(it->second.wait * 2, kWithdrawnLongestWait);
-        it->second.next = now + it->second.wait;
-        ++it;
+        if (err != 0) { later(); continue; }
+        // (what the watcher does not track itself, a side unit or a file not .safetensors (a .pth upscaler,
+        // say), is the sweep's: it reads a failed one again, with its sidecars and its kind)
+        if (side_unit || std::filesystem::path(it->first).extension() != ".safetensors" ||
+            under_side_root(it->first)) {
+            spdlog::info("registry: {} reads again: the sweep reads it", it->first);
+            request_reconcile(std::chrono::milliseconds(0), /*full=*/false);
+        } else {
+            spdlog::info("registry: {} reads again: read again once it settles", it->first);
+            again.emplace_back(it->first);
+        }
+        later();
     }
     return again;
 }

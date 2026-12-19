@@ -897,15 +897,17 @@ private:
     struct Withdrawn {
         std::chrono::steady_clock::time_point next;
         std::chrono::seconds wait;
+        bool read_failed = false;   // (a READ of it failed: it must read again, not only open)
     };
     static constexpr std::chrono::seconds kWithdrawnFirstTry{10};
     static constexpr std::chrono::seconds kWithdrawnLongestWait{30 * 60};
     std::unordered_map<std::string, Withdrawn> withdrawn_;
     void withdraw_unreadable();
-    // The withdrawn files whose time has come and that open now (the watcher tracks each as a file written
-    // there, so it is read again once it settles); one gone from its path is forgotten, one Ready again by
-    // another road (its own events) is let go, and one the watcher does not track (a side unit, a file not
-    // .safetensors) is handed to the sweep at once.
+    // The withdrawn files whose time has come and that read again (they open; one whose read failed reads its
+    // first and last block): each is tracked by the watcher as a file written there (read again once it
+    // settles), or, one the watcher does not track (a side unit, a file not .safetensors), handed to the sweep.
+    // A file stays withdrawn here until it is Ready again or gone (one gone from its path is forgotten), so a
+    // read that fails again is tried again on the doubling wait.
     std::vector<std::filesystem::path> readable_again();
 
     // Hashing-progress reporter. `note_hash_enqueued` is called once per file

@@ -115,6 +115,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -264,6 +265,14 @@ void quiesce_device(int device) {
 }
 
 }
+
+namespace {
+// A configuration error, once prefixed: some of the loader's messages carry "config: " already.
+void say_config_error(const std::exception& e) {
+    const std::string_view why = e.what();
+    spdlog::error("{}{}", why.starts_with("config: ") ? "" : "config: ", why);
+}
+}  // namespace
 
 int main(int argc, char** argv) {
     // The notifier is installed before worker threads start. Its handler only
@@ -900,7 +909,7 @@ int main(int argc, char** argv) {
         try {
             ini = foxburrow::load_config_from_ini(config_path);
         } catch (const std::exception& e) {
-            spdlog::error("config: {}", e.what());
+            say_config_error(e);
             return 2;
         }
         foxburrow::GpuRecovery::shutdown_seconds.store(ini.defaults.gpu_recovery_shutdown_seconds);
@@ -1254,7 +1263,7 @@ int main(int argc, char** argv) {
             try {
                 foxburrow::check_moss_full_precision();
             } catch (const std::exception& e) {
-                spdlog::error("config: {}", e.what());
+                say_config_error(e);
                 return 2;
             }
         }

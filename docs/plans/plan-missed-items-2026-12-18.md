@@ -786,6 +786,39 @@ Work is engine-first within a tier so one build and one test round cover as much
       VAE are per candidate.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
+  - **2.5b (C.19) DONE 12-18** with item 2.3: `ProgramSite::input` is stored (plan_store.cpp, read with
+    its check at decode); a loaded variant reads the same symbols as a fresh one.
+  - **2.5c (C.20) WRITTEN 12-18 (3ba7e6d1; not built).** READ on glucose, 20:00 to 21:27 (build
+    97314714): 24 lines, all `cohort_hires`, 6 cohorts of SDXL hires denoises (4 lines each: one per
+    candidate of the pass). No single stage's plan was ever "not remembered". CAUSE: a cohort's
+    composite exists only from the pass that forms it, so its plan can never be built before that pass;
+    the first cohort of every key (the UNet with its LoRAs, the hires steps and denoise, the member
+    count, the latents' layout: in prod nearly every cohort) misses, a worker builds it (320 to 610 ms)
+    and the cohort narrows to singles meanwhile, by design (nothing waits). Of 6 hires cohorts 1 was
+    placed as a cohort; 4 composite builds were read by nobody. FIX (no wait added): the cohort's
+    barrier, the time it already waits for its peers (0.65 s in the case read), is when its plan is
+    built: `SchedulerDriver::plan_cohort_ahead` asks the composite at the width it waits for and at
+    the width ready now, on the lane's card, once a cohort and card; a peer not ready yet stands in
+    with a likeness of the first member's inputs (`fb::phantom_like`: the fusion rules give every
+    member the first's sizes), so the build runs under `PlanAheadScope`, in the Ahead class, and is
+    never counted as a miss of its key. GET /plan ahead `sdxl_cohort`: asked, built, hit (the pass
+    that formed the cohort read the book). A cohort whose members are all ready at once has no
+    barrier and is planned as before. The placement line for a cohort now says "the cohort's plan is
+    not built yet" instead of "built plan not remembered".
+    Test: `round44_cohort.ini` (two rounds of three alike hires jobs at once): cohorts placed as
+    cohorts, `sdxl_cohort` hits.
+  - **2.5a (C.18) WRITTEN 12-18 (738eb15e; not built).** What it was: a streamed stack's last `depth`
+    passes load nothing, so they differ from the middle passes and must be the loop's tail; the
+    compiler's largest tail is 4, so at a depth above 4 no middle was found and every block became
+    its own body (a larger program, slower to evaluate; never a wrong plan: the block count is the
+    model's). Which stacks: none at the defaults (`prefetch_depth` 2, LTX 4; H3's DiT, ceiling 16, is
+    a flat loop of its own and not this case); any stack once a card's `prefetch_depth` is set above
+    4. FIX: the loop says so: `fb::plan_repeat(..., tail_reach)` = the stream's depth
+    (`StreamedBlockSequence::run`), kept in `RepeatRecord::tail_reach`; the compiler's tail may be
+    that long for that loop (any other loop's stays at most 4, which keeps two passes that merely
+    happen to be alike from being taken for a middle), and `plan_repeat` always runs that many last
+    passes. Nothing changes at a depth of 4 or less. Test: `plan_rules_check` case "stream 6" (tail 6,
+    one middle body, every count from its floor to 48 and 80 exact against a fresh trace).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the
   head loop so a chunk's `delta_s` stays under a fixed 768 MiB. The plan charges the real bytes, so admission
   is not guessed; but the chunk is a fixed number where the stage's own activation budget exists (rule: no

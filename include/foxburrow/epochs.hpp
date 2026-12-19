@@ -13,6 +13,8 @@
 // fence that prevents the same denoise running twice across a reclaim. It must
 // NEVER hold the rehome cap or any other bot-only terminal-authority state.
 
+#include <nlohmann/json.hpp>
+
 #include <cstdint>
 #include <compare>
 
@@ -34,6 +36,9 @@ struct Epoch {
         return Epoch{gen, seq + 1};
     }
 };
+
+// An epoch as every frame names it: {"gen", "seq"} (attempt_epoch).
+inline void to_json(nlohmann::json& j, const Epoch& e) { j = nlohmann::json{{"gen", e.gen}, {"seq", e.seq}}; }
 
 // Reserved monotone floor stamped on every push-era job at the big-bang cutover
 // (genesis). Chosen as the smallest *real* epoch so the first post-genesis

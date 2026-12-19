@@ -185,7 +185,7 @@ struct PlanTrace::State {
     void push(EventKind kind, std::uint32_t a) { events.push_back({kind, a}); }
     void fail(const std::string& why, bool design = false) {
         if (failure.empty()) {
-            failure = design ? std::string(PlanTrace::kExactByDesign) + why : why;
+            failure = why;
             by_design = design;
             spdlog::debug("[plan-trace] {}: no template: {}", label, why);
         }

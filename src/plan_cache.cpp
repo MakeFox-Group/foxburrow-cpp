@@ -958,7 +958,7 @@ void persist(const TemplateEntry& e, const std::string& key) {
 }
 
 void discard_template(TemplateEntry& e, const PlanRequest& request, DiscardReason reason, const std::string& detail) {
-    const auto why = std::string(word_of(kDiscardReasonWords, reason)) + ": " + detail;
+    const auto why = std::string(word_of(kDiscardReasonWords, reason)) + (detail.empty() ? "" : ": " + detail);
     e.exact_only = true;
     e.reason = why;
     e.variants.clear();
@@ -1659,7 +1659,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             if (used_index < entry->variants.size() && entry->variants[used_index].variant == used)
                 verify = r3_missing(entry->variants[used_index], used_signature, request.bindings, used->pool());
             else
-                verify = {TraceReason::VariantReplaced, "the variant was replaced"};
+                verify = {TraceReason::VariantReplaced, ""};
         } catch (const std::exception& e) {
             // (a verification state that cannot be read asks for verification: the full trace below)
             verify = {TraceReason::R3Unreadable, e.what()};
@@ -1724,10 +1724,10 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         // (the reason's kind, set where it was found: a due check that also lacks R3 coverage is counted as the
         //  coverage, one trace serving both)
         const auto trace_kind = !answer ? (variants_seen ? TraceReason::NoVariantApplies : TraceReason::NoVariantYet)
-                              : !verify.empty() ? verify.kind
+                              : !verify.empty() ? *verify.kind
                               : TraceReason::PeriodicCheck;
         const std::string kind_word(word_of(kTraceReasonWords, trace_kind));
-        trace_reason = !verify.empty() ? kind_word + ": " + verify.why
+        trace_reason = !verify.empty() && !verify.why.empty() ? kind_word + ": " + verify.why
                      : !answer && !refusals.empty() ? kind_word + ": " + refusals
                      : kind_word;
         // (one line, one quoted field: quotes become apostrophes and control characters spaces, the length bounded

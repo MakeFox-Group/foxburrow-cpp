@@ -403,10 +403,11 @@ namespace {
     X(hires_upscale, Key) X(hires_width, Size) X(hires_height, Size) X(hires_steps, Key)                   \
     X(hires_denoise, Key) X(hires_upscaler, Key)                                                            \
     X(cache_interval, Key) X(cache_branch_id, Key) X(hires_cache_interval, Key)                            \
-    X(prediction, Key) X(zsnr, Key) X(sampler, Key) X(sampler_word, Key) X(scheduler, Key)                 \
-    X(scheduler_word, Key)
+    X(prediction, Key) X(zsnr, Key) X(sampler, Word) X(sampler_word, Word) X(scheduler, Word)              \
+    X(scheduler_word, Word)
 
-enum class ParamPlan { Key, Size, Irrelevant };
+// Word: a parsed vocabulary and the word it was given as, keyed together by key_word (below).
+enum class ParamPlan { Key, Size, Word, Irrelevant };
 
 #define FB_PARAM_NAME(name, how) std::string_view{#name},
 constexpr std::string_view kGenerateParamNames[] = {FB_GENERATE_PARAMS_PLAN(FB_PARAM_NAME)};
@@ -428,11 +429,13 @@ template <class T>
     requires(std::is_integral_v<T> || std::is_enum_v<T>)
 void key_param(plan::PlanKey& key, std::string_view name, T v) { key.count(name, static_cast<std::int64_t>(v)); }
 void key_param(plan::PlanKey& key, std::string_view name, const EncodedImageBytes& v) { key.flag(name, !v.empty()); }
+// A sampler or schedule as one text: its canonical word, else the word no vocabulary names, else the default an
+// unnamed request has always been keyed by. (Unnamed and the named default are one key, as they were when the
+// request carried the default's text; each family's own reading of an unnamed one is keyed by its own plan.)
 template <class T>
-    requires(std::is_enum_v<T>)
-void key_param(plan::PlanKey& key, std::string_view name, const std::optional<T>& v) {
-    key.flag(std::string(name) + ".set", v.has_value());
-    if (v) key.count(name, static_cast<std::int64_t>(*v));
+void key_word(plan::PlanKey& key, std::string_view name, const std::optional<T>& value, const std::string& word,
+              std::string_view unnamed) {
+    key.choice(name, value ? std::string(to_string(*value)) : !word.empty() ? word : std::string(unnamed));
 }
 void key_param(plan::PlanKey& key, std::string_view name, const std::vector<EncodedImageBytes>& v) {
     key.count(name, static_cast<std::int64_t>(v.size()));
@@ -463,6 +466,8 @@ void key_generate_request(plan::PlanKey& key, const GenerateParams& r, bool size
 #define FB_PARAM_KEY(name, how) key_field<ParamPlan::how>(key, #name, r.name, sizes);
     FB_GENERATE_PARAMS_PLAN(FB_PARAM_KEY)
 #undef FB_PARAM_KEY
+    key_word(key, "sampler", r.sampler, r.sampler_word, "euler_a");
+    key_word(key, "scheduler", r.scheduler, r.scheduler_word, "karras");
 }
 #undef FB_GENERATE_PARAMS_PLAN
 

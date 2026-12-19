@@ -142,6 +142,11 @@ inline constexpr std::array<WireWord<ErrorClass>, 9> kErrorClassWords{{
 static_assert(words_in_enum_order(kErrorClassWords, ErrorClass::WontFitForever));
 constexpr std::string_view to_wire(ErrorClass error_class) { return word_of(kErrorClassWords, error_class); }
 
+// ── Protocol version ────────────────────────────────────────────────────────
+// Bumped on any incompatible wire change: a hello naming another version is answered protocol_ok false (the
+// field is optional; the bot sends none, and an absent one passes).
+inline constexpr int kWireProtocolVersion = 1;
+
 // ── Refusal codes ───────────────────────────────────────────────────────────
 // The `code` of a claim_error, a submit_error and an `error` frame: why the burrow did not take a frame's work
 // (plan DESIGN 9.2 §2). The words are the ones the bot has always been sent.

@@ -246,9 +246,8 @@ public:
     void end_region(std::uint32_t region);
 
     // The first failure (R1, R2, an operator with no rule, a symbolic size misused); empty when none. A path
-    // planned with plain sizes on purpose (fb::exact_only) fails `by_design`, its text after kExactByDesign: not
-    // a fault, so not logged or counted as one (failed_by_design, read by the template's compile).
-    static constexpr std::string_view kExactByDesign = "plan: exact by design: ";
+    // planned with plain sizes on purpose (fb::exact_only) fails `by_design`: not a fault, so not logged or
+    // counted as one (failed_by_design, read by the template's compile).
     const std::string& failure() const noexcept;
     bool failed_by_design() const noexcept;
     void fail(const std::string& why, bool by_design = false);

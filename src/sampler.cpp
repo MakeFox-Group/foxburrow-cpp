@@ -91,12 +91,12 @@ std::vector<double> flow_sgm_uniform_sigmas(int steps, double shift) {
 // "DPM++ 2M" IS the "pp" of the canonical "dpmpp_2m" — so "dpm++2m" must normalize
 // to "dpmpp2m" (stripping would give the wrong key "dpm2m", matching nothing).
 // No canonical name contains '+', so the fold collides with nothing. The one
-// folding both parsers use (parse_sampler, parse_scheduler), at the intake.
+// folding both parsers use (whitespace is dropped as space is) (parse_sampler, parse_scheduler), at the intake.
 static std::string normalize_sampler_key(const std::string& s) {
     std::string out;
     out.reserve(s.size());
     for (char c : s) {
-        if (c == ' ' || c == '-' || c == '_') continue;
+        if (c == ' ' || c == '\t' || c == '-' || c == '_') continue;
         if (c == '+') { out.push_back('p'); continue; }
         out.push_back(ascii_lower(c));
     }
@@ -306,16 +306,16 @@ const std::map<ModelFamily, std::vector<SamplerOption>>& sampler_menu() {
         // through parse_sampler / parse_scheduler; nn_seed marks the SDE combos
         // whose Brownian tree needs a non-negative seed.
         const std::vector<SamplerOption> sdxl = {
-            {Sampler::EulerA, std::nullopt, "Euler a",             false},
-            {Sampler::EulerA, SigmaScheduler::Karras, "Euler a Karras",      false},
-            {Sampler::Euler, std::nullopt, "Euler",               false},
-            {Sampler::Heun, std::nullopt, "Heun",                false},
-            {Sampler::DPMPP_2M, SigmaScheduler::Karras, "DPM++ 2M Karras",     false},
+            {Sampler::EulerA,       std::nullopt,           "Euler a",             false},
+            {Sampler::EulerA,       SigmaScheduler::Karras, "Euler a Karras",      false},
+            {Sampler::Euler,        std::nullopt,           "Euler",               false},
+            {Sampler::Heun,         std::nullopt,           "Heun",                false},
+            {Sampler::DPMPP_2M,     SigmaScheduler::Karras, "DPM++ 2M Karras",     false},
             {Sampler::DPMPP_2M_SDE, SigmaScheduler::Karras, "DPM++ 2M SDE Karras", true},
-            {Sampler::DPMPP_SDE, SigmaScheduler::Karras, "DPM++ SDE Karras",    true},
-            {Sampler::DPMPP_2S_A, SigmaScheduler::Karras, "DPM++ 2S a Karras",   false},
-            {Sampler::UniPC, std::nullopt, "UniPC",               false},
-            {Sampler::DDIM, std::nullopt, "DDIM",                false},
+            {Sampler::DPMPP_SDE,    SigmaScheduler::Karras, "DPM++ SDE Karras",    true},
+            {Sampler::DPMPP_2S_A,   SigmaScheduler::Karras, "DPM++ 2S a Karras",   false},
+            {Sampler::UniPC,        std::nullopt,           "UniPC",               false},
+            {Sampler::DDIM,         std::nullopt,           "DDIM",                false},
         };
         m[ModelFamily::SDXL] = sdxl;
         m[ModelFamily::SD15] = sdxl;
@@ -326,23 +326,23 @@ const std::map<ModelFamily, std::vector<SamplerOption>>& sampler_menu() {
         // recommended painterly curve) and karras (rho=7, ComfyUI's karras
         // scheduler on a flow model).
         const std::vector<SamplerOption> anima = {
-            {Sampler::ErSde, std::nullopt, "ER SDE",            false},
-            {Sampler::ErSde, SigmaScheduler::Beta57, "ER SDE (beta57)",   false},
-            {Sampler::ErSde, SigmaScheduler::Karras, "ER SDE Karras",     false},
-            {Sampler::Euler, std::nullopt, "Euler",             false},
-            {Sampler::Euler, SigmaScheduler::Beta57, "Euler (beta57)",    false},
-            {Sampler::Euler, SigmaScheduler::Karras, "Euler Karras",      false},
-            {Sampler::EulerA, std::nullopt, "Euler a",           false},
-            {Sampler::EulerA, SigmaScheduler::Beta57, "Euler a (beta57)",  false},
-            {Sampler::EulerA, SigmaScheduler::Karras, "Euler a Karras",    false},
-            {Sampler::DPMPP_2M, std::nullopt, "DPM++ 2M",          false},
+            {Sampler::ErSde,    std::nullopt,           "ER SDE",            false},
+            {Sampler::ErSde,    SigmaScheduler::Beta57, "ER SDE (beta57)",   false},
+            {Sampler::ErSde,    SigmaScheduler::Karras, "ER SDE Karras",     false},
+            {Sampler::Euler,    std::nullopt,           "Euler",             false},
+            {Sampler::Euler,    SigmaScheduler::Beta57, "Euler (beta57)",    false},
+            {Sampler::Euler,    SigmaScheduler::Karras, "Euler Karras",      false},
+            {Sampler::EulerA,   std::nullopt,           "Euler a",           false},
+            {Sampler::EulerA,   SigmaScheduler::Beta57, "Euler a (beta57)",  false},
+            {Sampler::EulerA,   SigmaScheduler::Karras, "Euler a Karras",    false},
+            {Sampler::DPMPP_2M, std::nullopt,           "DPM++ 2M",          false},
             {Sampler::DPMPP_2M, SigmaScheduler::Beta57, "DPM++ 2M (beta57)", false},
             {Sampler::DPMPP_2M, SigmaScheduler::Karras, "DPM++ 2M Karras",   false},
             // Heun (and any predictor-corrector / 2-eval-per-step sampler) is DISABLED for Anima:
             // it calls the model twice per step, which FBCache (a per-step block cache, default-on
             // for Anima) can't track — the mismatched predictor/corrector states diverge to a black
             // image. The multistep samplers above are all one-eval-per-step, so they're FBCache-safe.
-            // {"heun",  "", "Heun", false},
+            // {Sampler::Heun, std::nullopt, "Heun", false},
         };
         m[ModelFamily::Anima] = anima;
         // MOSS-Image: the release's Euler on its own schedule (shift 5 snapped to
@@ -350,11 +350,13 @@ const std::map<ModelFamily, std::vector<SamplerOption>>& sampler_menu() {
         // on the same schedule. Euler a and ER SDE use the rectified-flow noise.
         // sgm_uniform (ComfyUI's, owner 2026-12-15) is advertised so a bot sends it only to a
         // burrow that runs it.
-        m[ModelFamily::Moss] = { {Sampler::Euler, std::nullopt, "Euler",    false},
-                      {Sampler::Euler, SigmaScheduler::SgmUniform, "Euler SGM Uniform", false},
-                      {Sampler::EulerA, std::nullopt, "Euler a",  false},
-                      {Sampler::DPMPP_2M, std::nullopt, "DPM++ 2M", false},
-                      {Sampler::ErSde, std::nullopt, "ER SDE",   false} };
+        m[ModelFamily::Moss] = {
+            {Sampler::Euler,    std::nullopt,               "Euler",             false},
+            {Sampler::Euler,    SigmaScheduler::SgmUniform, "Euler SGM Uniform", false},
+            {Sampler::EulerA,   std::nullopt,               "Euler a",           false},
+            {Sampler::DPMPP_2M, std::nullopt,               "DPM++ 2M",          false},
+            {Sampler::ErSde,    std::nullopt,               "ER SDE",            false},
+        };
         // Z-Image / Flux2 still run a fixed Euler (sampler choice not wired yet).
         const std::vector<SamplerOption> flow = {
             {Sampler::Euler, std::nullopt, "Euler", false},
@@ -380,8 +382,8 @@ const std::map<ModelFamily, std::vector<SamplerOption>>& sampler_menu() {
         // (1-sigma)*scale*x0, minimax_h3_dit.cpp), so re-noising it with unit noise
         // at the next video sigma is what LCM's CONST noise scaling does.
         m[ModelFamily::MinimaxH3]     = { {Sampler::Euler, std::nullopt, "Euler",                false},
-                        {Sampler::Euler, SigmaScheduler::Beta, "Euler (Beta)",         false},
-                        {Sampler::ResMultistep, std::nullopt, "RES Multistep",        false},
+                        {Sampler::Euler,        SigmaScheduler::Beta, "Euler (Beta)",         false},
+                        {Sampler::ResMultistep, std::nullopt,         "RES Multistep",        false},
                         {Sampler::ResMultistep, SigmaScheduler::Beta, "RES Multistep (Beta)", false},
                         {Sampler::Lcm, std::nullopt, "LCM",                  false} };
         return m;

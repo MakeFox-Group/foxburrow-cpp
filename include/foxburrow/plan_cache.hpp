@@ -305,9 +305,9 @@ enum class TraceReason {
 };
 // What R3 lacks for an evaluation: none (`why` empty) when it is covered, else its kind and words.
 struct R3Gap {
-    TraceReason kind = TraceReason::PeriodicCheck;   // (meaningful only when `why` is not empty)
-    std::string why;
-    [[nodiscard]] bool empty() const noexcept { return why.empty(); }
+    std::optional<TraceReason> kind;   // none: no gap
+    std::string why;                    // the detail, for the log (may be empty)
+    [[nodiscard]] bool empty() const noexcept { return !kind; }
 };
 // R3's symbol rule (§4 R3, E19): none when `binding` is covered by `seen`, the values R4 agreed at (a value
 // verified itself, or one inside the verified range once kR3Values distinct values are verified, fewer when the

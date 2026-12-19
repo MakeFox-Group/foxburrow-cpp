@@ -237,7 +237,6 @@ struct StageOp {
     constexpr bool is(ModelFamily f, StageStep s) const { return family == f && is(s); }
 };
 
-// The storage prep ahead of an operation: the same operation under the Load modifier.
 // The bare job steps' ops, named once: each is the one op of its job kind's stage (and of the capability the
 // configuration derives from it).
 inline constexpr StageOp kTagOp{.step = StageStep::Tag};
@@ -245,6 +244,7 @@ inline constexpr StageOp kBgRemoveOp{.step = StageStep::BgRemove};
 inline constexpr StageOp kEmbedOp{.step = StageStep::Embed};
 inline constexpr StageOp kUpscaleOp{.step = StageStep::Upscale};
 
+// The storage prep ahead of an operation: the same operation under the Load modifier.
 constexpr StageOp storage_prep_of(StageOp op) {
     op.modifier = StageModifier::Load;
     return op;

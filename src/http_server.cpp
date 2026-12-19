@@ -28,7 +28,6 @@
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/epochs.hpp"   // pull/credit redesign: claim attempt-epoch fence
-#include "foxburrow/ws_frames.hpp"   // kWireProtocolVersion — WS hello handshake validation
 #include "foxburrow/broker.hpp"   // the broker: value, keeper, heat, speculation
 #include "foxburrow/pcie_topology.hpp"   // §7.6.1 switch_of() for the bandwidth ledger key
 #include "foxburrow/model_registry.hpp"
@@ -398,7 +397,7 @@ std::int64_t served_here_ms(const foxburrow::Job& job) {
 // the job was never claimed (a REST submit, a failure before the claim).
 nlohmann::json attempt_epoch_field(foxburrow::Epoch epoch) {
     nlohmann::json extra;
-    if (epoch.gen != 0 || epoch.seq != 0) extra["attempt_epoch"] = {{"gen", epoch.gen}, {"seq", epoch.seq}};
+    if (epoch.gen != 0 || epoch.seq != 0) extra["attempt_epoch"] = epoch;
     return extra;
 }
 // A failure on the wire, everywhere one is written (job_event, result_ready, the outbox terminal, the REST
@@ -3506,8 +3505,7 @@ void ws_handle_claim(WSSession& session,
         ok["job_id"]        = job_id;
         ok["kind"]          = std::string(to_wire(kind));
         ok["phase"]         = "accepted";
-        ok["attempt_epoch"] = nlohmann::json{{"gen", attempt_epoch.gen},
-                                             {"seq", attempt_epoch.seq}};
+        ok["attempt_epoch"] = attempt_epoch;
         reply(ok);
         return true;
     };
@@ -3758,8 +3756,7 @@ void ws_handle_claim(WSSession& session,
     ok["job_id"]        = id;
     ok["kind"]          = std::string(to_wire(kind));
     ok["phase"]         = "accepted";   // §7.2.2: claim_ok carries phase=ACCEPTED
-    ok["attempt_epoch"] = nlohmann::json{{"gen", attempt_epoch.gen},
-                                         {"seq", attempt_epoch.seq}};
+    ok["attempt_epoch"] = attempt_epoch;
     reply(ok);
 
     // A training run that is continued from the state it saved before this
@@ -5949,7 +5946,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         const std::string bv  = j.value("bot_version", "");
         spdlog::info("ws hello: client='{}' bot_version='{}' session_id={} namespace='{}'",
                      cl, bv, session->session_id(), session->ns());
-        // ws_frames.hpp doctrine: protocol_version rides hello and a mismatch is
+        // protocol_version (wire_words.hpp) rides hello and a mismatch is
         // refused, never silently downgraded. The field is OPTIONAL on the wire —
         // the live makefoxsrv client (bot_version 1.3.0.0) does not send it, so an
         // ABSENT version is treated as compatible (legacy peer) and passes. Only an
@@ -6062,7 +6059,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         // scope=current of an existing job)
         if (outcome || claimable_job_id(jid)) a["job_id"] = jid;
         a["ok"]     = outcome && cancel_took(*outcome);
-        if (epoch) a["attempt_epoch"] = {{"gen", epoch->gen}, {"seq", epoch->seq}};
+        if (epoch) a["attempt_epoch"] = *epoch;
         if (outcome) {
             a["outcome"] = to_wire(*outcome);
             a["reason"]  = cancel_text(*outcome);

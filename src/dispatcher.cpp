@@ -163,6 +163,10 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // directories and the LoRA directories, for their .safetensors files; a directory of side units
     // registers its own units only, so lying under one is not being walked.
     rcfg.named_files = moss_named_files();
+    // (the SDXL default VAE when it is named by a path: a bare name is a unit of [dirs] vaes)
+    if (const auto vae = resolve_vae_path(config_.vae_sdxl_default, config_.vaes_dir);
+        !vae.empty() && vae.parent_path() != config_.vaes_dir)
+        rcfg.named_files.push_back(vae);
     for (const auto& file : rcfg.named_files) {
         // (as the walk would key it: the directory as it is spelled, then a plain path below it. A
         // file spelled any other way is asked for by that spelling, and is a root of its own by it.)
@@ -1047,6 +1051,21 @@ SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
     };
 }
 
+std::string Dispatcher::sdxl_vae_choice(const GenerateParams& req) const {
+    return req.vae_override == "embedded" ? std::string{}
+         : !req.vae_override.empty() ? req.vae_override : config_.vae_sdxl_default;
+}
+
+BundleAsk Dispatcher::bundle_ask_for(const GenerateParams& req) const {
+    BundleAsk ask;
+    ask.text_encoder_override = req.text_encoder_override;
+    ask.has_loras = std::any_of(req.loras.begin(), req.loras.end(), [](const auto& l) { return !l.name.empty(); });
+    ask.has_ref_images = !req.ref_images.empty();
+    if (const auto chosen = sdxl_vae_choice(req); !chosen.empty())
+        ask.sdxl_vae = resolve_vae_path(chosen, config_.vaes_dir);
+    return ask;
+}
+
 SDXLCheckpointPayloads Dispatcher::sdxl_payloads_for(std::string_view label) const {
     auto e = registry_->find_checkpoint(label);
     if (!e) return SDXLCheckpointPayloads{};
@@ -1114,8 +1133,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
         next->inference_dtype = config_.inference_dtype;
         next->unet_tuning = runtime_tuning().sdxl;
         next->request_sig = lora_request_identity(req.loras);
-        const std::string chosen = req.vae_override == "embedded" ? std::string{}
-            : !req.vae_override.empty() ? req.vae_override : config_.vae_sdxl_default;
+        const std::string chosen = sdxl_vae_choice(req);
         next->embedded_vae = chosen.empty();
         next->vae_label = chosen.empty() ? entry->name : chosen;
         next->vae_commitment = "embedded";
@@ -1124,9 +1142,9 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             requested_vae_dtype = compute_dtype_from_string(req.vae_dtype, c10::kFloat);
         next->vae_dtype = global_vae_cache().effective_dtype(!chosen.empty(), requested_vae_dtype);
         if (!chosen.empty()) {
-            // (a Ready unit: intake refused a job whose VAE is not. Absent now means the file was
-            // removed or replaced since.)
-            const auto path = resolve_vae_path(chosen, config_.vaes_dir);
+            // (a Ready file: intake refused a job whose VAE is not, resolve_bundle's SDXL part. Absent
+            // now means the file was removed or replaced since.)
+            const auto path = bundle_ask_for(req).sdxl_vae;
             const auto unit = registry_->ready_file(path);
             if (!unit) {
                 if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
@@ -1637,10 +1655,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     // carries its own frozen sources.)
     BundleParts parts;
     if (!prepared) {
-        BundleAsk ask;
-        ask.text_encoder_override = req.text_encoder_override;
-        ask.has_loras = !req.loras.empty();
-        ask.has_ref_images = !req.ref_images.empty();
+        const BundleAsk ask = bundle_ask_for(req);
         // (said as an invalid request, as before the parts were asked of the registry)
         if (family == ModelFamily::Moss && ask.has_ref_images && !moss_edit_available())
             throw std::invalid_argument("invalid request: this burrow has no MOSS edit adapter ([moss] edit_adapter) "
@@ -2183,7 +2198,7 @@ void Dispatcher::finalize_model_gates(bool warn) {
     // times on maltose (37k files) and held placement off for ~3.5 s on every
     // hash drain -- a burst of on-demand LoRA deliveries chained those into
     // 10-20 s stalls with every card idle.
-    const auto inventory = ready_inventory(*registry_);
+    const auto inventory = ready_inventory(*registry_, default_bundle_ask());
     for (auto& w : workers_) {
         if (!w) continue;
         // EXCLUSIVE: this no longer runs only at startup. It is re-run whenever
@@ -2214,7 +2229,7 @@ void Dispatcher::reload_gpu_policy(const foxburrow::Config& config) {
             throw std::runtime_error("duplicate enabled GPU section during policy reload: " + gpu.uuid);
     }
 
-    const auto inventory = ready_inventory(*registry_);
+    const auto inventory = ready_inventory(*registry_, default_bundle_ask());
     for (auto& [uuid, gpu] : by_uuid)
         apply_gpu_model_gates(gpu, *registry_, inventory, true);
 
@@ -3445,7 +3460,7 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
     // WHAT THE BURROW HAS READY comes from the one inventory (ready_inventory.hpp: a checkpoint is in
     // it only with its family's parts); which of it a lane may run is decided here.
     if (registry_) {
-        const auto inventory = ready_inventory(*registry_);
+        const auto inventory = ready_inventory(*registry_, default_bundle_ask());
         std::map<ModelFamily, bool> family_runs;
         for (const auto& [group, names] : inventory.groups) {
             // (the stems a request names a standalone VAE by are not advertised: the bot asks at the

@@ -11,6 +11,7 @@
 // What is listed HERE is what the burrow has; which lane may run it is the cards' (the advertisement
 // applies the per-card gates and the capability rule to these lists).
 
+#include "foxburrow/bundle_resolve.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/wire_words.hpp"
 
@@ -32,8 +33,7 @@ struct ReadyInventory {
     // private ones': a card's gate covers both).
     ModelGroups groups;
     // The families a file still to be hashed or read again may be of: one read again is of the family
-    // it was; one not yet read under a family's directory is of none yet (reading_unclassified: it
-    // may be of any). What such a family does not list may only be not read yet.
+    // it was; one not yet read (outside the LoRA directories) may be of any (reading_unclassified). What such a family does not list may only be not read yet.
     std::set<ModelFamily> reading_families;
     bool reading_unclassified = false;
     bool reading(ModelFamily family) const { return reading_unclassified || reading_families.count(family) > 0; }
@@ -42,6 +42,8 @@ struct ReadyInventory {
     std::vector<ModelEntry> checkpoints_of(ModelKind kind) const;
 };
 
-ReadyInventory ready_inventory(const ModelRegistry& registry);
+// `ask`: what a request that chooses nothing asks of its family (Dispatcher::default_bundle_ask: the
+// burrow's default VAE among it), so a family is listed only when such a job would be taken.
+ReadyInventory ready_inventory(const ModelRegistry& registry, const BundleAsk& ask);
 
 }  // namespace foxburrow

@@ -136,24 +136,29 @@ BundleParts resolve_bundle(const ReadyParts& registry, const ModelEntry& model, 
                 // A stack (a request's LoRAs, the edit adapter) is merged into the DiT's full-precision
                 // weights; the distilled variant carries its stack as factors instead.
                 if ((ask.has_loras || ask.has_ref_images) && !distilled) {
-                    const auto full = moss_full_precision_of(model.path);
+                    const auto full = moss_full_precision_paths(model.path);
                     if (!full) {
                         parts.missing = "MOSS: this burrow has no full-precision source for " +
                             model.path.filename().string() + " ([moss-full-precision]), which a LoRA is merged into; "
                             "it cannot run LoRAs on this model";
                         break;
                     }
-                    if (!also(full->weights.path(), "the MOSS full-precision weights")) break;
+                    if (!also(full->weights, "the MOSS full-precision weights")) break;
                     for (const auto& [lora, strength] : full->loras)
-                        if (!also(lora.path(), "the MOSS full-precision LoRA")) break;
+                        if (!also(lora, "the MOSS full-precision LoRA")) break;
                 }
             } catch (const std::exception& error) {
                 parts.missing = error.what();   // (a [moss] setting that names nothing)
             }
             break;
         }
+        case ModelFamily::SDXL:
+            // (the checkpoint is the model; a standalone VAE, the request's or the burrow's default,
+            // is a part like any other: a Ready file of the registry)
+            if (!ask.sdxl_vae.empty()) file(parts.vae, ask.sdxl_vae, "the VAE");
+            break;
         default:
-            break;   // (SDXL, SD1.5: the checkpoint is the model; its VAE choice is the SDXL preparation's)
+            break;   // (SD1.5: the checkpoint is the model)
     }
     return parts;
 }

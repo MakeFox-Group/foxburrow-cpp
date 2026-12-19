@@ -37,17 +37,18 @@ std::vector<ModelEntry> ReadyInventory::checkpoints_of(ModelKind kind) const {
     return out;
 }
 
-ReadyInventory ready_inventory(const ModelRegistry& registry) {
+ReadyInventory ready_inventory(const ModelRegistry& registry, const BundleAsk& ask) {
     ReadySnapshot snapshot = registry.ready_snapshot();
     ReadyInventory out;
     out.embeddings = registry.embeddings();
     out.private_lora_hashes = snapshot.private_lora_hashes;
     for (const auto& e : snapshot.unready) {
-        // (a file whose read failed is tried again at the next sweep: not being read now. A file not
-        // yet read carries the kind its directory gives it, a checkpoint's or a LoRA's, or none.)
+        // (a file whose read failed is tried again at the next sweep: not being read now. One read
+        // again is of the family it was. One not yet read carries only its directory's hint: the
+        // LoRA directories' are catalogue LoRAs, of no family's parts; any other may be anything.)
         if (e.status == HashStatus::Failed || side_kind(e.kind)) continue;
-        if (e.kind == ModelKind::Unknown) out.reading_unclassified = true;
-        else out.reading_families.insert(family_of(e.kind));
+        if (e.status == HashStatus::Rereading) out.reading_families.insert(family_of(e.kind));
+        else if (e.kind != ModelKind::LoRA) out.reading_unclassified = true;
     }
 
     // A plain MOSS DiT is also offered as its 8-step run-time variant, "<stem><distill_suffix>", when
@@ -62,7 +63,7 @@ ReadyInventory ready_inventory(const ModelRegistry& registry) {
         if (checkpoint_kind(e.kind)) {
             auto known = resolves.find(family);
             if (known == resolves.end())
-                known = resolves.emplace(family, resolve_bundle(snapshot, e, BundleAsk{}).missing.empty()).first;
+                known = resolves.emplace(family, resolve_bundle(snapshot, e, ask).missing.empty()).first;
             if (!known->second) continue;
             out.checkpoints.push_back(e);
             switch (e.kind) {
@@ -83,7 +84,11 @@ ReadyInventory ready_inventory(const ModelRegistry& registry) {
                     out.groups[ModelGroup::components_of(family)].insert(e.name);
                     break;
             }
-            if (e.kind == ModelKind::MossDiT && e.moss_steps == 0 && distill) {
+            // (a real file of the variant's name is listed as itself)
+            if (e.kind == ModelKind::MossDiT && e.moss_steps == 0 && distill &&
+                !std::any_of(snapshot.files.begin(), snapshot.files.end(), [&](const ModelEntry& f) {
+                    return checkpoint_kind(f.kind) && f.name == e.name + distill_suffix;
+                })) {
                 ModelEntry variant = e;
                 variant.name += distill_suffix;
                 variant.moss_steps = kMossDistillSteps;

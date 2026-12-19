@@ -18,6 +18,7 @@ namespace foxburrow {
 // The request's own part choices. Empty asks for the family's fixed parts only.
 struct BundleAsk {
     std::string text_encoder_override;   // MiniMax-H3: a file of its text_encoders directory
+    std::filesystem::path sdxl_vae;      // SDXL: the standalone VAE the job decodes with (empty: the checkpoint's own)
     bool has_loras = false;
     bool has_ref_images = false;
 };

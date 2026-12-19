@@ -12118,3 +12118,28 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   kind). `GET /models/detail` and `/loras/detail` with `include_unhashed=1` answer through `find_known`,
   full form with `status` (pending / hashing / ready / failed; a file read again is `pending`).
 - Nothing pushed, nothing a routing reader sees.
+
+### AUDIT 29 (audit 28 fixes + 2.6 + 2.7): 1 critical, 1 high, 2 medium, 3 low; fixed, in the next build
+- G1 CRITICAL `moss_full_precision_of` asked the registry for Ready files, and the configuration check
+  (`main.cpp`, before any registry) and the registry's own named files (the dispatcher's constructor)
+  call it for paths: a burrow with `[moss-full-precision]` would not start. Now
+  `moss_full_precision_paths` (no registry, no file looked at) serves those two and the resolver; only
+  a job's preparation builds sources, from Ready files.
+- G2 HIGH the SDXL standalone VAE (the request's `vae=` or `[vae] sdxl`) was asked for as a Ready file at
+  preparation, and intake never checked it. It is now a part: `BundleAsk::sdxl_vae`, resolved in
+  `resolve_bundle`'s SDXL case, refused at intake like every part; `Dispatcher::bundle_ask_for` /
+  `default_bundle_ask` / `sdxl_vae_choice` are the one source of a job's ask (intake, preparation, the
+  inventory, the deltas); a default VAE named by a path outside `[dirs] vaes` joins the named files.
+  The inventory lists SDXL only when the default VAE is ready.
+- G3 MEDIUM the MOSS variants in the deltas: three orderings left a variant listed after it left. Now
+  ONE rule: the variants listed are computed every frame (`listing_now`) and diffed against what was
+  sent (`variants_sent_`), seeded at install with the family states, as a session's inventory lists
+  them. No variant logic is left in the per-name or per-family code.
+- G4 MEDIUM `find_known`: one pass over the files for all keys of a request, matching name (any case),
+  full, data and short hash.
+- G5 a not-yet-read file outside the LoRA directories may be of any family (its kind is only its
+  directory's hint): `reading_unclassified`.
+- G6 SAID: a file whose version (ctime included) changes after it was hashed fails a job that opens it
+  ("model source changed"); the registry reads it again and intake refuses it meanwhile. As before.
+- G7 the snapshot's LoRA-directory test takes both spellings of each directory.
+- The inventory never lists a MOSS variant whose name is a real file's.

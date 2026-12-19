@@ -1286,7 +1286,7 @@ struct IntakeRefusal { std::string code; std::string text; };
 std::optional<IntakeRefusal> resolve_side_unit(ModelRegistry& reg, foxburrow::ModelKind kind,
                                                std::string_view word, std::string& name);
 std::optional<IntakeRefusal> validate_models_ready(
-    ModelRegistry& reg, GenerateParams& p);
+    Dispatcher& dispatcher, GenerateParams& p);
 std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, GenerateParams& p);
 // A request's parameters, key -> value as text: a claim's or submit's `params`
 // object (json_object_to_query_map) or an HTTP query string (parse_query).
@@ -1604,6 +1604,10 @@ public:
             running_ = true;
             stop_ = false;
             embeddings_sent_ = d->registry().embeddings().hashes;
+            // (as the inventory a session is sent lists them: the frames say what changes from here)
+            auto start = listing_now(*d);
+            families_listed_ = std::move(start.family_listed);
+            for (const auto& [variant, entry] : start.variants) variants_sent_.insert(variant);
             // Same reasoning as StatusBroadcaster: an unguarded thread entry turns
             // any transient fault in inventory serialisation into a process kill.
             thr_ = std::thread([this] {
@@ -1693,6 +1697,38 @@ public:
 private:
     InventoryDeltaBroadcaster() = default;
 
+    // What the lists hold now, by the inventory's rules: the Ready checkpoints, whether each family's
+    // parts resolve (once per family, the default ask), and the MOSS run-time variants by name.
+    struct Listing {
+        std::vector<ModelEntry> checkpoints;
+        std::map<foxburrow::ModelFamily, bool> family_listed;
+        std::map<std::string, ModelEntry> variants;
+    };
+    static Listing listing_now(Dispatcher& dispatcher) {
+        auto& reg = dispatcher.registry();
+        Listing out;
+        out.checkpoints = reg.ready_checkpoints();
+        const auto ask = dispatcher.default_bundle_ask();
+        for (const auto& e : out.checkpoints) {
+            const auto family = foxburrow::family_of(e.kind);
+            if (!out.family_listed.count(family))
+                out.family_listed[family] = foxburrow::resolve_bundle(reg, e, ask).missing.empty();
+        }
+        const auto moss = out.family_listed.find(foxburrow::ModelFamily::Moss);
+        if (moss == out.family_listed.end() || !moss->second || !foxburrow::moss_distill_available()) return out;
+        const std::string suffix = foxburrow::moss_settings().distill_suffix;
+        for (const auto& e : out.checkpoints) {
+            if (e.kind != ModelKind::MossDiT || e.moss_steps != 0) continue;
+            ModelEntry variant = e;
+            variant.name += suffix;
+            variant.moss_steps = foxburrow::kMossDistillSteps;
+            // (a real file of that name is listed as itself)
+            if (reg.find_checkpoint(variant.name)) continue;
+            out.variants.emplace(variant.name, std::move(variant));
+        }
+        return out;
+    }
+
     static std::string name_key(std::string name) {
         for (auto& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         return name;
@@ -1779,22 +1815,14 @@ private:
             }
 
             // A CHECKPOINT IS LISTED ONLY WITH ITS FAMILY'S PARTS, here as in the full inventory
-            // (ready_inventory.hpp), by the resolver the job uses: once per family, on the registry as
-            // it is now.
-            const auto checkpoints_now = reg.ready_checkpoints();
-            std::map<foxburrow::ModelFamily, bool> family_listed;
-            for (const auto& e : checkpoints_now) {
-                const auto family = foxburrow::family_of(e.kind);
-                if (!family_listed.count(family))
-                    family_listed[family] = foxburrow::resolve_bundle(reg, e, foxburrow::BundleAsk{}).missing.empty();
-            }
+            // (ready_inventory.hpp), by the resolver the job uses (listing_now).
+            auto now_listing = listing_now(*dispatcher_);
+            const auto& checkpoints_now = now_listing.checkpoints;
+            const auto& family_listed = now_listing.family_listed;
             const auto listed = [&](const ModelEntry& e) {
                 const auto known = family_listed.find(foxburrow::family_of(e.kind));
                 return known != family_listed.end() && known->second;
             };
-            const bool distill_now = foxburrow::moss_distill_available();
-            // (the suffix whichever way the distillation went: a variant that left is named by it)
-            const std::string distill_suffix = foxburrow::moss_settings().distill_suffix;
 
             nlohmann::json add_arr = nlohmann::json::array();
             nlohmann::json rm_arr = nlohmann::json::array();
@@ -1802,38 +1830,11 @@ private:
                 auto checkpoint = owners.checkpoint;
                 // (a name is a Ready entry's; one whose family's parts are not ready is not listed)
                 bool checkpoint_ready = checkpoint.has_value() && listed(*checkpoint);
-                // A MOSS DiT is offered as the full inventory offers it: with its
-                // baked step count (the entry's own), and its run-time variant
-                // beside a plain file.
-                std::optional<ModelEntry> moss_variant;
-                if (checkpoint_ready && checkpoint->kind == ModelKind::MossDiT) {
-                    if (checkpoint->moss_steps == 0 && distill_now) {
-                        moss_variant = *checkpoint;
-                        moss_variant->name += distill_suffix;
-                        moss_variant->moss_steps = foxburrow::kMossDistillSteps;
-                    }
-                }
+                // (a MOSS DiT's run-time variant is said with the variants, below)
                 if (private_only(name) && !checkpoint_ready) continue;
                 // A private LoRA is never an addition by name.
                 const bool lora_ready = owners.lora && !reg.is_private_lora(owners.lora->path);
                 if (checkpoint_ready) add_arr.push_back(entry_to_slim_json(*checkpoint));
-                if (moss_variant) add_arr.push_back(entry_to_slim_json(*moss_variant));
-                // A name that changed without a run-time variant offered now (a
-                // MOSS file that became baked or cannot be read, or any file that
-                // is gone: the registry no longer says which kind it was) takes
-                // "<name><suffix>" with it. Never the name of a real file (a baked
-                // "<stem>8step" beside its plain "<stem>", or a LoRA, whose file
-                // map takes removals too), and only where a variant could be
-                // offered at all. A name no client knows is ignored on removal.
-                // (Removal is untyped on the wire: where a LoRA has the variant's
-                // name, the gone variant stays listed until the next full
-                // inventory rather than the live LoRA being dropped.)
-                else if ((owners.checkpoint ? owners.checkpoint->kind == ModelKind::MossDiT : !owners.lora)
-                         && foxburrow::moss_distill_available()) {
-                    const auto variant_name = name + foxburrow::moss_settings().distill_suffix;
-                    if (!reg.find_checkpoint(variant_name) && !reg.find_lora(variant_name))
-                        rm_arr.push_back(variant_name);
-                }
                 if (lora_ready && !rekeyed_to.count(name))
                     add_arr.push_back(entry_to_slim_json(*owners.lora));
                 // Removal is untyped on the wire; a Pending checkpoint cannot
@@ -1852,50 +1853,22 @@ private:
                 if (before == families_listed_.end() || before->second == now) continue;
                 for (const auto& e : checkpoints_now) {
                     if (foxburrow::family_of(e.kind) != family || current.count(name_key(e.name))) continue;
-                    const bool variant = e.kind == ModelKind::MossDiT && e.moss_steps == 0 && distill_now;
-                    if (now) {
-                        add_arr.push_back(entry_to_slim_json(e));
-                        if (variant) {
-                            ModelEntry distilled = e;
-                            distilled.name += distill_suffix;
-                            distilled.moss_steps = foxburrow::kMossDistillSteps;
-                            add_arr.push_back(entry_to_slim_json(distilled));
-                        }
-                    } else {
-                        // (removal is untyped on the wire: never the name of a live LoRA, nor a
-                        // variant's name that is a real file's)
-                        if (!reg.find_lora(e.name)) rm_arr.push_back(e.name);
-                        const auto variant_name = e.name + distill_suffix;
-                        if (variant && !reg.find_lora(variant_name) && !reg.find_checkpoint(variant_name))
-                            rm_arr.push_back(variant_name);
-                    }
+                    if (now) add_arr.push_back(entry_to_slim_json(e));
+                    // (removal is untyped on the wire: never the name of a live LoRA)
+                    else if (!reg.find_lora(e.name)) rm_arr.push_back(e.name);
                 }
             }
-            // THE DISTILLATION'S FILES became ready or left (no family's parts changed with them):
-            // every listed plain MOSS DiT gains or loses its run-time variant in this frame.
-            if (distill_listed_ && *distill_listed_ != distill_now && !distill_suffix.empty()) {
-                const auto moss = family_listed.find(foxburrow::ModelFamily::Moss);
-                const auto before = families_listed_.find(foxburrow::ModelFamily::Moss);
-                // (a family that flipped in this frame was said above, variants and all)
-                const bool said = before != families_listed_.end() && moss != family_listed.end() &&
-                                  before->second != moss->second;
-                if (moss != family_listed.end() && moss->second && !said) {
-                    for (const auto& e : checkpoints_now) {
-                        if (e.kind != ModelKind::MossDiT || e.moss_steps != 0 || current.count(name_key(e.name))) continue;
-                        const auto variant_name = e.name + distill_suffix;
-                        if (distill_now) {
-                            ModelEntry distilled = e;
-                            distilled.name = variant_name;
-                            distilled.moss_steps = foxburrow::kMossDistillSteps;
-                            add_arr.push_back(entry_to_slim_json(distilled));
-                        } else if (!reg.find_lora(variant_name) && !reg.find_checkpoint(variant_name)) {
-                            rm_arr.push_back(variant_name);
-                        }
-                    }
-                }
-            }
-            distill_listed_ = distill_now;
-            families_listed_ = std::move(family_listed);
+            // MOSS RUN-TIME VARIANTS, by what was sent: one is listed beside every listed plain MOSS DiT
+            // while the distillation's files are ready, so a variant joins or leaves with its DiT, its
+            // family's parts and the distillation alike, whichever moved.
+            for (const auto& [variant, entry] : now_listing.variants)
+                if (!variants_sent_.count(variant)) add_arr.push_back(entry_to_slim_json(entry));
+            for (const auto& variant : variants_sent_)
+                if (!now_listing.variants.count(variant) && !reg.find_lora(variant) && !reg.find_checkpoint(variant))
+                    rm_arr.push_back(variant);   // (never a live LoRA's name or a real file's)
+            variants_sent_.clear();
+            for (const auto& [variant, entry] : now_listing.variants) variants_sent_.insert(variant);
+            families_listed_ = std::move(now_listing.family_listed);
 
             const bool private_changed = private_now.hashes != private_hashes_sent_;
             private_names_ = std::move(private_keys);
@@ -1944,7 +1917,7 @@ private:
     std::set<std::string> private_names_;
     // Which families' parts resolved when the loop last looked (the dependants' rule above).
     std::map<foxburrow::ModelFamily, bool> families_listed_;
-    std::optional<bool> distill_listed_;   // (and whether MOSS's distillation files were ready)
+    std::set<std::string> variants_sent_;   // (the MOSS run-time variants the frames have listed)
     std::vector<std::string> private_hashes_sent_;
     // The embedding hashes as every session last learnt them (welcome or the
     // last frame that carried them). Set at install, from the same registry the
@@ -2070,7 +2043,7 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     // Checkpoints — typically tens, not thousands. Inline. Slim contract:
     // identity + checksum only (see entry_to_slim_json). The inventory lists
     // Ready files only, so unhashed models never appear here.
-    const auto inventory = foxburrow::ready_inventory(reg);
+    const auto inventory = foxburrow::ready_inventory(reg, dispatcher.default_bundle_ask());
     nlohmann::json ckpts = nlohmann::json::array();
     for (const auto& e : inventory.checkpoints) {
         // (The image families and LTX, as this frame has always carried: the bot names its H3 model
@@ -2483,7 +2456,7 @@ void ws_handle_submit(WSSession& session,
             // parse_generate_query).
             // (Intake checks them: validate_models_ready, with the family of the model the job runs.)
             // Reject work for unhashed/unknown models before queuing.
-            if (auto why = validate_models_ready(dispatcher.registry(), p)) {
+            if (auto why = validate_models_ready(dispatcher, p)) {
                 return err(why->code, why->text);
             }
             foxburrow::ModelFamily family =
@@ -2922,7 +2895,7 @@ void ws_handle_claim(WSSession& session,
             // resolved BEFORE the enhance check — that rule is SDXL-specific.
             // (Intake first: it writes the default model into a request that named none, and the
             // family is that model's.)
-            if (auto why = validate_models_ready(dispatcher.registry(), p))
+            if (auto why = validate_models_ready(dispatcher, p))
                 return err(why->code, why->text);
             foxburrow::ModelFamily family = foxburrow::ModelFamily::SDXL;
             if (auto entry = dispatcher.registry().find_checkpoint(p.model))
@@ -4977,8 +4950,9 @@ GenerateParams parse_generate_query(
 // Also rewrites each <lora:sha256=HEX> reference to that file's current name,
 // which is why `p` is not const: every submit path calls this before queuing.
 std::optional<IntakeRefusal> validate_models_ready(
-    ModelRegistry& reg, GenerateParams& p)
+    Dispatcher& dispatcher, GenerateParams& p)
 {
+    ModelRegistry& reg = dispatcher.registry();
     const auto unknown = [&](const std::string& key, std::string text) {
         reg.prioritize_known(key);
         return IntakeRefusal{"model_not_ready", std::move(text)};
@@ -5030,11 +5004,7 @@ std::optional<IntakeRefusal> validate_models_ready(
     // brings in): resolve_bundle, the answer the job's preparation takes its files from. One that is
     // not ready refuses the job here, and is hashed first when the burrow has it.
     {
-        foxburrow::BundleAsk ask;
-        ask.text_encoder_override = p.text_encoder_override;
-        ask.has_loras = std::any_of(p.loras.begin(), p.loras.end(), [](const auto& l) { return !l.name.empty(); });
-        ask.has_ref_images = !p.ref_images.empty();
-        const auto parts = foxburrow::resolve_bundle(reg, *model_entry, ask);
+        const auto parts = foxburrow::resolve_bundle(reg, *model_entry, dispatcher.bundle_ask_for(p));
         if (!parts.missing.empty()) {
             if (!parts.missing_file.empty()) reg.prioritize(parts.missing_file);
             return IntakeRefusal{"model_not_ready", parts.missing};
@@ -6632,7 +6602,7 @@ void handle_one_request(
                 // MOSS with its run-time variants; built once for the request, when first asked)
                 std::optional<foxburrow::ReadyInventory> listed;
                 const auto inventory = [&]() -> const foxburrow::ReadyInventory& {
-                    if (!listed) listed = foxburrow::ready_inventory(reg);
+                    if (!listed) listed = foxburrow::ready_inventory(reg, dispatcher.default_bundle_ask());
                     return *listed;
                 };
                 auto ckpts_of = [&](ModelKind k) -> std::vector<ModelEntry> {
@@ -6665,6 +6635,7 @@ void handle_one_request(
                     nlohmann::json arr = nlohmann::json::array();
                     std::size_t requested = 0;
                     std::unordered_set<std::string> seen;  // dedup by path
+                    std::vector<std::string> unhashed_keys;   // (?include_unhashed=1: one pass for all)
                     auto it = query_for_auth.find("keys");
                     if (it != query_for_auth.end() && !it->second.empty()) {
                         std::string_view ks = it->second;
@@ -6679,12 +6650,7 @@ void handle_one_request(
                             if (b == std::string::npos) continue;
                             key = key.substr(b, e - b + 1);
                             ++requested;
-                            if (want_unhashed) {
-                                for (const auto& known : reg.find_known(key))
-                                    if (seen.insert(known.path.string()).second)
-                                        arr.push_back(entry_to_detail_json(known));
-                                continue;
-                            }
+                            if (want_unhashed) { unhashed_keys.push_back(std::move(key)); continue; }
                             std::optional<ModelEntry> m = reg.find_by_hash(key);
                             if (!m) m = reg.find_checkpoint(key);
                             if (!m) m = reg.find_lora(key);
@@ -6695,6 +6661,8 @@ void handle_one_request(
                             arr.push_back(entry_to_detail_json(*m));
                         }
                     }
+                    for (const auto& known : reg.find_known(unhashed_keys))
+                        if (seen.insert(known.path.string()).second) arr.push_back(entry_to_detail_json(known));
                     nlohmann::json body;
                     body["requested"] = requested;
                     body["found"]     = arr.size();
@@ -7276,7 +7244,7 @@ void handle_one_request(
                             // (checked by intake, below, with the family of the model the job runs)
                             // Reject work for unhashed/unknown models before queuing.
                             if (auto why = validate_models_ready(
-                                    dispatcher.registry(), p)) {
+                                    dispatcher, p)) {
                                 http::response<http::string_body> r{
                                     http::status::bad_request, req.version()};
                                 r.set(http::field::content_type, "application/json");

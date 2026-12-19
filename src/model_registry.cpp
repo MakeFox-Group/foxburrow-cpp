@@ -3611,19 +3611,31 @@ std::vector<ModelEntry> ModelRegistry::list_known(ModelKind kind, std::optional<
     return out;
 }
 
-std::vector<ModelEntry> ModelRegistry::find_known(std::string_view key) const {
-    const auto same = [](std::string_view a, std::string_view b) {
-        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-            return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
-        });
+std::vector<ModelEntry> ModelRegistry::find_known(const std::vector<std::string>& keys) const {
+    const auto lower = [](std::string text) {
+        for (auto& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return text;
     };
+    std::unordered_set<std::string> wanted;
+    std::vector<std::string> short_hashes;   // (a prefix: matched by comparison, not by lookup)
+    for (const auto& key : keys) {
+        if (key.empty()) continue;
+        auto k = lower(key);
+        if (k.size() >= 10 && k.size() < 64 && std::all_of(k.begin(), k.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)); }))
+            short_hashes.push_back(k);
+        wanted.insert(std::move(k));
+    }
     std::vector<ModelEntry> out;
-    if (key.empty()) return out;
+    if (wanted.empty()) return out;
     std::shared_lock lock(mu_);
     for (const auto& [_, e] : by_path_) {
         // (the catalogue's files: no side unit, no embedding, no private LoRA)
         if (side_kind(e->kind) || (e->kind == ModelKind::LoRA && is_private_lora(e->path))) continue;
-        if (same(e->name, key) || (!e->sha256.empty() && same(e->sha256, key))) out.push_back(*e);
+        bool hit = wanted.count(lower(e->name)) || (!e->sha256.empty() && wanted.count(e->sha256)) ||
+                   (!e->sha256_data.empty() && wanted.count(e->sha256_data));
+        for (std::size_t i = 0; !hit && i < short_hashes.size(); ++i)
+            hit = e->sha256.compare(0, short_hashes[i].size(), short_hashes[i]) == 0;
+        if (hit) out.push_back(*e);
     }
     return out;
 }
@@ -3802,12 +3814,13 @@ ReadySnapshot ModelRegistry::ready_snapshot() const {
     ReadySnapshot out;
     out.moss_roots = moss_root_prefixes();
     std::vector<std::string> lora_prefixes;
-    for (const auto& dir : lora_dirs_) {
-        std::string prefix = dir.lexically_normal().string();
-        if (prefix.empty()) continue;
-        if (prefix.back() != '/') prefix.push_back('/');
-        lora_prefixes.push_back(std::move(prefix));
-    }
+    for (const auto& dir : lora_dirs_)
+        // (as the walk keys its files, and normalised: either spelling is the directory's)
+        for (std::string prefix : {dir.string(), dir.lexically_normal().string()}) {
+            if (prefix.empty()) continue;
+            if (prefix.back() != '/') prefix.push_back('/');
+            lora_prefixes.push_back(std::move(prefix));
+        }
     std::set<std::string> private_hashes, private_names;
     {
         std::shared_lock lock(mu_);

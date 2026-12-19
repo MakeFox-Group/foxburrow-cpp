@@ -5,6 +5,7 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/sdxl_components.hpp"   // SdxlCheckpointLoader (cache.hpp is gone)
 #include "foxburrow/sdxl_component_owner.hpp"
+#include "foxburrow/bundle_resolve.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model_registry.hpp"
@@ -378,6 +379,13 @@ public:
     // dtype-qualified, and a caller passing a different one would silently miss
     // every entry rather than fail.
     SDXLCheckpointPayloads sdxl_payloads_for(std::string_view label) const;
+    // WHAT A JOB ASKS OF ITS FAMILY'S PARTS (resolve_bundle), from its request and this burrow's
+    // configuration: the one answer intake, the job's preparation and the inventory read. The
+    // default ask is a request that chooses nothing (what the lists are decided by).
+    // sdxl_vae_choice: the standalone VAE an SDXL request decodes with, as named (empty: embedded).
+    BundleAsk bundle_ask_for(const GenerateParams& req) const;
+    BundleAsk default_bundle_ask() const { return bundle_ask_for(GenerateParams{}); }
+    std::string sdxl_vae_choice(const GenerateParams& req) const;
     // checkpoint_cache()/lora_cache()/vae_cache()/ltx_cache() are GONE with the
     // Cache<CachedSafetensors> stores behind them. Open a file with
     // SafetensorsFile::open(); pin it if you need it to outlive the call.

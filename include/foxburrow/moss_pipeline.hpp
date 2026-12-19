@@ -120,7 +120,16 @@ struct MossFullPrecision {
     ModelSource weights;                                  // its block linears ("layers.")
     std::vector<std::pair<ModelSource, float>> loras;
 };
-// This DiT file's full-precision source, or nullptr when the config names none.
+// The files [moss-full-precision] names for this DiT file, resolved (no file is looked at), or nullopt
+// when the config names none. What the configuration check, the registry's named files and the parts
+// resolver read: none of them may ask the registry for a Ready file.
+struct MossFullPrecisionPaths {
+    std::filesystem::path weights;
+    std::vector<std::pair<std::filesystem::path, float>> loras;
+};
+std::optional<MossFullPrecisionPaths> moss_full_precision_paths(const std::filesystem::path& dit);
+// This DiT file's full-precision source, each part a Ready file of the registry, for a job's
+// preparation; nullptr when the config names none.
 std::shared_ptr<const MossFullPrecision> moss_full_precision_of(const std::filesystem::path& dit);
 // The content of every part: what a merge from it is keyed by.
 std::string moss_full_precision_identity(const MossFullPrecision& full);

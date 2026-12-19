@@ -118,10 +118,10 @@ bool moss_distill_available() {
 
 std::filesystem::path moss_edit_adapter() { return moss_path(moss_settings().edit_adapter); }
 
-std::shared_ptr<const MossFullPrecision> moss_full_precision_of(const std::filesystem::path& dit) {
+std::optional<MossFullPrecisionPaths> moss_full_precision_paths(const std::filesystem::path& dit) {
     const auto settings = moss_settings();
     const auto found = settings.full_precision.find(dit.filename().string());
-    if (found == settings.full_precision.end()) return nullptr;
+    if (found == settings.full_precision.end()) return std::nullopt;
     const auto resolve = [&](const std::string& file) {
         const std::filesystem::path path(file);
         if (path.is_absolute()) return path;
@@ -129,19 +129,26 @@ std::shared_ptr<const MossFullPrecision> moss_full_precision_of(const std::files
             throw std::runtime_error("MOSS: [moss-full-precision] " + file + " is relative and [dirs] moss is not set");
         return settings.dir / path;
     };
+    MossFullPrecisionPaths paths;
+    paths.weights = resolve(found->second.weights);
+    for (const auto& [file, strength] : found->second.loras) paths.loras.emplace_back(resolve(file), strength);
+    return paths;
+}
+
+std::shared_ptr<const MossFullPrecision> moss_full_precision_of(const std::filesystem::path& dit) {
+    const auto paths = moss_full_precision_paths(dit);
+    if (!paths) return nullptr;
     // (each a Ready file of the registry: intake refused a job whose full-precision files are not.
     // Absent now means removed or replaced since.)
-    const auto source = [&](const std::string& file) {
-        const auto path = resolve(file);
+    const auto source = [](const std::filesystem::path& path) {
         const auto entry = ready_file(path);
         if (!entry) throw std::runtime_error("unknown model: " + path.filename().string());
         return ModelSource(content_identity(*entry));
     };
     auto full = std::make_shared<MossFullPrecision>();
     // Only the blocks: a stack merges into nothing else at full precision.
-    full->weights = source(found->second.weights).selected({"layers."});
-    for (const auto& [file, strength] : found->second.loras)
-        full->loras.emplace_back(source(file), strength);
+    full->weights = source(paths->weights).selected({"layers."});
+    for (const auto& [file, strength] : paths->loras) full->loras.emplace_back(source(file), strength);
     return full;
 }
 
@@ -158,9 +165,9 @@ std::vector<std::filesystem::path> moss_full_precision_files() {
     const auto settings = moss_settings();
     std::vector<std::filesystem::path> files;
     for (const auto& [dit, source] : settings.full_precision) {
-        const auto full = moss_full_precision_of(dit);
-        files.push_back(full->weights.path());
-        for (const auto& [lora, strength] : full->loras) files.push_back(lora.path());
+        const auto paths = moss_full_precision_paths(dit);
+        files.push_back(paths->weights);
+        for (const auto& [lora, strength] : paths->loras) files.push_back(lora);
     }
     std::sort(files.begin(), files.end());
     files.erase(std::unique(files.begin(), files.end()), files.end());

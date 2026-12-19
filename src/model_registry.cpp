@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/prompt_embeddings.hpp"
 #include "foxburrow/moss_pipeline.hpp"
@@ -63,13 +64,8 @@ std::filesystem::path private_lora_dir_of(const std::filesystem::path& lora_dir,
 
 namespace {
 
-std::string to_lower(std::string s) {
-    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
-
 // An entry's keys in the name and hash indexes (index_key: of its namespace).
-std::string name_key(const ModelEntry& e) { return index_key(e.ns, to_lower(e.name)); }
+std::string name_key(const ModelEntry& e) { return index_key(e.ns, ascii_lower(e.name)); }
 std::string hash_key(const ModelEntry& e, const std::string& hash) { return index_key(e.ns, hash); }
 
 // ---- hashing-progress formatting helpers ----------------------------------
@@ -343,10 +339,7 @@ bool unit_changed(const ModelEntry& known, const std::vector<Sidecar>& now) {
 
 // (a directory named "moss", any case)
 bool is_moss_dir_name(const std::filesystem::path& part) {
-    std::string name = part.string();
-    std::transform(name.begin(), name.end(), name.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return name == "moss";
+    return ascii_iequals(part.string(), "moss");
 }
 
 FpRow fingerprint_row(const ModelEntry& e) {
@@ -1052,9 +1045,8 @@ ModelRegistry::ModelRegistry(Config cfg) : cfg_(std::move(cfg)) {
         if (root.role == RootRole::Loras) lora_dirs_.push_back(root.path);
         if (root.role == RootRole::Moss) moss_dirs_.push_back(root.path);
         if (side_role(root.role)) {
-            std::string prefix = root.path.lexically_normal().string();
-            if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
-            if (!prefix.empty()) side_root_prefixes_.push_back(std::move(prefix));
+            if (auto prefix = dir_prefix(root.path.lexically_normal()); !prefix.empty())
+                side_root_prefixes_.push_back(std::move(prefix));
         }
     }
     for (const auto& file : cfg_.named_files) named_paths_.insert(file.string());
@@ -1065,9 +1057,8 @@ ModelRegistry::ModelRegistry(Config cfg) : cfg_(std::move(cfg)) {
     for (const auto& root : cfg_.roots) {
         if (root.role != RootRole::Loras && root.role != RootRole::Embeddings) continue;
         for (const auto& spelling : {root.path, root.path.lexically_normal()}) {
-            std::string prefix = spelling.string();
+            std::string prefix = dir_prefix(spelling);
             if (prefix.empty()) continue;
-            if (prefix.back() != '/') prefix.push_back('/');
             if (std::none_of(visibility_roots_.begin(), visibility_roots_.end(),
                              [&](const VisibilityRoot& known) { return known.prefix == prefix; }))
                 visibility_roots_.push_back({std::move(prefix), root.role == RootRole::Loras});
@@ -1134,7 +1125,7 @@ void ModelRegistry::withdraw_name_locked(bool lora, const std::string& name,
             names.erase(owner);
         } else {
             const auto replacement = next->lock();
-            promoted.push_back(ModelReady{replacement->name, replacement->path.string()});
+            promoted.push_back(ModelReady{replacement->name, replacement->path.string(), replacement->ns});
             owner->second = replacement;
             candidates.erase(next);
         }
@@ -1429,13 +1420,12 @@ void ModelRegistry::start() {
                 if (parent.empty() || !std::filesystem::is_directory(parent, ec)) continue;
                 // (by where the directories ARE, not how they are spelled: one directory has one watch,
                 // and a root's own is never taken for a named file's)
-                const std::string at = std::filesystem::weakly_canonical(parent, ec).string() + "/";
+                const std::string at = dir_prefix(std::filesystem::weakly_canonical(parent, ec));
                 const bool walked = std::any_of(cfg_.roots.begin(), cfg_.roots.end(), [&](const RegistryRoot& other) {
                     // (a root that is itself a link has no watch: the watcher does not follow one)
                     std::error_code oec;
                     if (other.role == RootRole::Files || std::filesystem::is_symlink(other.path, oec)) return false;
-                    std::string prefix = std::filesystem::weakly_canonical(other.path, oec).string();
-                    if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+                    const std::string prefix = dir_prefix(std::filesystem::weakly_canonical(other.path, oec));
                     return !prefix.empty() && at.compare(0, prefix.size(), prefix) == 0;
                 });
                 if (!walked) {
@@ -1445,11 +1435,7 @@ void ModelRegistry::start() {
                 continue;
             }
             if (!std::filesystem::is_directory(d, ec)) continue;
-            add_watch_locked(d);
-            for (auto& sub : std::filesystem::recursive_directory_iterator(d, ec)) {
-                if (ec) break;
-                if (sub.is_directory(ec)) add_watch_locked(sub.path());
-            }
+            add_watch_tree_locked(d);
         }
         watch_thread_ = std::thread(&ModelRegistry::watch_loop, this);
     } else {
@@ -1458,6 +1444,15 @@ void ModelRegistry::start() {
     // OUTSIDE the inotify branch on purpose: when inotify is unavailable the
     // periodic sweep is the ONLY way a file added at runtime is ever seen.
     reconcile_thread_ = std::thread(&ModelRegistry::reconcile_loop, this);
+}
+
+void ModelRegistry::add_watch_tree_locked(const std::filesystem::path& dir) {
+    // (a directory and every one below it: a tree made at once, as `mkdir -p ns/x/private` or a directory
+    // moved in whole, has its inner directories before this watch can report them)
+    add_watch_locked(dir);
+    std::error_code ec;
+    for (std::filesystem::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        if (std::error_code dec; it->is_directory(dec)) add_watch_locked(it->path());
 }
 
 bool ModelRegistry::add_watch_locked(const std::filesystem::path& dir) {
@@ -1518,8 +1513,11 @@ void ModelRegistry::watch_loop() {
             // register + queue it for hashing (the path that used to run
             // inline on the inotify event).
             auto fp = std::filesystem::path(path);
+            auto ns = admitted_namespace(fp);
+            if (!ns) { it = settling.erase(it); continue; }
             auto e  = std::make_shared<ModelEntry>();
             e->path       = fp;
+            e->ns         = std::move(*ns);
             e->name       = fp.stem().string();
             e->size_bytes = sz;
             e->mtime_ns   = file_mtime_ns(fp);
@@ -1576,7 +1574,7 @@ void ModelRegistry::watch_loop() {
         }
         if (owned_name) {
             if (EventBus* bus = bus_.load(std::memory_order_acquire))
-                bus->publish(ModelRemoved{std::string{}, std::string{}, e->name});
+                bus->publish(ModelRemoved{std::string{}, std::string{}, e->name, e->ns});
         }
         publish_name_promotions(promoted);
         spdlog::info("registry: live removal '{}' ({})", e->name, full.string());
@@ -1592,6 +1590,7 @@ void ModelRegistry::watch_loop() {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(full, ec)) return;
         std::optional<std::string> departed_name;
+        std::string departed_ns;
         std::vector<ModelReady> promoted;
         {
             std::unique_lock lk(mu_);
@@ -1624,15 +1623,17 @@ void ModelRegistry::watch_loop() {
                                  static_cast<std::uint64_t>(cur_sz));
                 const auto& names = kit->second->kind == ModelKind::LoRA
                     ? lora_by_lname_ : ckpt_by_lname_;
-                const auto owner = names.find(to_lower(kit->second->name));
-                if (owner != names.end() && owner->second == kit->second)
+                const auto owner = names.find(name_key(*kit->second));
+                if (owner != names.end() && owner->second == kit->second) {
                     departed_name = kit->second->name;
+                    departed_ns = kit->second->ns;
+                }
                 if (!kit->second->sha256.empty())
                     erase_index_if(by_sha256_, hash_key(*kit->second, kit->second->sha256), kit->second);
                 if (!kit->second->sha256_data.empty())
                     erase_index_if(by_sha256_data_, hash_key(*kit->second, kit->second->sha256_data), kit->second);
-                withdraw_name_locked(true, to_lower(kit->second->name), kit->second, promoted);
-                withdraw_name_locked(false, to_lower(kit->second->name), kit->second, promoted);
+                withdraw_name_locked(true, name_key(*kit->second), kit->second, promoted);
+                withdraw_name_locked(false, name_key(*kit->second), kit->second, promoted);
                 by_path_.erase(kit);
                 spdlog::info("registry: '{}' changed after a failed hash — "
                              "will retry once it settles", full.stem().string());
@@ -1640,7 +1641,7 @@ void ModelRegistry::watch_loop() {
         }
         if (departed_name) {
             if (EventBus* bus = bus_.load(std::memory_order_acquire))
-                bus->publish(ModelRemoved{std::string{}, std::string{}, *departed_name});
+                bus->publish(ModelRemoved{std::string{}, std::string{}, *departed_name, departed_ns});
         }
         publish_name_promotions(promoted);
         const auto sz = static_cast<std::uint64_t>(
@@ -1728,7 +1729,7 @@ void ModelRegistry::watch_loop() {
 
             // Directory appeared (created or moved in) → watch it too.
             if (is_dir && (ev->mask & (IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE))) {
-                { std::lock_guard wlk(wd_mu_); add_watch_locked(full); }
+                { std::lock_guard wlk(wd_mu_); add_watch_tree_locked(full); }
                 // Then SCAN it. A watch only reports what happens after it is
                 // installed, and a directory moved in whole (mv, or an rsync
                 // staging into a temp name) already contains its files by the
@@ -1929,7 +1930,7 @@ std::size_t ModelRegistry::reconcile(const char* why, bool full) {
 
 bool ModelRegistry::under_side_root(const std::filesystem::path& file) const {
     // (the root itself counts: its own removal or return is an event on it)
-    const std::string path = file.lexically_normal().string() + "/";
+    const std::string path = dir_prefix(file.lexically_normal());
     for (const auto& prefix : side_root_prefixes_)
         if (path.compare(0, prefix.size(), prefix) == 0) return true;
     return false;
@@ -2004,9 +2005,7 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
             const auto& p = it->path();
             std::error_code fe;
             // (the extension in any case, as these files were always found)
-            std::string ext = p.extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            const std::string ext = ascii_lower(p.extension().string());
             if (!it->is_regular_file(fe) || ext != ".safetensors") continue;
             if (p.filename().string().front() == '.') continue;
             const auto size = it->file_size(fe);
@@ -2082,9 +2081,8 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
     if (ec) return;
     // (a Files root is its one file: the range below is that path alone, as the configuration spells
     // it, which is its key)
-    std::string prefix = root.role == RootRole::Files ? root.path.string() : root.path.lexically_normal().string();
+    const std::string prefix = root.role == RootRole::Files ? root.path.string() : dir_prefix(root.path.lexically_normal());
     if (prefix.empty()) return;
-    if (prefix.back() != '/' && root.role != RootRole::Files) prefix.push_back('/');
     // Only what THIS root registers: its role's kinds, and nothing under another side root nested in it.
     const auto in_nested_root = [&](const std::string& path) {
         for (const auto& other : side_root_prefixes_)
@@ -2298,16 +2296,8 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
     // is the only thing that makes that attributable.
     const auto t_file0 = std::chrono::steady_clock::now();
 
-    // (a place no file may have, under ns/ but in no valid namespace: refused, said once per directory)
-    auto visibility = visibility_of(file);
-    if (!visibility.valid) {
-        std::lock_guard refused(refused_ns_mu_);
-        if (refused_ns_dirs_.insert(file.parent_path().string()).second)
-            spdlog::error("registry: {} is under {}/ but in no namespace (a namespace is [a-z0-9_-]{{1,32}}, "
-                          "files go in {}/<name>/): its files are NOT registered",
-                          file.parent_path().string(), kNamespaceDirName, kNamespaceDirName);
-        return;
-    }
+    const auto ns = admitted_namespace(file);
+    if (!ns) return;
 
     // Per-subdirectory fpcache: each containing directory gets its own
     // .fpcache file so categories stay independent at 200k+ entries.
@@ -2315,7 +2305,7 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
 
     auto e = std::make_shared<ModelEntry>();
     e->path = file;
-    e->ns = std::move(visibility.ns);
+    e->ns = *ns;
     e->name = std::move(name);
     e->size_bytes = std::filesystem::file_size(file, fec);
     if (fec) return;   // vanished / unstat-able mid-scan: skip, don't record size (uintmax_t)-1
@@ -2483,7 +2473,7 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
                 // (nor a side unit: no list a client is sent holds one by this event)
                 if (EventBus* bus = bus_.load(std::memory_order_acquire);
                     bus && e->status == HashStatus::Ready && !side_kind(hint))
-                    bus->publish(ModelReady{e->name, file.string()});
+                    bus->publish(ModelReady{e->name, file.string(), e->ns});
             }
             // else: e->sha256 is set (re-hash skipped) but cached_ready stays false → the entry
             // is queued for process_entry, which re-classifies from the header only.
@@ -2889,6 +2879,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     auto fail_or_retry = [&] {
         bool retry = false;
         std::optional<std::string> departed_name;
+        std::string departed_ns;
         std::vector<ModelReady> promoted;
         {
             std::unique_lock lock(mu_);
@@ -2910,8 +2901,10 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                     const auto& names = e->kind == ModelKind::LoRA
                         ? lora_by_lname_ : ckpt_by_lname_;
                     const auto owner = names.find(name_key(*e));
-                    if (owner != names.end() && owner->second == e)
+                    if (owner != names.end() && owner->second == e) {
                         departed_name = e->name;
+                        departed_ns = e->ns;
+                    }
                     e->status = HashStatus::Failed;
                     e->defect_version = content_defect;
                     // (a model file that failed may have left a list; a side unit that failed was on
@@ -2928,7 +2921,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         // even then; the inventory consumer reconciles its current owner.
         if (departed_name) {
             if (EventBus* bus = bus_.load(std::memory_order_acquire))
-                bus->publish(ModelRemoved{std::string{}, std::string{}, *departed_name});
+                bus->publish(ModelRemoved{std::string{}, std::string{}, *departed_name, departed_ns});
         }
         publish_name_promotions(promoted);
     };
@@ -2939,7 +2932,11 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     try {
         const auto before = FileVersion::read(work.path);
         if (!before) throw std::runtime_error("source is missing or unreadable");
-        if (work.file_version != before) {
+        // (a Pending entry holds a hash only by adoption, of bytes this burrow wrote: a link or a rename
+        // since moves only the change time, and the bytes are the ones it hashed)
+        const bool adopted_bytes = !reread && !work.sha256.empty() && work.file_version &&
+                                   same_written_bytes(*before, *work.file_version);
+        if (work.file_version != before && !adopted_bytes) {
             if (reread) {
                 // Not the bytes the cached hash is of: no longer a reread. The
                 // file is hashed like a new one.
@@ -3138,7 +3135,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         // inventory's coalesced deltas, a block of names per half second, not one a file.)
         // (Not a side unit: no list a client is sent holds one by this event.)
         if (EventBus* bus = bus_.load(std::memory_order_acquire); bus && !side)
-            bus->publish(ModelReady{work.name, work.path.string()});
+            bus->publish(ModelReady{work.name, work.path.string(), work.ns});
         else if (bus && work.kind == ModelKind::Embedding)
             bus->publish(EmbeddingsChanged{});
         publish_name_promotions(promoted);
@@ -3166,7 +3163,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
 }
 
 std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) const {
-    const std::string lname = to_lower(std::string(name));
+    const std::string lname = ascii_lower(std::string(name));
     {
         std::shared_lock lock(mu_);
         auto it = ckpt_by_lname_.find(lname);
@@ -3187,7 +3184,7 @@ std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) 
                 const auto held = by_path_.find(file.string());
                 return held != by_path_.end() && held->second->status == HashStatus::Ready;
             });
-        auto found = ckpt_by_lname_.find(to_lower(base));
+        auto found = ckpt_by_lname_.find(ascii_lower(base));
         // (never of a baked file, which is distilled already: the run-time distillation would stack on it)
         if (distill_ready && found != ckpt_by_lname_.end() && found->second->kind == ModelKind::MossDiT &&
             found->second->moss_steps == 0) {
@@ -3199,7 +3196,7 @@ std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) 
 }
 
 std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name, std::string_view ns) const {
-    const std::string lname = to_lower(std::string(name));
+    const std::string lname = ascii_lower(std::string(name));
     std::shared_lock lock(mu_);
     if (!ns.empty())
         if (auto it = lora_by_lname_.find(index_key(ns, lname)); it != lora_by_lname_.end()) return *it->second;
@@ -3209,7 +3206,7 @@ std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name, std::s
 }
 
 std::optional<ModelEntry> ModelRegistry::find_lora_by_sha256(std::string_view sha256, std::string_view ns) const {
-    const std::string h = to_lower(std::string(sha256));
+    const std::string h = ascii_lower(std::string(sha256));
     std::shared_lock lock(mu_);
     for (const auto& key : {index_key(ns, h), h}) {
         if (auto it = by_sha256_.find(key); it != by_sha256_.end() && it->second->kind == ModelKind::LoRA)
@@ -3234,6 +3231,7 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
     if (!destination.valid) return false;
     ModelEntry moved;
     std::string old_name;
+    std::string old_ns;
     bool owned_old_name = false;
     bool name_taken = false;
     bool rehash = false;
@@ -3244,6 +3242,7 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
         if (it == by_path_.end()) return false;
         const auto e = it->second;
         old_name = e->name;
+        old_ns = e->ns;
         const auto old_lname = name_key(*e);
         const auto& old_names = e->kind == ModelKind::LoRA ? lora_by_lname_ : ckpt_by_lname_;
         const auto old_owner = old_names.find(old_lname);
@@ -3259,7 +3258,7 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
         }
         // A directory move or case-only rename does not surrender logical
         // ownership while its destination version is being verified.
-        if (old_lname != index_key(destination.ns, to_lower(new_full.stem().string()))) {
+        if (old_lname != index_key(destination.ns, ascii_lower(new_full.stem().string()))) {
             withdraw_name_locked(true, old_lname, e, promoted);
             withdraw_name_locked(false, old_lname, e, promoted);
         }
@@ -3283,12 +3282,7 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
         // Anything else -- a different inode (mv'd over), a different mtime
         // (rewritten in place), a different size -- still re-hashes below.
         const bool same_bytes =
-            e->file_version && destination_version &&
-            e->file_version->device == destination_version->device &&
-            e->file_version->inode  == destination_version->inode &&
-            e->file_version->size   == destination_version->size &&
-            e->file_version->modified.tv_sec  == destination_version->modified.tv_sec &&
-            e->file_version->modified.tv_nsec == destination_version->modified.tv_nsec;
+            e->file_version && destination_version && same_written_bytes(*destination_version, *e->file_version);
         if (e->file_version != destination_version && !same_bytes) {
             erase_index_if(by_sha256_, hash_key(*e, e->sha256), e);
             erase_index_if(by_sha256_data_, hash_key(*e, e->sha256_data), e);
@@ -3341,21 +3335,29 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
                  moved.status == HashStatus::Ready ? "verified identity retained"
                  : moved.status == HashStatus::Rereading ? "hash retained, header still to be read again"
                  : "verification pending");
-    if (old_name == moved.name) {
+    if (old_ns != moved.ns) {
+        // Into another namespace: gone from the old one's lists, in the new one's when it is ready
+        // (never a rename: no client sees both).
+        if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
+            if (owned_old_name) bus->publish(ModelRemoved{std::string{}, std::string{}, old_name, old_ns});
+            if (!name_taken && moved.status == HashStatus::Ready)
+                bus->publish(ModelReady{moved.name, moved.path.string(), moved.ns});
+        }
+    } else if (old_name == moved.name) {
         // Other bytes under the same name: the name is nobody's until they are hashed, and the lists
         // must hear of it (an entry that is not Ready owns no name).
         if (EventBus* bus = bus_.load(std::memory_order_acquire); bus && owned_old_name
                 && moved.status != HashStatus::Ready)
-            bus->publish(ModelRemoved{std::string{}, std::string{}, old_name});
+            bus->publish(ModelRemoved{std::string{}, std::string{}, old_name, old_ns});
     } else {
         if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
             if (owned_old_name && !name_taken && moved.status == HashStatus::Ready)
                 bus->publish(ModelRenamed{old_name, moved.name, moved.sha256,
-                                          moved.kind == ModelKind::LoRA});
+                                          moved.kind == ModelKind::LoRA, moved.ns});
             else if (owned_old_name)
-                bus->publish(ModelRemoved{std::string{}, std::string{}, old_name});
+                bus->publish(ModelRemoved{std::string{}, std::string{}, old_name, old_ns});
             if (!owned_old_name && !name_taken && moved.status == HashStatus::Ready)
-                bus->publish(ModelReady{moved.name, moved.path.string()});
+                bus->publish(ModelReady{moved.name, moved.path.string(), moved.ns});
         }
     }
     publish_name_promotions(promoted);
@@ -3366,8 +3368,8 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
                                                 std::string_view new_stem,
                                                 bool do_disk_rename, std::string_view ns)
 {
-    const std::string lold = index_key(ns, to_lower(std::string(old_stem)));
-    const std::string lnew = index_key(ns, to_lower(std::string(new_stem)));
+    const std::string lold = index_key(ns, ascii_lower(std::string(old_stem)));
+    const std::string lnew = index_key(ns, ascii_lower(std::string(new_stem)));
 
     std::filesystem::path old_path, new_path;
     std::string new_name, sha256;               // captured under lock, used after
@@ -3453,8 +3455,8 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
     // so the event is published exactly once per rename.
     // (Other bytes at the destination: the old name is gone, and the new one is said when it is hashed.)
     if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
-        if (rehash) bus->publish(ModelRemoved{std::string{}, std::string{}, std::string(old_stem)});
-        else bus->publish(ModelRenamed{std::string(old_stem), new_name, sha256, true});
+        if (rehash) bus->publish(ModelRemoved{std::string{}, std::string{}, std::string(old_stem), std::string(ns)});
+        else bus->publish(ModelRenamed{std::string(old_stem), new_name, sha256, true, std::string(ns)});
     }
     publish_name_promotions(promoted);
 
@@ -3493,25 +3495,22 @@ std::optional<ModelEntry> ModelRegistry::find_by_hash(std::string_view hash, std
     return std::nullopt;
 }
 
-void ModelRegistry::prioritize_known(std::string_view name_or_sha256) {
+void ModelRegistry::prioritize_known(std::string_view name_or_sha256, std::string_view ns) {
     if (name_or_sha256.empty()) return;
     // Nothing is queued or in a hasher (the usual state): no file can be waiting, so the unknown stems
     // of every cache map and every refused name cost one comparison.
     if (hash_done_.load(std::memory_order_relaxed) >= hash_total_.load(std::memory_order_relaxed)) return;
-    const auto same = [](std::string_view a, std::string_view b) {
-        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-            return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
-        });
-    };
     // (a MOSS DiT's distilled variant is its base file under another name)
     const std::string moss_base = moss_distilled_base(std::string(name_or_sha256));
+    const auto viewer = Viewer::of(std::string(ns));
     std::vector<std::filesystem::path> waiting;
     {
         std::shared_lock lock(mu_);
         for (const auto& [path, e] : by_path_) {
             if (e->status == HashStatus::Ready || e->status == HashStatus::Failed) continue;
-            if (same(e->name, name_or_sha256) || (!e->sha256.empty() && same(e->sha256, name_or_sha256)) ||
-                (!moss_base.empty() && same(e->name, moss_base)))
+            if (!viewer.sees(e->ns)) continue;   // (the asking namespace's files and the default's)
+            if (ascii_iequals(e->name, name_or_sha256) || (!e->sha256.empty() && ascii_iequals(e->sha256, name_or_sha256)) ||
+                (!moss_base.empty() && ascii_iequals(e->name, moss_base)))
                 waiting.push_back(e->path);
         }
     }
@@ -3619,6 +3618,17 @@ std::vector<ModelEntry> ModelRegistry::ready_checkpoints() const {
     return out;
 }
 
+std::optional<std::string> ModelRegistry::admitted_namespace(const std::filesystem::path& file) const {
+    auto visibility = visibility_of(file);
+    if (visibility.valid) return std::move(visibility.ns);
+    std::lock_guard refused(refused_ns_mu_);
+    if (refused_ns_dirs_.insert(file.parent_path().string()).second)
+        spdlog::error("registry: {} is under {}/ but in no namespace (a namespace is [a-z0-9_-]{{1,32}}, "
+                      "files go in {}/<name>/): its files are NOT registered",
+                      file.parent_path().string(), kNamespaceDirName, kNamespaceDirName);
+    return std::nullopt;
+}
+
 Visibility ModelRegistry::visibility_of(const std::filesystem::path& file) const {
     const std::string& path = file.native();
     for (const auto& root : visibility_roots_) {
@@ -3647,7 +3657,7 @@ Visibility ModelRegistry::visibility_of(const std::filesystem::path& file) const
 
 bool ModelRegistry::shadowed_locked(const ModelEntry& e, const Viewer& viewer) const {
     return e.ns.empty() && !viewer.ns.empty() && !viewer.every &&
-           lora_by_lname_.count(index_key(viewer.ns, to_lower(e.name))) > 0;
+           lora_by_lname_.count(index_key(viewer.ns, ascii_lower(e.name))) > 0;
 }
 
 ModelRegistry::PrivateLoras ModelRegistry::private_loras(const Viewer& viewer) const {
@@ -3666,7 +3676,7 @@ ModelRegistry::PrivateLoras ModelRegistry::private_loras(const Viewer& viewer) c
 
 std::vector<std::filesystem::path> ModelRegistry::private_lora_files(std::string_view sha256,
                                                                     const Viewer& viewer) const {
-    const std::string wanted = to_lower(std::string(sha256));
+    const std::string wanted = ascii_lower(std::string(sha256));
     std::vector<std::filesystem::path> files;
     std::shared_lock lock(mu_);
     for (const auto& [_, e] : by_path_) {
@@ -3711,15 +3721,11 @@ std::vector<ModelEntry> ModelRegistry::list_known(ModelKind kind, std::optional<
 
 std::vector<ModelEntry> ModelRegistry::find_known(const std::vector<std::string>& keys,
                                                   const Viewer& viewer) const {
-    const auto lower = [](std::string text) {
-        for (auto& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return text;
-    };
     std::unordered_set<std::string> wanted;
     std::vector<std::string> short_hashes;   // (a prefix: matched by comparison, not by lookup)
     for (const auto& key : keys) {
         if (key.empty()) continue;
-        auto k = lower(key);
+        auto k = ascii_lower(key);
         if (k.size() >= 10 && k.size() < 64 && std::all_of(k.begin(), k.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)); }))
             short_hashes.push_back(k);
         wanted.insert(std::move(k));
@@ -3731,7 +3737,7 @@ std::vector<ModelEntry> ModelRegistry::find_known(const std::vector<std::string>
         // (the catalogue's files: no side unit, no embedding, no private LoRA)
         if (side_kind(e->kind) || (e->kind == ModelKind::LoRA && is_private_lora(e->path))) continue;
         if (!viewer.sees(e->ns)) continue;
-        bool hit = wanted.count(lower(e->name)) || (!e->sha256.empty() && wanted.count(e->sha256)) ||
+        bool hit = wanted.count(ascii_lower(e->name)) || (!e->sha256.empty() && wanted.count(e->sha256)) ||
                    (!e->sha256_data.empty() && wanted.count(e->sha256_data));
         for (std::size_t i = 0; !hit && i < short_hashes.size(); ++i)
             hit = e->sha256.compare(0, short_hashes[i].size(), short_hashes[i]) == 0;
@@ -3803,8 +3809,7 @@ bool ModelRegistry::reading_files(ModelKind kind) const {
 }
 
 std::optional<ModelEntry> ModelRegistry::find_embedding(std::string_view sha256, std::string_view ns) const {
-    std::string key(sha256);
-    for (auto& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const std::string key = ascii_lower(sha256);
     const auto viewer = Viewer::of(std::string(ns));
     std::shared_lock lock(mu_);
     for (const auto& [path, e] : side_units_)
@@ -3890,6 +3895,12 @@ FileContentIdentity content_identity(const ModelEntry& unit, const std::filesyst
     throw std::logic_error("file is no part of the unit " + unit.name + ": " + member.string());
 }
 
+std::string dir_prefix(const std::filesystem::path& dir) {
+    std::string prefix = dir.string();
+    if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+    return prefix;
+}
+
 bool under_root_prefixes(const std::vector<std::string>& prefixes, const std::filesystem::path& file) {
     if (prefixes.empty()) return false;
     const auto under = [&](const std::string& path) {
@@ -3908,9 +3919,8 @@ std::vector<std::string> ModelRegistry::moss_root_prefixes() const {
     std::vector<std::string> out;
     for (const auto& dir : moss_dirs_) {
         std::error_code ec;
-        for (std::string prefix : {dir.lexically_normal().string(), std::filesystem::weakly_canonical(dir, ec).string()}) {
+        for (std::string prefix : {dir_prefix(dir.lexically_normal()), dir_prefix(std::filesystem::weakly_canonical(dir, ec))}) {
             if (prefix.empty()) continue;
-            if (prefix.back() != '/') prefix.push_back('/');
             if (std::find(out.begin(), out.end(), prefix) == out.end()) out.push_back(std::move(prefix));
         }
     }
@@ -3923,10 +3933,11 @@ bool ModelRegistry::under_moss_root(const std::filesystem::path& file) const {
 
 bool ModelRegistry::adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes) {
     const std::string spelled = file.string();
+    // (the root by visibility_of's rule, either spelling, and the file registered under the same one)
     const auto dir = std::find_if(lora_dirs_.begin(), lora_dirs_.end(), [&](const std::filesystem::path& d) {
-        std::string prefix = d.string();
-        if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
-        return !prefix.empty() && spelled.compare(0, prefix.size(), prefix) == 0;
+        for (const auto& prefix : {dir_prefix(d), dir_prefix(d.lexically_normal())})
+            if (!prefix.empty() && spelled.compare(0, prefix.size(), prefix) == 0) return true;
+        return false;
     });
     if (dir == lora_dirs_.end()) {
         spdlog::error("registry: {} was written by this burrow outside every LoRA directory: not registered", spelled);
@@ -3936,6 +3947,10 @@ bool ModelRegistry::adopt_written(const std::filesystem::path& file, const Safet
         std::shared_lock lock(mu_);
         const auto it = by_path_.find(spelled);
         return it == by_path_.end() ? nullptr : it->second;
+    };
+    // Ready as a LoRA with these bytes' hash: what the burrow may say is saved.
+    const auto ready_lora = [&](const ModelEntry& e) {
+        return e.status == HashStatus::Ready && e.kind == ModelKind::LoRA && e.sha256 == hashes.sha256_full;
     };
     auto e = entry();
     if (!e) {
@@ -3948,7 +3963,9 @@ bool ModelRegistry::adopt_written(const std::filesystem::path& file, const Safet
         std::unique_lock lock(mu_);
         const auto it = by_path_.find(spelled);
         if (it == by_path_.end() || it->second != e) return false;
-        if (e->status == HashStatus::Ready) return e->sha256 == hashes.sha256_full;
+        if (e->status == HashStatus::Ready) return ready_lora(*e);
+        // (another writer's file under the same name, as two uploads of one private LoRA: not these
+        // bytes, so not this caller's to vouch for; its own adoption or a hasher makes it Ready)
         if (e->status != HashStatus::Pending || !e->file_version ||
             !same_written_bytes(*e->file_version, hashes.file_version))
             return false;
@@ -3956,9 +3973,16 @@ bool ModelRegistry::adopt_written(const std::filesystem::path& file, const Safet
         e->sha256_data = hashes.sha256_data;
     }
     process_entry(e);   // (the header read and the classification; a queued copy of it is a no-op later)
-    std::shared_lock lock(mu_);
-    const auto it = by_path_.find(spelled);
-    return it != by_path_.end() && it->second == e && e->status == HashStatus::Ready && e->sha256 == hashes.sha256_full;
+    bool ready = false;
+    {
+        std::shared_lock lock(mu_);
+        const auto it = by_path_.find(spelled);
+        ready = it != by_path_.end() && it->second == e && ready_lora(*e);
+    }
+    // A file read here never reaches a hash queue's drain, where the per-card model gates are made again
+    // (an allow list of the loras group names it only then): made again now, as a removal does.
+    if (ready) fire_inventory_settled();
+    return ready;
 }
 
 ReadySnapshot ModelRegistry::ready_snapshot(const Viewer& viewer) const {

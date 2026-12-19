@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/pool_simulation.hpp"
@@ -1588,8 +1589,7 @@ BakeBackend bake_backend() {
     return static_cast<BakeBackend>(g_bake_backend.load(std::memory_order_relaxed));
 }
 BakeBackend parse_bake_backend(const std::string& text) {
-    std::string value;
-    for (char c : text) value.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    const std::string value = ascii_lower(text);
     if (value == "gpu") return BakeBackend::Gpu;
     if (value == "cpu") return BakeBackend::Cpu;
     throw std::invalid_argument("config: [scheduler] bake_backend must be gpu or cpu, not '" + text + "'");

@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/gemma4_chat.hpp"
 
 #include "foxburrow/gemma4_tokenizer.hpp"
@@ -79,14 +80,7 @@ bool contains(const Json& haystack, std::string_view needle) {
 
 // ASCII case mapping. Python maps all of Unicode; tool schemas and their type
 // names are ASCII, and the parity corpus is what proves the shapes in use.
-std::string ascii_lower(std::string s) {
-    for (auto& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    return s;
-}
-std::string ascii_upper(std::string s) {
-    for (auto& c : s) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-    return s;
-}
+
 
 // Jinja `dictsort`: by key, case-insensitively, stable (equal keys keep their
 // insertion order, as Python's sort does).

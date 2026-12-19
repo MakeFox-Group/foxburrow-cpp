@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/prompt_embeddings.hpp"
 
 #include <nlohmann/json.hpp>
@@ -21,11 +22,6 @@ constexpr int kMaxVectors = 75;               // what one 75-token chunk can hol
 constexpr std::uint64_t kMaxHeaderBytes = 16 * 1024 * 1024;
 constexpr std::uintmax_t kMaxFileBytes = kMaxPromptEmbeddingBytes;
 
-std::string lower(std::string_view text) {
-    std::string out(text);
-    for (auto& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return out;
-}
 
 std::vector<char> read_file(const std::filesystem::path& path) {
     const auto size = std::filesystem::file_size(path);
@@ -107,7 +103,7 @@ std::pair<torch::Tensor, torch::Tensor> read_pair(const std::vector<char>& bytes
 }  // namespace
 
 std::string prompt_embedding_word(std::string_view sha256) {
-    return "fbemb" + lower(sha256);
+    return "fbemb" + ascii_lower(sha256);
 }
 
 void check_prompt_embedding(const std::filesystem::path& file) {
@@ -125,7 +121,7 @@ void check_prompt_embedding(const std::filesystem::path& file) {
 }
 
 SdxlPromptEmbedding load_prompt_embedding(const std::filesystem::path& file, std::string_view sha256) {
-    const auto key = lower(sha256);
+    const auto key = ascii_lower(sha256);
     SdxlPromptEmbedding embedding;
     embedding.name = prompt_embedding_word(key);
     try {

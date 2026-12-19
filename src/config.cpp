@@ -1,5 +1,6 @@
 #include <sstream>
 #include <cstring>
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/config.hpp"
 
 #include <spdlog/spdlog.h>
@@ -498,10 +499,6 @@ std::string trim(std::string s) {
     return s;
 }
 
-std::string to_lower(std::string s) {
-    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
 
 std::vector<std::string> split_csv(const std::string& s) {
     std::vector<std::string> out;
@@ -535,7 +532,7 @@ void check_text_embed_batch_tokens(const std::string& section, int tokens) {
 }
 
 bool parse_bool(const std::string& key, const std::string& value) {
-    const auto text = to_lower(trim(value));
+    const auto text = ascii_lower(trim(value));
     if (text == "true" || text == "yes" || text == "1" || text == "on") return true;
     if (text == "false" || text == "no" || text == "0" || text == "off") return false;
     invalid_scalar(key, value, "true/false, yes/no, 1/0, or on/off");
@@ -846,7 +843,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.llm.dir         = get_or<std::string>(*s, "dir", "");
         c.llm.api_key     = get_or<std::string>(*s, "api_key", "");
         c.llm.step_tokens = get_or<int>(*s, "step_tokens", static_cast<int>(c.llm.step_tokens));
-        c.llm.kv_dtype    = to_lower(get_or<std::string>(*s, "kv_dtype", c.llm.kv_dtype));
+        c.llm.kv_dtype    = ascii_lower(get_or<std::string>(*s, "kv_dtype", c.llm.kv_dtype));
         c.llm.speculate   = get_or<bool>(*s, "speculate", c.llm.speculate);
         if (c.llm.name.empty() || c.llm.dir.empty())
             throw std::runtime_error("[llm]: name and dir are required");
@@ -862,9 +859,9 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.vae.zimage = get_or<std::string>(*s, "zimage", "");
         // audit: to_lower so case variants (BF16/Fp16) normalize instead of hard-erroring at startup;
         // the stored value is the canonical lowercase form.
-        c.vae.standalone_dtype = to_lower(
+        c.vae.standalone_dtype = ascii_lower(
             get_or<std::string>(*s, "standalone_dtype", c.vae.standalone_dtype));
-        c.vae.embedded_dtype = to_lower(
+        c.vae.embedded_dtype = ascii_lower(
             get_or<std::string>(*s, "embedded_dtype",   c.vae.embedded_dtype));
         for (const auto* v : {&c.vae.standalone_dtype, &c.vae.embedded_dtype}) {
             if (*v != "fp32" && *v != "fp16" && *v != "bf16") {

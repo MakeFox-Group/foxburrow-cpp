@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/ascii_case.hpp"
 #include <algorithm>
 #include <optional>
 #include <string>
@@ -95,7 +96,7 @@ inline std::string lora_canon_module(std::string_view name) {
     out.reserve(name.size());
     for (const char c : name)
         if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out += c;
-        else if (c >= 'A' && c <= 'Z') out += static_cast<char>(c - 'A' + 'a');
+        else if (c >= 'A' && c <= 'Z') out += ascii_lower(c);
     return out;
 }
 

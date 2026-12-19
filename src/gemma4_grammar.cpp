@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/gemma4_grammar.hpp"
 
 #include <spdlog/spdlog.h>
@@ -115,10 +116,6 @@ std::string reason(const std::exception& e) {
     return s;
 }
 
-std::string ascii_lower(std::string s) {
-    for (auto& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    return s;
-}
 
 // An object's members in the template's order (Jinja dictsort: by key,
 // case-insensitively, stable).

@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/tokenization.hpp"
 
 #include <nlohmann/json.hpp>
@@ -95,15 +96,7 @@ bool is_ascii_whitespace(unsigned char c) { return c == ' ' || c == '\t' || c ==
     return 0xFFFD;
 }
 
-// Lowercase ASCII letters; pass others through.
-std::string ascii_lower(std::string_view s) {
-    std::string r;
-    r.reserve(s.size());
-    for (char c : s) {
-        r.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    }
-    return r;
-}
+
 
 }  // anonymous namespace
 

@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/bundle_resolve.hpp"
 
 #include "foxburrow/ltx_pipeline.hpp"
@@ -67,9 +68,7 @@ BundleParts resolve_bundle(const ReadyParts& registry, const ModelEntry& model, 
         case ModelFamily::ZImage: {
             // (two precisions of the Qwen3 encoder may be held: the smaller fits the 8 GB card, and a
             // DiT named for full precision takes the larger)
-            std::string lname = model.name;
-            std::transform(lname.begin(), lname.end(), lname.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            const std::string lname = ascii_lower(model.name);
             const bool full = lname.find("bf16") != std::string::npos || lname.find("fp16") != std::string::npos;
             of_kind(parts.vae, ModelKind::ZImageVAE, "Z-Image VAE") &&
                 of_kind(parts.text_encoder, ModelKind::ZImageTextEncoder, "Z-Image text encoder",

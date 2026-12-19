@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
@@ -1010,8 +1011,7 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     build_pack(*result, geo);
     result->video_noise = h3_randn({1, config.latents_dim, geo.lat_t, geo.lat_h, geo.lat_w}, req.seed, torch::kCPU);
     result->audio_noise = h3_randn({1, config.audio_dim, MinimaxH3Geom::kAudioChannels, geo.audio_t}, h3_seed_plus(req.seed, 1), torch::kCPU);
-    auto scheduler = req.scheduler;
-    std::transform(scheduler.begin(), scheduler.end(), scheduler.begin(), [](unsigned char c) { return std::tolower(c); });
+    const auto scheduler = ascii_lower(req.scheduler);
     const double shift = req.flow_shift > 0 ? req.flow_shift : MinimaxH3Geom::kSigmaShiftVideo;
     result->sigmas = scheduler.rfind("beta", 0) == 0 ? h3_sigmas_beta(std::max(1, req.steps), shift)
                                                     : h3_sigmas(std::max(1, req.steps), shift);
@@ -1295,11 +1295,7 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     // both ends of the trajectory rather than spacing them evenly. At 8 steps
     // the tails differ substantially -- simple falls 0.632 -> 0 on its last
     // step, beta 0.425 -> 0.
-    const bool use_beta = [&] {
-        auto s = req.scheduler;
-        for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return s.rfind("beta", 0) == 0;
-    }();
+    const bool use_beta = ascii_istarts_with(req.scheduler, "beta");
     const auto& sig = refining ? refine_inputs->sigmas : first_inputs.sigmas;
 
     // INTEGRATOR. Four are implemented: res_multistep (the default; what

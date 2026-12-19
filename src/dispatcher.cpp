@@ -166,11 +166,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // (the SDXL default VAE when it is named by a path: a bare name is a unit of [dirs] vaes)
     {
         // (where the paths ARE, not how they are spelled: a trailing slash or "./" is the same place)
-        const auto place = [](const std::filesystem::path& p) {
-            std::string text = p.lexically_normal().string();
-            while (text.size() > 1 && text.back() == '/') text.pop_back();
-            return text;
-        };
+        const auto place = [](const std::filesystem::path& p) { return dir_prefix(p.lexically_normal()); };
         if (const auto vae = resolve_vae_path(config_.vae_sdxl_default, config_.vaes_dir);
             !vae.empty() && (config_.vaes_dir.empty() || place(vae.parent_path()) != place(config_.vaes_dir)))
             rcfg.named_files.push_back(vae);
@@ -180,9 +176,8 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
         // file spelled any other way is asked for by that spelling, and is a root of its own by it.)
         const std::string spelled = file.string();
         const auto holds = [&](const std::filesystem::path& dir) {
-            std::string prefix = dir.string();
+            const std::string prefix = dir_prefix(dir);
             if (prefix.empty()) return false;
-            if (prefix.back() != '/') prefix.push_back('/');
             if (spelled.compare(0, prefix.size(), prefix) != 0) return false;
             const std::string below = spelled.substr(prefix.size());
             return !below.empty() && std::filesystem::path(below).lexically_normal().string() == below;
@@ -3472,8 +3467,12 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
 
     // WHAT THE BURROW HAS READY comes from the one inventory (ready_inventory.hpp: a checkpoint is in
     // it only with its family's parts); which of it a lane may run is decided here.
+    // In the DEFAULT namespace's view, deliberately: the advertisement goes to every session alike (the
+    // status frame is one frame for all), and the default namespace is the part every session sees. A
+    // namespace's own LoRAs reach its sessions in its own inventory frames (InventoryDeltaBroadcaster),
+    // never another namespace's. (Checkpoints have no namespace.)
     if (registry_) {
-        const auto inventory = ready_inventory(*registry_, default_bundle_ask());
+        const auto inventory = ready_inventory(*registry_, default_bundle_ask(), Viewer{});
         std::map<ModelFamily, bool> family_runs;
         for (const auto& [group, names] : inventory.groups) {
             // (the stems a request names a standalone VAE by are not advertised: the bot asks at the

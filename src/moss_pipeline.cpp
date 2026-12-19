@@ -6,6 +6,7 @@
 // methods that run identically on a card and on the Meta device, and resource
 // plans that are an exact Meta replay of those methods.
 
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/moss_pipeline.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/anima_image.hpp"
@@ -236,10 +237,7 @@ std::string moss_distilled_base(const std::string& name) {
     const auto suffix = moss_settings().distill_suffix;
     if (suffix.empty() || name.size() <= suffix.size()) return {};
     // Case-insensitive, as checkpoint names are matched elsewhere.
-    for (std::size_t i = 0; i < suffix.size(); ++i)
-        if (std::tolower(static_cast<unsigned char>(name[name.size() - suffix.size() + i])) !=
-            std::tolower(static_cast<unsigned char>(suffix[i])))
-            return {};
+    if (!ascii_iends_with(name, suffix)) return {};
     return name.substr(0, name.size() - suffix.size());
 }
 
@@ -365,7 +363,7 @@ static bool moss_sgm_uniform(const GenerateParams& req, int fixed_steps, bool di
     std::string name = req.scheduler_requested ? req.scheduler : "";
     const auto first = name.find_first_not_of(" \t"), last = name.find_last_not_of(" \t");
     name = first == std::string::npos ? "" : name.substr(first, last - first + 1);
-    for (auto& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    name = ascii_lower(name);
     if (name == "sgm_uniform" || name == "sgm uniform") return true;
     if (name.empty() || name == "normal" || name == "default" || name == "linear" || name == "linspace") return false;
     throw std::invalid_argument("invalid request: MOSS runs the scheduler 'normal' or 'sgm_uniform', not '" + req.scheduler + "'");

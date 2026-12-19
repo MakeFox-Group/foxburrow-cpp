@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/gpu_recovery.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // the arena IS residency now
@@ -89,9 +90,7 @@ int Gpu::read_numa_node(int cuda_index) {
     }
 
     // Lowercase the bus id (sysfs paths use lowercase).
-    for (auto* p = busid; *p; ++p) {
-        if (*p >= 'A' && *p <= 'Z') *p = static_cast<char>(*p - 'A' + 'a');
-    }
+    for (auto* p = busid; *p; ++p) *p = ascii_lower(*p);
 
     std::string path = "/sys/bus/pci/devices/" + std::string(busid) + "/numa_node";
     std::ifstream f(path);

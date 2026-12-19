@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/sampler.hpp"
 
@@ -91,13 +92,9 @@ const char* to_string(SigmaScheduler s) {
     return "?";
 }
 
-static std::string to_lower(std::string s) {
-    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
 
 std::optional<SigmaScheduler> parse_scheduler(const std::string& s) {
-    auto k = to_lower(s);
+    auto k = ascii_lower(s);
     if (k.empty() || k == "normal" || k == "default" || k == "linear" || k == "linspace")
         return SigmaScheduler::Normal;
     if (k == "karras") return SigmaScheduler::Karras;
@@ -267,7 +264,7 @@ std::string normalize_sampler_key(const std::string& s) {
     for (char c : s) {
         if (c == ' ' || c == '-' || c == '_') continue;
         if (c == '+') { out.push_back('p'); continue; }
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        out.push_back(ascii_lower(c));
     }
     return out;
 }

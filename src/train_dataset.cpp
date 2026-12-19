@@ -204,25 +204,30 @@ std::string install_private_lora(const std::filesystem::path& source, const std:
     std::error_code ec;
     std::optional<SafetensorsHashes> hashes;
     std::filesystem::path destination;
+    bool ready = false;
     try {
         std::filesystem::copy_file(source, partial, std::filesystem::copy_options::overwrite_existing);
         hashes = compute_safetensors_hashes(partial);
         if (!hashes) throw std::runtime_error("cannot hash the copy of " + source.string());
         destination = dir / (hashes->sha256_full + ".safetensors");
         // Already there with the same bytes (the name is their hash; a file of
-        // another size under it is not what it says, and is replaced).
+        // another size under it is not what it says, and is replaced). Ready by
+        // the registry's own reading of it, or still being read (said below).
         if (const auto size = std::filesystem::file_size(destination, ec);
             !ec && size == static_cast<std::uintmax_t>(hashes->file_version.size)) {
             std::filesystem::remove(partial, ec);
-            return hashes->sha256_full;
+            const auto held = ready_file(destination);
+            ready = held && held->sha256 == hashes->sha256_full;
+        } else {
+            std::filesystem::rename(partial, destination);
+            ready = adopt_written(destination, *hashes);
         }
-        std::filesystem::rename(partial, destination);
     } catch (...) {
         std::filesystem::remove(partial, ec);
         throw;
     }
     // Ready when this returns (the training's result names it at once); said when it is not.
-    if (!adopt_written(destination, *hashes))
+    if (!ready)
         spdlog::warn("[train] private lora {} saved but not ready yet (the inventory says when it is)",
                      hashes->sha256_full);
     return hashes->sha256_full;

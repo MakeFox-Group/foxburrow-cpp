@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/ready_inventory.hpp"
 
 #include "foxburrow/bundle_resolve.hpp"
@@ -90,11 +91,7 @@ ReadyInventory ready_inventory(const ModelRegistry& registry, const BundleAsk& a
                 !std::any_of(snapshot.files.begin(), snapshot.files.end(), [&](const ModelEntry& f) {
                     // (names are matched as the registry matches them: in any case)
                     const auto variant = e.name + distill_suffix;
-                    return checkpoint_kind(f.kind) && f.name.size() == variant.size() &&
-                           std::equal(f.name.begin(), f.name.end(), variant.begin(), [](char a, char b) {
-                               return std::tolower(static_cast<unsigned char>(a)) ==
-                                      std::tolower(static_cast<unsigned char>(b));
-                           });
+                    return checkpoint_kind(f.kind) && ascii_iequals(f.name, variant);
                 })) {
                 ModelEntry variant = e;
                 variant.name += distill_suffix;

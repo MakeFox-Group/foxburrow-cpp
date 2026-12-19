@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/gemma4_engine.hpp"
 
 #include "foxburrow/gemma4_attention.hpp"
@@ -280,8 +281,7 @@ bool ends_sentence(const std::string& before, const std::string& text) {
         return word.size() >= 3;
     if (std::isdigit(static_cast<unsigned char>(word.back()))) return false;
     if (word.size() == 1) return word == "I";
-    std::string lower;
-    for (const char ch : word) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const std::string lower = ascii_lower(word);
     for (const std::string_view abbreviation : {"etc", "vs", "mr", "mrs", "ms", "dr", "st", "approx", "eg", "ie"})
         if (lower == abbreviation) return false;
     return true;

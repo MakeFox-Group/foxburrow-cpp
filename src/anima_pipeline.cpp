@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
@@ -201,7 +202,7 @@ std::vector<double> build_anima_schedule_core(const std::string& scheduler, int 
     std::string sched_norm;
     for (char c : scheduler)
         if (c != ' ' && c != '-' && c != '_')
-            sched_norm += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            sched_norm += ascii_lower(c);
     auto sig = sched_norm == "beta57" ? make_beta57_sigmas(steps)
              : sched_norm == "karras" ? make_karras_sigmas(steps)
              : make_sigmas(steps);
@@ -1364,7 +1365,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     std::string samp_norm;
     for (char c : req.sampler)
         if (c != ' ' && c != '-' && c != '_')
-            samp_norm += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            samp_norm += ascii_lower(c);
     const bool is_er_sde = (samp_norm == "ersde");
     const Sampler sampler_choice = parse_sampler(req.sampler).value_or(Sampler::Euler);
 

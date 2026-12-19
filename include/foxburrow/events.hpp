@@ -684,10 +684,13 @@ struct ModelDiscovered {
     std::string path;
 };
 
+// (`ns` on these three: the namespace the name is in, empty for the default one, which every client
+// sees; a namespace's name concerns only that namespace's clients. model_registry.hpp "NAMESPACES".)
 struct ModelRemoved {
     std::string family;
     std::string subkind;
     std::string label;
+    std::string ns;
 };
 
 // Published when a discovered file finishes hashing and reaches Ready
@@ -698,6 +701,7 @@ struct ModelRemoved {
 struct ModelReady {
     std::string name;
     std::string path;
+    std::string ns;
 };
 
 // THE REGISTRY HAS SETTLED: the discovery walk finished, or a hashing /
@@ -720,6 +724,7 @@ struct ModelRenamed {
     std::string new_name;   // new A1111 stem
     std::string sha256;     // verified full-file hash, empty while verification is pending
     bool        is_lora = true;
+    std::string ns;         // (both names are in it: a move into another namespace is no rename)
 };
 
 // The set of standalone embeddings this burrow holds ready may have changed (the registry: one hashed,

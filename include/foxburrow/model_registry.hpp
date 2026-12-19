@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/checksum.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/event_bus.hpp"
@@ -39,13 +40,7 @@ namespace foxburrow {
 // a job never runs on a model other than the one chosen). Hex, any case; an
 // empty request asks for no particular file.
 inline bool sha256_is_requested(std::string_view requested, std::string_view file) {
-    if (requested.empty()) return true;
-    if (requested.size() != file.size()) return false;
-    for (std::size_t i = 0; i < requested.size(); ++i)
-        if (std::tolower(static_cast<unsigned char>(requested[i])) !=
-            std::tolower(static_cast<unsigned char>(file[i])))
-            return false;
-    return true;
+    return requested.empty() || ascii_iequals(requested, file);
 }
 
 // A FAIR (FIFO) reader-writer mutex for the registry lock. Neither readers nor
@@ -512,6 +507,10 @@ inline bool ready_pick_prefers(const ModelEntry& e, const ModelEntry& best, Read
 // Whether `file` lies under one of `prefixes` (directories, each ending in '/'; a MOSS root's are its
 // spelling and where it IS): by the file's spelling, then by where the file is.
 bool under_root_prefixes(const std::vector<std::string>& prefixes, const std::filesystem::path& file);
+// A DIRECTORY AS A PREFIX of the paths below it: its text with one '/' at the end, as it is given (normalise
+// it first for where it is rather than how it is spelled); empty for an empty path. Every prefix test of a
+// path against a directory takes its prefix from here.
+std::string dir_prefix(const std::filesystem::path& dir);
 
 // WHAT THE PARTS RESOLVER ASKS (resolve_bundle): the registry answers it live, and a snapshot of the
 // registry answers it for one moment, so that a whole inventory is decided against one state.
@@ -698,7 +697,7 @@ public:
     // ready goes to the front of the hash queue. Intake calls it, silently, while it refuses a job that
     // named the file exactly as it refuses a name never seen: the only use made of an entry that is not
     // Ready, and it decides nothing.
-    void prioritize_known(std::string_view name_or_sha256);
+    void prioritize_known(std::string_view name_or_sha256, std::string_view ns = {});
     // Intake accepted a job that uses these files today. Recorded in memory here; a hasher thread writes
     // it to each file's cache row (no file is written on the caller's thread).
     void note_used(const std::vector<std::filesystem::path>& files);
@@ -763,7 +762,8 @@ public:
     // the caller's thread, so it is Ready when the burrow says it is saved. Nothing hashes it again.
     // `hashes.file_version` is the version they were computed at; a link or rename since moves only
     // the change time. Returns whether the file is Ready with that hash (false: it is being read by a
-    // hasher already, or its bytes are no LoRA; the inventory says when it is ready).
+    // hasher already, another writer's file under the name, or its bytes are no LoRA; the inventory says when it is
+    // ready). An adopted file that is Ready makes the per-card model gates again (fire_inventory_settled).
     bool adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes);
     // The registry's state at one moment (ReadySnapshot).
     ReadySnapshot ready_snapshot(const Viewer& viewer = {}) const;
@@ -900,8 +900,6 @@ private:
     // Side roots found missing, so that each is said once (and once more when it is back).
     std::mutex missing_roots_mu_;
     std::set<std::string> missing_roots_;
-    // "<lora dir>/private/" for each LoRA directory, as configured and
-    // normalised. Made in the constructor, never changed.
     // visibility_of's roots: each LoRA directory and embeddings directory, in both spellings, with '/'.
     struct VisibilityRoot {
         std::string prefix;
@@ -910,7 +908,11 @@ private:
     std::vector<VisibilityRoot> visibility_roots_;
     // The directories under ns/ refused as no namespace, each said once.
     mutable std::mutex refused_ns_mu_;
-    std::set<std::string> refused_ns_dirs_;
+    mutable std::set<std::string> refused_ns_dirs_;
+    // THE ADMISSION OF A FOUND FILE by where it lies, for every road a file is registered by (the walk,
+    // the watcher): its namespace, or nothing for a place no file may have (under ns/ in no valid
+    // namespace), said once per directory and not registered.
+    std::optional<std::string> admitted_namespace(const std::filesystem::path& file) const;
     // A LoRA name the viewer does not see because its own namespace has a file of that name (mu_ held).
     bool shadowed_locked(const ModelEntry& e, const Viewer& viewer) const;
     std::mutex caches_mu_;                              // guards caches_ + dir_to_cache_
@@ -1045,6 +1047,8 @@ private:
     std::mutex                                wd_mu_;
     void                                      watch_loop();
     bool                                      add_watch_locked(
+                                                const std::filesystem::path& dir);
+    void                                      add_watch_tree_locked(
                                                 const std::filesystem::path& dir);
 };
 

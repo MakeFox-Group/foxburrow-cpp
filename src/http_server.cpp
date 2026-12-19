@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/job_wait_clock.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/gpu_runner.hpp"   // arm_test_fault (POST /admin/test_fault)
@@ -687,7 +688,7 @@ nlohmann::json build_taggers_json(const foxburrow::Dispatcher& dispatcher) {
 //     "jobs"                 every job_event
 //     "job:<id>"             events for one specific job
 //     "status"               status_update (event-driven + 5 s heartbeat)
-//     "models"               model_added / model_removed
+//     "models"               (reserved; model changes travel as inventory_delta frames)
 //     "gpus"                 gpu state changes (reserved)
 //
 // ===========================================================================
@@ -1677,15 +1678,17 @@ public:
         running_ = false;
     }
 
-    void on_added(const std::string& name) {
+    // (a name in namespace `ns`: only that namespace's sessions hear of it; one in the default
+    // namespace, every session, as every session sees it)
+    void on_added(const std::string& name, const std::string& ns) {
         std::lock_guard<std::mutex> lk(mu_);
-        changed_.insert(name_key(name));
+        changed_[name_key(name)].insert(ns);
         dirty_ = true;
         cv_.notify_one();
     }
 
-    void on_removed(const std::string& name) {
-        on_added(name);
+    void on_removed(const std::string& name, const std::string& ns) {
+        on_added(name, ns);
     }
 
     // The registry's embedding set may have changed: the next frame carries it whole if it did.
@@ -1724,13 +1727,13 @@ public:
     // transaction has promoted a contender or changed the destination owner.
     // A rename is an optimization only while its identity still holds.
     void on_renamed(const std::string& old_name, const std::string& new_name,
-                    const std::string& sha256, bool is_lora) {
+                    const std::string& sha256, bool is_lora, const std::string& ns) {
         std::lock_guard<std::mutex> lk(mu_);
         const auto old_key = name_key(old_name);
         const auto new_key = name_key(new_name);
-        changed_.insert(old_key);
-        changed_.insert(new_key);
-        if (is_lora) renamed_[new_key] = {old_key, sha256};
+        changed_[old_key].insert(ns);
+        changed_[new_key].insert(ns);
+        if (is_lora) renamed_[{ns, new_key}] = {old_key, sha256};
         dirty_ = true;
         cv_.notify_one();
     }
@@ -1772,16 +1775,13 @@ private:
         return out;
     }
 
-    static std::string name_key(std::string name) {
-        for (auto& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return name;
-    }
+    static std::string name_key(const std::string& name) { return foxburrow::ascii_lower(name); }
 
     void loop() {
         using namespace std::chrono_literals;
         for (;;) {
-            std::set<std::string> changed;
-            std::map<std::string, std::pair<std::string, std::string>> renamed;
+            std::map<std::string, std::set<std::string>> changed;
+            std::map<std::pair<std::string, std::string>, std::pair<std::string, std::string>> renamed;
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [&] { return dirty_ || stop_; });
@@ -1817,7 +1817,7 @@ private:
                 return known != family_listed.end() && known->second;
             };
             std::map<std::string, std::optional<ModelEntry>> checkpoint_of;
-            for (const auto& name : changed) checkpoint_of.emplace(name, reg.find_checkpoint(name));
+            for (const auto& [name, _] : changed) checkpoint_of.emplace(name, reg.find_checkpoint(name));
             // DEPENDANTS. A family whose parts became ready, or stopped being, since this loop last
             // looked: its checkpoints join or leave in THIS frame, so no frame lists a model whose
             // part is gone and none waits for a full inventory to list one whose part arrived. (The
@@ -1859,10 +1859,16 @@ private:
                 std::optional<ModelEntry> checkpoint;
                 std::optional<ModelEntry> lora;
             };
+            // (the names changed in the default namespace or in this one: never another's)
             std::map<std::string, Owners> current;
-            for (const auto& name : changed) {
+            for (const auto& [name, spaces_of] : changed) {
+                if (!spaces_of.count(std::string{}) && !spaces_of.count(ns)) continue;
                 current.emplace(name, Owners{checkpoint_of.at(name), reg.find_lora(name, ns)});
             }
+            // (the default namespace's renames and this one's: new name -> {old name, sha256})
+            std::map<std::string, std::pair<std::string, std::string>> renames;
+            for (const auto& [key, info] : renamed)
+                if (key.first.empty() || key.first == ns) renames.emplace(key.second, info);
 
             // PRIVATE LoRAs travel as hashes only (private_loras below): a name
             // that is one now, or was one when this loop last looked, is in
@@ -1874,7 +1880,7 @@ private:
             std::set<std::string> private_keys;
             for (const auto& name : private_now.names) private_keys.insert(name_key(name));
             std::set<std::string> rename_touched;
-            for (const auto& [new_name, info] : renamed) {
+            for (const auto& [new_name, info] : renames) {
                 rename_touched.insert(new_name);
                 rename_touched.insert(info.first);
             }
@@ -1885,7 +1891,7 @@ private:
 
             nlohmann::json renamed_arr = nlohmann::json::array();
             std::set<std::string> rekeyed_from, rekeyed_to;
-            for (const auto& [new_name, info] : renamed) {
+            for (const auto& [new_name, info] : renames) {
                 const auto& old_owner = current.at(info.first);
                 const auto& new_owner = current.at(new_name).lora;
                 // Into, out of or within the private directory: not a rename
@@ -1974,9 +1980,10 @@ private:
     bool stop_ = false;
     bool dirty_ = false;
     bool running_ = false;
-    std::set<std::string> changed_;
-    // new_name → {old_name, sha256}
-    std::map<std::string, std::pair<std::string, std::string>> renamed_;
+    // name (lower case) → the namespaces it changed in ("" the default)
+    std::map<std::string, std::set<std::string>> changed_;
+    // {namespace, new_name} → {old_name, sha256}
+    std::map<std::pair<std::string, std::string>, std::pair<std::string, std::string>> renamed_;
     // The loop thread's own, per namespace with a session: the private LoRA names (lower case) as it
     // last saw them, the private hashes the last frame carried, and the embedding hashes as its
     // sessions last learnt them (welcome or the last frame that carried them; the default's set at
@@ -4229,6 +4236,7 @@ constexpr int kMaxOutputEdgeHard = 8192;
 // Short enough that a peer which connects and says nothing cannot own a pool
 // thread for long.
 constexpr int kSocketIoTimeoutSeconds = 30;
+constexpr int kLingerSeconds = 5;   // (the lingering close at a connection's end: what a client still sends is read and dropped this long at most)
 
 // Smallest generate edge the geometry can express. Four sites round the working
 // resolution DOWN to a multiple of 64 and must agree, so a request below this
@@ -4692,8 +4700,7 @@ GenerateParams parse_generate_query(
     // Per-request First-Block-Cache override: "fbcache" = true|1|on|yes or
     // false|0|off|no. Absent or unrecognised = unset (family INI default).
     {
-        std::string v = get_or<std::string>(q, "fbcache", "");
-        for (auto& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const std::string v = foxburrow::ascii_lower(get_or<std::string>(q, "fbcache", ""));
         if (v == "true" || v == "1" || v == "on" || v == "yes")        g.fbcache_override = 1;
         else if (v == "false" || v == "0" || v == "off" || v == "no")  g.fbcache_override = 0;
     }
@@ -5025,7 +5032,7 @@ std::optional<IntakeRefusal> validate_models_ready(
 {
     ModelRegistry& reg = dispatcher.registry();
     const auto unknown = [&](const std::string& key, std::string text) {
-        reg.prioritize_known(key);
+        reg.prioritize_known(key, p.ns);
         return IntakeRefusal{"model_not_ready", std::move(text)};
     };
     // (the job's family, for its LoRAs: the named checkpoint's, else the default one's)
@@ -5089,9 +5096,7 @@ std::optional<IntakeRefusal> validate_models_ready(
         // entry's current name here, once, so every later stage (plans, bake
         // keys, labels, logs) sees an ordinary name and a renamed file still
         // resolves.
-        if (l.name.size() > kLoraShaPrefix.size() &&
-            std::equal(kLoraShaPrefix.begin(), kLoraShaPrefix.end(), l.name.begin(),
-                       [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); })) {
+        if (l.name.size() > kLoraShaPrefix.size() && foxburrow::ascii_istarts_with(l.name, kLoraShaPrefix)) {
             const std::string hex(std::string_view(l.name).substr(kLoraShaPrefix.size()));
             lora = reg.find_lora_by_sha256(hex, p.ns);
             if (!lora) return unknown(hex, "lora 'sha256=" + hex + "' is not available on this burrow");
@@ -5147,9 +5152,7 @@ std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, Generat
         for (;;) {
             std::size_t at = std::string::npos;
             for (std::size_t i = text.find('<', from); i != std::string::npos; i = text.find('<', i + 1))
-                if (text.size() - i >= kOpen.size() &&
-                    std::equal(kOpen.begin(), kOpen.end(), text.begin() + static_cast<std::ptrdiff_t>(i),
-                               [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); })) {
+                if (foxburrow::ascii_istarts_with(std::string_view(text).substr(i), kOpen)) {
                     at = i;
                     break;
                 }
@@ -5165,8 +5168,7 @@ std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, Generat
                 from = hex_at;
                 continue;
             }
-            std::string hash = text.substr(hex_at, 64);
-            for (auto& c : hash) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            const std::string hash = foxburrow::ascii_lower(std::string_view(text).substr(hex_at, 64));
             if (!refusal && !reg.find_embedding(hash, p.ns))
                 refusal = "embedding 'sha256=" + hash + "' is not available on this burrow";
             if (std::find(p.embeddings.begin(), p.embeddings.end(), hash) == p.embeddings.end())
@@ -5215,6 +5217,16 @@ template <typename Message>
 void write_http(tcp::socket& socket, Message& message, beast::error_code& ec) {
     foxburrow::SocketDeadline deadline(socket, std::chrono::seconds(kSocketIoTimeoutSeconds));
     http::write(socket, message, ec);
+}
+
+// A BODY IS ASKED FOR ONLY WHEN IT WILL BE READ (RFC 9110 10.1.1): a client that sent
+// "Expect: 100-continue" waits for this before it sends the body, and one answered
+// with a final status instead (a LoRA already present, a refusal) sends none. Called
+// by an upload handler just before it reads the body.
+void continue_if_expected(tcp::socket& socket, const http::request<http::empty_body>& req, beast::error_code& ec) {
+    if (!beast::iequals(req[http::field::expect], "100-continue")) return;
+    http::response<http::empty_body> r{http::status::continue_, req.version()};
+    write_http(socket, r, ec);
 }
 
 // Large retained results may take longer than one ordinary response deadline.
@@ -5303,6 +5315,8 @@ bool handle_lora_upload(Dispatcher& dispatcher,
         dir / (".upload-" + std::to_string(conn_id) + ".tmp");
 
     // Stream the body to the temp file in chunks (no full-RAM buffering).
+    continue_if_expected(socket, hparser_in.get(), ec);
+    if (ec) return false;
     http::request_parser<http::buffer_body> fp(std::move(hparser_in));
     fp.body_limit(16ULL * 1024 * 1024 * 1024);   // 16 GiB ceiling (abuse guard)
 
@@ -5341,6 +5355,8 @@ bool handle_lora_upload(Dispatcher& dispatcher,
     }
 
     // Both digests in one read of the bytes just written: the registry takes them (adopt_written).
+    // The answer waits for this read (from the page cache, the file having just been written: about a
+    // second per GiB), and says then whether the LoRA is ready, as the private upload always has.
     const auto hashes = foxburrow::compute_safetensors_hashes(tmp);
     if (!hashes) {
         std::filesystem::remove(tmp, fec);
@@ -5437,6 +5453,8 @@ bool handle_private_lora_upload(tcp::socket& socket,
     const std::filesystem::path tmp =
         dest.parent_path() / (".upload-" + std::to_string(conn_id) + ".tmp");
 
+    continue_if_expected(socket, hparser_in.get(), ec);
+    if (ec) return false;
     http::request_parser<http::buffer_body> fp(std::move(hparser_in));
     fp.body_limit(limit);
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -6284,17 +6302,17 @@ void handle_one_request(
                 write_http(socket, r, ec);
                 break; // An unread body cannot be reused as the next request.
             }
-            // THE ASKING NAMESPACE (request_namespace): every route below answers in it. One that is
-            // no name is refused here, before a body is read (the WebSocket upgrade's refusal is its
-            // own, below, with the same reason).
+            // THE ASKING NAMESPACE (request_namespace): every route below answers in it, the WebSocket
+            // upgrade's included. One that is no name is refused here, before a body is read: never
+            // served as the default.
             const auto request_ns = request_namespace(hparser.get());
-            if (!request_ns && !websocket::is_upgrade(hparser.get())) {
+            if (!request_ns) {
                 auto r = make_error_response(hparser.get().version(), false, http::status::bad_request,
                                              kBadNamespaceText, "bad_namespace");
                 write_http(socket, r, ec);
                 break;
             }
-            const auto request_viewer = foxburrow::Viewer::of(request_ns.value_or(std::string{}));
+            const auto request_viewer = foxburrow::Viewer::of(*request_ns);
 
             // LoRA upload (PUT /api/v1/loras/<name>): stream the body straight
             // to disk in chunks instead of buffering it in RAM. This is the ONLY
@@ -6394,13 +6412,6 @@ void handle_one_request(
             {
                 const std::string path_only_ws = target.substr(0, target.find('?'));
                 if (websocket::is_upgrade(req) && path_only_ws == "/ws") {
-                    // (a namespace that is no name refuses the upgrade, with the reason: never the default)
-                    if (!request_ns) {
-                        auto r = make_error_response(req.version(), false, http::status::bad_request,
-                                                     kBadNamespaceText, "bad_namespace");
-                        write_http(socket, r, ec);
-                        return;
-                    }
                     websocket::stream<tcp::socket> ws(std::move(socket));
                     ws.set_option(websocket::stream_base::decorator(
                         [](websocket::response_type& res) {
@@ -8508,6 +8519,20 @@ void handle_one_request(
     }
     beast::error_code ignored;
     socket.shutdown(tcp::socket::shutdown_send, ignored);
+    // LINGERING CLOSE (RFC 9112 9.6). A response sent before the request's body was read (a LoRA
+    // already present, a refusal) leaves that body arriving: closing on unread data sends a reset,
+    // and the reset can destroy the answer before the client has read it (the client sees a broken
+    // pipe, not the answer). The rest is read and dropped until the client closes, for a few seconds
+    // at most; a client that has read its answer closes at once.
+    if (socket.is_open()) {   // (not a socket handed to a WebSocket session)
+        try {
+            foxburrow::SocketDeadline linger(socket, std::chrono::seconds(kLingerSeconds));
+            std::array<char, 64 * 1024> drop;
+            while (!ignored) socket.read_some(asio::buffer(drop), ignored);
+        } catch (const std::exception& e) {
+            spdlog::debug("http[{}] closed without lingering: {}", conn_id, e.what());
+        }
+    }
     spdlog::debug("http[{}] handler exit", conn_id);
 }
 
@@ -9322,28 +9347,21 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     // reaches the bot through the inventory snapshot (RegistryInventorySettled)
     // and per-file inventory_delta frames instead.
     bus.subscribe<ModelDiscovered>([](const ModelDiscovered&) {});
-    bus.subscribe<ModelRemoved>([](const ModelRemoved& ev) {
-        nlohmann::json f;
-        f["type"]    = "model_removed";
-        f["family"]  = ev.family;
-        f["subkind"] = ev.subkind;
-        f["label"]   = ev.label;
-        WSManager::get().broadcast({"status"}, f);
-    });
     // Hot-drop propagation: ModelReady (post-hash) → coalesced inventory_delta
-    // `added`; ModelRemoved → `removed`. The legacy model_discovered/
-    // model_removed frames above stay (informational; the bot ignores them).
+    // `added`; ModelRemoved → `removed`, each to the sessions of the namespace
+    // the name is in. (The informational model_removed frame went to every
+    // session whatever the name's namespace, and nothing read it: removed.)
     bus.subscribe<ModelReady>([](const ModelReady& ev) {
-        InventoryDeltaBroadcaster::get().on_added(ev.name);
+        InventoryDeltaBroadcaster::get().on_added(ev.name, ev.ns);
     });
     bus.subscribe<ModelRemoved>([](const ModelRemoved& ev) {
-        InventoryDeltaBroadcaster::get().on_removed(ev.label);
+        InventoryDeltaBroadcaster::get().on_removed(ev.label, ev.ns);
     });
     bus.subscribe<EmbeddingsChanged>([](const EmbeddingsChanged&) {
         InventoryDeltaBroadcaster::get().on_embeddings_changed();
     });
     bus.subscribe<ModelRenamed>([](const ModelRenamed& ev) {
-        InventoryDeltaBroadcaster::get().on_renamed(ev.old_name, ev.new_name, ev.sha256, ev.is_lora);
+        InventoryDeltaBroadcaster::get().on_renamed(ev.old_name, ev.new_name, ev.sha256, ev.is_lora, ev.ns);
     });
     // The catalogue settled (discovery walk done, or a hashing pass drained):
     // hand every connected bot the whole thing at once. This is what makes

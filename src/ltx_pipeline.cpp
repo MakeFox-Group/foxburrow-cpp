@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/ltx_host_weights.hpp"
@@ -199,9 +200,7 @@ const std::vector<double>& ltx_refine_sigmas() {
 }
 
 bool ltx_scheduler_is_ltxv(const std::string& scheduler) {
-    std::string s;
-    s.reserve(scheduler.size());
-    for (char c : scheduler) s += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const std::string s = ascii_lower(scheduler);
     return s == "ltxv" || s == "ltxvscheduler" || s == "ltxv_scheduler";
 }
 

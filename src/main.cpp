@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/gpu_recovery.hpp"
 #include "foxburrow/pixel_ceiling.hpp"
 #include "foxburrow/llm_service.hpp"
@@ -1847,7 +1848,7 @@ int main(int argc, char** argv) {
                 nvmlPciInfo_t pci{};
                 if (nvmlDeviceGetPciInfo(ndev, &pci) == NVML_SUCCESS) {
                     bdf = pci.busIdLegacy;   // "0000:86:00.0" — matches sysfs (lowercase)
-                    for (auto& ch : bdf) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    bdf = foxburrow::ascii_lower(bdf);
                 }
             }
             // §P.2.1 / GPU-id-resolution: register under the GPU's CUDA DEVICE index

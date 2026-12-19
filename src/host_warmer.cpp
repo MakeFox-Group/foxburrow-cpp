@@ -1,3 +1,4 @@
+#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/host_warmer.hpp"
 
 #include "foxburrow/dispatcher.hpp"
@@ -32,11 +33,6 @@ constexpr std::size_t kRingMax = 16;
 // the one join that was not, and video is the one family whose pool label is the
 // raw claim string rather than the on-disk stem, so a settings row that differs in
 // case only made the whole map inert behind a successful ack.
-std::string lower_stem(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
-}
 
 // A read that failed recently is not re-kicked for this long; the next CLAIM
 // for it is accepted instead, so the job fails through its prep with the real
@@ -171,7 +167,7 @@ HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
             ++ack.ignored;
             continue;
         }
-        const std::string key = lower_stem(entry->name);
+        const std::string key = ascii_lower(entry->name);
         if (rank.count(key)) { ++ack.ignored; continue; }           // duplicate stem
         // RANK IS A BUCKET, NOT A POSITION. Consecutive entries the bot gave the SAME
         // weight are EQUALLY wanted and share a rank, so evict_to_fit_'s pass 2 falls
@@ -201,7 +197,7 @@ HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
     // re-order of the same set is exactly the input that rotated the pool.
     std::vector<std::string> set;
     set.reserve(prefetch.size());
-    for (const auto& s : prefetch) set.push_back(lower_stem(s));
+    for (const auto& s : prefetch) set.push_back(ascii_lower(s));
     std::sort(set.begin(), set.end());
     {
         std::lock_guard lk(mu_);
@@ -253,7 +249,7 @@ int HostWarmer::wanted_rank(const ContentKey& k) const {
     // Baked variants keep their own (0.10) evict priority: the map names clean
     // checkpoints, and a bake of a wanted base is still the first thing out.
     if (k.ref.subkind == ModelSubkind::Bake) return 0;
-    auto it = rank_of_.find(lower_stem(k.ref.label));
+    auto it = rank_of_.find(ascii_lower(k.ref.label));
     return it == rank_of_.end() ? 0 : it->second;
 }
 
@@ -512,7 +508,7 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
             if (map_fresh_locked_() && !video_busy) {
                 for (const auto& s : prefetch_) {
                     if (warm_labels.count(s) || inflight_.count(s) || failed_recently_locked_(s)
-                        || map_unknown_.count(s) || map_displaced_.count(lower_stem(s))) continue;
+                        || map_unknown_.count(s) || map_displaced_.count(ascii_lower(s))) continue;
                     bool queued = false;
                     for (const auto& p : pending_) if (p.stem == s) { queued = true; break; }
                     if (queued) continue;
@@ -568,7 +564,7 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
             int my_rank = 0;
             if (!job_origin) {
                 std::lock_guard lk(mu_);
-                if (auto rit = rank_of_.find(lower_stem(c.stem)); rit != rank_of_.end()) my_rank = rit->second;
+                if (auto rit = rank_of_.find(ascii_lower(c.stem)); rit != rank_of_.end()) my_rank = rit->second;
                 // The map was replaced (or lapsed) under this round and no
                 // longer names the stem: a forecast for it would protect nothing
                 // of the NEW map. The re-pump the replacement flagged re-walks.
@@ -747,7 +743,7 @@ void HostWarmer::on_pool_insert(const ContentKey& k) {
         inflight_.erase(k.ref.label);
         // Resident again, by whatever route: a later forecast displacement
         // re-marks it; nothing older than this insert should.
-        map_displaced_.erase(lower_stem(k.ref.label));
+        map_displaced_.erase(ascii_lower(k.ref.label));
     }
     pump();
 }
@@ -767,7 +763,7 @@ void HostWarmer::on_pool_evict(const ContentKey& k, const ContentKey* incoming) 
     // case and records nothing -- the warmer is meant to put that one back.
     if (k.ref.family != ModelFamily::SDXL || k.ref.subkind != ModelSubkind::Unknown) return;
     std::lock_guard lk(mu_);
-    const std::string victim = lower_stem(k.ref.label);
+    const std::string victim = ascii_lower(k.ref.label);
     const auto vr = rank_of_.find(victim);
     const auto inf = incoming ? inflight_.find(incoming->ref.label) : inflight_.end();
     // Every clean-bag eviction is named, with its displacer: one line per

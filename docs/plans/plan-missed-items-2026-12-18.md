@@ -12563,7 +12563,41 @@ through the one rule and the one key below.
     - NITs `<utility>`; UntoldMayHold asks every worker; a clean close before the first online counts as
       found down; strerror replaced by the error category's words. Answered: the watcher already stats these
       paths in its event handling, so its open adds no new blocking class.
-  - AUDIT 46 (of 6841b642, 590477c2, 068892cc) running; build 97 building.
+  - Build 97 (6841b642): ns_test 19/19.
+  - [x] AUDIT 46 (of 6841b642, 590477c2, 068892cc): 2 HIGH, 2 MEDIUM, 5 LOW, 2 NIT; ALL fixed (bot 21c20010,
+    engine e5388aa2 + ad007534):
+    - HIGH the left-out burrows were removed from the capable ones, so with ONE holder the ending was the
+      generic no-worker text (T7b passed only because a second capable burrow was online): a refusing burrow
+      still counts as one that runs the job, judged as lacking EXACTLY the parts its refusal named (by name,
+      hash or file stem, boundary-aware; every part when it named none): `LackedOn`; the refusal's whole text
+      is kept for this only. One `HashOfLora`.
+    - HIGH a withdrawn side unit or .pth went to the watcher's plain create path (losing kind and sidecars):
+      such files are the sweep's.
+    - MEDIUM a training job lost its state and dataset when a model file could not be read: kept (the
+      startup retention sweep, 72 h, removes what no resume takes, as for any retryable failure).
+    - MEDIUM safetensors' "gone mid-read" untyped: one `model_file_version_now` (the stat's own errno) in
+      safetensors and pth.
+    - LOW a failed READ of a file that opens was never withdrawn: the list records failed reads and such a
+      file is withdrawn while it is still those bytes. LOW the upload computed the verdict twice: one look.
+      LOW the 422 wording. LOW pth's ENOENT for any stat failure (the real errno now). LOW erase_entry drops
+      the row's other extras: answered (acceptable: the row is rebuilt by the read that brings the file back).
+      NITs doc comments; errno 0.
+  - Build 98 (ad007534; the first try lacked an include): ns_test 19/19. 4.3 DONE (above). T9 PASSED.
+  - [x] AUDIT 47 (of e5388aa2, 21c20010, 5a3a6dbd): 0 HIGH, 2 MEDIUM, 4 LOW, NITs; ALL fixed (engine d3117ac7 +
+    2333aa30, bot f795be1b):
+    - MEDIUM the sweep hand-off was one-shot and a read that failed again was never retried: a withdrawn file
+      stays on the watcher's list until it is Ready again, judged (a defect) or gone, on the doubling wait;
+      the sweep is asked for only when it reads again. MEDIUM "opens again" for a file whose READ failed: it
+      must read its first and last block.
+    - LOW a name at a sentence's end did not match: a full stop before whitespace or the end ends a name.
+      LOW the generation and the words were two writes: one `AbsentNote`. LOW a non-regular file (EINVAL) is
+      now "unreadable": intended (a directory where a model was is not readable). LOW what releases a
+      training's kept files: the startup retention sweep. NITs doc comments placed; the regex cost is on the
+      terminal path only.
+    - Found by my own reading before the build: an entry judged corrupt after a re-read stayed on the retry
+      list; an entry missing between its re-tracking and its settle was dropped (2333aa30; build 99 stopped
+      and restarted for it).
+  - AUDIT 48 (of d3117ac7, 2333aa30, f795be1b) running; build 99 building.
 - [x] T10 (12-19 04:07-04:12, Arden as admin): `BurrowNamespace` test -> test2 and `/admin reload settings`
   ("1 value(s) changed: BurrowNamespace: test → test2"): each of the five burrow sessions logged "the bot's
   namespace is now 'test2' ... reconnecting" once, glucose's hello said `namespace='test2'`, and a LoRA-missing

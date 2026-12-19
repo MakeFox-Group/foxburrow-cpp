@@ -380,11 +380,17 @@ private:
     // producers still run (the pass that plans pending stages ahead: `first_inputs` the first member's
     // forecast inputs), and while it waits for peers at its barrier (`stages`: the ready members, then the
     // peers it waits for).
+    // `forecast`: asked from the pass that plans ahead; each of the two askers keeps its own entry of
+    // cohort_ahead_asked_, so what one could not have built yet is still asked by the other.
     void plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>>& stages, int lane,
-                           const std::vector<torch::Tensor>& first_inputs);
+                           const std::vector<torch::Tensor>& first_inputs, bool forecast);
     // (tick thread only) Pairs of pending stages found to fuse (sdxl_denoise_fusion_compatible: a pair that
     // fuses stays so), so the pass that plans ahead asks each pair once.
     std::unordered_set<std::string> cohort_pairs_fusing_;
+    // What a stage not placed yet will publish in `slot`, as its own builds planned it: the output every
+    // plan of every answer in its book declares alike, on the first card (`first_cuda` before the others)
+    // whose build of it has ended. None when it has no such build, or its plans differ or declare none.
+    std::optional<std::pair<PlannedOutput, int>> planned_output_of(const Stage& producer, int slot, int first_cuda);
     // Placement read `composite` whole on `cuda`: its builds are no longer in a row. Any thread.
     void read_detached(const std::string& key);
     // Gives `composite` (of `width` members) the book its key's last build on each card made. Any thread.

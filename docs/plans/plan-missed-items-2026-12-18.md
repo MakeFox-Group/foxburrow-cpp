@@ -864,6 +864,26 @@ Work is engine-first within a tier so one build and one test round cover as much
     A hires cohort has the base denoise and the upscale to be built in; a base cohort only its text
     encode (its members' prompts must be encoded before they fuse), so a first base cohort of a key
     may still narrow once.
+  - **TEST 2 (build a24c4b26, glucose 22:07, round44_cohort) 6/6, settle 0 differences; asked 2,
+    built 2, hit 0: seen too late.** The first round's hires cohort was asked ahead at widths 3 and 2
+    and both built (485/490 ms), 16 ms AFTER the cohort formed (22:07:54.264 against .280): the pass
+    plans one level ahead, so a hires denoise was seen coming only while its encode ran. The second
+    round's was not seen at all (its encodes did not overlap). FIX WRITTEN: planning ahead goes down
+    the job's chain. A producer not placed yet says what it will publish by the plans its own build
+    left in its book (`planned_output_of`: the output every plan of every answer declares alike, on
+    the job's card first), so each stage is planned a pass after the one before it and a hires denoise
+    is seen from the base denoise's start: seconds, not the encode's fraction of one. Every family
+    gains it (the decode and finalize stages of a job are planned while it samples).
+  - **AUDIT 13 (a24c4b26, 0f4c2350) 12-18: 0 CRITICAL, 0 HIGH; 3 MEDIUM, 5 LOW, 1 NIT.** Fixed: F1 the
+    width asked ahead is no wider than the card's lanes and no card a member ran out of memory on is
+    asked; F2 the candidate test cannot end the pass; F3 one set of the stages that fuse is asked at
+    each width (a cohort's plan is keyed by structure, not by members), not one per leader; F4 the
+    barrier and the pass ahead keep separate asked entries; F5 a pair is compared once a pass; F6 the
+    merge remembers the keys it took instead of copying the build's answers; NIT the card is marked
+    asked only when a set of two or more was made on it. Stated, not changed: F7 a base cohort has no
+    head start (its members fuse only once their prompts are encoded, and are ready a pass later);
+    F8 a peer whose latent arrives on another card than the leader's is another key (a miss, not a
+    wrong plan).
   - **AUDIT 12 (a9380cd0) 12-18: 2 LOW fixed** (a newer book's answers now win over the older book's
     in a full merge; the merge loop ends after four changes of the book), 1 NIT left (a harmless reset).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

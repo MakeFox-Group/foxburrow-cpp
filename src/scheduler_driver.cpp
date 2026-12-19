@@ -1400,7 +1400,12 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     // only warms the plan cache and the stage's book (PlanTask::forecast): when the stage is ready it is
     // built in the ordinary way from its real inputs, a memo hit when the forecast was right, and the trace
     // it would always have been when not (StageBus::publish checks each forecast: plan::check_forecast).
-    // One level deep: a stage two levels down has no committed producer plan yet.
+    // And down the job's chain (plan 2.5c): a producer that is not placed yet but was itself planned here
+    // says what it will publish by the plans that build left in its book (planned_output_of), so the stage
+    // after it is planned in the next pass, and the one after that in the pass after: by the time a job's
+    // first sampling stage ends, every stage after it whose planner needs no product of the bus is planned.
+    // A cohort needs this: one level ahead, the hires denoises of test 2 were seen coming only while their
+    // encode ran, 0.49 s before they formed, and the cohort's plan took 0.49 s to build.
     {
         std::unordered_set<StageId> candidates;
         // (the pending SDXL denoises this pass could plan ahead, each with its inputs: the cohorts among them)
@@ -1415,10 +1420,13 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             const auto stages = wq.stages_of(job->id());
             std::unordered_map<StageId, std::shared_ptr<Stage>> by_id;
             bool running = false;
+            int job_cuda = -1;   // (where the job runs now: its later stages' inputs will be there)
             for (const auto& stage : stages) {
                 if (!stage) continue;
                 by_id.emplace(stage->id(), stage);
-                running = running || stage->state() == StageState::Running;
+                if (stage->state() != StageState::Running) continue;
+                running = true;
+                if (const auto [plan, cuda] = stage->committed_resource_plan(); plan && cuda >= 0) job_cuda = cuda;
             }
             if (!running) continue;
             for (const auto& stage : stages) {
@@ -1444,7 +1452,17 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 for (std::size_t index = 0; eligible && index < inputs.size(); ++index) {
                     const auto& ref = stage->inputs()[index];
                     const auto producer = by_id.find(ref.producer_stage_id);
-                    const auto state = producer == by_id.end() ? StageState::Pending : producer->second->state();
+                    if (producer == by_id.end()) { eligible = false; break; }
+                    const auto state = producer->second->state();
+                    if (state == StageState::Pending || state == StageState::Ready) {
+                        // (not placed yet: what its own build, made ahead or just now, planned for the slot)
+                        const auto planned = planned_output_of(*producer->second, ref.slot, job_cuda);
+                        if (!planned) { eligible = false; break; }
+                        inputs[index] = fb::phantom_input(planned->first, planned->first.host ? torch::Device(torch::kCPU)
+                            : torch::Device(torch::kCUDA, static_cast<c10::DeviceIndex>(planned->second)));
+                        phantoms = true;
+                        continue;
+                    }
                     if (state != StageState::Running && state != StageState::Done) { eligible = false; break; }
                     if (inputs[index].defined() || bus_.published(ref.producer_stage_id, ref.slot)) continue;
                     const auto [plan, cuda] = producer->second->committed_resource_plan();
@@ -1465,7 +1483,11 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                         plan::count_ahead(stage->op_tag(), unavailable);
                     continue;
                 }
-                if (sdxl_denoise_fusion_candidate(stage)) cohort_forecasts.push_back({stage, inputs, job->pinned_gpu()});
+                // (a stage whose job has just left the queue is no candidate: nothing here may end the pass)
+                try {
+                    if (sdxl_denoise_fusion_candidate(stage))
+                        cohort_forecasts.push_back({stage, inputs, job->pinned_gpu()});
+                } catch (const std::exception&) {}
                 // (every input published already: the stage is ready by the next pass, and asked there)
                 if (!phantoms) continue;
                 pooled.insert(stage->id());
@@ -1484,40 +1506,59 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         if (cohort_forecasts.size() >= 2) {
             if (cohort_pairs_fusing_.size() >= 4096) cohort_pairs_fusing_.clear();
             const auto* dispatcher = dispatcher_for_generate();
+            // (a pair is compared once a pass, whichever of the two leads; one that fuses, once for good)
+            std::unordered_map<std::string, bool> compared;
+            const auto fuses = [&](const CohortForecast& left, const CohortForecast& right) {
+                StageId a = left.stage->id(), b = right.stage->id();
+                if (b < a) std::swap(a, b);
+                auto pair = a + "|" + b;
+                if (cohort_pairs_fusing_.count(pair)) return true;
+                if (const auto known = compared.find(pair); known != compared.end()) return known->second;
+                bool result = false;
+                // (a peer whose prompt is not encoded yet does not fuse yet: asked again next pass)
+                try { result = sdxl_denoise_fusion_compatible(left.stage, right.stage); } catch (const std::exception&) {}
+                if (result) cohort_pairs_fusing_.insert(pair);
+                compared.emplace(std::move(pair), result);
+                return result;
+            };
+            // (a cohort's plan is keyed by its structure and width, never by who its members are: one set
+            //  of the stages that fuse is asked at each width, led by the first of them, and a stage already
+            //  in a set asked this pass leads none of its own)
+            std::unordered_set<StageId> in_a_set;
             for (std::size_t first = 0; dispatcher && first < cohort_forecasts.size(); ++first) {
                 const auto& leader = cohort_forecasts[first];
+                if (in_a_set.count(leader.stage->id())) continue;
                 std::vector<const CohortForecast*> peers;
-                for (std::size_t other = 0; other < cohort_forecasts.size(); ++other) {
-                    if (other == first) continue;
-                    const auto& peer = cohort_forecasts[other];
-                    StageId a = leader.stage->id(), b = peer.stage->id();
-                    if (b < a) std::swap(a, b);
-                    const auto pair = a + "|" + b;
-                    bool fuses = cohort_pairs_fusing_.count(pair) > 0;
-                    if (!fuses) {
-                        // (a peer whose prompt is not encoded yet does not fuse yet: asked again next pass)
-                        try { fuses = sdxl_denoise_fusion_compatible(leader.stage, peer.stage); } catch (...) {}
-                        if (fuses) cohort_pairs_fusing_.insert(pair);
-                    }
-                    if (fuses) peers.push_back(&peer);
-                }
+                for (std::size_t other = first + 1; other < cohort_forecasts.size(); ++other)
+                    if (!in_a_set.count(cohort_forecasts[other].stage->id()) && fuses(leader, cohort_forecasts[other]))
+                        peers.push_back(&cohort_forecasts[other]);
                 if (peers.empty()) continue;
+                in_a_set.insert(leader.stage->id());
+                for (const auto* peer : peers) in_a_set.insert(peer->stage->id());
                 std::set<int> cards;
                 for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
                     const int lane = static_cast<int>(lane_index);
                     if (!gpu_stage_allowed(lane, *leader.stage) || (leader.pin && *leader.pin != lane)) continue;
                     const auto gpu_cfg = dispatcher->gpu_config(lane);
-                    const auto width = eff_batch_max(gpu_cfg, dispatcher->defaults());
-                    if (width <= 1 || eff_batch_window_ms(gpu_cfg, dispatcher->defaults()) <= 0) continue;
                     auto& card = Gpus::instance().lane(lane).card();
-                    if (card.power_status() != Gpu::Power::Online || !cards.insert(card.cuda_index()).second) continue;
+                    // (no wider than the card's lanes: one job a lane, as the pass that forms it trims it; and
+                    //  not on a card a member ran out of memory on, which that pass passes over)
+                    const auto width = std::min<std::size_t>(
+                        static_cast<std::size_t>(std::max(0, eff_batch_max(gpu_cfg, dispatcher->defaults()))),
+                        card.lane_indices().size());
+                    if (width <= 1 || eff_batch_window_ms(gpu_cfg, dispatcher->defaults()) <= 0) continue;
+                    if (card.power_status() != Gpu::Power::Online || cards.count(card.cuda_index())) continue;
+                    if (leader.stage->oom_devices().count(card.cuda_index())) continue;
                     std::vector<std::shared_ptr<Stage>> members{leader.stage};
                     for (const auto* peer : peers) {
-                        if (members.size() >= static_cast<std::size_t>(width)) break;
-                        if (gpu_stage_allowed(lane, *peer->stage) && (!peer->pin || *peer->pin == lane))
+                        if (members.size() >= width) break;
+                        if (gpu_stage_allowed(lane, *peer->stage) && (!peer->pin || *peer->pin == lane) &&
+                            !peer->stage->oom_devices().count(card.cuda_index()))
                             members.push_back(peer->stage);
                     }
-                    plan_cohort_ahead(members, lane, leader.inputs);
+                    if (members.size() < 2) continue;   // (another lane of the card may take more of them)
+                    cards.insert(card.cuda_index());
+                    plan_cohort_ahead(members, lane, leader.inputs, true);
                 }
             }
         }
@@ -1763,8 +1804,42 @@ std::string SchedulerDriver::composite_key(const Stage& composite, int cuda, std
     return composite.op_tag() + "@" + std::to_string(cuda) + "x" + std::to_string(width);
 }
 
+std::optional<std::pair<PlannedOutput, int>> SchedulerDriver::planned_output_of(const Stage& producer, int slot,
+                                                                                int first_cuda) {
+    std::vector<int> cards;
+    {
+        std::lock_guard lock(plan_mu_);
+        const auto build = plan_builds_.find(producer.id());
+        if (build == plan_builds_.end()) return std::nullopt;
+        for (const auto& [cuda, finished] : build->second.cards)
+            if (finished) cards.push_back(cuda);
+        for (const auto cuda : build->second.forecast_built) cards.push_back(cuda);
+    }
+    std::ranges::sort(cards);
+    cards.erase(std::unique(cards.begin(), cards.end()), cards.end());
+    std::ranges::stable_partition(cards, [first_cuda](int cuda) { return cuda == first_cuda; });
+    for (const auto cuda : cards) {
+        const auto book = producer.plan_book(cuda);
+        if (!book) continue;
+        const PlannedOutput* output = nullptr;
+        bool alike = true;
+        for (const auto& [memo_key, answer] : book->answers) {
+            for (const auto& plan : answer.plans) {
+                const auto declared = std::ranges::find(plan.outputs, slot, &PlannedOutput::slot);
+                if (declared == plan.outputs.end()) alike = false;
+                else if (!output) output = &*declared;
+                else if (!(*output == *declared)) alike = false;
+                if (!alike) break;
+            }
+            if (!alike) break;
+        }
+        if (alike && output) return std::pair{*output, cuda};
+    }
+    return std::nullopt;
+}
+
 void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>>& stages, int lane,
-                                        const std::vector<torch::Tensor>& first_inputs) {
+                                        const std::vector<torch::Tensor>& first_inputs, bool forecast) {
     if (stages.size() < 2 || lane < 0) return;
     const int cuda = Gpus::instance().lane(lane).card().cuda_index();
     // (every width the pass that forms it may place: all of them, then one fewer each time a card refuses)
@@ -1774,7 +1849,7 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
         std::vector<StageId> ids;
         for (const auto& member : members) ids.push_back(member->id());
         std::ranges::sort(ids);
-        std::string asked = std::to_string(cuda) + "@";
+        std::string asked = (forecast ? "f" : "b") + std::to_string(cuda) + "@";
         for (const auto& id : ids) asked += ":" + id;
         const auto now = std::chrono::steady_clock::now();
         // (a cohort that could not be queued is tried again after this long, not at every pass)
@@ -2213,11 +2288,12 @@ void SchedulerDriver::plan_worker() {
             //  build of it, after a card's builds were written off -- that one is copied too, until the book
             //  last copied is the one this build's replaces. Only the comparison and the exchange are locked.)
             std::shared_ptr<const PlanBook> kept;
+            std::vector<std::string> taken;   // (the keys taken from the key's book, not this build's own)
             const auto keep = [&](const PlanBook& other) {
                 try {
                     for (const auto& [memo_key, answer] : other.answers) {
                         if (book->answers.size() >= kCompositeBookAnswers) break;
-                        book->answers.emplace(memo_key, answer);
+                        if (book->answers.emplace(memo_key, answer).second) taken.push_back(memo_key);
                     }
                 } catch (const std::exception& error) {
                     spdlog::warn("[plan-build] composite {}: its key's earlier answers not all kept: {}", key,
@@ -2227,7 +2303,6 @@ void SchedulerDriver::plan_worker() {
             // (a book that replaced the one copied holds that one's answers already: the build's own answers
             //  again, then the newer book's, so the newest win a full book. A key whose book changes four
             //  times during one merge is taken as it stands.)
-            const auto own = book ? book->answers : decltype(book->answers){};
             for (int pass = 0;; ++pass) {
                 lock.lock();
                 if (!book || book->answers.empty() || pass == 4) break;
@@ -2235,7 +2310,8 @@ void SchedulerDriver::plan_worker() {
                 auto now_kept = found != composite_books_.end() ? found->second : nullptr;
                 if (!now_kept || now_kept == kept) break;
                 lock.unlock();
-                if (pass > 0) book->answers = own;
+                for (const auto& memo_key : taken) book->answers.erase(memo_key);
+                taken.clear();
                 keep(*now_kept);
                 kept = std::move(now_kept);
             }
@@ -3450,7 +3526,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                         std::vector<std::shared_ptr<Stage>> waited;
                         for (const auto& member : best.members) waited.push_back(member.stage);
                         for (const auto& peer : best.future) waited.push_back(peer);
-                        plan_cohort_ahead(waited, best.lane, original_inputs);
+                        plan_cohort_ahead(waited, best.lane, original_inputs, false);
                     }
                     std::lock_guard lock(mu_);
                     if (!admitted_barrier

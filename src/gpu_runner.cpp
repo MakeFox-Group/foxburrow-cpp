@@ -959,6 +959,22 @@ void GpuRunner::loop() {
                                  std::min<std::int64_t>(overlap_ms, wall_ms),
                                  vram_wait_ms, alloc_ms);
                 }
+                // The accounting scope closes after stage-local cleanup on both
+                // paths. A member may already be terminal when that work is recorded.
+                // ClaimCompletion skips failed members and completes finite survivors.
+                for (auto& [member_id, failure] : stage.take_execution_member_failures()) {
+                    try {
+                        WorkQueue::instance().on_stage_failed(member_id, std::move(failure));
+                    } catch (const std::exception& publication_error) {
+                        try { spdlog::error(
+                            "[gpu-{}] member {} failure publication failed after timing: {}",
+                            lane_.index(), member_id, publication_error.what()); } catch (...) {}
+                    } catch (...) {
+                        try { spdlog::error(
+                            "[gpu-{}] member {} failure publication failed after timing",
+                            lane_.index(), member_id); } catch (...) {}
+                    }
+                }
                 // Publication waits until every stage-local guard is destroyed,
                 // CUDA completion is established, the physical claim is released,
                 // and this lane is eligible for the dependent stage.

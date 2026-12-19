@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/failure.hpp"
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/sdxl_component_owner.hpp"
 #include "foxburrow/pipeline.hpp"
@@ -429,6 +430,7 @@ public:
         torch::Tensor x_final;     // CPU, shape [1, 4, H/8, W/8]
         int width  = 0;
         int height = 0;
+        std::optional<Failure> failure;   // fused member-local failure (its own row's latent non-finite)
     };
 
     struct EncodedPrompt {

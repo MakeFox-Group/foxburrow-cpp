@@ -1076,6 +1076,10 @@ public:
     void bind_execution_inputs(std::vector<torch::Tensor> inputs) override {
         execution_inputs_ = std::move(inputs);
     }
+    std::vector<std::pair<StageId, Failure>>
+    take_execution_member_failures() override {
+        return std::exchange(deferred_failures_, {});
+    }
     std::vector<ContentKey> keep_set(const Gpu& card) const override {
         return members_.front()->keep_set(card);
     }
@@ -1102,6 +1106,7 @@ public:
             dispatcher_for_generate()->clip_tokenizer());
     }
     void run(Lane& lane, StageBus& bus) override {
+        deferred_failures_.clear();
         spdlog::info("[sdxl-cohort] physical_stage={} width={} cuda={} pass={}",
                      id(), members_.size(), lane.card().cuda_index(),
                      members_.front()->fusion_hires() ? "hires" : "base");
@@ -1144,6 +1149,10 @@ public:
             const auto owner = WorkQueue::instance().get_job_for_stage(members_[i]->id());
             if (!owner || owner->state() == JobState::Cancelled
                 || owner->state() == JobState::Failed) continue;
+            if (results[i].failure) {
+                deferred_failures_.emplace_back(members_[i]->id(), std::move(*results[i].failure));
+                continue;
+            }
             bus.publish(members_[i]->id(), kSlotSdxlXFinal,
                         std::move(results[i].x_final), lane.card().device());
         }
@@ -1154,6 +1163,7 @@ private:
     std::vector<GenerateParams> requests_;
     std::vector<std::shared_ptr<SdxlBaseContext>> contexts_;
     std::vector<torch::Tensor> execution_inputs_;
+    std::vector<std::pair<StageId, Failure>> deferred_failures_;
 };
 
 // ONE final-decode stage for both the base decode (non-hires final, or the base->ESRGAN feed inside a

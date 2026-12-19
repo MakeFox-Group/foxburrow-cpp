@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "foxburrow/failure.hpp"
 #include "foxburrow/stage_bus.hpp"     // tensor and output ownership
 
 #include "foxburrow/gpu.hpp"
@@ -400,6 +401,11 @@ public:
     // composite's claim. Ordinary stages consume through their authored bus
     // edges and ignore this hook.
     virtual void bind_execution_inputs(std::vector<torch::Tensor>) {}
+    // Physical composites defer member-local terminal publication until the
+    // runner has emitted timing for every member. Shared execution failures
+    // still throw and use the ordinary fanout path.
+    virtual std::vector<std::pair<StageId, Failure>>
+    take_execution_member_failures() { return {}; }
     void clear_host_preparation();
 
 protected:

@@ -10409,10 +10409,14 @@ built, because it rewrites the same functions.
       outbox terminal, the sync REST failure, and five REST refusals.
     - The welcome has `vocabularies {error_classes, error_reasons}` and the feature `error_reason_v1`. The
       other vocabularies are added by the steps that give them tables (E5-E7).
-    - Removed as dead (remove unused functions):
-      - `Job::set_error` and `Job::on_execution_failed` (no callers);
-      - `PreDecodeResult::error`, `deferred_failures_`, `take_execution_member_failures` and the runner's loop
-        over them. `error` was never written, so the fused batch's member-failure publication could never run.
+    - Removed as dead (remove unused functions): `Job::set_error` and `Job::on_execution_failed` (no callers).
+    - **CORRECTED (my error, found writing E3):** 5b74697c also removed `PreDecodeResult::error` and the fused
+      batch's member-failure path (`deferred_failures_`, `take_execution_member_failures`, the runner's loop) as
+      "never written". That was wrong. `pipeline.cpp:2305` writes it by aggregate init, for a member whose own
+      latent is non-finite, which my grep for `.error =` could not see. The path is restored, typed:
+      `PreDecodeResult::failure` is a `std::optional<Failure>` (`OutputNonFinite`, retryable as today), and the
+      members' failures are `std::pair<StageId, Failure>`. Lesson recorded: an aggregate-initialised member is
+      written without its name; deleting a field needs its braces searched too.
     - `with_prefix(Failure, prefix)` keeps a caller's "decompose failed: " style prefixes, with the inner
       reason kept.
     - The plan builds keep a `Failure` (`PlanBuild::error`, `PlanStatus::failed`) taken from the replay's own

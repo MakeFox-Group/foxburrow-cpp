@@ -2303,7 +2303,8 @@ SDXLPipeline::generate_batch_no_decode(const std::vector<BaseDenoiseBatchItem>& 
         fp8::nan_flag_first(output, 0, first_bad);
         if (transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
             results.push_back({{}, canvas_width, canvas_height,
-                               std::string("fused SDXL ") + pass + " denoise produced nonfinite latent"});
+                               Failure{ErrorReason::OutputNonFinite,
+                                       std::string("fused SDXL ") + pass + " denoise produced nonfinite latent"}});
         else
             results.push_back({std::move(output), canvas_width, canvas_height, {}});
     }

@@ -25,8 +25,9 @@ int main(int argc, char** argv) {
         const std::filesystem::path model_path = settings.get<std::string>("check.model");
         const auto version = foxburrow::FileVersion::read(model_path);
         if (!version) throw std::runtime_error("cannot stat " + model_path.string());
-        const foxburrow::ModelSource source(
-            foxburrow::FileContentIdentity{model_path, *version, foxburrow::sha256_file(model_path)});
+        const auto digest = foxburrow::sha256_file(model_path);   // ("" when the read failed or the file changed)
+        if (digest.empty()) throw std::runtime_error("cannot hash " + model_path.string());
+        const foxburrow::ModelSource source(foxburrow::FileContentIdentity{model_path, *version, digest});
         const auto owner = source.prepare({foxburrow::ModelFamily::LTX,
             foxburrow::ModelSubkind::LtxTae, "temporal-decode-check"},
             {{"per_channel_statistics.mean-of-means", torch::kFloat32},

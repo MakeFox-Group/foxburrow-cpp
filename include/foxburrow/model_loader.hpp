@@ -216,7 +216,7 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
     // a throw after registration would leave a live row whose hook finds no copy.
     publish_writer_fence(copy.mutation_mu_ptr(), device);
 
-    // 11. The row, typed, weighed by the model's one weight. The hook holds a weak reference (the pool reaps
+    // 11. The row, typed (a card weighs nothing: the claimed slot's occupant goes). The hook holds a weak reference (the pool reaps
     // masters) and reports the truth: true only when the bytes are gone.
     if (g.has_residency()) {
         ComponentTenancy row;

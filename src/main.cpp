@@ -1439,6 +1439,16 @@ int main(int argc, char** argv) {
         }
     }
 
+    // One process per card (hold_card), taken here, before anything below makes a context: a second daemon
+    // or a tool on these cards stops now, without touching them, rather than OOMing this one's stages.
+    try {
+        for (const auto& dev : devices) foxburrow::hold_card(dev.index());
+        if (llm_card) foxburrow::hold_card(llm_card->cuda_index);
+    } catch (const std::exception& e) {
+        spdlog::critical("{}", e.what());
+        return 2;
+    }
+
     spdlog::info("devices: {}", [&]{
         std::string s;
         for (size_t i = 0; i < devices.size(); ++i) { if (i) s += ", "; s += devices[i].str(); }

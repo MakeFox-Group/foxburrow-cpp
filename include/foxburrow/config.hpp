@@ -1593,6 +1593,14 @@ inline int eff_overprovision_cold(const GpuConfig& g, const DefaultsConfig& d) {
 // "GPU-1a2b3c4d-..." form that matches nvidia-smi -L. Throws on cuda failure.
 std::string cuda_device_uuid(int device_index);
 
+// Holds CUDA card `device_index` for this process's life: an exclusive FileLock on
+// /dev/shm/foxburrow-card-<uuid>.lock, taken before the process makes a context on the card. One process
+// per card: a second foxburrowd, or a check tool, beside the daemon made contexts and carved an arena on the
+// daemon's cards (2026-12-19: a 22.7 GB carve on glucose's cuda:0 OOM'd a running stage). Idempotent within
+// a process. Throws std::runtime_error naming the card and the process holding it. The daemon takes every
+// card it uses at startup; carve_all takes each card it carves, so every tool that carves takes it too.
+void hold_card(int device_index);
+
 // Resolve a VAE override string against the configured vaes dir.
 //   ""                  → empty path (no override)
 //   absolute path       → as-is

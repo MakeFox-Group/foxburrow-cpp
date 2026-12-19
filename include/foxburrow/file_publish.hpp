@@ -36,4 +36,34 @@ struct UsedFile {
 // Safe against a concurrent reader: an unlink under an open descriptor keeps the inode.
 std::vector<UsedFile> reap_oldest_used(std::vector<UsedFile> files, std::uintmax_t cap, std::string_view tag);
 
+// An flock(2) on `path`, held for the object's life: the one lock file mechanism (the plan store's gc.lock and
+// build lock, the card locks). flock belongs to the open description, so two threads of one process exclude
+// each other as two processes do, and the kernel drops it when its holder dies however it dies (no stale pid
+// file). The file is opened read-only (flock needs no write access) and created only when absent, O_EXCL:
+// under fs.protected_regular an O_CREAT open of another user's file in a sticky directory (/dev/shm) is
+// refused, so a lock file a root process made stays usable to every user. O_CLOEXEC: a child exec'd keeps no
+// copy (a lock survives execve). `operation`: LOCK_SH or LOCK_EX, with LOCK_NB not to wait.
+class FileLock {
+public:
+    FileLock(const std::filesystem::path& path, int operation);
+    ~FileLock();
+    FileLock(FileLock&& other) noexcept;
+    FileLock& operator=(FileLock&&) = delete;
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+    bool held() const noexcept { return fd_ >= 0; }
+    int error() const noexcept { return error_; }   // errno of the failed open or flock (EWOULDBLOCK: held)
+    // The pid holding a conflicting lock on this file, from /proc/locks (0 when none is listed): who to name
+    // when an LOCK_NB take fails.
+    int holder() const;
+    // Whether `path` still names the locked file: false once another process removed or replaced it (a lock
+    // on an unlinked inode excludes no one who opens the path afresh). Lock, then verify.
+    bool current() const;
+
+private:
+    std::filesystem::path path_;
+    int fd_ = -1;
+    int error_ = 0;
+};
+
 }  // namespace foxburrow

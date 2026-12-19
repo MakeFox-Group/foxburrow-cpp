@@ -2,6 +2,7 @@
 
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/config.hpp"
 
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream / getDefaultCUDAStream
 #include <c10/cuda/CUDAFunctions.h>
@@ -1742,6 +1743,16 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
         oc.device = dev;
         if (dev < 0 || dev >= kMaxDevices) {
             oc.detail = "device index out of range";
+            out.push_back(oc);
+            continue;
+        }
+        // One process per card (hold_card): a tool that carves takes the card here, before its first context
+        // on it; the daemon took it at startup.
+        try {
+            foxburrow::hold_card(dev);
+        } catch (const std::exception& e) {
+            oc.detail = e.what();
+            spdlog::error("[fb-carve] dev={} {}", dev, oc.detail);
             out.push_back(oc);
             continue;
         }

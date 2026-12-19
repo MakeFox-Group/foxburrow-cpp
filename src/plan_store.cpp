@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <bit>
 #include <condition_variable>
+#include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -177,7 +178,7 @@ constexpr std::string_view kTag = "plan-store";
 std::mutex& mu = *new std::mutex;
 std::filesystem::path& directory = *new std::filesystem::path;   // empty: memory only
 std::uintmax_t budget_bytes = 0;                                 // 0: no limit (under mu)
-int lock_fd = -1;
+std::optional<FileLock>& build_lock = *new std::optional<FileLock>;   // this build's directory, shared, for the process's life
 
 std::string sha256(std::string_view bytes) {
     ContentDigest d;
@@ -196,26 +197,10 @@ std::filesystem::path body_path(const std::filesystem::path& dir, const std::str
     return dir / "v" / (digest + ".var");
 }
 
-// gc.lock, held for the object's life: shared by a writer around a body-and-key pair and by a load, exclusive
-// by a sweep, so a sweep sees every body either named by a published key file or orphaned, and no load
-// reads a key whose bodies are being removed. (flock is per open description: two threads of one process
-// exclude each other as two processes do.)
-class GcLock {
-public:
-    GcLock(const std::filesystem::path& dir, int operation) {
-        fd_ = ::open((dir / "gc.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (fd_ >= 0 && ::flock(fd_, operation) != 0) {
-            ::close(fd_);
-            fd_ = -1;
-        }
-    }
-    ~GcLock() { if (fd_ >= 0) ::close(fd_); }
-    GcLock(const GcLock&) = delete;
-    GcLock& operator=(const GcLock&) = delete;
-    bool held() const noexcept { return fd_ >= 0; }
-private:
-    int fd_ = -1;
-};
+// gc.lock (a FileLock), held for the object's life: shared by a writer around a body-and-key pair and by a
+// load, exclusive by a sweep, so a sweep sees every body either named by a published key file or orphaned, and
+// no load reads a key whose bodies are being removed.
+FileLock gc_lock(const std::filesystem::path& dir, int operation) { return FileLock(dir / "gc.lock", operation); }
 
 std::string read_whole(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
@@ -540,7 +525,7 @@ void tally_store() {
 // exclusive; `wait`: whether to wait for it (the boot sweep does not: another process using the directory
 // leaves the sweep to whoever next passes the cap).
 void sweep(const std::filesystem::path& dir, std::uintmax_t cap, bool wait) {
-    const GcLock lock(dir, wait ? LOCK_EX : LOCK_EX | LOCK_NB);
+    const auto lock = gc_lock(dir, wait ? LOCK_EX : LOCK_EX | LOCK_NB);
     if (!lock.held()) {
         if (wait) spdlog::warn("[plan-store] cannot lock {} for a sweep: nothing is removed", (dir / "gc.lock").string());
         store_bytes = list_store(dir).bytes;
@@ -610,7 +595,7 @@ void write_now(const std::string& key, const StoredKey& state) {
     if (dir.empty()) return;
     const auto target = key_path(dir, key);
     try {
-        const GcLock lock(dir, LOCK_SH);
+        const auto lock = gc_lock(dir, LOCK_SH);
         if (!lock.held()) throw std::runtime_error("cannot lock " + (dir / "gc.lock").string());
         KeyRecord record;
         record.key = key;
@@ -1049,28 +1034,33 @@ void configure(const std::filesystem::path& cache_directory, int budget_gib) {
         spdlog::warn("[plan-store] DISABLED ({}): templates are kept in memory only and traced again after a restart", why);
     };
     std::error_code ec;
-    std::filesystem::create_directories(dir / "k", ec);
-    if (!ec) std::filesystem::create_directories(dir / "v", ec);
-    if (ec) return off("cannot create " + dir.string() + ": " + ec.message());
     std::lock_guard lock(mu);
-    lock_fd = ::open((dir / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (lock_fd < 0 || ::flock(lock_fd, LOCK_SH) != 0) {
-        if (lock_fd >= 0) ::close(lock_fd);
-        lock_fd = -1;
-        return off("cannot lock " + dir.string());
+    // Lock, then verify: another build's process removes this directory under its lock exclusive, so a lock
+    // taken on a file it then removed guards nothing (FileLock::current); the directory is made again and
+    // locked again. A lock still current is never removed under us (the remover needs it exclusive).
+    for (int attempt = 0;; ++attempt) {
+        std::filesystem::create_directories(dir / "k", ec);
+        if (!ec) std::filesystem::create_directories(dir / "v", ec);
+        if (ec) return off("cannot create " + dir.string() + ": " + ec.message());
+        build_lock.emplace(dir / "lock", LOCK_SH);
+        if (build_lock->held() && build_lock->current()) break;
+        const int err = build_lock->held() ? ESTALE : build_lock->error();
+        build_lock.reset();
+        if (attempt == 7 || (err != ENOENT && err != ESTALE))
+            return off("cannot lock " + (dir / "lock").string() + ": " + std::strerror(err));
     }
     // Every other build's directory whose lock can be taken (no process holds it) is removed.
     for (const auto& other : std::filesystem::directory_iterator(root, ec)) {
         std::error_code type;
         if (!other.is_directory(type) || other.path() == dir) continue;
-        const int fd = ::open((other.path() / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (fd < 0) continue;
-        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        // (held across the removal: a process of that build starting now waits for it, then finds its lock
+        // file gone and makes the directory again)
+        const FileLock other_lock(other.path() / "lock", LOCK_EX | LOCK_NB);
+        if (other_lock.held()) {
             std::error_code rm;
             std::filesystem::remove_all(other.path(), rm);
             spdlog::info("[plan-store] removed the templates of another build: {}", other.path().string());
         }
-        ::close(fd);
     }
     // Writes a crash cut short (publish_file's temps), unless their writer lives.
     remove_stale_temps(dir / "k", "", kTag);
@@ -1098,7 +1088,7 @@ std::optional<StoredKey> load(const std::string& key) {
         // and some removals, far shorter than the trace a miss would cost. Not held, where the lock cannot
         // be taken at all: the read goes on, and a file a sweep removes under it reads as missing or fails
         // its checksum)
-        const GcLock lock(dir, LOCK_SH);
+        const auto lock = gc_lock(dir, LOCK_SH);
         std::error_code missing;
         if (!std::filesystem::exists(path, missing)) return std::nullopt;   // (an error here reads as no file, as the open did)
         KeyRecord record;

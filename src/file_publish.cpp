@@ -4,16 +4,22 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 
 namespace foxburrow {
 
@@ -98,6 +104,61 @@ std::vector<UsedFile> reap_oldest_used(std::vector<UsedFile> files, std::uintmax
         spdlog::info("[{}] cache {} MiB after reaping {} entr{} (cap {} MiB)", tag, (total - freed) >> 20, reaped.size(),
                      reaped.size() == 1 ? "y" : "ies", cap >> 20);
     return reaped;
+}
+
+FileLock::FileLock(const std::filesystem::path& path, int operation) : path_(path) {
+    // Open without O_CREAT first (fs.protected_regular, above); create only when absent, and when another
+    // process creates it between the two, open what it made.
+    for (int attempt = 0; attempt < 8 && fd_ < 0; ++attempt) {
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd_ >= 0 || errno != ENOENT) break;
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+        if (fd_ < 0 && errno != EEXIST) break;
+    }
+    if (fd_ < 0) {
+        error_ = errno;
+        return;
+    }
+    if (::flock(fd_, operation) != 0) {
+        error_ = errno;
+        ::close(fd_);
+        fd_ = -1;
+    }
+}
+
+FileLock::~FileLock() {
+    if (fd_ >= 0) ::close(fd_);
+}
+
+FileLock::FileLock(FileLock&& other) noexcept
+    : path_(std::move(other.path_)), fd_(std::exchange(other.fd_, -1)), error_(other.error_) {}
+
+bool FileLock::current() const {
+    struct stat held{}, named{};
+    return fd_ >= 0 && ::fstat(fd_, &held) == 0 && ::stat(path_.c_str(), &named) == 0 && held.st_dev == named.st_dev &&
+           held.st_ino == named.st_ino;
+}
+
+int FileLock::holder() const {
+    struct stat st{};
+    if (::stat(path_.c_str(), &st) != 0) return 0;
+    // "1: FLOCK  ADVISORY  WRITE 4242 00:1a:9876 0 EOF" (proc(5)); a waiter's line carries "->" after the
+    // ordinal and is skipped: it holds nothing.
+    std::ifstream locks("/proc/locks");
+    std::string line;
+    while (std::getline(locks, line)) {
+        std::istringstream fields(line);
+        std::string ordinal, kind, mode, access, id;
+        int pid = 0;
+        if (!(fields >> ordinal >> kind) || kind == "->") continue;
+        if (!(fields >> mode >> access >> pid >> id)) continue;
+        unsigned major = 0, minor = 0;
+        unsigned long long inode = 0;
+        if (std::sscanf(id.c_str(), "%x:%x:%llu", &major, &minor, &inode) != 3) continue;
+        if (inode == st.st_ino && major == ::major(st.st_dev) && minor == ::minor(st.st_dev) && pid != ::getpid())
+            return pid;
+    }
+    return 0;
 }
 
 }  // namespace foxburrow

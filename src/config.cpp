@@ -10,9 +10,13 @@
 #include <cmath>
 #include <limits>
 #include <fstream>
+#include <exception>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace foxburrow {
 
@@ -564,9 +568,42 @@ double parse_double(const std::string& key, const std::string& value) {
     return number;
 }
 
+// A section's keys, recording each one the loader looks up (find, count, or iterating the section), so a key
+// nothing reads (misspelt, removed, put in the wrong section or before the first one) is said, not dropped.
+class Values {
+public:
+    using Map = std::unordered_map<std::string, std::string>;
+    Map::const_iterator find(const std::string& key) const { read_.insert(key); return map_.find(key); }
+    std::size_t count(const std::string& key) const { read_.insert(key); return map_.count(key); }
+    Map::const_iterator begin() const {
+        for (const auto& entry : map_) read_.insert(entry.first);
+        return map_.begin();
+    }
+    Map::const_iterator end() const { return map_.end(); }
+    bool empty() const { return map_.empty(); }
+    void set(const std::string& key, std::string value, int line) {
+        map_[key] = std::move(value);
+        lines_[key] = line;
+    }
+    void clear() { map_.clear(); lines_.clear(); read_.clear(); }
+    // The keys never looked up, each with the line it was set on (the last, when set twice), in line order.
+    std::vector<std::pair<int, std::string>> unread() const {
+        std::vector<std::pair<int, std::string>> out;
+        for (const auto& [key, line] : lines_)
+            if (!read_.contains(key)) out.emplace_back(line, key);
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+private:
+    Map map_;
+    std::unordered_map<std::string, int> lines_;
+    mutable std::set<std::string> read_;
+};
+
 struct Section {
     std::string name;
-    std::unordered_map<std::string, std::string> values;
+    Values values;
 
     std::string qualified_key(const std::string& key) const {
         return "[" + name + "] " + key;
@@ -623,7 +660,7 @@ Ini parse_ini(const std::filesystem::path& path) {
                 }
             }
         }
-        current.values[k] = v;
+        current.values.set(k, v, lineno);
     }
     flush_section();
     return ini;
@@ -801,9 +838,26 @@ ServerConfig load_log_config(const std::filesystem::path& path) {
     return server;
 }
 
+// Every key the load never looked up, said by file and line: a setting that does nothing must not pass for one
+// that does. Said, not refused: a burrow whose INI still carries a removed key keeps starting.
+void say_unread_keys(const Ini& ini, const std::filesystem::path& path) {
+    for (const auto& [name, section] : ini)
+        for (const auto& [line, key] : section.values.unread())
+            spdlog::warn("[config] {}:{}: {}{} is never read: no setting of that name is used here (misspelt, "
+                         "removed, in the wrong section, or one its section does not use as configured); ignored",
+                         path.string(), line, name.empty() ? std::string("(before any [section]) ") : "[" + name + "] ",
+                         key);
+}
+
 Config load_config_from_ini(const std::filesystem::path& path) {
     auto ini = parse_ini(path);
     Config c;
+    // (on the way out, however the load returns; a load that throws has said why already)
+    struct SayUnread {
+        const Ini& ini;
+        const std::filesystem::path& path;
+        ~SayUnread() { if (std::uncaught_exceptions() == 0) say_unread_keys(ini, path); }
+    } say_unread{ini, path};
 
     if (auto* s = find_section(ini, "server")) {
         c.server.address        = get_or<std::string>(*s, "address",        c.server.address);

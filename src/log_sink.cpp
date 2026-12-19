@@ -26,6 +26,7 @@
 
 #include <fcntl.h>
 #include <stdio.h>   // renameat2, RENAME_NOREPLACE
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -498,6 +499,22 @@ void open(const std::filesystem::path& config_path) {
     if (ec) throw std::runtime_error("cannot resolve log directory " + settings.log_dir + ": " + ec.message());
     const int dirfd = ::open(dir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC);
     if (dirfd < 0) throw std::runtime_error("cannot open log directory " + dir.string() + ": " + std::strerror(errno));
+
+    // One process per log directory, before anything in it is touched: a second foxburrowd here would point
+    // foxburrowd.log at its own segment and reap the first one's history by its own settings. Held for the
+    // process's life (the kernel drops it however the process ends).
+    static auto& dir_lock = *new std::optional<FileLock>;
+    dir_lock.emplace(dir / "foxburrowd.lock", LOCK_EX | LOCK_NB);
+    if (!dir_lock->held()) {
+        const int err = dir_lock->error(), pid = dir_lock->holder();
+        dir_lock.reset();
+        ::close(dirfd);
+        throw std::runtime_error(err == EWOULDBLOCK
+            ? "the log directory " + dir.string() + " is in use by " +
+                  (pid > 0 ? "pid " + std::to_string(pid) : std::string("another process")) +
+                  ": another foxburrowd runs here"
+            : "cannot lock " + (dir / "foxburrowd.lock").string() + ": " + std::strerror(err));
+    }
 
     // A plain foxburrowd.log (an older engine's single file, appended by its unit) is set aside under a name outside
     // the segment pattern: never read as a segment, never removed. Renamed, never deleted, never written beside.

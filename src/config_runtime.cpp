@@ -1,4 +1,5 @@
 #include "foxburrow/config.hpp"
+#include "foxburrow/file_publish.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/gpu_class.hpp"
 #include "foxburrow/gpus.hpp"
@@ -8,7 +9,13 @@
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
+#include <sys/file.h>
+
 #include <cctype>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 
@@ -222,5 +229,29 @@ std::string cuda_device_uuid(int device_index) {
     return os.str();
 }
 
+void hold_card(int device_index) {
+    static std::mutex mu;
+    static auto& held = *new std::map<int, FileLock>;   // (never destroyed: held until the process ends)
+    std::lock_guard lock(mu);
+    if (held.contains(device_index)) return;
+    const auto uuid = cuda_device_uuid(device_index);   // (no context: cudaGetDeviceProperties)
+    const std::filesystem::path path = "/dev/shm/foxburrow-card-" + uuid + ".lock";
+    FileLock card(path, LOCK_EX | LOCK_NB);
+    if (!card.held()) {
+        if (card.error() != EWOULDBLOCK)
+            throw std::runtime_error("cuda:" + std::to_string(device_index) + " (" + uuid + "): cannot lock " +
+                                     path.string() + ": " + std::strerror(card.error()));
+        std::string who = "another process";
+        if (const int pid = card.holder(); pid > 0) {
+            std::string cmd;
+            std::ifstream cmdline("/proc/" + std::to_string(pid) + "/cmdline");
+            std::getline(cmdline, cmd, '\0');
+            who = "pid " + std::to_string(pid) + (cmd.empty() ? "" : " (" + cmd + ")");
+        }
+        throw std::runtime_error("cuda:" + std::to_string(device_index) + " (" + uuid + ") is held by " + who +
+                                 ": one process per card, so no context and no carve here (" + path.string() + ")");
+    }
+    held.emplace(device_index, std::move(card));
+}
 
 }  // namespace foxburrow

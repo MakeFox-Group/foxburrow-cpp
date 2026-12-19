@@ -24,8 +24,8 @@ void check(bool ok, const char* message) {
     if (!ok) { ++failures; std::cerr << "FAIL: " << message << '\n'; }
 }
 
-// CPU tensors isolate publication and ownership from driver allocation.
-// The actual native card identity still exercises per-card/per-lane indexing.
+// CPU tensors keep the copies off the card's memory (the loader still syncs and fences on the card's device);
+// the actual native card identity still exercises per-card/per-lane indexing.
 // A model through the one loader (Model<> is final: its recipe is the seam): a cold load that makes a CPU
 // Linear, measured as 80 bytes; `separate` asks for one copy per lane.
 std::shared_ptr<foxburrow::Model<torch::nn::Linear>> test_model(bool separate = false) {
@@ -42,6 +42,9 @@ std::shared_ptr<foxburrow::Model<torch::nn::Linear>> test_model(bool separate = 
 }
 
 void ownership(foxburrow::Gpu& card) {
+    // Before any carve (main runs this first): with no arena the loader registers no residency row, so
+    // drop_copy, which forgets no row, leaks none and no copy reads as stale on the next copy_on.
+    check(!card.has_residency(), "ownership runs before the card is carved");
     const auto owned = test_model();
     auto& model = *owned;
     auto copy = model.copy_on(card);

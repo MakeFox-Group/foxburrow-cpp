@@ -319,6 +319,15 @@ Classification classify_safetensors_header_text(std::string_view header_json, st
 Classification classify_safetensors_file(const std::filesystem::path& path, std::string& unknown_reason);
 
 
+// The family a LoRA must be for to go on a job of `job_family`: the job's own, and SDXL's for a family that
+// has no LoRAs of its own.
+ModelFamily lora_family_for(ModelFamily job_family);
+// Why `lora` (asked for as `asked`) cannot go on a job of `job_family`, or nullopt when it can. ONE test for
+// intake, which refuses the job with it, and for the resolvers, which meet it only when the file under the
+// name was replaced after intake.
+std::optional<std::string> lora_family_refusal(const ModelEntry& lora, std::string_view asked,
+                                               ModelFamily job_family);
+
 class ModelRegistry {
 public:
     struct Config {
@@ -364,8 +373,9 @@ public:
     void start();
 
     // Name lookups are case-insensitive on the stored basename. Returns a copy
-    // of the entry; if the entry is still hashing, the returned status reflects
-    // that, and the caller can choose to await_ready().
+    // of the entry, which is READY: a file not hashed and read by this
+    // classifier owns no name, so a hit needs no status test and a miss is
+    // "unknown" whether the file is absent or only not ready yet.
     std::optional<ModelEntry> find_checkpoint(std::string_view name) const;
     std::optional<ModelEntry> find_lora(std::string_view name) const;
     // A LoRA by its full-file sha256 (64 hex, any case), whatever its file is
@@ -475,11 +485,11 @@ public:
     void set_file_extra(const std::filesystem::path& file,
                         const std::string& key, const std::string& value);
 
-    // The file a name (a checkpoint's or LoRA's, any case) or a full sha256 means, WHATEVER its state: the
-    // only door to an entry that is not Ready. For the two callers that must see one: intake, which moves
-    // a file a job named to the front of the queue (prioritize) while it refuses the job as unknown, and
-    // the "on disk, not hashed" answer. Nothing that decides whether a file can be USED may call it.
-    std::optional<ModelEntry> find_known(std::string_view name_or_sha256) const;
+    // Every file of this name (a checkpoint's or LoRA's, any case) or full sha256 that is on disk and NOT yet
+    // ready goes to the front of the hash queue. Intake calls it, silently, while it refuses a job that
+    // named the file exactly as it refuses a name never seen: the only use made of an entry that is not
+    // Ready, and it decides nothing.
+    void prioritize_known(std::string_view name_or_sha256);
 
     // Move a queued entry to the FRONT of the hash queue. Used by intake
     // to bump a file a refused request named past

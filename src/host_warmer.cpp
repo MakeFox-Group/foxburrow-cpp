@@ -164,12 +164,10 @@ HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
     // participates in, and the registry is taken under neither).
     for (const auto& e : ranked) {
         auto entry = disp_.registry().find_checkpoint(e.stem);
-        if (!entry || entry->status != HashStatus::Ready) {
-            // Not hashed yet is not "ignored forever": ask the hasher to get
-            // to it, and the bot's next map (lease/3 later) finds it Ready.
-            if (entry && (entry->status == HashStatus::Pending
-                          || entry->status == HashStatus::Hashing))
-                disp_.registry().prioritize(entry->path);
+        if (!entry) {
+            // Unknown, or on disk and not ready, which is the same answer: the
+            // hasher is asked to get to it, and the bot's next map finds it.
+            disp_.registry().prioritize_known(e.stem);
             ++ack.ignored;
             continue;
         }
@@ -263,13 +261,8 @@ HostWarmer::HintAck HostWarmer::set_hint(const std::string& hint_id, const std::
                                         int ttl_ms) {
     HintAck ack;
     auto entry = disp_.registry().find_checkpoint(stem);
-    if (!entry) { ack.state = "unknown_model"; return ack; }
-    if (entry->status == HashStatus::Pending || entry->status == HashStatus::Hashing) {
-        disp_.registry().prioritize(entry->path);
-        ack.state = "not_ready";
-        return ack;
-    }
-    if (entry->status != HashStatus::Ready) { ack.state = "failed"; return ack; }
+    // (a file on disk and not ready is unknown, and is moved to the front of the hash queue)
+    if (!entry) { disp_.registry().prioritize_known(stem); ack.state = "unknown_model"; return ack; }
     if (family_of(entry->kind) != ModelFamily::SDXL) {
         // Non-SDXL families have no host-only load path today (their masters
         // are built in-lane), so there is nothing here to get ready — and an
@@ -358,7 +351,7 @@ bool HostWarmer::hinted(std::string_view stem) const {
 HostWarmer::Probe HostWarmer::probe_sdxl(const ModelEntry& entry, bool kick,
                                          std::string_view reason) {
     Probe pr;
-    if (entry.status != HashStatus::Ready || family_of(entry.kind) != ModelFamily::SDXL) {
+    if (family_of(entry.kind) != ModelFamily::SDXL) {
         pr.kind = ProbeKind::Unsupported;
         return pr;
     }
@@ -545,11 +538,7 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
                 drop_pending();
                 continue;
             }
-            if (entry->status == HashStatus::Pending || entry->status == HashStatus::Hashing) {
-                disp_.registry().prioritize(entry->path);
-                continue;   // stays queued; the hasher will get to it
-            }
-            if (entry->status != HashStatus::Ready || family_of(entry->kind) != ModelFamily::SDXL) {
+            if (family_of(entry->kind) != ModelFamily::SDXL) {
                 { std::lock_guard lk(mu_); failed_[entry->name] = std::chrono::steady_clock::now(); }
                 drop_pending();
                 continue;

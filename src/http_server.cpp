@@ -1302,7 +1302,9 @@ nlohmann::json entry_to_slim_json(const ModelEntry& e);
 nlohmann::json entry_to_slim_json(const ModelIdentity& e);
 // Prefix of a content-addressed LoRA reference: <lora:sha256=HEX:w>.
 inline constexpr std::string_view kLoraShaPrefix = "sha256=";
-std::optional<std::string> validate_models_ready(
+// Why intake refuses a job: the wire code and the text sent with it.
+struct IntakeRefusal { std::string code; std::string text; };
+std::optional<IntakeRefusal> validate_models_ready(
     ModelRegistry& reg, GenerateParams& p);
 std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, GenerateParams& p);
 // A request's parameters, key -> value as text: a claim's or submit's `params`
@@ -1776,7 +1778,7 @@ private:
                 // of anything a bot knows by name.
                 if (private_keys.count(new_name) || private_names_.count(info.first)) continue;
                 if (old_owner.checkpoint || old_owner.lora
-                    || !new_owner || new_owner->status != HashStatus::Ready || info.second.empty()
+                    || !new_owner || info.second.empty()
                     || new_owner->sha256 != info.second)
                     continue;
                 nlohmann::json r;
@@ -1793,7 +1795,7 @@ private:
             nlohmann::json rm_arr = nlohmann::json::array();
             for (const auto& [name, owners] : current) {
                 auto checkpoint = owners.checkpoint;
-                bool checkpoint_ready = checkpoint && checkpoint->status == HashStatus::Ready;
+                bool checkpoint_ready = checkpoint.has_value();   // (a name is a Ready entry's)
                 // A MOSS DiT is offered as the full inventory offers it
                 // (moss_offered_checkpoints): with its baked step count, its
                 // run-time variant beside a plain file, and not at all when its
@@ -1813,8 +1815,7 @@ private:
                 }
                 if (private_only(name) && !checkpoint_ready) continue;
                 // A private LoRA is never an addition by name.
-                const bool lora_ready = owners.lora && owners.lora->status == HashStatus::Ready
-                    && !reg.is_private_lora(owners.lora->path);
+                const bool lora_ready = owners.lora && !reg.is_private_lora(owners.lora->path);
                 if (checkpoint_ready) add_arr.push_back(entry_to_slim_json(*checkpoint));
                 if (moss_variant) add_arr.push_back(entry_to_slim_json(*moss_variant));
                 // A name that changed without a run-time variant offered now (a
@@ -2420,7 +2421,7 @@ void ws_handle_submit(WSSession& session,
             validate_enhance_upscaler(p, fam_for_validate);
             // Reject work for unhashed/unknown models before queuing.
             if (auto why = validate_models_ready(dispatcher.registry(), p)) {
-                return err("model_not_ready", *why);
+                return err(why->code, why->text);
             }
             foxburrow::ModelFamily family =
                 foxburrow::ModelFamily::SDXL;
@@ -2853,7 +2854,7 @@ void ws_handle_claim(WSSession& session,
             validate_init_image_support(p, family);
             validate_enhance_upscaler(p, family);
             if (auto why = validate_models_ready(dispatcher.registry(), p))
-                return err("model_not_ready", *why);
+                return err(why->code, why->text);
             // CLAIM-TIME HOST-CACHE GATE (owner directive 3: a job must NEVER
             // occupy a GPU — or a slot, an accept pin, a fence — waiting on a
             // checkpoint disk read). SDXL only: it is the one family whose bag
@@ -2887,8 +2888,7 @@ void ws_handle_claim(WSSession& session,
             // construction, so nothing is poisoned and nothing is held.
             std::shared_ptr<foxburrow::ModelBase> held_master;
             if (family == foxburrow::ModelFamily::SDXL) {
-                if (auto entry = dispatcher.registry().find_checkpoint(p.model);
-                    entry && entry->status == foxburrow::HashStatus::Ready) {
+                if (auto entry = dispatcher.registry().find_checkpoint(p.model)) {
                     const bool cold_ok = get_or<bool>(q, "cold_ok", true);
                     // A single-permit loader gate runs no hint reads at all
                     // (SchedulerDriver::try_begin_warm: never the gate's last
@@ -3020,9 +3020,11 @@ void ws_handle_claim(WSSession& session,
                 if (swept) spdlog::info("[train] retention sweep removed {} file(s)", swept);
             }
             auto entry = dispatcher.registry().find_checkpoint(train.model);
-            if (!entry || entry->status != foxburrow::HashStatus::Ready)
+            if (!entry) {
+                dispatcher.registry().prioritize_known(train.model);
                 return err("model_not_ready", "checkpoint '" + train.model
                     + "' is not available (unknown or not finished hashing)");
+            }
             if (!foxburrow::sha256_is_requested(train.model_sha256, entry->sha256))
                 return err("model_not_ready", "checkpoint '" + train.model + "' on this burrow is file "
                     + entry->sha256 + ", not the requested " + train.model_sha256);
@@ -4260,12 +4262,12 @@ void entry_fill_identity(nlohmann::json& j, const E& e) {
         if (e.sdxl_ztsnr)  j["ztsnr"]  = true;
     }
     // A LoRA's architecture: the one a test of the current classifier found in
-    // the file. Left out when no test knows the file (there is no default) and
-    // while an older classifier's answer still waits to be replaced
-    // (wire_lora_arch): to a client, present means found.
+    // the file. Left out when no test knows the file (there is no default):
+    // to a client, present means found. (A file an older classifier read is
+    // Rereading and is sent to no client until this one has read it.)
     if (e.kind == ModelKind::LoRA) {
-        if (const auto arch = e.wire_lora_arch())
-            j["arch"] = std::string(foxburrow::family_to_string(*arch));
+        if (e.lora_arch)
+            j["arch"] = std::string(foxburrow::family_to_string(*e.lora_arch));
     }
     // A distilled MOSS DiT (a baked file, or the virtual variant) runs its own
     // step count, CFG 1 and Euler whatever is asked: the bot records those on
@@ -4302,7 +4304,8 @@ nlohmann::json entry_to_json(const ModelEntry& e) {
         j["sha256_data"] = e.sha256_data;   // kohya/AddNet/civitai AutoV2
     }
     j["status"] =
-        e.status == HashStatus::Pending ? "pending" :
+        // (Rereading is "pending" to a client that asked for unhashed files: no new word)
+        e.status == HashStatus::Pending || e.status == HashStatus::Rereading ? "pending" :
         e.status == HashStatus::Hashing ? "hashing" :
         e.status == HashStatus::Ready   ? "ready" :
         e.status == HashStatus::Failed  ? "failed" : "unknown";
@@ -4887,35 +4890,45 @@ GenerateParams parse_generate_query(
     return g;
 }
 
-// Acceptance-time gate: the burrow must not accept work for an unhashed (or
-// unknown) model of any kind. Returns an error string to reject the job, or
-// nullopt if every referenced model is hashed (Ready) and resolvable.
+// Acceptance-time gate (plan Tier 3, E6): the burrow accepts no work for a model, LoRA or embedding that is
+// not hashed and ready, and refuses it AT ONCE; nothing waits for a file after acceptance. Returns the
+// refusal, or nullopt when every referenced file is Ready and of the job's family.
 //
-// find_checkpoint/find_lora only resolve entries that have reached Ready (the
-// name maps are populated at hash completion), so a Pending/Hashing/unknown
-// reference simply misses — exactly what we want to reject here. An empty model
-// is allowed: the dispatcher resolves it to the first Ready checkpoint.
+// find_checkpoint/find_lora resolve Ready entries only, so a file on disk that is still to be hashed (or
+// read again by this classifier) misses exactly as a name never seen does, and is refused with the same
+// code and text. The one difference is silent: such a file is moved to the front of the hash queue
+// (prioritize_known), so the next ask finds it. An empty model is allowed: the dispatcher resolves it to
+// the first Ready checkpoint.
 //
 // Also rewrites each <lora:sha256=HEX> reference to that file's current name,
 // which is why `p` is not const: every submit path calls this before queuing.
-std::optional<std::string> validate_models_ready(
+std::optional<IntakeRefusal> validate_models_ready(
     ModelRegistry& reg, GenerateParams& p)
 {
+    const auto unknown = [&](const std::string& key, std::string text) {
+        reg.prioritize_known(key);
+        return IntakeRefusal{"model_not_ready", std::move(text)};
+    };
+    // (the job's family, for its LoRAs: the named checkpoint's, else the default one's)
+    std::optional<foxburrow::ModelFamily> family;
     if (!p.model.empty()) {
         auto c = reg.find_checkpoint(p.model);
-        if (!c || c->status != HashStatus::Ready) {
-            return "checkpoint '" + p.model +
-                   "' is not available (unknown or not finished hashing)";
-        }
+        if (!c)
+            return unknown(p.model, "checkpoint '" + p.model +
+                                    "' is not available (unknown or not finished hashing)");
         // The file under the name must be the one the client chose: a file
         // replaced on disk before the bot heard of it is another model.
         if (!foxburrow::sha256_is_requested(p.model_sha256, c->sha256)) {
-            return "checkpoint '" + p.model + "' on this burrow is file " + c->sha256 +
-                   ", not the requested " + p.model_sha256;
+            return IntakeRefusal{"model_not_ready", "checkpoint '" + p.model + "' on this burrow is file "
+                                 + c->sha256 + ", not the requested " + p.model_sha256};
         }
+        family = family_of(c->kind);
+    } else if (const auto names = reg.checkpoint_names(); !names.empty()) {
+        if (const auto c = reg.find_checkpoint(names.front())) family = family_of(c->kind);
     }
     for (auto& l : p.loras) {
         if (l.name.empty()) continue;
+        std::optional<ModelEntry> lora;
         // <lora:sha256=HEX:w> addresses the file by content. Swap in the
         // entry's current name here, once, so every later stage (plans, bake
         // keys, labels, logs) sees an ordinary name and a renamed file still
@@ -4923,20 +4936,24 @@ std::optional<std::string> validate_models_ready(
         if (l.name.size() > kLoraShaPrefix.size() &&
             std::equal(kLoraShaPrefix.begin(), kLoraShaPrefix.end(), l.name.begin(),
                        [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); })) {
-            const std::string_view hex = std::string_view(l.name).substr(kLoraShaPrefix.size());
-            auto byhash = reg.find_lora_by_sha256(hex);
-            if (!byhash || byhash->status != HashStatus::Ready)
-                return "lora 'sha256=" + std::string(hex) + "' is not available on this burrow";
-            l.name = byhash->name;
-            continue;
+            const std::string hex(std::string_view(l.name).substr(kLoraShaPrefix.size()));
+            lora = reg.find_lora_by_sha256(hex);
+            if (!lora) return unknown(hex, "lora 'sha256=" + hex + "' is not available on this burrow");
+            l.name = lora->name;
+        } else {
+            lora = reg.find_lora(l.name);
+            if (!lora)
+                return unknown(l.name, "lora '" + l.name +
+                                       "' is not available (unknown or not finished hashing)");
         }
-        auto m = reg.find_lora(l.name);
-        if (!m || m->status != HashStatus::Ready) {
-            return "lora '" + l.name +
-                   "' is not available (unknown or not finished hashing)";
-        }
+        // A LoRA of another family is refused here, at the door, not after acceptance. bad_params: the
+        // code training gives a family mismatch; a hash has one family on every burrow.
+        if (family)
+            if (auto why = foxburrow::lora_family_refusal(*lora, l.name, *family))
+                return IntakeRefusal{"bad_params", std::move(*why)};
     }
-    return resolve_prompt_embeddings(reg, p);
+    if (auto why = resolve_prompt_embeddings(reg, p)) return IntakeRefusal{"model_not_ready", std::move(*why)};
+    return std::nullopt;
 }
 
 // <emb:SHA256> names a standalone textual-inversion embedding by content.
@@ -6521,7 +6538,7 @@ void handle_one_request(
                     std::vector<ModelEntry> out;
                     for (auto& e : reg.list_all())
                         if (e.kind == ModelKind::LoRA
-                            && (!arch || e.wire_lora_arch() == arch))
+                            && (!arch || e.lora_arch == arch))
                             out.push_back(e);
                     return out;
                 };
@@ -7137,8 +7154,8 @@ void handle_one_request(
                                     http::status::bad_request, req.version()};
                                 r.set(http::field::content_type, "application/json");
                                 r.body() = json_dump(nlohmann::json{
-                                    {"error", *why},
-                                    {"code", "model_not_ready"}});   // *why embeds the model/LoRA name
+                                    {"error", why->text},
+                                    {"code", why->code}});   // (the text embeds the model/LoRA name)
                                 r.prepare_payload();
                                 write_http(socket, r, ec);
                                 if (ec || !req.keep_alive()) break;

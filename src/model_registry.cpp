@@ -2018,7 +2018,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 // files the old tests declined): no rule here may leave a LoRA
                 // reported by an answer the current tests did not give. What
                 // stands unread is a file that is no LoRA. A row read again is
-                // NOT taken off the lists meanwhile: see classification_stale.
+                // Rereading: on no list until this classifier has read it.
                 const bool cached_lora = parsed_kind && *parsed_kind == ModelKind::LoRA;
                 const bool untouched_by_13 = cvit != row->extras.end() && !cached_unknown &&
                     !cached_lora && (cvit->second == "11" || untouched_by_11);
@@ -2764,7 +2764,13 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
     spdlog::info("registry: '{}' moved {} -> {} ({})", moved.name,
                  old_full.string(), new_full.string(),
                  moved.status == HashStatus::Ready ? "verified identity retained" : "verification pending");
-    if (old_name != moved.name) {
+    if (old_name == moved.name) {
+        // Other bytes under the same name: the name is nobody's until they are hashed, and the lists
+        // must hear of it (an entry that is not Ready owns no name).
+        if (EventBus* bus = bus_.load(std::memory_order_acquire); bus && owned_old_name
+                && moved.status != HashStatus::Ready)
+            bus->publish(ModelRemoved{std::string{}, std::string{}, old_name});
+    } else {
         if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
             if (owned_old_name && !name_taken)
                 bus->publish(ModelRenamed{old_name, moved.name, moved.sha256,
@@ -2904,17 +2910,45 @@ std::optional<ModelEntry> ModelRegistry::find_by_hash(std::string_view hash) con
     return std::nullopt;
 }
 
-std::optional<ModelEntry> ModelRegistry::find_known(std::string_view name_or_sha256) const {
+void ModelRegistry::prioritize_known(std::string_view name_or_sha256) {
     const auto wanted = to_lower(std::string(name_or_sha256));
-    if (wanted.empty()) return std::nullopt;
-    std::shared_lock lock(mu_);
-    const ModelEntry* failed = nullptr;
-    for (const auto& [path, e] : by_path_) {
-        if (to_lower(e->name) != wanted && (e->sha256.empty() || e->sha256 != wanted)) continue;
-        if (e->status != HashStatus::Failed) return *e;   // (one still to be made ready, before one that failed)
-        failed = e.get();
+    if (wanted.empty()) return;
+    std::vector<std::filesystem::path> waiting;
+    {
+        std::shared_lock lock(mu_);
+        for (const auto& [path, e] : by_path_) {
+            if (e->status == HashStatus::Ready || e->status == HashStatus::Failed) continue;
+            if (to_lower(e->name) == wanted || (!e->sha256.empty() && e->sha256 == wanted))
+                waiting.push_back(e->path);
+        }
     }
-    return failed ? std::optional<ModelEntry>{*failed} : std::nullopt;
+    // (mu_ released: prioritize takes it, then q_mu_)
+    for (const auto& path : waiting) prioritize(path);
+}
+
+ModelFamily lora_family_for(ModelFamily job_family) {
+    switch (job_family) {
+        case ModelFamily::ZImage: case ModelFamily::Flux2: case ModelFamily::Anima: case ModelFamily::LTX:
+        case ModelFamily::MinimaxH3: case ModelFamily::Moss:
+            return job_family;
+        default:
+            return ModelFamily::SDXL;
+    }
+}
+
+std::optional<std::string> lora_family_refusal(const ModelEntry& lora, std::string_view asked,
+                                               ModelFamily job_family) {
+    const ModelFamily want = lora_family_for(job_family);
+    if (lora.lora_arch && *lora.lora_arch != want)
+        return "lora '" + std::string(asked) + "' arch=" + std::string(family_to_string(*lora.lora_arch))
+            + " doesn't match " + std::string(family_to_string(want));
+    // A LoRA no test of the classifier knows has no architecture. It goes where the classifier's old
+    // default ("sdxl") let it go, an SD UNet job, and nowhere else: every family with a transformer has a
+    // test that knows every spelling its loader reads.
+    if (!lora.lora_arch && want != ModelFamily::SDXL && want != ModelFamily::SD15)
+        return "lora '" + std::string(asked) + "' is of no architecture this burrow recognises; it cannot be used on "
+            + std::string(family_to_string(want));
+    return std::nullopt;
 }
 
 void ModelRegistry::prioritize(const std::filesystem::path& path) {
@@ -2933,7 +2967,7 @@ void ModelRegistry::prioritize(const std::filesystem::path& path) {
                            [&](const Queued& queued) { return queued.entry == target; });
     if (it == queue_.end()) return;     // not queued (already hashing or terminal)
     if (it == queue_.begin()) return;   // already at front
-    // (to the very front, ahead of unhashed files too: a job waits on it)
+    // (to the very front, ahead of unhashed files too: a job was refused for it)
     auto queued = std::move(*it);
     queue_.erase(it);
     if (queued.at_tail) { queued.at_tail = false; --stale_tail_; }

@@ -730,19 +730,6 @@ private:
     // maintained: the ledger (residency, tokens, budget, allocator fence) is per
     // CARD, never per lane, because one Gpu IS one physical card.
 
-    // Resolved-checkpoint cache — keeps the generation hot path OFF the
-    // registry lock. Every gen (LoRA or not) otherwise calls
-    // registry_->find_checkpoint(), contending the registry mutex with the
-    // hasher's writes. Cache a copy of each Ready checkpoint ModelEntry keyed
-    // by lowercased name, behind its OWN mutex (never the registry lock).
-    // Validated by a cheap existence check on use; a miss / file-gone entry
-    // re-resolves through the registry once and repopulates. Only Ready
-    // checkpoints are cached, so a hit needs no status re-check and never
-    // touches the registry. (LoRAs are still resolved via the registry, but
-    // only for prompts that actually use them.)
-    mutable std::mutex ckpt_resolve_mu_;
-    std::unordered_map<std::string, ModelEntry> ckpt_resolve_cache_;
-
     // Bot demand hints (wire v2). Guarded; staleness-expired on read.
     mutable std::mutex demand_mu_;
     std::map<ModelFamily, int> demand_depths_;

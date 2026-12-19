@@ -1099,14 +1099,10 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
             throw std::runtime_error("unknown checkpoint: " + name);
         }
-        if (entry->status == HashStatus::Pending || entry->status == HashStatus::Hashing) {
+        // (a hit is Ready: the registry gives a name to no other entry. Nothing waits here.)
+        if (family_of(entry->kind) != ModelFamily::SDXL) {
             if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-            registry_->prioritize(entry->path);
-            entry = registry_->await_ready(entry->path, std::chrono::minutes(5));
-        }
-        if (!entry || entry->status != HashStatus::Ready || family_of(entry->kind) != ModelFamily::SDXL) {
-            if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-            throw std::runtime_error("SDXL checkpoint is not ready: " + name);
+            throw std::runtime_error("checkpoint '" + name + "' is not an SDXL one");
         }
         const auto source = cached_only ? known_file_content_identity(entry->path)
             : std::optional<FileContentIdentity>{file_content_identity(entry->path)};
@@ -1142,20 +1138,10 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                 if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
                 throw std::runtime_error("unknown lora: " + request.name);
             }
-            // (also one whose classification an older classifier made: its
-            // header is read by this one before the job goes by its arch)
-            if (lora->status == HashStatus::Pending || lora->status == HashStatus::Hashing ||
-                lora->classification_stale) {
+            // (intake refused a LoRA of another family; this one's file was replaced since)
+            if (const auto why = lora_family_refusal(*lora, request.name, ModelFamily::SDXL)) {
                 if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-                registry_->prioritize(lora->path);
-                lora = registry_->await_ready(lora->path, std::chrono::minutes(2));
-            }
-            // (a LoRA still waiting to be read by the current classifier when
-            // the wait ran out is not used by its old answer)
-            if (!lora || lora->status != HashStatus::Ready || lora->classification_stale ||
-                (lora->lora_arch && *lora->lora_arch != ModelFamily::SDXL)) {
-                if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
-                throw std::runtime_error("SDXL lora is not ready or compatible: " + request.name);
+                throw std::runtime_error(*why);
             }
             const auto identity = cached_only ? known_file_content_identity(lora->path)
                 : std::optional<FileContentIdentity>{file_content_identity(lora->path)};
@@ -1554,18 +1540,13 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         throw std::logic_error("SDXL request changed after content preparation");
 
     // Prepared SDXL execution uses its frozen source and label. Other callers
-    // consult the resolved-checkpoint cache before entering the registry;
-    // only Ready checkpoints enter that cache.
+    // ask the registry, which knows Ready checkpoints only.
     std::string model_name = prepared ? prepared->label : req.model;
     if (model_name.empty()) {
         auto names = registry_->checkpoint_names();
         if (names.empty()) throw std::runtime_error("no checkpoints in registry");
         model_name = names.front();
     }
-    std::string lname = model_name;
-    std::transform(lname.begin(), lname.end(), lname.begin(),
-                   [](unsigned char c){ return std::tolower(c); });
-
     std::optional<ModelEntry> entry;
     if (prepared) {
         entry.emplace();
@@ -1575,69 +1556,11 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         entry->status = HashStatus::Ready;
     }
     if (!entry) {
-        std::lock_guard<std::mutex> lk(ckpt_resolve_mu_);
-        auto it = ckpt_resolve_cache_.find(lname);
-        if (it != ckpt_resolve_cache_.end()) {
-            // audit: validate size + mtime, not just exists() — an in-place replacement with a
-            // DIFFERENT architecture would otherwise serve the stale ModelEntry.kind and route to the
-            // wrong pipeline family. Stat the file the same way the registry stamps it (file_clock →
-            // system-epoch ns); on any stat error or mismatch, drop the entry and re-resolve below.
-            const ModelEntry& cached = it->second;
-            std::error_code sec, mec;
-            const std::uintmax_t cur_size = std::filesystem::file_size(cached.path, sec);
-            const auto ftime = std::filesystem::last_write_time(cached.path, mec);
-            std::int64_t cur_mtime_ns = 0;
-            if (!mec) {
-                const auto sys = std::chrono::file_clock::to_sys(ftime);
-                cur_mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   sys.time_since_epoch()).count();
-            }
-            if (!sec && !mec &&
-                cur_size == cached.size_bytes && cur_mtime_ns == cached.mtime_ns) {
-                entry = cached;                      // hit — file unchanged
-            } else {
-                ckpt_resolve_cache_.erase(it);       // gone / replaced in place → re-resolve below
-            }
-        }
-    }
-    if (!entry) {
+        // Intake accepted this job with the checkpoint Ready (validate_models_ready), so a miss here is a
+        // file removed or replaced since. Nothing waits and nothing bounces: the job fails as unknown.
         entry = registry_->find_checkpoint(model_name);
-        // A miss while the background walk is still running does NOT mean the
-        // model is absent -- it means its tier has not been reached. Falling
-        // through to "unknown checkpoint" would classify ModelNotFound and
-        // kill a job naming a real model, permanently and indistinguishably
-        // from a typo, for the whole startup window.
-        //
-        // BOUNCE, never wait. This runs on the lane's single serial thread:
-        // blocking it would stall every job queued behind this one, including
-        // jobs whose models are already discovered -- the wait that the
-        // no-draining and never-wait-after-acceptance rules forbid. The
-        // "accept: " prefix classifies Capacity, so the bot re-routes the job
-        // whole to a warm burrow, silently and on the bounded path, and this
-        // burrow picks it up again once the walk lands.
-        if (!entry && !registry_->discovery_complete())
-            throw std::runtime_error("accept: model scan still running, '" +
-                                     model_name + "' not walked yet");
         if (!entry) throw std::runtime_error("unknown checkpoint: " + model_name);
-        if (entry->status == HashStatus::Pending ||
-            entry->status == HashStatus::Hashing) {
-            registry_->prioritize(entry->path);
-            auto e2 = registry_->await_ready(entry->path, std::chrono::minutes(5));
-            if (e2) entry = std::move(e2);
-            if (entry->status == HashStatus::Pending ||
-                entry->status == HashStatus::Hashing) {
-                throw std::runtime_error(
-                    "timed out waiting for checkpoint '" + entry->name + "' (5 min)");
-            }
-        }
-        if (entry->status == HashStatus::Failed) {
-            throw std::runtime_error("checkpoint failed: " + entry->name);
-        }
-        if (entry->status == HashStatus::Ready) {
-            std::lock_guard<std::mutex> lk(ckpt_resolve_mu_);
-            ckpt_resolve_cache_[lname] = *entry;
-        }
-        // Again at the run, not only at the claim (validate_models_ready): a
+        // Again at the run, not only at the claim: a
         // file replaced and rehashed while the job waited is another model.
         // "accept: " classifies Capacity, so the bot sends the job to a burrow
         // that has the file it chose.
@@ -1651,13 +1574,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     // cache key + bake loader can use the resolved files. Sets req.resolved_loras
     // (consumed at-output by the pipeline for the non-baked path + fp8 families;
     // CLEARED below for the SDXL baked path since the deltas are pre-merged).
-    // (the family a LoRA of this job must be for: the job's own, and SDXL's for
-    // any family that has no LoRAs of its own)
-    const ModelFamily want_arch =
-        (family == ModelFamily::ZImage || family == ModelFamily::Flux2
-         || family == ModelFamily::Anima || family == ModelFamily::LTX
-         || family == ModelFamily::MinimaxH3 || family == ModelFamily::Moss)
-            ? family : ModelFamily::SDXL;
+    const ModelFamily want_arch = lora_family_for(family);
     if (prepared) {
         req.resolved_loras = prepared->stack;
     } else {
@@ -1666,42 +1583,9 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         std::vector<std::filesystem::path> lora_paths;
         for (const auto& lreq : req.loras) {
             auto le = registry_->find_lora(lreq.name);
-            // LoRAs are walked LAST and are the bulk of the tree, so this is
-            // the widest version of the same window as the checkpoint lookup
-            // above: minutes on a 35,640-file library. Same bounce, same
-            // reason -- never block the lane thread.
-            if (!le && !registry_->discovery_complete())
-                throw std::runtime_error("accept: model scan still running, lora '" +
-                                         lreq.name + "' not walked yet");
+            // (Ready, or absent: a file removed or replaced since intake accepted the job)
             if (!le) throw std::runtime_error("unknown lora: " + lreq.name);
-            if (le->status == HashStatus::Pending ||
-                le->status == HashStatus::Hashing || le->classification_stale) {
-                registry_->prioritize(le->path);
-                auto le2 = registry_->await_ready(le->path, std::chrono::minutes(2));
-                if (le2) le = std::move(le2);
-                if (le->status == HashStatus::Pending ||
-                    le->status == HashStatus::Hashing || le->classification_stale) {
-                    throw std::runtime_error(
-                        "timed out waiting for lora '" + lreq.name + "' (2 min)");
-                }
-            }
-            if (le->status == HashStatus::Failed) {
-                throw std::runtime_error("lora failed: " + lreq.name);
-            }
-            if (le->lora_arch && *le->lora_arch != want_arch) {
-                throw std::runtime_error("lora '" + lreq.name +
-                    "' arch=" + std::string(family_to_string(*le->lora_arch)) + " doesn't match "
-                    + std::string(family_to_string(want_arch)));
-            }
-            // A LoRA no test of the classifier knows has no architecture. It
-            // goes where the classifier's old default ("sdxl") let it go, an SD
-            // UNet job, and nowhere else: every family with a transformer has a
-            // test that knows every spelling its loader reads.
-            if (!le->lora_arch && want_arch != ModelFamily::SDXL && want_arch != ModelFamily::SD15) {
-                throw std::runtime_error("lora '" + lreq.name +
-                    "' is of no architecture this burrow recognises; it cannot be used on "
-                    + std::string(family_to_string(want_arch)));
-            }
+            if (const auto why = lora_family_refusal(*le, lreq.name, family)) throw std::runtime_error(*why);
             // RAM-RESIDENT LoRA MASTER. lora_master() reads the file ONCE into
             // an owned Weights bag in the family's LoRA pool and returns the
             // shared bag; every later request for the same content is a pool

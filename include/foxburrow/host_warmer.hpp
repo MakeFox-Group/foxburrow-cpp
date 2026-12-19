@@ -92,7 +92,8 @@ public:
     // "Get a GPU ready for <stem>": host-warm it (claim-origin priority) and
     // count it as demand for its family until cancelled or expired.
     // Idempotent: a repeat refreshes the ttl. state: warm | loading | queued |
-    // host_full | not_ready | failed | unknown_model | unsupported.
+    // host_full | failed | unknown_model | unsupported. (A file on disk and not
+    // ready is unknown_model.)
     HintAck set_hint(const std::string& hint_id, const std::string& stem, int ttl_ms);
     bool    cancel_hint(const std::string& hint_id);
     // Live hints naming `stem` (readiness advert: which models the bot is waiting on).

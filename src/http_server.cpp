@@ -5795,6 +5795,12 @@ static void refuse_unknown_kind(WSSession& session, const char* frame_type, cons
         p.expected_bytes = payload_bytes;
         session.set_pending_submit(std::move(p));
     }
+    // (in the log as every refusal is: a client sending a kind this burrow has no word for is a defect of
+    // that client; the first 32, then one in 64)
+    static std::atomic<std::uint64_t> refused{0};
+    if (const auto k = refused.fetch_add(1, std::memory_order_relaxed); k < 32 || (k & 0x3Fu) == 0)
+        spdlog::warn("[{}] REFUSED code={} — {} (occurrence {})", frame_type, to_wire(RefusalCode::UnknownKind),
+                     message, k + 1);
     nlohmann::json e;
     e["type"]    = frame_type;
     e["req_id"]  = req_id;

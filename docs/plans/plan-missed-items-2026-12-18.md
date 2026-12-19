@@ -1223,7 +1223,28 @@ Work is engine-first within a tier so one build and one test round cover as much
   name into the id shape; the REST path id is NOT decoded after all (url_decode is a query decoder: '+'
   became a space and a bad escape a NUL; no id a claim can carry has an escape, so the raw path is right);
   a refused id is not echoed back whole in bad_frame; the cancel's "missing job_id" says what it accepts.
-  Bot steps 8-11 next.
+  Bot steps 8-11 WRITTEN 12-19 (bot 2d000220, audit 64 running). Notes from writing it:
+  - The stall is held by the ledger (FoxBurrowLedger.StallClaims / ClaimsStalled), and
+    BurrowSnapshot.ClaimsStalled reads it LIVE rather than being frozen by PublishLedger: PublishLedger runs
+    on the receive loop only (it reads that thread's fields), while a stall is set by the dispatch loop or the
+    trainer mid-pass; a frozen flag would be stale for the rest of the pass. The filter sits in the one slot
+    gate every candidate-loop claim passes (TryReserveGroup), in the pass's free view (LocalFreeNow /
+    LocalFreeCount), in the held branch, and in the trainer's WorkerOf.
+  - An Unanswered reply is not counted among the offers that reached an answer, so the "all declined" and
+    "all structural" exits are judged on the burrows that did answer.
+  - `expired` maps to Unanswered without a cancel or a stall: the burrow answered, and its answer says
+    nothing was accepted.
+  - R3 adopts a waiting job whatever its last epoch (a waiting job's CurrentAttemptEpoch is the last WON
+    attempt, abandoned by its re-queue); R2 applies only to a job running on some burrow. The design's R2 text
+    ("q is live, E' > E") read literally would cancel the furthest-along copy of a job that is waiting.
+  - R3 and every cancel act once per (job, attempt, session) (_reconcileActed): an adoption whose claim fails
+    leaves the job to ordinary placement, and R2 then cancels the listed copy once the job runs elsewhere.
+  - A job paused for its user, or with no epoch the bot can compare, is R6 (left, warned once).
+  - The id-only orphan loop is ReconcileTracked, shared by both directions (by attempt, or by id from an
+    old burrow).
+  - The welcome runs the session-start cancels and ReconcileAttempts before the burrow is routable.
+  Then: the one build (engine on glucose with d5ea090c..eec05c3d; the test bot in Debug for the T6/T7
+  injections), tests T1-T10.
 - 5.6 NuGet packages updated where safe.
 
 ### Tier 6: smaller fixes (each still a valid finding in today's code)

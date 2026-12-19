@@ -1938,7 +1938,7 @@ int bake_module_inplace(
         // worst failure this codebase has.
         //
         // Every caller today is ordered bake-then-quantise (SDXL's promotion runs after
-        // bake_module_inplace in UnetModel::materialise, Anima skips fp8 entirely for a
+        // bake_module_inplace in the SDXL UNet kind, Anima skips fp8 entirely for a
         // baked DiT), so this throw is unreachable in the current tree. That is exactly
         // why it belongs here: the ordering is a property nothing else enforces, and a
         // future refactor that reorders those two lines would otherwise ship quietly
@@ -1948,7 +1948,7 @@ int bake_module_inplace(
             throw std::runtime_error(
                 "bake_module_inplace: '" + name + "' is already fp8-quantised — its bf16 "
                 "weight has been released, so this merge would be silently dropped. Bake "
-                "BEFORE quantising (see UnetModel::materialise), or dequantise first.");
+                "BEFORE quantising (see the SDXL UNet kind, sdxl_components.cpp), or dequantise first.");
         }
         // (The same for an 8-bit convolution, [sdxl] fp8_conv: its weight is weight_fp8 or
         // weight_int8.)

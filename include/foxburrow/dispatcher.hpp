@@ -141,7 +141,6 @@ public:
         c10::ScalarType inference_dtype = c10::kHalf;
 
         // Baked-LoRA (SDXL) knob — mirrored from CachesConfig.
-        double sdxl_baked_evict_priority = 0.10;  // baked variant evict priority
         std::filesystem::path tokenizer_vocab;
         std::filesystem::path tokenizer_merges;
         // Z-Image (Qwen3) tokenizer file. Optional — only required when

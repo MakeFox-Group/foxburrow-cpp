@@ -634,8 +634,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
                           const ClipBPE* bpe,
                           const Qwen3Tokenizer* qwen_tok,
                           const T5Tokenizer* t5_tok,
-                          std::size_t cudnn_workspace_bytes,
-                          double baked_evict_priority = 1.0)
+                          std::size_t cudnn_workspace_bytes)
 {
     if (family == ModelFamily::SDXL) {
         if (!bpe) throw std::runtime_error("SDXL requested but CLIP BPE not loaded");
@@ -668,7 +667,6 @@ Pipeline* ensure_pipeline(WorkerT* w,
             auto p = std::make_unique<SDXLPipeline>(w->device, dtype, *bpe);
             p->set_cudnn_workspace_bytes(cudnn_workspace_bytes);
             p->set_label(checkpoint_label);
-            p->set_baked_evict_priority(baked_evict_priority);
             spdlog::info("worker[{}] created sdxl pipeline for '{}'",
                          w->index, checkpoint_label);
             sdit = w->sdxl_pipelines.emplace(checkpoint_label, std::move(p)).first;
@@ -1895,7 +1893,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         w->gpu.cudnn_workspace_mib.value_or(config_.defaults.cudnn_workspace_mib)) * 1024ULL * 1024ULL;
     Pipeline* pipe = ensure_pipeline(w, prepared.family, prepared.label,
         config_.inference_dtype, bpe_.get(), qwen_tok_.get(), t5_tok_.get(),
-        cudnn_ws_bytes, config_.sdxl_baked_evict_priority);
+        cudnn_ws_bytes);
     pipe->set_bundle(std::move(prepared.bundle));
 
     // Per-card defaults.

@@ -4,6 +4,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include "foxburrow/residency.hpp"
 #include "foxburrow/sdxl_components.hpp"
+#include "foxburrow/model_loader.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/host_tensor_allocation.hpp"
 #include "foxburrow/host_parallel.hpp"
@@ -12,7 +13,6 @@
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
-#include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
 #include "foxburrow/fp8_native.hpp"      // has_fp8_tensorcores — UNet fp8 promotion
 #include "foxburrow/model_cache.hpp"     // ModelPool / ModelCache
 #include "foxburrow/no_init_layers.hpp"  // nn::LinearImpl::quantize_to_fp8
@@ -20,9 +20,7 @@
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/module_load.hpp"
-#include "foxburrow/pcie_topology.hpp"
 #include "foxburrow/stage_bus.hpp"
-#include "foxburrow/shared_module_guard.hpp"   // publish_writer_fence at the tail of materialise
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -53,172 +51,66 @@ ContentKey sdxl_clip_streamed_key(ContentKey resident) {
     return resident;
 }
 
+// THE SDXL TEXT ENCODER KINDS (plan 9.1): a master per (encoder payload, dtype, form), holding its own slice of
+// the checkpoint's bag (so it charges real RAM and is evicted apart from the UNet beside it); every device copy
+// made by the one loader (model_loader.hpp). A baked checkpoint's encoders carry its baked label, so their row,
+// tenant and eviction weight are the bake's.
 template <class Encoder>
-ClipModel<Encoder>::ClipModel(ContentKey key, std::string label, c10::ScalarType dtype,
-                              double evict_priority,
-                              std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
-                              const char* subkind, bool streamed)
-    : Model<Encoder>(std::move(key)), label_(std::move(label)), dtype_(dtype),
-      evict_priority_(evict_priority), subkind_(subkind), streamed_(streamed)
-{
-    // TAKE OWNERSHIP OF THIS COMPONENT'S SLICE, not a pin on the whole bag.
-    // The bag may now be evicted from the pool independently; this master keeps
-    // exactly the ~235 MiB (CLIP-L) or ~1.3 GiB (CLIP-G) it actually needs to
-    // re-materialise, and charges that rather than nothing.
-    if (ckpt_pin) {
-        this->set_master(std::is_same_v<Encoder, CLIPLEncoder> ? ckpt_pin->clip_l
-                                                               : ckpt_pin->clip_g);
-    }
-}
-
-template <class Encoder>
-DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
-{
-    torch::NoGradGuard no_grad;
-    fb::AllocOwnerScope _own(this->alloc_owner_ref());
+std::shared_ptr<Model<Encoder>> sdxl_clip_model(const ContentKey& key, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
+                                                c10::ScalarType dtype, bool streamed) {
     constexpr bool kIsL = std::is_same_v<Encoder, CLIPLEncoder>;
-    constexpr const char* kName  = kIsL ? "CLIP-L" : "CLIP-G";
-    const StageKind       kStage = kIsL ? StageKind::LOAD_CLIP_L : StageKind::LOAD_CLIP_G;
-
-    const torch::Device dev = g.device();
-    const auto t0 = std::chrono::steady_clock::now();
-    spdlog::info("[{}] loading {} ({})", dev.str(), kName, label_);
-    // label_ directly — a LOAD row names the component itself (see the LOAD_UNET note).
-    ComponentLoadScope load_scope(kStage, label_);
-
-    if (!this->master()) {
-        throw std::runtime_error(std::string("ClipModel::materialise: no host weights bound for ")
-                                 + kName);
-    }
-    const Weights& weights = *this->master();
-
-    std::shared_ptr<Encoder> model;
-    { ShapeModuleConstructionScope shape; model = std::make_shared<Encoder>(); }
-    // A baked checkpoint's CLIP is a VARIANT of the clean master's bytes: fill
-    // under this variant's own tenant (component_tenant(label_, subkind_), the
-    // name the residency row and alloc_owner_name() use), or the slot carries
-    // the clean name while the bytes are baked -- the mismatch UnetModel's
-    // fill_tenant closes.
-    const int copy_lane = this->materialising_copy_lane();
-    const auto tenant = component_tenant(label_, subkind_)
-        + (streamed_ ? ":streamed:" + this->key().hash.digest.hex() : "")
-        + (copy_lane < 0 ? std::string{} : ":lane=" + std::to_string(copy_lane));
-    if (streamed_) {
-        const std::string prefix = kIsL ? "encoder.layers." : "transformer.resblocks.";
-        fb::LifetimeScope lifetime(fb::Lifetime::Weights);
-        fb::WeightTenantScope owner(tenant);
-        const auto bind = [&](auto entries) {
-            for (const auto& entry : entries) {
-                auto target = entry.value();
-                if (!target.defined() || !fb::weight_numel(target)) continue;
-                const auto* source = weights.get(entry.key());
-                if (!source || fb::weight_sizes(*source) != fb::weight_sizes(target) || source->scalar_type() != dtype_)
-                    throw std::logic_error("CLIP prepared streaming tensor differs: " + entry.key());
-                bind_inference_tensor(target, entry.key().starts_with(prefix)
-                    ? at::empty(fb::weight_sizes(*source), source->options().device(at::kMeta))
-                    : transfer_prepared_tensor(*source, dev));
+    if (!ckpt) throw std::logic_error(std::string(kIsL ? "CLIP-L" : "CLIP-G") + " requires its prepared checkpoint");
+    return pooled_model<Encoder>(key, [&] {
+        const auto slice = kIsL ? ckpt->clip_l : ckpt->clip_g;
+        if (!slice) throw std::logic_error(std::string(kIsL ? "CLIP-L" : "CLIP-G") + ": the checkpoint holds no weights for it");
+        LoadRecipe<Encoder> recipe;
+        recipe.build = [](Encoder& encoder, const LoadContext&) {
+            ShapeModuleConstructionScope shape;
+            encoder = Encoder();
+        };
+        recipe.pour = [streamed](Encoder& encoder, const LoadContext& ctx) {
+            if (!streamed) {
+                load_module_from_weights(encoder, *ctx.master, ctx.device, ctx.dtype, kIsL ? "CLIP-L" : "CLIP-G",
+                                         ctx.tenant);
+                return LoadStats{};
             }
+            // STREAMED: the transformer blocks stay meta (each streamed in as the encode reaches it); the rest is
+            // resident.
+            const std::string blocks = kIsL ? "encoder.layers." : "transformer.resblocks.";
+            const auto bind = [&](auto entries) {
+                for (const auto& entry : entries) {
+                    auto target = entry.value();
+                    if (!target.defined() || !fb::weight_numel(target)) continue;
+                    const auto* source = ctx.master->get(entry.key());
+                    if (!source || fb::weight_sizes(*source) != fb::weight_sizes(target) ||
+                        source->scalar_type() != ctx.dtype)
+                        throw std::logic_error("CLIP prepared streaming tensor differs: " + entry.key());
+                    bind_inference_tensor(target, entry.key().starts_with(blocks)
+                        ? at::empty(fb::weight_sizes(*source), source->options().device(at::kMeta))
+                        : transfer_prepared_tensor(*source, ctx.device));
+                }
+            };
+            bind(encoder->named_parameters(true));
+            bind(encoder->named_buffers(true));
+            encoder->stream_host = ctx.master;
+            encoder->stream_tenant = ctx.tenant;
+            return LoadStats{};
         };
-        bind((*model)->named_parameters(true)); bind((*model)->named_buffers(true));
-        (*model)->stream_host = this->master();
-        (*model)->stream_tenant = tenant;
-    } else {
-        load_module_from_weights(*model, weights, dev, dtype_, kName, tenant);
-    }
-    // Residency belongs to this module, not allocations on sibling lanes.
-    const std::size_t measured = resident_module_bytes(**model, dev);
-
-    // 7.6.4 bandwidth-ledger feed -- the text encoders' H2D load is a real
-    // upstream PCIe sample, exactly as it was through ComponentModuleCache.
-    if (dev.is_cuda() && measured > 0) {
-        const double load_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t0).count();
-        if (load_ms > 0.5) {
-            const int sw = PcieTopology::instance().switch_of(dev.index());
-            broker_instance().add_switch_sample(
-                sw, static_cast<double>(measured) / load_ms, /*dirty=*/false);
-        }
-    }
-
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t0).count();
-    spdlog::info("[{}] {} ({}) ready in {} ms ({:.1f} MiB, shared)",
-                 dev.str(), kName, label_, ms, measured / (1024.0 * 1024.0));
-
-    // `measured`, not the bare module footprint — module_bytes.hpp's floor
-    // contract is "callers take max(...) so the registry never under-counts",
-    // which UnetModel and ComponentModel already follow.
-    DeviceCopy copy(model, measured, streamed_ ? DeviceCopy::Form::Streamed : DeviceCopy::Form::Full,
-                    streamed_ ? weights.bytes() : measured);
-    // Writer fence recorded here, BEFORE register_model (round-6 + re-audit):
-    // see the block comment in ComponentModel::materialise. A throw after
-    // registration would strand a live, undroppable residency row.
-    publish_writer_fence(copy.mutation_mu_ptr(), g.device());
-    if (g.has_residency()) {
-        ComponentTenancy re;
-        re.family         = "sdxl";
-        re.copy_lane      = copy_lane;
-        re.subkind        = subkind_;
-        re.tenant         = tenant;
-        re.label          = label_;
-        re.bytes          = measured;   // the floor contract, as above
-        re.payload        = this->key().hash;
-        re.evict_priority = evict_priority_;
-        // DECLINE on the INNER module's refcount, exactly as the
-        // ComponentModuleCache hook did: callers adopt the encoder holder out
-        // of the copy, so the outer shared_ptr stays unique and the generic
-        // wrapper test would free an encoder still in use mid-forward.
-        // weak_from_this(), not `this` — the pool can now reap a master, so a raw
-        // capture would leave this hook calling into freed memory.
-        std::weak_ptr<ModelBase> wself = this->weak_from_this();
-        re.unload = [wself, idx = g.cuda_index(), copy_lane]() -> bool {
-                const auto self = wself.lock();
-                return !self || self->drop_copy_slot_idx(idx, copy_lane);
-        };
-        copy.set_token(g.register_model(std::move(re)));
-    }
-    return copy;
-}
-
-// ONE master store, for SDXL too. These used to be a private `models_` map
-// right here, outside ModelPool -- so the CLIP and UNet masters had no LRU and
-// NOTHING ever erased one, which is what made a bag-eviction sweep necessary in
-// the first place. Now they are ordinary pool entries under the same budget and
-// the same single-flight latch as every other family.
-template <class Encoder>
-std::shared_ptr<ClipModel<Encoder>> ClipStore<Encoder>::get_or_produce(
-    const ContentKey& key, const std::string& label, c10::ScalarType dtype,
-    double evict_priority, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
-    const char* subkind, bool streamed)
-{
-    auto& pool = ModelCache::system().pool_for(key.type());
-    auto base = pool.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
-        return std::make_shared<ClipModel<Encoder>>(key, label, dtype, evict_priority,
-                                                    ckpt, subkind, streamed);
+        auto made = std::make_shared<Model<Encoder>>(key,
+            LoadSpec{.subkind = kIsL ? ModelSubkind::SdxlClipL : ModelSubkind::SdxlClipG, .label = key.ref.label,
+                     .dtype = dtype, .load_stage = kIsL ? StageKind::LOAD_CLIP_L : StageKind::LOAD_CLIP_G,
+                     .streamed = streamed, .stream_total_bytes = streamed ? slice->bytes() : 0,
+                     .private_copy = streamed},
+            std::move(recipe));
+        made->set_master(slice);
+        return made;
     });
-    auto m = std::dynamic_pointer_cast<ClipModel<Encoder>>(base);
-    if (!m) {
-        // CLIP-L and CLIP-G share this pool namespace with the UNet and the bag,
-        // so a key collision here is TYPE CONFUSION rather than a stale entry.
-        // The per-store maps made that structurally impossible; it becomes
-        // possible with the unification, so it gets a real check.
-        throw std::runtime_error("clip-store: key collision on " + key.describe() +
-                                 " -- a master of another component type already "
-                                 "owns this key");
-    }
-    return m;
 }
 
-// (is_host_ballast + both sweep_unreferenced implementations DELETED. They
-//  existed because these stores only ever INSERTED and therefore held masters
-//  forever, so a bag eviction had to reach in and sweep the derived masters that
-//  were still pinning it. Pool entries have an LRU and a reap path, so the
-//  condition the sweep was written for cannot arise.)
-
-template class ClipModel<CLIPLEncoder>;
-template class ClipModel<CLIPGEncoder>;
-template class ClipStore<CLIPLEncoder>;
-template class ClipStore<CLIPGEncoder>;
+template std::shared_ptr<Model<CLIPLEncoder>> sdxl_clip_model<CLIPLEncoder>(
+    const ContentKey&, const std::shared_ptr<const SDXLCheckpoint>&, c10::ScalarType, bool);
+template std::shared_ptr<Model<CLIPGEncoder>> sdxl_clip_model<CLIPGEncoder>(
+    const ContentKey&, const std::shared_ptr<const SDXLCheckpoint>&, c10::ScalarType, bool);
 
 // ---------------------------------------------------------------------------
 // UNet
@@ -240,15 +132,6 @@ ContentKey sdxl_unet_streamed_key(ContentKey resident) {
     resident.hash = payload_hash_of(resident.hash.digest.hex() + ":streamed-unet");
     return resident;
 }
-
-UnetModel::UnetModel(ContentKey key, std::string label, c10::ScalarType dtype,
-                     double evict_priority, std::shared_ptr<const Weights> representation,
-                     SdxlTuning tuning, bool streamed, std::shared_ptr<const HostBlockManifest> blocks)
-    : Model<SDXLUNet>(std::move(key)), label_(std::move(label)), dtype_(dtype),
-      evict_priority_(evict_priority), tuning_(tuning), streamed_(streamed), blocks_(std::move(blocks)) {
-    this->set_master(std::move(representation));
-}
-
 
 namespace {
 // THE POINT OF THE fp8 PATH: quantise ONCE, keep the result in system RAM, and never
@@ -1012,184 +895,115 @@ std::size_t sdxl_unet_convolution_repack_bytes(SDXLUNet& model) {
     return pending;
 }
 
-DeviceCopy UnetModel::materialise(Gpu& g)
-{
-    fb::AllocOwnerScope _own(this->alloc_owner_ref());
-    const torch::Device dev = g.device();
-    const auto t0 = std::chrono::steady_clock::now();
-    spdlog::info("[{}] loading UNet ({})", dev.str(), label_);
-    // label_ DIRECTLY, not stage_model_or(label_): a LOAD_UNET row names the UNet being loaded.
-    // The stage override is the job's gen model (or was, before the fix, whatever get_vae left in
-    // it — job 31956731's LOAD_UNET row read "sdxl-vae-fp16-fix"). label_ carries "#bake=<sig>"
-    // for a baked variant; the frame splits that into model + bake_sig.
-    ComponentLoadScope load_scope(StageKind::LOAD_UNET, label_);
-
-    if (!this->master() && !blocks_) throw std::runtime_error("UnetModel::materialise: no prepared source bound");
-    const auto source = blocks_ ? SdxlHostBlockScope::current() : nullptr;
-    if (blocks_ && (!source || source->manifest().identity() != blocks_->identity()))
-        throw std::logic_error("UNet block source differs from its current execution attempt");
-    auto model = std::make_shared<SDXLUNet>(blocks_ ? make_sdxl_unet_shape(*blocks_, dtype_, tuning_)
-        : make_sdxl_unet_shape(*this->master(), dtype_, tuning_));
-    const auto& st_ = tuning_;
-    const int copy_lane = this->materialising_copy_lane();
-    const std::string arena_tenant = component_tenant(label_, "unet")
-        + (streamed_ ? ":streamed:" + this->key().hash.digest.hex() : "")
-        + (copy_lane < 0 ? std::string{} : ":lane=" + std::to_string(copy_lane));
-    bool promoted = master_holds_fp8(this->master());
-    if (blocks_) for (const auto& block : blocks_->blocks()) for (const auto& tensor : block.tensors)
-        promoted |= tensor.identity.weight_key.ends_with("weight_fp8");
-    const bool expand_after_load = promoted && !fp8::has_fp8_tensorcores(dev);
-    if (streamed_) {
-        (*model)->stream_host = this->master();
-        (*model)->stream_blocks_manifest = blocks_;
-        (*model)->stream_tenant = arena_tenant;
-    } else {
-        const auto layout = sdxl_unet_layout(*model);
-        fb::WeightTenantScope tenant(arena_tenant);
-        fb::LifetimeScope lifetime(fb::Lifetime::Weights);
-        auto fill = begin_weight_fill(dev, layout.hash, layout.bytes);
-        const auto allocate = [&](auto tensors) {
-            for (auto& tensor : tensors) {
-                auto& target = tensor.value();
-                if (target.defined() && fb::weight_numel(target))
-                    bind_inference_tensor(target, at::empty(fb::weight_sizes(target), target.options().device(dev)));
-            }
+// THE SDXL UNET KIND (plan 9.1): clean or LoRA-baked (a baked variant is its own master, keyed by the base
+// payload and the stack, labelled with the baked label, so its row and weight are the bake's). Its host form is
+// the prepared representation, or for a block-streamed source the execution attempt's host blocks; every device
+// copy made by the one loader (model_loader.hpp).
+std::shared_ptr<Model<SDXLUNet>> sdxl_unet_model(const ContentKey& key, c10::ScalarType dtype,
+                                                 std::shared_ptr<const Weights> representation, SdxlTuning tuning,
+                                                 bool streamed, std::shared_ptr<const HostBlockManifest> blocks) {
+    if (!representation && !blocks) throw std::logic_error("UNet load preceded CPU representation preparation");
+    return pooled_model<SDXLUNet>(key, [&] {
+        LoadRecipe<SDXLUNet> recipe;
+        recipe.build = [blocks, tuning](SDXLUNet& unet, const LoadContext& ctx) {
+            unet = blocks ? make_sdxl_unet_shape(*blocks, ctx.dtype, tuning)
+                          : make_sdxl_unet_shape(*ctx.master, ctx.dtype, tuning);
         };
-        allocate((*model)->named_parameters(true));
-        allocate((*model)->named_buffers(true));
-        if (!blocks_) this->master()->load_into(**model, dev, dtype_);
-        else {
-            auto parameters = (*model)->named_parameters(true);
-            auto buffers = (*model)->named_buffers(true);
-            for (std::size_t index = 0; index < blocks_->blocks().size(); ++index) {
+        recipe.pour = [blocks, streamed](SDXLUNet& unet, const LoadContext& ctx) {
+            const auto source = blocks ? SdxlHostBlockScope::current() : nullptr;
+            if (blocks && (!source || source->manifest().identity() != blocks->identity()))
+                throw std::logic_error("UNet block source differs from its current execution attempt");
+            if (streamed) {
+                unet->stream_host = ctx.master;
+                unet->stream_blocks_manifest = blocks;
+                unet->stream_tenant = ctx.tenant;
+                return LoadStats{};
+            }
+            const auto device = ctx.device;
+            const auto layout = sdxl_unet_layout(unet);
+            auto fill = begin_weight_fill(device, layout.hash, layout.bytes);
+            const auto allocate = [&](auto tensors) {
+                for (auto& tensor : tensors) {
+                    auto& target = tensor.value();
+                    if (target.defined() && fb::weight_numel(target))
+                        bind_inference_tensor(target, at::empty(fb::weight_sizes(target), target.options().device(device)));
+                }
+            };
+            allocate(unet->named_parameters(true));
+            allocate(unet->named_buffers(true));
+            if (!blocks) {
+                ctx.master->load_into(*unet, device, ctx.dtype);
+                return LoadStats{};
+            }
+            auto parameters = unet->named_parameters(true);
+            auto buffers = unet->named_buffers(true);
+            const auto stream = at::cuda::getCurrentCUDAStream(device.index());
+            for (std::size_t index = 0; index < blocks->blocks().size(); ++index) {
                 const auto lease = source->request(index).get();
                 try {
-                for (const auto& tensor : blocks_->blocks()[index].tensors) {
-                    const auto& key = tensor.identity.weight_key;
-                    const auto* input = lease.weights->get(key);
-                    const auto* output = parameters.find(key);
-                    if (!output) output = buffers.find(key);
-                    if (!input || !output || fb::weight_sizes(*input) != fb::weight_sizes(*output)
-                        || input->scalar_type() != output->scalar_type())
-                        throw std::logic_error("UNet prepared block differs during resident load: " + key);
-                    PinnedStagingRing::instance().copy_h2d(output->data_ptr(), input->data_ptr(), fb::weight_bytes(*input),
-                        at::cuda::getCurrentCUDAStream(dev.index()).stream(), dev.index());
-                }
-                at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
-                }
-                catch (...) { source->retain_after_failed_copy(); throw; }
+                    for (const auto& tensor : blocks->blocks()[index].tensors) {
+                        const auto& name = tensor.identity.weight_key;
+                        const auto* input = lease.weights->get(name);
+                        const auto* output = parameters.find(name);
+                        if (!output) output = buffers.find(name);
+                        if (!input || !output || fb::weight_sizes(*input) != fb::weight_sizes(*output)
+                            || input->scalar_type() != output->scalar_type())
+                            throw std::logic_error("UNet prepared block differs during resident load: " + name);
+                        PinnedStagingRing::instance().copy_h2d(output->data_ptr(), input->data_ptr(),
+                            fb::weight_bytes(*input), stream.stream(), device.index());
+                    }
+                    stream.synchronize();
+                } catch (...) { source->retain_after_failed_copy(); throw; }
             }
-        }
-    }
-    if (!streamed_) {
-        // This module has not been published to residency or another lane.
-        // Reuse each parameter's owned allocation instead of repacking it on
-        // every UNet forward. All queued temporaries remain funded until
-        // their completion fences retire, even after tensor handles go away.
-        // Upload and both copies use the stage stream; allocator retirement
-        // fences keep the temporary alive until its final copy completes.
-        fb::LifetimeScope temporary(fb::Lifetime::Transient);
-        torch::NoGradGuard no_grad;
-        for (const auto& entry : (*model)->named_modules()) {
-            auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
-            if (!convolution) continue;
-            auto& weight = convolution->weight;
-            if (!fb::weight_numel(weight)) continue;   // (an fp8 convolution's: empty)
-            if ((weight.scalar_type() != at::kHalf && weight.scalar_type() != at::kBFloat16)
-                || fb::is_contiguous(weight, at::MemoryFormat::ChannelsLast)) continue;
-            auto packed = weight.contiguous(at::MemoryFormat::ChannelsLast);
-            auto destination = weight.as_strided(fb::weight_sizes(packed), fb::weight_strides(packed));
-            destination.copy_(packed);
-            bind_inference_tensor(weight, destination);
-        }
-    }
-    if (promoted && !streamed_) {
-        for_each_promotable_linear(**model, st_.fp8_protect_ffn_down,
-            [&](foxburrow::nn::LinearImpl& layer) {
-                layer.set_fp8_act_headroom(st_.fp8_act_headroom);
-                layer.set_fp8_calib_forwards(st_.fp8_calib_forwards);
-                layer.set_fp8_dynamic_act(st_.fp8_dynamic_act);
-                if (expand_after_load) { fb::LifetimeScope lifetime(fb::Lifetime::Weights); layer.expand_fp8_to_dense(dtype_); }
-            });
-        if (expand_after_load)
-            for (const auto& entry : (*model)->named_modules())
-                if (auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get())) {
-                    fb::LifetimeScope lifetime(fb::Lifetime::Weights);
-                    convolution->expand_fp8_to_dense(dtype_);
-                }
-    }
-
-    // Only this module owns these resident bytes. Device-wide allocation
-    // deltas also include sibling work and pending conversion temporaries.
-    const std::size_t measured = resident_module_bytes(**model, dev);
-
-    if (dev.is_cuda() && measured > 0) {
-        const double load_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t0).count();
-        if (load_ms > 0.5) {
-            const int sw = PcieTopology::instance().switch_of(dev.index());
-            broker_instance().add_switch_sample(
-                sw, static_cast<double>(measured) / load_ms, /*dirty=*/false);
-        }
-    }
-
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t0).count();
-    spdlog::info("[{}] loaded UNet ({}) in {} ms ({:.1f} MiB)",
-                 dev.str(), label_, ms, measured / (1024.0 * 1024.0));
-
-    DeviceCopy copy(model, measured, streamed_ ? DeviceCopy::Form::Streamed : DeviceCopy::Form::Full,
-                    streamed_ ? sdxl_unet_layout(*model).bytes : measured);
-    // Writer fence recorded here, BEFORE register_model (round-6 + re-audit):
-    // see the block comment in ComponentModel::materialise. A throw after
-    // registration would strand a live, undroppable residency row.
-    publish_writer_fence(copy.mutation_mu_ptr(), g.device());
-    if (g.has_residency()) {
-        ComponentTenancy re;
-        re.family         = "sdxl";
-        re.copy_lane      = copy_lane;
-        re.subkind        = "unet";
-        // ONE NAME FOR ONE SET OF BYTES. Empty here would re-derive
-        // "<checkpoint>.unet" and diverge from the slot again; see arena_tenant
-        // above. Falls back to the derived form only if no load path ran.
-        if (!arena_tenant.empty()) re.tenant = arena_tenant;
-        re.label          = label_;
-        re.bytes          = measured;
-        // A baked variant is NOT the clean weights, so it must not share the
-        // clean payload -- the eviction planner groups by payload and would
-        // believe dropping one frees both. Clean keeps the raw checkpoint
-        // payload so existing §7.6.2 content matching is unchanged.
-        re.payload        = this->key().hash;
-        re.evict_priority = evict_priority_;
-        // weak_from_this(), not `this` — the pool can now reap a master, so a raw
-        // capture would leave this hook calling into freed memory.
-        std::weak_ptr<ModelBase> wself = this->weak_from_this();
-        re.unload = [wself, idx = g.cuda_index(), copy_lane]() -> bool {
-                const auto self = wself.lock();
-                return !self || self->drop_copy_slot_idx(idx, copy_lane);
+            return LoadStats{};
         };
-        copy.set_token(g.register_model(std::move(re)));
-    }
-    return copy;
-}
-
-// See ClipStore::get_or_produce -- same move into ModelPool, same reasoning.
-std::shared_ptr<UnetModel> UnetStore::get_or_produce(
-    const ContentKey& key, const std::string& label, c10::ScalarType dtype,
-    double evict_priority, const std::shared_ptr<const Weights>& representation, SdxlTuning tuning,
-    bool streamed, std::shared_ptr<const HostBlockManifest> blocks)
-{
-    auto& pool = ModelCache::system().pool_for(key.type());
-    auto base = pool.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
-        return std::make_shared<UnetModel>(key, label, dtype, evict_priority, representation, tuning, streamed, blocks);
+        recipe.finish = [blocks, streamed, tuning](SDXLUNet& unet, const LoadContext& ctx) {
+            if (streamed) return;
+            // Each convolution's weight repacked channels-last once, in its own allocation, instead of on every
+            // forward (the module is not yet published to residency or another lane). Temporaries stay funded
+            // until their completion fences retire.
+            {
+                fb::LifetimeScope temporary(fb::Lifetime::Transient);
+                for (const auto& entry : unet->named_modules()) {
+                    auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
+                    if (!convolution) continue;
+                    auto& weight = convolution->weight;
+                    if (!fb::weight_numel(weight)) continue;   // (an fp8 convolution's: empty)
+                    if ((weight.scalar_type() != at::kHalf && weight.scalar_type() != at::kBFloat16)
+                        || fb::is_contiguous(weight, at::MemoryFormat::ChannelsLast)) continue;
+                    auto packed = weight.contiguous(at::MemoryFormat::ChannelsLast);
+                    auto destination = weight.as_strided(fb::weight_sizes(packed), fb::weight_strides(packed));
+                    destination.copy_(packed);
+                    bind_inference_tensor(weight, destination);
+                }
+            }
+            // An fp8 representation: its activation settings, and on a card without fp8 tensor cores its weights
+            // expanded to dense.
+            bool promoted = master_holds_fp8(ctx.master);
+            if (blocks) for (const auto& block : blocks->blocks()) for (const auto& tensor : block.tensors)
+                promoted |= tensor.identity.weight_key.ends_with("weight_fp8");
+            if (!promoted) return;
+            const bool expand = !fp8::has_fp8_tensorcores(ctx.device);
+            for_each_promotable_linear(*unet, tuning.fp8_protect_ffn_down, [&](foxburrow::nn::LinearImpl& layer) {
+                layer.set_fp8_act_headroom(tuning.fp8_act_headroom);
+                layer.set_fp8_calib_forwards(tuning.fp8_calib_forwards);
+                layer.set_fp8_dynamic_act(tuning.fp8_dynamic_act);
+                if (expand) layer.expand_fp8_to_dense(ctx.dtype);
+            });
+            if (expand)
+                for (const auto& entry : unet->named_modules())
+                    if (auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get()))
+                        convolution->expand_fp8_to_dense(ctx.dtype);
+        };
+        // (a streamed copy's whole is the module's layout: what holding every block would take)
+        recipe.stream_total = [](SDXLUNet& unet) { return sdxl_unet_layout(unet).bytes; };
+        auto made = std::make_shared<Model<SDXLUNet>>(key,
+            LoadSpec{.subkind = ModelSubkind::SdxlUnet, .label = key.ref.label, .dtype = dtype,
+                     .load_stage = StageKind::LOAD_UNET, .streamed = streamed, .private_copy = streamed},
+            std::move(recipe));
+        if (representation) made->set_master(std::move(representation));
+        return made;
     });
-    auto m = std::dynamic_pointer_cast<UnetModel>(base);
-    if (!m) {
-        throw std::runtime_error("unet-store: key collision on " + key.describe() +
-                                 " -- a master of another component type already "
-                                 "owns this key");
-    }
-    return m;
 }
 
 ContentKey sdxl_checkpoint_pool_key(const FileContentIdentity& source,
@@ -1265,18 +1079,5 @@ std::shared_ptr<ModelBase> load_sdxl_checkpoint_master(
     return master;
 }
 
-UnetStore& unet_store() {
-    static UnetStore inst;
-    return inst;
-}
-
-ClipStore<CLIPLEncoder>& clip_l_store() {
-    static ClipStore<CLIPLEncoder> inst;
-    return inst;
-}
-ClipStore<CLIPGEncoder>& clip_g_store() {
-    static ClipStore<CLIPGEncoder> inst;
-    return inst;
-}
 
 }  // namespace foxburrow

@@ -42,65 +42,12 @@ class Weights;
 
 class Gpu;
 
-// One master per (payload, dtype) for a single encoder slot.
+// An SDXL text encoder's master (CLIPLEncoder or CLIPGEncoder) for `key` (the encoder payload's representation,
+// labelled by the checkpoint, its baked label for a baked checkpoint; the streamed key for the streamed form),
+// holding its slice of `ckpt`'s bag. Pooled; every device copy is the one loader's.
 template <class Encoder>
-class ClipModel final : public Model<Encoder> {
-public:
-    ClipModel(ContentKey key, std::string label, c10::ScalarType dtype, double evict_priority,
-              std::shared_ptr<const SDXLCheckpoint> ckpt_pin, const char* subkind, bool streamed = false);
-    [[nodiscard]] bool streamed() const noexcept override { return streamed_; }
-    [[nodiscard]] bool needs_private_copy() const noexcept override { return streamed_; }
-
-    // host_bytes() is Model<>'s amortised default now: this master OWNS its
-    // CLIP slice (ModelBase::master_) rather than pinning the whole checkpoint
-    // bag, so it charges real RAM and can be evicted without taking the UNet
-    // beside it. It used to hard-return 0 because the bag was the only owner.
-    //
-    // (ModelBase's: the figure its owner gave it, a bake's for a baked variant, on the host as on a card)
-    double      evict_priority() const noexcept override { return evict_priority_; }
-
-    const std::string& label() const noexcept { return label_; }
-    c10::ScalarType    dtype() const noexcept { return dtype_; }
-
-    // ONE key space (mirrors ComponentModel's override): the owner name is
-    // the residency composition from the registration strings, so Ledger
-    // lookups keyed by residency tenants ('label.clip_l') hit these
-    // components instead of missing on the enum spelling.
-    [[nodiscard]] std::string alloc_owner_name() const override {
-        return component_tenant(label_, subkind_);
-    }
-
-protected:
-    DeviceCopy materialise(Gpu& g) override;
-
-private:
-    std::string                           label_;
-    c10::ScalarType                       dtype_;
-    double                                evict_priority_;
-    const char*                           subkind_;
-    bool                                  streamed_ = false;
-};
-
-using ClipLModel = ClipModel<CLIPLEncoder>;
-using ClipGModel = ClipModel<CLIPGEncoder>;
-
-// Content-keyed store for one encoder slot. Single-flight per key, like the
-// ComponentModuleCache it replaces.
-template <class Encoder>
-class ClipStore {
-public:
-    std::shared_ptr<ClipModel<Encoder>> get_or_produce(
-        const ContentKey& key, const std::string& label, c10::ScalarType dtype,
-        double evict_priority, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
-        const char* subkind, bool streamed = false);
-
-
-    // No map and no mutex: masters live in ModelPool now, under its budget,
-    // its LRU and its single-flight latch. This class is just the typed door.
-};
-
-ClipStore<CLIPLEncoder>& clip_l_store();
-ClipStore<CLIPGEncoder>& clip_g_store();
+std::shared_ptr<Model<Encoder>> sdxl_clip_model(const ContentKey& key, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
+                                                c10::ScalarType dtype, bool streamed);
 ContentKey sdxl_clip_streamed_key(ContentKey resident);
 
 // ---------------------------------------------------------------------------
@@ -120,34 +67,12 @@ ContentKey sdxl_clip_streamed_key(ContentKey resident);
 // At-output LoRA is deliberately NOT part of the key: it is derived state on a
 // device copy with replace-per-slot semantics, and keying on it would give two
 // stacks two resident 5 GiB copies where they can share one.
-class UnetModel final : public Model<SDXLUNet> {
-public:
-    UnetModel(ContentKey key, std::string label, c10::ScalarType dtype, double evict_priority,
-              std::shared_ptr<const Weights> representation, SdxlTuning tuning, bool streamed,
-              std::shared_ptr<const HostBlockManifest> blocks);
-    [[nodiscard]] bool streamed() const noexcept override { return streamed_; }
-    [[nodiscard]] bool needs_private_copy() const noexcept override { return streamed_; }
-
-    // host_bytes() is Model<>'s amortised default — see ClipModel.
-    const std::string& label() const noexcept { return label_; }
-
-    // ONE key space — see ClipModel above; a UNet's subkind is always
-    // 'unet', the same string residency registers.
-    [[nodiscard]] std::string alloc_owner_name() const override {
-        return component_tenant(label_, "unet");
-    }
-
-protected:
-    DeviceCopy materialise(Gpu& g) override;
-
-private:
-    std::string                           label_;
-    c10::ScalarType                       dtype_;
-    double                                evict_priority_;
-    SdxlTuning tuning_;
-    bool streamed_ = false;
-    std::shared_ptr<const HostBlockManifest> blocks_;
-};
+//
+// The UNet's master for `key` (unet_content_key, or its streamed key), its host form `representation` or the
+// execution attempt's host `blocks`. Pooled; every device copy is the one loader's.
+std::shared_ptr<Model<SDXLUNet>> sdxl_unet_model(const ContentKey& key, c10::ScalarType dtype,
+                                                 std::shared_ptr<const Weights> representation, SdxlTuning tuning,
+                                                 bool streamed, std::shared_ptr<const HostBlockManifest> blocks);
 
 SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dtype,
                              const SdxlTuning& tuning);
@@ -155,19 +80,6 @@ ModuleLayout sdxl_unet_layout(SDXLUNet& model);
 std::size_t sdxl_unet_convolution_repack_bytes(SDXLUNet& model);
 ContentKey sdxl_unet_streamed_key(ContentKey resident);
 
-class UnetStore {
-public:
-    // `bake_sig` empty => the clean UNet.
-    std::shared_ptr<UnetModel> get_or_produce(
-        const ContentKey& key, const std::string& label, c10::ScalarType dtype,
-        double evict_priority, const std::shared_ptr<const Weights>& representation, SdxlTuning tuning,
-        bool streamed, std::shared_ptr<const HostBlockManifest> blocks);
-
-
-    // No map and no mutex -- see ClipStore.
-};
-
-UnetStore& unet_store();
 
 // Identity of a UNet variant: base weights + what is baked into them.
 ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,

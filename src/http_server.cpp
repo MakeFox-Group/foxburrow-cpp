@@ -4245,7 +4245,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     //     advertising them is noise at best. Validating against the registry
     //     keeps whatever IS a checkpoint and drops the literals.
     //  3. SDXL WARM MEANS THE CLEAN BAG, NOTHING ELSE. The UNet/CLIP masters
-    //     carved out of a bag (UnetStore/ClipStore) and the standalone VAE are
+    //     carved out of a bag (the SDXL CLIP/UNet kinds) and the standalone VAE are
     //     SDXL-family masters carrying the checkpoint's stem as their label —
     //     and they can outlive the bag. A stem advertised warm on their
     //     strength is a lie for the bot's purposes: the pipeline is rebuilt

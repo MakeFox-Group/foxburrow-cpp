@@ -337,12 +337,6 @@ public:
     void set_label(std::string label);
     const std::string& label() const { return label_; }
 
-    // Evict priority applied to this CM's resident components when the bound
-    // checkpoint is a BAKED LoRA variant (lower = evicted first; clean = 1.0).
-    // Single-user/single-prompt baked variants are low reuse value. Set from
-    // caches.sdxl_baked_evict_priority by the dispatcher.
-    void set_baked_evict_priority(double p) { baked_evict_priority_ = p; }
-
     // GPU-RESIDENT bake: stage the LoRA `stack` (+ its canonical `sig`) to be merged W+=Δ into the
     // resident device UNet the next time get_unet (re)loads it — so the bake happens on the denoise card
     // with no host round-trip. Empty stack/sig = clean UNet (no bake). If the new sig differs from what is
@@ -377,7 +371,6 @@ private:
     std::shared_ptr<const SDXLCheckpoint> sdxl_ckpt_;
     ModelSource vae_override_;
     std::string label_;   // e.g. checkpoint short-name
-    double baked_evict_priority_ = 1.0;   // <1.0 → baked variants evict first
 
     std::shared_ptr<const struct PreparedSdxlWeights> prepared_unet_;
 

@@ -236,7 +236,7 @@ private:
 };
 
 // RAII scope around a LoRA bake (SDXL host-bake, and the GPU-resident bakes in
-// UnetModel::materialise / the Anima DiT loader). Ctor gates the LoRA delta-read timer (materialize
+// the SDXL UNet kind / the Anima DiT loader). Ctor gates the LoRA delta-read timer (materialize
 // accrues into it) + publishes ComponentLoadStarted(BAKE_LORA); dtor splits the bake into LOAD_LORA
 // (the accrued read) + BAKE_LORA (the remaining merge) rows and charges the whole bake out of the
 // parent stage's compute. The dtor also feeds the nested-exclusion counter, so an ENCLOSING

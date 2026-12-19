@@ -7,9 +7,7 @@
 #include "foxburrow/stage_bus.hpp"                // notify_component_load (loading <component> events)
 #include "foxburrow/stage_resource_plan.hpp"
 
-#include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
-#include "foxburrow/pcie_topology.hpp"   // switch_of(gpu) for the ledger key
-#include "foxburrow/shared_module_guard.hpp"      // publish_writer_fence — the fp8 multilane NaN
+#include "foxburrow/shared_module_guard.hpp"      // LoraScope
 #include <mutex>
 
 #include "foxburrow/dtype.hpp"
@@ -20,6 +18,7 @@
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/vae_cache.hpp"
+#include "foxburrow/model_loader.hpp"   // device_copy
 #include "foxburrow/weights.hpp"
 
 #include <c10/core/ScalarType.h>
@@ -238,22 +237,18 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
     if (!clip_l_loaded_) {
         if (!sdxl_ckpt_)
             throw std::runtime_error("SDXLPipeline::get_clip_l: no SDXLCheckpoint bound");
-        std::string lbl = label_;
-        double evp = 1.0;
-        if (!sdxl_ckpt_->resolved_lora_sig.empty()) {
-            lbl = baked_label(label_, sdxl_ckpt_->resolved_lora_sig);
-            evp = baked_evict_priority_;
-        }
+        // (a baked checkpoint's label: its row, tenant and eviction weight are the bake's)
+        const std::string lbl = sdxl_ckpt_->resolved_lora_sig.empty()
+            ? label_ : baked_label(label_, sdxl_ckpt_->resolved_lora_sig);
         // Identity is the checkpoint's CLIP-L payload, so two merges that ship
         // the same text encoder share one master and one residency entry.
         const ContentKey key{ModelRef{ModelFamily::SDXL, ModelSubkind::SdxlClipL, lbl},
                              component_representation_hash(sdxl_ckpt_->clip_l_payload, inference_dtype_, "clip_l")};
-        auto model = clip_l_store().get_or_produce(streamed ? sdxl_clip_streamed_key(key) : key,
-            lbl, inference_dtype_, evp, sdxl_ckpt_, "clip_l", streamed);
-        Gpu& card      = Gpus::instance().card(device_.index());
+        const auto model = sdxl_clip_model<CLIPLEncoder>(streamed ? sdxl_clip_streamed_key(key) : key,
+                                                         sdxl_ckpt_, inference_dtype_, streamed);
         // ONE owning snapshot — see get_unet for why four separate lookups was a
         // race rather than four reads of the same thing.
-        const DeviceCopy copy = model->copy_on(card, lane_slot());
+        const DeviceCopy copy = device_copy(model, Gpus::instance().card(device_.index()), lane_slot());
         // PIN BEFORE VERIFY/PUBLISH — the UNet's load-handoff fix (get_unet's
         // 'PIN BEFORE PUBLISH' block), applied to the encoder it was still
         // missing from. The pin used to land only at the tail of this
@@ -298,7 +293,7 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
     }
     // PUBLISH THE WRITER FENCE — see the block comment over the UNet's,
     // including why this is conditional on an actual materialisation.
-    // (Writer fence: recorded at the tail of ClipModel::materialise, where the
+    // (Writer fence: recorded by the one loader (model_loader.hpp), where the
     // write happens — round-6. clip_l_fresh still gates the checksum stamp.)
     if (!tok_clip_l_) return clip_l_;
     card().touch_model(tok_clip_l_);
@@ -346,19 +341,14 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
     if (!clip_g_loaded_) {
         if (!sdxl_ckpt_)
             throw std::runtime_error("SDXLPipeline::get_clip_g: no SDXLCheckpoint bound");
-        std::string lbl = label_;
-        double evp = 1.0;
-        if (!sdxl_ckpt_->resolved_lora_sig.empty()) {
-            lbl = baked_label(label_, sdxl_ckpt_->resolved_lora_sig);
-            evp = baked_evict_priority_;
-        }
+        const std::string lbl = sdxl_ckpt_->resolved_lora_sig.empty()
+            ? label_ : baked_label(label_, sdxl_ckpt_->resolved_lora_sig);
         const ContentKey key{ModelRef{ModelFamily::SDXL, ModelSubkind::SdxlClipG, lbl},
                              component_representation_hash(sdxl_ckpt_->clip_g_payload, inference_dtype_, "clip_g")};
-        auto model = clip_g_store().get_or_produce(streamed ? sdxl_clip_streamed_key(key) : key,
-            lbl, inference_dtype_, evp, sdxl_ckpt_, "clip_g", streamed);
-        Gpu& card      = Gpus::instance().card(device_.index());
+        const auto model = sdxl_clip_model<CLIPGEncoder>(streamed ? sdxl_clip_streamed_key(key) : key,
+                                                         sdxl_ckpt_, inference_dtype_, streamed);
         // ONE owning snapshot — see get_unet.
-        const DeviceCopy copy = model->copy_on(card, lane_slot());
+        const DeviceCopy copy = device_copy(model, Gpus::instance().card(device_.index()), lane_slot());
         // PIN BEFORE VERIFY/PUBLISH — see get_clip_l: the load pin lands at
         // the copy_on return, not after the checksum + publish, closing the
         // pins=0 span the backstop's hot-eviction incident rode.
@@ -388,7 +378,7 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
     }
     // PUBLISH THE WRITER FENCE — see the block comment over the UNet's,
     // including why this is conditional on an actual materialisation.
-    // (Writer fence: recorded at the tail of ClipModel::materialise — round-6.)
+    // (Writer fence: recorded by the one loader (model_loader.hpp) — round-6.)
     if (!tok_clip_g_) return clip_g_;
     card().touch_model(tok_clip_g_);
     // Fresh path already holds the copy_on-time pin — see get_clip_l's tail.
@@ -444,13 +434,10 @@ SDXLUNet& SDXLPipeline::get_unet() {
     if (!unet_loaded_) {
         if (!prepared_unet_ || (!prepared_unet_->unet_representation && !prepared_unet_->unet_blocks))
             throw std::logic_error("UNet load preceded CPU representation preparation");
-        const std::string lbl = prepared_unet_->baked
-            ? baked_label(label_, prepared_unet_->stack_sig) : label_;
-        const double evp = prepared_unet_->baked ? baked_evict_priority_ : 1.0;
-        auto model = unet_store().get_or_produce(
-            streamed ? sdxl_unet_streamed_key(prepared_unet_->unet_key) : prepared_unet_->unet_key, lbl,
-            inference_dtype_, evp, prepared_unet_->unet_representation, prepared_unet_->unet_tuning, streamed, prepared_unet_->unet_blocks);
-        Gpu& card       = Gpus::instance().card(device_.index());
+        const auto model = sdxl_unet_model(
+            streamed ? sdxl_unet_streamed_key(prepared_unet_->unet_key) : prepared_unet_->unet_key,
+            inference_dtype_, prepared_unet_->unet_representation, prepared_unet_->unet_tuning, streamed,
+            prepared_unet_->unet_blocks);
         // ONE owning snapshot, then read all four fields out of it. This used to
         // be four separate lookups (module_on / device_token_on / mutation_mu_on /
         // applied_lora_sig_on), each retaking the master's lock, so an eviction
@@ -504,7 +491,7 @@ SDXLUNet& SDXLPipeline::get_unet() {
         unet_loaded_    = true;
     }
     // THE WRITER FENCE — THE fp8 MULTILANE NaN — IS NOW RECORDED AT THE TAIL
-    // OF UnetModel::materialise, NOT HERE (round-6 audit).
+    // OF THE ONE LOADER (model_loader.hpp), NOT HERE (round-6 audit).
     //
     // History: SDXL built the READER half of the cross-lane protocol and never
     // the writer half. LoraScope's fence_acquire waits on slot.writer_ev, which

@@ -121,6 +121,7 @@ void SchedulerDriver::start() {
         {
             std::lock_guard lock(plan_mu_);
             std::erase_if(composite_misses_, [](auto& entry) { return --entry.second <= 0; });
+            cohort_ahead_asked_.clear();   // (its stages' ids are done with)
         }
         wake();
     };
@@ -1207,7 +1208,8 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         // and forgotten, so the pass below asks for the ordinary build at once. Left queued, placement would
         // wait for a build that only warms, behind every ordinary replay (PlanTaskClass::Ahead).
         std::erase_if(plan_queue(PlanTaskClass::Ahead), [&](const PlanTask& task) {
-            if (!task.forecast || !task.stage || task.stage->state() == StageState::Pending) return false;
+            if (!task.forecast || !task.detached.empty() || !task.stage ||
+                task.stage->state() == StageState::Pending) return false;
             const int cuda = gpus.lane(task.lane).card().cuda_index();
             if (const auto build = plan_builds_.find(task.stage->id()); build != plan_builds_.end()) {
                 if (const auto mine = build->second.task_of.find(cuda);
@@ -1530,7 +1532,9 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     // never on the last free thread (audit 2.4-1 F6). (A build from phantoms is no stage's plan: dropped
     // above, never promoted.)
     std::erase_if(plan_queue(PlanTaskClass::Ahead), [&](PlanTask& task) {
-        if (task.forecast || !task.stage || task.stage->state() != StageState::Ready) return false;
+        // (nor a cohort's composite made ahead: it is no job's stage, and placement waits for none of it)
+        if (task.forecast || !task.detached.empty() || !task.stage || task.stage->state() != StageState::Ready)
+            return false;
         const auto found = accepting.find(task.stage->id());
         if (found == accepting.end() || !found->second.count(gpus.lane(task.lane).card().cuda_index())) return false;
         task.klass = PlanTaskClass::Placement;
@@ -1706,8 +1710,58 @@ std::string SchedulerDriver::composite_key(const Stage& composite, int cuda, std
     return composite.op_tag() + "@" + std::to_string(cuda) + "x" + std::to_string(width);
 }
 
+void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>>& stages, std::size_t ready,
+                                        int lane, const std::vector<torch::Tensor>& first_inputs) {
+    if (stages.size() < 2 || lane < 0) return;
+    const int cuda = Gpus::instance().lane(lane).card().cuda_index();
+    // (the width it waits for, and the width ready now: what the pass places if the wait ends first)
+    std::vector<std::size_t> widths{stages.size()};
+    if (ready >= 2 && ready < stages.size()) widths.push_back(ready);
+    for (const auto width : widths) {
+        std::vector<std::shared_ptr<Stage>> members(stages.begin(), stages.begin() + static_cast<std::ptrdiff_t>(width));
+        std::string asked = std::to_string(cuda) + "@";
+        for (const auto& member : members) asked += ":" + member->id();
+        {
+            std::lock_guard lock(plan_mu_);
+            if (plan_stop_) return;
+            if (cohort_ahead_asked_.size() >= 4096) cohort_ahead_asked_.clear();
+            if (!cohort_ahead_asked_.insert(asked).second) continue;   // (once a cohort and card)
+        }
+        try {
+            // (a composite reads its members' requests and conditioning, which a peer has from its text
+            //  stage on; it changes none of them)
+            const auto composite = make_sdxl_denoise_composite(members, std::vector<std::uint64_t>(width, 0));
+            // Each member's inputs: its own where it is ready, else likenesses of the first member's (the
+            // fusion rules give every member the first's sizes; a layout that turns out otherwise is another
+            // key, and the cohort is planned when it forms, as before).
+            std::vector<torch::Tensor> inputs;
+            for (const auto& member : members) {
+                auto own = member->state() == StageState::Ready ? member->retained_inputs(bus_)
+                                                                : std::vector<torch::Tensor>{};
+                const bool whole = own.size() == first_inputs.size() &&
+                    std::ranges::all_of(own, [](const torch::Tensor& input) { return input.defined(); });
+                for (std::size_t i = 0; i < first_inputs.size(); ++i) {
+                    if (!first_inputs[i].defined()) throw SdxlCohortUnavailable("the first member's input is not published");
+                    inputs.push_back(whole ? own[i] : fb::phantom_like(first_inputs[i], first_inputs[i].sizes().vec()));
+                }
+            }
+            plan::count_ahead("sdxl_cohort", "asked");
+            build_detached(composite, std::move(inputs), cuda, std::move(members), true);
+        } catch (const SdxlCohortUnavailable& unavailable) {
+            // (a peer whose conditioning is not published yet: asked again at the cohort's next pass)
+            spdlog::debug("[plan-build] cohort ahead not asked: {}", unavailable.what());
+            std::lock_guard lock(plan_mu_);
+            cohort_ahead_asked_.erase(asked);
+        } catch (const std::exception& error) {
+            // (nothing of a build made ahead may end the pass: said once, this cohort is not asked again)
+            spdlog::warn("[plan-build] cohort ahead could not be asked: {}", error.what());
+            try { plan::count_ahead("sdxl_cohort", "failed"); } catch (...) {}
+        }
+    }
+}
+
 void SchedulerDriver::build_detached(std::shared_ptr<Stage> composite, std::vector<torch::Tensor> inputs, int cuda,
-                                     std::vector<std::shared_ptr<Stage>> members) {
+                                     std::vector<std::shared_ptr<Stage>> members, bool ahead) {
     int lane = -1;
     for (std::size_t index = 0; index < runners_.size() && lane < 0; ++index)
         if (Gpus::instance().lane(static_cast<int>(index)).card().cuda_index() == cuda) lane = static_cast<int>(index);
@@ -1727,7 +1781,10 @@ void SchedulerDriver::build_detached(std::shared_ptr<Stage> composite, std::vect
         task.inputs = std::move(inputs);
         task.detached = std::move(key);
         task.members = std::move(members);
-        plan_queue(PlanTaskClass::Placement).push_back(std::move(task));
+        task.cohort_ahead = ahead;
+        // (one made ahead waits behind every build a placement waits for)
+        task.klass = ahead ? PlanTaskClass::Ahead : PlanTaskClass::Placement;
+        plan_queue(task.klass).push_back(std::move(task));
     }
     plan_cv_.notify_one();
     wake();   // (the tick starts a worker when none is idle)
@@ -1735,6 +1792,8 @@ void SchedulerDriver::build_detached(std::shared_ptr<Stage> composite, std::vect
 
 void SchedulerDriver::read_detached(const std::string& key) {
     std::lock_guard lock(plan_mu_);
+    // (the book a build made ahead left: the cohort formed and read it)
+    if (cohort_ahead_built_.erase(key)) plan::count_ahead("sdxl_cohort", "hit");
     composite_misses_.erase(key);
     composite_given_up_.erase(key);
 }
@@ -1978,17 +2037,25 @@ void SchedulerDriver::plan_worker() {
             // it would never end).
             auto& card = Gpus::instance().lane(task.lane).card();
             const int cuda = card.cuda_index();
+            // (one made ahead, plan_cohort_ahead: its peers are still on their way, Pending)
+            const bool cohort_ahead = task.cohort_ahead;
             const bool wanted = card.power_status() == Gpu::Power::Online &&
-                std::ranges::all_of(task.members, [](const std::shared_ptr<Stage>& member) {
+                std::ranges::all_of(task.members, [cohort_ahead](const std::shared_ptr<Stage>& member) {
                     const auto owner = WorkQueue::instance().get_job_for_stage(member->id());
-                    return member->state() == StageState::Ready && owner && !terminal_job(owner);
+                    const auto state = member->state();
+                    return (state == StageState::Ready || (cohort_ahead && state == StageState::Pending)) &&
+                           owner && !terminal_job(owner);
                 });
             std::shared_ptr<PlanBook> book;
+            std::string_view ahead_outcome = "dropped";
             if (wanted) {
                 const auto started = std::chrono::steady_clock::now();
                 try {
                     const PlanWorkerScope worker;
+                    // (likenesses among its inputs: no device memory, as a stage planned ahead of its inputs)
+                    const PlanAheadScope from_likenesses(cohort_ahead);
                     (void)task.stage->resource_plans_for_inputs(card, task.inputs);
+                    ahead_outcome = "built";
                     // (kept for every composite of this key, whatever its members: never an unshared key's
                     // answer, which is its own cohort's trace only)
                     if (const auto built = task.stage->plan_book(cuda)) {
@@ -1999,12 +2066,21 @@ void SchedulerDriver::plan_worker() {
                     spdlog::info("[plan-build] composite {} elapsed_ms={:.0f}", task.detached,
                                  std::chrono::duration<double, std::milli>(
                                      std::chrono::steady_clock::now() - started).count());
+                } catch (const PlannedBeforePreparation& early) {
+                    ahead_outcome = "not_prepared";
+                    if (!cohort_ahead) spdlog::warn("[plan-build] composite {} failed: {}", task.detached, early.what());
+                } catch (const AheadAllocationRefused& refused) {
+                    ahead_outcome = "allocation_refused";
+                    if (!cohort_ahead) spdlog::warn("[plan-build] composite {} failed: {}", task.detached, refused.what());
                 } catch (const std::exception& error) {
+                    ahead_outcome = "failed";
                     spdlog::warn("[plan-build] composite {} failed: {}", task.detached, error.what());
                 } catch (...) {
+                    ahead_outcome = "failed";
                     spdlog::warn("[plan-build] composite {} failed: unknown exception", task.detached);
                 }
             }
+            if (cohort_ahead) try { plan::count_ahead("sdxl_cohort", ahead_outcome); } catch (...) {}
             const auto key = std::move(task.detached);
             const auto task_id = task.id;
             task = {};   // (the stage, its members and inputs let go outside the lock)
@@ -2016,7 +2092,12 @@ void SchedulerDriver::plan_worker() {
                 detached_builds_.erase(entry);
             // (a build that ran, or threw, counts toward the row; one skipped as unwanted does not. Said once
             // per key until it is read: each job end allows the key one more build, which is not news)
-            if (wanted && ++composite_misses_[key] == kPlanReplayAttempts) {
+            // (nor does one made ahead: its cohort may never form, which is no miss of the key)
+            if (book && cohort_ahead) {
+                if (cohort_ahead_built_.size() >= 1024) cohort_ahead_built_.clear();
+                cohort_ahead_built_.insert(key);
+            }
+            if (wanted && !cohort_ahead && ++composite_misses_[key] == kPlanReplayAttempts) {
                 if (composite_given_up_.insert(key).second)
                     spdlog::warn("[plan-build] composite {}: built {} times without being read; built again "
                                  "once per job end until it is read (its cohort narrows meanwhile)",
@@ -3090,6 +3171,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 int window_ms = 0;
                 std::size_t potential = 0;
                 std::vector<PooledStage> members;
+                std::vector<std::shared_ptr<Stage>> future;   // (the peers counted in `potential`, not ready yet)
             } best;
             auto better = [](const LaneCohort& candidate, const LaneCohort& current) {
                 const auto candidate_target = std::min(
@@ -3183,6 +3265,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     if (peer->oom_devices().count(card.cuda_index())) continue;
                     if (const auto pin = peer_owner->pinned_gpu(); pin && *pin != lane) continue;
                     ++candidate.potential;
+                    candidate.future.push_back(peer);
                 }
                 if (better(candidate, best)) best = std::move(candidate);
             }
@@ -3196,6 +3279,13 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     static_cast<std::size_t>(best.width);
                 if (best.members.size() < static_cast<std::size_t>(best.width)
                     && (admitted_barrier || cohort_now < deadline)) {
+                    // (while it waits: its composites planned, so the pass that forms it reads a built plan)
+                    {
+                        std::vector<std::shared_ptr<Stage>> waited;
+                        for (const auto& member : best.members) waited.push_back(member.stage);
+                        for (const auto& peer : best.future) waited.push_back(peer);
+                        plan_cohort_ahead(waited, best.members.size(), best.lane, original_inputs);
+                    }
                     std::lock_guard lock(mu_);
                     if (!admitted_barrier
                         && (!next_cohort_deadline_ || deadline < *next_cohort_deadline_))

@@ -706,6 +706,11 @@ PlacementDecision Scheduler::place(const Stage& stage,
             if (missing.unshared)
                 spdlog::debug("[placement] stage={} cuda={}: an unshared key not in this build's book: {}",
                               stage.id(), card.cuda_index(), missing.what());
+            else if (!stage.composite_members().empty())
+                // (a cohort exists from the pass that forms it: its plan is built ahead while it waits for
+                //  peers, SchedulerDriver::plan_cohort_ahead, else here, by a worker, and the cohort narrows)
+                spdlog::info("[placement] stage={} cuda={}: the cohort's plan is not built yet, built by a plan "
+                             "worker: {}", stage.id(), card.cuda_index(), missing.what());
             else
                 spdlog::info("[placement] stage={} cuda={}: built plan not remembered, rebuilt by a plan worker: {}",
                              stage.id(), card.cuda_index(), missing.what());

@@ -851,6 +851,19 @@ Work is engine-first within a tier so one build and one test round cover as much
     a loop: copy unlocked, compare and exchange locked); the retry code is one lambda. Not changed:
     a cohort whose key is given up builds its composite once a second while it waits (the only cause
     of Refused that reaches there; no lane and a stopped planner return before the composite is made).
+  - **TEST 1 (build 0f4c2350, glucose 22:00, round44_cohort) 6/6 jobs, settle 0 differences, but the fix
+    did not reach the case:** 4 cohorts formed (2 base, 2 hires), each with all three members ready in
+    one pass (`ready=3 potential=3 target=4`, window past): no barrier, so nothing was asked ahead
+    (`ahead` empty), each missed at width 3 and at 2 and ran as singles, the composites built after
+    (879/906 ms base, 522/586 ms hires). The barrier is the rarer case. FIX WRITTEN: the cohort is
+    asked where it can first be seen, in the pass that plans pending stages ahead of their inputs
+    (plan 2.4 B): the pending SDXL denoises whose producers run are known there with the inputs each
+    will get; every pair that fuses (`sdxl_denoise_fusion_compatible`, remembered once true) makes a
+    cohort, asked through the same `plan_cohort_ahead` on each card that batches, at every width from
+    all of them down to two (what the placing pass tries as it narrows). The barrier call stays.
+    A hires cohort has the base denoise and the upscale to be built in; a base cohort only its text
+    encode (its members' prompts must be encoded before they fuse), so a first base cohort of a key
+    may still narrow once.
   - **AUDIT 12 (a9380cd0) 12-18: 2 LOW fixed** (a newer book's answers now win over the older book's
     in a full merge; the merge loop ends after four changes of the book), 1 NIT left (a harmless reset).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

@@ -374,11 +374,17 @@ private:
     enum class DetachedAsk : std::uint8_t { Queued, Busy, Refused };
     DetachedAsk build_detached(std::shared_ptr<Stage> composite, std::vector<torch::Tensor> inputs, int cuda,
                         std::vector<std::shared_ptr<Stage>> members, const std::string* ahead_of = nullptr);
-    // A cohort still waiting for peers (the barrier): its composites, at the width it waits for and at the
-    // width ready now, are planned on `lane`'s card while it waits, so the pass that forms the cohort reads a
-    // built plan (plan item 2.5c). `stages`: the ready members, then the peers it waits for.
-    void plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>>& stages, std::size_t ready, int lane,
+    // A cohort that may form: its composites, at every width from all of `stages` down to two (a cohort
+    // narrows to what a card takes), are planned on `lane`'s card before it forms, so the pass that forms
+    // it reads a built plan (plan item 2.5c). Asked where a cohort can be seen coming: while its members'
+    // producers still run (the pass that plans pending stages ahead: `first_inputs` the first member's
+    // forecast inputs), and while it waits for peers at its barrier (`stages`: the ready members, then the
+    // peers it waits for).
+    void plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>>& stages, int lane,
                            const std::vector<torch::Tensor>& first_inputs);
+    // (tick thread only) Pairs of pending stages found to fuse (sdxl_denoise_fusion_compatible: a pair that
+    // fuses stays so), so the pass that plans ahead asks each pair once.
+    std::unordered_set<std::string> cohort_pairs_fusing_;
     // Placement read `composite` whole on `cuda`: its builds are no longer in a row. Any thread.
     void read_detached(const std::string& key);
     // Gives `composite` (of `width` members) the book its key's last build on each card made. Any thread.

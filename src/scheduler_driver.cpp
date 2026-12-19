@@ -1403,6 +1403,13 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     // One level deep: a stage two levels down has no committed producer plan yet.
     {
         std::unordered_set<StageId> candidates;
+        // (the pending SDXL denoises this pass could plan ahead, each with its inputs: the cohorts among them)
+        struct CohortForecast {
+            std::shared_ptr<Stage> stage;
+            std::vector<torch::Tensor> inputs;
+            std::optional<int> pin;
+        };
+        std::vector<CohortForecast> cohort_forecasts;
         for (const auto& job : wq.list_jobs()) {
             if (job->kind() == JobKind::Train || terminal_job(job)) continue;
             const auto stages = wq.stages_of(job->id());
@@ -1458,6 +1465,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                         plan::count_ahead(stage->op_tag(), unavailable);
                     continue;
                 }
+                if (sdxl_denoise_fusion_candidate(stage)) cohort_forecasts.push_back({stage, inputs, job->pinned_gpu()});
                 // (every input published already: the stage is ready by the next pass, and asked there)
                 if (!phantoms) continue;
                 pooled.insert(stage->id());
@@ -1467,6 +1475,52 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             }
         }
         std::erase_if(ahead_unavailable_noted_, [&](const StageId& id) { return !candidates.count(id); });
+        // THE COHORT IS PLANNED WHILE ITS MEMBERS' PRODUCERS RUN (plan 2.5c). A cohort's composite exists only
+        // from the pass that forms it, so its plan could never be built before that pass: the first cohort of
+        // every key missed, was built by a worker for nobody, and narrowed to single jobs meanwhile (12-18:
+        // of 6 hires cohorts 1 was placed as one; round44: 4 of 4 narrowed, their members all ready in one
+        // pass, no barrier). The stages that will fuse are known here, pending, with the inputs each will
+        // get: every cohort among them is asked now, on each card that batches, at every width.
+        if (cohort_forecasts.size() >= 2) {
+            if (cohort_pairs_fusing_.size() >= 4096) cohort_pairs_fusing_.clear();
+            const auto* dispatcher = dispatcher_for_generate();
+            for (std::size_t first = 0; dispatcher && first < cohort_forecasts.size(); ++first) {
+                const auto& leader = cohort_forecasts[first];
+                std::vector<const CohortForecast*> peers;
+                for (std::size_t other = 0; other < cohort_forecasts.size(); ++other) {
+                    if (other == first) continue;
+                    const auto& peer = cohort_forecasts[other];
+                    StageId a = leader.stage->id(), b = peer.stage->id();
+                    if (b < a) std::swap(a, b);
+                    const auto pair = a + "|" + b;
+                    bool fuses = cohort_pairs_fusing_.count(pair) > 0;
+                    if (!fuses) {
+                        // (a peer whose prompt is not encoded yet does not fuse yet: asked again next pass)
+                        try { fuses = sdxl_denoise_fusion_compatible(leader.stage, peer.stage); } catch (...) {}
+                        if (fuses) cohort_pairs_fusing_.insert(pair);
+                    }
+                    if (fuses) peers.push_back(&peer);
+                }
+                if (peers.empty()) continue;
+                std::set<int> cards;
+                for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
+                    const int lane = static_cast<int>(lane_index);
+                    if (!gpu_stage_allowed(lane, *leader.stage) || (leader.pin && *leader.pin != lane)) continue;
+                    const auto gpu_cfg = dispatcher->gpu_config(lane);
+                    const auto width = eff_batch_max(gpu_cfg, dispatcher->defaults());
+                    if (width <= 1 || eff_batch_window_ms(gpu_cfg, dispatcher->defaults()) <= 0) continue;
+                    auto& card = Gpus::instance().lane(lane).card();
+                    if (card.power_status() != Gpu::Power::Online || !cards.insert(card.cuda_index()).second) continue;
+                    std::vector<std::shared_ptr<Stage>> members{leader.stage};
+                    for (const auto* peer : peers) {
+                        if (members.size() >= static_cast<std::size_t>(width)) break;
+                        if (gpu_stage_allowed(lane, *peer->stage) && (!peer->pin || *peer->pin == lane))
+                            members.push_back(peer->stage);
+                    }
+                    plan_cohort_ahead(members, lane, leader.inputs);
+                }
+            }
+        }
     }
     std::erase_if(plan_asked_, [&](const auto& entry) { return !pooled.count(entry.first); });
 
@@ -1709,14 +1763,12 @@ std::string SchedulerDriver::composite_key(const Stage& composite, int cuda, std
     return composite.op_tag() + "@" + std::to_string(cuda) + "x" + std::to_string(width);
 }
 
-void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>>& stages, std::size_t ready,
-                                        int lane, const std::vector<torch::Tensor>& first_inputs) {
+void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>>& stages, int lane,
+                                        const std::vector<torch::Tensor>& first_inputs) {
     if (stages.size() < 2 || lane < 0) return;
     const int cuda = Gpus::instance().lane(lane).card().cuda_index();
-    // (the width it waits for, and the width ready now: what the pass places if the wait ends first)
-    std::vector<std::size_t> widths{stages.size()};
-    if (ready >= 2 && ready < stages.size()) widths.push_back(ready);
-    for (const auto width : widths) {
+    // (every width the pass that forms it may place: all of them, then one fewer each time a card refuses)
+    for (auto width = stages.size(); width >= 2; --width) {
         std::vector<std::shared_ptr<Stage>> members(stages.begin(), stages.begin() + static_cast<std::ptrdiff_t>(width));
         // (its members in id order: every ready member's pass asks, each with itself first)
         std::vector<StageId> ids;
@@ -3398,7 +3450,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                         std::vector<std::shared_ptr<Stage>> waited;
                         for (const auto& member : best.members) waited.push_back(member.stage);
                         for (const auto& peer : best.future) waited.push_back(peer);
-                        plan_cohort_ahead(waited, best.members.size(), best.lane, original_inputs);
+                        plan_cohort_ahead(waited, best.lane, original_inputs);
                     }
                     std::lock_guard lock(mu_);
                     if (!admitted_barrier

@@ -988,6 +988,12 @@ Work is engine-first within a tier so one build and one test round cover as much
     has a key per order of its members, and one order is built ahead; a job's first cohort after its
     model is prepared is asked from the encode's placement on (about 0.5 s; test 13's first cohort
     was built 25 ms before it formed). Audit 20 of the last commit runs.
+  - **AUDIT 20 (78dea2e9) 12-18: 0 CRITICAL, 0 HIGH, 0 MEDIUM; 2 LOW, 2 NIT.** Confirmed: a wrong
+    forecast of the arrival card is another key, never a plan run. Fixed: which inputs are chained is
+    kept per input (every device input of a member with one chained input was re-stood); a throw
+    while a cohort's inputs are made is counted. Kept, stated: an offer of what was remembered stays a
+    forecast "from this card" while its producers' plans cannot be read (a few ms); a cohort on
+    another card than its members' jobs is built ahead only from the producers' placement on.
   - **AUDIT 15 (91354290, 957caf6c) 12-18: 0 CRITICAL, 0 HIGH; 1 MEDIUM, 3 LOW, 2 NIT.** Confirmed: the
     three declared pictures equal what their stages publish. Fixed: a stage remembered as asked ahead
     still has its cards asked every pass (a card that refused then, or was offline, was never asked);

@@ -410,6 +410,7 @@ private:
         std::vector<torch::Tensor> inputs;   // (kept for what asks again: every likeness exact, fb::likeness)
         bool cohort = false;
         bool chained = false;   // (an input the likeness of a producer not placed then: its card was a guess)
+        std::vector<bool> chained_inputs{};   // (which of them)
     };
     static constexpr int kAheadUnpreparedAsks = 5;
     std::unordered_map<StageId, AskedAhead> asked_ahead_;

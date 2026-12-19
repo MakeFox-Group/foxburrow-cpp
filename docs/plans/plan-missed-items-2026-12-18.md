@@ -11707,3 +11707,28 @@ Order of work: engine stage 1 = E1 (Rereading, names of Ready entries only, find
 three queues), E6 for models, LoRAs and embeddings, E7 (every await_ready and bounce gone). Stage 2 = roots and
 side kinds, resolve_bundle, ready_inventory, deltas' dependants, E8. Then the bot (one FoxPlacement function,
 the Absent outcome, the namespace). Each stage: written whole, audited, one build, targeted tests T1-T10.
+
+## Tier 3 stage 1: WRITTEN 12-19 (commits 0e..21d416b1), build 70 and AUDIT 21 running
+
+Done in code (not yet built or tested):
+- E1: `HashStatus::Rereading` replaces `classification_stale`; a name and a hash index belong to a Ready entry
+  only; `await_ready`, `ready_cv_`, `wire_lora_arch` gone; `kClassifierRevisionChanges` +
+  `classification_stands` replace the `untouched_by_N` chain (one difference kept on purpose: none; a row of
+  12, of a revision below 8 or above this build's is read again, as before); three queues (`prioritized_`,
+  `reread_` by last use then path, `fresh_`); `lu` (last-use day) noted at intake, written by a hasher;
+  seven uncalled lookups removed. `find_known` was NOT added: its one stage 1 caller is `prioritize_known`,
+  which walks `by_path_` itself (a name can be a checkpoint's and a LoRA's; all are moved). E8 adds the read.
+- E6 (models, LoRAs): `validate_models_ready` returns `IntakeRefusal{code, text}`; a miss moves the file to the
+  front silently and refuses with today's text; a LoRA of another family is refused at intake, `bad_params`,
+  by `lora_family_refusal`, the one test the two resolvers keep for a file replaced after intake.
+- E7: the dispatcher's four waits, both scan bounces and `ckpt_resolve_cache_` are gone. D8 kept.
+- Hint door: `not_ready` no longer sent (`unknown_model` + prioritize).
+- Also: a file moved onto other bytes under the SAME name now tells the lists the name is gone until hashed
+  (it said nothing before); a Rereading file keeps its cache row across a move.
+Left for stage 2 (as planned): roots and side kinds, `resolve_bundle`, `default_ready`, `ready_inventory`,
+MOSS steps in classification (revision 16), embeddings in the registry, job-path hashing (C1/C2), E8.
+
+Tests owed for stage 1 (glucose, after build 70 + restart): T-a a job naming an unknown model/LoRA is refused
+at once with the old text; T-b a LoRA file touched to an older `cv` in a scratch dir goes Rereading, is not
+listed, is refused, then listed after its reread, and the second ask runs; T-c a wrong-family LoRA is refused
+`bad_params` at intake; T-d a normal round (round44_cohort.ini) still 6/6.

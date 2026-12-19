@@ -1288,7 +1288,14 @@ Work is engine-first within a tier so one build and one test round cover as much
   Seen on the way, outside 5.5 (to fix in order): the bot's /model menu listed the Z-Image models with "(1)"
   available worker, while no burrow advertises the zimage capability (glucose has the files, not the cap);
   the job was then refused "No workers are available". The menu's worker count ignores capabilities.
-  Audit 70 running; then T6 again.
+  Audit 70 (bot ac938bfb, 4cf964fb): CRITICAL, 4cf964fb removed SetWorker as unused while the claim's
+  promotion calls it (FoxQueue.Assist.cs:157): the build failed, restored (fd2414fe); the delivering worker is
+  written under the job lock, memory after the row (3e26102c).
+  T6 PASSED 12-19 06:29 (run 2): the claim's answer dropped by INJ_LOSTACK; at 8 s the bot logged `no answer
+  within 8 s ... takes no new claim until it answers`, sent the cancel by epoch, glucose logged `[cancel]
+  job=990011739 attempt=1797683306.1 outcome=ended` (the run had finished: a 3 s SDXL job), the ack ended the
+  stall at once (`answering again; takes new claims`), no MARK BURROW DOWN in the minute after. One picture,
+  the row FINISHED with worker 38 (run 1's job 990011738 kept NULL, from before the fix).
 - 5.6 NuGet packages updated where safe.
 
 ### Tier 6: smaller fixes (each still a valid finding in today's code)

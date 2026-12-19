@@ -1940,6 +1940,7 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
                                         const std::vector<std::vector<torch::Tensor>>& member_inputs, bool forecast) {
     if (stages.size() < 2 || lane < 0 || member_inputs.empty()) return;
     const auto& first_inputs = member_inputs.front();
+    const int cuda = Gpus::instance().lane(lane).card().cuda_index();
     // Each member's inputs: its own where it is ready, else what the asker forecast for it, else the first
     // member's (the fusion rules give every member the first's sizes; the only source there is for a peer
     // the asker knows nothing of, and its card then a guess). WHERE each arrives from is part of the key (a

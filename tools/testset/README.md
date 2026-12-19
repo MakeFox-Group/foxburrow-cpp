@@ -50,8 +50,10 @@ canonical fixture still has a result record, and errors or `not_run` records
 still fail the run. Set this bound to zero for complete confirmation workloads.
 
 Each run writes a manifest, per-job records, summary, daemon log window and
-tripwire matches under logs/testset. The log begins at the byte offset captured
-immediately before submission. Rotation or truncation invalidates the evidence.
+tripwire matches under logs/testset. The window begins at the mark (segment
+and offset) captured immediately before submission and is read across the
+daemon's log segments by `daemon_log.py`, the one reader; a segment removed
+before it was read, or an empty window, invalidates the evidence.
 NaN retries, degenerate latents, invalid granule transitions, failed unmaps and
 device faults fail the run even if results were delivered. Review the saved
 window for other failures; the matcher is not exhaustive.

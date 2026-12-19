@@ -28,7 +28,7 @@ SSH uses `makefoxbot` with the existing local SSH key authentication. Use the
 addresses below; do not assume the hostnames resolve. The established key is
 `~/.ssh/id_ed25519`; never copy key material or credentials into this repository.
 
-| Host | Address | Executable | Config | Live log |
+| Host | Address | Executable | Config | Live log (symlink to the live segment) |
 | --- | --- | --- | --- | --- |
 | glucose | local | `/home/makefoxbot/dev/foxburrow-cpp/build/foxburrowd` | `/home/makefoxbot/dev/foxburrow-cpp/conf/foxburrow.ini` | `/home/makefoxbot/dev/foxburrow-cpp/logs/foxburrowd.log` |
 | maltose | `10.0.2.192` | `/usr/foxburrow/bin/foxburrowd` | `/usr/foxburrow/conf/settings.ini` | `/usr/foxburrow/logs/foxburrowd.log` |
@@ -41,6 +41,20 @@ are `/home/makefoxbot/foxburrow-cpp`; all three reachable remote checkouts
 reported `1de9a24`. Maltose runs an installed binary outside that checkout.
 Lactose returned `No route to host`; historical paths must not be treated as
 verified. Its 5080 was moved into glucose, which now serves a 5080 and 5090.
+
+The live log is a symlink to the live segment. The engine writes its own log
+(`[server] log_dir`, default `logs/` under the working directory):
+`foxburrowd-<RUN>-<SEQ>.log` segments, RUN the process start in UTC and SEQ
+from 0001 within the run, each opening with a header line (pid, host,
+executable and its mtime, the previous segment) and each closed one ending with
+the name of its successor. A segment closes at a 32nd of `log_keep_gib`
+(default 8 GiB, so 256 MiB) and the oldest closed segments are removed past the
+budget (`[log] removed` lines); 0 keeps everything. `foxburrowd.crash.log` sits
+beside them and is never rotated or removed. `GET /api/v1/status` has a `log`
+object (run, live segment, kept bytes, lost lines). Read a run or a window with
+`tools/testset/daemon_log.py` (`run`, `mark`, `since`), never by byte offsets
+into the symlink. A plain `foxburrowd.log` from an older engine is renamed to
+`foxburrowd-legacy-<mtime>.log` at the first start and kept.
 
 Use `systemctl show foxburrow -p MainPID -p ExecMainStartTimestamp -p ExecStart`
 and `/proc/<pid>/exe`, `/proc/<pid>/fd/1` to verify execution and log locations.

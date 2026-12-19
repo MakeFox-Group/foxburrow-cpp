@@ -69,8 +69,8 @@ A reader with no other context should be able to resume the work from here.
   with in-flight work and backtraces. SIGTERM entries are restarts, not
   faults.
 - **Thermal trace**: `logs/gpu_thermal.csv`.
-- **Restart**: `bin/restart_burrow.sh` (condition-based; picks the next
-  `run<N>.log`, waits for CUDA teardown and for the API to answer).
+- **Restart**: `systemctl restart foxburrow` (`bin/restart_burrow.sh` was
+  deleted 2026-12-19, plan 8.4: it bypassed systemd and used pkill).
 - **Status**: `curl -s http://127.0.0.1:15888/api/v1/status` (includes
   staging-ring stats, slots table, VRAM figures).
 - Build: standard CMake tree, `cmake --build build -j32` from repo root.

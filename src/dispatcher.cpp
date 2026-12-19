@@ -355,7 +355,7 @@ void Dispatcher::warm_pinned_models() {
                 try {
                     if (upscalers_avail.count(m)) (void)prepare_upscaler(m);
                     else if (bgrs_avail.count(m)) (void)prepare_bgremover(m);
-                    else if (embedders_avail.count(m)) (void)global_embedder_cache().prepare(m);
+                    else if (embedders_avail.count(m)) (void)prepare_embedder(m);
                     else (void)global_text_embedder_cache().prepare(m);
                     spdlog::info("dispatcher: prepared {} auxiliary source '{}'", mode, m);
                 } catch (const std::exception& error) {

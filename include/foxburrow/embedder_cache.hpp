@@ -9,21 +9,14 @@
 //                                                   their checkpoint names)
 // tools/llm/extract_vision_tower.py writes that file from a Gemma 4 checkpoint.
 // A directory there that holds any Qwen3 (text_embedder.hpp, is_qwen3_dir: a
-// text embedder, TextEmbedderCache's, or not) is never a tower.
+// text embedder, the text-embedder kind's, or not) is never a tower.
 
-#include "foxburrow/content_key.hpp"
 #include "foxburrow/gemma4_vision.hpp"
-#include "foxburrow/residency.hpp"
 
 #include <torch/torch.h>
 
-#include <filesystem>
 #include <memory>
-#include <shared_mutex>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 namespace foxburrow {
 
@@ -31,44 +24,17 @@ class ModelBase;
 class Gpu;
 struct StageResourcePlan;
 
-// One card's copy of a tower.
-struct LoadedEmbedder {
-    gemma4::Gemma4VisionTower tower{nullptr};
-    gemma4::VisionWeights weights;
-    std::size_t bytes = 0;
-};
-
-// The encode stage's exact plan for an image of this patch grid on `card`.
 StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
                                          std::int64_t patches_high, std::int64_t patches_wide);
-// The encoder identity (§6.2) of a prepared tower: computed once from its
-// host master, the same digest the LLM card computes from its checkpoint.
+// The encoder identity the prepared tower's encodings carry.
 const std::string& embedder_identity(const std::shared_ptr<ModelBase>& prepared);
 
-class EmbedderCache {
-public:
-
-    // Names of all discoverable towers.
-    std::vector<std::string> available_names() const;
-
-    // CPU preparation: resolves the file and produces the host master.
-    // An empty name takes the first tower found.
-    std::shared_ptr<ModelBase> prepare(const std::string& name);
-    // True when prepare(name) will not read the disk.
-    bool is_warm(const std::string& name) const;
-
-    // The card's copy, from this stage's admitted plan.
-    std::shared_ptr<LoadedEmbedder> get(const std::string& name, torch::Device device);
-
-    void pin_model(const std::string& name, torch::Device device);
-    bool is_pinned(const std::string& name, torch::Device device) const;
-
-private:
-    mutable std::shared_mutex meta_mu_;
-    std::unordered_set<std::string> pinned_;
-    std::unordered_map<std::string, ContentKey> prepared_keys_;   // name -> last pooled key
-};
-
-EmbedderCache& global_embedder_cache();
+// THE VISION-EMBEDDER KIND (plan 9.1; model_loader.hpp is the loader). An empty name is the kind's default.
+// CPU preparation: the Ready unit's bf16 host master and identity, pooled by content.
+std::shared_ptr<ModelBase> prepare_embedder(const std::string& name);
+// Whether prepare_embedder(name) would read no disk.
+bool embedder_is_warm(const std::string& name);
+// This stage's prepared tower on `device` (loaded when absent). Inside a GPU stage whose preparation owned it.
+gemma4::Gemma4VisionTower embedder_on(torch::Device device, const std::string& name);
 
 }  // namespace foxburrow

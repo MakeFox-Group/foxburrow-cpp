@@ -3,6 +3,7 @@
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/embedder_cache.hpp"
 #include "foxburrow/gemma4_vision.hpp"
+#include "foxburrow/model_registry.hpp"   // default_unit_name
 #include "foxburrow/work_queue.hpp"
 
 #include <atomic>
@@ -16,12 +17,13 @@ std::shared_ptr<EmbedJob> submit_local_embed(EncodedImageBytes image) {
     auto* dispatcher = dispatcher_for_generate();
     if (!dispatcher || !dispatcher->capability_enabled_anywhere(kCapEmbed))
         throw NoEncoder("this burrow has no card that can encode images");
-    const auto towers = global_embedder_cache().available_names();
-    if (towers.empty()) throw NoEncoder("this burrow has no vision encoder installed");
+    // (the kind's one empty-name rule: the tower a request naming none is given)
+    const auto tower = default_unit_name(ModelKind::VisionEmbedder);
+    if (tower.empty()) throw NoEncoder("this burrow has no vision encoder installed");
     static std::atomic<std::uint64_t> next{1};
     auto job = std::make_shared<EmbedJob>(
         "llm-embed-" + std::to_string(next.fetch_add(1, std::memory_order_relaxed)),
-        ModelRef{ModelFamily::Unknown, ModelSubkind::Gemma4Vision, towers.front()},
+        ModelRef{ModelFamily::Unknown, ModelSubkind::Gemma4Vision, tower},
         std::move(image), gemma4::kMaxSoftTokens, /*exclusive=*/true);
     // A conversation is waiting on it: forced from the first pass.
     job->set_urgency_budget_ms(1.0);

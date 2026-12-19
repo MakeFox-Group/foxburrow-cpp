@@ -1,30 +1,24 @@
 #include "foxburrow/plan_cache.hpp"
-#include "foxburrow/model_registry.hpp"
 #include "foxburrow/embedder_cache.hpp"
 
-#include "foxburrow/content_digest.hpp"
-#include "foxburrow/cuda_allocator.hpp"
-#include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/gpu.hpp"
-#include "foxburrow/gpus.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
-#include "foxburrow/model_base.hpp"
-#include "foxburrow/model_cache.hpp"
+#include "foxburrow/model_loader.hpp"
+#include "foxburrow/model_registry.hpp"
 #include "foxburrow/model_source.hpp"
-#include "foxburrow/module_bytes.hpp"
-#include "foxburrow/residency.hpp"
+#include "foxburrow/safetensors.hpp"
 #include "foxburrow/shape_module_construction.hpp"
-#include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or
 #include "foxburrow/stage_resource_plan.hpp"
-#include "foxburrow/text_embedder.hpp"   // is_qwen3_dir: those directories are not towers
 #include "foxburrow/weights.hpp"
 
 #include <spdlog/spdlog.h>
 
-#include <set>
-
 namespace foxburrow {
+
+// THE VISION-EMBEDDER KIND (plan 9.1): the Gemma 4 vision tower from one Ready unit, its bf16 master made in
+// preparation with the encoder identity the encodings carry (its facts), every device copy built and poured by
+// the one loader (model_loader.hpp).
 
 namespace {
 
@@ -33,125 +27,54 @@ gemma4::Gemma4VisionTower shape_tower() {
     return gemma4::Gemma4VisionTower();
 }
 
-}  // namespace
+struct EmbedderFacts { std::string identity; };
 
-// The tower's master: one per weight file, in the embedder pool, with the
-// per-card tower as a DeviceCopy underneath (the bgremover's shape).
-class EmbedderModel final : public Model<LoadedEmbedder> {
-public:
-    using PinPredicate = std::function<bool(int cuda_index)>;
-    EmbedderModel(ContentKey key, ModelSource source, std::string label, PinPredicate pinned)
-        : Model<LoadedEmbedder>(std::move(key)), source_(std::move(source)), label_(std::move(label)),
-          pinned_(std::move(pinned)) {}
+ContentKey embedder_key(const ModelEntry& unit) { return unit_key(unit, ModelSubkind::Gemma4Vision, c10::kBFloat16); }
 
-    const std::string& identity() const noexcept { return identity_; }
-
-    void produce_host_master() {
-        SafetensorsFile::TensorPreparations transforms;
-        for (const auto& name : source_.keys()) {
-            const auto entry = source_.get(name);
-            if (c10::isFloatingType(safetensors_dtype_to_torch(entry->dtype))) transforms.emplace_back(name, c10::kBFloat16);
-        }
-        auto source_owner = source_.prepare(key().ref, transforms);
-        const auto file = source_.read();
-        const auto shape = shape_tower();
-        auto weights = std::make_shared<Weights>(label_, "", c10::kBFloat16, file->home_node());
-        for (const auto& kv : shape->named_parameters(true)) {
-            const auto entry = file->get(kv.key());
-            if (!entry || entry->shape != kv.value().sizes().vec())
-                throw std::runtime_error("vision tower tensor missing or of the wrong shape: " + kv.key());
-            auto tensor = file->materialize_ready(kv.key(), c10::kBFloat16);
-            weights->retain_storage(file->storage_for(tensor.const_data_ptr()));
-            weights->insert(kv.key(), std::move(tensor));
-        }
-        weights->finalize();
-        // The identity the encodings carry: the same digest the LLM card makes
-        // from its checkpoint's tower.
-        identity_ = gemma4::vision_encoder_identity([&](const std::string& name) {
-            const auto* t = weights->get(name);
-            if (!t) throw std::runtime_error("vision tower tensor missing: " + name);
-            return *t;
-        });
-        spdlog::info("embedder: '{}' prepared, encoder identity {}", label_, identity_);
-        set_master(std::move(weights));
-    }
-
-protected:
-    DeviceCopy materialise(Gpu& g) override {
-        fb::AllocOwnerScope _own(alloc_owner_ref());
-        // Weights lifetime and a named tenant, as every resident component.
-        fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
-        fb::WeightTenantScope _fb_tenant(component_tenant(label_, "gemma4_vision"));
-        const torch::Device dev = g.device();
-        spdlog::info("embedder: loading '{}' on {}", label_, dev.str());
-        ComponentLoadScope load_scope(StageKind::LOAD_EMBED, stage_model_or(label_));
-        TORCH_CHECK(master(), "embedder '", label_, "': host master is absent");
-
-        auto loaded = std::make_shared<LoadedEmbedder>();
-        loaded->tower = shape_tower();
-        const auto stats = restore_module_from_host(*loaded->tower, *master(), dev, c10::kBFloat16);
-        if (!stats.missing.empty() || !stats.shape_mismatches.empty())
-            throw std::runtime_error("vision tower host master and device structure disagree");
-        loaded->tower->eval();
-        loaded->weights = loaded->tower->weights();
-        loaded->bytes = resident_module_bytes(*loaded->tower, dev);
-        const std::size_t footprint = loaded->bytes;
-
-        DeviceCopy copy(loaded, footprint);
-        publish_writer_fence(copy.mutation_mu_ptr(), dev);
-        if (g.has_residency()) {
-            ComponentTenancy re;
-            re.family = "embedder";
-            re.subkind = "gemma4_vision";
-            re.label = label_;
-            re.pinned_by_policy = pinned_ && pinned_(g.cuda_index());
-            re.bytes = footprint;
-            re.payload = key().hash;
-            // Release, not merely report (see BgremoverModel).
-            std::weak_ptr<ModelBase> wself = this->weak_from_this();
-            re.unload = [wself, idx = g.cuda_index()]() -> bool {
-                const auto self = wself.lock();
-                return !self || self->drop_copy_idx(idx);
-            };
-            copy.set_token(g.register_model(std::move(re)));
-        }
-        return copy;
-    }
-
-private:
-    ModelSource source_;
-    std::string label_;
-    PinPredicate pinned_;
-    std::string identity_;
-};
-
-namespace {
-
-std::string make_key(const std::string& name, torch::Device device) {
-    return name + "|" + device.str();
-}
-
-std::shared_ptr<EmbedderModel> as_embedder(const std::shared_ptr<ModelBase>& prepared) {
-    auto model = std::dynamic_pointer_cast<EmbedderModel>(prepared);
-    if (!model || !model->master()) throw std::logic_error("embed planning requires the prepared vision tower");
+std::shared_ptr<ModelBase> produce_embedder(const ModelEntry& unit, const ContentKey& key) {
+    const ModelSource source(content_identity(unit));
+    SafetensorsFile::TensorPreparations transforms;
+    for (const auto& name : source.keys())
+        if (c10::isFloatingType(safetensors_dtype_to_torch(source.get(name)->dtype)))
+            transforms.emplace_back(name, c10::kBFloat16);
+    auto source_owner = source.prepare(key.ref, transforms);
+    const auto file = source.read();
+    const auto shape = shape_tower();
+    auto weights = std::make_shared<Weights>(master_from_module(*file, *shape, unit.name, c10::kBFloat16,
+        [](const std::string&, const torch::Tensor&) { return c10::kBFloat16; }, /*buffers=*/false));
+    // The identity the encodings carry: the same digest the LLM card makes from its checkpoint's tower.
+    EmbedderFacts facts{gemma4::vision_encoder_identity([&](const std::string& name) {
+        const auto* tensor = weights->get(name);
+        if (!tensor) throw std::runtime_error("vision tower tensor missing: " + name);
+        return *tensor;
+    })};
+    spdlog::info("embedder: '{}' prepared, encoder identity {}", unit.name, facts.identity);
+    LoadRecipe<gemma4::Gemma4VisionTower> recipe;
+    recipe.build = [](gemma4::Gemma4VisionTower& tower, const LoadContext&) { tower = shape_tower(); };
+    recipe.finish = [](gemma4::Gemma4VisionTower& tower, const LoadContext&) { tower->eval(); };
+    auto model = std::make_shared<Model<gemma4::Gemma4VisionTower>>(key,
+        LoadSpec{.subkind = ModelSubkind::Gemma4Vision, .label = unit.name, .dtype = c10::kBFloat16,
+                 .load_stage = StageKind::LOAD_EMBED},
+        std::move(recipe), std::move(facts));
+    model->set_master(std::move(weights));
     return model;
 }
 
 }  // namespace
 
 const std::string& embedder_identity(const std::shared_ptr<ModelBase>& prepared) {
-    return as_embedder(prepared)->identity();
+    return facts_of<EmbedderFacts>(prepared).identity;
 }
 
 StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
                                          std::int64_t patches_high, std::int64_t patches_wide) {
-    const auto model = as_embedder(prepared);
     try {
         gemma4::check_vision_grid(patches_high, patches_wide);
     } catch (const std::invalid_argument& e) {   // (a planning invariant, never the picture's fault)
         throw std::logic_error(std::string("embed planning: ") + e.what());
     }
-    const auto source = model->master();
+    const auto source = model_of<gemma4::Gemma4VisionTower>(prepared)->master();
+    if (!source) throw std::logic_error("embed planning requires the prepared vision tower");
     // The patch grid's sides are the template's symbols (whole 3x3 blocks: their residue mod 3 is 0).
     auto plans = shared_model_plans("embed", "gemma4_vision", prepared, card,
         {{"patches_high", patches_high, gemma4::kVisionPool}, {"patches_wide", patches_wide, gemma4::kVisionPool}},
@@ -180,87 +103,23 @@ StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepa
     return std::move(plans.front());
 }
 
-std::vector<std::string> EmbedderCache::available_names() const {
-    return ready_unit_names(ModelKind::VisionEmbedder);
+std::shared_ptr<ModelBase> prepare_embedder(const std::string& name) {
+    require_preparation_thread("vision tower");
+    const auto unit = ready_unit_named(ModelKind::VisionEmbedder, name, "vision encoder");
+    const auto key = embedder_key(unit);
+    return ModelCache::system().pool_for(key.type()).get_or_produce(
+        key, [&]() -> std::shared_ptr<ModelBase> { return produce_embedder(unit, key); });
 }
 
-std::shared_ptr<ModelBase> EmbedderCache::prepare(const std::string& requested) {
-    if (fb::ExecutionScope::current()) throw std::logic_error("vision tower preparation cannot occupy GPU execution");
-    std::string name = requested;
-    if (name.empty()) {
-        name = default_unit_name(ModelKind::VisionEmbedder);
-        if (name.empty()) throw std::runtime_error("no vision encoders installed");
-    }
-    EmbedderModel::PinPredicate pin_pred = [this, name](int cuda_index) {
-        const std::string k = make_key(name, torch::Device(torch::kCUDA, cuda_index));
-        std::shared_lock lk(meta_mu_);
-        return pinned_.count(k) > 0;
-    };
-    const auto unit = ready_unit(ModelKind::VisionEmbedder, name);
-    if (!unit) throw std::runtime_error("vision encoder not found: '" + name + "'");
-
-    const ModelSource source(content_identity(*unit));
-    ContentKey key;
-    key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Gemma4Vision, name};
-    key.hash = component_representation_hash(payload_hash_of(source.content_tag()), c10::kBFloat16, "gemma4_vision");
-    {
-        std::unique_lock lk(meta_mu_);
-        prepared_keys_[name] = key;
-    }
-    return ModelCache::system().pool_for(key.type()).get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
-        auto m = std::make_shared<EmbedderModel>(key, source, name, pin_pred);
-        m->produce_host_master();
-        return m;
-    });
+bool embedder_is_warm(const std::string& name) {
+    const auto unit = ready_unit_or_default(ModelKind::VisionEmbedder, name);
+    return unit && prepared_is_warm(embedder_key(*unit));
 }
 
-bool EmbedderCache::is_warm(const std::string& requested) const {
-    std::string name = requested;
-    if (name.empty()) {
-        name = default_unit_name(ModelKind::VisionEmbedder);
-        if (name.empty()) return false;
-    }
-    ContentKey key;
-    {
-        std::shared_lock lk(meta_mu_);
-        const auto found = prepared_keys_.find(name);
-        if (found == prepared_keys_.end()) return false;
-        key = found->second;
-    }
-    auto& pool = ModelCache::system().pool_for(key.type());
-    return static_cast<bool>(pool.get(key)) || pool.producing(key);
-}
-
-std::shared_ptr<LoadedEmbedder> EmbedderCache::get(const std::string& name, torch::Device device) {
+gemma4::Gemma4VisionTower embedder_on(torch::Device device, const std::string& name) {
     if (!device.is_cuda()) throw std::invalid_argument("vision tower device copy requires CUDA");
-    const auto plan = StageResourcePlanScope::current();
-    if (!plan) throw std::logic_error("vision tower GPU execution has no admitted resource plan");
-    for (const auto& candidate : plan->prepared_models) {
-        const auto master = std::dynamic_pointer_cast<EmbedderModel>(candidate);
-        if (master && (name.empty() || master->key().ref.label == name))
-            return master->copy_on(Gpus::instance().card(device.index())).ptr_as<LoadedEmbedder>();
-    }
-    throw std::logic_error("vision tower GPU execution has no matching prepared source");
-}
-
-void EmbedderCache::pin_model(const std::string& name, torch::Device device) {
-    {
-        std::unique_lock wl(meta_mu_);
-        pinned_.insert(make_key(name, device));
-    }
-    Gpu& card = Gpus::instance().card(device.index());
-    for (const auto& e : card.residency_snapshot())
-        if (e.family == "embedder" && e.label == name) card.pin_model(e.token, true, /*policy=*/true);
-}
-
-bool EmbedderCache::is_pinned(const std::string& name, torch::Device device) const {
-    std::shared_lock rl(meta_mu_);
-    return pinned_.count(make_key(name, device)) > 0;
-}
-
-EmbedderCache& global_embedder_cache() {
-    static EmbedderCache inst;
-    return inst;
+    const auto master = model_of<gemma4::Gemma4VisionTower>(prepared_from_plan(ModelSubkind::Gemma4Vision, name));
+    return device_copy(master, Gpus::instance().card(device.index())).as<gemma4::Gemma4VisionTower>();
 }
 
 }  // namespace foxburrow

@@ -536,8 +536,8 @@ public:
         input.patches_high = rows;
         input.patches_wide = columns;
         const auto prepared = prepared_model();
-        const auto tower = global_embedder_cache().get(prepared->key().ref.label, device);
-        const auto encoding = transfer_prepared_tensor(gemma4::encode_image(tower->weights, input), torch::Device(torch::kCPU));
+        const auto tower = embedder_on(device, prepared->key().ref.label);
+        const auto encoding = transfer_prepared_tensor(gemma4::encode_image(tower->weights(), input), torch::Device(torch::kCPU));
         JobResult result;
         result.content_type = "application/octet-stream";
         const auto* bytes = static_cast<const std::uint8_t*>(encoding.data_ptr());
@@ -569,7 +569,7 @@ public:
         for (int slot = 0; slot < 4; ++slot) declare_output({slot, 1});
     }
     StageRole role() const override { return StageRole::Prep; }
-    bool prep_is_warm() const override { return global_embedder_cache().is_warm(model_ref().label); }
+    bool prep_is_warm() const override { return embedder_is_warm(model_ref().label); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();
@@ -591,7 +591,7 @@ public:
         }
         image_.reset();
         auto storage = std::make_shared<PreparedHostStorage>();
-        storage->owners.push_back(global_embedder_cache().prepare(model_ref().label));
+        storage->owners.push_back(prepare_embedder(model_ref().label));
         target->set_geometry(rgb.size(0), rgb.size(1), input.patches_high.traced_value() * gemma4::kVisionPatch,
                              input.patches_wide.traced_value() * gemma4::kVisionPatch);
         target->set_host_preparation(std::move(storage));

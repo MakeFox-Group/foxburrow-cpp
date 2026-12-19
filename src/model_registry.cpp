@@ -3546,6 +3546,17 @@ std::optional<ModelEntry> ModelRegistry::default_checkpoint() const {
     return first ? std::optional<ModelEntry>{*first} : std::nullopt;
 }
 
+std::vector<ModelEntry> ModelRegistry::ready_checkpoints() const {
+    std::vector<ModelEntry> out;
+    {
+        std::shared_lock lock(mu_);
+        out.reserve(ckpt_by_lname_.size());
+        for (const auto& [lname, e] : ckpt_by_lname_) out.push_back(*e);   // (every owner of a name is Ready)
+    }
+    std::sort(out.begin(), out.end(), [](const ModelEntry& a, const ModelEntry& b) { return a.name < b.name; });
+    return out;
+}
+
 std::filesystem::path ModelRegistry::private_lora_dir() const {
     if (lora_dirs_.empty()) return {};
     return lora_dirs_.front() / kPrivateLoraDirName;

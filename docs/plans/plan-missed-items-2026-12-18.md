@@ -12057,3 +12057,13 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   becoming ready or leaving takes its family's checkpoints with it in the same frame; `/taggers`,
   `/bgremovers`, `limits.upscalers` read the inventory; one `advertisement_json` for the status frame
   and the welcome; T6 (the snapshot's cost, measured).
+
+### Tier 3 stage 2.5b as written (12-19, not built): the deltas' dependants
+- `InventoryDeltaBroadcaster`: a changed checkpoint name is added only when its family's parts resolve
+  (`resolve_bundle` on the live registry, once per family per frame; `ModelRegistry::ready_checkpoints`).
+- A family whose parts became ready or stopped being since the last frame: every checkpoint of it (a
+  plain MOSS DiT's run-time variant with it) is added or removed in the same frame. A part's own
+  ModelReady / ModelRemoved is what wakes the loop; a part that is a single named file (no such event)
+  is followed by the settle's full inventory, and the next frame's comparison is then a no-op.
+- `/taggers`, `/bgremovers`, `/upscalers`, `limits.upscalers`: these already read the registry's Ready
+  units (stage 2.2); nothing to change. One `advertisement_json` and T6: still open.

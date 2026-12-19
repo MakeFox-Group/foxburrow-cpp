@@ -666,6 +666,8 @@ public:
     // The checkpoint a request that names none is given: the first Ready one by name. Chosen ONCE, at
     // intake, and written into the request, so what runs is the file intake checked.
     std::optional<ModelEntry> default_checkpoint() const;
+    // Every checkpoint that owns its name (each Ready), by name: a few hundred at most.
+    std::vector<ModelEntry> ready_checkpoints() const;
 
     // The Ready catalogue LoRAs as whole entries, by name (no architecture given: of every one). For
     // the REST lists' ?full=1 view alone: every other list is the inventory's (ready_inventory.hpp),

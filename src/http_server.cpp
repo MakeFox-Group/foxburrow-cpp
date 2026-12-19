@@ -1778,19 +1778,37 @@ private:
                 rekeyed_to.insert(new_name);
             }
 
+            // A CHECKPOINT IS LISTED ONLY WITH ITS FAMILY'S PARTS, here as in the full inventory
+            // (ready_inventory.hpp), by the resolver the job uses: once per family, on the registry as
+            // it is now.
+            const auto checkpoints_now = reg.ready_checkpoints();
+            std::map<foxburrow::ModelFamily, bool> family_listed;
+            for (const auto& e : checkpoints_now) {
+                const auto family = foxburrow::family_of(e.kind);
+                if (!family_listed.count(family))
+                    family_listed[family] = foxburrow::resolve_bundle(reg, e, foxburrow::BundleAsk{}).missing.empty();
+            }
+            const auto listed = [&](const ModelEntry& e) {
+                const auto known = family_listed.find(foxburrow::family_of(e.kind));
+                return known != family_listed.end() && known->second;
+            };
+            const bool distill_now = foxburrow::moss_distill_available();
+            const std::string distill_suffix = distill_now ? foxburrow::moss_settings().distill_suffix : std::string();
+
             nlohmann::json add_arr = nlohmann::json::array();
             nlohmann::json rm_arr = nlohmann::json::array();
             for (const auto& [name, owners] : current) {
                 auto checkpoint = owners.checkpoint;
-                bool checkpoint_ready = checkpoint.has_value();   // (a name is a Ready entry's)
+                // (a name is a Ready entry's; one whose family's parts are not ready is not listed)
+                bool checkpoint_ready = checkpoint.has_value() && listed(*checkpoint);
                 // A MOSS DiT is offered as the full inventory offers it: with its
                 // baked step count (the entry's own), and its run-time variant
                 // beside a plain file.
                 std::optional<ModelEntry> moss_variant;
                 if (checkpoint_ready && checkpoint->kind == ModelKind::MossDiT) {
-                    if (checkpoint->moss_steps == 0 && foxburrow::moss_distill_available()) {
+                    if (checkpoint->moss_steps == 0 && distill_now) {
                         moss_variant = *checkpoint;
-                        moss_variant->name += foxburrow::moss_settings().distill_suffix;
+                        moss_variant->name += distill_suffix;
                         moss_variant->moss_steps = foxburrow::kMossDistillSteps;
                     }
                 }
@@ -1822,6 +1840,33 @@ private:
                 if (!checkpoint_ready && !lora_ready && !rekeyed_from.count(name))
                     rm_arr.push_back(name);  // Pending owners announce again at Ready.
             }
+
+            // DEPENDANTS. A family whose parts became ready, or stopped being, since this loop last
+            // looked: its checkpoints join or leave in THIS frame, so no frame lists a model whose
+            // part is gone and none waits for a full inventory to list one whose part arrived. (The
+            // names this frame already decided above are not said twice. A family seen for the first
+            // time is as the full inventory listed it.)
+            for (const auto& [family, now] : family_listed) {
+                const auto before = families_listed_.find(family);
+                if (before == families_listed_.end() || before->second == now) continue;
+                for (const auto& e : checkpoints_now) {
+                    if (foxburrow::family_of(e.kind) != family || current.count(name_key(e.name))) continue;
+                    const bool variant = e.kind == ModelKind::MossDiT && e.moss_steps == 0 && distill_now;
+                    if (now) {
+                        add_arr.push_back(entry_to_slim_json(e));
+                        if (variant) {
+                            ModelEntry distilled = e;
+                            distilled.name += distill_suffix;
+                            distilled.moss_steps = foxburrow::kMossDistillSteps;
+                            add_arr.push_back(entry_to_slim_json(distilled));
+                        }
+                    } else {
+                        rm_arr.push_back(e.name);
+                        if (variant && !reg.find_lora(e.name + distill_suffix)) rm_arr.push_back(e.name + distill_suffix);
+                    }
+                }
+            }
+            families_listed_ = std::move(family_listed);
 
             const bool private_changed = private_now.hashes != private_hashes_sent_;
             private_names_ = std::move(private_keys);
@@ -1868,6 +1913,8 @@ private:
     // The loop thread's own: the private LoRA names (lower case) as it last
     // saw them, and the hashes the last frame carried.
     std::set<std::string> private_names_;
+    // Which families' parts resolved when the loop last looked (the dependants' rule above).
+    std::map<foxburrow::ModelFamily, bool> families_listed_;
     std::vector<std::string> private_hashes_sent_;
     // The embedding hashes as every session last learnt them (welcome or the
     // last frame that carried them). Set at install, from the same registry the

@@ -194,15 +194,6 @@ struct RuntimeTuning {
     // blocks, which can stop two components evicting each other every job.
     // [minimax_h3] text_encoder — filename inside <models>/minimax_h3/text_encoders/.
     std::string h3_text_encoder = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
-    // [minimax_h3] dit — filename inside <models>/minimax_h3/.
-    //
-    // The path used to be a hardcoded "minimax_h3_fl2va_pruned_nvfp4.safetensors"
-    // in the pipeline, which prod stopped selecting some time ago (its
-    // VideoModelH3 row names the w4a8 build) -- so the SIZE MEASUREMENT that the
-    // ledger evicts against was reading a file no job loads. Configurable for the
-    // same reason the encoder is: which checkpoint runs is a per-burrow choice,
-    // and the daemon should be able to say which one it measured.
-    std::string h3_dit = "minimax_h3_fl2va_pruned_w4a8_mixed.safetensors";
     // [minimax_h3] sage — SageAttention2++ for the H3 DiT's packed self-attention.
     bool h3_sage = true;
     // [minimax_h3] sage3 -- FP4 attention on non-edge steps (hybrid recipe).

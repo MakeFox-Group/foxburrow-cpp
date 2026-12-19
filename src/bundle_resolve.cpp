@@ -34,6 +34,10 @@ BundleParts resolve_bundle(const ModelRegistry& registry, const ModelEntry& mode
             parts.missing = std::string(what) + " " + path.filename().string() + " is not ready yet (still being hashed)";
             parts.missing_file = path;
             parts.retry = true;
+        } else if (registry.read_failed_file(path)) {
+            parts.missing = std::string(what) + " " + path.filename().string() +
+                            " could not be read on this burrow (it is tried again)";
+            parts.retry = true;
         } else {
             parts.missing = "this burrow does not have " + std::string(what) + " " + path.filename().string();
         }
@@ -44,8 +48,9 @@ BundleParts resolve_bundle(const ModelRegistry& registry, const ModelEntry& mode
                              ModelRegistry::ReadyPick pick = ModelRegistry::ReadyPick::First) {
         slot = registry.first_ready(kind, pick);
         if (!slot) {
-            // (a file being read is of no kind yet: while any is, one of them may be this part)
-            parts.retry = registry.reading_files();
+            // (a file being read is of no kind yet: while one that may be this part is, the job is
+            // tried again)
+            parts.retry = registry.reading_files(kind);
             parts.missing = "no " + std::string(what) + " is ready on this burrow" +
                             (parts.retry ? " yet (files are still being hashed)" : "");
         }

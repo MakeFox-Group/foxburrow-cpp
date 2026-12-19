@@ -1802,10 +1802,9 @@ private:
             for (const auto& [name, owners] : current) {
                 auto checkpoint = owners.checkpoint;
                 bool checkpoint_ready = checkpoint.has_value();   // (a name is a Ready entry's)
-                // A MOSS DiT is offered as the full inventory offers it
-                // (moss_offered_checkpoints): with its baked step count, its
-                // run-time variant beside a plain file, and not at all when its
-                // header cannot be read.
+                // A MOSS DiT is offered as the full inventory offers it: with its
+                // baked step count (the entry's own), and its run-time variant
+                // beside a plain file.
                 std::optional<ModelEntry> moss_variant;
                 if (checkpoint_ready && checkpoint->kind == ModelKind::MossDiT) {
                     if (checkpoint->moss_steps == 0 && foxburrow::moss_distill_available()) {

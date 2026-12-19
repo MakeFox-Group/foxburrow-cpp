@@ -600,10 +600,11 @@ void MinimaxH3Pipeline::unload_dit() {
     dit_token_ = kNoTenant;
     dit_ = MinimaxH3DiT{nullptr};
     dit_sig_.reset();
-    // Bundle-derived payload, not only this lane's memory — see unload_text.
+    // Bundle-derived payload, not only this lane's memory — see unload_text. (A release never
+    // throws for a bundle without the part: then only what this lane recorded is dropped.)
     {
-        const ModelSource& ds = Bundle::part(bundle_.primary, "H3 DiT");
-        const auto tag = ds.known_content_tag();
+        const ModelSource& ds = bundle_.primary;
+        const auto tag = ds ? ds.known_content_tag() : std::nullopt;
         const auto want = tag ? payload_hash_of(*tag + ":h3_dit" + bundle_.h3_auxiliary_identity) : ComponentPayloadHash{};
         if (want.valid()) h3_dit_cache().drop(want, device_, dtype_);
         if (dit_payload_ != ComponentPayloadHash{} && dit_payload_ != want)
@@ -699,10 +700,11 @@ void MinimaxH3Pipeline::unload_vvae() {
     // evicted while the driver still holds every byte.
     vvae_token_ = kNoTenant;
     vvae_ = MinimaxH3VideoVAE{nullptr};
-    // Bundle-derived payload, not only this lane's memory — see unload_text.
+    // Bundle-derived payload, not only this lane's memory — see unload_text. (A release never
+    // throws for a bundle without the part: then only what this lane recorded is dropped.)
     {
-        const ModelSource& vs = Bundle::part(bundle_.vae, "H3 video VAE");
-        const auto tag = vs.known_content_tag();
+        const ModelSource& vs = bundle_.vae;
+        const auto tag = vs ? vs.known_content_tag() : std::nullopt;
         const auto want = tag ? payload_hash_of(*tag + ":h3_vvae") : ComponentPayloadHash{};
         if (want.valid()) h3_vvae_cache().drop(want, device_, dtype_);
         if (vvae_payload_ != ComponentPayloadHash{} && vvae_payload_ != want)
@@ -760,10 +762,11 @@ void MinimaxH3Pipeline::unload_avae() {
     // evicted while the driver still holds every byte.
     avae_token_ = kNoTenant;
     avae_ = MinimaxH3AudioVAE{nullptr};
-    // Bundle-derived payload, not only this lane's memory — see unload_text.
+    // Bundle-derived payload, not only this lane's memory — see unload_text. (A release never
+    // throws for a bundle without the part: then only what this lane recorded is dropped.)
     {
-        const ModelSource& as = Bundle::part(bundle_.audio_vae, "H3 audio VAE");
-        const auto tag = as.known_content_tag();
+        const ModelSource& as = bundle_.audio_vae;
+        const auto tag = as ? as.known_content_tag() : std::nullopt;
         const auto want = tag ? payload_hash_of(*tag + ":h3_avae") : ComponentPayloadHash{};
         if (want.valid()) h3_avae_cache().drop(want, device_, dtype_);
         if (avae_payload_ != ComponentPayloadHash{} && avae_payload_ != want)

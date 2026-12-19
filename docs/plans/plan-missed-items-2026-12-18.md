@@ -10622,8 +10622,8 @@ what changed: the owner's "the number rises only when the classifier's answers c
 
 **MOSS baked steps join classification (F5).** `classify()` already reads the header; it also reads
 `__metadata__.foxburrow_moss_steps` for a `MossDiT` into `ModelEntry::moss_steps` (the field exists, hpp:277) with
-`moss_baked_steps`' validation (1..64; an invalid value makes the file Unknown with that reason, which is today's
-"not offered" outcome, now logged once by the registry's Unknown path). Written to the fpcache row as `ms`.
+`moss_baked_steps`' validation (1..64; AS BUILT 12-19: an invalid value makes the file Failed with that reason,
+parked until it changes; the row's field is `moss_steps`).
 Revision 16 rereads MossDiT rows only (a handful per burrow). Deleted: `moss_offered_steps` and its
 `VersionedFileCache` + `reported` map; `moss_baked_steps(ModelSource)` (`dispatcher.cpp:1768`, `:1927` read
 `entry.moss_steps` instead).
@@ -11809,7 +11809,7 @@ STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.
       `hash_full_precision_identity` and the detached hashing thread are DELETED;
       `check_moss_full_precision` keeps the configuration check (a named file that is not there).
       Unused `ltx_dit_path` and its constants removed. WRITTEN, NOT built.
-- [x] 2.4b (WRITTEN 12-19, in build 78) MOSS steps in classification (revision 16: `ModelEntry::moss_steps`, no header read at
+- [x] 2.4b (BUILT 12-19, build 79, tested: TEST 6) MOSS steps in classification (revision 16: `ModelEntry::moss_steps`, no header read at
       advertisement); a Flux2 VAE under a MOSS root is MOSS's and not Flux2's `first_ready` (F9); the
       pipelines' own `bundle_.x ? bundle_.x : ModelSource(path())` fallbacks removed (a daemon pipeline
       always has its bundle).
@@ -12011,3 +12011,23 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   the code the bot already reads as "never this burrow, send it elsewhere".
 - Test: `tier3_families.ini` has the Z-Image case again, now an expected refusal (4 ok + 3 errors).
 - Still for 2.5: such a model is not LISTED where no lane runs its family.
+
+### AUDIT 27 (2.4b + the audit 26 fixes): 1 medium, 7 low, nits; fixed, in the next build
+- E1 MEDIUM `known_file` counted every Failed file with no defect as known, and a model file with a
+  garbage header had none: an unreadable preferred LTX Gemma or H3 VAE would have blocked its family
+  ("still being hashed", falsely). Now: `known_file` is as it was (not Failed); every file whose own
+  bytes are no safetensors header carries its defect (parked until it changes), so Failed with no
+  defect means the READ failed; `read_failed_file` says so for a named part, and only then is the job
+  tried again, in true words ("could not be read ... it is tried again").
+- E2 a MOSS row read again for its steps alone keeps a revision below this build's, so a move or rename
+  meanwhile cannot write it as a plain DiT that stands.
+- E3 `under_moss_root` also compares where the paths are (canonical), as the dispatcher's own test did.
+- E4 `reading_files(kind)`: only a file that may be that part (read again and of that kind, or not yet
+  read and of no known kind) makes a part found by kind "not ready yet".
+- E5 the H3 pipeline's releases never throw for a bundle without the part.
+- E6 a walked root that is itself a link has no watch: a named file under it gets its own.
+- E7 (with 2.5) every non-MOSS-DiT file under a MOSS root is MOSS's own in the lists too.
+- E8 BY DESIGN: after a classifier change a file read again is on no list until read (MOSS DiTs for the
+  seconds of the revision-16 upgrade); a job naming one meanwhile is refused `model_not_ready`.
+- Nits: the dead `[minimax_h3] dit` setting is removed (nothing read it; no ini of ours sets it);
+  comments and the start line's wording.

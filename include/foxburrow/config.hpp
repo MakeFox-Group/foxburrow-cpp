@@ -847,10 +847,6 @@ struct MinimaxH3Config_ {
     // it has no tokenizer, embedding or vision tower.
     std::string text_encoder = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
 
-    // [minimax_h3] dit — FILENAME (not a path) inside <models>/minimax_h3/.
-    //
-    std::string dit = "minimax_h3_fl2va_pruned_w4a8_mixed.safetensors";
-
     // [minimax_h3] sage — SageAttention2++ (INT8-QK/FP8-PV) for the DiT's packed
     // self-attention. This is the single largest lever in the H3 denoise: the
     // stream is ONE unmasked block of ~42k tokens ([text|cond|audio|video]), so

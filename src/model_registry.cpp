@@ -1337,7 +1337,7 @@ void ModelRegistry::start() {
             }
         }
         spdlog::info("registry: discovered {} files in {} ms ({} ready from the cache, {} to hash, {} hashed but "
-                     "classified by an older classifier: NOT listed until their headers are read again)",
+                     "to be classified again: NOT listed until their headers are read again)",
                      total, ms, ready, total - ready - stale, stale);
 
         } catch (const std::exception& ex) {
@@ -1403,8 +1403,9 @@ void ModelRegistry::start() {
                 // and a root's own is never taken for a named file's)
                 const std::string at = std::filesystem::weakly_canonical(parent, ec).string() + "/";
                 const bool walked = std::any_of(cfg_.roots.begin(), cfg_.roots.end(), [&](const RegistryRoot& other) {
-                    if (other.role == RootRole::Files) return false;
+                    // (a root that is itself a link has no watch: the watcher does not follow one)
                     std::error_code oec;
+                    if (other.role == RootRole::Files || std::filesystem::is_symlink(other.path, oec)) return false;
                     std::string prefix = std::filesystem::weakly_canonical(other.path, oec).string();
                     if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
                     return !prefix.empty() && at.compare(0, prefix.size(), prefix) == 0;
@@ -2399,7 +2400,11 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
                 const bool stands = classifier_current && steps_known;
                 // (a row that stands unread is, by the rule that lets it stand,
                 // what this build would make of it)
-                e->classification_revision = stands ? kClassifierRevision : row_revision;
+                // (one read again for its steps alone must stay a row that is read again, whoever
+                // rewrites it meanwhile: a move, a rename)
+                e->classification_revision = stands ? kClassifierRevision
+                                           : steps_known ? row_revision
+                                           : std::min(row_revision, kClassifierRevision - 1);
                 e->status = stands ? HashStatus::Ready : HashStatus::Rereading;
                 cached_ready = true;
                 // Same silent drop as a fresh Unknown, replayed from cache on
@@ -2919,10 +2924,10 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         const auto header = headerless ? nlohmann::json::object()
                                        : read_safetensors_header(work.path, header_bytes, *before, &unread);
         if (header.empty() && !headerless) {
-            // (a side unit has no watcher to say it changed: one whose own bytes are no safetensors
-            // file is left alone until they change, not read again at every sweep. One that could
-            // not be READ is tried again.)
-            if (side && !unread) content_defect = before;
+            // (a file whose own bytes are no safetensors file is left alone until they change, not read
+            // again at every sweep: a Failed entry with no defect means the READING failed, and only
+            // that is tried again.)
+            if (!unread) content_defect = before;
             throw std::runtime_error("invalid safetensors metadata");
         }
         if (header_bytes > work.size_bytes)
@@ -3671,19 +3676,26 @@ std::optional<ModelEntry> ModelRegistry::ready_file(const std::filesystem::path&
 bool ModelRegistry::known_file(const std::filesystem::path& path) const {
     std::shared_lock lock(mu_);
     const auto it = by_path_.find(path.string());
-    // (a file whose READ failed is tried again at the next sweep: known. One whose own bytes are wrong
-    // is not a file of this burrow's until it changes.)
-    return it != by_path_.end() &&
-           (it->second->status != HashStatus::Failed || !it->second->defect_version);
+    return it != by_path_.end() && it->second->status != HashStatus::Failed;
 }
 
-bool ModelRegistry::reading_files() const {
+bool ModelRegistry::read_failed_file(const std::filesystem::path& path) const {
     std::shared_lock lock(mu_);
-    for (const auto& [path, e] : by_path_)
-        if (!side_kind(e->kind) && e->kind != ModelKind::LoRA &&
-            (e->status == HashStatus::Pending || e->status == HashStatus::Hashing ||
-             e->status == HashStatus::Rereading))
+    const auto it = by_path_.find(path.string());
+    // (Failed with no defect recorded: the READING failed, and the next sweep tries the file again.
+    // One whose own bytes are wrong carries its defect and is no file of this burrow's until it changes.)
+    return it != by_path_.end() && it->second->status == HashStatus::Failed && !it->second->defect_version;
+}
+
+bool ModelRegistry::reading_files(ModelKind kind) const {
+    std::shared_lock lock(mu_);
+    for (const auto& [path, e] : by_path_) {
+        // (a file read again is of the kind it was; one not yet read is of none, unless its root says)
+        if (e->status == HashStatus::Rereading && e->kind == kind) return true;
+        if ((e->status == HashStatus::Pending || e->status == HashStatus::Hashing) &&
+            (e->kind == kind || e->kind == ModelKind::Unknown))
             return true;
+    }
     return false;
 }
 
@@ -3750,15 +3762,24 @@ std::string default_unit_name(ModelKind kind) {
 }
 
 bool ModelRegistry::under_moss_root(const std::filesystem::path& file) const {
-    // (moss_dirs_ is the configuration's, fixed at construction: no lock)
-    const std::string path = file.lexically_normal().string();
-    for (const auto& dir : moss_dirs_) {
-        std::string prefix = dir.lexically_normal().string();
-        if (prefix.empty()) continue;
-        if (prefix.back() != '/') prefix.push_back('/');
-        if (path.compare(0, prefix.size(), prefix) == 0) return true;
-    }
-    return false;
+    // (moss_dirs_ is the configuration's, fixed at construction: no lock. By how the paths are
+    // spelled, and by where they ARE: a MOSS directory reached through a link is one still.)
+    const auto under = [&](const std::filesystem::path& where, bool canonical) {
+        const std::string path = where.string();
+        for (const auto& dir : moss_dirs_) {
+            std::error_code ec;
+            std::string prefix = canonical ? std::filesystem::weakly_canonical(dir, ec).string()
+                                           : dir.lexically_normal().string();
+            if (ec || prefix.empty()) continue;
+            if (prefix.back() != '/') prefix.push_back('/');
+            if (path.compare(0, prefix.size(), prefix) == 0) return true;
+        }
+        return false;
+    };
+    if (under(file.lexically_normal(), false)) return true;
+    std::error_code ec;
+    const auto real = std::filesystem::weakly_canonical(file, ec);
+    return !ec && under(real, true);
 }
 
 std::optional<ModelEntry> ModelRegistry::first_ready(ModelKind kind, ReadyPick pick) const {

@@ -236,8 +236,9 @@ enum class RenameResult {
 //   15 more than forty single blocks is Flux.2 (Dev's 48), whose LoKr has no
 //      width to be told by (it was Hunyuan Video, by the count rule of 14).
 //   16 a MOSS DiT's baked step count (its header's foxburrow_moss_steps) is
-//      part of what it is classified as (ModelEntry::moss_steps, the row's
-//      `moss_steps`): no listing reads a header for it.
+//      read with its classification and kept with it (ModelEntry::moss_steps,
+//      the row's `moss_steps`; not part of a classify call's answer): no
+//      listing reads a header for it.
 //
 // THE TABLE is the one place a revision is written. Each row says which cached rows that revision's change
 // reads again; a cached row stands, its header unread, when no later change reads it again. Raising the
@@ -644,8 +645,11 @@ public:
     // path (a family's text encoder, VAE, adapter) is asked for. And whether a file is registered at
     // all, ready or not (not one that failed): for a PREFERENCE between two files a burrow may hold
     // (which is by what is on disk; whether the preferred one can be used yet is ready_file's).
+    // read_failed_file: the file is registered and its last READ failed (it is tried again at the next
+    // sweep), which is neither known nor absent.
     std::optional<ModelEntry> ready_file(const std::filesystem::path& path) const;
     bool known_file(const std::filesystem::path& path) const;
+    bool read_failed_file(const std::filesystem::path& path) const;
 
     // The standalone prompt embeddings ([dirs] embeddings), which are known by content: the Ready one
     // of a sha256 (lower case; the first by path when two files are the same bytes), and the set of
@@ -663,8 +667,9 @@ public:
     // (Never a file under a [dirs] moss root: MOSS's own parts, its FLUX.2 VAE among them, are taken by
     // their paths and are no other family's.)
     std::optional<ModelEntry> first_ready(ModelKind kind, ReadyPick pick = ReadyPick::First) const;
-    // Whether any model file is still to be hashed or read again (what it is, is not known until then).
-    bool reading_files() const;
+    // Whether a file that may be of `kind` is still to be hashed or read again: one read again that was
+    // of that kind, or one not yet read whose kind is not known until then.
+    bool reading_files(ModelKind kind) const;
     // Whether a file lies under a configured [dirs] moss root.
     bool under_moss_root(const std::filesystem::path& file) const;
 

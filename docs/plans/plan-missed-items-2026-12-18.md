@@ -10805,6 +10805,27 @@ built, because it rewrites the same functions.
     - The image flag could go stale across the funded path; the funded decode is now told whether the
       host failed.
     - The resize's out-of-memory is now HostFull.
+  - **THE AUDIT OF a43a8a2d AND 6dc0efd4, FIXED 12-19 (commit 054ac569).**
+    - **gpu.cpp did not compile.** `claim_tag_stage` still passed "tag", and `make_stage_claim_`'s
+      definition still took the family string. Both now take a `WorkClass`.
+    - **A training run took its model's family.** `TrainJob` is a `GenerateJob`, and `work_class_of` tested
+      the cast first, so a run was `{Train, SDXL}`. The image-family drain (which has no Train exemption)
+      then refused a designated card's first claim, and `image_families` counted the run as SDXL.
+      `work_class_of` now reads the kind first: every kind but Generate and Unknown is of no family.
+    - **`max_parallel = wan:1` still parsed and capped nothing.** `parallel_key_from_wire` now takes only a
+      family with a pipeline.
+    - **A reference key of subkind `Unknown` would match an untyped row with its label.** Nothing builds one
+      today. It now matches nothing.
+    - **The tag branch of `capability_runnable` lost the tagger-model permission** that the
+      `tagging_available` path had. A card whose section denies its own tagger is now not runnable.
+    - **Claim corrected:** a training's committed-state write runs on the saver thread, which logs a failure
+      and goes on, so `own_file` only names it there. Its retry-and-charge applies where the failure reaches
+      the job: the resume's reads and the export's write. The comment says so.
+    - **Not changed:** an unexplained `stbir` failure stays a logic_error. Its arguments are checked, and its
+      sizes are bounded far below its int arithmetic's refusal by the edge limits. The comment says why.
+    - **Confirmed as fixes, not regressions:**
+      - The SDXL VAE rows (display family "vae") are now cooled with SDXL's heat while video runs.
+      - A reload with a mistyped `max_parallel` word is refused as a whole.
 - E6. `WorkClass`, `ParallelKey`, `HintState`, `GpuHealth`, `BurrowFeature`, `FrameType`, `JobState` words.
   **DONE 12-19** (records above).
 - E7. `StageOp`, `StageStep` table, `GateOp`, the 108 comparisons, progress bands; delete `classify_stage`,

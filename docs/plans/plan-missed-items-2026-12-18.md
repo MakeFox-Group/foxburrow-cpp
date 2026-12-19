@@ -7647,7 +7647,11 @@ Consequences for the design (replacing what the Summary, Risks and Owner decisio
     an SFTP copy writes onto a library server and is not run as a test.
   - [x] C3 websocket: wss://test.makefox.bot/ws on the published build: Ready, a call answered, closed, connected
     again and answered.
-  - [ ] Re-run of the decline test and a ru duration on the build carrying 9ea8cd4e and bf305168.
+  - [x] Re-run on the build carrying 9ea8cd4e and bf305168: `tok_chargeDeclined` on a fresh invoice (1e33d016) ->
+    HTTP 402 "Your card was declined.", one INFO line, no ERROR, no stack; Arden in Russian: "✅ Готово! (Заняло 7,78
+    секунды — GPU: 6,54 секунды)".
+  - 5.6 is complete on the bot's side except batch B (ImageSharp 3 -> 4, waits for the owner's Six Labors key) and
+    batch F (admingui, the owner builds it). Prod picks it all up at its next publish (runtime 10.0.16 pinned).
 
 #### Step-by-step implementation plan
 

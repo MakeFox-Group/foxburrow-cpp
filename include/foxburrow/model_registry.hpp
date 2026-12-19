@@ -446,7 +446,57 @@ ModelFamily lora_family_for(ModelFamily job_family);
 std::optional<std::string> lora_family_refusal(const ModelEntry& lora, std::string_view asked,
                                                ModelFamily job_family);
 
-class ModelRegistry {
+// Which of several Ready files of one kind a family's part is: the first by path, or the smallest or
+// largest where a family ships two precisions of one part. (A tie in size, like First, goes to the
+// lower path.) ONE rule, for the registry and for a snapshot of it.
+enum class ReadyPick { First, Smallest, Largest };
+inline bool ready_pick_prefers(const ModelEntry& e, const ModelEntry& best, ReadyPick pick) {
+    const bool better = pick == ReadyPick::First ? false
+                      : pick == ReadyPick::Largest ? e.size_bytes > best.size_bytes
+                                                   : e.size_bytes < best.size_bytes;
+    const bool same = pick == ReadyPick::First || e.size_bytes == best.size_bytes;
+    return better || (same && e.path < best.path);
+}
+// Whether `file` lies under one of `prefixes` (directories, each ending in '/'; a MOSS root's are its
+// spelling and where it IS): by the file's spelling, then by where the file is.
+bool under_root_prefixes(const std::vector<std::string>& prefixes, const std::filesystem::path& file);
+
+// WHAT THE PARTS RESOLVER ASKS (resolve_bundle): the registry answers it live, and a snapshot of the
+// registry answers it for one moment, so that a whole inventory is decided against one state.
+struct ReadyParts {
+    virtual ~ReadyParts() = default;
+    virtual std::optional<ModelEntry> ready_file(const std::filesystem::path& path) const = 0;
+    virtual bool known_file(const std::filesystem::path& path) const = 0;
+    virtual bool read_failed_file(const std::filesystem::path& path) const = 0;
+    virtual std::optional<ModelEntry> first_ready(ModelKind kind, ReadyPick pick = ReadyPick::First) const = 0;
+    virtual bool reading_files(ModelKind kind) const = 0;
+};
+
+// ONE MOMENT OF THE REGISTRY, taken in one pass under its lock: every Ready file that is no LoRA and
+// no embedding (whole entries: a few hundred at most), the catalogue LoRAs by identity, the private
+// LoRAs, and what is known but not ready. Every list a burrow sends is built from one of these
+// (ready_inventory.hpp).
+struct ReadySnapshot final : ReadyParts {
+    struct Unready {
+        std::string path;
+        ModelKind kind = ModelKind::Unknown;
+        HashStatus status = HashStatus::Pending;
+        bool defect = false;   // (Failed for its own bytes: not a file of this burrow's until it changes)
+    };
+    std::vector<ModelEntry> files;        // by path
+    std::vector<Unready> unready;         // by path; LoRAs and embeddings are in neither list
+    std::vector<ModelIdentity> loras;     // the catalogue's, by name
+    std::vector<std::string> private_lora_hashes, private_lora_names;
+    std::vector<std::string> moss_roots;  // (under_root_prefixes)
+
+    std::optional<ModelEntry> ready_file(const std::filesystem::path& path) const override;
+    bool known_file(const std::filesystem::path& path) const override;
+    bool read_failed_file(const std::filesystem::path& path) const override;
+    std::optional<ModelEntry> first_ready(ModelKind kind, ReadyPick pick = ReadyPick::First) const override;
+    bool reading_files(ModelKind kind) const override;
+};
+
+class ModelRegistry : public ReadyParts {
 public:
     struct Config {
         // Every directory files are found under, IN THE ORDER THEY ARE WALKED: checkpoints, the other
@@ -617,19 +667,10 @@ public:
     // intake, and written into the request, so what runs is the file intake checked.
     std::optional<ModelEntry> default_checkpoint() const;
 
-    // Filtered listings (alphabetical) for the typed endpoints.
-    std::vector<ModelEntry> list_checkpoints_of_kind(ModelKind kind) const;
-    // (no architecture given: the LoRAs of every one)
+    // The Ready catalogue LoRAs as whole entries, by name (no architecture given: of every one). For
+    // the REST lists' ?full=1 view alone: every other list is the inventory's (ready_inventory.hpp),
+    // which carries identities.
     std::vector<ModelEntry> list_loras_of_arch(std::optional<ModelFamily> arch) const;
-
-    // Identity-only listing, sorted by name. Same Ready-filter and ordering as
-    // list_loras_of_arch, but copies a handful of short strings per entry
-    // rather than the full ModelEntry. Preferred for every path that only
-    // serializes the slim contract (WS inventory frames, REST list endpoints);
-    // the snapshot is still taken under the lock, so it stays race-free
-    // against in-place entry mutation (rename re-keys AND mutates name/path).
-    std::vector<ModelIdentity> list_lora_identities_of_arch(
-        std::optional<ModelFamily> arch) const;
     std::vector<ModelEntry> list_all() const;
 
     // A Ready side unit by its name (exact, as its file or directory is spelled), and the Ready names of
@@ -647,9 +688,11 @@ public:
     // (which is by what is on disk; whether the preferred one can be used yet is ready_file's).
     // read_failed_file: the file is registered and its last READ failed (it is tried again at the next
     // sweep), which is neither known nor absent.
-    std::optional<ModelEntry> ready_file(const std::filesystem::path& path) const;
-    bool known_file(const std::filesystem::path& path) const;
-    bool read_failed_file(const std::filesystem::path& path) const;
+    std::optional<ModelEntry> ready_file(const std::filesystem::path& path) const override;
+    bool known_file(const std::filesystem::path& path) const override;
+    bool read_failed_file(const std::filesystem::path& path) const override;
+    // The registry's state at one moment (ReadySnapshot).
+    ReadySnapshot ready_snapshot() const;
 
     // The standalone prompt embeddings ([dirs] embeddings), which are known by content: the Ready one
     // of a sha256 (lower case; the first by path when two files are the same bytes), and the set of
@@ -661,15 +704,14 @@ public:
     };
     EmbeddingSet embeddings() const;
 
-    // A Ready file of a kind, for the family parts a burrow holds one of (a VAE, a text encoder): the
-    // first by path, or the smallest or largest where a family ships two precisions of one part.
-    enum class ReadyPick { First, Smallest, Largest };
+    // A Ready file of a kind, for the family parts a burrow holds one of (a VAE, a text encoder).
+    using ReadyPick = foxburrow::ReadyPick;
     // (Never a file under a [dirs] moss root: MOSS's own parts, its FLUX.2 VAE among them, are taken by
     // their paths and are no other family's.)
-    std::optional<ModelEntry> first_ready(ModelKind kind, ReadyPick pick = ReadyPick::First) const;
+    std::optional<ModelEntry> first_ready(ModelKind kind, ReadyPick pick = ReadyPick::First) const override;
     // Whether a file that may be of `kind` is still to be hashed or read again: one read again that was
     // of that kind, or one not yet read whose kind is not known until then.
-    bool reading_files(ModelKind kind) const;
+    bool reading_files(ModelKind kind) const override;
     // Whether a file lies under a configured [dirs] moss root.
     bool under_moss_root(const std::filesystem::path& file) const;
 
@@ -763,6 +805,7 @@ private:
     // (from cfg_.roots, once)
     std::vector<std::filesystem::path> lora_dirs_;
     std::vector<std::filesystem::path> moss_dirs_;
+    std::vector<std::string> moss_root_prefixes_;   // (under_root_prefixes; fixed at construction)
     std::vector<std::string> side_root_prefixes_;   // each with a trailing '/'
     // The side units of by_path_, in path order (guarded by mu_; changed wherever by_path_ gains or
     // loses one). What find_ready, ready_names and unit_names read: a handful of entries, not the tree.

@@ -274,7 +274,7 @@ public:
     // Expand allow_models / deny_models GROUP ALIASES (e.g. `sdxl_checkpoints`) into
     // concrete model names for every worker. Needs the registry, so it can't run during
     // INI parse — call it once after construction (the directory scan completes in the
-    // ctor). Without it finalize_gpu_model_gates() was never called at all and a group
+    // ctor). Without it the gates were never expanded at all and a group
     // alias stayed an opaque literal that matched no model, silently inverting the
     // documented meaning of both gates.
     //
@@ -302,12 +302,6 @@ public:
     // permits `op_tag`.
     std::set<int> devices_allowing_op(const std::string& op_tag) const;
 
-    // The model groups the ModelRegistry does not index — upscalers, taggers,
-    // bgremovers, standalone_vaes. Each is discovered from its own global
-    // cache or from a configured directory, so model_groups_for() (which takes
-    // only a registry) cannot build them. Public because /status's capability
-    // advertisement wants the same roster the gates were expanded against.
-    ModelGroups non_registry_model_groups() const;
 
     torch::Device worker_device(int worker_index) const;
     // Read-only view of the [defaults] section. Used by per-call routes

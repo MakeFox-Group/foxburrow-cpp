@@ -1640,7 +1640,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         compute_derived_caps(g);
         // allow_models / deny_models — store raw; model groups need the
         // registry, so finalization happens later via
-        // finalize_gpu_model_gates() once registry::start() has run.
+        // apply_gpu_model_gates() once registry::start() has run.
         for (const auto& m : split_csv(get_or<std::string>(s, "allow_models", ""))) {
             g.allow_models.insert(m);
         }

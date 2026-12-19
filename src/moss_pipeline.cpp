@@ -210,13 +210,6 @@ bool moss_edit_available() {
     return found;
 }
 
-std::vector<std::string> moss_offered_names(const ModelEntry& dit) {
-    std::vector<std::string> names{dit.name};
-    // A baked file is already distilled: no run-time variant of it.
-    if (dit.moss_steps == 0 && moss_distill_available()) names.push_back(dit.name + moss_settings().distill_suffix);
-    return names;
-}
-
 std::string moss_distilled_base(const std::string& name) {
     const auto suffix = moss_settings().distill_suffix;
     if (suffix.empty() || name.size() <= suffix.size()) return {};

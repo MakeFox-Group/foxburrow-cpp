@@ -57,14 +57,8 @@ extern const std::map<std::string, std::set<std::string>>& op_groups();
 // written before the removal still boots.
 bool retired_config_name(const std::string& token, const std::string& where);
 
-// Canonical model-group aliases for allow_models/deny_models. Expansion
-// is dynamic (depends on what the registry has discovered), so this
-// function takes a populated registry. Empty registry → empty
-// expansions. The runtime path uses these to flatten groups against the
-// actual model corpus at config-finalize time, after registry::start().
 class ModelRegistry;
-ModelGroups
-model_groups_for(const ModelRegistry& registry);
+struct ReadyInventory;
 
 struct ServerConfig {
     std::string address = "0.0.0.0";
@@ -1282,7 +1276,7 @@ struct GpuConfig {
     std::set<std::string> allow_models;
     std::set<std::string> deny_models;
     // The UN-EXPANDED tokens exactly as the INI spelled them, captured by the
-    // first finalize_gpu_model_gates() call. Expansion is destructive — it
+    // first apply_gpu_model_gates() call. Expansion is destructive — it
     // replaces a group token with its members — so re-expanding from the
     // already-expanded set can only ever lose the alias. Every finalize
     // re-expands from these instead, which is what lets the gates be refreshed
@@ -1311,7 +1305,7 @@ struct GpuConfig {
     // Ordered by the capabilities' words, as it is written to the wire.
     CapabilitySet capabilities_derived;
 
-    // The OP-DERIVED capability set, captured before finalize_gpu_model_gates
+    // The OP-DERIVED capability set, captured before apply_gpu_model_gates
     // starts subtracting model-availability from it.
     //
     // That subtraction is destructive and finalize runs REPEATEDLY -- once at
@@ -1449,7 +1443,7 @@ int gpu_placement_preference(const GpuConfig& g, const std::string& op_tag,
 // Convert raw allow_ops/deny_ops/allow_models/deny_models strings (as
 // parsed from the INI, with group names un-expanded) into their flat
 // forms. Throws on unknown op tag. Model groups need the registry —
-// see finalize_gpu_model_gates().
+// see apply_gpu_model_gates().
 void expand_op_gates(GpuConfig& g);
 
 // Populate g.capabilities_derived from the expanded allow/deny op
@@ -1489,7 +1483,7 @@ const CapabilitySet& slot_capabilities();
 
 // Subset of slot_capabilities() that must NOT be published unless some card
 // really has it enabled (which, for h3, also means its weights are installed —
-// finalize_gpu_model_gates erases the capability otherwise). See the definition.
+// apply_gpu_model_gates erases the capability otherwise). See the definition.
 const CapabilitySet& conditional_capabilities();
 
 // ── main-lane membership — the SINGLE SOURCE for every capacity/ceiling gate ──
@@ -1511,43 +1505,21 @@ bool has_main_lane_generate_family(const CapabilitySet& caps);
 // family OR any main-lane op (upscale/bgremove).
 bool has_main_lane_capability(const CapabilitySet& caps);
 
-// Resolve model groups against the discovered registry. Call AFTER
-// the registry has populated. Throws on unknown model group name; an
-// unknown bare label is allowed (operator might be a name we haven't
-// discovered yet — diagnostic warning, not an error).
+// Expand a card's allow_models / deny_models GROUP words against what the burrow has ready (the
+// inventory's groups: ready_inventory.hpp) and settle the capabilities that depend on it. An unknown
+// bare label is allowed (a name not discovered yet: a warning, not an error).
 //
-// `extra_groups` carries the groups the ModelRegistry does not know about —
-// upscalers / taggers / bgremovers / standalone_vaes live in their own
-// caches and directories, not in the registry. model_groups_for()'s comment
-// promised this function would "top them up" and it never did, so those
-// documented group names always expanded to the literal token: the shipped
-// small-card example `allow_models = upscalers, taggers, bgremovers`
-// matched no real model and therefore denied EVERY model on that card.
-// Dispatcher::finalize_model_gates() is what supplies them.
+// SAFE TO CALL REPEATEDLY, and it must be: the first call happens before the hashers have finished,
+// when every group expands EMPTY. Each call re-expands from the tokens captured on the first, so a
+// later refresh (hash queue drained, a model dropped in or removed) reflects the live corpus. `warn`
+// gates the "not a known model or group" diagnostic: false while the registry is still settling, or
+// every legitimate token is reported as a typo.
 //
-// SAFE TO CALL REPEATEDLY, and it must be: the first call happens before the
-// hashers have finished, when every registry entry is still Pending and so every
-// group expands EMPTY. Each call re-expands from the tokens captured on the
-// first, so a later refresh (hash-queue drained, model hot-dropped in, model
-// removed) reflects the live corpus. `warn` gates the "not a known model or
-// group" diagnostic — pass false while the registry is still settling, or every
-// legitimate token is reported as a typo.
-void finalize_gpu_model_gates(
-    GpuConfig& g, const ModelRegistry& registry,
-    const ModelGroups& extra_groups = {},
-    bool warn = true);
-
-// The two halves of finalize_gpu_model_gates, for callers that gate many cards
-// at once. model_gate_groups() lists the whole catalog -- on a burrow with tens
-// of thousands of LoRAs that is the expensive part -- so build it ONCE, outside
-// any lane lock, then apply it to each card. Building it per card under each
-// lane's exclusive gpu_mu froze placement for seconds on every registry settle.
-ModelGroups model_gate_groups(
-    const ModelRegistry& registry,
-    const ModelGroups& extra_groups);
+// The inventory lists the whole catalogue (tens of thousands of LoRA names on a library host): the
+// caller builds it ONCE, outside any lane lock, and applies it to each card.
 void apply_gpu_model_gates(
     GpuConfig& g, const ModelRegistry& registry,
-    const ModelGroups& groups, bool warn);
+    const ReadyInventory& inventory, bool warn);
 
 // Helper: resolve effective per-card value (override > defaults).
 inline int eff_vae_tile_batch(const GpuConfig& g, const DefaultsConfig& d) {

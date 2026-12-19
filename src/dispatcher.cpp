@@ -52,6 +52,7 @@
 #include "foxburrow/flux2_pipeline.hpp"
 #include "foxburrow/moss_pipeline.hpp"
 #include "foxburrow/bundle_resolve.hpp"
+#include "foxburrow/ready_inventory.hpp"
 #include "foxburrow/qwen35_encoder.hpp"
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
@@ -2184,35 +2185,6 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     return pipe;
 }
 
-// The model groups model_groups_for() does not build: the side units by kind (the registry's ready
-// ones) and MOSS under the names it is offered by, which come from the [moss] settings.
-ModelGroups Dispatcher::non_registry_model_groups() const {
-    ModelGroups out;
-    auto fill = [&](ModelGroup group, const std::vector<std::string>& names) {
-        for (const auto& n : names) out[group].insert(n);
-    };
-    fill(kGroupUpscalers,  global_upscaler_cache().available_names());
-    fill(kGroupTaggers,    global_tagger_cache().available_names());
-    fill(kGroupBgRemovers, global_bgremover_cache().available_names());
-    fill(kGroupEmbedders,  global_embedder_cache().available_names());
-    // (apart from the vision towers: "embedders" means one, to the bot and to
-    // the embed capability's gating, and an image is never sent to a text model)
-    fill(kGroupTextEmbedders, global_text_embedder_cache().available_names());
-    // MOSS-Image, under the names it is offered by: a card's `allow_models` or
-    // `deny_models = moss_checkpoints` named a group that did not exist (the
-    // advertisement listed it; this function did not), so it expanded to
-    // nothing. Here and not in model_groups_for because the 8-step variant's
-    // name comes from the [moss] settings, which that function does not read.
-    if (registry_) {
-        for (const auto& e : registry_->list_checkpoints_of_kind(ModelKind::MossDiT))
-            fill(ModelGroup::checkpoints_of(ModelFamily::Moss), moss_offered_names(e));
-    }
-
-    // Standalone override VAEs: the stems `?vae=<stem>` and the [vae] family defaults resolve in.
-    if (registry_) fill(kGroupStandaloneVaes, registry_->ready_names(ModelKind::StandaloneVAE));
-    return out;
-}
-
 void Dispatcher::finalize_model_gates(bool warn) {
     if (!registry_) return;
     // The catalog listing is built ONCE and before any lane lock. Built per
@@ -2220,7 +2192,7 @@ void Dispatcher::finalize_model_gates(bool warn) {
     // times on maltose (37k files) and held placement off for ~3.5 s on every
     // hash drain -- a burst of on-demand LoRA deliveries chained those into
     // 10-20 s stalls with every card idle.
-    const auto groups = model_gate_groups(*registry_, non_registry_model_groups());
+    const auto inventory = ready_inventory(*registry_);
     for (auto& w : workers_) {
         if (!w) continue;
         // EXCLUSIVE: this no longer runs only at startup. It is re-run whenever
@@ -2228,7 +2200,7 @@ void Dispatcher::finalize_model_gates(bool warn) {
         // gpu_mu shared (gpu_config, the capability advertisement, placement).
         std::unique_lock lk(w->gpu_mu);
         // Split lanes each hold their own GpuConfig copy, so expand per lane.
-        apply_gpu_model_gates(w->gpu, *registry_, groups, warn);
+        apply_gpu_model_gates(w->gpu, *registry_, inventory, warn);
     }
 }
 
@@ -2251,9 +2223,9 @@ void Dispatcher::reload_gpu_policy(const foxburrow::Config& config) {
             throw std::runtime_error("duplicate enabled GPU section during policy reload: " + gpu.uuid);
     }
 
-    const auto groups = model_gate_groups(*registry_, non_registry_model_groups());
+    const auto inventory = ready_inventory(*registry_);
     for (auto& [uuid, gpu] : by_uuid)
-        apply_gpu_model_gates(gpu, *registry_, groups, true);
+        apply_gpu_model_gates(gpu, *registry_, inventory, true);
 
     // Validate the complete replacement before changing any live worker.
     for (const auto& worker : workers_) {
@@ -3479,127 +3451,36 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         }
     };
 
+    // WHAT THE BURROW HAS READY comes from the one inventory (ready_inventory.hpp: a checkpoint is in
+    // it only with its family's parts); which of it a lane may run is decided here.
     if (registry_) {
-        // list_checkpoints_of_kind returns ONLY Ready (hashed) entries — the
-        // filter lives in the registry accessor — so the burrow never advertises
-        // that it can accept work for an unhashed model.
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::SDXLCheckpoint)) {
-            add_if_allowed(ModelGroup::checkpoints_of(ModelFamily::SDXL), e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::SD15Checkpoint)) {
-            add_if_allowed(ModelGroup::checkpoints_of(ModelFamily::SD15), e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::ZImageDiT)) {
-            add_if_allowed(ModelGroup::components_of(ModelFamily::ZImage), e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::ZImageVAE)) {
-            add_if_allowed(ModelGroup::components_of(ModelFamily::ZImage), e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::ZImageTextEncoder)) {
-            add_if_allowed(ModelGroup::components_of(ModelFamily::ZImage), e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::Flux2DiT)) {
-            add_if_allowed(ModelGroup::components_of(ModelFamily::Flux2), e.name);
-        }
-        // The MOSS VAE lives in a moss dir; it is MOSS's, not a FLUX.2 component.
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::Flux2VAE)) {
-            const bool moss_file = registry_->under_moss_root(e.path);
-            if (!moss_file) add_if_allowed(ModelGroup::components_of(ModelFamily::Flux2), e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::Flux2TextEncoder)) {
-            add_if_allowed(ModelGroup::components_of(ModelFamily::Flux2), e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::AnimaDiT)) {
-            add_if_allowed(ModelGroup::components_of(ModelFamily::Anima), e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::AnimaVAE)) {
-            add_if_allowed(ModelGroup::components_of(ModelFamily::Anima), e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::AnimaTextEncoder)) {
-            add_if_allowed(ModelGroup::components_of(ModelFamily::Anima), e.name);
-        }
-        // MOSS-Image: its DiTs, and each one's 8-step distilled variant when
-        // the distillation files are present. (Its FLUX.2 VAE classifies as a
-        // Flux2VAE; the files of [dirs] moss are not offered as FLUX.2.)
-        // The same decision as the inventory (moss_offered_names): a baked file
-        // has no run-time variant.
-        for (const auto& e : registry_->list_checkpoints_of_kind(ModelKind::MossDiT)) {
-            for (const auto& name : moss_offered_names(e))
-                add_if_allowed(ModelGroup::checkpoints_of(ModelFamily::Moss), name);
-        }
-        // LTX-2.3. ltx_checkpoints holds ONLY the DiTs, because the bot names
-        // its video model with FirstOrDefault() over a sorted set: a mixed bag
-        // would hand it the Gemma text encoder as the thing to generate with.
-        // This key existing at all is load-bearing: without it the bot has no
-        // video model to name.
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::LtxDiT)) {
-            add_if_allowed(ModelGroup::checkpoints_of(ModelFamily::LTX), e.name);
-            add_if_allowed(ModelGroup::components_of(ModelFamily::LTX),  e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::LtxTextEncoder)) {
-            add_if_allowed(ModelGroup::components_of(ModelFamily::LTX), e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::LtxTextProjection)) {
-            add_if_allowed(ModelGroup::components_of(ModelFamily::LTX), e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::LtxTAE)) {
-            add_if_allowed(ModelGroup::components_of(ModelFamily::LTX), e.name);
-        }
-        // MiniMax-H3. Same DiT-only rule as LTX: the bot names ONE video model
-        // per job with FirstOrDefault() over a SORTED set, so a mixed bag would
-        // hand it the audio VAE.
-        for (const auto& e : registry_->list_checkpoints_of_kind(ModelKind::H3DiT)) {
-            add_if_allowed(ModelGroup::checkpoints_of(ModelFamily::MinimaxH3), e.name);
-            add_if_allowed(ModelGroup::components_of(ModelFamily::MinimaxH3),  e.name);
-        }
-        for (auto k : {ModelKind::H3TextEncoder, ModelKind::H3VideoVAE,
-                       ModelKind::H3AudioVAE}) {
-            for (const auto& e : registry_->list_checkpoints_of_kind(k))
-                add_if_allowed(ModelGroup::components_of(ModelFamily::MinimaxH3), e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::LoRA)) {
-            add_if_allowed(kGroupLoras, e.name);
+        const auto inventory = ready_inventory(*registry_);
+        std::map<ModelFamily, bool> family_runs;
+        for (const auto& [group, names] : inventory.groups) {
+            // (the stems a request names a standalone VAE by are not advertised: the bot asks at the
+            // request)
+            if (group == kGroupStandaloneVaes) continue;
+            // A FAMILY NO LANE MAY RUN LISTS NOTHING: its cards deny it (deny_capabilities, the op
+            // rules), so no job of it is taken here (intake: refused_no_lane) and none is offered.
+            if (group.family != ModelFamily::Unknown) {
+                auto known = family_runs.find(group.family);
+                if (known == family_runs.end())
+                    known = family_runs.emplace(group.family, capability_runnable(Capability::of(group.family))).first;
+                if (!known->second) continue;
+            }
+            if (group == kGroupLoras) {
+                // (the catalogue's names: the group holds the private ones too, for the gates alone)
+                for (const auto& lora : inventory.loras) add_if_allowed(group, lora.name);
+                continue;
+            }
+            for (const auto& name : names) {
+                // (per model, through the same availability the submit gate uses: a tagger whose
+                // every card is withheld for training is not offered)
+                if (group == kGroupTaggers && !tagger_model_available(name)) continue;
+                add_if_allowed(group, name);
+            }
         }
     }
-    // Cache-discovered models — walk each global cache.
-    try {
-        for (const auto& n : global_upscaler_cache().available_names())
-            add_if_allowed(kGroupUpscalers, n);
-    } catch (...) {}
-    try {
-        // (per model, through the same availability the submit gate uses: a
-        // tagger whose every card is withheld for training is not offered)
-        for (const auto& n : global_tagger_cache().available_names())
-            if (tagger_model_available(n)) add_if_allowed(kGroupTaggers, n);
-    } catch (...) {}
-    try {
-        for (const auto& n : global_bgremover_cache().available_names())
-            add_if_allowed(kGroupBgRemovers, n);
-    } catch (...) {}
-    try {
-        for (const auto& n : global_embedder_cache().available_names())
-            add_if_allowed(kGroupEmbedders, n);
-    } catch (...) {}
-    try {
-        for (const auto& n : global_text_embedder_cache().available_names())
-            add_if_allowed(kGroupTextEmbedders, n);
-    } catch (...) {}
     // VLMs and standalone VAEs don't have an enumerable cache today;
     // they're config-resolved per request. Leave those groups empty
     // for now — the bot uses a request-time probe to confirm.

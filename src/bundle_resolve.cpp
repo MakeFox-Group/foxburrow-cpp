@@ -20,7 +20,7 @@ std::vector<std::filesystem::path> BundleParts::files() const {
     return out;
 }
 
-BundleParts resolve_bundle(const ModelRegistry& registry, const ModelEntry& model, const BundleAsk& ask) {
+BundleParts resolve_bundle(const ReadyParts& registry, const ModelEntry& model, const BundleAsk& ask) {
     BundleParts parts;
     // A part the configuration names by its path: the registry's Ready file there.
     const auto file = [&](std::optional<ModelEntry>& slot, const std::filesystem::path& path, std::string_view what) {
@@ -45,7 +45,7 @@ BundleParts resolve_bundle(const ModelRegistry& registry, const ModelEntry& mode
     };
     // A part found by its kind: the family holds one (or two precisions of one).
     const auto of_kind = [&](std::optional<ModelEntry>& slot, ModelKind kind, std::string_view what,
-                             ModelRegistry::ReadyPick pick = ModelRegistry::ReadyPick::First) {
+                             ReadyPick pick = ReadyPick::First) {
         slot = registry.first_ready(kind, pick);
         if (!slot) {
             // (a file being read is of no kind yet: while one that may be this part is, the job is
@@ -73,7 +73,7 @@ BundleParts resolve_bundle(const ModelRegistry& registry, const ModelEntry& mode
             const bool full = lname.find("bf16") != std::string::npos || lname.find("fp16") != std::string::npos;
             of_kind(parts.vae, ModelKind::ZImageVAE, "Z-Image VAE") &&
                 of_kind(parts.text_encoder, ModelKind::ZImageTextEncoder, "Z-Image text encoder",
-                        full ? ModelRegistry::ReadyPick::Largest : ModelRegistry::ReadyPick::Smallest);
+                        full ? ReadyPick::Largest : ReadyPick::Smallest);
             break;
         }
         case ModelFamily::Flux2:

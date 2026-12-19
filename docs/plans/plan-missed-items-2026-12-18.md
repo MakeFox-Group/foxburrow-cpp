@@ -11813,7 +11813,7 @@ STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.
       advertisement); a Flux2 VAE under a MOSS root is MOSS's and not Flux2's `first_ready` (F9); the
       pipelines' own `bundle_.x ? bundle_.x : ModelSource(path())` fallbacks removed (a daemon pipeline
       always has its bundle).
-- [ ] 2.5 `ready_inventory()`: one snapshot for the ops advertisement, the card gates, `ws_push_inventory`,
+- [ ] 2.5 (2.5a WRITTEN 12-19, not built; 2.5b the deltas' dependants is open) `ready_inventory()`: one snapshot for the ops advertisement, the card gates, `ws_push_inventory`,
       REST lists, welcome and status; delta dependants (E5).
 - [ ] 2.6 Job-path hashing removed (C1/C2): `ModelSource` from an entry; `content_digest` cache deleted.
 - [ ] 2.7 E8: `find_known`, `/loras/detail?include_unhashed=1`; `list_all` folded in.
@@ -12031,3 +12031,29 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   seconds of the revision-16 upgrade); a job naming one meanwhile is refused `model_not_ready`.
 - Nits: the dead `[minimax_h3] dit` setting is removed (nothing read it; no ini of ours sets it);
   comments and the start line's wording.
+
+### Tier 3 stage 2.5a as written (12-19, not built)
+- `ReadyParts` is what `resolve_bundle` asks; the registry answers it live and `ReadySnapshot` (ONE
+  pass under the registry's lock: Ready non-LoRA files whole, catalogue LoRAs by identity, private
+  LoRAs, what is known but not ready) answers it for one moment. `first_ready`'s rule is one function
+  (`ready_pick_prefers`) for both; over a snapshot it scans a few hundred entries, not the map (A9).
+- `ready_inventory(registry)` (`ready_inventory.hpp/.cpp`): checkpoints (a family's only when its
+  fixed parts resolve, once per family; MOSS variants beside their base), LoRAs, private hashes,
+  embeddings, and THE groups. Deleted for it: `model_groups_for`, `model_gate_groups`,
+  `finalize_gpu_model_gates`, `Dispatcher::non_registry_model_groups`, the advertisement's 25 list
+  calls and five `catch (...) {}`, `moss_offered_checkpoints`, `moss_offered_names`,
+  `ModelRegistry::list_checkpoints_of_kind`, `list_lora_identities_of_arch`.
+- Readers: `finalize_model_gates` / `reload_gpu_policy` (card gates), `build_ops_advertisement`,
+  `ws_push_inventory`, the REST lists.
+- The advertisement lists a family's groups only where a lane may run the family
+  (`capability_runnable`): glucose no longer lists Z-Image files it denies on every card.
+- The h3 capability is erased when discovery is done, nothing is still being read, and no H3 DiT
+  WITH ITS PARTS is listed (it was: no H3 DiT file).
+- E7 (audit 27): no component group lists a file under a MOSS root.
+- KEPT AS IT WAS, said: the session inventory's `checkpoints` carries the image families and LTX, not
+  SD15 or H3 (the design would add them; the bot adds every name of that list to its model names
+  before it reads the kind, so widening it is the bot's change to make first: Tier 3 bot work).
+- OPEN in 2.5: (b) deltas: a checkpoint is added only when its family's parts resolve, and a part
+  becoming ready or leaving takes its family's checkpoints with it in the same frame; `/taggers`,
+  `/bgremovers`, `limits.upscalers` read the inventory; one `advertisement_json` for the status frame
+  and the welcome; T6 (the snapshot's cost, measured).

@@ -90,6 +90,7 @@
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/prompt_embeddings.hpp"
 #include "foxburrow/bundle_resolve.hpp"
+#include "foxburrow/ready_inventory.hpp"
 #include <unordered_set>
 #include <vector>
 
@@ -116,26 +117,6 @@ namespace websocket = beast::websocket;
 using tcp = asio::ip::tcp;
 
 namespace {
-
-// MOSS-Image checkpoints as offered: each DiT, and its 8-step distilled
-// variant (the same file under "<stem><distill_suffix>") when the
-// distillation files are present.
-std::vector<ModelEntry> moss_offered_checkpoints(const ModelRegistry& reg) {
-    std::vector<ModelEntry> out;
-    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::MossDiT)) {
-        // (a baked distilled file's step count is the entry's own: moss_steps)
-        out.push_back(e);
-        // A baked file is already distilled: no run-time variant of it.
-        if (e.moss_steps == 0 && foxburrow::moss_distill_available()) {
-            ModelEntry variant = e;
-            variant.name += foxburrow::moss_settings().distill_suffix;
-            variant.moss_steps = foxburrow::kMossDistillSteps;
-            out.push_back(std::move(variant));
-        }
-    }
-    return out;
-}
-
 
 bool terminal_job_state(JobState state) noexcept {
     return state == JobState::Done || state == JobState::Failed
@@ -2012,36 +1993,21 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     // Checkpoints — typically tens, not thousands. Inline. Slim contract:
     // identity + checksum only (see entry_to_slim_json). list_*_of_kind is
     // Ready-filtered at the registry, so unhashed models never appear here.
+    const auto inventory = foxburrow::ready_inventory(reg);
     nlohmann::json ckpts = nlohmann::json::array();
-    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::SDXLCheckpoint)) {
-        ckpts.push_back(entry_to_slim_json(e));
-    }
-    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::ZImageDiT)) {
-        ckpts.push_back(entry_to_slim_json(e));
-    }
-    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::Flux2DiT)) {
-        ckpts.push_back(entry_to_slim_json(e));
-    }
-    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::AnimaDiT)) {
-        ckpts.push_back(entry_to_slim_json(e));
-    }
-    for (const auto& e : moss_offered_checkpoints(reg)) {
-        ckpts.push_back(entry_to_slim_json(e));
-    }
-    // LTX-2.3. Omitting this was once why /video silently ran the other engine:
-    // the bot builds its video model list from THIS inventory, and a DiT the
-    // registry had classified correctly the whole time simply never reached the
-    // wire -- so no amount of work on the LTX pipeline could change what a
-    // /video job actually executed. Worth keeping in mind for the next family:
-    // classification is not advertisement.
-    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::LtxDiT)) {
+    for (const auto& e : inventory.checkpoints) {
+        // (The image families and LTX, as this frame has always carried: the bot names its H3 model
+        // from the advertisement's h3_checkpoints, and widening this list is the bot's change to make
+        // first. Omitting LTX here was once why /video silently ran the other engine: classification
+        // is not advertisement.)
+        if (e.kind == ModelKind::SD15Checkpoint || e.kind == ModelKind::H3DiT) continue;
         ckpts.push_back(entry_to_slim_json(e));
     }
     head["checkpoints"] = std::move(ckpts);
 
     // Pull the LoRA list up-front; we'll chunk it. Identity-only: the slim
     // serializer below reads nothing else.
-    const auto all_loras = reg.list_lora_identities_of_arch(std::nullopt);
+    const auto& all_loras = inventory.loras;
     head["loras_total"] = all_loras.size();
 
     // Slim items are ~10× smaller than the old full form, so a larger page
@@ -2077,13 +2043,12 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     done["loras_total"]  = all_loras.size();
     // Private LoRAs are in no list above (a bot catalogues those); their
     // hashes go here so a job naming one can be routed to this burrow.
-    done["private_loras"] = reg.private_loras().hashes;
+    done["private_loras"] = inventory.private_lora_hashes;
     // Standalone textual-inversion embeddings, by sha256 (<emb:SHA256>); a
     // change later comes whole in an inventory_delta's `embeddings`.
-    auto embeddings = reg.embeddings();
-    done["embeddings"] = std::move(embeddings.hashes);
+    done["embeddings"] = inventory.embeddings.hashes;
     session.push_json(done);
-    return embeddings.stamp;
+    return inventory.embeddings.stamp;
 }
 
 // Live training jobs and the pictures they read, which the retention sweep
@@ -6619,8 +6584,15 @@ void handle_one_request(
                 // Ready-only listings come from the registry's filtered
                 // accessors; the rare ?include_unhashed view filters the full
                 // list_all() (which carries every status) by kind/arch.
+                // (the Ready lists are the one inventory's: a checkpoint with its family's parts,
+                // MOSS with its run-time variants; built once for the request, when first asked)
+                std::optional<foxburrow::ReadyInventory> listed;
+                const auto inventory = [&]() -> const foxburrow::ReadyInventory& {
+                    if (!listed) listed = foxburrow::ready_inventory(reg);
+                    return *listed;
+                };
                 auto ckpts_of = [&](ModelKind k) -> std::vector<ModelEntry> {
-                    if (!want_unhashed) return reg.list_checkpoints_of_kind(k);
+                    if (!want_unhashed || k == ModelKind::MossDiT) return inventory().checkpoints_of(k);
                     std::vector<ModelEntry> out;
                     for (auto& e : reg.list_all()) if (e.kind == k) out.push_back(e);
                     return out;
@@ -6641,8 +6613,8 @@ void handle_one_request(
                 auto loras_json = [&](std::optional<foxburrow::ModelFamily> arch) -> nlohmann::json {
                     if (want_full) return ser(loras_of(arch));
                     nlohmann::json arr = nlohmann::json::array();
-                    for (const auto& e : reg.list_lora_identities_of_arch(arch))
-                        arr.push_back(entry_to_slim_json(e));
+                    for (const auto& e : inventory().loras)
+                        if (!arch || e.lora_arch == arch) arr.push_back(entry_to_slim_json(e));
                     return arr;
                 };
                 // On-demand FULL metadata for a handful of items, by checksum
@@ -6702,7 +6674,7 @@ void handle_one_request(
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     for (auto& e : ckpts_of(ModelKind::AnimaDiT))
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
-                    for (auto& e : moss_offered_checkpoints(dispatcher.registry()))
+                    for (auto& e : ckpts_of(ModelKind::MossDiT))
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     body["loras"] = loras_json(std::nullopt);
                     if (!write_json(body)) break;
@@ -6735,7 +6707,7 @@ void handle_one_request(
                     continue;
                 }
                 if (path_only == "/models/moss") {
-                    if (!write_json(ser(moss_offered_checkpoints(dispatcher.registry())))) break;
+                    if (!write_json(ser(ckpts_of(ModelKind::MossDiT)))) break;
                     if (!req.keep_alive()) break;
                     continue;
                 }
@@ -6762,7 +6734,7 @@ void handle_one_request(
                     for (auto& e : ckpts_of(ModelKind::AnimaDiT))       all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::LtxDiT))         all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::H3DiT))          all.push_back(e);
-                    for (auto& e : moss_offered_checkpoints(dispatcher.registry())) all.push_back(e);
+                    for (auto& e : ckpts_of(ModelKind::MossDiT))        all.push_back(e);
                     if (!write_json(ser(all))) break;
                     if (!req.keep_alive()) break;
                     continue;

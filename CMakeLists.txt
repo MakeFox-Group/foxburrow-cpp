@@ -458,6 +458,7 @@ add_library(foxburrow_core STATIC
     src/lora_master.cpp
     src/model_registry.cpp
     src/bundle_resolve.cpp
+    src/ready_inventory.cpp
     src/noise_blend.cpp
     src/reduction_plan.cu
     src/torch_cub_sizes.cu

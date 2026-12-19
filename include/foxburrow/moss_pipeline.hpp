@@ -51,8 +51,6 @@
 
 namespace foxburrow {
 
-struct ModelEntry;
-
 struct Qwen3Tokenizer;
 class Stage;
 class Gpu;
@@ -158,10 +156,6 @@ bool moss_distill_available();
 // distilled variant's.
 bool moss_edit_available();
 std::filesystem::path moss_edit_adapter();
-// The names a MOSS DiT is offered under: its own and, for a plain file (ModelEntry::moss_steps 0) when
-// the distillation's files are ready, its 8-step run-time variant's. One definition for the
-// advertisement (models_available) and the configuration's `moss_checkpoints` group.
-std::vector<std::string> moss_offered_names(const ModelEntry& dit);
 std::shared_ptr<const Qwen3Tokenizer> moss_tokenizer();
 
 // ---- CPU preparation ----------------------------------------------------------

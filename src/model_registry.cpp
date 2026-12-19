@@ -1023,7 +1023,19 @@ Classification classify_safetensors_file(const std::filesystem::path& path, std:
 ModelRegistry::ModelRegistry(Config cfg) : cfg_(std::move(cfg)) {
     for (const auto& root : cfg_.roots) {
         if (root.role == RootRole::Loras) lora_dirs_.push_back(root.path);
-        if (root.role == RootRole::Moss) moss_dirs_.push_back(root.path);
+        if (root.role == RootRole::Moss) {
+            moss_dirs_.push_back(root.path);
+            // (as it is spelled, and where it is: a MOSS directory reached through a link is one still)
+            std::error_code mec;
+            for (std::string prefix : {root.path.lexically_normal().string(),
+                                       std::filesystem::weakly_canonical(root.path, mec).string()}) {
+                if (prefix.empty()) continue;
+                if (prefix.back() != '/') prefix.push_back('/');
+                if (std::find(moss_root_prefixes_.begin(), moss_root_prefixes_.end(), prefix) ==
+                    moss_root_prefixes_.end())
+                    moss_root_prefixes_.push_back(std::move(prefix));
+            }
+        }
         if (side_role(root.role)) {
             std::string prefix = root.path.lexically_normal().string();
             if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
@@ -3572,29 +3584,6 @@ std::vector<std::filesystem::path> ModelRegistry::private_lora_files(std::string
 }
 
 
-std::vector<ModelEntry> ModelRegistry::list_checkpoints_of_kind(ModelKind kind) const {
-    std::vector<ModelEntry> out;
-    std::shared_lock lock(mu_);
-    // Over by_path_, NOT ckpt_by_lname_. The name map deliberately holds only
-    // the user-selectable checkpoint kinds (DiTs), so asking it for
-    // H3TextEncoder / H3VideoVAE / any component kind returned EMPTY by
-    // construction — which made the h3_components advertisement list only the
-    // DiTs, which made the bot unable to see which burrows hold which text
-    // encoders, which is how sucrose was handed an H3 job whose bf16 TE it
-    // does not have (2026-08-25, fatal "requested text_encoder not found" on
-    // a user job). The kind filter below makes the two maps equivalent for
-    // checkpoint kinds; for component kinds only this one can answer.
-    out.reserve(by_path_.size());
-    for (auto& [_, e] : by_path_) {
-        if (e->kind != kind || e->status != HashStatus::Ready) continue;
-        if (kind == ModelKind::LoRA && is_private_lora(e->path)) continue;
-        out.push_back(*e);
-    }
-    std::sort(out.begin(), out.end(),
-              [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
-    return out;
-}
-
 std::vector<ModelEntry> ModelRegistry::list_loras_of_arch(std::optional<ModelFamily> arch) const {
     std::vector<ModelEntry> out;
     std::shared_lock lock(mu_);
@@ -3605,25 +3594,6 @@ std::vector<ModelEntry> ModelRegistry::list_loras_of_arch(std::optional<ModelFam
     }
     std::sort(out.begin(), out.end(),
               [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
-    return out;
-}
-
-std::vector<ModelIdentity> ModelRegistry::list_lora_identities_of_arch(
-    std::optional<ModelFamily> arch) const
-{
-    std::vector<ModelIdentity> out;
-    std::shared_lock lock(mu_);
-    out.reserve(lora_by_lname_.size());
-    for (auto& [_, e] : lora_by_lname_) {
-        if (e->status != HashStatus::Ready || is_private_lora(e->path)) continue;
-        if (arch && e->lora_arch != arch) continue;
-        out.push_back(ModelIdentity{e->name, e->sha256, e->lora_arch,
-                                    e->kind, e->sdxl_v_pred, e->sdxl_ztsnr});
-    }
-    std::sort(out.begin(), out.end(),
-              [](const ModelIdentity& a, const ModelIdentity& b){
-                  return a.name < b.name;
-              });
     return out;
 }
 
@@ -3761,25 +3731,106 @@ std::string default_unit_name(ModelKind kind) {
     return std::find(names.begin(), names.end(), usual) != names.end() ? std::string(usual) : names.front();
 }
 
-bool ModelRegistry::under_moss_root(const std::filesystem::path& file) const {
-    // (moss_dirs_ is the configuration's, fixed at construction: no lock. By how the paths are
-    // spelled, and by where they ARE: a MOSS directory reached through a link is one still.)
-    const auto under = [&](const std::filesystem::path& where, bool canonical) {
-        const std::string path = where.string();
-        for (const auto& dir : moss_dirs_) {
-            std::error_code ec;
-            std::string prefix = canonical ? std::filesystem::weakly_canonical(dir, ec).string()
-                                           : dir.lexically_normal().string();
-            if (ec || prefix.empty()) continue;
-            if (prefix.back() != '/') prefix.push_back('/');
+bool under_root_prefixes(const std::vector<std::string>& prefixes, const std::filesystem::path& file) {
+    if (prefixes.empty()) return false;
+    const auto under = [&](const std::string& path) {
+        for (const auto& prefix : prefixes)
             if (path.compare(0, prefix.size(), prefix) == 0) return true;
-        }
         return false;
     };
-    if (under(file.lexically_normal(), false)) return true;
+    if (under(file.lexically_normal().string())) return true;
     std::error_code ec;
     const auto real = std::filesystem::weakly_canonical(file, ec);
-    return !ec && under(real, true);
+    return !ec && under(real.string());
+}
+
+bool ModelRegistry::under_moss_root(const std::filesystem::path& file) const {
+    // (the prefixes are the configuration's, fixed at construction: no lock)
+    return under_root_prefixes(moss_root_prefixes_, file);
+}
+
+ReadySnapshot ModelRegistry::ready_snapshot() const {
+    ReadySnapshot out;
+    out.moss_roots = moss_root_prefixes_;
+    std::set<std::string> private_hashes, private_names;
+    {
+        std::shared_lock lock(mu_);
+        for (const auto& [path, e] : by_path_) {
+            if (e->kind == ModelKind::Embedding) continue;   // (embeddings())
+            if (e->kind == ModelKind::LoRA) {
+                // (the catalogue's are taken below, from the names; a private one is in no listing)
+                if (e->status == HashStatus::Ready && !e->sha256.empty() && is_private_lora(e->path)) {
+                    private_hashes.insert(e->sha256);
+                    private_names.insert(e->name);
+                }
+                continue;
+            }
+            if (e->status == HashStatus::Ready) out.files.push_back(*e);
+            else out.unready.push_back({path, e->kind, e->status, e->defect_version.has_value()});
+        }
+        out.loras.reserve(lora_by_lname_.size());
+        for (const auto& [name, e] : lora_by_lname_) {
+            if (e->status != HashStatus::Ready || is_private_lora(e->path)) continue;
+            out.loras.push_back(ModelIdentity{e->name, e->sha256, e->lora_arch, e->kind, e->sdxl_v_pred,
+                                              e->sdxl_ztsnr});
+        }
+    }
+    std::sort(out.files.begin(), out.files.end(),
+              [](const ModelEntry& a, const ModelEntry& b) { return a.path.native() < b.path.native(); });
+    std::sort(out.unready.begin(), out.unready.end(),
+              [](const ReadySnapshot::Unready& a, const ReadySnapshot::Unready& b) { return a.path < b.path; });
+    std::sort(out.loras.begin(), out.loras.end(),
+              [](const ModelIdentity& a, const ModelIdentity& b) { return a.name < b.name; });
+    out.private_lora_hashes.assign(private_hashes.begin(), private_hashes.end());
+    out.private_lora_names.assign(private_names.begin(), private_names.end());
+    return out;
+}
+
+namespace {
+const ReadySnapshot::Unready* unready_at(const ReadySnapshot& snapshot, const std::filesystem::path& path) {
+    const auto& key = path.native();
+    const auto it = std::lower_bound(snapshot.unready.begin(), snapshot.unready.end(), key,
+        [](const ReadySnapshot::Unready& entry, const std::string& wanted) { return entry.path < wanted; });
+    return it != snapshot.unready.end() && it->path == key ? &*it : nullptr;
+}
+}  // namespace
+
+std::optional<ModelEntry> ReadySnapshot::ready_file(const std::filesystem::path& path) const {
+    const auto& key = path.native();
+    const auto it = std::lower_bound(files.begin(), files.end(), key,
+        [](const ModelEntry& entry, const std::string& wanted) { return entry.path.native() < wanted; });
+    if (it == files.end() || it->path.native() != key) return std::nullopt;
+    return *it;
+}
+
+bool ReadySnapshot::known_file(const std::filesystem::path& path) const {
+    if (ready_file(path)) return true;
+    const auto* entry = unready_at(*this, path);
+    return entry && entry->status != HashStatus::Failed;
+}
+
+bool ReadySnapshot::read_failed_file(const std::filesystem::path& path) const {
+    const auto* entry = unready_at(*this, path);
+    return entry && entry->status == HashStatus::Failed && !entry->defect;
+}
+
+std::optional<ModelEntry> ReadySnapshot::first_ready(ModelKind kind, ReadyPick pick) const {
+    const ModelEntry* best = nullptr;
+    for (const auto& e : files) {
+        if (e.kind != kind || under_root_prefixes(moss_roots, e.path)) continue;
+        if (!best || ready_pick_prefers(e, *best, pick)) best = &e;
+    }
+    return best ? std::optional<ModelEntry>{*best} : std::nullopt;
+}
+
+bool ReadySnapshot::reading_files(ModelKind kind) const {
+    for (const auto& e : unready) {
+        if (e.status == HashStatus::Rereading && e.kind == kind) return true;
+        if ((e.status == HashStatus::Pending || e.status == HashStatus::Hashing) &&
+            (e.kind == kind || e.kind == ModelKind::Unknown))
+            return true;
+    }
+    return false;
 }
 
 std::optional<ModelEntry> ModelRegistry::first_ready(ModelKind kind, ReadyPick pick) const {
@@ -3787,13 +3838,7 @@ std::optional<ModelEntry> ModelRegistry::first_ready(ModelKind kind, ReadyPick p
     const ModelEntry* best = nullptr;
     for (const auto& [path, e] : by_path_) {
         if (e->kind != kind || e->status != HashStatus::Ready || under_moss_root(e->path)) continue;
-        if (!best) { best = e.get(); continue; }
-        // (by_path_ has no order of its own: a tie in size, like First, goes to the lower path)
-        const bool better = pick == ReadyPick::First ? false
-                          : pick == ReadyPick::Largest ? e->size_bytes > best->size_bytes
-                                                       : e->size_bytes < best->size_bytes;
-        const bool same = pick == ReadyPick::First || e->size_bytes == best->size_bytes;
-        if (better || (same && e->path < best->path)) best = e.get();
+        if (!best || ready_pick_prefers(*e, *best, pick)) best = e.get();   // (by_path_ has no order of its own)
     }
     return best ? std::optional<ModelEntry>{*best} : std::nullopt;
 }

@@ -1,0 +1,121 @@
+#include "foxburrow/ready_inventory.hpp"
+
+#include "foxburrow/bundle_resolve.hpp"
+#include "foxburrow/moss_pipeline.hpp"
+
+#include <algorithm>
+#include <map>
+
+namespace foxburrow {
+
+namespace {
+// The order of the checkpoint lists: family by family, as they have always been sent.
+int checkpoint_rank(ModelKind kind) {
+    switch (kind) {
+        case ModelKind::SDXLCheckpoint: return 0;
+        case ModelKind::SD15Checkpoint: return 1;
+        case ModelKind::ZImageDiT:      return 2;
+        case ModelKind::Flux2DiT:       return 3;
+        case ModelKind::AnimaDiT:       return 4;
+        case ModelKind::MossDiT:        return 5;
+        case ModelKind::LtxDiT:         return 6;
+        case ModelKind::H3DiT:          return 7;
+        default:                        return 8;
+    }
+}
+}  // namespace
+
+bool ReadyInventory::lists(ModelFamily family) const {
+    return std::any_of(checkpoints.begin(), checkpoints.end(),
+                       [&](const ModelEntry& e) { return family_of(e.kind) == family; });
+}
+
+std::vector<ModelEntry> ReadyInventory::checkpoints_of(ModelKind kind) const {
+    std::vector<ModelEntry> out;
+    for (const auto& e : checkpoints)
+        if (e.kind == kind) out.push_back(e);
+    return out;
+}
+
+ReadyInventory ready_inventory(const ModelRegistry& registry) {
+    const ReadySnapshot snapshot = registry.ready_snapshot();
+    ReadyInventory out;
+    out.embeddings = registry.embeddings();
+    out.loras = snapshot.loras;
+    out.private_lora_hashes = snapshot.private_lora_hashes;
+    for (const auto& e : snapshot.unready)
+        out.reading = out.reading || (e.status != HashStatus::Failed && !side_kind(e.kind));
+
+    // A plain MOSS DiT is also offered as its 8-step run-time variant, "<stem><distill_suffix>", when
+    // the distillation's files are ready.
+    const bool distill = moss_distill_available();
+    const std::string distill_suffix = distill ? moss_settings().distill_suffix : std::string();
+
+    // (a family's fixed parts are the same for every model of it: resolved once per family)
+    std::map<ModelFamily, bool> resolves;
+    for (const auto& e : snapshot.files) {
+        const ModelFamily family = family_of(e.kind);
+        if (checkpoint_kind(e.kind)) {
+            auto known = resolves.find(family);
+            if (known == resolves.end())
+                known = resolves.emplace(family, resolve_bundle(snapshot, e, BundleAsk{}).missing.empty()).first;
+            if (!known->second) continue;
+            out.checkpoints.push_back(e);
+            switch (e.kind) {
+                case ModelKind::SDXLCheckpoint:
+                case ModelKind::SD15Checkpoint:
+                case ModelKind::MossDiT:
+                    out.groups[ModelGroup::checkpoints_of(family)].insert(e.name);
+                    break;
+                // The video families' DiTs are in BOTH groups: the bot names one video model per job
+                // by the first of a sorted set, and a set with the text encoder in it would hand it
+                // that. The checkpoints group existing at all is what gives the bot a model to name.
+                case ModelKind::LtxDiT:
+                case ModelKind::H3DiT:
+                    out.groups[ModelGroup::checkpoints_of(family)].insert(e.name);
+                    out.groups[ModelGroup::components_of(family)].insert(e.name);
+                    break;
+                default:
+                    out.groups[ModelGroup::components_of(family)].insert(e.name);
+                    break;
+            }
+            if (e.kind == ModelKind::MossDiT && e.moss_steps == 0 && distill) {
+                ModelEntry variant = e;
+                variant.name += distill_suffix;
+                variant.moss_steps = kMossDistillSteps;
+                out.groups[ModelGroup::checkpoints_of(family)].insert(variant.name);
+                out.checkpoints.push_back(std::move(variant));
+            }
+            continue;
+        }
+        switch (e.kind) {
+            case ModelKind::Upscaler:       out.groups[kGroupUpscalers].insert(e.name); continue;
+            case ModelKind::Tagger:         out.groups[kGroupTaggers].insert(e.name); continue;
+            case ModelKind::BgRemover:      out.groups[kGroupBgRemovers].insert(e.name); continue;
+            // ("embedders" means a vision tower, to the bot and to the embed capability's gating: an
+            // image is never sent to a text model)
+            case ModelKind::VisionEmbedder: out.groups[kGroupEmbedders].insert(e.name); continue;
+            case ModelKind::TextEmbedder:   out.groups[kGroupTextEmbedders].insert(e.name); continue;
+            // (the stems `?vae=<stem>` and the [vae] family defaults resolve in)
+            case ModelKind::StandaloneVAE:  out.groups[kGroupStandaloneVaes].insert(e.name); continue;
+            default: break;
+        }
+        // A family's other component files (its VAE, its text encoder). Not MOSS's, which has no
+        // such group; and nothing under a MOSS root, whose files are MOSS's own parts whatever they
+        // classify as (its FLUX.2 VAE is no FLUX.2 component).
+        if (family == ModelFamily::Unknown || family == ModelFamily::Moss || !family_has_pipeline(family)) continue;
+        if (under_root_prefixes(snapshot.moss_roots, e.path)) continue;
+        out.groups[ModelGroup::components_of(family)].insert(e.name);
+    }
+    std::stable_sort(out.checkpoints.begin(), out.checkpoints.end(), [](const ModelEntry& a, const ModelEntry& b) {
+        const int ra = checkpoint_rank(a.kind), rb = checkpoint_rank(b.kind);
+        return ra != rb ? ra < rb : a.name < b.name;
+    });
+
+    auto& loras = out.groups[kGroupLoras];
+    for (const auto& lora : snapshot.loras) loras.insert(lora.name);
+    loras.insert(snapshot.private_lora_names.begin(), snapshot.private_lora_names.end());
+    return out;
+}
+
+}  // namespace foxburrow

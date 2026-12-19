@@ -9342,6 +9342,19 @@ Run through the real daemon and the testset runner / test bot, read the log and 
     rule now bounds reuse in the arena and the plan's simulation (`plan::pool_block_serves`, a block at most
     four times the request, the ratio measured on 195 real plan traces). On the 4x build every stage's first
     run fitted its plan, 0 overdrafts. The diagnostic itself slowed a prod MOSS job while on (recorded there).
+- **T8 FIRST READING (12-19 12:10): INCONCLUSIVE, rerun owed on a steady window.** Last week's `[load] LOAD_*`
+  lines (12-12..12-18, 21,053, extracted once from the legacy log) against the 9.1 binary's (12-19 09:55 on).
+  Raw medians mislead: last week's are full of no-transfer hits (`LOAD_DIT 'mossImage_sft' in 18ms`, a copy
+  already resident), so on transfer lines only, effective H2D rate (median): UNet 10.17 -> 8.35 GB/s (-18%),
+  CLIP-G 10.53 -> 8.08 (-23%), CLIP-L 7.94 -> 6.10 (-23%), VAE -7%, connector -12%; DiT +3% (MOSS DiT 4.6-5.0
+  -> 7.5-9.4 GB/s), text encoders +12%, embed +5%. Not comparable yet: today's sample is 70 UNet loads across
+  nine restarts (first loads after a boot pay 50-55 ms of fresh mapping, `alloc 51ms` against last week's 2-3)
+  and my test runs, which load several models at once on purpose (T7; `LOAD_UNET 'yiffymix_v52XL' in 1543ms
+  ... 3.33 GB/s` at 11:47 beside other loads), where last week's are prod traffic. The copy path itself is the
+  same code (`device_copy` -> `copy_on` -> `materialise`); 9.1 added only the host pool's `trim_to_budget`
+  after each copy, inside the timed scope. The rerun: two hours of prod-only traffic on one boot, its first
+  10 minutes dropped, against the same hours of last week, transfer lines only, by rate; if UNet/CLIP stay
+  slower, time `trim_to_budget` (a host master freed there releases pinned memory, which synchronises).
 - Incident during the restart's cleanup (mine, repaired): taking them for ns_test's leftovers, I removed three test
   bot LoRAs under `ns/test/` (T9's two CivitAI files, T11's trained result). Restored from the test bot's own
   copies (`~/dev/bot/data/archive/loras`, `data/lora-training`), sha256 verified, glucose re-hashed them at once.

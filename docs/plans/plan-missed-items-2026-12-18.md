@@ -10830,6 +10830,7 @@ built, because it rewrites the same functions.
   **DONE 12-19** (records above).
 - E7. `StageOp`, `StageStep` table, `GateOp`, the 108 comparisons, progress bands; delete `classify_stage`,
   `canonical_gate_op`, `known_op_tags`, `stage_kind_from_op_tag`'s substring code.
+  **WRITTEN 12-19** (record below; audit pending).
   - **S1 INVENTORY, READ 12-19** (every `Stage(...)` constructor in stage_decomposers.cpp, train_stages.cpp and
     job.cpp, and every `make_shared<…Stage>` whose op is passed in).
     - **Every op tag the engine makes.** These words stay the same on the wire, in logs and in `deny_stages`.
@@ -10901,6 +10902,62 @@ built, because it rewrites the same functions.
       - sucrose: none. carbohydrate: none (`allow_ops = tag, embed`).
     - **`FamilyTraits::defining_stage`** (a string) becomes the `StageStep`. Its op is `{family, step}`.
       `DitShape::op_tag` becomes a `StageOp`.
+  - **E7 WRITTEN 12-19** (commits 0978adf8, 23913f80, 250b9671, 90d441e2, dc98c491, 214fcbb4, a3f03f24,
+    519421bb, 480fbc16, f4be0e20). Not yet built: E9 builds once.
+    - **The type.** `include/foxburrow/stage_op.hpp`: `GateOp` (12 leaves and None, with `kGateOpWords` and
+      the eight INI groups in `kGateOpGroups`), `StageStep` (40 steps), `StepScope`, `ProgressBand`, the
+      `kStageSteps` table (checked in order at compile time; read through `row_of`), `StageModifier` {None,
+      Load} and `StageOp {family, step, modifier, reference}` with `kind()`, `gate()`, `prep()`,
+      `sampling()`, `band()` and `is(...)`. `src/stage_op.cpp` holds the only text code: `op_tag` writes the
+      word and `stage_op_from_tag` reads one. Every family word is tried, because a word may hold "_".
+    - **Stages are constructed with their op.** `Stage(JobId, StageOp, SchedulingClass, ModelRef)` keeps
+      the op and its word, made once. `StageRole`, `stage_role.hpp`, `classify_stage`, `component_group` and
+      the role overrides are deleted. `MossStage` reads `op().sampling()`.
+    - **The configuration.** `allow_ops` and `deny_ops` are `std::set<GateOp>`. The four stage lists are
+      `std::set<StageOp>`. `parse_gate_ops` and `parse_stage_ops` refuse an unknown word.
+      - `gpu_allows_op(g, StageOp)` applies, in order: deny_stages, the family fence, the training fence, the
+        aux fence (bare steps by step) and the gate.
+      - `gpu_offers_gate(g, GateOp)` feeds ops_available.
+      - Deleted: `known_op_tags`, `op_groups`, `canonical_gate_op`, `expand_op_gates`, main.cpp's `kindop`.
+    - **Decisions are read from the op, not the word:**
+      - the scheduler's gate, stream verdict and placement preference;
+      - the dispatcher's defining op, gates and pixel ceilings;
+      - torch scarcity;
+      - the driver's drains, training designation and CPU lanes (`load = op.load() || step == Load`);
+      - DiT shapes and the plan-record key;
+      - every pipeline's resource-plan dispatch (SDXL's was already typed; Flux2, Z-Image, Anima, MOSS, LTX
+        and H3 now read the step);
+      - `MossPipeline::reference_op` / `reference_index` and `moss_roles`;
+      - the progress bands and kinds on the wire (`ev.op.band()`, `ev.op.kind()`);
+      - a job's request-storage consumer;
+      - the native-code accounting.
+    - Deleted: `stage_kind_from_op_tag`, `op_tag_is_sampling` and http_server's `stage_progress_pct`.
+    - **Kept as words, on purpose.** These are keys on disk or labels, not decisions:
+      - the plan cache's `PlanKey` op;
+      - the plan counters and binding history;
+      - the traffic-stats op percentiles;
+      - the native-code table's file rows;
+      - log lines and the crash context.
+      Each holds `op_tag(op)`, the same word the engine has always written, so no file changes meaning.
+    - **Behaviour changes** (for the owner's restart notes):
+      - An unknown word in `allow_ops`, `deny_ops` or the four stage lists refuses startup.
+      - `bgremove_finalize` reports kind FINALIZE (it was UNKNOWN).
+      - A `_load` reports no progress band; its LOAD kind is unchanged.
+      - The upscale stage is gated the same on both paths: gate esrgan, plus `deny_capabilities = upscale`.
+      - The SDXL pixel ceiling reads the UnetSample gate only.
+    - **Found and fixed while writing:**
+      - scheduler.cpp's log line had a local `op_tag` shadowing the function.
+      - In config_check, `h3_dit_sample` is a real op (h3 is MinimaxH3's word), so the refusal row uses a
+        misspelt word.
+    - **config_check gains rows:**
+      - the typed refusals;
+      - `max_parallel = wan:1` refused;
+      - a parsed GPU section's `allow_ops` group expansion and `deny_stages` ops;
+      - `gpu_allows_op` on a denied stage, an allowed stage and the fenced upscale step;
+      - every step of every family under both modifiers round-tripping through `op_tag` and
+        `stage_op_from_tag`;
+      - three words that name no op refused.
+    - The audit of the E7 commits runs in the background (record below when it returns).
 - E8. `Sampler`/`SigmaScheduler`/video enums in `GenerateParams`; `DiscardReason`.
 - E9. Code audit (the owner's rule: audit at stopping points), fixes, then the one build.
 

@@ -1169,6 +1169,21 @@ Work is engine-first within a tier so one build and one test round cover as much
   embedding at all removes every catalogued name by rule.
 - 5.5 A claim reply after the bot gave up: cancelled on the burrow by attempt, only if proven safe for the
   good copy; otherwise left, with the reason recorded (list F.45a).
+  IN PROGRESS 12-19. Engine steps 1-7 WRITTEN (0c658559, audit 58 running). Notes from writing it:
+  - The REST DELETE keeps its own query parse (epoch_gen/epoch_seq are query strings, not the JSON {gen,seq}
+    shape): parse_wire_epoch serves the two JSON readers (cancel, claim), as the duplication table meant.
+  - The three event sites that read the fence for a frame's attempt_epoch (weights_done, stage progress, train
+    progress) now read the ACCEPTED epoch (fence_epoch through attempt_epoch_field), not the fence's highest:
+    with a floor a cancel raises above a live older attempt, the highest is not that attempt's epoch.
+  - A cancel whose accepted epoch matches but whose job has just finished (Done, its terminal not yet handled)
+    releases the kept result (Released), as the floor case does.
+  - The old lists (active_jobs, in_flight, kept_results) are written exactly as before, unfiltered, for bots
+    without claim_attempts_v1 (rollout matrix: "behaves as today"). Only `attempts` is filtered by namespace and
+    durable delivery.
+  - A detached claim that has not started when its session begins closing is not run (its answer cannot be
+    sent); the bot fails its waiter on the disconnect and cancels the attempt on the next session (§5).
+  - Status frames are sent per namespace (status_namespaces + broadcast_namespace, the inventory's own way).
+  Bot steps 8-11 next.
 - 5.6 NuGet packages updated where safe.
 
 ### Tier 6: smaller fixes (each still a valid finding in today's code)

@@ -1681,7 +1681,8 @@ Rules for this list (owner, 2026-12-16):
   decoder transformer, both Hydra 3.5 stacks, JTP-3's blocks and BiRefNet's Swin stages. Left flat after
   the second sweep: H3's streamed DiT loop (breaks after block 0), Flux2's DiT and VAE and the S3 DiT (no
   family on templates), the trainer's previews. Noted: a streamed stack's last `lookahead` passes issue
-  no prefetch, so a depth over 4 (the tail's limit) compiles that stack exact; the replay's inline six
+  no prefetch, so a depth over 4 (the tail's limit) compiles that stack exact (WRONG, corrected 12-18:
+  no trace runs a streamed stack, the ring is priced by arithmetic; plan-missed-items 2.5a); the replay's inline six
   levels hold today's deepest nesting (steps > UNet blocks > transformer blocks > chunks).
   CLOSED as a marker (owner 12-18: a trace's own cost is fine as it is; what remains is the cold cost on
   the job's path, the OPEN item below, now plan-missed-items-2026-12-18.md item 2.4). 12-17, owner asked:

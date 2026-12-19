@@ -323,8 +323,10 @@ private:
         std::vector<std::shared_ptr<Stage>> members{};
         // A composite's build made while its cohort still waits for peers (plan_cohort_ahead): members not
         // ready yet stand in it with likenesses of the first member's inputs, so it runs under PlanAheadScope;
-        // one never read is no miss of its key.
+        // one never read is no miss of its key. `cohort_asked`: its entry of cohort_ahead_asked_, so a build
+        // that ended ahead of a peer's preparation is asked again.
         bool cohort_ahead = false;
+        std::string cohort_asked{};
         // An Ahead build whose inputs hold phantoms (the producers' planned outputs: forecast_inputs): it runs
         // under PlanAheadScope and warms the plan cache and the stage's book only; whatever it ends with, the
         // stage is built again, in the ordinary way, when it is ready and its inputs are real.
@@ -364,25 +366,36 @@ private:
     // ran or threw kPlanReplayAttempts times without it being read (a key moving faster than its build) is not
     // built again until it is read or jobs end (each end takes one off the count): its cohort narrows meanwhile.
     // A miss on an unshared key builds nothing (PlanNotBuilt::unshared: never answered for a composite).
-    void build_detached(std::shared_ptr<Stage> composite, std::vector<torch::Tensor> inputs, int cuda,
-                        std::vector<std::shared_ptr<Stage>> members, bool ahead = false);
-    // Placement read `composite` whole on `cuda`: its builds are no longer in a row. Any thread.
+    // `ahead_of`: set for a build made ahead (plan_cohort_ahead: the cohort's entry of cohort_ahead_asked_).
+    // An ordinary build whose key has one made ahead still queued takes its place, with the formed cohort's
+    // own members and inputs, in the Placement class: what placement waits for never waits behind the Ahead
+    // class. False when nothing was queued (the key is being built, or given up, or planning has stopped).
+    bool build_detached(std::shared_ptr<Stage> composite, std::vector<torch::Tensor> inputs, int cuda,
+                        std::vector<std::shared_ptr<Stage>> members, const std::string* ahead_of = nullptr);
     // A cohort still waiting for peers (the barrier): its composites, at the width it waits for and at the
     // width ready now, are planned on `lane`'s card while it waits, so the pass that forms the cohort reads a
     // built plan (plan item 2.5c). `stages`: the ready members, then the peers it waits for.
     void plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>>& stages, std::size_t ready, int lane,
                            const std::vector<torch::Tensor>& first_inputs);
+    // Placement read `composite` whole on `cuda`: its builds are no longer in a row. Any thread.
     void read_detached(const std::string& key);
     // Gives `composite` (of `width` members) the book its key's last build on each card made. Any thread.
     void adopt_composite_books(const Stage& composite, std::size_t width);
     struct DetachedBuild { int cuda = -1; std::uint64_t task = 0; };
     std::unordered_map<std::string, DetachedBuild> detached_builds_;   // under plan_mu_: queued or running
     std::unordered_map<std::string, int> composite_misses_;  // under plan_mu_: key -> builds since last read
-    // (under plan_mu_) The cohorts asked ahead, by composite id and card, each once (forgotten whole at a
-    // job's end or when it has grown), and the keys whose book an ahead build left unread yet.
-    std::unordered_set<std::string> cohort_ahead_asked_, cohort_ahead_built_;
+    // (under plan_mu_) The cohorts asked ahead, by card, width and members (in id order: a cohort is asked
+    // once whichever member's pass asks), each with when it may be asked again: never once its build is
+    // queued, shortly when it could not be (a peer not prepared yet, its key being built for another cohort).
+    // Entries past their time are dropped when it has grown. And the keys whose book a build made ahead left,
+    // until the cohort reads it or an ordinary build of the key replaces it.
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> cohort_ahead_asked_;
+    std::unordered_set<std::string> cohort_ahead_built_;
     std::unordered_set<std::string> composite_given_up_;  // under plan_mu_: keys whose give-up was said, until read
-    // under plan_mu_: key -> the book its last build made, given to each composite of that key (PlanBook)
+    // under plan_mu_: key -> the answers its builds made (the last kCompositeBookAnswers of them, a build's
+    // own first), given to each composite of that key (PlanBook). One key serves cohorts of many sizes and
+    // layouts, so a build never drops another cohort's answers.
+    static constexpr std::size_t kCompositeBookAnswers = 64;
     std::unordered_map<std::string, std::shared_ptr<const PlanBook>> composite_books_;
     // Starts one plan worker if the limit allows (plan_mu_ held; tick thread). False when one cannot start.
     bool start_plan_worker_locked(std::size_t limit);

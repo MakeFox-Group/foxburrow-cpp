@@ -121,7 +121,6 @@ void SchedulerDriver::start() {
         {
             std::lock_guard lock(plan_mu_);
             std::erase_if(composite_misses_, [](auto& entry) { return --entry.second <= 0; });
-            cohort_ahead_asked_.clear();   // (its stages' ids are done with)
         }
         wake();
     };
@@ -1719,21 +1718,39 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
     if (ready >= 2 && ready < stages.size()) widths.push_back(ready);
     for (const auto width : widths) {
         std::vector<std::shared_ptr<Stage>> members(stages.begin(), stages.begin() + static_cast<std::ptrdiff_t>(width));
+        // (its members in id order: every ready member's pass asks, each with itself first)
+        std::vector<StageId> ids;
+        for (const auto& member : members) ids.push_back(member->id());
+        std::ranges::sort(ids);
         std::string asked = std::to_string(cuda) + "@";
-        for (const auto& member : members) asked += ":" + member->id();
+        for (const auto& id : ids) asked += ":" + id;
+        const auto now = std::chrono::steady_clock::now();
+        // (a cohort that could not be asked is tried again after this long, not at every pass)
+        constexpr auto retry = std::chrono::milliseconds(50);
+        constexpr auto never = std::chrono::steady_clock::time_point::max();
         {
             std::lock_guard lock(plan_mu_);
             if (plan_stop_) return;
+            if (cohort_ahead_asked_.size() >= 4096)
+                std::erase_if(cohort_ahead_asked_, [&](const auto& entry) { return entry.second <= now; });
             if (cohort_ahead_asked_.size() >= 4096) cohort_ahead_asked_.clear();
-            if (!cohort_ahead_asked_.insert(asked).second) continue;   // (once a cohort and card)
+            const auto [entry, fresh] = cohort_ahead_asked_.try_emplace(asked, never);
+            if (!fresh && entry->second > now) continue;   // (once a cohort and card)
+            entry->second = never;
         }
+        const auto again = [&] {
+            std::lock_guard lock(plan_mu_);
+            cohort_ahead_asked_[asked] = now + retry;
+        };
         try {
             // (a composite reads its members' requests and conditioning, which a peer has from its text
             //  stage on; it changes none of them)
             const auto composite = make_sdxl_denoise_composite(members, std::vector<std::uint64_t>(width, 0));
-            // Each member's inputs: its own where it is ready, else likenesses of the first member's (the
-            // fusion rules give every member the first's sizes; a layout that turns out otherwise is another
-            // key, and the cohort is planned when it forms, as before).
+            // Each member's inputs as likenesses, so a queued build keeps no latent alive: of its own where it
+            // is ready, else of the first member's (the fusion rules give every member the first's sizes). A
+            // likeness is contiguous; a ready member's input that is not stands in itself, its layout being
+            // part of the key. A layout that turns out otherwise is another key, and the cohort is planned
+            // when it forms, as before.
             std::vector<torch::Tensor> inputs;
             for (const auto& member : members) {
                 auto own = member->state() == StageState::Ready ? member->retained_inputs(bus_)
@@ -1742,16 +1759,19 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
                     std::ranges::all_of(own, [](const torch::Tensor& input) { return input.defined(); });
                 for (std::size_t i = 0; i < first_inputs.size(); ++i) {
                     if (!first_inputs[i].defined()) throw SdxlCohortUnavailable("the first member's input is not published");
-                    inputs.push_back(whole ? own[i] : fb::phantom_like(first_inputs[i], first_inputs[i].sizes().vec()));
+                    const auto& like = whole ? own[i] : first_inputs[i];
+                    inputs.push_back(whole && !like.is_contiguous() ? like
+                                                                    : fb::phantom_like(like, like.sizes().vec()));
                 }
             }
-            plan::count_ahead("sdxl_cohort", "asked");
-            build_detached(composite, std::move(inputs), cuda, std::move(members), true);
+            if (build_detached(composite, std::move(inputs), cuda, std::move(members), &asked))
+                plan::count_ahead("sdxl_cohort", "asked");
+            else
+                again();   // (its key is being built for another cohort, or is given up until it is read)
         } catch (const SdxlCohortUnavailable& unavailable) {
-            // (a peer whose conditioning is not published yet: asked again at the cohort's next pass)
+            // (a peer whose conditioning is not published yet)
             spdlog::debug("[plan-build] cohort ahead not asked: {}", unavailable.what());
-            std::lock_guard lock(plan_mu_);
-            cohort_ahead_asked_.erase(asked);
+            again();
         } catch (const std::exception& error) {
             // (nothing of a build made ahead may end the pass: said once, this cohort is not asked again)
             spdlog::warn("[plan-build] cohort ahead could not be asked: {}", error.what());
@@ -1760,19 +1780,58 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
     }
 }
 
-void SchedulerDriver::build_detached(std::shared_ptr<Stage> composite, std::vector<torch::Tensor> inputs, int cuda,
-                                     std::vector<std::shared_ptr<Stage>> members, bool ahead) {
+bool SchedulerDriver::build_detached(std::shared_ptr<Stage> composite, std::vector<torch::Tensor> inputs, int cuda,
+                                     std::vector<std::shared_ptr<Stage>> members, const std::string* ahead_of) {
+    const bool ahead = ahead_of != nullptr;
     int lane = -1;
     for (std::size_t index = 0; index < runners_.size() && lane < 0; ++index)
         if (Gpus::instance().lane(static_cast<int>(index)).card().cuda_index() == cuda) lane = static_cast<int>(index);
-    if (lane < 0 || !composite) return;
+    if (lane < 0 || !composite) return false;
     auto key = composite_key(*composite, cuda, members.size());
+    PlanTask superseded;   // (let go outside the lock)
+    bool queued = false;
     {
         std::lock_guard lock(plan_mu_);
+        if (plan_stop_) return false;
         // (one build per composite key at a time; none past the row's limit until it is read)
-        if (plan_stop_ || detached_builds_.count(key)) return;
+        if (const auto building = detached_builds_.find(key); building != detached_builds_.end()) {
+            if (ahead) return false;
+            if (const auto misses = composite_misses_.find(key);
+                misses != composite_misses_.end() && misses->second >= kPlanReplayAttempts) return false;
+            // (the cohort formed while its build made ahead still waits in the Ahead class: the build is the
+            //  formed cohort's from here, of its own members and inputs, in the class placement waits for.
+            //  One already running is left to end.)
+            auto& waiting = plan_queue(PlanTaskClass::Ahead);
+            const auto found = std::ranges::find_if(waiting, [&](const PlanTask& task) {
+                return task.id == building->second.task && task.detached == key;
+            });
+            if (found == waiting.end()) return false;
+            superseded = std::move(*found);
+            waiting.erase(found);
+            PlanTask task;
+            task.id = superseded.id;   // (detached_builds_ names it)
+            task.stage = std::move(composite);
+            task.lane = lane;
+            task.inputs = std::move(inputs);
+            task.detached = std::move(key);
+            task.members = std::move(members);
+            task.klass = PlanTaskClass::Placement;
+            plan_queue(task.klass).push_back(std::move(task));
+            queued = true;
+        }
+    }
+    if (queued) {
+        try { plan::count_ahead("sdxl_cohort", "superseded"); } catch (...) {}
+        superseded = {};
+        plan_cv_.notify_one();
+        wake();
+        return true;
+    }
+    {
+        std::lock_guard lock(plan_mu_);
+        if (plan_stop_ || detached_builds_.count(key)) return false;
         if (const auto misses = composite_misses_.find(key);
-            misses != composite_misses_.end() && misses->second >= kPlanReplayAttempts) return;
+            misses != composite_misses_.end() && misses->second >= kPlanReplayAttempts) return false;
         PlanTask task;
         task.id = ++plan_task_serial_;
         detached_builds_.emplace(key, DetachedBuild{cuda, task.id});
@@ -1782,18 +1841,21 @@ void SchedulerDriver::build_detached(std::shared_ptr<Stage> composite, std::vect
         task.detached = std::move(key);
         task.members = std::move(members);
         task.cohort_ahead = ahead;
+        if (ahead) task.cohort_asked = *ahead_of;
         // (one made ahead waits behind every build a placement waits for)
         task.klass = ahead ? PlanTaskClass::Ahead : PlanTaskClass::Placement;
         plan_queue(task.klass).push_back(std::move(task));
     }
     plan_cv_.notify_one();
     wake();   // (the tick starts a worker when none is idle)
+    return true;
 }
 
 void SchedulerDriver::read_detached(const std::string& key) {
     std::lock_guard lock(plan_mu_);
-    // (the book a build made ahead left: the cohort formed and read it)
-    if (cohort_ahead_built_.erase(key)) plan::count_ahead("sdxl_cohort", "hit");
+    // (the answers a build made ahead left, and no ordinary build of the key since: the cohort formed and
+    //  read them)
+    if (cohort_ahead_built_.erase(key)) try { plan::count_ahead("sdxl_cohort", "hit"); } catch (...) {}
     composite_misses_.erase(key);
     composite_given_up_.erase(key);
 }
@@ -2054,8 +2116,9 @@ void SchedulerDriver::plan_worker() {
                     const PlanWorkerScope worker;
                     // (likenesses among its inputs: no device memory, as a stage planned ahead of its inputs)
                     const PlanAheadScope from_likenesses(cohort_ahead);
-                    (void)task.stage->resource_plans_for_inputs(card, task.inputs);
-                    ahead_outcome = "built";
+                    // (a planner that returns none read a product not on the bus: nothing was built)
+                    ahead_outcome = task.stage->resource_plans_for_inputs(card, task.inputs).empty() ? "no_plan"
+                                                                                                       : "built";
                     // (kept for every composite of this key, whatever its members: never an unshared key's
                     // answer, which is its own cohort's trace only)
                     if (const auto built = task.stage->plan_book(cuda)) {
@@ -2083,9 +2146,14 @@ void SchedulerDriver::plan_worker() {
             if (cohort_ahead) try { plan::count_ahead("sdxl_cohort", ahead_outcome); } catch (...) {}
             const auto key = std::move(task.detached);
             const auto task_id = task.id;
+            const auto cohort_asked = std::move(task.cohort_asked);
             task = {};   // (the stage, its members and inputs let go outside the lock)
             std::shared_ptr<const PlanBook> replaced;   // (let go outside the lock)
             lock.lock();
+            // (one that ended ahead of a peer's preparation is asked again, shortly: plan_cohort_ahead)
+            if (cohort_ahead && (ahead_outcome == "not_prepared" || ahead_outcome == "no_plan"))
+                if (const auto asked = cohort_ahead_asked_.find(cohort_asked); asked != cohort_ahead_asked_.end())
+                    asked->second = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
             // (this build's own entry only: one written off with its card may have been replaced since)
             if (const auto entry = detached_builds_.find(key); entry != detached_builds_.end() &&
                 entry->second.task == task_id)
@@ -2093,9 +2161,11 @@ void SchedulerDriver::plan_worker() {
             // (a build that ran, or threw, counts toward the row; one skipped as unwanted does not. Said once
             // per key until it is read: each job end allows the key one more build, which is not news)
             // (nor does one made ahead: its cohort may never form, which is no miss of the key)
-            if (book && cohort_ahead) {
+            if (book && !book->answers.empty() && cohort_ahead && ahead_outcome == "built") {
                 if (cohort_ahead_built_.size() >= 1024) cohort_ahead_built_.clear();
                 cohort_ahead_built_.insert(key);
+            } else if (wanted && !cohort_ahead) {
+                cohort_ahead_built_.erase(key);   // (what the cohort reads next is this build's)
             }
             if (wanted && !cohort_ahead && ++composite_misses_[key] == kPlanReplayAttempts) {
                 if (composite_given_up_.insert(key).second)
@@ -2105,7 +2175,15 @@ void SchedulerDriver::plan_worker() {
                 else
                     spdlog::debug("[plan-build] composite {}: still not read after a job end's build", key);
             }
-            if (book) replaced = std::exchange(composite_books_[key], std::move(book));
+            if (book && !book->answers.empty()) {
+                // (the key's other answers kept beside this build's: other cohorts' sizes and layouts)
+                if (const auto kept = composite_books_.find(key); kept != composite_books_.end() && kept->second)
+                    for (const auto& [memo_key, answer] : kept->second->answers) {
+                        if (book->answers.size() >= kCompositeBookAnswers) break;
+                        book->answers.emplace(memo_key, answer);
+                    }
+                replaced = std::exchange(composite_books_[key], std::move(book));
+            }
             lock.unlock();
             replaced.reset();
             wake();

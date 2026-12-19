@@ -379,6 +379,10 @@ struct PlanCacheStats {
 // it was not planned ahead: "producer_not_placed",
 // "producer_outputs_undeclared", "not_prepared" (its weights are prepared by a producer still running), "no_plan" (the planner returned none: it reads a product that is not on the
 // bus), "allocation_refused" (the planner read a phantom's data: PlanAheadScope), "failed" (it threw).
+// A cohort's composite planned while it waits for peers (op "sdxl_cohort", SchedulerDriver::plan_cohort_ahead)
+// counts "asked", then "built", "no_plan", "not_prepared", "allocation_refused", "failed", "dropped" (its
+// members were gone when a worker took it) or "superseded" (the cohort formed first and its own build took the
+// queued one's place), and "hit" when the formed cohort read the answers the build made ahead.
 void count_ahead(const std::string& stage_op, std::string_view what);
 // A stage's published output against what its running plan planned for that slot (StageResourcePlan::outputs):
 // called by StageBus::publish on the stage's thread. A difference is logged and counted (GET /plan,

@@ -807,18 +807,29 @@ Work is engine-first within a tier so one build and one test round cover as much
     not built yet" instead of "built plan not remembered".
     Test: `round44_cohort.ini` (two rounds of three alike hires jobs at once): cohorts placed as
     cohorts, `sdxl_cohort` hits.
-  - **2.5a (C.18) WRITTEN 12-18 (738eb15e; not built).** What it was: a streamed stack's last `depth`
-    passes load nothing, so they differ from the middle passes and must be the loop's tail; the
-    compiler's largest tail is 4, so at a depth above 4 no middle was found and every block became
-    its own body (a larger program, slower to evaluate; never a wrong plan: the block count is the
-    model's). Which stacks: none at the defaults (`prefetch_depth` 2, LTX 4; H3's DiT, ceiling 16, is
-    a flat loop of its own and not this case); any stack once a card's `prefetch_depth` is set above
-    4. FIX: the loop says so: `fb::plan_repeat(..., tail_reach)` = the stream's depth
-    (`StreamedBlockSequence::run`), kept in `RepeatRecord::tail_reach`; the compiler's tail may be
-    that long for that loop (any other loop's stays at most 4, which keeps two passes that merely
-    happen to be alike from being taken for a middle), and `plan_repeat` always runs that many last
-    passes. Nothing changes at a depth of 4 or less. Test: `plan_rules_check` case "stream 6" (tail 6,
-    one middle body, every count from its floor to 48 and 80 exact against a fresh trace).
+  - **2.5a (C.18) CLOSED 12-18: not a defect; the note it came from was wrong.** The note (design, audit
+    27) said a streamed stack's last `depth` passes issue no prefetch, so a depth above 4 compiles the
+    stack exact. Read again with audit 8 (F1): no planning trace runs a streamed stack.
+    `StreamedBlockSequence` needs a CUDA device and a host source and throws without them
+    (block_prefetcher.cpp:308); a `PlanTrace` exists only in the plan cache's Meta traces, where the
+    stack runs resident through `run_blocks(nullptr, ...)`, every pass alike, and the ring is priced by
+    arithmetic (`streaming_ring_bytes(layouts, depth)`, `stream_blocks`). So the depth is a number in the
+    plan, never a shape of the traced loop, and any configured depth compiles the same one middle body.
+    A fix written first (738eb15e: `fb::plan_repeat` tail_reach) had no caller a trace reaches and was
+    withdrawn (7b64d69a), with its rules-check case.
+  - **AUDIT 8 (3ba7e6d1, 738eb15e) 12-18: 0 CRITICAL, 0 HIGH; 4 MEDIUM, 5 LOW, 4 NIT, all closed.**
+    F1 (tail_reach inert): withdrawn, above. Fixed in 2.5c: F2 the formed cohort's own build now takes
+    the place of one made ahead still queued, in the Placement class (it waited behind the Ahead class
+    with no priority); F3/F9 a cohort that could not be asked (its key being built for another cohort,
+    a peer not prepared) is asked again after 50 ms, not marked asked for good nor tried at every pass,
+    and "asked" is counted only when a build was queued; F4 every member stands in a build made ahead
+    as a likeness (no latent kept alive by a queued task; a non-contiguous input stands in itself, its
+    layout being part of the key); F5 the asked entry names the members in id order; F6 a job's end no
+    longer forgets every cohort asked (entries age out); F7 a key's book keeps the other cohorts'
+    answers beside a build's own (64 at most) instead of being replaced; F8 "built" only when plans
+    came back ("no_plan" otherwise) and "hit" only when no ordinary build of the key came between; NITs
+    (comments, the outcome list in plan_cache.hpp). A build that ended ahead of a peer's preparation
+    is asked again after 100 ms.
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the
   head loop so a chunk's `delta_s` stays under a fixed 768 MiB. The plan charges the real bytes, so admission
   is not guessed; but the chunk is a fixed number where the stage's own activation budget exists (rule: no

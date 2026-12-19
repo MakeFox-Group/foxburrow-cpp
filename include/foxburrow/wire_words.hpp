@@ -271,6 +271,51 @@ inline constexpr std::array<WireWord<BurrowFeature>, 15> kBurrowFeatureWords{{
 static_assert(words_in_enum_order(kBurrowFeatureWords, BurrowFeature::ColdModel));
 constexpr std::string_view to_wire(BurrowFeature feature) { return word_of(kBurrowFeatureWords, feature); }
 
+// ── Frame types ─────────────────────────────────────────────────────────────
+// The type of a text frame a client sends a burrow's socket (plan DESIGN 9.2 §5): the receive chain switches
+// over it, and an ack's or error's `of` is written from it. A pushed submit's type is "submit_<kind>": Submit,
+// its kind a ClaimKind (parse_frame_type).
+enum class FrameType : std::uint8_t {
+    Ping, Hello, Subscribe, Unsubscribe, Cancel, AckTerminals, RenameLora, FetchInventory, Lookahead, Demand,
+    CacheMap, Hint, ResultAck, TrainPause, TrainPicturesCheck, TrainPicture, Claim, Submit
+};
+inline constexpr std::array<WireWord<FrameType>, 18> kFrameTypeWords{{
+    {FrameType::Ping,               "ping"},
+    {FrameType::Hello,              "hello"},
+    {FrameType::Subscribe,          "subscribe"},
+    {FrameType::Unsubscribe,        "unsubscribe"},
+    {FrameType::Cancel,             "cancel"},
+    {FrameType::AckTerminals,       "ack_terminals"},
+    {FrameType::RenameLora,         "rename_lora"},
+    {FrameType::FetchInventory,     "fetch_inventory"},
+    {FrameType::Lookahead,          "lookahead"},
+    {FrameType::Demand,             "demand"},
+    {FrameType::CacheMap,           "cache_map"},
+    {FrameType::Hint,               "hint"},
+    {FrameType::ResultAck,          "result_ack"},
+    {FrameType::TrainPause,         "train_pause"},
+    {FrameType::TrainPicturesCheck, "train_pictures_check"},
+    {FrameType::TrainPicture,       "train_picture"},
+    {FrameType::Claim,              "claim"},
+    {FrameType::Submit,             "submit"},   // (on the wire only as "submit_<kind>")
+}};
+static_assert(words_in_enum_order(kFrameTypeWords, FrameType::Submit));
+constexpr std::string_view to_wire(FrameType type) { return word_of(kFrameTypeWords, type); }
+// A frame's type word read: its type (none for a word naming no type, or a bare "submit"), and for Submit the
+// word after "submit_" (the kind, which the caller parses: an unknown kind is answered as such, not as an
+// unknown type).
+struct ParsedFrameType {
+    std::optional<FrameType> type;
+    std::string_view         kind_word;
+};
+constexpr ParsedFrameType parse_frame_type(std::string_view word) {
+    constexpr std::string_view kSubmit = "submit_";
+    if (word.substr(0, kSubmit.size()) == kSubmit) return {FrameType::Submit, word.substr(kSubmit.size())};
+    const auto type = value_of(kFrameTypeWords, word);
+    if (type == FrameType::Submit) return {};
+    return {type, {}};
+}
+
 // ── Advertised job kinds ────────────────────────────────────────────────────
 // The kinds of work a burrow says it runs (its `job_kinds`). Not JobKind
 // (job.hpp: what a claim's `kind` is parsed into), SchedulingClass or

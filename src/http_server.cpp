@@ -5901,10 +5901,24 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         return it != o.end() && !it->is_null() && !it->is_string();
     };
     const std::string type = jstr(j, "type");
-    if (type == "ping") {
+    const auto parsed = foxburrow::parse_frame_type(type);
+    if (!parsed.type) {
+        nlohmann::json err;
+        err["type"]    = "error";
+        err["code"]    = std::string(to_wire(RefusalCode::UnknownCommand));
+        err["of"]      = type.substr(0, 64);   // so a bot can attribute the refusal to the frame it sent
+        err["message"] = "type='" + type.substr(0, 64) + "' not recognized";
+        session->push_json(err);
+        return;
+    }
+    using foxburrow::FrameType;
+    switch (*parsed.type) {
+    case FrameType::Ping: {
         nlohmann::json p; p["type"] = "pong";
         session->push_json(p);
-    } else if (type == "hello") {
+        break;
+    }
+    case FrameType::Hello: {
         const auto features = j.find("features");
         session->set_result_rest_support(features != j.end() && features->is_array() &&
             std::any_of(features->begin(), features->end(), [](const auto& feature) {
@@ -5941,13 +5955,16 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         }
         nlohmann::json a;
         a["type"]             = "ack";
-        a["of"]               = "hello";
+        a["of"]               = std::string(to_wire(FrameType::Hello));
         a["client"]           = cl;
         a["bot_version"]      = bv;
         a["protocol_version"] = foxburrow::kWireProtocolVersion;
         a["protocol_ok"]      = proto_ok;
         session->push_json(a);
-    } else if (type == "subscribe" || type == "unsubscribe") {
+        break;
+    }
+    case FrameType::Subscribe:
+    case FrameType::Unsubscribe: {
         // Bound the topic set. Subscribe took arbitrary peer strings into an
         // unbounded unordered_set with no length limit and no count cap, while
         // a 64 MiB frame can carry an enormous array — peer-driven container
@@ -5961,7 +5978,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         constexpr std::size_t kMaxTopicLen  = 128;
         std::size_t rejected = 0;
         auto apply = [&](const std::string& t) {
-            if (type != "subscribe") { session->unsubscribe(t); return; }
+            if (*parsed.type != FrameType::Subscribe) { session->unsubscribe(t); return; }
             if (t.size() > kMaxTopicLen || session->topic_count() >= kMaxTopics) {
                 ++rejected;
                 return;
@@ -5983,13 +6000,15 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                          session->session_id());
         nlohmann::json a;
         a["type"]     = "ack";
-        a["of"]       = type;
+        a["of"]       = std::string(to_wire(*parsed.type));
         a["topic"]    = j.value("topic", nlohmann::json());
         // Tell the peer rather than silently dropping: a client that hit the cap
         // would otherwise wait forever for events on a topic it believes it has.
         if (rejected) a["rejected"] = rejected;
         session->push_json(a);
-    } else if (type == "cancel") {
+        break;
+    }
+    case FrameType::Cancel: {
         const std::string jid = wire_job_id(j);
         std::optional<CancelOutcome> outcome;
         std::string refusal;
@@ -6023,7 +6042,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         }
         nlohmann::json a;
         a["type"]   = "ack";
-        a["of"]     = "cancel";
+        a["of"]     = std::string(to_wire(FrameType::Cancel));
         // (echoed when it is one a claim could carry, or when the cancel was handled: an operator's
         // scope=current of an existing job)
         if (outcome || claimable_job_id(jid)) a["job_id"] = jid;
@@ -6036,7 +6055,9 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             a["reason"]  = refusal;
         }
         session->push_json(a);
-    } else if (type == "ack_terminals") {
+        break;
+    }
+    case FrameType::AckTerminals: {
         // Bare IDs cannot distinguish a delayed acknowledgement from a new
         // attempt. Older clients retain entries until cleanup/reconnect rather
         // than being allowed to erase a newer delivery record.
@@ -6050,7 +6071,9 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                     outbox_acknowledge(id->get<std::string>(), token->get<std::string>());
             }
         }
-    } else if (type == "rename_lora") {
+        break;
+    }
+    case FrameType::RenameLora: {
         // Filename-only LoRA rename. The daemon owns the
         // path: it does the on-disk rename + an in-place
         // registry re-key (no re-hash) and publishes a
@@ -6082,16 +6105,20 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         }
         nlohmann::json a;
         a["type"]     = "ack";
-        a["of"]       = "rename_lora";
+        a["of"]       = std::string(to_wire(FrameType::RenameLora));
         a["corr_id"]  = corr;
         a["old_name"] = old_name;
         a["new_name"] = new_name;
         a["ok"]       = ok;
         a["result"]   = result;
         session->push_json(a);
-    } else if (type == "fetch_inventory") {
+        break;
+    }
+    case FrameType::FetchInventory: {
         ws_push_inventory(*session, dispatcher);
-    } else if (type == "lookahead") {
+        break;
+    }
+    case FrameType::Lookahead: {
         // EXPECTATIONS.md §4 + §6 + §7: bot-side
         // demand forecast lands here as a wire
         // frame; we republish on the local
@@ -6124,11 +6151,13 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         }
         nlohmann::json a;
         a["type"]            = "ack";
-        a["of"]              = "lookahead";
+        a["of"]              = std::string(to_wire(FrameType::Lookahead));
         a["model_label"]     = label;
         a["upcoming_count"]  = upcoming;
         session->push_json(a);
-    } else if (type == "demand") {
+        break;
+    }
+    case FrameType::Demand: {
         // Honest Slots (wire v2): per family, the jobs that wait at the bot
         // with no opening anywhere and that this burrow could run. Feeds the
         // image-family drain (SchedulerDriver::reconcile_image_family_demand).
@@ -6150,9 +6179,11 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         dispatcher.set_demand(depths);
         nlohmann::json a;
         a["type"] = "ack";
-        a["of"]   = "demand";
+        a["of"]   = std::string(to_wire(FrameType::Demand));
         session->push_json(a);
-    } else if (type == "cache_map") {
+        break;
+    }
+    case FrameType::CacheMap: {
         // BOT-AUTHORED HOST CACHE MAP (owner directive 1). A RANKED list of
         // SDXL checkpoint stems the bot wants host-warm on THIS burrow, leased
         // by ttl_ms: the daemon prefetches them in rank order on the cpu_load
@@ -6189,12 +6220,14 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         const auto ack = dispatcher.host_warmer().set_cache_map(seq, ttl_ms, ranked);
         nlohmann::json a;
         a["type"]     = "ack";
-        a["of"]       = "cache_map";
+        a["of"]       = std::string(to_wire(FrameType::CacheMap));
         a["seq"]      = seq;
         a["accepted"] = ack.accepted;
         a["ignored"]  = ack.ignored;
         session->push_json(a);
-    } else if (type == "hint") {
+        break;
+    }
+    case FrameType::Hint: {
         // READINESS HINT (owner addendum 2026-09-03, modelled on the slot-drain
         // path): "get a GPU ready for this job". op=ready host-warms the model
         // (claim-origin priority) and counts as drain demand for its family
@@ -6222,7 +6255,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         const std::string model   = jstr_or(j, "model", "");
         nlohmann::json a;
         a["type"]    = "ack";
-        a["of"]      = "hint";
+        a["of"]      = std::string(to_wire(FrameType::Hint));
         a["op"]      = op;
         a["hint_id"] = hint_id;
         using foxburrow::HintState;
@@ -6243,7 +6276,9 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         session->push_json(a);
         // A hint changes the readiness advert.
         dispatcher.fire_status_dirty();
-    } else if (type == "result_ack") {
+        break;
+    }
+    case FrameType::ResultAck: {
         // Bot confirms it received the binary
         // result intact. Daemon frees the bytes
         // immediately; job metadata stays for
@@ -6269,11 +6304,13 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         }
         nlohmann::json a;
         a["type"]   = "ack";
-        a["of"]     = "result_ack";
+        a["of"]     = std::string(to_wire(FrameType::ResultAck));
         a["job_id"] = jid;
         a["ok"]     = ok;
         session->push_json(a);
-    } else if (type == "train_pause") {
+        break;
+    }
+    case FrameType::TrainPause: {
         // A training run is asked to stop where it is and keep what it has
         // learned: its running segment ends at its next step, the LoRA as it
         // stands is saved and announced (`train_checkpoint`, tag "paused"),
@@ -6283,7 +6320,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         const std::string jid = jstr(j, "job_id");
         nlohmann::json a;
         a["type"]   = "ack";
-        a["of"]     = "train_pause";
+        a["of"]     = std::string(to_wire(FrameType::TrainPause));
         a["job_id"] = jid;
         const auto job = std::dynamic_pointer_cast<foxburrow::TrainJob>(
             foxburrow::WorkQueue::instance().get_job(jid));
@@ -6296,7 +6333,9 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             a["reason"] = "no such training job is running";
         }
         session->push_json(a);
-    } else if (type == "train_pictures_check") {
+        break;
+    }
+    case FrameType::TrainPicturesCheck: {
         // A training dataset's pictures are files of their own here, each
         // named by the hash of its bytes (train_picture_path). Before it
         // claims a training job the bot asks which of the dataset's pictures
@@ -6326,7 +6365,9 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             a["error"] = e.what();
         }
         session->push_json(a);
-    } else if (type == "train_picture") {
+        break;
+    }
+    case FrameType::TrainPicture: {
         // One picture of a training dataset: this frame says which (its
         // sha256) and how long, the binary frame that follows is its bytes.
         // Answered by `train_picture_stored` once it is kept and verified.
@@ -6351,7 +6392,9 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         p.picture_sha256 = sha256;
         p.expected_bytes = bytes;
         session->set_pending_submit(std::move(p));
-    } else if (type == "claim") {
+        break;
+    }
+    case FrameType::Claim: {
         // PULL/CREDIT redesign: bot -> burrow claim.
         // Carries the same generate params payload as
         // submit_* plus the claim meta {attempt_epoch}.
@@ -6447,9 +6490,11 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                 ws_handle_claim(*self, dispatcher, req_id, job_id, kind, params, attempt, {}, clock);
             });
         }
-    } else if (type.rfind("submit_", 0) == 0) {
+        break;
+    }
+    case FrameType::Submit: {
         // submit_generate / submit_img2img / submit_upscale / submit_tag / submit_bgremove / submit_embed.
-        const std::string kind_word = type.substr(7);
+        const std::string kind_word(parsed.kind_word);
         const auto kind = claim_kind_from_wire(kind_word);
         const std::string req_id   = jstr(j, "req_id");
         {
@@ -6500,13 +6545,8 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         } else {
             ws_handle_submit(*session, dispatcher, req_id, *kind, params, {});
         }
-    } else {
-        nlohmann::json err;
-        err["type"]    = "error";
-        err["code"]    = std::string(to_wire(RefusalCode::UnknownCommand));
-        err["of"]      = type;   // so a bot can attribute the refusal to the frame it sent
-        err["message"] = "type='" + type + "' not recognized";
-        session->push_json(err);
+        break;
+    }
     }
 
 }

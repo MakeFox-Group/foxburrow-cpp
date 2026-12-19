@@ -741,6 +741,55 @@ item 6 (the embedder, served only by burrows not yet on this build).
     template's periodic-settle detection (kSettlePeriods = 4) was tuned under the unbounded rule; a loop
     that no longer settles costs planning time, never a wrong answer. Read the SDXL/H3 loops' settle lines
     and the planned pools (`[execution-fit] planned=`) against today's for growth.
+  - **RESULT ON GLUCOSE (build 6538adc3..ce4574ec, 12-19 11:37):** the MOSS first run after the boot
+    (diag_moss_text.ini) fits its plan, and 0 overdrafts on any stage over it, 8 MOSS sizes and an H3 long
+    prompt. The bound's cost against the 11:26 boot, like for like: MOSS VAE decode peak 666 -> 773 MiB
+    (cuda:1), H3 DiT 1,690 -> 2,034 MiB; text encoders fell (H3 868 -> 388, MOSS 262 -> 176 planned).
+  - **RATIO MEASURED (12-19 12:10), replacing the reasoned 2x.** plan_trace_dir on for one boot; one new-size
+    job each of SDXL, Anima, MOSS, H3, LTX (fb_ratio.jsonl). The structure traces (`a<asked>/<charged>`,
+    `f<n>`, `E <peak> <pool>` a trace) were replayed offline at each bound (scratch ratio_replay.py:
+    best fit, no split, a trace's own allocations). The 2x replay equals the daemon's own pool on all 195
+    traces (0 mismatches), so the table is exact for these sequences. MiB, each op's largest trace pool:
+
+    | op | live peak | 1.25x | 1.5x | 2x | 3x | 4x | 8x | unbounded |
+    |---|---|---|---|---|---|---|---|---|
+    | anima_vae_decode | 2151 | 7065 | 6969 | 6050 | 5115 | 5113 | 4859 | 4605 |
+    | sdxl_vae_decode_final | 4314 | 7469 | 7468 | 6467 | 6407 | 6406 | 6398 | 6398 |
+    | sdxl_vae_encode_hires | 2619 | 5499 | 5499 | 4213 | 4212 | 3537 | 3440 | 3290 |
+    | ltx_vae_decode | 1059 | 2054 | 1392 | 1496 | 1331 | 1470 | 1405 | 1387 |
+    | sdxl_denoise_hires | 738 | 1691 | 1364 | 1065 | 1041 | 1102 | 1065 | 1052 |
+    | sdxl_esrgan | 620 | 1118 | 1070 | 1050 | 1041 | 1050 | 1050 | 1050 |
+    | h3_vae_decode | 418 | 787 | 762 | 705 | 693 | 692 | 670 | 721 |
+    | sdxl_denoise_base | 180 | 513 | 414 | 331 | 277 | 271 | 268 | 263 |
+    | ltx_dit_sample | 225 | 433 | 433 | 323 | 322 | 323 | 331 | 359 |
+    | anima_dit_sample | 203 | 350 | 350 | 315 | 284 | 294 | 279 | 286 |
+    | ltx_text_encode | 191 | 320 | 320 | 252 | 244 | 229 | 252 | 253 |
+    | ltx_connect | 124 | 224 | 212 | 176 | 176 | 170 | 168 | 168 |
+    | **total** | | 27532 | 26261 | 22451 | 21149 | 20663 | 20191 | 19839 |
+
+    **DECISION: 4x** (`kPoolReuseRatio`, pool_simulation.hpp). 4% over unbounded in total (2x: 13%, 8x: 2%).
+    Every theft read in E21 (21x to 136x) is still refused. What a mismatch between plan and run can cost is
+    bounded by four times the allocation that differs; at 8x it would be eight times, for 2% less memory.
+    A tighter bound is not better: below 2x the pools grow fast (1.25x: 39% over unbounded). Not monotone per
+    op (LTX VAE decode is smallest at 3x, H3 VAE decode at 8x, ltx_dit at 3x): no single ratio is best for
+    every op. 4x is within 11% of each op's best: anima_vae_decode 11% (5,113 against 4,605 unbounded),
+    ltx_vae_decode 10%, sdxl_vae_encode_hires 8%, the rest 6% or less. The H3/MOSS DiT and text traces were not taken (stored
+    templates answered them); their 2x readings above stand until the P3 window on the 4x build.
+  - **E23 (NEW, 12-19): a never-split pool is 2-3x its live peak, whatever the bound.** Every row above:
+    anima_vae_decode holds 2,151 MiB at once and its pool is 4,605 MiB even unbounded; sdxl_vae_encode_hires
+    2,619 against 3,290. The waste is the never-split, never-coalesce block pool itself: a block made for one
+    tensor size serves only sizes near it. The plan system knows each stage's whole allocation sequence
+    before it runs (the template replays it), which is exactly what static memory planning needs: assign
+    each tensor an offset in one region so that tensors alive at once do not overlap. Research: TFLite's
+    greedy-by-size offset assignment, and Pisarchyk & Lee, "Efficient Memory Management for Deep Neural Net
+    Inference" (arXiv:2001.03288, 2020), reach within a few percent of the live peak on real networks;
+    XLA's buffer assignment and TVM's static planner do the same for compiled graphs. Here that would make
+    a stage's workspace its live peak plus fragmentation (about 2,200 MiB for anima_vae_decode instead of
+    5,113) and make plan == run hold by construction (the run takes the plan's offsets, not a best fit).
+    The open questions before a design: tensors the run makes that the trace did not (the first-run
+    allocations E21 met: a fallback region, or a refusal that names them), library workspaces sized at run
+    time, and loop bodies the template extrapolates (offsets must repeat a period). Recorded as the next
+    item after the P3 readings; it is a change of the arena's pool, not of the plan's model.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records
     a minute with a 40-frame backtrace each during MOSS job 35634669's dit_sample (21 minutes, 72,459
     records). The trace is off again (conf restored from the copy taken before it); glucose restarted at

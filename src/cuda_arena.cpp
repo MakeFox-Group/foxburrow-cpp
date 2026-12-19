@@ -3154,7 +3154,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 threshold && bytes >= threshold) try {
                 // Every block of the pool that holds the request, and why it could not serve it: a growth the
                 // plan's simulation (pool_simulation.hpp, the same rule) did not make is one of these. A block
-                // the reuse rule refuses (more than twice the request) is listed as too-large.
+                // the reuse rule refuses (more than kPoolReuseRatio times the request) is listed as too-large.
                 // (allocate is noexcept: a record that fails is lost, never the allocation)
                 const std::size_t asked = align_up(bytes);
                 std::string held;

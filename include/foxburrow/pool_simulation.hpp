@@ -11,12 +11,15 @@ namespace foxburrow::plan {
 
 // THE ONE REUSE RULE of a pool that never splits a block (the arena's private and stage pools, cuda_arena.cpp,
 // and this simulation, which must choose as they do): a freed block serves a request only when it is at most
-// twice the request. Unbounded, a 360 KiB tensor took a freed 48 MiB block and the next 48 MiB request grew the
-// pool, so one allocation more on one side moved a large block and the plan came up a block short (E21). PyTorch
-// bounds the same case (an unsplit oversize block serves only requests within a margin of it, get_free_block);
-// a ratio here, as size classes do, because our sizes scale with the job.
+// four times the request. Unbounded, a 360 KiB tensor took a freed 48 MiB block and the next 48 MiB request grew
+// the pool, so one allocation more on one side moved a large block and the plan came up a block short (E21).
+// PyTorch bounds the same case (an unsplit oversize block serves only requests within a margin of it,
+// get_free_block); a ratio here, as size classes do, because our sizes scale with the job. Four, measured (design
+// E21, 195 real plan traces of five families replayed): the pools total 4% over unbounded (2x: 13%), and every
+// theft read (21x to 136x) is refused.
+inline constexpr std::size_t kPoolReuseRatio = 4;
 constexpr bool pool_block_serves(std::size_t block, std::size_t asked) noexcept {
-    return block >= asked && block - asked <= asked;
+    return block >= asked && (asked > SIZE_MAX / kPoolReuseRatio || block <= asked * kPoolReuseRatio);
 }
 
 // A freed slot is reused by the smallest free slot that holds the request and that pool_block_serves allows; with

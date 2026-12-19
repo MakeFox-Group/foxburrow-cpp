@@ -133,106 +133,194 @@ std::mutex& job_delivery_mutex(const std::string& id) {
     return locks[std::hash<std::string>{}(id) % locks.size()];
 }
 
-// PULL/CREDIT redesign: burrow-local epoch fence. The highest attempt_epoch the
-// daemon has ACCEPTED per (bot) job_id, so a superseded re-claim (one carrying
-// an epoch <= what we already ran — a stale retransmit, or a reclaim that minted
-// a strictly-greater epoch on another burrow) can never run the same job twice.
-// In-memory only (per the no-DB decision); reconstructed from the bot's HELLO
-// watermark on reconnect.
-std::mutex                                       g_claim_fence_mu;
-std::unordered_map<std::string, foxburrow::Epoch> g_claim_fence;
-struct RetiredClaimFence {
+// THE CLAIM FENCE (plan 5.5, Kleppmann's fencing token: the bot's attempt epoch is the token, this burrow
+// the resource that checks it). Per bot job id:
+//  - g_claim_accepted: the live attempt's accepted claim: its epoch, the claiming session's namespace, and
+//    whether that session takes durable delivery (`result_rest_v1`, the bot's);
+//  - g_claim_floor: the epoch at or below which every claim of the job is refused as superseded. Either the
+//    accepted attempt's, moved here at its terminal (a delayed replay of a finished attempt is never run
+//    again; `accepted`), or one a cancel named before any claim of it was seen here (the claim its bot gave
+//    up on, still being handled or not yet read, is refused when it gets here; plan 5.5 §1).
+// The fence's highest epoch is the greater of the two: a floor a cancel raised stands beside an older live
+// attempt.
+// Both change only with job_delivery_mutex(id) held, then g_claim_fence_mu: under that mutex "the accepted
+// epoch is E" and "the queue's job of the id is the job attempt E accepted or adopted" are one fact, which
+// is what lets a cancel naming E touch nothing else (plan 5.5 §0).
+// In memory: what the floor fences, claim frames being handled, cannot outlive this process, and a restart
+// loses the jobs with it (the bot's reconciliation owns that).
+std::mutex g_claim_fence_mu;
+struct AcceptedClaim {
     foxburrow::Epoch epoch{};
-    std::uint64_t retirement = 0;
+    std::string ns;
+    bool durable = false;
 };
-std::unordered_map<std::string, RetiredClaimFence> g_retired_claim_fence;
-std::deque<std::pair<std::string, std::uint64_t>> g_retired_claim_order;
-std::uint64_t g_claim_retirement = 0;
-constexpr std::size_t kRetiredClaimFenceCap = 65536;
+struct ClaimFloor {
+    foxburrow::Epoch through{};
+    bool accepted = false;   // `through` is an attempt accepted here (retired at its terminal); false: a cancel's
+    std::string ns;          // (of the accepted attempt: a kept result is listed to its owner)
+    bool durable = false;
+    std::uint64_t serial = 0;
+};
+std::unordered_map<std::string, AcceptedClaim> g_claim_accepted;
+std::unordered_map<std::string, ClaimFloor> g_claim_floor;
+std::deque<std::pair<std::string, std::uint64_t>> g_claim_floor_order;   // (eviction order: oldest first)
+std::uint64_t g_claim_floor_serial = 0;
+// (a frame is handled within its session's life, seconds: 65,536 later floors never meet a live frame)
+constexpr std::size_t kClaimFloorCap = 65536;
 
-// Terminal claims remain fenced after their queue/result retention expires.
-// Otherwise a delayed same-epoch replay is accepted as a new job as soon as
-// the terminal callback erases the active fence. The retired set is a bounded
-// in-process replay window; daemon restart still delegates reconciliation to
-// the bot, as before.
+void set_claim_floor_locked(const std::string& job_id, ClaimFloor floor) {
+    floor.serial = ++g_claim_floor_serial;
+    g_claim_floor_order.emplace_back(job_id, floor.serial);
+    g_claim_floor[job_id] = std::move(floor);
+    const auto stale = [](const std::pair<std::string, std::uint64_t>& entry) {
+        const auto it = g_claim_floor.find(entry.first);
+        return it == g_claim_floor.end() || it->second.serial != entry.second;
+    };
+    while (g_claim_floor.size() > kClaimFloorCap && !g_claim_floor_order.empty()) {
+        const auto [old_id, old_serial] = std::move(g_claim_floor_order.front());
+        g_claim_floor_order.pop_front();
+        const auto old = g_claim_floor.find(old_id);
+        if (old != g_claim_floor.end() && old->second.serial == old_serial) g_claim_floor.erase(old);
+    }
+    // (one id's floor set again, or erased, leaves its older entry behind: those go before the order outgrows
+    // the floors it orders)
+    if (g_claim_floor_order.size() > 2 * kClaimFloorCap) std::erase_if(g_claim_floor_order, stale);
+}
+
+// The attempt's claim, accepted at `epoch` by `session`: a floor at or below it says nothing more and goes; one
+// a cancel raised above it stays, and goes on refusing the claims below it.
+void accept_claim_locked(const std::string& job_id, foxburrow::Epoch epoch, const std::string& ns, bool durable) {
+    g_claim_accepted[job_id] = AcceptedClaim{epoch, ns, durable};
+    if (const auto floor = g_claim_floor.find(job_id); floor != g_claim_floor.end() && !(floor->second.through > epoch))
+        g_claim_floor.erase(floor);
+}
+
+// The job's attempt has reached its terminal here (caller holds job_delivery_mutex(job_id)): its epoch becomes
+// the floor, so a delayed replay of it is refused once the queue forgets the job.
 void retire_claim_fence(const std::string& job_id) {
     std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-    const auto active = g_claim_fence.find(job_id);
-    if (active == g_claim_fence.end()) return;
-    const auto serial = ++g_claim_retirement;
-    g_retired_claim_fence[job_id] = RetiredClaimFence{active->second, serial};
-    g_retired_claim_order.emplace_back(job_id, serial);
-    g_claim_fence.erase(active);
-    while (g_retired_claim_fence.size() > kRetiredClaimFenceCap
-           && !g_retired_claim_order.empty()) {
-        auto [old_id, old_serial] = std::move(g_retired_claim_order.front());
-        g_retired_claim_order.pop_front();
-        const auto old = g_retired_claim_fence.find(old_id);
-        if (old != g_retired_claim_fence.end()
-            && old->second.retirement == old_serial)
-            g_retired_claim_fence.erase(old);
-    }
+    const auto active = g_claim_accepted.find(job_id);
+    if (active == g_claim_accepted.end()) return;
+    ClaimFloor floor{active->second.epoch, true, active->second.ns, active->second.durable};
+    if (const auto raised = g_claim_floor.find(job_id);
+        raised != g_claim_floor.end() && raised->second.through > floor.through)
+        floor = ClaimFloor{raised->second.through};   // (a cancel fenced a newer attempt: that floor stays)
+    g_claim_accepted.erase(active);
+    set_claim_floor_locked(job_id, std::move(floor));
 }
 
 void release_training_files(const std::shared_ptr<foxburrow::Job>& job);
 
+// The highest epoch the fence holds for the job: no claim at or below it is run.
 std::optional<foxburrow::Epoch> highest_claim_epoch_locked(const std::string& job_id) {
-    if (const auto active = g_claim_fence.find(job_id); active != g_claim_fence.end())
-        return active->second;
-    if (const auto retired = g_retired_claim_fence.find(job_id);
-        retired != g_retired_claim_fence.end())
-        return retired->second.epoch;
-    return std::nullopt;
+    std::optional<foxburrow::Epoch> highest;
+    if (const auto active = g_claim_accepted.find(job_id); active != g_claim_accepted.end())
+        highest = active->second.epoch;
+    if (const auto floor = g_claim_floor.find(job_id);
+        floor != g_claim_floor.end() && (!highest || floor->second.through > *highest))
+        highest = floor->second.through;
+    return highest;
 }
 
-// The finished jobs whose result is still held here and that a bot claimed:
-// what a bot can collect by claiming the job again (`kept_results` in the
-// welcome and the ownership lists). REST and direct submissions are left out,
-// as they are from the terminal outbox: no bot claims them.
-nlohmann::json kept_results_json() {
-    nlohmann::json kept = nlohmann::json::array();
-    const auto ids = foxburrow::WorkQueue::instance().kept_result_ids();
-    std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-    for (const auto& id : ids)
-        if (highest_claim_epoch_locked(id)) kept.push_back(id);
-    return kept;
+// What a cancel naming an attempt did (plan 5.5 §1): every case is an answer, none of them an error.
+enum class CancelOutcome : std::uint8_t {
+    Cancelled,    // the named attempt was the live one here; it is cancelled
+    Released,     // the named attempt had finished here with its result kept; the result is released
+    Fenced,       // no claim at or above this epoch was seen here; claims at or below it are refused from now on
+    Superseded,   // a newer attempt of the job is live, or was accepted or fenced, here; nothing is touched
+    Ended,        // the named attempt ended here (collected, failed or cancelled), or nothing is live; untouched
+};
+std::string_view to_wire(CancelOutcome outcome) {
+    switch (outcome) {
+        case CancelOutcome::Cancelled:  return "cancelled";
+        case CancelOutcome::Released:   return "released";
+        case CancelOutcome::Fenced:     return "fenced";
+        case CancelOutcome::Superseded: return "superseded";
+        case CancelOutcome::Ended:      return "ended";
+    }
+    return "ended";
+}
+// (whether the attempt is, or will be, stopped by it: the ack's `ok`)
+bool cancel_took(CancelOutcome outcome) {
+    return outcome == CancelOutcome::Cancelled || outcome == CancelOutcome::Released
+        || outcome == CancelOutcome::Fenced;
+}
+std::string_view cancel_text(CancelOutcome outcome) {
+    switch (outcome) {
+        case CancelOutcome::Cancelled:  return "cancelled; its stages unwind at their next step boundary";
+        case CancelOutcome::Released:   return "it had finished here; its kept result is released";
+        case CancelOutcome::Fenced:     return "not seen here; a claim of it at or below this attempt is refused";
+        case CancelOutcome::Superseded: return "a newer attempt of the job is here; nothing was touched";
+        case CancelOutcome::Ended:      return "the attempt has ended here; nothing was touched";
+    }
+    return "";
 }
 
-// `keep_training_state`: the client stops this attempt but will claim again
-// with `resume` (it restarted, or lost its connection): a training job's
-// committed state and dataset stay for that claim.
-bool cancel_job_attempt(const std::string& id, const std::optional<foxburrow::Epoch>& epoch,
-                        std::string& reason, bool keep_training_state = false) {
+// THE ONE CANCEL (WS `cancel`, REST DELETE). `epoch` names the attempt; none is the operator's "the live
+// attempt, whichever it is" (scope=current), which cancels it or answers Ended. `keep_training_state`: the
+// client stops this attempt but will claim again with `resume` (it restarted, or lost its connection): a
+// training job's committed state and dataset stay for that claim.
+CancelOutcome cancel_job_attempt(const std::string& id, const std::optional<foxburrow::Epoch>& epoch,
+                                 bool keep_training_state = false) {
     std::lock_guard delivery_lock(job_delivery_mutex(id));
-    if (epoch) {
-        std::lock_guard fence_lock(g_claim_fence_mu);
-        const auto accepted = g_claim_fence.find(id);
-        if (accepted == g_claim_fence.end() || accepted->second != *epoch) {
-            reason = "attempt_epoch does not match the active claim";
-            return false;
+    auto& queue = foxburrow::WorkQueue::instance();
+    // (the live job, cancelled: or, should it have finished before its terminal was handled, its kept result
+    // released)
+    const auto stop_live = [&]() {
+        const auto job = queue.get_job(id);
+        if (!job) return CancelOutcome::Ended;
+        if (queue.cancel(*job)) {
+            // The client gave the job up, so nothing will resume it: unless it says it will. (A cancel the
+            // burrow issues itself -- shutdown, a card going offline -- keeps a training job's committed state
+            // and dataset for the claim that resumes, too.)
+            if (!keep_training_state) release_training_files(job);
+            return CancelOutcome::Cancelled;
         }
+        if (job->state() == foxburrow::JobState::Done && job->result_size() > 0
+            && queue.release_result(id, job->result_meta().revision)) {
+            if (!keep_training_state) release_training_files(job);
+            return CancelOutcome::Released;
+        }
+        return CancelOutcome::Ended;
+    };
+    if (!epoch) return stop_live();
+    std::unique_lock fence_lock(g_claim_fence_mu);
+    const auto accepted = g_claim_accepted.find(id);
+    const auto floor = g_claim_floor.find(id);
+    if (accepted != g_claim_accepted.end() && accepted->second.epoch == *epoch) {
+        fence_lock.unlock();   // (the fence cannot move: every writer holds the delivery lock held here)
+        return stop_live();
     }
-    const auto job = foxburrow::WorkQueue::instance().get_job(id);
-    if (!job) { reason = "no such job"; return false; }
-    if (!foxburrow::WorkQueue::instance().cancel(*job)) {
-        reason = "job completed or attempt replaced";
-        return false;
+    if ((accepted != g_claim_accepted.end() && accepted->second.epoch > *epoch)
+        || (floor != g_claim_floor.end() && floor->second.through > *epoch))
+        return CancelOutcome::Superseded;
+    if (floor != g_claim_floor.end() && floor->second.through == *epoch) {
+        if (!floor->second.accepted) return CancelOutcome::Fenced;
+        fence_lock.unlock();
+        const auto job = queue.get_job(id);
+        if (job && job->state() == foxburrow::JobState::Done && job->result_size() > 0
+            && queue.release_result(id, job->result_meta().revision)) {
+            if (!keep_training_state) release_training_files(job);
+            return CancelOutcome::Released;
+        }
+        return CancelOutcome::Ended;
     }
-    // The client gave the job up, so nothing will resume it: unless it says
-    // it will. (A cancel the burrow issues itself -- shutdown, a card going
-    // offline -- keeps a training job's committed state and dataset for the
-    // claim that resumes, too.)
-    if (!keep_training_state) release_training_files(job);
-    return true;
+    // Above everything seen here for the job (no record, or an older live attempt: that one has its own
+    // cancel and is not touched by this one).
+    set_claim_floor_locked(id, ClaimFloor{*epoch});
+    return CancelOutcome::Fenced;
 }
 
-std::optional<foxburrow::Epoch> cancellation_epoch(const nlohmann::json& value) {
+// An attempt epoch as the wire spells it, {"gen": G, "seq": S}: none when it is not one (a real epoch is at
+// or above GENESIS_EPOCH).
+std::optional<foxburrow::Epoch> parse_wire_epoch(const nlohmann::json& value) {
     if (!value.is_object()) return std::nullopt;
     const auto gen = value.find("gen"), seq = value.find("seq");
-    if (gen == value.end() || seq == value.end() || !gen->is_number_integer()
-        || !seq->is_number_integer() || *gen < foxburrow::GENESIS_EPOCH.gen || *seq < 0
-        || *gen > UINT32_MAX || *seq > UINT32_MAX) return std::nullopt;
-    return foxburrow::Epoch{gen->get<std::uint32_t>(), seq->get<std::uint32_t>()};
+    if (gen == value.end() || seq == value.end() || !gen->is_number_integer() || !seq->is_number_integer()
+        || *gen < 0 || *seq < 0 || *gen > UINT32_MAX || *seq > UINT32_MAX) return std::nullopt;
+    const foxburrow::Epoch epoch{gen->get<std::uint32_t>(), seq->get<std::uint32_t>()};
+    if (epoch < foxburrow::GENESIS_EPOCH) return std::nullopt;
+    return epoch;
 }
 
 // ── Terminal outbox: AT-LEAST-ONCE terminal delivery ─────────────────────────
@@ -283,7 +371,7 @@ struct TerminalRecord {
     std::string error;         // failed only
     std::string error_class;   // failed only
     // The ACCEPTED CLAIM epoch of the attempt this terminal describes,
-    // captured from g_claim_fence before it moves to retired storage,
+    // captured from the fence's accepted claim before it becomes the floor,
     // CRITICAL). The bot compares it against the epoch of the attempt it is
     // currently processing: a re-dispatch — even back to this same burrow —
     // carries a strictly greater epoch, so a stale buffered terminal can
@@ -300,33 +388,25 @@ struct TerminalRecord {
 std::map<std::string, TerminalRecord> g_term_outbox;
 constexpr std::size_t kTermOutboxCap = 2048;   // runaway backstop, never near it
 
-// The jobs whose ACCEPTED claim came from a session that declared durable result delivery in its hello
+// Whether the attempt's claim came from a session that declared durable result delivery in its hello
 // (`result_rest_v1`, which is the bot's: it acks every terminal it is presented). Only these get an
 // outbox record. Any other claimer (Arden, a test client: no hello at all) is sent its result live, once,
 // on its own socket, and nothing is kept for it: it never acks, so its records stayed until the cap pushed
 // them out. Carbohydrate 2026-11-23: the outbox sat at its 2,048 cap of `arden-` jobs, 216,485 "at cap"
-// drops in its log, and every status frame carried all 2,048 terminals. Written at claim time, under
-// g_claim_fence_mu, beside the fence it belongs to.
-std::unordered_set<std::string> g_durable_terminal_jobs;
-
-void note_claim_durability(const std::string& job_id, bool durable) {
-    // (caller holds g_claim_fence_mu)
-    if (durable) g_durable_terminal_jobs.insert(job_id);
-    else g_durable_terminal_jobs.erase(job_id);
-}
-
-bool take_claim_durability(const std::string& job_id) {
+// drops in its log, and every status frame carried all 2,048 terminals. Read from the fence, live or retired.
+bool claim_durable(const std::string& job_id, foxburrow::Epoch attempt) {
     std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-    return g_durable_terminal_jobs.erase(job_id) > 0;
+    if (const auto active = g_claim_accepted.find(job_id); active != g_claim_accepted.end())
+        return active->second.epoch == attempt && active->second.durable;
+    const auto floor = g_claim_floor.find(job_id);
+    return floor != g_claim_floor.end() && floor->second.accepted && floor->second.through == attempt
+        && floor->second.durable;
 }
 
-// The accepted-claim epoch for a job, read from the fence. MUST be called
-// before retire_claim_fence for the same id — the terminal handlers capture it
-// first for exactly that reason. {0,0} when no fence entry exists.
+// The live attempt's accepted epoch. The terminal handlers read it before retire_claim_fence. {0,0}: none.
 foxburrow::Epoch fence_epoch(const std::string& job_id) {
     std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-    if (auto it = g_claim_fence.find(job_id); it != g_claim_fence.end())
-        return it->second;
+    if (auto it = g_claim_accepted.find(job_id); it != g_claim_accepted.end()) return it->second.epoch;
     return {};
 }
 
@@ -338,8 +418,8 @@ void outbox_note_terminal(const std::string& job_id, std::string state,
     // result contract; inserting them here filled the bounded bot outbox with
     // records no bot could acknowledge.
     if (attempt < foxburrow::GENESIS_EPOCH) return;
-    // (nor a claim from a session that never asked for durable delivery: see g_durable_terminal_jobs)
-    if (!take_claim_durability(job_id)) return;
+    // (nor a claim from a session that never asked for durable delivery: see claim_durable)
+    if (!claim_durable(job_id, attempt)) return;
     std::lock_guard<std::mutex> lk(g_term_outbox_mu);
     if (g_term_outbox.size() >= kTermOutboxCap &&
         g_term_outbox.find(job_id) == g_term_outbox.end()) {
@@ -382,15 +462,86 @@ bool outbox_acknowledge(const std::string& job_id, const std::string& token) {
     return true;
 }
 
-void append_ownership_snapshot(nlohmann::json& out) {
-    nlohmann::json active = nlohmann::json::array();
-    for (const auto& id : foxburrow::WorkQueue::instance().active_job_ids())
-        active.push_back(id);
-    out["active_jobs"] = std::move(active);
+// WHAT THIS BURROW HOLDS (plan 5.5 §3), from one walk of its jobs, rendered for each namespace's clients.
+//  - `attempts`: the bot jobs of a namespace whose claim came from a session that takes durable delivery
+//    (the bot's): each live attempt ("active"; with weights_done while it is in its encode) and each finished
+//    one whose result is still held ("kept"), by job id and attempt epoch. Another namespace's jobs, and jobs
+//    claimed by test clients or tools, are never listed: no bot finds another's work in it.
+//  - Until the fleet rollout that completes 5.5 removes them (its step 12), the lists bots without
+//    `claim_attempts_v1` read, as they were: every job this burrow owns (a status frame's `active_jobs`, ids;
+//    a welcome's `in_flight`, with phase and progress) and every bot claim's kept result (`kept_results`).
+enum class OwnershipFrame { Status, Welcome };
+class OwnershipView {
+public:
+    explicit OwnershipView(OwnershipFrame frame) : frame_(frame) {
+        auto& queue = foxburrow::WorkQueue::instance();
+        struct Live { std::string id; foxburrow::JobState state; int progress; bool weights_done; };
+        std::vector<Live> live;
+        for (const auto& job : queue.list_jobs()) {
+            const auto state = job->state();
+            if (terminal_job_state(state)) continue;
+            live.push_back(Live{job->id(), state, job->progress_pct(), job->weights_done()});
+        }
+        const auto kept = queue.kept_result_ids();
+        owned_ = nlohmann::json::array();
+        kept_ = nlohmann::json::array();
+        // (the jobs' own fields were read above: no job is asked anything with the fence's lock held)
+        std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+        for (const auto& job : live) {
+            if (frame == OwnershipFrame::Welcome) {
+                nlohmann::json e{{"job_id", job.id},
+                                 {"phase", job.state == foxburrow::JobState::Running    ? "running"
+                                           : job.state == foxburrow::JobState::Assigned ? "assigned" : "queued"},
+                                 {"progress", job.progress}};
+                // (in its encode: holds no slot, as on its job_state frames)
+                if (job.weights_done) e["weights_done"] = true;
+                owned_.push_back(std::move(e));
+            } else {
+                owned_.push_back(job.id);
+            }
+            if (const auto a = g_claim_accepted.find(job.id); a != g_claim_accepted.end() && a->second.durable)
+                attempts_.push_back(Attempt{job.id, a->second.epoch, a->second.ns, false, job.weights_done});
+        }
+        for (const auto& id : kept) {
+            if (const auto a = g_claim_accepted.find(id); a != g_claim_accepted.end()) {
+                kept_.push_back(id);
+                if (a->second.durable) attempts_.push_back(Attempt{id, a->second.epoch, a->second.ns, true, false});
+            } else if (const auto f = g_claim_floor.find(id); f != g_claim_floor.end() && f->second.accepted) {
+                kept_.push_back(id);
+                if (f->second.durable) attempts_.push_back(Attempt{id, f->second.through, f->second.ns, true, false});
+            }
+        }
+    }
 
-    // (and the finished ones whose result is still waiting to be collected)
-    out["kept_results"] = kept_results_json();
+    // The lists every namespace's clients get alike.
+    void write_shared(nlohmann::json& out) const {
+        out[frame_ == OwnershipFrame::Welcome ? "in_flight" : "active_jobs"] = owned_;
+        out["kept_results"] = kept_;
+    }
 
+    // The attempts namespace `ns`'s bot owns here.
+    nlohmann::json attempts(const std::string& ns) const {
+        nlohmann::json out = nlohmann::json::array();
+        for (const auto& a : attempts_) {
+            if (a.ns != ns) continue;
+            nlohmann::json e{{"job_id", a.id}, {"gen", a.epoch.gen}, {"seq", a.epoch.seq},
+                             {"state", a.kept ? "kept" : "active"}};
+            if (a.weights_done) e["weights_done"] = true;
+            out.push_back(std::move(e));
+        }
+        return out;
+    }
+
+private:
+    struct Attempt { std::string id; foxburrow::Epoch epoch; std::string ns; bool kept; bool weights_done; };
+    OwnershipFrame frame_;
+    nlohmann::json owned_;
+    nlohmann::json kept_;
+    std::vector<Attempt> attempts_;
+};
+
+// The terminals not yet acknowledged (`terminal_jobs`), for the status frame and REST /status.
+void append_terminal_outbox(nlohmann::json& out) {
     std::lock_guard<std::mutex> lk(g_term_outbox_mu);
     if (g_term_outbox.empty()) return;
     nlohmann::json terms = nlohmann::json::array();
@@ -719,6 +870,16 @@ std::optional<std::string> request_namespace(const http::fields& fields) {
 constexpr const char* kBadNamespaceText =
     "X-Foxburrow-Namespace is not a namespace (a namespace is [a-z0-9_-]{1,32}; send none for the default)";
 
+// When a claim frame got here (for a claim with a binary part, its binary frame: the client's wait starts
+// after both are sent) and how long its client waits for the answer (`reply_within_ms`; none: it set none).
+// Plan 5.5 §1: the deadline is propagated, gRPC-style, so a claim its client has given up on is not started.
+struct ClaimClock {
+    std::chrono::steady_clock::time_point arrived;
+    std::optional<std::chrono::milliseconds> reply_within;
+};
+
+static asio::thread_pool& ws_handler_pool();
+
 class WSSession : public std::enable_shared_from_this<WSSession> {
 public:
     using Stream = websocket::stream<tcp::socket>;
@@ -826,6 +987,7 @@ public:
         bool             is_picture = false;
         std::string      job_id;
         foxburrow::Epoch attempt_epoch{};
+        std::optional<std::chrono::milliseconds> reply_within;   // (a claim's: ClaimClock)
         // Abandon deadline: a submit/claim stashes here awaiting its binary frame. If
         // the frame never arrives, the entry must not wedge every later binary-bearing
         // submit on this session — it expires and is treated as absent.
@@ -851,11 +1013,18 @@ public:
         return pending_submit_.has_value();
     }
 
+    // Run `work`, this frame's handling, OFF the session's frame order (plan 5.5 §2), on the handler pool. Only
+    // from inside this session's frame handling. The frame's inbound bytes stay counted until `work` ends, so
+    // the read pause still bounds what one session has in progress. Work that starts after the session began
+    // closing is not run (its answer could not be sent; its client fails it, and cancels it on the next).
+    void run_detached(std::function<void()> work) { detached_ = std::move(work); }
+
 private:
     struct InFrame {
         bool binary = false;
         std::string text;
         foxburrow::EncodedImageBytes payload;
+        std::chrono::steady_clock::time_point arrived;
     };
 
     // ---- read pump (runs on io_strand_) ----
@@ -870,6 +1039,7 @@ private:
         read_pending_ = false;
         if (ec) { do_close(ec); return; }
         InFrame f;
+        f.arrived = std::chrono::steady_clock::now();
         f.binary = ws_.got_binary();
         const auto bytes = rb_->size();
         if (f.binary) {
@@ -884,25 +1054,39 @@ private:
         }
         inbound_budget_.queued(bytes);
         // FIFO preserves control/binary pairing. Capacity is returned only
-        // after the handler completes, and reads pause at the byte/frame bound.
+        // after the handler completes (a detached one's too), and reads pause at the byte/frame bound.
         asio::post(work_strand_, [self = shared_from_this(), f = std::move(f), bytes]() mutable {
-            self->dispatch_frame(std::move(f));
-            asio::post(self->io_strand_, [self, bytes] {
-                self->inbound_budget_.finished(bytes);
-                self->do_read();
+            auto finished = [self, bytes] {
+                asio::post(self->io_strand_, [self, bytes] {
+                    self->inbound_budget_.finished(bytes);
+                    self->do_read();
+                });
+            };
+            auto detached = self->dispatch_frame(std::move(f));
+            if (!detached) return finished();
+            asio::post(ws_handler_pool(), [self, work = std::move(detached), finished = std::move(finished)] {
+                if (!self->closing()) self->guarded(work);
+                finished();
             });
         });
         do_read();
     }
+    bool closing() const { std::lock_guard<std::mutex> lk(mu_); return closing_; }
     // Catch-all wrapper so a throwing handler can't kill a work-pool thread.
-    void dispatch_frame(InFrame f) {
-        { std::lock_guard<std::mutex> lk(mu_); if (closing_) return; }
-        try { handle_frame(std::move(f)); }
+    void guarded(const std::function<void()>& work) {
+        try { work(); }
         catch (const std::exception& e) {
             spdlog::warn("ws handler (session {}): {}", session_id_, e.what());
         } catch (...) {
             spdlog::warn("ws handler (session {}): unknown exception", session_id_);
         }
+    }
+    // The frame, handled in order; what it detached (run_detached), to be run off the order.
+    std::function<void()> dispatch_frame(InFrame f) {
+        if (closing()) return {};
+        detached_ = {};
+        guarded([&] { handle_frame(std::move(f)); });
+        return std::exchange(detached_, {});
     }
     // The full message dispatch (defined out-of-line). Runs on work_strand_.
     void handle_frame(InFrame f);
@@ -1011,6 +1195,7 @@ private:
     EventBus&   events_;
     asio::any_io_executor io_strand_;   // holds make_strand(io-ctx exec)
     asio::any_io_executor work_strand_; // holds make_strand(handler-pool exec)
+    std::function<void()> detached_;    // (work_strand_ only: what the frame being handled detached)
     asio::steady_timer write_timer_;
     std::shared_ptr<beast::flat_buffer> rb_ = std::make_shared<beast::flat_buffer>();
     mutable std::mutex mu_;
@@ -1299,7 +1484,7 @@ public:
 private:
     StatusBroadcaster() = default;
     void loop();
-    nlohmann::json build_snapshot();
+    nlohmann::json build_snapshot(const OwnershipView& ownership);
 
     Dispatcher* dispatcher_ = nullptr;
     std::thread thr_;
@@ -2648,18 +2833,13 @@ void ws_handle_submit(WSSession& session,
     session.push_json(ok);
 }
 
-// ---- PULL/CREDIT redesign: the claim handler -------------------------------
-// Entered by the new `claim` verb (bot -> burrow). The bot is the single
-// assignment authority; by the time a claim reaches us the bot has already won
-// the epoch-CAS for this job, so the daemon does NOT run the old push lane-
-// admission gate. It runs only a burrow-local FEASIBILITY check (can this
-// burrow physically host the job's output resolution), registers the submitter
-// for point-to-point result delivery, and submits to the WorkQueue — reusing
-// the ENTIRE existing decompose/place/run machinery unchanged. `attempt_epoch`
-// is echoed on claim_ok and will key the burrow-local fence (prevents the same
-// denoise running twice across a reclaim) as that unit lands.
-// Slice scope: generate / img2img (text-frame, no binary). img2img-with-binary
-// and the other kinds' claim paths follow; the push path above is untouched.
+// ---- The claim handler (ws_handle_claim, below) ------------------------------
+// Entered by the `claim` verb (bot -> burrow), off the session's frame order (plan 5.5 §2). The bot is the
+// single assignment authority: the daemon runs no push lane-admission gate, only its own refusals (readiness,
+// room, the per-family ceiling), then registers the submitter for point-to-point result delivery and submits
+// to the WorkQueue. `attempt_epoch` is the fencing token: the claim fence (g_claim_accepted / g_claim_floor)
+// runs no attempt at or below what it holds, so the same job never runs twice across a reclaim, and a claim
+// its client cancelled is refused. Every kind, with or without a binary part, comes here.
 // The LoRAs a training job here has saved, announced again, all of them, in
 // order (`train_checkpoint` frames): to a bot that claims the job a second
 // time (it restarted, or lost its connection) and was away when some of them
@@ -2727,8 +2907,32 @@ void ws_handle_claim(WSSession& session,
                      const std::string& kind_str,
                      const nlohmann::json& params,
                      foxburrow::Epoch attempt_epoch,
-                     foxburrow::EncodedImageBytes image_bytes)
+                     foxburrow::EncodedImageBytes image_bytes,
+                     ClaimClock clock)
 {
+    // EVERY ANSWER CARRIES ITS TIMING (plan 5.5 §1): from the frame's arrival to the start of its handling
+    // (queued_ms) and the handling itself (handled_ms). Nothing measured either before, on either side.
+    const auto started = std::chrono::steady_clock::now();
+    const auto ms = [](std::chrono::steady_clock::duration d) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
+    };
+    const auto queued_ms = ms(started - clock.arrived);
+    const auto past_deadline = [&] {
+        return clock.reply_within && std::chrono::steady_clock::now() - clock.arrived >= *clock.reply_within;
+    };
+    const auto reply = [&](nlohmann::json& frame) {
+        const auto now = std::chrono::steady_clock::now();
+        frame["queued_ms"] = queued_ms;
+        frame["handled_ms"] = ms(now - started);
+        // (an answer that leaves after the client stopped waiting: its client has given the attempt up and
+        // cancels it; the line says where the time went)
+        if (clock.reply_within && now - clock.arrived >= *clock.reply_within && frame.value("code", "") != "expired")
+            spdlog::warn("[claim] answered after its deadline job={} attempt={}.{} answer={} queued_ms={} "
+                         "handled_ms={} deadline_ms={}", frame.value("job_id", bot_job_id), attempt_epoch.gen,
+                         attempt_epoch.seq, frame.value("code", frame.value("type", std::string{})), queued_ms,
+                         ms(now - started), clock.reply_within->count());
+        session.push_json(frame);
+    };
     auto err = [&](const std::string& code, const std::string& msg,
                    int retry_after_ms = 0, const std::string& state = {}) {
         // THE REASON, IN THE LOG. This lambda pushed the code and message to
@@ -2772,7 +2976,7 @@ void ws_handle_claim(WSSession& session,
             for (std::size_t d = 0; d < n; ++d)
                 foxburrow::log_vram_inventory(static_cast<int>(d), code.c_str());
         }
-        session.push_json(e);
+        reply(e);
     };
 
     const auto q = json_object_to_query_map(params);
@@ -2786,37 +2990,48 @@ void ws_handle_claim(WSSession& session,
     // reclaim; fall back to a fresh local id for an id-less claim.
     const std::string job_id = bot_job_id.empty() ? (id_stem + "-gen") : bot_job_id;
 
-    // EPOCH FENCE (burrow-local): accept only a STRICTLY-GREATER attempt_epoch
-    // than the highest already run for this job (or a first-ever claim). A stale
-    // retransmit or a superseded re-claim is refused so the same denoise never
-    // runs twice.
-    if (!bot_job_id.empty()) {
-        std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+    // PAST ITS DEADLINE: the client has stopped waiting and cancels the attempt, so nothing is started or
+    // committed for it (asked at the start, before a job already here is taken up, and at the commit). Only
+    // a narrowing: the client's timer is not this clock, and its cancel stays the guarantee.
+    const auto refuse_expired = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        spdlog::warn("[claim] expired job={} attempt={}.{} queued_ms={} handled_ms={} deadline_ms={}", job_id,
+                     attempt_epoch.gen, attempt_epoch.seq, queued_ms, ms(now - started),
+                     clock.reply_within ? clock.reply_within->count() : 0);
+        nlohmann::json e{{"type", "claim_error"}, {"req_id", req_id}, {"code", "expired"}, {"job_id", job_id},
+                         {"message", "the claim reached its reply_within_ms deadline before it was accepted"}};
+        reply(e);
+    };
+
+    // THE EPOCH FENCE (burrow-local): a claim is run only when its epoch is above the highest the fence holds
+    // for the job (caller holds g_claim_fence_mu); otherwise it is refused as superseded and true returned. A
+    // stale retransmit, a claim superseded by a newer one, or one its client cancelled (the floor) never runs.
+    // Asked three times: before anything else, when taking up a job already here, and at the commit; the
+    // later two find a claim of the job accepted, or a cancel's floor raised, while this one was read.
+    enum class FenceCheck { Precheck, TakeUp, Commit };
+    const auto superseded_locked = [&](FenceCheck at) {
         const auto fenced = highest_claim_epoch_locked(job_id);
-        if (fenced && !(attempt_epoch > *fenced)) {
-            // Logged like every other claim refusal (this one bypasses err()
-            // because it runs under g_claim_fence_mu and carries job_id).
-            static std::atomic<std::uint64_t> ns{0};
-            const auto ks = ns.fetch_add(1, std::memory_order_relaxed);
-            if (ks < 32 || (ks & 0x3Fu) == 0)
-                spdlog::warn("[claim] REFUSED code=superseded job={} — "
-                             "attempt_epoch not above the accepted epoch "
-                             "(occurrence {})", job_id, ks + 1);
-            nlohmann::json e;
-            e["type"]    = "claim_error";
-            e["req_id"]  = req_id;
-            e["code"]    = "superseded";
-            e["job_id"]  = job_id;
-            e["message"] = "claim attempt_epoch superseded by a higher accepted epoch";
-            session.push_json(e);
-            return;
-        }
-        // The fence is COMMITTED only at the accept point below (just before
-        // WorkQueue::submit), never here. Committing before the intervening
-        // rejection paths (missing_payload / model_not_ready / bad_params /
-        // unknown_kind / wont_fit) would poison a rejected (job_id, epoch) forever:
-        // no job enters the queue, so no terminal ever prunes the fence, and the
-        // bot's re-offer at the same epoch then fails the strictly-greater check.
+        if (!fenced || attempt_epoch > *fenced) return false;
+        static std::atomic<std::uint64_t> refusals{0};
+        const auto k = refusals.fetch_add(1, std::memory_order_relaxed);
+        if (k < 32 || (k & 0x3Fu) == 0)
+            spdlog::warn("[claim] REFUSED code=superseded job={} attempt={}.{} fence={}.{} at={} (occurrence {})",
+                         job_id, attempt_epoch.gen, attempt_epoch.seq, fenced->gen, fenced->seq,
+                         at == FenceCheck::Precheck ? "precheck" : at == FenceCheck::TakeUp ? "take-up" : "commit",
+                         k + 1);
+        nlohmann::json e{{"type", "claim_error"}, {"req_id", req_id}, {"code", "superseded"}, {"job_id", job_id},
+                         {"message", "claim attempt_epoch is not above the highest epoch accepted or fenced here"}};
+        reply(e);
+        return true;
+    };
+
+    if (past_deadline()) return refuse_expired();
+    if (!bot_job_id.empty()) {
+        // (the fence is COMMITTED only at the accept point, past every refusal: committed here, a refused
+        // claim would fence its own epoch forever with no job to end it, and the bot's re-offer at the same
+        // epoch would be refused)
+        std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+        if (superseded_locked(FenceCheck::Precheck)) return;
     }
 
     // A JOB THIS BURROW ALREADY HAS, running or finished with its result
@@ -2842,20 +3057,9 @@ void ws_handle_claim(WSSession& session,
         {
             // (two claims for one job: the second to get here is superseded)
             std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-            const auto fenced = highest_claim_epoch_locked(job_id);
-            if (fenced && !(attempt_epoch > *fenced)) {
-                spdlog::warn("[claim] REFUSED code=superseded job={} — a concurrent claim committed an "
-                             "equal-or-higher epoch first (found while taking up a job already here)", job_id);
-                nlohmann::json e;
-                e["type"]    = "claim_error";
-                e["req_id"]  = req_id;
-                e["code"]    = "superseded";
-                e["job_id"]  = job_id;
-                e["message"] = "claim attempt_epoch superseded by a concurrent accepted claim";
-                session.push_json(e);
-                return true;
-            }
+            if (superseded_locked(FenceCheck::TakeUp)) return true;
         }
+        if (past_deadline()) { refuse_expired(); return true; }
         // What a training run saved is said before its result is: a bot that
         // was away for the run's end takes the epochs first, then the result.
         if (kind_str == "train") announce_saved_loras(job_id);
@@ -2874,9 +3078,7 @@ void ws_handle_claim(WSSession& session,
             req_id, attempt_epoch);
         {
             std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-            g_claim_fence[job_id] = attempt_epoch;
-            g_retired_claim_fence.erase(job_id);
-            note_claim_durability(job_id, session.supports_result_rest());
+            accept_claim_locked(job_id, attempt_epoch, session.ns(), session.supports_result_rest());
         }
         nlohmann::json ok;
         ok["type"]          = "claim_ok";
@@ -2886,7 +3088,7 @@ void ws_handle_claim(WSSession& session,
         ok["phase"]         = "accepted";
         ok["attempt_epoch"] = nlohmann::json{{"gen", attempt_epoch.gen},
                                              {"seq", attempt_epoch.seq}};
-        session.push_json(ok);
+        reply(ok);
         return true;
     };
     if (!bot_job_id.empty()) {
@@ -3486,34 +3688,13 @@ void ws_handle_claim(WSSession& session,
     // The fence advances only after WorkQueue::submit succeeds below, so an
     // allocation/queue exception cannot poison this epoch without owning work.
     if (!bot_job_id.empty()) {
+        // MONOTONE + RE-CHECKED. The check at the top of this function and this commit are separate lock
+        // acquisitions: a concurrent claim of the job, or a cancel's floor, may have come in between. Whoever
+        // commits second and is not strictly greater loses.
         std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-        const auto fenced = highest_claim_epoch_locked(job_id);
-        // MONOTONE + RE-CHECKED. The check at the top of this function and this commit
-        // are separate lock acquisitions, so two concurrent claims for the same job can
-        // both pass the check; and a blind assign could also move the fence BACKWARDS
-        // (a slower, lower-epoch claim committing after a higher one). Both would let a
-        // superseded denoise through. Re-verify under this hold and only ever advance:
-        // whoever commits second and is not strictly greater loses and is refused.
-        if (fenced && !(attempt_epoch > *fenced)) {
-            // The RARE exit — two concurrent claims for one job, and this one
-            // committed second. Logged like the pre-check exit; the distinct
-            // code makes the race countable apart from stale retransmits.
-            static std::atomic<std::uint64_t> nr{0};
-            const auto kr = nr.fetch_add(1, std::memory_order_relaxed);
-            if (kr < 32 || (kr & 0x3Fu) == 0)
-                spdlog::warn("[claim] REFUSED code=superseded-race job={} — "
-                             "a concurrent claim committed an equal-or-higher epoch first "
-                             "(occurrence {})", job_id, kr + 1);
-            nlohmann::json e;
-            e["type"]    = "claim_error";
-            e["req_id"]  = req_id;
-            e["code"]    = "superseded";
-            e["job_id"]  = job_id;
-            e["message"] = "claim attempt_epoch superseded by a concurrent accepted claim";
-            session.push_json(e);
-            return;
-        }
+        if (superseded_locked(FenceCheck::Commit)) return;
     }
+    if (past_deadline()) return refuse_expired();
 
     {
         // Key the exactly-once ACCEPT fence on the FULL job_id string (not a
@@ -3551,9 +3732,7 @@ void ws_handle_claim(WSSession& session,
         req_id, attempt_epoch);
     if (!bot_job_id.empty()) {
         std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-        g_claim_fence[job_id] = attempt_epoch;
-        g_retired_claim_fence.erase(job_id);
-        note_claim_durability(job_id, session.supports_result_rest());
+        accept_claim_locked(job_id, attempt_epoch, session.ns(), session.supports_result_rest());
     }
     admission.unlock();
     // The job is taken HERE. A readiness hint registered for it on this burrow
@@ -3572,7 +3751,7 @@ void ws_handle_claim(WSSession& session,
     ok["phase"]         = "accepted";   // §7.2.2: claim_ok carries phase=ACCEPTED
     ok["attempt_epoch"] = nlohmann::json{{"gen", attempt_epoch.gen},
                                          {"seq", attempt_epoch.seq}};
-    session.push_json(ok);
+    reply(ok);
 
     // A training run that is continued from the state it saved before this
     // burrow was restarted: what it had saved by then is said again (see
@@ -4108,10 +4287,15 @@ void StatusBroadcaster::loop() {
         // long render then lease-expired with its result discarded. One bad
         // frame is logged and skipped; the next wake tries again.
         try {
-            nlohmann::json snap = build_snapshot();
+            const OwnershipView ownership(OwnershipFrame::Status);
+            nlohmann::json snap = build_snapshot(ownership);
             snap["type"] = "status_update";
             snap["seq"]  = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
-            WSManager::get().broadcast({"status"}, snap);
+            // (one frame per namespace: each bot is told the attempts it owns here, and no other's)
+            for (const auto& ns : WSManager::get().status_namespaces()) {
+                snap["attempts"] = ownership.attempts(ns);
+                WSManager::get().broadcast_namespace(ns, snap);
+            }
         } catch (const std::exception& e) {
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
@@ -4127,7 +4311,7 @@ void StatusBroadcaster::loop() {
 
         // Credit advertisement REMOVED (push-scheduler redesign): the bot makes ALL placement
         // decisions from the burrow ledger it builds out of status_update; no credit_grant frames
-        // are emitted. The claim/accept path + the per-job_id g_claim_fence (exactly-once) are unchanged.
+        // are emitted. The claim/accept path and its per-job claim fence (exactly-once) are unchanged.
 
         // Speculation pre-warm REMOVED (operator decision): models load on demand
         // when a job needs them and stay resident until evicted for a real need —
@@ -4138,7 +4322,7 @@ void StatusBroadcaster::loop() {
     }
 }
 
-nlohmann::json StatusBroadcaster::build_snapshot() {
+nlohmann::json StatusBroadcaster::build_snapshot(const OwnershipView& ownership) {
     auto snap = status_snapshot_json(*dispatcher_);
     // §S.6.2 surface the stage-pool ReadyPool resident-demand (component groups with pending
     // pooled denoise stages) so the bot affinity router knows what this burrow is pulling.
@@ -4151,7 +4335,8 @@ nlohmann::json StatusBroadcaster::build_snapshot() {
     // Active ownership and unacknowledged terminals are one canonical view,
     // shared with REST /status so reconnect and administrative inspection
     // cannot disagree about work the daemon still owns.
-    append_ownership_snapshot(snap);
+    ownership.write_shared(snap);
+    append_terminal_outbox(snap);
     return snap;
 }
 
@@ -4536,10 +4721,10 @@ bool auth_ok(
     return constant_time_eq(supplied, server_token);
 }
 
-// Standardised error envelope.
+// Standardised error envelope (`extra`: fields the refusal adds to it).
 http::response<http::string_body> make_error_response(
     unsigned version, bool keep_alive, http::status status,
-    std::string message, std::string code)
+    std::string message, std::string code, const nlohmann::json& extra = nlohmann::json::object())
 {
     http::response<http::string_body> res{status, version};
     res.set(http::field::server, "foxburrow-cpp/0.1");
@@ -4548,6 +4733,7 @@ http::response<http::string_body> make_error_response(
     nlohmann::json body;
     body["error"] = std::move(message);
     if (!code.empty()) body["code"] = std::move(code);
+    body.update(extra);
     res.body() = json_dump(body);   // error text often embeds a path: never let one bad byte throw here
     res.prepare_payload();
     return res;
@@ -5587,7 +5773,8 @@ bool handle_private_lora_upload(tcp::socket& socket,
 // ---------------------------------------------------------------------------
 static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                               EventBus& events, bool binary, std::string data,
-                              foxburrow::EncodedImageBytes payload) {
+                              foxburrow::EncodedImageBytes payload,
+                              std::chrono::steady_clock::time_point arrived) {
     // Binary frame: must match a previously-stashed
     // pending submit (the bot announces payload_bytes
     // in the text frame, then sends the binary).
@@ -5629,13 +5816,11 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             return;
         }
         if (pending->is_claim) {
-            ws_handle_claim(*session, dispatcher,
-                            pending->req_id,
-                            pending->job_id,
-                            pending->kind_str,
-                            pending->params,
-                            pending->attempt_epoch,
-                            std::move(payload));
+            session->run_detached([clock = ClaimClock{arrived, pending->reply_within}, p = std::move(*pending),
+                                   self = session->shared_from_this(), &dispatcher, payload = std::move(payload)] {
+                ws_handle_claim(*self, dispatcher, p.req_id, p.job_id, p.kind_str, p.params, p.attempt_epoch,
+                                payload, clock);
+            });
         } else {
             ws_handle_submit(*session, dispatcher,
                              pending->req_id,
@@ -5769,41 +5954,44 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         session->push_json(a);
     } else if (type == "cancel") {
         const std::string jid = jstr(j, "job_id");
-        bool ok = false;
-        std::string reason;
+        std::optional<CancelOutcome> outcome;
+        std::string refusal;
         const auto epoch_it = j.find("attempt_epoch");
-        const auto epoch = epoch_it == j.end() ? std::nullopt : cancellation_epoch(*epoch_it);
+        const auto epoch = epoch_it == j.end() ? std::nullopt : parse_wire_epoch(*epoch_it);
         const auto scope = jstr(j, "scope");
         if (jid.empty()) {
-            reason = "missing job_id";
+            refusal = "missing job_id";
         } else if (jbad_str(j, "scope") || (scope == "current" && epoch_it != j.end())
                    || (!scope.empty() && scope != "current")) {
-            reason = "cancel scope must be current without attempt_epoch, or omitted with attempt_epoch";
+            refusal = "cancel scope must be current without attempt_epoch, or omitted with attempt_epoch";
         } else if (scope != "current" && !epoch) {
-            reason = "cancel requires a valid attempt_epoch; operators may explicitly use scope=current";
+            refusal = "cancel requires a valid attempt_epoch; operators may explicitly use scope=current";
         } else {
             const auto keep = j.find("keep_training_state");
-            ok = cancel_job_attempt(jid, epoch, reason, keep != j.end() && keep->is_boolean() && keep->get<bool>());
+            outcome = cancel_job_attempt(jid, epoch, keep != j.end() && keep->is_boolean() && keep->get<bool>());
         }
-        // LOG THE RECEIPT. This handler used to ack silently, so a cancel that
-        // arrived and a cancel that never did looked identical in the log --
-        // which cost real time chasing a job that kept running after the bot
-        // reported it cancelled. The ACTUAL stop is logged separately by the
-        // GpuRunner when the running stage unwinds.
-        if (ok) {
-            spdlog::info("[cancel] received for job {} — marked Cancelled, "
-                         "stages will unwind at their next step boundary", jid);
+        // LOG THE RECEIPT, with what it did: a cancel that arrived and one that never did must not look alike
+        // in the log. Every outcome is an answer (INFO); only a frame that is no cancel is a WARNING. The
+        // actual stop is logged by the GpuRunner when the running stage unwinds.
+        if (outcome) {
+            spdlog::info("[cancel] job={} attempt={} outcome={}", jid,
+                         epoch ? fmt::format("{}.{}", epoch->gen, epoch->seq) : std::string("current"),
+                         to_wire(*outcome));
         } else {
-            spdlog::warn("[cancel] received for job '{}' — NOT cancelled: {}",
-                         jid, reason);
+            spdlog::warn("[cancel] received for job '{}' — refused: {}", jid, refusal);
         }
         nlohmann::json a;
         a["type"]   = "ack";
         a["of"]     = "cancel";
         a["job_id"] = jid;
-        a["ok"]     = ok;
+        a["ok"]     = outcome && cancel_took(*outcome);
         if (epoch) a["attempt_epoch"] = {{"gen", epoch->gen}, {"seq", epoch->seq}};
-        if (!ok) a["reason"] = reason;
+        if (outcome) {
+            a["outcome"] = to_wire(*outcome);
+            a["reason"]  = cancel_text(*outcome);
+        } else {
+            a["reason"]  = refusal;
+        }
         session->push_json(a);
     } else if (type == "ack_terminals") {
         // Bare IDs cannot distinguish a delayed acknowledgement from a new
@@ -6131,7 +6319,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         const std::string req_id = jstr(j, "req_id");
         {
             bool bad = jbad_str(j, "req_id") || jbad_str(j, "kind") ||
-                       jbad_num(j, "payload_bytes");
+                       jbad_num(j, "payload_bytes") || jbad_num(j, "reply_within_ms");
             if (auto it = j.find("params"); it != j.end() && !it->is_null() && !it->is_object())
                 bad = true;
             if (auto it = j.find("attempt_epoch"); it != j.end() && it->is_object())
@@ -6142,7 +6330,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                 e["req_id"]  = req_id;
                 e["code"]    = "bad_frame";
                 e["message"] = "claim: a field has the wrong JSON type "
-                               "(req_id/kind string, payload_bytes/gen/seq "
+                               "(req_id/kind string, payload_bytes/reply_within_ms/gen/seq "
                                "number, params object)";
                 session->push_json(e);
                 return;
@@ -6161,17 +6349,9 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             else if (it->is_number_integer())
                 job_id = std::to_string(it->get<std::int64_t>());
         }
-        long long epoch_gen = 0;
-        long long epoch_seq = 0;
-        if (auto it = j.find("attempt_epoch");
-            it != j.end() && it->is_object()) {
-            epoch_gen = jnum(*it, "gen", 0);
-            epoch_seq = jnum(*it, "seq", 0);
-        }
-        if (job_id.empty() || epoch_gen < foxburrow::GENESIS_EPOCH.gen
-            || epoch_seq < 0
-            || epoch_gen > std::numeric_limits<std::uint32_t>::max()
-            || epoch_seq > std::numeric_limits<std::uint32_t>::max()) {
+        const auto epoch_it = j.find("attempt_epoch");
+        const auto parsed_epoch = epoch_it == j.end() ? std::nullopt : parse_wire_epoch(*epoch_it);
+        if (job_id.empty() || !parsed_epoch) {
             nlohmann::json e;
             e["type"] = "claim_error";
             e["req_id"] = req_id;
@@ -6180,9 +6360,10 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             session->push_json(e);
             return;
         }
-        const foxburrow::Epoch attempt{
-            static_cast<std::uint32_t>(epoch_gen),
-            static_cast<std::uint32_t>(epoch_seq)};
+        const foxburrow::Epoch attempt = *parsed_epoch;
+        // (how long the client waits for the answer: ClaimClock)
+        std::optional<std::chrono::milliseconds> reply_within;
+        if (const auto within = jnum(j, "reply_within_ms", 0); within > 0) reply_within = std::chrono::milliseconds(within);
         const std::size_t cbytes =
             static_cast<std::size_t>(std::max(0LL, jnum(j, "payload_bytes", 0)));
         if (cbytes > 0) {
@@ -6205,10 +6386,13 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             p.is_claim       = true;
             p.job_id         = job_id;
             p.attempt_epoch  = attempt;
+            p.reply_within   = reply_within;
             session->set_pending_submit(std::move(p));
         } else {
-            ws_handle_claim(*session, dispatcher, req_id, job_id,
-                            kind_str, params, attempt, {});
+            session->run_detached([clock = ClaimClock{arrived, reply_within}, self = session->shared_from_this(),
+                                   &dispatcher, req_id, job_id, kind_str, params = std::move(params), attempt] {
+                ws_handle_claim(*self, dispatcher, req_id, job_id, kind_str, params, attempt, {}, clock);
+            });
         }
     } else if (type.rfind("submit_", 0) == 0) {
         // submit_generate / submit_img2img /
@@ -6271,7 +6455,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
 
 void WSSession::handle_frame(InFrame f) {
     ws_dispatch_frame(this, dispatcher_, events_, f.binary,
-                      std::move(f.text), std::move(f.payload));
+                      std::move(f.text), std::move(f.payload), f.arrived);
 }
 
 void WSSession::finish_close() {
@@ -6598,35 +6782,13 @@ void handle_one_request(
                         // died), instead of blindly re-queuing everything. Each entry
                         // is (job_id, phase, progress) — the bot matches it against
                         // its pool and reconciles ownership before minting new claims.
+                        // (plan 5.5 §3: the attempts this session's namespace owns here; beside them the lists of
+                        // bots before claim_attempts_v1. A Queued job is listed: it is daemon-owned, and leaving it
+                        // out made a reconnect briefly see accepted work as orphaned and claim it a second time.)
                         {
-                            nlohmann::json inflight = nlohmann::json::array();
-                            auto& wq = foxburrow::WorkQueue::instance();
-                            // Queued is already daemon-owned: admission succeeded and
-                            // the job may simply be waiting for decomposition or its
-                            // first placement. Omitting it made a reconnect briefly
-                            // classify accepted work as orphaned and mint a duplicate
-                            // claim before the first status heartbeat corrected the
-                            // ownership view.
-                            for (auto st : {foxburrow::JobState::Queued,
-                                            foxburrow::JobState::Assigned,
-                                            foxburrow::JobState::Running}) {
-                                for (const auto& j : wq.list_jobs(st)) {
-                                    nlohmann::json e;
-                                    e["job_id"]   = j->id();
-                                    e["phase"]    = (st == foxburrow::JobState::Running)
-                                                        ? "running"
-                                                    : (st == foxburrow::JobState::Assigned)
-                                                        ? "assigned" : "queued";
-                                    e["progress"] = j->progress_pct();
-                                    // (in its encode: holds no slot, as on its job_state frames)
-                                    if (j->weights_done()) e["weights_done"] = true;
-                                    inflight.push_back(std::move(e));
-                                }
-                            }
-                            welcome["in_flight"] = std::move(inflight);
-                            // (and the finished jobs whose result nobody has
-                            // collected: a bot that claims one again gets it)
-                            welcome["kept_results"] = kept_results_json();
+                            const OwnershipView ownership(OwnershipFrame::Welcome);
+                            ownership.write_shared(welcome);
+                            welcome["attempts"] = ownership.attempts(session->ns());
                         }
                         // Error-class catalog advertisement per PLAN.md
                         // §8 Q3 — bot asserts its hand-maintained
@@ -6660,6 +6822,10 @@ void handle_one_request(
                                 {"cache_map", "host_full", "host_cache", "readiness", "result_rest_v1", "epoch_cancel_v1",
                                  // <lora:sha256=HEX:w> resolves by content (validate_models_ready).
                                  "lora_sha256",
+                                 // plan 5.5: `attempts` lists (welcome, status) by job and epoch, a cancel's
+                                 // typed `outcome`, the fence floor a cancel raises, a claim's `reply_within_ms`
+                                 // deadline, and claims handled off the session's frame order.
+                                 "claim_attempts_v1",
                                  // inventory_done / inventory_delta carry private_loras.
                                  "lora_private",
                                  // <emb:SHA256> names a standalone embedding; inventory_done
@@ -7718,15 +7884,16 @@ void handle_one_request(
                         }
                         cancel_epoch = parsed;
                     }
-                    std::string cancel_reason;
                     const auto keep_state = cancel_query.find("keep_training_state");
-                    if (!cancel_job_attempt(id, cancel_epoch, cancel_reason,
-                                            keep_state != cancel_query.end() && keep_state->second == "1"))
-                    {
+                    const auto outcome = cancel_job_attempt(id, cancel_epoch,
+                        keep_state != cancel_query.end() && keep_state->second == "1");
+                    spdlog::info("[cancel] job={} attempt={} outcome={} (REST)", id,
+                                 cancel_epoch ? fmt::format("{}.{}", cancel_epoch->gen, cancel_epoch->seq)
+                                              : std::string("current"), to_wire(outcome));
+                    if (!cancel_took(outcome)) {
                         auto r = make_error_response(req.version(), req.keep_alive(),
-                            http::status::conflict,
-                            cancel_reason,
-                            "cancel_too_late");
+                            http::status::conflict, std::string(cancel_text(outcome)), "cancel_too_late",
+                            nlohmann::json{{"outcome", to_wire(outcome)}});
                         write_http(socket, r, ec);
                         if (ec || !req.keep_alive()) break;
                         continue;
@@ -7735,7 +7902,7 @@ void handle_one_request(
                         http::status::ok, req.version()};
                     r.set(http::field::content_type, "application/json");
                     r.body() = nlohmann::json{
-                        {"job_id", id}, {"status", "cancelled"}}.dump();
+                        {"job_id", id}, {"status", "cancelled"}, {"outcome", to_wire(outcome)}}.dump();
                     r.prepare_payload();
                     write_http(socket, r, ec);
                     if (ec || !req.keep_alive()) break;
@@ -8468,7 +8635,10 @@ void handle_one_request(
             // card indexing, health, slot accounting and residency fields.
             if (req.method() == http::verb::get && path_only == "/status") {
                 auto out = status_snapshot_json(dispatcher);
-                append_ownership_snapshot(out);
+                const OwnershipView ownership(OwnershipFrame::Status);
+                ownership.write_shared(out);
+                out["attempts"] = ownership.attempts(*request_ns);
+                append_terminal_outbox(out);
                 if (!write_json(out)) break;
                 if (!req.keep_alive()) break;
                 continue;
@@ -8897,11 +9067,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         extra["weights_done"] = true;
         // (which attempt, as on progress frames: a client that has started the
         // job again tells this frame from the new attempt's by it)
-        {
-            std::lock_guard<std::mutex> fence_lock(g_claim_fence_mu);
-            if (const auto epoch = highest_claim_epoch_locked(ev.job_id))
-                extra["attempt_epoch"] = {{"gen", epoch->gen}, {"seq", epoch->seq}};
-        }
+        extra.update(attempt_epoch_field(fence_epoch(ev.job_id)));
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, std::string(foxburrow::to_string(j->kind())), "running", "",
                       -1, "", -1, -1.0, -1.0, extra));
@@ -8930,11 +9096,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // With it, what the attempt has waited here so far: a submitter that loses this burrow before the
         // job's terminal still knows how much of the attempt was waiting and how much was service.
         nlohmann::json extra;
-        {
-            std::lock_guard<std::mutex> fence_lock(g_claim_fence_mu);
-            if (const auto epoch = highest_claim_epoch_locked(ev.job_id))
-                extra["attempt_epoch"] = {{"gen", epoch->gen}, {"seq", epoch->seq}};
-        }
+        extra.update(attempt_epoch_field(fence_epoch(ev.job_id)));
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, std::string(foxburrow::to_string(j->kind())), "running", "running", ev.gpu_index,
                       foxburrow::to_string(foxburrow::stage_kind_from_op_tag(ev.op_tag)), percent,
@@ -8956,11 +9118,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         extra["lr"]            = ev.lr;
         extra["samples_per_s"] = ev.samples_per_s;
         // (the attempt and what it has waited here so far, as on a sampling stage's progress frames)
-        {
-            std::lock_guard<std::mutex> fence_lock(g_claim_fence_mu);
-            if (const auto epoch = highest_claim_epoch_locked(ev.job_id))
-                extra["attempt_epoch"] = {{"gen", epoch->gen}, {"seq", epoch->seq}};
-        }
+        extra.update(attempt_epoch_field(fence_epoch(ev.job_id)));
         const int percent = ev.total_steps > 0
             ? static_cast<int>(std::min<std::int64_t>(99, ev.step * 100 / ev.total_steps)) : -1;
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},

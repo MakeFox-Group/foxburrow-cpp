@@ -223,12 +223,6 @@ public:
     // Stats (for /api/v1/status).
     std::size_t job_count() const;
 
-    // Liveness: the ids of every job the daemon STILL OWNS (non-terminal — Queued/Accepted/Running). The
-    // status_update carries this so the bot renews each owned job's lease: a long render the daemon is
-    // actively working never falsely lease-expires, while a job the daemon has genuinely lost (absent here
-    // AND no result) still expires so the bot reclaims it. The lease thus tracks real daemon ownership.
-    std::vector<JobId> active_job_ids() const;
-
     // The ids of the finished jobs whose result is still held here because
     // nobody has acknowledged receiving it. A bot that lost its connection,
     // or restarted, finds in this list what it can still collect (it claims

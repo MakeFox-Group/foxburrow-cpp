@@ -1623,19 +1623,6 @@ std::vector<JobId> WorkQueue::kept_result_ids() const {
     return out;
 }
 
-std::vector<JobId> WorkQueue::active_job_ids() const {
-    std::lock_guard lk(mu_);
-    std::vector<JobId> out;
-    out.reserve(jobs_.size());
-    for (const auto& [id, job] : jobs_) {
-        if (!job) continue;
-        const JobState st = job->state();
-        if (st != JobState::Done && st != JobState::Failed && st != JobState::Cancelled)
-            out.push_back(id);   // Queued / Accepted / Running — the daemon still owns it
-    }
-    return out;
-}
-
 std::size_t WorkQueue::main_lane_in_flight() const {
     std::lock_guard lk(mu_);
     std::size_t n = 0;

@@ -9317,6 +9317,26 @@ Run through the real daemon and the testset runner / test bot, read the log and 
   48 MiB span (plan 274,726,912 = 260.3 MiB, peak 322,909,696), 15 times on prod traffic from 12-18 15:31 to
   12-19 03:25 and once here. Not seen by the P3 reading, which reads discards and settle results only. Being
   read now, with every overdraft of the last day tabulated by op (below).
+  READING SO FAR (2026-12-19, glucose, the existing `[training] pool_trace` diagnostic at 40 then 30 MiB, restored
+  afterwards):
+  - Only on the FIRST `moss_text_encode` per card after a boot. Ruled out by experiment: the cold load in the stage
+    (run 2 of the previous boot cold-reloaded at 10:31:49 and fitted), the prompt, the card (cuda:0 and cuda:1
+    alike). Later runs: planned 274,726,912, peak 272,913,408.
+  - Every large span is a W4A8 weight expanded to int8 (`int8_convrot.cu:781`, `dequant_grouped_to_int8`) and its
+    transposed contiguous copy for cuBLASLt (`int8_convrot.cu:583`, `wb.contiguous()`): 32 MiB for the linear
+    attention's `in_proj_qkv` (`qwen35_encoder.cpp:269`), 48 MiB for the MLP (`:281`). The first run carves, in
+    order, 32 32 48 48 **48** 48 48; every later run 32 32 48 48 48 48. The extra one is the second MLP
+    projection's transposed copy: a 48 MiB block freed by the first projection was not reusable when it asked.
+  - Not the planner's model: `PoolSimulation` and the arena's pool are both best fit over freed blocks, no split
+    (`cuda_arena.cpp` `cached_by_size.lower_bound`). Not a side stream (these frees are same-stream and cache at
+    once, `free_pool_block_locked_`), not `drain_pool_caches_locked_` (only pools out of use), not the boot-warmed
+    cuBLAS workspaces (`gpu_runner.cpp:320`), not `kernel_tuning` (fp16/bf16 only, measuring off).
+  - So a first-run-only allocation took the freed 48 MiB block by best fit between its free and the next request,
+    and a reuse is invisible to the growth record. fe0dee3d extends the trace: a smaller request taking a
+    traced-size block is logged with its stack (`[pool-reuse]`), and each growth names every block that would have
+    fitted and why it could not (`live`, `pending-events`, `other-stream`, ...). Read after the next build.
+  - Also found by these runs (18cce50c): the testset harness counted the test bot's own in-flight jobs as
+    unreleased reservations at the end of a run.
 - Incident during the restart's cleanup (mine, repaired): taking them for ns_test's leftovers, I removed three test
   bot LoRAs under `ns/test/` (T9's two CivitAI files, T11's trained result). Restored from the test bot's own
   copies (`~/dev/bot/data/archive/loras`, `data/lora-training`), sha256 verified, glucose re-hashed them at once.

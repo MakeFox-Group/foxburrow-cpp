@@ -752,7 +752,20 @@ Work is engine-first within a tier so one build and one test round cover as much
       - STEP 9 PROOF: the same set a second time made 0 new keys and 0 new traces on every image,
         H3 and LTX op (`moss_vae_decode` 15 -> 15, `anima_vae_decode` 23 -> 23, `ltx_vae_decode` 8 ->
         8; `anima_dit_sample` 1 -> 2: the other card). Keys are candidates x cards, never a job's.
-    - OWED: T8 (the full test set once, running).
+    - T8 (the full test set once, fifth build, 19:37 to 19:53 beside prod): 278 of 278 ok, 0 tripwires,
+      0 `[error]`, 0 discards, settle 1505 / 0 / 0 / 0, 0 forecast misses, 0 failed ahead builds
+      (`anima_vae_decode` 23 built ahead, 12 hit, 1 retraced). Probes: `sdxl_denoise_base` queued 298,
+      traced 132, covered 2, dropped 164; `anima_vae_decode` 15 of 15 traced; MOSS as T5;
+      `anima_text_encode` 1 `bindings_differ` (its plan does not follow the canvas: refused, as meant).
+      FOUND: `anima_dit_sample` probes 13 traced, 4 FAILED ("Anima prepared text layout or schedule
+      disagrees with execution"): Anima's prepared text carries the job's step schedule, so its
+      denoise can be planned at the job's own steps only. FIXED (ba17e8b1 and the commit after): an
+      Anima job's shape is its canvas alone, and a probe takes from a history entry's shape only what
+      the probing job's own shape names (old entries with steps move nothing). Also: a not-prepared
+      ahead build that took over 250 ms was logged "failed" (`h3_audio_decode`, 331 ms): logged as
+      "ahead of its preparation".
+    - OWED: the sixth build (compiling) and its one targeted test (`round43_anima.ini`: Anima probes
+      across sizes and step counts, none failed), audit 7 (running).
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

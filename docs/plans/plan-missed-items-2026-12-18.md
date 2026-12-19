@@ -979,6 +979,15 @@ Work is engine-first within a tier so one build and one test round cover as much
     correction came in time by luck). FIX WRITTEN: a chained member's device inputs are forecast as
     arriving from the cohort's own card (`fb::likeness_on`); a member whose producer is then placed
     elsewhere is asked again from there, as before.
+  - **TEST 13 (build 78dea2e9, 23:22; the set run twice, 12 jobs) 12/12, settle 0 differences,
+    forecasts 0 misses: ALL FOUR HIRES COHORTS PLACED AT WIDTH 3 FROM PLANS BUILT AHEAD, no "not built
+    yet" line for a hires cohort.** `sdxl_cohort` asked 19, built 19, hit 5 (the second run's builds
+    were answers already held: elapsed 0 ms). **2.5c DONE 12-18 23:25; item 2.5 DONE** (2.5a closed
+    not a defect, 2.5b done). Limits, stated: a base cohort has no head start (nothing precedes it:
+    it misses once per key and narrows); a cohort whose members' latents arrive from different cards
+    has a key per order of its members, and one order is built ahead; a job's first cohort after its
+    model is prepared is asked from the encode's placement on (about 0.5 s; test 13's first cohort
+    was built 25 ms before it formed). Audit 20 of the last commit runs.
   - **AUDIT 15 (91354290, 957caf6c) 12-18: 0 CRITICAL, 0 HIGH; 1 MEDIUM, 3 LOW, 2 NIT.** Confirmed: the
     three declared pictures equal what their stages publish. Fixed: a stage remembered as asked ahead
     still has its cards asked every pass (a card that refused then, or was offline, was never asked);

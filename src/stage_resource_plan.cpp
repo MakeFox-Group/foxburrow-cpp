@@ -535,8 +535,12 @@ std::vector<int> vae_tile_ladder(const GenerateParams& request, int width, int h
     return tiles;
 }
 
+void Stage::probe_resource_plans(const Gpu&, const std::vector<torch::Tensor>&, const plan::PlanProbe&) const {
+    throw plan::PlanProbeRefused("no_explicit_planner");
+}
+
 std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
-    const Gpu& card, const std::vector<torch::Tensor>& inputs) const {
+    const Gpu& card, const std::vector<torch::Tensor>& inputs, const plan::PlanProbe* probe) const {
     auto* arena = fb::FbCudaAllocator::instance().arena(card.cuda_index());
     TORCH_CHECK(arena, "stage resource planning requires a managed physical device");
     auto device_claim = arena->device_claim();
@@ -550,6 +554,11 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     std::vector<at::Device> arrival;
     for (std::size_t i = 0; i < inputs.size(); ++i) arrival.push_back(input_device(card, i));
     const fb::PlanInputArrival arriving(inputs, arrival);
+    if (probe) {
+        const plan::PlanProbeScope probing(probe);
+        probe_resource_plans(card, inputs, *probe);
+        return {};
+    }
     auto plans = [&] {
         if (PlanNoTraceScope::active()) {
             // (each key the plan cache no longer remembers answered from this card's book, if a worker built

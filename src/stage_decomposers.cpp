@@ -1,3 +1,4 @@
+#include "foxburrow/plan_cache.hpp"
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/h3_resource_plan.hpp"
 #include "foxburrow/stage_decomposers.hpp"
@@ -36,6 +37,7 @@
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/plan_access.hpp"
 
+#include <limits>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -945,6 +947,42 @@ public:
         // (plan_stage keys and remembers it: plan_cache.hpp)
         return sdxl_denoise_resource_plans(*prepared, context->encoded, request,
             card, hires_, width_, height_, inputs, dispatcher_for_generate()->clip_tokenizer());
+    }
+    // A first pass from noise reads no input: every size its plan depends on (the canvas, the step count) is
+    // an argument of its planner, so it can be planned at the sizes of other jobs of its key (plan 2.4 C).
+    ProbeSupport probe_support() const override {
+        return !hires_ && !initial_latent_ && inputs().empty() ? ProbeSupport::Supported
+                                                                : ProbeSupport::NoExplicitPlanner;
+    }
+    void probe_resource_plans(const Gpu& card, const std::vector<torch::Tensor>& inputs,
+                              const plan::PlanProbe& probe) const override {
+        auto job = generate_job_for(*this);
+        auto request = params_copy_for(*job, this);
+        const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
+        const auto context = SdxlBaseContextRegistry::instance().get(job->attempt_id());
+        if (!prepared || !context || !context->encoded.valid()) throw plan::PlanProbeRefused("not_plannable");
+        int width = width_, height = height_;
+        // (the job's own canvas fields follow the stage's, where they were the stage's)
+        const bool own_width = request.width == width_, own_height = request.height == height_;
+        for (std::size_t k = 0; k < probe.symbols.size() && k < probe.bindings.size(); ++k) {
+            const auto& name = probe.symbols[k];
+            const auto value = probe.bindings[k];
+            if (value <= 0 || value > std::numeric_limits<int>::max()) throw plan::PlanProbeRefused("unknown_symbol");
+            if (name == "width") {
+                width = static_cast<int>(value);
+                if (own_width) request.width = width;
+            } else if (name == "height") {
+                height = static_cast<int>(value);
+                if (own_height) request.height = height;
+            } else if (name == "steps") {
+                request.steps = static_cast<int>(value);
+            } else {
+                throw plan::PlanProbeRefused("unknown_symbol");
+            }
+        }
+        // (the planner only: the card's picture ceiling is the job's own build's to ask)
+        (void)sdxl_denoise_resource_plans(*prepared, context->encoded, request, card, false, width, height, inputs,
+                                          dispatcher_for_generate()->clip_tokenizer());
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         torch::Tensor latent;

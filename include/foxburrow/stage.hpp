@@ -30,6 +30,7 @@
 #include <vector>
 
 namespace foxburrow {
+namespace plan { struct PlanProbe; }
 
 struct JobResult;
 struct PreparedHostStorage;
@@ -183,8 +184,19 @@ public:
     virtual torch::Device input_device(const Gpu& card, std::size_t) const {
         return card.device();
     }
+    // `probe` (a coverage probe, plan_cache.hpp PlanProbe): the stage is planned at the probe's sizes instead
+    // (probe_resource_plans, under PlanProbeScope), for the plan cache alone: nothing is returned, the
+    // stage's book is left as it was. Throws plan::PlanProbeRefused when the probe cannot be made.
     std::vector<StageResourcePlan> resource_plans_for_inputs(
-        const Gpu& g, const std::vector<torch::Tensor>& inputs) const;
+        const Gpu& g, const std::vector<torch::Tensor>& inputs, const plan::PlanProbe* probe = nullptr) const;
+    // Whether this stage can be planned at sizes other than its job's (a coverage probe): only a stage whose
+    // planner takes every probed size from its arguments, and none from an input.
+    enum class ProbeSupport : std::uint8_t { Supported, NoExplicitPlanner };
+    virtual ProbeSupport probe_support() const { return ProbeSupport::NoExplicitPlanner; }
+    // Runs the stage's planner on `card` with the job's own parameters, only the probe's sizes replaced (by
+    // their symbol names). A name it does not take from its arguments: plan::PlanProbeRefused.
+    virtual void probe_resource_plans(const Gpu& card, const std::vector<torch::Tensor>& inputs,
+                                      const plan::PlanProbe& probe) const;
     // This stage's book on a card (PlanBook), and one given it: a composite, made anew each pass, is given the
     // book its last build on the card made (SchedulerDriver::build_detached).
     std::shared_ptr<const PlanBook> plan_book(int cuda_index) const {

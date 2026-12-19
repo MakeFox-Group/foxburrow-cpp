@@ -313,7 +313,18 @@ private:
         // under PlanAheadScope and warms the plan cache and the stage's book only; whatever it ends with, the
         // stage is built again, in the ordinary way, when it is ready and its inputs are real.
         bool forecast = false;
+        // A coverage probe (PlanTaskClass::Probe): the stage planned at these sizes for the plan cache alone
+        // (Stage::resource_plans_for_inputs' `probe`); no PlanBuild. `probe_id`: what it is deduplicated by
+        // while queued or running (probe_queued_).
+        std::shared_ptr<const plan::PlanProbe> probe{};
+        std::string probe_id{};
     };
+    // under plan_mu_: the probes queued or running (key and sizes), and the stages whose probes were refused
+    // (their planner cannot make one: asked no more).
+    std::unordered_set<std::string> probe_queued_;
+    std::unordered_set<StageId> probe_refused_;
+    // A training segment is capturing its step graphs (start_plan_builds, each pass): no probe starts.
+    std::atomic<bool> captures_settling_{false};
     // A group whose asker has every answer: its entries still queued are dropped (plan::PlanFanout::retire).
     void retire_plan_group(const std::shared_ptr<plan::PlanTaskGroup>& group);
     // (tick thread only) the pending stages whose reason for not being planned ahead has been counted.

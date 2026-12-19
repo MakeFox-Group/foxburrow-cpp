@@ -1222,6 +1222,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 && stage->state() == StageState::Running && stage->progress_pct() < kAheadReplayAfterPct)
                 captures_settling = true;
     }
+    captures_settling_.store(captures_settling, std::memory_order_relaxed);
     // Queues the replays `stage` still lacks, on the cards it may be placed on.
     // `forecast` (an Ahead ask of a stage whose producers still run): the inputs it is planned from, with
     // `phantoms` when any is a producer's planned output and no tensor (forecast_inputs).
@@ -1762,6 +1763,57 @@ void SchedulerDriver::plan_worker() {
             lock.lock();
             continue;
         }
+        if (task.probe) {
+            // A coverage probe (plan 2.4 C): the stage planned at sizes other jobs of its key have asked, while
+            // its job runs. Only for a job still live, on a card still answering, with no training segment
+            // capturing (a trace holds the driver for its operator plans, as a background replay does), and
+            // only if a job of those sizes would still be traced.
+            auto& card = Gpus::instance().lane(task.lane).card();
+            const auto op = task.stage->op_tag();
+            const auto owner = WorkQueue::instance().get_job_for_stage(task.stage->id());
+            const bool wanted = card.power_status() == Gpu::Power::Online && owner && !terminal_job(owner) &&
+                                !captures_settling_.load(std::memory_order_relaxed);
+            std::string outcome = "dropped";
+            bool refused = false;
+            if (wanted) {
+                const auto& probe = *task.probe;
+                const bool covered = std::ranges::none_of(probe.keys, [&](const std::string& key) {
+                    return plan::would_trace(key, probe.bindings).has_value();
+                });
+                if (covered) {
+                    outcome = "covered";
+                } else {
+                    const auto started = std::chrono::steady_clock::now();
+                    try {
+                        const PlanWorkerScope worker;
+                        (void)task.stage->resource_plans_for_inputs(card, task.inputs, &probe);
+                        outcome = "traced";
+                    } catch (const plan::PlanProbeRefused& why) {
+                        outcome = why.what();
+                        refused = true;
+                    } catch (const std::exception& error) {
+                        outcome = "failed";
+                        spdlog::warn("[plan-build] probe stage={} op={} cuda={} failed: {}", task.stage->id(), op,
+                                     card.cuda_index(), error.what());
+                    } catch (...) {
+                        outcome = "failed";
+                    }
+                    spdlog::debug("[plan-build] probe stage={} op={} cuda={} {} elapsed_ms={:.0f}", task.stage->id(),
+                                  op, card.cuda_index(), outcome,
+                                  std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - started).count());
+                }
+            }
+            plan::count_probe(op, outcome);
+            const auto probe_id = std::move(task.probe_id);
+            const auto stage_id = task.stage->id();
+            task = {};   // (the stage and its inputs let go outside the lock)
+            lock.lock();
+            probe_queued_.erase(probe_id);
+            // (a planner that cannot make a probe is asked for no more: the stage's queued ones end as dropped)
+            if (refused) probe_refused_.insert(stage_id);
+            continue;
+        }
         if (!task.detached.empty()) {
             // A composite's build (build_detached): its answers into the plan cache, its book kept for the
             // composites of its key, both read by the next placement pass. Only for members all still ready, on
@@ -1880,6 +1932,51 @@ void SchedulerDriver::plan_worker() {
             set_ahead_plan_replay(false);
             if (task_forecast) plan::count_ahead(op, forecast_outcome);
         }
+        // COVERAGE PROBES (plan 2.4 C). The build just made traced (a new key, a size no variant had
+        // verified): the other sizes this burrow's jobs ask of the same keys would be traced too, each on
+        // its own job's path. They are traced now instead, most asked first, at the lowest class, while this
+        // job runs: each an ordinary plan build of this stage at those sizes (Stage::probe_support).
+        std::vector<PlanTask> probes;
+        if (wanted && failure.empty() && !task_ahead && !task_forecast &&
+            task.stage->probe_support() == Stage::ProbeSupport::Supported) {
+            plan::PlanProbe target;
+            std::string family, key_op;
+            bool traced = false, one_kind = true;
+            std::vector<std::vector<std::int64_t>> built;   // (the sizes this build asked itself)
+            if (const auto book = task.stage->plan_book(cuda)) {
+                for (const auto& [memo_key, answer] : book->answers) {
+                    if (answer.probe_key.empty()) continue;
+                    if (target.keys.empty()) {
+                        target.symbols = answer.symbols;
+                        family = answer.family;
+                        key_op = answer.op;
+                    } else if (answer.symbols != target.symbols || answer.family != family || answer.op != key_op) {
+                        one_kind = false;   // (keys of several ops or symbol lists: no one probe asks them all)
+                        break;
+                    }
+                    if (std::ranges::find(target.keys, answer.probe_key) == target.keys.end())
+                        target.keys.push_back(answer.probe_key);
+                    built.push_back(answer.bindings);
+                    traced = traced || answer.traced;
+                }
+            }
+            if (one_kind && traced && !target.keys.empty()) {
+                for (auto& sizes : plan::binding_history(family, key_op, target.symbols)) {
+                    if (std::ranges::find(built, sizes) != built.end()) continue;
+                    const bool uncovered = std::ranges::any_of(target.keys, [&](const std::string& key) {
+                        return plan::would_trace(key, sizes).has_value();
+                    });
+                    if (!uncovered) continue;
+                    auto probe = std::make_shared<plan::PlanProbe>(target);
+                    probe->bindings = std::move(sizes);
+                    PlanTask probing{task.stage, task.lane, task.inputs, PlanTaskClass::Probe};
+                    probing.probe_id = target.keys.front() + ";" + std::to_string(cuda);
+                    for (const auto size : probe->bindings) probing.probe_id += "," + std::to_string(size);
+                    probing.probe = std::move(probe);
+                    probes.push_back(std::move(probing));
+                }
+            }
+        }
         const auto elapsed = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count();
         if (elapsed > 250.0 || !failure.empty())
@@ -1899,7 +1996,28 @@ void SchedulerDriver::plan_worker() {
         }
         task = {};   // the stage and its inputs are let go outside the lock
         bool wake_tick = false;
+        std::vector<PlanTask> unqueued;   // (probes not queued: let go outside the lock)
+        std::size_t probes_queued = 0;
         lock.lock();
+        if (!probes.empty()) {
+            const bool allowed = !plan_stop_ && !probe_refused_.count(id);
+            for (auto& probing : probes) {
+                if (allowed && probe_queued_.insert(probing.probe_id).second) {
+                    probing.id = ++plan_task_serial_;
+                    plan_queue(PlanTaskClass::Probe).push_back(std::move(probing));
+                    ++probes_queued;
+                } else {
+                    unqueued.push_back(std::move(probing));
+                }
+            }
+            // (a stage whose job has ended has no probes to refuse any more)
+            if (probe_refused_.size() > 256)
+                std::erase_if(probe_refused_, [](const StageId& refused) {
+                    const auto owner = WorkQueue::instance().get_job_for_stage(refused);
+                    return !owner || terminal_job(owner);
+                });
+            if (probes_queued) plan_cv_.notify_one();
+        }
         const auto found = plan_builds_.find(id);
         const auto mine = found == plan_builds_.end() ? decltype(found->second.task_of.end()){}
                                                       : found->second.task_of.find(cuda);
@@ -1954,6 +2072,12 @@ void SchedulerDriver::plan_worker() {
                 wake_tick = true;
                 plan_done_cv_.notify_all();
             }
+        }
+        if (!unqueued.empty() || probes_queued) {
+            lock.unlock();
+            unqueued.clear();
+            for (std::size_t probe = 0; probe < probes_queued; ++probe) plan::count_probe(op, "queued");
+            lock.lock();
         }
         if (wake_tick || check_stage) {
             lock.unlock();

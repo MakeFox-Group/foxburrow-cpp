@@ -440,7 +440,7 @@ Work is engine-first within a tier so one build and one test round cover as much
   discard; (5) the P3 reading window restarted on the fixed build, since this discard voids the current one.
 - 2.3 Plans with retained components, transfers or prepared models kept on disk (C.17).
 - 2.4 Cold plan cost: alternatives verified in parallel, the next stage planned ahead (C.14).
-  - **2.4 IN PROGRESS 12-18 (DESIGN 2.4 below; nothing built yet).** WRITTEN, steps 1 to 4:
+  - **2.4 DONE 12-18 20:02 (DESIGN 2.4 below; built, tested, audited: the last entries of this item).** WRITTEN, steps 1 to 4:
     - step 1 (55d582cf): `plan::plan_each`, `PlanTaskGroup`, `install_plan_fanout`; the asker's thread
       context carried to a pool thread, every `thread_local` of the engine classified in the comment above
       `PlanThreadContext` (plan_cache.cpp); `DeferredPlanChecks` locked; a pool thread's book and structure
@@ -764,8 +764,26 @@ Work is engine-first within a tier so one build and one test round cover as much
       the probing job's own shape names (old entries with steps move nothing). Also: a not-prepared
       ahead build that took over 250 ms was logged "failed" (`h3_audio_decode`, 331 ms): logged as
       "ahead of its preparation".
-    - OWED: the sixth build (compiling) and its one targeted test (`round43_anima.ini`: Anima probes
-      across sizes and step counts, none failed), audit 7 (running).
+    - AUDIT 7 (Sonnet, bc8e89e4, ba17e8b1 and the commit after): nothing critical or high. FIXED
+      (97314714): MOSS's prepared schedule is the job's steps too, with no check (a probe of another
+      step count would have planned a sigma schedule of the probe's steps around the job's forwards):
+      MOSS's shape is its canvas alone, as Anima's; SDXL keeps steps (its schedule is parsed from the
+      request). A shaped probe's own sizes are compared per key. The failed flight's erase cannot
+      leave the promise unset.
+    - SIXTH BUILD (97314714, glucose restarted 20:00), tests 20:00 to 20:02 beside prod:
+      `round43_anima.ini` (5 Anima and 3 MOSS jobs across sizes and step counts) 8 of 8,
+      `round43_fanout.ini` 7 of 7. No `[error]`, no plan warning, no failed probe, no failed ahead
+      build, 0 discards, settle 201 / 0 / 0 / 0, 0 forecast misses. Probes: `anima_dit_sample` 34
+      traced (40 dropped, the job ended first), `anima_vae_decode` 13, `moss_dit_sample` 23,
+      `moss_init_latent` 40, `moss_text_encode` 40, `moss_vae_decode` 2, `sdxl_denoise_base` 5;
+      `anima_text_encode` 9 `bindings_differ` (its plan does not follow the canvas: refused before
+      any trace, the stage dropped at three).
+    - **2.4 DONE 12-18 20:02** (2.4-a, 2.4-b, 2.4-c, T1 to T8, step 9, audits 1 to 7 fixed in full).
+      Glucose runs it; the fleet has it at the owner's rollout. Limits stated above and kept: a stage
+      whose plan reads weights its own storage preparation loads is not planned ahead
+      (`not_prepared`); jobs with a source picture and the video families are not probed; MOSS and
+      Anima are probed across canvases, not step counts; replay modules of Anima, MOSS and the LTX
+      VAE are per candidate.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

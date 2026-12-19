@@ -2627,8 +2627,10 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     // fits most of the time and gives the untiled result; tiles are the fallback.
     const auto candidates = only ? std::vector<TileCandidate>{*only} : plan_candidates(op, card, request, width, height);
 
-    // Weights are the same for every tile candidate: measured once on Meta, constant work of the key's layouts
-    // (never the stage's trace or pool: paused, as every family's loads are).
+    // Weights are the same for every tile candidate: measured once a call on Meta, constant work of the key's
+    // layouts (never the stage's trace or pool: paused, as every family's loads are). A plan request traces
+    // one candidate a call (`only`), so a cold stage measures them once per candidate, at once on the plan
+    // workers (plan item 2.4-c: one measurement shared by a build's requests).
     std::size_t text_resident = 0, text_upload = 0;
     std::size_t dit_resident = 0, dit_upload = 0, dit_blocks = 0, dit_block_upload = 0;
     std::size_t vae_resident = 0, vae_upload = 0;

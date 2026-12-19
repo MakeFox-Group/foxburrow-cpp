@@ -499,8 +499,42 @@ Work is engine-first within a tier so one build and one test round cover as much
       stage becomes ready is dropped, so placement never waits for a build that only warms;
       (d) `PlanAheadScope` covers forecast builds only: a training segment's replay ahead uses real
       inputs and is left as it was.
-    - OWED: step 8 (probes), step 9's measurement, the audits of steps 1 to 4 and 5 to 7 (both running),
-      one build, T1 to T8.
+    - AUDIT 1 (Sonnet, steps 1 to 4, 12-18): 2 HIGH, 5 MEDIUM, 5 LOW, 3 NIT. FIXED, all but F10 and F12:
+      F1 `plan_candidates` declared before `ComponentPlanRequest` (compile error); F2 the worker asked its
+      class after `--plan_idle_`, one stricter than the wait's predicate, so a worker ended with its
+      Background or Ahead task queued and the tick started another, each pass; F3 a deterministic training
+      job's encode stage reaches `plan_each` under `train::DeterministicScope`, now carried (my list said
+      training never reaches it: wrong, corrected); F4 with flights shared across cards, two waiters each
+      added the same variant object; F5 a warm `plan_each` queued Fanout entries and woke workers and the
+      tick for memo hits: every request remembered is now answered in turn (`remembered`), and a finished
+      group's entries are dropped (`PlanFanout::retire`); F6 a queued Ahead replay of a stage that became
+      ready is promoted to Placement; F7 the SDXL domination test prepared every attention geometry on
+      every call, the scheduler's too: the verdict is remembered per request identity, and a dominated
+      tiled request is not asked again; F8 a group task never throws; F9 the fan-out comparison traces as
+      the pool's trace was made (template or exact); F11 the fan-out is removed by its owner only; nits.
+      F12 (a pool thread's device claim can fail while a device is being abandoned where the asker's nested
+      one would not): no change, the build fails either way and is asked again.
+    - OPEN 2.4-c (audit 1 F10): a build's candidate requests each repeat the constant work of their key
+      (MOSS and Anima measure their weights, LTX and the upscaler build their shape module, once per
+      candidate): at once, so no slower in wall time, but N times the CPU on a cold stage. The SDXL VAE
+      shares one module (`SharedShape`), proven read-only on Meta; the others need the same proof first
+      (the upscaler's `channels_last` path, MOSS's and Anima's Meta pipelines), then one measurement
+      shared by the build's requests. T1's comparison under `plan_trace_dir` is the check.
+    - step 8 PARTLY WRITTEN (8a): the binding history `plan_bindings.tsv` (counted on plan workers' builds
+      only: placement's reads of the same request are not jobs), `plan::would_trace` (a variant's guards
+      and R3 with no operator prepared: `PlanVariant::evaluate(..., coverage_only)`), `PlanProbe` /
+      `PlanProbeScope` with the guards in `plan_stage` (key_differs, inputs_follow_symbols,
+      bindings_differ, exact_tier), probe targets in a build's book (`PlanBook::Answer::probe_key`), GET
+      /plan `probes`. NOT as designed: a probe carries EVERY key its stage's build asked (the SDXL
+      denoise asks two, one per attention tiling): a request of any other key refuses the probe.
+      FOUND: the designed explicit-params refactor of the MOSS / Anima / Z-Image / H3 / LTX sampling
+      planners cannot make their probes run: each reads its latent input at sizes that are symbols, so
+      guard 2 refuses them (`inputs_follow_symbols`) whatever the entry point. OPEN 2.4-b: such a probe
+      needs inputs of the probed size: the producer's own template evaluated at the probe's sizes
+      (`PlannedOutput`), as a phantom. Until then B covers those stages (their producers' run is their
+      window) and probes cover the SDXL base pass, which has no input and no producer to wait for.
+    - OWED: step 8b (the stage's probe entry, the scheduler's Probe tasks), step 9's measurement, the audit
+      of steps 5 to 7 (running), an audit of step 8 and of audit 1's fixes, one build, T1 to T8.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

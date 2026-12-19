@@ -2006,8 +2006,30 @@ Each is answered with a recommendation where there is one; none holds any work t
 - 6.6 OPEN: `LtxPipeline::release_free_vram` empties the allocator's stock cache; whether it still costs
   anything is a measurement (the stock cache's size and refill around an LTX job in glucose's log), to be
   read with the next LTX run.
-- 6.1 OPEN: the bake's "already contains non-finite clean weights" warning (lora.cpp:1831) for tensors the
-  family never reads: needs the list of tensors each family reads; with 3.1's header classification.
+- 6.1 DESIGN 12-19 (IN PROGRESS). Reading (glucose log 12-19): the warning is CLIP-L's last layer and nothing else
+  (`encoder.layers.11.mlp.fc1/fc2.weight`, `encoder.layers.11.self_attn.k_proj.weight`; 1,850 / 1,849 / 1,526 lines
+  in the current log, every SDXL checkpoint). Many SDXL checkpoints carry inf/NaN there because SDXL never runs that
+  layer: it reads CLIP-L's penultimate hidden state (diffusers `StableDiffusionXLPipeline.encode_prompt`:
+  `prompt_embeds.hidden_states[-2]`; ComfyUI `SDXLClipL` `layer="hidden", layer_idx=-2`), and so does every caller
+  here (`encode_clip_l_chunk` and the trainer pass `return_layer = -2`; `train_state.cpp` already skips adapters
+  on that layer "it never runs"). Yet the engine reads it from disk, hashes it, keeps it in host RAM, bakes every
+  LoRA into it, uploads it to the card (about 14 MiB fp16 a CLIP-L copy) and warns about it.
+  The best version is not to silence the warning but to stop carrying what is never read:
+  1. `CLIPLEncoder` is CLIP-L as SDXL reads it: `kClipLLayersRead = 11` layers, its output the hidden state after
+     them, no `final_layer_norm`, no `return_layer` argument (the only value ever passed is -2). One helper,
+     `clip_l_reads(key)`, says whether a CLIP-L key (module form) is one it reads.
+  2. The SDXL checkpoint loader routes only the keys it reads into the CLIP-L bag (the rest counted and logged with
+     the skipped keys), so the payload, the host bag, the bake, the upload and the plan shapes all lose them at
+     once. The persisted CLIP-L payload digest (`.fpcache` extra) gets a new name (the bag's definition changed:
+     a digest of the 12-layer bag must never stand for the 11-layer one).
+  3. LoRA coverage (`lora.cpp`, the "matched no weight" warning): CLIP-L modules SDXL never reads are exempt by the
+     same helper (the text projection, which it already exempted, and the layers past the penultimate), so a LoRA
+     trained with them is not reported as partly unapplied.
+  4. The trainer's own skip of the last layer goes: every layer of the module is read.
+  5. `build_clip_l_from_safetensors` has no caller: removed.
+  The non-finite warning then names only tensors a picture reads, which is what it is for. Expected after the
+  rollout: SDXL text-stage plans are new shapes (one full trace each, no discard), CLIP-L copies 14 MiB smaller,
+  no `[bake] ... layers.11 ...` lines.
 - 6.3 WRITTEN 12-18 (engine bf5882f1, not built): the Z-Image / Flux2 hires size goes through
   `hires_ratio_size(…, 16)` (nearest 16, as Anima and MOSS; it was floor-16), held inside the 8192 edge.
 - `[training] pool_trace` / `pool_trace_mib` (the TEMPORARY 10-13 diagnostic) removed from glucose's INI 12-18.

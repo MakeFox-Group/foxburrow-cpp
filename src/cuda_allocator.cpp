@@ -624,7 +624,7 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
 c10::DataPtr FbCudaAllocator::allocate(size_t n) {
     TORCH_CHECK(fallback_ != nullptr, "fb: allocate() with no fallback allocator");
     // (a plan made ahead of its inputs takes no device memory: PlanAheadScope)
-    if (n > 0 && PlanAheadScope::active()) throw AheadAllocationRefused();
+    if (n > 0 && foxburrow::PlanAheadScope::active()) throw foxburrow::AheadAllocationRefused();
 
     if (g_mode == AllocatorMode::Own && n > 0) {
         const int dev = current_device();

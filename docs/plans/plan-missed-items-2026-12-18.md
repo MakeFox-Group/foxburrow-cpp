@@ -546,8 +546,16 @@ Work is engine-first within a tier so one build and one test round cover as much
       queued by the ordinary build that traced, one per uncovered tuple of the history, deduplicated
       (`probe_queued_`), run only while the job lives, its card answers, no training segment captures and
       a job of those sizes would still be traced; a refused probe stops its stage's (`probe_refused_`).
-    - OWED: step 9's measurement, the audits of steps 5 to 7 and of step 8 with audit 1's fixes (both
-      running), one build, T1 to T8.
+    - AUDIT 2 (Sonnet, steps 5 to 7, 12-18): 2 HIGH (both compile errors: the `ask` lambda's bare
+      `return;` beside `return queued_here;`; `PlanAheadScope` / `AheadAllocationRefused` unqualified
+      inside `namespace fb` in cuda_allocator.cpp), FIXED; 1 LOW (whether a build from phantoms leaves
+      anything a real build would not): no change, a forecast build writes only what an ordinary build of
+      the same input layouts writes (the memo, template and store are keyed by the layouts read), never
+      the stage's committed plan or `build.cards`; publish checks each forecast. The audit lost its
+      notes for the slot mappings, the store symmetry and the scheduler sequences at a compaction and
+      reports them only as "no defect recorded": T1, T4 and the store round trip are their check.
+    - OWED: step 9's measurement, the audit of step 8 with audit 1's fixes (running), one build, T1 to
+      T8.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

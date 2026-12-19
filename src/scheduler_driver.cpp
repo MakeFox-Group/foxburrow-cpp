@@ -1236,7 +1236,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         // once the stage is ready it is asked for like any other, with the
         // retries and the giving up that an ordinary replay has.
         if (const auto failed = ahead_failed.find(stage->id()); failed != ahead_failed.end()) {
-            if (ahead) return;
+            if (ahead) return queued_here;
             auto& asked_cards = plan_asked_[stage->id()];
             for (const int cuda : failed->second) {
                 asked_cards.erase(cuda);

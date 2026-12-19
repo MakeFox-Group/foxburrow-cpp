@@ -1941,7 +1941,9 @@ void SchedulerDriver::plan_worker() {
             task.stage->probe_support() == Stage::ProbeSupport::Supported) {
             plan::PlanProbe target;
             std::string family, key_op;
-            bool traced = false, one_kind = true;
+            // (this build traced: a book's answer says only whether the answer it was given was once a trace's)
+            const bool traced = !structure.empty();
+            bool one_kind = true;
             std::vector<std::vector<std::int64_t>> built;   // (the sizes this build asked itself)
             if (const auto book = task.stage->plan_book(cuda)) {
                 for (const auto& [memo_key, answer] : book->answers) {
@@ -1957,7 +1959,6 @@ void SchedulerDriver::plan_worker() {
                     if (std::ranges::find(target.keys, answer.probe_key) == target.keys.end())
                         target.keys.push_back(answer.probe_key);
                     built.push_back(answer.bindings);
-                    traced = traced || answer.traced;
                 }
             }
             if (one_kind && traced && !target.keys.empty()) {
@@ -1998,6 +1999,10 @@ void SchedulerDriver::plan_worker() {
         bool wake_tick = false;
         std::vector<PlanTask> unqueued;   // (probes not queued: let go outside the lock)
         std::size_t probes_queued = 0;
+        // (an ordinary build of a stage planned ahead from phantoms on this card: "hit" when it traced
+        // nothing, the forecast having planned the very sizes; "retraced" when it did)
+        const bool build_traced = !structure.empty();
+        std::string_view ahead_result;
         lock.lock();
         if (!probes.empty()) {
             const bool allowed = !plan_stop_ && !probe_refused_.count(id);
@@ -2028,6 +2033,11 @@ void SchedulerDriver::plan_worker() {
         } else {
             auto& build = found->second;
             build.task_of.erase(mine);
+            if (task_forecast) {
+                if (wanted && failure.empty()) build.forecast_built.insert(cuda);
+            } else if (!task_ahead && wanted && failure.empty() && build.forecast_built.erase(cuda)) {
+                ahead_result = build_traced ? "retraced" : "hit";
+            }
             // (a build from phantoms is never the stage's plan, whatever it ended with: the branch below,
             // where a replay made ahead is asked again, in the ordinary way, once the stage is ready)
             if (wanted && failure.empty() && !task_forecast) {
@@ -2073,10 +2083,11 @@ void SchedulerDriver::plan_worker() {
                 plan_done_cv_.notify_all();
             }
         }
-        if (!unqueued.empty() || probes_queued) {
+        if (!unqueued.empty() || probes_queued || !ahead_result.empty()) {
             lock.unlock();
             unqueued.clear();
             for (std::size_t probe = 0; probe < probes_queued; ++probe) plan::count_probe(op, "queued");
+            if (!ahead_result.empty()) plan::count_ahead(op, ahead_result);
             lock.lock();
         }
         if (wake_tick || check_stage) {

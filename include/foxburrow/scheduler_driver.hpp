@@ -245,6 +245,9 @@ private:
     // The tick only queues replays and reads their results.
     struct PlanBuild {
         std::unordered_map<int, bool> cards;   // cuda index -> its replay has finished
+        // cards whose build from phantoms ended with plans: the ordinary build that follows says whether the
+        // forecast planned the sizes the stage really got (GET /plan ahead: hit, retraced)
+        std::unordered_set<int> forecast_built;
         std::size_t outstanding = 0;           // replays queued or running
         bool wake_on_done = false;             // a tick passed over the stage: its last replay wakes the next
         // Cards whose replay threw (or was skipped): asked again by the next

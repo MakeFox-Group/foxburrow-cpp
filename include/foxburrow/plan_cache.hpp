@@ -352,7 +352,9 @@ struct PlanCacheStats {
     std::vector<PlanAheadStats> probes;          // (per stage op: its coverage probes' fates, count_probe)
 };
 // One stage considered for planning ahead of its inputs (SchedulerDriver), counted per stage op: `what` is
-// "asked" (queued), "built" (its build ended with plans), or why not: "producer_not_placed",
+// "asked" (queued), "built" (its build ended with plans), then of the ordinary build that follows it when the
+// stage is ready "hit" (it traced nothing: the forecast planned the sizes the stage got) or "retraced"; or why
+// it was not planned ahead: "producer_not_placed",
 // "producer_outputs_undeclared", "no_plan" (the planner returned none: it reads a product that is not on the
 // bus), "allocation_refused" (the planner read a phantom's data: PlanAheadScope), "failed" (it threw).
 void count_ahead(const std::string& stage_op, std::string_view what);

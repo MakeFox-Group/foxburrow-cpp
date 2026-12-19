@@ -378,6 +378,8 @@ bool device_failure(ErrorReason reason) noexcept {
         case ErrorReason::ModelUnknown:
         case ErrorReason::ModelFileUnreadable:
         case ErrorReason::ModelUnusable:
+        case ErrorReason::ModelFileChanged:
+        case ErrorReason::OwnFileUnreadable:
         case ErrorReason::LoraFamilyMismatch:
         case ErrorReason::BakeNonFinite:
         case ErrorReason::ConditioningNonFinite:

@@ -232,11 +232,12 @@ std::shared_ptr<const Weights> WeightDiskCache::load(const Id& id, const std::st
         // is a miss, and the file is removed: left in place it would be a miss on
         // every load and block its own rewrite (save() does not write over an
         // entry that is there). Anything else is not the file's and goes on as
-        // it was thrown: the host's room (HostFull, TooLargeHere), the caller's
-        // accounting (an Invariant), a cancel, a displaced load.
+        // it was thrown: the host's room (HostFull, TooLargeHere: descriptors or
+        // memory run out), the caller's accounting (an Invariant), a cancel, a
+        // displaced load, a failure no throw site has given a reason yet.
         const auto reason = failure_of(e).reason;
         if (reason != ErrorReason::ModelUnusable && reason != ErrorReason::ModelFileUnreadable
-            && reason != ErrorReason::Unclassified)
+            && reason != ErrorReason::ModelFileChanged)
             throw;
         discard(id, std::string("unusable (") + e.what() + ")");
         return nullptr;

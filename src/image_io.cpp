@@ -6,6 +6,7 @@
 #include <limits>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace {
 struct CodecAllocationScope {
@@ -15,8 +16,16 @@ struct CodecAllocationScope {
     std::size_t bytes = 0, limit = 0;
 };
 thread_local CodecAllocationScope* codec_allocations = nullptr;
+// Set when an unfunded decode's own allocation (the plain heap) came back empty: the host's failure, read by
+// throw_decode_failure. (stb's "out of memory" words cannot say it: stb uses them for a picture's own overflow
+// too, and keeps them in a global shared by every thread.)
+thread_local bool unfunded_allocation_failed = false;
 void* codec_malloc(std::size_t bytes) noexcept {
-    if (!codec_allocations) return std::malloc(bytes);
+    if (!codec_allocations) {
+        void* pointer = std::malloc(bytes);
+        if (pointer == nullptr && bytes != 0) unfunded_allocation_failed = true;
+        return pointer;
+    }
     auto& scope = *codec_allocations;
     try {
         const auto aligned = foxburrow::HostWeightSlab::aligned_bytes(bytes);
@@ -42,7 +51,11 @@ void codec_free(void* pointer) noexcept {
     scope.live.erase(found);
 }
 void* codec_realloc(void* pointer, std::size_t old_bytes, std::size_t bytes) noexcept {
-    if (!codec_allocations) return std::realloc(pointer, bytes);
+    if (!codec_allocations) {
+        void* result = std::realloc(pointer, bytes);
+        if (result == nullptr && bytes != 0) unfunded_allocation_failed = true;
+        return result;
+    }
     void* result = codec_malloc(bytes);
     if (result) { if (pointer) std::memcpy(result, pointer, std::min(old_bytes, bytes)); codec_free(pointer); }
     return result;
@@ -58,13 +71,14 @@ void* codec_realloc(void* pointer, std::size_t old_bytes, std::size_t bytes) noe
 #include "stb_image.h"
 
 namespace {
-// A decode stb could not finish: the picture's own fault, unless stb's own allocation failed ("outofmem"), which
-// is the host's.
+// A decode stb could not finish: the picture's own fault, unless the heap refused an unfunded decode's
+// allocation (unfunded_allocation_failed), which is the host's. (A funded decode's allocator failure is rethrown
+// from its scope before this is reached.)
 [[noreturn]] void throw_decode_failure(const char* what) {
     const char* reason = stbi_failure_reason();
     const std::string text = std::string(what) + (reason != nullptr ? reason : "unknown");
-    if (reason != nullptr && std::strcmp(reason, "outofmem") == 0)
-        throw foxburrow::JobFailure(foxburrow::ErrorReason::HostFull, text);
+    const bool host = std::exchange(unfunded_allocation_failed, false);
+    if (host) throw foxburrow::JobFailure(foxburrow::ErrorReason::HostFull, text);
     throw foxburrow::RequestInvalid(text);
 }
 thread_local std::size_t* resize_allocation_query = nullptr;
@@ -130,6 +144,7 @@ torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
         }
     }
 
+    unfunded_allocation_failed = false;
     unsigned char* raw = stbi_load_from_memory(
         data, static_cast<int>(len), &W, &H, &C_in, desired);
     if (!raw) {

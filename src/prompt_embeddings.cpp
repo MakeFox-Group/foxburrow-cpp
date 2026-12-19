@@ -33,7 +33,7 @@ std::vector<char> read_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) throw_model_file_error(errno ? errno : EIO, path, "open");
     if (!in.read(bytes.data(), static_cast<std::streamsize>(size)) || in.peek() != std::char_traits<char>::eof())
-        throw JobFailure(ErrorReason::ModelFileUnreadable, "read failed (or the file changed while it was read)");
+        throw_model_file_changed(path, "read failed (or the file changed while it was read): " + path.string());
     return bytes;
 }
 

@@ -32,6 +32,10 @@ enum class ErrorReason : std::uint8_t {
     ModelUnknown,            // a name this burrow has never seen
     ModelFileUnreadable,     // a ready model file the run could not open or read (model_file_unreadable.hpp)
     ModelUnusable,           // the file's content cannot be used (missing tensor, wrong layout)
+    ModelFileChanged,        // a model file was replaced or cut short while it was read: retried (its path is
+                             // put on the unreadable list, so the registry looks at its version again)
+    OwnFileUnreadable,       // one of the burrow's own files (a training's state, its export) could not be read:
+                             // that work's fault, retried, never "a model this burrow lacks" (read_own_file)
     LoraFamilyMismatch,      // a ready LoRA of another family
     BakeNonFinite,           // a LoRA bake overflowed the model dtype
     ConditioningNonFinite,   // NonFiniteConditioning
@@ -112,6 +116,8 @@ inline constexpr std::array<ErrorReasonRow, kErrorReasonCount> kErrorReasons = [
         {R::ModelUnknown,            "model_unknown",               C::ModelNotFound, E::None, A::FailNow},
         {R::ModelFileUnreadable,     "model_file_unreadable",       C::ModelNotFound, E::None, A::FailNow},
         {R::ModelUnusable,           "model_unusable",              C::ModelNotFound, E::None, A::FailNow},
+        {R::ModelFileChanged,        "model_file_changed",          C::Retryable, E::None, A::FailNow},
+        {R::OwnFileUnreadable,       "own_file_unreadable",         C::Retryable, E::None, A::FailNow},
         {R::LoraFamilyMismatch,      "lora_family_mismatch",        C::ParamInvalid, E::None, A::FailNow},
         {R::BakeNonFinite,           "bake_non_finite",             C::ParamInvalid, E::None, A::FailNow},
         {R::ConditioningNonFinite,   "conditioning_non_finite",     C::Retryable, E::None, A::FailNow},
@@ -120,7 +126,7 @@ inline constexpr std::array<ErrorReasonRow, kErrorReasonCount> kErrorReasons = [
         {R::AcceptRefused,           "accept_refused",              C::Capacity, E::None, A::Bounce},
         {R::CardFull,                "card_full",                   C::Capacity, E::None, A::Bounce},
         {R::HostFull,                "host_full",                   C::Capacity, E::None, A::Bounce},
-        {R::DiskWriteFailed,         "disk_write_failed",           C::Retryable, E::None, A::FailNow},
+        {R::DiskWriteFailed,         "disk_write_failed",           C::Capacity, E::None, A::Bounce},
         {R::PlanOverdraft,           "plan_overdraft",              C::Capacity, E::None, A::Bounce},
         {R::StreamRingUnfunded,      "stream_ring_unfunded",        C::Capacity, E::None, A::Bounce},
         {R::CardContextDead,         "card_context_dead",           C::Capacity, E::None, A::Bounce},

@@ -1,5 +1,7 @@
 #include "foxburrow/dtype.hpp"
 
+#include "foxburrow/failure.hpp"
+
 #include <stdexcept>
 #include <string>
 
@@ -18,7 +20,7 @@ c10::ScalarType safetensors_dtype_to_torch(std::string_view dtype) {
     if (dtype == "I8")     return c10::kChar;
     if (dtype == "U8")     return c10::kByte;
     if (dtype == "BOOL")   return c10::kBool;
-    throw std::invalid_argument("Unknown safetensors dtype: " + std::string(dtype));
+    throw JobFailure(ErrorReason::ModelUnusable, "Unknown safetensors dtype: " + std::string(dtype));   // (the file's)
 }
 
 std::size_t safetensors_dtype_size(std::string_view dtype) {
@@ -27,7 +29,7 @@ std::size_t safetensors_dtype_size(std::string_view dtype) {
     if (dtype == "F16" || dtype == "BF16" || dtype == "I16") return 2;
     if (dtype == "F8_E4M3" || dtype == "F8_E5M2" ||
         dtype == "I8" || dtype == "U8" || dtype == "BOOL") return 1;
-    throw std::invalid_argument("Unknown safetensors dtype: " + std::string(dtype));
+    throw JobFailure(ErrorReason::ModelUnusable, "Unknown safetensors dtype: " + std::string(dtype));   // (the file's)
 }
 
 c10::ScalarType compute_dtype_from_string(std::string_view s,

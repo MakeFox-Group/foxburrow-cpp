@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/failure.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <array>
@@ -35,7 +37,7 @@ struct SafetensorsMetadata {
 // handed over without its file (the classify call) both go through it.
 inline nlohmann::json parse_safetensors_metadata(std::string_view text) {
     if (text.size() > SafetensorsMetadataLimits::header_bytes)
-        throw std::runtime_error("safetensors header exceeds the 100 MB metadata limit");
+        throw JobFailure(ErrorReason::ModelUnusable, "safetensors header exceeds the 100 MB metadata limit");
     // SAX preflight bounds structure without constructing a DOM. A DOM parse
     // callback is deliberately avoided: its object-end cleanup can rescan the
     // parent map for every child, making wide tensor indexes quadratic.
@@ -55,22 +57,23 @@ inline nlohmann::json parse_safetensors_metadata(std::string_view text) {
         bool key(string_t& key) override {
             if (depth_ == 1 && key != "__metadata__" &&
                 ++tensors_ > SafetensorsMetadataLimits::tensors)
-                throw std::runtime_error("safetensors tensor count limit exceeded");
+                throw JobFailure(ErrorReason::ModelUnusable, "safetensors tensor count limit exceeded");
             return event();
         }
         bool parse_error(std::size_t, const std::string&,
                          const nlohmann::detail::exception& e) override {
-            throw std::runtime_error(std::string("safetensors header JSON parse error: ") + e.what());
+            throw JobFailure(ErrorReason::ModelUnusable,
+                             std::string("safetensors header JSON parse error: ") + e.what());
         }
     private:
         bool start() {
             if (++depth_ > SafetensorsMetadataLimits::nesting)
-                throw std::runtime_error("safetensors metadata nesting limit exceeded");
+                throw JobFailure(ErrorReason::ModelUnusable, "safetensors metadata nesting limit exceeded");
             return event();
         }
         bool event() {
             if (++events_ > SafetensorsMetadataLimits::json_events)
-                throw std::runtime_error("safetensors metadata structure limit exceeded");
+                throw JobFailure(ErrorReason::ModelUnusable, "safetensors metadata structure limit exceeded");
             return true;
         }
         int depth_ = 0;
@@ -78,23 +81,24 @@ inline nlohmann::json parse_safetensors_metadata(std::string_view text) {
         std::size_t events_ = 0;
     } envelope;
     if (!nlohmann::json::sax_parse(text.begin(), text.end(), &envelope))
-        throw std::runtime_error("safetensors header JSON parse failed");
+        throw JobFailure(ErrorReason::ModelUnusable, "safetensors header JSON parse failed");
     auto header = nlohmann::json::parse(text.begin(), text.end());
     if (!header.is_object())
-        throw std::runtime_error("safetensors header must be an object");
+        throw JobFailure(ErrorReason::ModelUnusable, "safetensors header must be an object");
     for (auto it = header.begin(); it != header.end(); ++it) {
         if (it.key() == "__metadata__") continue;
         const auto& entry = it.value();
         if (!entry.is_object() || !entry.contains("shape") ||
             !entry["shape"].is_array())
-            throw std::runtime_error("safetensors entry has no shape array: " + it.key());
+            throw JobFailure(ErrorReason::ModelUnusable, "safetensors entry has no shape array: " + it.key());
         if (entry["shape"].size() > SafetensorsMetadataLimits::rank)
-            throw std::runtime_error("safetensors tensor rank limit exceeded: " + it.key());
+            throw JobFailure(ErrorReason::ModelUnusable, "safetensors tensor rank limit exceeded: " + it.key());
         for (const auto& d : entry["shape"])
             if (!d.is_number_integer() ||
                 (d.is_number_unsigned() ? d.get<std::uint64_t>() > static_cast<std::uint64_t>(INT64_MAX)
                                         : d.get<std::int64_t>() < 0))
-                throw std::runtime_error("safetensors shape element is not a dimension: " + it.key());
+                throw JobFailure(ErrorReason::ModelUnusable,
+                                 "safetensors shape element is not a dimension: " + it.key());
     }
     return header;
 }
@@ -106,16 +110,16 @@ template <typename ReadExact>
 SafetensorsMetadata read_safetensors_metadata(std::uint64_t file_bytes,
                                               ReadExact&& read_exact) {
     if (file_bytes < 8)
-        throw std::runtime_error("safetensors file is smaller than its length prefix");
+        throw JobFailure(ErrorReason::ModelUnusable, "safetensors file is smaller than its length prefix");
     std::array<unsigned char, 8> prefix{};
     read_exact(prefix.data(), prefix.size(), 0);
     std::uint64_t length = 0;
     for (std::size_t i = 0; i < prefix.size(); ++i)
         length |= static_cast<std::uint64_t>(prefix[i]) << (8 * i);
     if (length > file_bytes - 8)
-        throw std::runtime_error("safetensors header length exceeds file size");
+        throw JobFailure(ErrorReason::ModelUnusable, "safetensors header length exceeds file size");
     if (length > SafetensorsMetadataLimits::header_bytes)
-        throw std::runtime_error("safetensors header exceeds the 100 MB metadata limit");
+        throw JobFailure(ErrorReason::ModelUnusable, "safetensors header exceeds the 100 MB metadata limit");
 
     std::string buffer(static_cast<std::size_t>(length), '\0');
     read_exact(buffer.data(), buffer.size(), 8);

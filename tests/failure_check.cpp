@@ -84,6 +84,8 @@ int main() {
         {ErrorReason::ModelUnknown, ErrorClass::ModelNotFound},
         {ErrorReason::ModelFileUnreadable, ErrorClass::ModelNotFound},
         {ErrorReason::ModelUnusable, ErrorClass::ModelNotFound},   // (changed: was by text)
+        {ErrorReason::ModelFileChanged, ErrorClass::Retryable},   // (new: was an unclassified retry)
+        {ErrorReason::OwnFileUnreadable, ErrorClass::Retryable},   // (new: was an unclassified retry)
         {ErrorReason::LoraFamilyMismatch, ErrorClass::ParamInvalid},
         {ErrorReason::BakeNonFinite, ErrorClass::ParamInvalid},
         {ErrorReason::ConditioningNonFinite, ErrorClass::Retryable},
@@ -92,7 +94,7 @@ int main() {
         {ErrorReason::AcceptRefused, ErrorClass::Capacity},
         {ErrorReason::CardFull, ErrorClass::Capacity},
         {ErrorReason::HostFull, ErrorClass::Capacity},   // (changed: bad_alloc was retryable)
-        {ErrorReason::DiskWriteFailed, ErrorClass::Retryable},   // (new: a disk's refusal was unclassified)
+        {ErrorReason::DiskWriteFailed, ErrorClass::Capacity},   // (new: a disk's refusal was unclassified)
         {ErrorReason::PlanOverdraft, ErrorClass::Capacity},
         {ErrorReason::StreamRingUnfunded, ErrorClass::Capacity},
         {ErrorReason::CardContextDead, ErrorClass::Capacity},

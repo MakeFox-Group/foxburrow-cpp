@@ -122,12 +122,21 @@ std::map<std::filesystem::path, bool> unreadable_paths;   // (path -> a read of 
 
 void throw_model_file_error(int err, const std::filesystem::path& path, std::string_view op) {
     std::string operation = std::string(op) + "(" + path.string() + ")";
-    if (machine_errno(err)) throw std::system_error(err, std::generic_category(), operation);
+    if (machine_errno(err))
+        throw JobFailure(ErrorReason::HostFull, std::system_error(err, std::generic_category(), operation).what());
     try {
         std::lock_guard lock(unreadable_mu);
         unreadable_paths[path] |= op == "pread";
     } catch (...) {}   // (out of memory noting it: the failure itself is still said)
     throw ModelFileUnreadable(err, path, std::move(operation));
+}
+
+void throw_model_file_changed(const std::filesystem::path& path, const std::string& message) {
+    try {
+        std::lock_guard lock(unreadable_mu);
+        unreadable_paths[path] = true;   // (a read: the watcher judges it by its version)
+    } catch (...) {}   // (out of memory noting it: the failure itself is still said)
+    throw JobFailure(ErrorReason::ModelFileChanged, message);
 }
 
 std::vector<UnreadableFile> take_model_files_unreadable() {
@@ -171,8 +180,7 @@ std::shared_ptr<SafetensorsFile> ModelSource::read() const {
 std::shared_ptr<ModelBase> ModelSource::prepare(const ModelRef& role,
     const SafetensorsFile::TensorPreparations& tensors) const {
     if (!captured_version_)
-        throw JobFailure(ErrorReason::ModelFileUnreadable,
-                         "model source unavailable at preparation: " + path_.string());
+        throw std::logic_error("model source unavailable at preparation: " + path_.string());
     (void)header(); // freeze retained metadata on the CPU preparation stage
     const std::string content = content_tag();
     const std::string storage_key = content + ":" + selection_tag_;
@@ -203,7 +211,7 @@ std::shared_ptr<ModelBase> ModelSource::prepare(const ModelRef& role,
                 [&](const SafetensorsFile& header, std::size_t bytes) {
                     const auto converted = header.planned_conversion_bytes(tensors);
                     if (bytes > SIZE_MAX - converted)
-                        throw std::overflow_error("prepared source layout overflow");
+                        throw JobFailure(ErrorReason::ModelUnusable, "prepared source layout overflow");
                     preparation.reserve(bytes + converted);
                     auto storage = preparation.storage(bytes);
                     disk.emplace(model_loader_gate().acquire());
@@ -314,7 +322,8 @@ std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
     const auto snapshot = [planned, outputs, pool_ptr = &pool] {
         Snapshot result;
         const auto add = [&](std::size_t bytes) {
-            if (bytes > SIZE_MAX - result.bytes) throw std::overflow_error("host source transaction peak overflow");
+            if (bytes > SIZE_MAX - result.bytes)
+                throw JobFailure(ErrorReason::ModelUnusable, "host source transaction peak overflow");
             result.bytes += bytes;
         };
         for (const auto& output : outputs) {
@@ -372,7 +381,7 @@ std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
             if (result.derived[i]) continue;
             const auto& quote = result.output_quotes[i];
             if (quote.peak_bytes > SIZE_MAX - result.final_bytes)
-                throw std::overflow_error("host derived recipe peak overflow");
+                throw JobFailure(ErrorReason::ModelUnusable, "host derived recipe peak overflow");
             result.bytes = std::max(result.bytes, result.final_bytes + quote.peak_bytes);
             result.final_bytes += quote.destination_bytes;
         }
@@ -381,7 +390,8 @@ std::vector<std::shared_ptr<ModelBase>> ModelSource::prepare_batch(
     const AdmissionCheck feasible = [snapshot, pool_ptr = &pool](std::size_t additional,
         const std::shared_ptr<HostAdmissionTicket>& ticket) {
         const auto retained = snapshot();
-        if (additional > SIZE_MAX - retained.final_bytes) throw std::overflow_error("compound host peak overflow");
+        if (additional > SIZE_MAX - retained.final_bytes)
+            throw JobFailure(ErrorReason::ModelUnusable, "compound host peak overflow");
         return pool_ptr->can_admit(std::max(retained.bytes, retained.final_bytes + additional), {}, ticket, retained.allocations);
     };
     if (admission) *admission = feasible;
@@ -424,15 +434,17 @@ std::size_t SafetensorsFile::selected_storage_bytes(const std::vector<std::strin
     // the funded layout and the read layout must be one computation.
     for (const auto* entry : entries) {
         if (first || entry->data_offset > end + kSelectedBridgeGap) {
-            if (bytes > SIZE_MAX - 63) throw std::overflow_error("selected tensor alignment overflow");
+            if (bytes > SIZE_MAX - 63)
+                throw JobFailure(ErrorReason::ModelUnusable, "selected tensor alignment overflow");
             bytes = (bytes + 63) & ~std::size_t(63);
             end = entry->data_offset;
             first = false;
         }
         if (entry->bytes > SIZE_MAX - entry->data_offset)
-            throw std::overflow_error("selected tensor extent overflow");
+            throw JobFailure(ErrorReason::ModelUnusable, "selected tensor extent overflow");
         const auto next = std::max(end, entry->data_offset + entry->bytes);
-        if (next - end > SIZE_MAX - bytes) throw std::overflow_error("selected tensor storage overflow");
+        if (next - end > SIZE_MAX - bytes)
+            throw JobFailure(ErrorReason::ModelUnusable, "selected tensor storage overflow");
         bytes += next - end;
         end = next;
     }
@@ -478,13 +490,14 @@ std::vector<SafetensorsFile::PendingConversion> SafetensorsFile::conversion_plan
         std::size_t elements = 1;
         for (const auto dimension : entry->second.shape) {
             if (dimension < 0 || (dimension != 0 && elements > SIZE_MAX / static_cast<std::size_t>(dimension)))
-                throw std::overflow_error("prepared host tensor dimensions overflow");
+                throw JobFailure(ErrorReason::ModelUnusable, "prepared host tensor dimensions overflow");
             elements *= static_cast<std::size_t>(dimension);
         }
         const auto element_bytes = static_cast<std::size_t>(c10::elementSize(dtype));
-        if (elements > SIZE_MAX / element_bytes) throw std::overflow_error("prepared host tensor size overflow");
+        if (elements > SIZE_MAX / element_bytes)
+            throw JobFailure(ErrorReason::ModelUnusable, "prepared host tensor size overflow");
         const auto bytes = HostWeightSlab::aligned_bytes(elements * element_bytes);
-        if (total > SIZE_MAX - bytes) throw std::overflow_error("prepared host layout overflow");
+        if (total > SIZE_MAX - bytes) throw JobFailure(ErrorReason::ModelUnusable, "prepared host layout overflow");
         total += bytes;
         pending.push_back({source, key, dtype, bytes});
     }
@@ -550,7 +563,7 @@ SafetensorsReadSession::SafetensorsReadSession(std::filesystem::path path,
     const auto version = FileVersion::read_descriptor(fd_);
     if (!version || *version != header_->source_version()) {
         ::close(fd_); fd_ = -1;
-        throw JobFailure(ErrorReason::ModelFileUnreadable, "bounded source reader version changed: " + path_.string());
+        throw_model_file_changed(path_, "bounded source reader version changed: " + path_.string());
     }
 }
 SafetensorsReadSession::~SafetensorsReadSession() { if (fd_ >= 0) ::close(fd_); }
@@ -559,8 +572,7 @@ void SafetensorsReadSession::verify_complete() const {
     const auto descriptor = FileVersion::read_descriptor(fd_);
     const auto path = model_file_version_now(path_);
     if (!descriptor || !path || *descriptor != header_->source_version() || *path != *descriptor)
-        throw JobFailure(ErrorReason::ModelFileUnreadable,
-                         "source changed during bounded preparation: " + path_.string());
+        throw_model_file_changed(path_, "source changed during bounded preparation: " + path_.string());
 }
 
 void SafetensorsReadSession::read_into(std::string_view key,
@@ -595,8 +607,7 @@ void SafetensorsReadSession::read_into(std::string_view key,
             if (count < 0 && errno == EINTR) continue;
             if (count < 0) throw_model_file_error(errno, path_, "pread");
             if (!count)
-                throw JobFailure(ErrorReason::ModelFileUnreadable,
-                                 "short bounded source read: " + path_.string());
+                throw_model_file_changed(path_, "short bounded source read: " + path_.string());
             done += static_cast<std::size_t>(count);
         }
         if (convert) {
@@ -666,8 +677,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
 
     const auto version = FileVersion::read_descriptor(fd);
     if (!version || (expected_version && version != expected_version))
-        throw JobFailure(ErrorReason::ModelFileUnreadable,
-                         "safetensors source differs from resolved content: " + path.string());
+        throw_model_file_changed(path, "safetensors source differs from resolved content: " + path.string());
     self->source_version_ = *version;
     self->map_size_ = static_cast<std::size_t>(version->size);
 
@@ -792,8 +802,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
                             throw_model_file_error(errno, path, "pread");
                         }
                         if (got == 0)
-                            throw JobFailure(ErrorReason::ModelFileUnreadable,
-                                             "unexpected EOF reading " + path.string());
+                            throw_model_file_changed(path, "unexpected EOF reading " + path.string());
                         done += static_cast<std::size_t>(got);
                     }
                 } catch (...) {
@@ -981,7 +990,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
             if (entry->bytes == 0) continue;
             if (ranges.empty() || source > ranges.back().source + ranges.back().bytes + kSelectedBridgeGap) {
                 if (storage_bytes > SIZE_MAX - 63)
-                    throw std::overflow_error("selected tensor storage alignment overflow");
+                    throw JobFailure(ErrorReason::ModelUnusable, "selected tensor storage alignment overflow");
                 storage_bytes = (storage_bytes + 63) & ~std::size_t(63);
                 ranges.push_back({source, storage_bytes, 0});
             }
@@ -990,7 +999,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
             const auto needed = relative + entry->bytes;
             range.bytes = std::max(range.bytes, needed);
             if (range.bytes > SIZE_MAX - range.target)
-                throw std::overflow_error("selected tensor storage size overflow");
+                throw JobFailure(ErrorReason::ModelUnusable, "selected tensor storage size overflow");
             storage_bytes = range.target + range.bytes;
             source = range.target + relative;
         }
@@ -1024,8 +1033,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
     // DONE WITH THE FILE. Closed here rather than at scope exit so the handle is
     // not held across index construction below.
     if (FileVersion::read_descriptor(fd) != version || model_file_version_now(path) != version)
-        throw JobFailure(ErrorReason::ModelFileUnreadable,
-                         "safetensors source changed while reading: " + path.string());
+        throw_model_file_changed(path, "safetensors source changed while reading: " + path.string());
     ::close(fd);
     fd_closer.fd = -1;
 

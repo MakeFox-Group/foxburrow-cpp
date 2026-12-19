@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "foxburrow/failure.hpp"
 #include "foxburrow/versioned_file_cache.hpp"
 
 namespace foxburrow {
@@ -43,9 +44,12 @@ constexpr bool machine_errno(int err) noexcept {
 }
 
 // THE ONE THROW of a failed open or read of a model file (`op`: "open", "pread", "stat"): with an errno of the
-// file, the path joins the unreadable list and ModelFileUnreadable is thrown; with one of the machine, a plain
-// std::system_error ("op(path)"), as any failure a retry may get past.
+// file, the path joins the unreadable list and ModelFileUnreadable is thrown; with one of the machine, HostFull
+// ("op(path): <errno's words>"): the host's resources, never the file's.
 [[noreturn]] void throw_model_file_error(int err, const std::filesystem::path& path, std::string_view op);
+// A model file replaced or cut short while it was read (its version moved, a read came back short): the path
+// joins the unreadable list (the watcher judges it by its version) and ModelFileChanged is thrown.
+[[noreturn]] void throw_model_file_changed(const std::filesystem::path& path, const std::string& message);
 
 // One entry of the unreadable list: the path, and whether a READ of it failed (it opened: the file there may
 // open again and still not read, so the taker judges it by its version, not by an open).
@@ -70,7 +74,15 @@ auto read_own_file(Read&& read) -> decltype(read()) {
     try {
         return std::forward<Read>(read)();
     } catch (const ModelFileUnreadable& unreadable) {
-        throw std::system_error(unreadable.code(), unreadable.operation());
+        throw JobFailure(ErrorReason::OwnFileUnreadable, std::system_error(unreadable.code(),
+                                                                           unreadable.operation()).what());
+    } catch (const JobFailure& failure) {
+        // (a model reason the readers gave it: the file's content, or its change while read)
+        const auto reason = failure.reason();
+        if (reason != ErrorReason::ModelUnusable && reason != ErrorReason::ModelFileUnreadable
+            && reason != ErrorReason::ModelFileChanged)
+            throw;
+        throw JobFailure(ErrorReason::OwnFileUnreadable, failure.what());
     }
 }
 

@@ -11796,8 +11796,23 @@ STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.
       WRITTEN, NOT built. Rollout note: the first start hashes every embedding once (glucose: 1072 small
       files); `<cache>/embeddings_index.tsv` is no longer read or written (left on disk, owner may delete).
       The `[moss-full-precision]` files (F6) move to 2.4 with the other MOSS parts.
-- [ ] 2.4 `resolve_bundle` (new `src/bundle_resolve.cpp`) from `dispatcher.cpp` resolve_generate_host_; H3,
-      LTX, MOSS parts found as Ready entries; MOSS steps in classification (revision 16); intake asks it.
+- [x] 2.4a `resolve_bundle(registry, model, ask)` (new `src/bundle_resolve.cpp`): the ONE choice of a
+      model's files, each a Ready registry entry. Asked by intake (a part not ready = refused with
+      `model_not_ready`, the part hashed first; the parts are noted as used) and by the dispatcher's
+      bundle build, which takes its files from the answer (Z-Image/Flux2/Anima VAE + TE; LTX Gemma,
+      projection, VAE; H3 TE or the request's, video VAE, audio VAE, VDN branch + adapter, adaLN table;
+      MOSS TE, VAE, distillation files, edit adapter, full-precision weights + LoRAs).
+      Registry: `ready_file(path)` (Ready, any kind), `known_file(path)` (registered: which of two files
+      a burrow holds is asked of the registry, not of `exists()`: H3 int8 VAE, LTX NVFP4 Gemma, MOSS
+      distill + edit adapter). F6: every `[moss-full-precision]` file outside the walked directories is a
+      root of its own (`RootRole::Files`, kind `NamedFile`); `adopt_full_precision_identity`,
+      `hash_full_precision_identity` and the detached hashing thread are DELETED;
+      `check_moss_full_precision` keeps the configuration check (a named file that is not there).
+      Unused `ltx_dit_path` and its constants removed. WRITTEN, NOT built.
+- [ ] 2.4b MOSS steps in classification (revision 16: `ModelEntry::moss_steps`, no header read at
+      advertisement); a Flux2 VAE under a MOSS root is MOSS's and not Flux2's `first_ready` (F9); the
+      pipelines' own `bundle_.x ? bundle_.x : ModelSource(path())` fallbacks removed (a daemon pipeline
+      always has its bundle).
 - [ ] 2.5 `ready_inventory()`: one snapshot for the ops advertisement, the card gates, `ws_push_inventory`,
       REST lists, welcome and status; delta dependants (E5).
 - [ ] 2.6 Job-path hashing removed (C1/C2): `ModelSource` from an entry; `content_digest` cache deleted.

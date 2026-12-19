@@ -81,8 +81,7 @@ private:
     std::mutex mu_;
     std::unordered_map<std::string, std::shared_ptr<DigestCell>> cells_;
 };
-// Never destroyed: a background hash (check_moss_full_precision) may still be
-// running when static teardown starts.
+// Never destroyed: a background thread may still be asking when static teardown starts.
 FileDigests& file_digests() { static auto* cache = new FileDigests; return *cache; }
 
 std::vector<std::filesystem::path> directory_files(const std::filesystem::path& root) {

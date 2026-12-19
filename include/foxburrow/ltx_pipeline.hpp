@@ -59,7 +59,6 @@ struct PreparedLtxImage {
 std::filesystem::path ltx_gemma_path();
 std::filesystem::path ltx_proj_path();
 std::filesystem::path ltx_vae_path();
-std::filesystem::path ltx_dit_path();
 
 // The longest edge one stage samples unless the request asks for one stage at
 // more, and the longest any request gets. `passes` is GenerateParams::passes.

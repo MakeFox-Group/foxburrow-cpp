@@ -89,6 +89,7 @@
 #include "foxburrow/config.hpp"   // gpu_allows_op (Finding 3: pin must respect deny_ops)
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/prompt_embeddings.hpp"
+#include "foxburrow/bundle_resolve.hpp"
 #include <unordered_set>
 #include <vector>
 
@@ -4930,6 +4931,7 @@ std::optional<IntakeRefusal> validate_models_ready(
     // (the job's family, for its LoRAs: the named checkpoint's, else the default one's)
     std::optional<foxburrow::ModelFamily> family;
     std::optional<ModelEntry> default_model;
+    std::optional<ModelEntry> model_entry;   // (the model the job runs: the named one, else the default)
     std::vector<std::filesystem::path> used;   // (noted as used today once every file of the job is found ready)
     if (!p.model.empty()) {
         auto c = reg.find_checkpoint(p.model);
@@ -4944,6 +4946,7 @@ std::optional<IntakeRefusal> validate_models_ready(
         }
         family = family_of(c->kind);
         used.push_back(c->path);
+        model_entry = std::move(c);
     } else {
         // No model named: the burrow's default, chosen here and nowhere later (written into the request
         // below, once the embedding rules, which ask for a named model, have had the request as sent).
@@ -4951,6 +4954,7 @@ std::optional<IntakeRefusal> validate_models_ready(
         if (!default_model) return IntakeRefusal{"model_not_ready", "no checkpoints in registry"};
         family = family_of(default_model->kind);
         used.push_back(default_model->path);
+        model_entry = default_model;
     }
     // What the request asks of its family (a source image, references, an enhance pass): here, with
     // the family of the model the job RUNS, the default one's when it named none; and before anything
@@ -4966,6 +4970,21 @@ std::optional<IntakeRefusal> validate_models_ready(
     if (upscaler_stage) {
         if (auto why = resolve_side_unit(reg, foxburrow::ModelKind::Upscaler, "upscaler", p.hires_upscaler))
             return why;
+    }
+    // The family's own files (its text encoder, VAE, adapters; the parts a LoRA or a reference picture
+    // brings in): resolve_bundle, the answer the job's preparation takes its files from. One that is
+    // not ready refuses the job here, and is hashed first when the burrow has it.
+    {
+        foxburrow::BundleAsk ask;
+        ask.text_encoder_override = p.text_encoder_override;
+        ask.has_loras = std::any_of(p.loras.begin(), p.loras.end(), [](const auto& l) { return !l.name.empty(); });
+        ask.has_ref_images = !p.ref_images.empty();
+        const auto parts = foxburrow::resolve_bundle(reg, *model_entry, ask);
+        if (!parts.missing.empty()) {
+            if (!parts.missing_file.empty()) reg.prioritize(parts.missing_file);
+            return IntakeRefusal{"model_not_ready", parts.missing};
+        }
+        for (auto& file : parts.files()) used.push_back(std::move(file));
     }
     for (auto& l : p.loras) {
         if (l.name.empty()) continue;

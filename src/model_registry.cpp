@@ -3622,7 +3622,10 @@ std::optional<ModelEntry> ready_file(const std::filesystem::path& path) {
 
 bool known_file(const std::filesystem::path& path) {
     const auto* registry = g_unit_registry.load(std::memory_order_acquire);
-    return registry && registry->known_file(path);
+    if (registry) return registry->known_file(path);
+    // (a tool that runs a pipeline with no registry: the disk is all there is to ask)
+    std::error_code error;
+    return std::filesystem::is_regular_file(path, error);
 }
 
 std::string default_unit_name(ModelKind kind) {

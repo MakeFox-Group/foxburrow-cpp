@@ -51,6 +51,7 @@
 #include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/flux2_pipeline.hpp"
 #include "foxburrow/moss_pipeline.hpp"
+#include "foxburrow/bundle_resolve.hpp"
 #include "foxburrow/qwen35_encoder.hpp"
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
@@ -155,6 +156,17 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     add_roots(config_.embedder_dirs, RootRole::Embedders);
     if (!config_.vaes_dir.empty()) rcfg.roots.push_back({config_.vaes_dir, RootRole::Vaes});
     if (!config_.embeddings_dir.empty()) rcfg.roots.push_back({config_.embeddings_dir, RootRole::Embeddings});
+    // The parts the configuration names by path OUTSIDE every directory above ([moss-full-precision]):
+    // each a root of its own, so that it is found, hashed and kept as every file is.
+    for (const auto& file : moss_full_precision_files()) {
+        const std::string path = file.lexically_normal().string();
+        const bool walked = std::any_of(rcfg.roots.begin(), rcfg.roots.end(), [&](const RegistryRoot& root) {
+            std::string prefix = root.path.lexically_normal().string();
+            if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+            return root.role != RootRole::Files && !prefix.empty() && path.compare(0, prefix.size(), prefix) == 0;
+        });
+        if (!walked) rcfg.roots.push_back({file, RootRole::Files});
+    }
     add_roots(config_.lora_dirs, RootRole::Loras);
     rcfg.embedder_kind = [](const std::filesystem::path& unit_dir) {
         std::error_code ec;
@@ -1615,13 +1627,29 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         req.resolved_loras = std::move(loras_resolved);
     }
 
+    // WHICH FILES: resolve_bundle, the one answer intake gave too. Every part is a Ready file of the
+    // registry; one that has left since intake fails the job here, in words. (A prepared SDXL run
+    // carries its own frozen sources.)
+    BundleParts parts;
+    if (!prepared) {
+        BundleAsk ask;
+        ask.text_encoder_override = req.text_encoder_override;
+        ask.has_loras = !req.loras.empty();
+        ask.has_ref_images = !req.ref_images.empty();
+        // (said as an invalid request, as before the parts were asked of the registry)
+        if (family == ModelFamily::Moss && ask.has_ref_images && !moss_edit_available())
+            throw std::invalid_argument("invalid request: this burrow has no MOSS edit adapter ([moss] edit_adapter) "
+                                        "and takes no reference pictures");
+        parts = resolve_bundle(*registry_, *entry, ask);
+        if (!parts.missing.empty()) throw std::runtime_error(parts.missing);
+    }
     Pipeline::Bundle bundle;
     if (family == ModelFamily::Moss) {
         bundle.primary = ModelSource(entry->path);
         // Only the language model of the Qwen3.5 file: its LM head, MTP head
         // and vision tower are never prepared, read or uploaded.
-        bundle.text_encoder = ModelSource(moss_path(moss_settings().text_encoder)).selected({kQwen35Prefix});
-        bundle.vae = ModelSource(moss_path(moss_settings().vae));
+        bundle.text_encoder = ModelSource(parts.text_encoder->path).selected({kQwen35Prefix});
+        bundle.vae = ModelSource(parts.vae->path);
         // A file with its distillation baked in (tools/moss_bake_lora.py) runs
         // as it was distilled, whatever the request asked (owner, 2026-11-24:
         // enforced, never refused): its own steps for the base and any hires
@@ -1635,63 +1663,27 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             req.sampler = "euler";
         }
         // (a distilled name resolves to its base file under another name)
-        if (!moss_distilled_base(entry->name).empty() && entry->path.stem().string() != entry->name) {
+        if (parts.moss_distill_time) {
             // (here, in the job's host preparation: before a reference is decoded or encoded)
             if (!req.ref_images.empty())
                 throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant takes no reference pictures");
-            const auto dir = moss_path(moss_settings().distill_dir);
-            bundle.moss_distill_time = ModelSource(dir / "time_embedding.safetensors");
+            bundle.moss_distill_time = ModelSource(parts.moss_distill_time->path);
             // The distillation adapter rides the stack, after the request's own
             // LoRAs, at its trained strength.
             req.resolved_loras.emplace_back(
-                lora_master(dir / "lora.safetensors", ModelFamily::Moss, entry->name + "#dmd"), 1.0f);
+                lora_master(parts.moss_distill_lora->path, ModelFamily::Moss, entry->name + "#dmd"), 1.0f);
         }
         // Reference pictures are read through the edit adapter: it rides the
         // stack of every request that carries them, after the request's own
         // LoRAs, at its trained strength. (Refused at the claim where the
         // burrow has none: validate_init_image_support.)
-        if (!req.ref_images.empty()) {
-            if (!moss_edit_available())
-                throw std::invalid_argument("invalid request: this burrow has no MOSS edit adapter ([moss] edit_adapter) "
-                                            "and takes no reference pictures");
-            req.resolved_loras.emplace_back(lora_master(moss_edit_adapter(), ModelFamily::Moss, entry->name + "#edit"), 1.0f);
-        }
-    } else if (family == ModelFamily::ZImage) {
+        if (parts.moss_edit_adapter)
+            req.resolved_loras.emplace_back(
+                lora_master(parts.moss_edit_adapter->path, ModelFamily::Moss, entry->name + "#edit"), 1.0f);
+    } else if (family == ModelFamily::ZImage || family == ModelFamily::Flux2 || family == ModelFamily::Anima) {
         bundle.primary = ModelSource(entry->path);
-        auto vae_e = registry_->first_ready(ModelKind::ZImageVAE);
-        // (two precisions of the Qwen3 encoder may be held: the smaller fits the 8 GB card, and a DiT
-        // named for full precision takes the larger)
-        auto te_pref = ModelRegistry::ReadyPick::Smallest;
-        {
-            std::string lname = entry->name;
-            std::transform(lname.begin(), lname.end(), lname.begin(),
-                           [](unsigned char c){ return std::tolower(c); });
-            if (lname.find("bf16") != std::string::npos ||
-                lname.find("fp16") != std::string::npos) {
-                te_pref = ModelRegistry::ReadyPick::Largest;
-            }
-        }
-        auto te_e = registry_->first_ready(ModelKind::ZImageTextEncoder, te_pref);
-        if (!vae_e) throw std::runtime_error("Z-Image: no VAE file in registry");
-        if (!te_e)  throw std::runtime_error("Z-Image: no text encoder in registry");
-        bundle.vae          = ModelSource(vae_e->path);
-        bundle.text_encoder = ModelSource(te_e->path);
-    } else if (family == ModelFamily::Flux2) {
-        bundle.primary = ModelSource(entry->path);
-        auto vae_e = registry_->first_ready(ModelKind::Flux2VAE);
-        auto te_e  = registry_->first_ready(ModelKind::Flux2TextEncoder);
-        if (!vae_e) throw std::runtime_error("Flux2: no VAE file in registry");
-        if (!te_e)  throw std::runtime_error("Flux2: no text encoder in registry");
-        bundle.vae          = ModelSource(vae_e->path);
-        bundle.text_encoder = ModelSource(te_e->path);
-    } else if (family == ModelFamily::Anima) {
-        bundle.primary = ModelSource(entry->path);
-        auto vae_e = registry_->first_ready(ModelKind::AnimaVAE);
-        auto te_e  = registry_->first_ready(ModelKind::AnimaTextEncoder);
-        if (!vae_e) throw std::runtime_error("Anima: no Qwen-Image VAE file in registry");
-        if (!te_e)  throw std::runtime_error("Anima: no Qwen3-0.6B text encoder in registry");
-        bundle.vae          = ModelSource(vae_e->path);
-        bundle.text_encoder = ModelSource(te_e->path);
+        bundle.vae          = ModelSource(parts.vae->path);
+        bundle.text_encoder = ModelSource(parts.text_encoder->path);
     } else if (family == ModelFamily::MinimaxH3) {
         // ALL FOUR H3 weight files out of the shared checkpoint cache. Opening
         // any of them per job puts a cold disk read on the critical path, and
@@ -1700,34 +1692,24 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         // Per-request text encoder (bot-selected, e.g. by video quality), else
         // the INI default. A different file is a different ModelSource, so the
         // two encoders keep separate host masters and both stay warm.
-        if (!req.text_encoder_override.empty()) {
-            const auto te = foxburrow::h3_text_dir() / req.text_encoder_override;
-            if (!std::filesystem::exists(te))
-                throw std::runtime_error("h3: requested text_encoder not found: " +
-                                         req.text_encoder_override);
-            bundle.text_encoder = ModelSource(te);
-        } else {
-            bundle.text_encoder = ModelSource(foxburrow::h3_text_path());
-        }
+        bundle.text_encoder = ModelSource(parts.text_encoder->path);
         // Say which one, every job. "Which encoder did this clip use" was
         // unanswerable from the log (the load line prints the label, and an
         // embedding-cache hit prints nothing at all).
         spdlog::info("[h3] text encoder for this job: {} ({})",
                      bundle.text_encoder.path().filename().string(),
                      req.text_encoder_override.empty() ? "INI default" : "per-request override");
-        bundle.vae          = ModelSource(foxburrow::h3_video_vae_path());
-        bundle.audio_vae    = ModelSource(foxburrow::h3_audio_vae_path());
-        if (runtime_tuning().h3_vdn) {
-            const auto dir = foxburrow::h3_dir() / runtime_tuning().h3_vdn_dir;
-            bundle.h3_vdn_branch = ModelSource(dir / "linear_branch" / "model.safetensors");
-            bundle.h3_vdn_adapter = ModelSource(dir / "adapters" / "default" / "adapter_model.safetensors");
+        bundle.vae          = ModelSource(parts.vae->path);
+        bundle.audio_vae    = ModelSource(parts.audio_vae->path);
+        if (parts.h3_vdn_branch) {
+            bundle.h3_vdn_branch = ModelSource(parts.h3_vdn_branch->path);
+            bundle.h3_vdn_adapter = ModelSource(parts.h3_vdn_adapter->path);
             bundle.h3_auxiliary_identity = ":vdn:" + bundle.h3_vdn_branch.content_tag() +
                 ":" + bundle.h3_vdn_adapter.content_tag() +
                 (runtime_tuning().h3_vdn_fp8_out ? ":fp8-out" : ":native-out");
         }
-        const auto grid = foxburrow::h3_adaln_curve_grid_path();
-        if (!req.resolved_loras.empty() && std::filesystem::exists(grid)) {
-            bundle.h3_adaln_curve_grid = ModelSource(grid);
+        if (parts.h3_adaln_grid) {
+            bundle.h3_adaln_curve_grid = ModelSource(parts.h3_adaln_grid->path);
             (void)bundle.h3_adaln_curve_grid.content_tag();
         }
     } else if (family == ModelFamily::LTX) {
@@ -1753,12 +1735,12 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         // of it hot for the life of the process. Sharing the checkpoint cache
         // would let SDXL traffic evict it by LRU and hand the cold read back.
         bundle.primary         = ModelSource(entry->path);
-        bundle.text_encoder    = ModelSource(foxburrow::ltx_gemma_path());
-        bundle.text_projection = ModelSource(foxburrow::ltx_proj_path());
+        bundle.text_encoder    = ModelSource(parts.text_encoder->path);
+        bundle.text_projection = ModelSource(parts.text_projection->path);
         bundle.text_connectors = bundle.primary.selected({
             "model.diffusion_model.video_embeddings_connector.",
             "model.diffusion_model.audio_embeddings_connector."});
-        bundle.vae             = ModelSource(foxburrow::ltx_vae_path());
+        bundle.vae             = ModelSource(parts.vae->path);
     } else if (family == ModelFamily::SDXL) {
         if (!prepared)
             throw std::logic_error("SDXL execution requires a prepared model identity");

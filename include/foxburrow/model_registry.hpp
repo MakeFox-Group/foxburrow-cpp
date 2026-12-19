@@ -896,7 +896,8 @@ void set_unit_registry(const ModelRegistry* registry);
 std::optional<ModelEntry> ready_unit(ModelKind kind, std::string_view name);   // nullopt: unknown or not ready
 std::vector<std::string> ready_unit_names(ModelKind kind);
 std::optional<ModelEntry> ready_file(const std::filesystem::path& path);   // (ModelRegistry::ready_file)
-bool known_file(const std::filesystem::path& path);                        // (ModelRegistry::known_file)
+// (ModelRegistry::known_file; in a tool that has no registry, whether the file is on the disk)
+bool known_file(const std::filesystem::path& path);
 // THE unit a request that names none is given: the kind's usual one when it is ready (RealESRGAN_x2plus for
 // an upscaler, JTP-3 for a tagger, RMBG-2.0 for a background remover), else the first ready by name. Empty
 // when the kind has no ready unit. The one empty-name rule for the side kinds.

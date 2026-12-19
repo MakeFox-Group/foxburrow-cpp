@@ -344,15 +344,6 @@ constexpr const char* kProjFile  = "ltx-2.3_text_projection_bf16.safetensors";
 // The FULL decoder, not taeltx2_3 (that one is a preview stand-in and
 // shimmers frame to frame).
 constexpr const char* kTaeFile   = "LTX23_video_vae_bf16.safetensors";
-// DiT: the NVFP4 sulphur build is THE production model. Prod ran
-// ltx-2.3-22b-distilled-1.1_transformer_only_fp8_scaled for 171 jobs between
-// 21:13 and 21:56 on 2026-07-23 and has run sulphur-nvfp4 for every one of the
-// 15,714 since, so the old distilled file was pointed at by kDitFile while
-// serving no traffic at all. Same preference shape as the Gemma pair above: the
-// NVFP4 build when present, the fp8 twin as the fallback for a host that has
-// not been given it (or a card with no fp4 tensor cores).
-constexpr const char* kDitFileNvfp4 = "sulphur-2-ltx-2.3-distill-nvfp4.safetensors";
-constexpr const char* kDitFileFp8   = "sulphur-2-ltx-2.3-distill-fp8.safetensors";
 
 std::string lora_key(const GenerateParams& req) {
     return resolved_stack_sig(req.resolved_loras);

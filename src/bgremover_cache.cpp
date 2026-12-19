@@ -181,7 +181,6 @@ std::shared_ptr<ModelBase> BgremoverCache::prepare(const std::string& requested,
     // Resolve up front so a missing model throws before we touch the load lock.
     const auto unit = ready_unit(ModelKind::BgRemover, name);
     if (!unit) throw std::runtime_error("bgremover not found: '" + name + "'");
-    const auto& path = unit->path;
 
     const ModelSource source(content_identity(*unit));
     ContentKey key;

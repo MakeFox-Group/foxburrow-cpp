@@ -198,7 +198,6 @@ std::shared_ptr<ModelBase> EmbedderCache::prepare(const std::string& requested) 
     };
     const auto unit = ready_unit(ModelKind::VisionEmbedder, name);
     if (!unit) throw std::runtime_error("vision encoder not found: '" + name + "'");
-    const auto& path = unit->path;
 
     const ModelSource source(content_identity(*unit));
     ContentKey key;

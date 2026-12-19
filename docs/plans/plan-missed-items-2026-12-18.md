@@ -12303,3 +12303,24 @@ through the one rule and the one key below.
 - Targeted sets as TEST 8: families 4 ok + 3 refused as written; refusals 3 + 1; cohort 6/6. Glucose's
   only `[error]` line since the restart is the expected `ns/Bad` refusal.
 - C2 and C3: BUILT (86) AND TESTED on glucose. Fleet: at the owner's rollout.
+
+### AUDIT 32 (of 1208bcc9): no high, 1 medium, 6 low, 2 nits; ALL fixed in 44f7170f (build 87)
+- MEDIUM every adopted file re-ran the full-catalogue gate build (~3.5 s on maltose) on the uploading or
+  training thread, also before discovery was complete. The settle callback is told its cause
+  (`InventoryChange{Settled, LoraAdopted}`); an adoption fires only once discovery is complete, and main's
+  callback redoes the gates for it only when a card's allow/deny lists name the loras group
+  (`Dispatcher::gates_name_group`). (A private LoRA DOES matter to the gates: the loras group holds the
+  private names, and a stage's keep set is gated by them; the audit's "private cannot be in an allow
+  list" is wrong, so the condition is the group, not privacy.)
+- LOW a Ready non-LoRA at an upload path answered 202 "hashing" forever: `adopt_written` answers
+  `Adoption{Ready, Reading, Refused}`; Refused (another kind, failed, refused place) is 422 `bad_file` and
+  the file this upload linked is removed; a training result so is an install error (removed, logged).
+- LOW `Expect` is ignored on HTTP/1.0 (RFC 9110 10.1.1) and compared by `ascii_iequals`. (An unknown
+  `Expect` value MAY get 417: not done, the RFC leaves it to the server and no client sends one.)
+- LOW the lingering close is skipped while the server is stopping (shutdown waits for the thread).
+- LOW the LLM routes are answered before the namespace check and read no file of any namespace: the
+  comment says so (the claim "every request" was not exact).
+- LOW the watch walk stopped at the first unreadable directory: `skip_permission_denied`.
+- LOW a namespace's own rename lost to the default's to the same new name in one frame: its own wins.
+- NITs: orphaned comments and blank lines from the helper sweep; `ascii_lower(std::string(sv))` copies.
+- AUDIT 33 (of 44f7170f) launched with build 87.

@@ -506,7 +506,7 @@ class OwnershipView {
 public:
     explicit OwnershipView(OwnershipFrame frame) : frame_(frame) {
         auto& queue = foxburrow::WorkQueue::instance();
-        struct Live { std::string id; foxburrow::JobState state; int progress; bool weights_done; };
+        struct Live { std::string id; foxburrow::JobState state; double progress; bool weights_done; };
         std::vector<Live> live;
         for (const auto& job : queue.list_jobs()) {
             const auto state = job->state();

@@ -643,21 +643,6 @@ private:
     }
 };
 
-// A model that lives in RAM only (a LoRA's bag, prepared LoRA factors, a prepared source file): the pool charges
-// it and keeps it warm; no device copy exists (what reads it uploads what it needs per call), so the device
-// surface is honestly empty. One definition of that emptiness for every such kind.
-class HostOnlyModel : public ModelBase {
-public:
-    using ModelBase::ModelBase;
-    DeviceCopy copy_on(Gpu&, int = 0) final { return {}; }
-    void drop_from(Gpu&) final {}
-    [[nodiscard]] bool resident_on(const Gpu&) const noexcept final { return false; }
-    [[nodiscard]] std::size_t device_bytes_on(const Gpu&) const noexcept final { return 0; }
-    [[nodiscard]] std::uint64_t device_token_on(const Gpu&) const noexcept final { return 0; }
-    [[nodiscard]] std::size_t holders_on(const Gpu&) const noexcept final { return 0; }
-    bool drop_copy_idx(int) final { return false; }
-};
-
 // ---------------------------------------------------------------------------
 // THE LOADER (plan 9.1). One Model<Module> per master, one materialise for every kind
 // (model_loader.hpp), driven by what a kind IS (LoadSpec) and the few steps in which

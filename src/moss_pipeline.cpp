@@ -351,7 +351,10 @@ int requested_steps(const GenerateParams& req, bool hires) {
 // The guidance scale and sampler a request runs at: a baked distilled DiT
 // runs CFG 1 and Euler, as it was distilled.
 float moss_cfg(const GenerateParams& req) { return fixed_steps_of(req) > 0 ? 1.0f : req.cfg_scale; }
-std::string moss_sampler(const GenerateParams& req) { return fixed_steps_of(req) > 0 ? "euler" : req.sampler; }
+// (an unnamed request runs Euler a, as the request's old "euler_a" default did; outside the menu, refused)
+Sampler moss_sampler(const GenerateParams& req) {
+    return fixed_steps_of(req) > 0 ? Sampler::Euler : request_sampler(req, ModelFamily::Moss, Sampler::EulerA, "MOSS-Image");
+}
 }  // namespace
 
 // The schedule a full MOSS request names: the release's (none, "normal" or its
@@ -361,14 +364,10 @@ std::string moss_sampler(const GenerateParams& req) { return fixed_steps_of(req)
 // prompt is prepared before the request carries its prepared bundle.
 static bool moss_sgm_uniform(const GenerateParams& req, int fixed_steps, bool distilled) {
     if (fixed_steps > 0 || distilled) return false;
-    std::string name = req.scheduler_requested ? req.scheduler : "";
-    const auto first = name.find_first_not_of(" \t"), last = name.find_last_not_of(" \t");
-    name = first == std::string::npos ? "" : name.substr(first, last - first + 1);
-    name = ascii_lower(name);
-    if (name == "sgm_uniform" || name == "sgm uniform") return true;
-    if (name.empty() || name == "normal" || name == "default" || name == "linear" || name == "linspace") return false;
+    if (req.scheduler == SigmaScheduler::SgmUniform) return true;
+    if ((!req.scheduler && req.scheduler_word.empty()) || req.scheduler == SigmaScheduler::Normal) return false;
     throw JobFailure(ErrorReason::RequestInvalid,
-        "invalid request: MOSS runs the scheduler 'normal' or 'sgm_uniform', not '" + req.scheduler + "'");
+        "invalid request: MOSS runs the scheduler 'normal' or 'sgm_uniform', not '" + scheduler_text(req) + "'");
 }
 
 static std::vector<double> moss_schedule_for(const GenerateParams& req, bool hires, int fixed_steps, bool distilled) {
@@ -2116,16 +2115,13 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
                          ? "-" : c10::toString(reference_cache.blocks.front().keys.scalar_type()),
                      negative_bytes ? ", and " + std::to_string(negative_bytes >> 20) + " MiB for the negative branch" : "");
     }
-    const auto sampler_name = moss_sampler(req);
-    if (!sampler_supported(ModelFamily::Moss, sampler_name))
-        throw JobFailure(ErrorReason::RequestInvalid, "invalid sampler '" + sampler_name + "' for MOSS-Image models");
-    const auto key = normalize_sampler_key(sampler_name);
+    const auto sampler = moss_sampler(req);
     // First-Block-Cache ([moss] fbcache*, or the request's own "fbcache"): the
     // samplers that evaluate the model once per step, one prompt per branch.
     FBCache fbc;
     int forwards = 0;   // the single-prompt forwards of this run, for the cache's own log line
     const bool fbcache_wanted = req.fbcache_override >= 0 ? req.fbcache_override == 1 : settings.fbcache;
-    const bool single_evaluation = key == "euler" || key == "eulera" || key == "ersde";
+    const bool single_evaluation = sampler == Sampler::Euler || sampler == Sampler::EulerA || sampler == Sampler::ErSde;
     // One prompt per branch for the whole run: the cache compares and forecasts
     // from step to step, so a scheduled prompt (another embedding, usually of
     // another length, part-way) would be compared against the one before it.
@@ -2140,7 +2136,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     fbc.taylor_order = settings.fbcache_taylor_order;
     fbc.total_steps = static_cast<int>(sig.size()) - 1;
     if (fbcache_wanted && !fbc.active && !meta)
-        spdlog::info("[moss] fbcache not used: sampler '{}'{}{}{}", sampler_name,
+        spdlog::info("[moss] fbcache not used: sampler '{}'{}{}{}", to_string(sampler),
                      prepared.composable ? ", composed prompts" : "", scheduled ? ", scheduled prompts" : "",
                      !skips_first_block ? "" : references.empty() ? ", [moss] uncond_skip_layers holds block 0"
                                                                     : ", [moss] edit_uncond_skip_layers holds block 0");
@@ -2222,13 +2218,12 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     const double noise_scale = hires ? 0.0 : 1.0;
     torch::Tensor out;
     const auto x = x_init.to(torch::kFloat32);
-    if (key == "ersde")
+    if (sampler == Sampler::ErSde)
         out = sample_er_sde_rf(x, sigmas, denoise, &generator, noise_scale, 3, sig.front());
-    else if (key == "eulera")
+    else if (sampler == Sampler::EulerA)
         out = sample_euler_ancestral_rf(x, sigmas, denoise, &generator, noise_scale, noise_scale);
     else
-        out = sample(parse_sampler(sampler_name).value_or(Sampler::Euler), x, sigmas, denoise, &generator,
-                     noise_scale, noise_scale);
+        out = sample(sampler, x, sigmas, denoise, &generator, noise_scale, noise_scale);
     if (fbc.active && !meta)
         spdlog::info("[moss] fbcache: {} of {} forwards skipped the stack (thr={:.3f} warmup={} maxskip={} taylor={})",
                      fbc.skipped, forwards, fbc.threshold, fbc.warmup_steps,

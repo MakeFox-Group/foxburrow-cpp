@@ -641,8 +641,9 @@ nlohmann::json build_samplers_available_json() {
         nlohmann::json arr = nlohmann::json::array();
         for (const auto& o : opts) {
             nlohmann::json e;
-            e["sampler"]   = o.sampler;
-            e["scheduler"] = o.scheduler;
+            e["sampler"]   = foxburrow::to_string(o.sampler);
+            // ("" = the family's default schedule, as the bot has always read it)
+            e["scheduler"] = o.scheduler ? foxburrow::to_string(*o.scheduler) : "";
             e["label"]     = o.label;
             e["nn_seed"]   = o.nn_seed;
             arr.push_back(std::move(e));
@@ -5115,10 +5116,16 @@ GenerateParams parse_generate_query(
                 }
             }
         }
-        if (!s.empty()) g.sampler = std::move(s);
+        // Parsed once, here (plan DESIGN 9.2 E8). A word that names neither enum is kept as sent: the
+        // families that refuse it say so with its words, the others run their default for it as they always
+        // have (the bot routes a leftover word expecting that: FoxQueue.Dispatch.cs).
+        if (!s.empty()) {
+            g.sampler = parse_sampler(s);
+            if (!g.sampler) g.sampler_word = std::move(s);
+        }
         if (!sch.empty()) {
-            g.scheduler = std::move(sch);
-            g.scheduler_requested = true;
+            g.scheduler = parse_scheduler(sch);
+            if (!g.scheduler) g.scheduler_word = std::move(sch);
         }
     }
 

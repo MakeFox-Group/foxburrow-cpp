@@ -3,6 +3,7 @@
 
 #include "foxburrow/residency.hpp"
 #include "foxburrow/model_family.hpp"
+#include "foxburrow/sampler_words.hpp"
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/sdxl_checkpoint.hpp"
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -346,20 +348,33 @@ struct GenerateParams {
     PredictionType prediction = PredictionType::Epsilon;
     int zsnr = -1;
 
-    // Sampler + scheduler (k-diffusion / A1111 conventions). The pipeline
-    // resolves these to enums via parse_sampler / parse_scheduler; an
-    // unrecognised value falls back to defaults below.
-    //   sampler:   euler, euler_a, heun, dpmpp_2m, dpmpp_2m_sde, dpmpp_sde,
-    //              dpmpp_2s_a, unipc, ddim   (synonyms with -/_/space ok,
-    //              "DPM++ 2M" ↔ "dpmpp_2m" ↔ "dpmpp2m")
-    //   scheduler: normal (a.k.a. linear / linspace / default) or karras
-    std::string sampler   = "euler_a";   // historical default
-    std::string scheduler = "karras";    // historical default
-    // True only when the request named a scheduler. The "karras" default above
-    // is SDXL's; a family with its own default schedule (Anima) must not read it
-    // as a request for Karras.
-    bool scheduler_requested = false;
+    // Sampler and schedule, parsed once at intake (parse_generate_query; plan DESIGN 9.2 E8). None = the
+    // request named none: each family runs its own default (SDXL Euler a on Karras, H3 res_multistep, ...).
+    // A word naming neither enum is kept as sent in *_word (its enum none), for the families that refuse it
+    // (SDXL, Anima, MOSS), their logs and the fit record; the families that run their default for it keep
+    // doing so (the bot's routing relies on it: FoxQueue.Dispatch.cs). Read through request_sampler and
+    // sampler_text below.
+    std::optional<Sampler>        sampler;
+    std::string                   sampler_word;
+    std::optional<SigmaScheduler> scheduler;
+    std::string                   scheduler_word;
 };
+
+// The sampler a family runs for `request` (plan DESIGN 9.2 E8): the named one, or `unnamed` when it named
+// none. A word that names no sampler, or a sampler outside the family's menu (sampler_menu), is refused:
+// JobFailure RequestInvalid, "invalid sampler '<word>' for <models> models". For the families that refuse
+// (SDXL/SD15, Anima, MOSS).
+Sampler request_sampler(const GenerateParams& request, ModelFamily family, Sampler unnamed, const char* models);
+// The same rule without the throw: none where request_sampler refuses (a batch's membership tests).
+std::optional<Sampler> family_sampler(const GenerateParams& request, ModelFamily family, Sampler unnamed);
+// SDXL/SD15's schedule: Karras when the request named none, Normal or Karras as named; anything else is
+// refused (RequestInvalid, "invalid scheduler '<word>' for SDXL models"). sdxl_scheduler_of: none instead.
+SigmaScheduler sdxl_scheduler(const GenerateParams& request);
+std::optional<SigmaScheduler> sdxl_scheduler_of(const GenerateParams& request);
+// The words of the request's sampler and schedule for logs and records: the enum's word, the word as sent when
+// it names none, or "" when the request named none.
+std::string sampler_text(const GenerateParams& request);
+std::string scheduler_text(const GenerateParams& request);
 
 // The hires pass's picture size: the request's sides times hires_upscale, each rounded to the nearest
 // multiple of `grid` (the family's pixel grid: SDXL 64, the UNet's three halvings of the /8 latent; Anima

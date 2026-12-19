@@ -1,5 +1,4 @@
 #include "foxburrow/safetensors.hpp"   // master_from_file
-#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
@@ -807,13 +806,22 @@ ComponentPayloadHash h3_component_payload(const PreparedGenerateHost& prepared,
     return payload_hash_of(source->content_tag() + kind);
 }
 
+Sampler h3_sampler(const GenerateParams& req) {
+    if (req.sampler == Sampler::Euler || req.sampler == Sampler::ErSde || req.sampler == Sampler::Lcm)
+        return *req.sampler;
+    return Sampler::ResMultistep;
+}
+
+bool h3_beta_schedule(const GenerateParams& req) {
+    return req.scheduler == SigmaScheduler::Beta || req.scheduler == SigmaScheduler::Beta57;
+}
+
 std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
     torch::Tensor x_v, torch::Tensor x_a, const std::vector<double>& sig,
-    const std::string& sampler, double audio_scale, std::int64_t noise_seed, bool audio_kept,
+    Sampler sampler, double audio_scale, std::int64_t noise_seed, bool audio_kept,
     const H3VelocityFn& velocity) {
-    const auto key = normalize_sampler_key(sampler);
-    const bool euler = key == "euler";
-    if (key == "ersde" || key == "lcm") {
+    const bool euler = sampler == Sampler::Euler;
+    if (sampler == Sampler::ErSde || sampler == Sampler::Lcm) {
         // The two samplers that take a denoiser (the model's clean-sample prediction) rather than the
         // velocity: video and audio packed into one row, so one call carries both. A kept sound (the
         // second pass) is not in the row: it is handed over as it is and comes back unchanged.
@@ -847,7 +855,7 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
         at::Generator* g = gen ? &*gen : nullptr;
         // (the step counted is the job's, which the velocity reports: SamplerProgressQuiet)
         SamplerProgressQuiet quiet;
-        auto out = key == "lcm" ? sample_lcm_rf(packed, schedule, denoise, g)
+        auto out = sampler == Sampler::Lcm ? sample_lcm_rf(packed, schedule, denoise, g)
                                 : sample_er_sde_rf(packed, schedule, denoise, g, 1.0, 3, 1.0 - 1e-4);
         x_v = fb::reshape(fb::narrow(out, 1, 0, vn), vshape);
         if (!audio_kept) x_a = fb::reshape(fb::narrow(out, 1, vn, an), ashape);
@@ -991,10 +999,9 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     build_pack(*result, geo);
     result->video_noise = h3_randn({1, config.latents_dim, geo.lat_t, geo.lat_h, geo.lat_w}, req.seed, torch::kCPU);
     result->audio_noise = h3_randn({1, config.audio_dim, MinimaxH3Geom::kAudioChannels, geo.audio_t}, h3_seed_plus(req.seed, 1), torch::kCPU);
-    const auto scheduler = ascii_lower(req.scheduler);
     const double shift = req.flow_shift > 0 ? req.flow_shift : MinimaxH3Geom::kSigmaShiftVideo;
-    result->sigmas = scheduler.rfind("beta", 0) == 0 ? h3_sigmas_beta(std::max(1, req.steps), shift)
-                                                    : h3_sigmas(std::max(1, req.steps), shift);
+    result->sigmas = h3_beta_schedule(req) ? h3_sigmas_beta(std::max(1, req.steps), shift)
+                                           : h3_sigmas(std::max(1, req.steps), shift);
     if (refine) {
         build_pack(*refine, full);
         // Fresh noise on the full grid (the upscaler's notes: copying the
@@ -1275,7 +1282,7 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     // both ends of the trajectory rather than spacing them evenly. At 8 steps
     // the tails differ substantially -- simple falls 0.632 -> 0 on its last
     // step, beta 0.425 -> 0.
-    const bool use_beta = ascii_istarts_with(req.scheduler, "beta");
+    const bool use_beta = h3_beta_schedule(req);
     const auto& sig = refining ? refine_inputs->sigmas : first_inputs.sigmas;
 
     // INTEGRATOR. Four are implemented: res_multistep (the default; what
@@ -1288,17 +1295,12 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     // that actually runs. Previously an unrecognised name ("euler_a", "dpm++")
     // fell through to res_multistep silently while the log echoed the request
     // string -- A/B renders labelled "euler_a" were res_multistep.
-    const std::string samp_key = normalize_sampler_key(req.sampler);
-    const bool use_euler  = samp_key == "euler";
-    const bool use_ersde  = samp_key == "ersde";
-    const bool use_lcm    = samp_key == "lcm";
-    const bool samp_known = samp_key.empty() || use_euler || use_ersde || use_lcm
-                         || samp_key == "resmultistep";
-    if (!samp_known)
+    const auto integrator = h3_sampler(req);
+    if ((req.sampler || !req.sampler_word.empty()) && integrator != req.sampler)
         spdlog::warn("[minimax-h3] sampler '{}' is not implemented for this family "
                      "(euler | res_multistep | er_sde | lcm) -- running res_multistep",
-                     req.sampler);
-    const char* samp_name = use_euler ? "euler" : use_ersde ? "er_sde" : use_lcm ? "lcm" : "res_multistep";
+                     sampler_text(req));
+    const char* samp_name = to_string(integrator);
     {
         std::string lad;
         for (double s : sig) {
@@ -1430,7 +1432,7 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     const int steps_total = static_cast<int>(first_inputs.sigmas.size()) - 1
                           + (refine_inputs ? static_cast<int>(refine_inputs->sigmas.size()) - 1 : 0);
     // (seed + 3 and + 4: the job's other noise is seed, + 1 and + 2, h3_prepare_inputs)
-    auto sampled = h3_integrate_latents(x_v, refining ? kept_audio : x_a, sig, req.sampler,
+    auto sampled = h3_integrate_latents(x_v, refining ? kept_audio : x_a, sig, integrator,
         refining ? 1.0 : shift_v / shift_a, h3_seed_plus(req.seed, refining ? 4 : 3), refining,
         [&](const torch::Tensor& video, const torch::Tensor& audio, double sigma, int step) {
             fb.step = step; apf.step = step;

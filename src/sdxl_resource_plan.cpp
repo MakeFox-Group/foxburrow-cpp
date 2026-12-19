@@ -834,9 +834,10 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     // tree's allocations follow each step's sigma pair, not its place) and the INI's always-stream (the
     // streamed alternative's uploads per forward are summed over the traced steps, a plain number).
     key.flag("hires", hires);
-    const auto sampler = parse_sampler(request.sampler).value_or(Sampler::EulerA);
+    // (a request SDXL refuses is planned as the default and refused by its run, sdxl_scheduler / request_sampler)
+    const auto sampler = family_sampler(request, ModelFamily::SDXL, Sampler::EulerA).value_or(Sampler::EulerA);
     key.choice("sampler", to_string(sampler));
-    key.choice("scheduler", to_string(parse_scheduler(request.scheduler).value_or(SigmaScheduler::Karras)));
+    key.choice("scheduler", to_string(sdxl_scheduler_of(request).value_or(SigmaScheduler::Karras)));
     const bool advanced = generate_needs_advanced_cond(request);
     const bool steps_symbol = !hires && !advanced && request.init_image.empty() && sampler != Sampler::DDIM &&
                               sampler != Sampler::DPMPP_SDE && sampler != Sampler::DPMPP_2M_SDE &&
@@ -966,7 +967,7 @@ std::vector<StageResourcePlan> sdxl_cohort_resource_plans(const PreparedSdxlWeig
         || (first.prediction == PredictionType::Epsilon && prepared.checkpoint->v_pred);
     const bool zsnr = first.zsnr < 0 ? prepared.checkpoint->ztsnr : first.zsnr != 0;
     key.flag("v_pred", v_pred).flag("zsnr", zsnr);
-    key.choice("scheduler", to_string(parse_scheduler(first.scheduler).value_or(SigmaScheduler::Karras)));
+    key.choice("scheduler", to_string(sdxl_scheduler_of(first).value_or(SigmaScheduler::Karras)));
     // (the steps a symbol on the base pass, as the single job's denoise has them: the full schedule's loop;
     //  the hires pass's truncated schedule keeps them a key field)
     std::optional<plan::PlanSize> steps_size;
@@ -1103,8 +1104,10 @@ void sdxl_request_pixel_ceiling(std::shared_ptr<const PreparedSdxlWeights> prepa
             if (hires && !(sized.hires_denoise > 0.0f)) sized.hires_denoise = 0.33f;
             sized.cache_interval = 1;
             sized.hires_cache_interval = 0;
-            sized.sampler = "euler";
-            sized.scheduler = "normal";
+            sized.sampler = Sampler::Euler;
+            sized.sampler_word.clear();
+            sized.scheduler = SigmaScheduler::Normal;
+            sized.scheduler_word.clear();
             std::vector<torch::Tensor> inputs;
             if (hires)
                 inputs.push_back(torch::empty({1, 4, height / 8, width / 8},

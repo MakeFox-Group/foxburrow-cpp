@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/model_family.hpp"
+#include "foxburrow/sampler_words.hpp"
 #include "foxburrow/brownian_tree.hpp"
 #include "foxburrow/unet.hpp"
 
@@ -36,54 +37,33 @@ struct DDPMSchedule {
     torch::Tensor sigma_to_t(const torch::Tensor& sigma) const;
 };
 
-// ---------------------------------------------------------------------------
-// Schedulers — generate the sigma trajectory for the denoise loop.
-//
-//   Normal  — sample the DDPM sigma table at uniformly-spaced timestep
-//             indices (the diffusers "linspace" / A1111 default). Slower
-//             initial denoising, faster terminal denoising.
-//   Karras  — Karras et al. 2022 schedule. Smooth ρ=7 ramp from σ_max
-//             to σ_min in 1/ρ-space. Better mid-range step distribution
-//             at small step counts; the de-facto default for DPM++ family.
-// ---------------------------------------------------------------------------
-enum class SigmaScheduler { Normal, Karras };
-
-const char* to_string(SigmaScheduler s);
-std::optional<SigmaScheduler> parse_scheduler(const std::string& s);
 
 // ---------------------------------------------------------------------------
 // Sampler MENU — the (sampler, scheduler) combos this burrow OFFERS per model
 // family, advertised to the bot so its /sampler list and queue routing reflect
 // real burrow capability instead of a static DB table. SDXL/SD15 expose the
 // full k-diffusion menu; the flow-match DiT families (Z-Image / Anima / Flux2)
-// expose their single Euler. `sampler`/`scheduler` are the canonical strings
-// the bot echoes back in the generate payload (SDXL parses them via
-// parse_sampler/parse_scheduler; the DiT families ignore them and always run
-// flow-match Euler). `label` is the user-facing name; `nn_seed` marks combos
-// whose stochastic Brownian tree requires a non-negative seed.
+// expose their single Euler. The welcome sends `sampler`/`scheduler` as their
+// words (to_string), which the bot echoes back in the generate payload and the
+// intake parses (parse_generate_query); each family's pipeline reads the enums
+// by its own rule (plan DESIGN 9.2 E8). `label` is the user-facing name;
+// `nn_seed` marks combos whose stochastic Brownian tree requires a non-negative seed.
 // ---------------------------------------------------------------------------
 struct SamplerOption {
-    std::string sampler;
-    std::string scheduler;   // "" = none / family default
-    std::string label;
-    bool        nn_seed = false;
+    Sampler                       sampler;
+    std::optional<SigmaScheduler> scheduler;   // none = the family's default schedule
+    std::string                   label;
+    bool                          nn_seed = false;
 };
 
 // family → offered combos.
 const std::map<ModelFamily, std::vector<SamplerOption>>& sampler_menu();
 
-// True iff `family` offers a sampler whose name matches `sampler` (normalized
-// case/underscore-insensitively, scheduler-agnostic). Each family's pipeline
+// True iff `family` offers `sampler` (scheduler-agnostic). Each family's pipeline
 // calls this to REJECT an incompatible sampler (e.g. DDIM/UniPC on a flow-match
 // Anima model) with a clean error instead of silently running something else.
 // Unknown family → true (no gate; legacy-safe).
-bool sampler_supported(ModelFamily family, const std::string& sampler);
-
-// Canonical form of a sampler name: lowercased, with spaces/dashes/underscores
-// dropped and '+' folded to 'p'. Compare against this rather than the raw string
-// when a pipeline needs to branch on which integrator was requested, so that
-// "Euler", "euler" and "eu-ler" all agree with the menu's canonical name.
-std::string normalize_sampler_key(const std::string& s);
+bool sampler_supported(ModelFamily family, Sampler sampler);
 
 // Build a sigma trajectory of length `steps + 1` (with sigma=0 sentinel
 // appended). The DDPMSchedule provides the underlying sigma table; any
@@ -145,21 +125,8 @@ torch::Tensor rescale_zero_terminal_snr_sigmas(const torch::Tensor& sigmas);
 //                  and the produced image differs — which is the bug an
 //                  earlier "alias DDIM to Euler" shortcut introduced.
 // ---------------------------------------------------------------------------
-enum class Sampler {
-    EulerA,
-    Euler,
-    Heun,
-    DPMPP_2M,
-    DPMPP_2M_SDE,
-    DPMPP_SDE,
-    DPMPP_2S_A,
-    UniPC,
-    DDIM,
-};
-
-const char* to_string(Sampler s);
-std::optional<Sampler> parse_sampler(const std::string& s);
 // (sampler_is_stochastic REMOVED — declared and defined, zero call sites.)
+// (The Sampler and SigmaScheduler enums, their parse and to_string: sampler_words.hpp.)
 
 // Build the sigma trajectory for a specific sampler, honoring per-sampler
 // schedule overrides that match A1111/Forge. Currently: UniPC always uses its

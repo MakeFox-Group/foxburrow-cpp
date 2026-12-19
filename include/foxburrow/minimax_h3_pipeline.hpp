@@ -110,13 +110,20 @@ Weights h3_prepared_host_weights(const ModelSource& source, ModelSubkind compone
                                 c10::ScalarType inference);
 using H3VelocityFn = std::function<std::pair<torch::Tensor, torch::Tensor>(
     const torch::Tensor&, const torch::Tensor&, double, int)>;
+// The integrator H3 runs for a request (plan DESIGN 9.2 E8): Euler, ErSde, Lcm or ResMultistep as named, else
+// ResMultistep -- for an unnamed request (the default ComfyUI's templates and the NVFP4 release specify) and, as
+// it always has, for any other word (stage_dit_sample warns; the bot names the integrator: VideoSamplerH3).
+Sampler h3_sampler(const GenerateParams& req);
+// Whether the request asks for H3's beta ladder (Beta, or beta57, which the old "starts with beta" test read
+// as beta) rather than its simple one.
+bool h3_beta_schedule(const GenerateParams& req);
 // noise_seed seeds the noise a stochastic sampler (er_sde, lcm) adds between
 // steps, drawn on the CPU as the job's other noise is, so a seed reproduces the
 // clip on any card. audio_kept: the audio is a kept sound (the second pass),
 // handed to the velocity as it is and returned unchanged.
 std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
     torch::Tensor video, torch::Tensor audio, const std::vector<double>& sigmas,
-    const std::string& sampler, double audio_scale, std::int64_t noise_seed, bool audio_kept,
+    Sampler sampler, double audio_scale, std::int64_t noise_seed, bool audio_kept,
     const H3VelocityFn& velocity);
 
 // A seed offset by k for one of a job's noise streams, wrapping rather than

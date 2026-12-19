@@ -60,6 +60,42 @@
 
 namespace foxburrow {
 
+std::optional<Sampler> family_sampler(const GenerateParams& request, ModelFamily family, Sampler unnamed) {
+    if (!request.sampler) return request.sampler_word.empty() ? std::optional<Sampler>{unnamed} : std::nullopt;
+    if (!sampler_supported(family, *request.sampler)) return std::nullopt;
+    return request.sampler;
+}
+
+Sampler request_sampler(const GenerateParams& request, ModelFamily family, Sampler unnamed, const char* models) {
+    if (const auto sampler = family_sampler(request, family, unnamed)) return *sampler;
+    throw JobFailure(ErrorReason::RequestInvalid,
+                     "invalid sampler '" + sampler_text(request) + "' for " + models + " models");
+}
+
+std::optional<SigmaScheduler> sdxl_scheduler_of(const GenerateParams& request) {
+    if (!request.scheduler) {
+        return request.scheduler_word.empty() ? std::optional<SigmaScheduler>{SigmaScheduler::Karras}
+                                              : std::nullopt;
+    }
+    if (*request.scheduler == SigmaScheduler::Normal || *request.scheduler == SigmaScheduler::Karras)
+        return request.scheduler;
+    return std::nullopt;
+}
+
+SigmaScheduler sdxl_scheduler(const GenerateParams& request) {
+    if (const auto scheduler = sdxl_scheduler_of(request)) return *scheduler;
+    throw JobFailure(ErrorReason::RequestInvalid,
+                     "invalid scheduler '" + scheduler_text(request) + "' for SDXL models");
+}
+
+std::string sampler_text(const GenerateParams& request) {
+    return request.sampler ? to_string(*request.sampler) : request.sampler_word;
+}
+
+std::string scheduler_text(const GenerateParams& request) {
+    return request.scheduler ? to_string(*request.scheduler) : request.scheduler_word;
+}
+
 std::pair<int, int> hires_ratio_size(const GenerateParams& req, int grid) {
     // (in double, and held inside what an int and any card can hold before it is rounded: a ratio no
     // boundary checked, infinite or not a number, gives the largest edge, never an overflow)
@@ -1147,25 +1183,11 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     (void)sigma_max; (void)sigma_min;   // txt2img scales by sigmas[0]; img2img/
                                         // hires now build from schedule_natural.
 
-    // REJECT an unparseable sampler/scheduler instead of silently substituting.
-    // `.value_or()` below meant a typo — or a sampler this family does not have
-    // — quietly ran euler_a/karras and reported SUCCESS, so a caller comparing
-    // two samplers could get identical images and no indication why. Anima
-    // already rejects; SDXL did not.
-    //
-    // Gated on the PARSERS, not on the advertised menu: the parsers accept every
-    // alias the menu does plus historical spellings, so this rejects only what
-    // genuinely cannot run. It is RequestInvalid (wire param_invalid)
-    // — terminal, never re-queued, so a permanent mismatch cannot drive a retry
-    // loop. An EMPTY string still takes the default, which is what a request
-    // that simply omits the field means.
-    if (!req.sampler.empty() && !parse_sampler(req.sampler))
-        throw JobFailure(ErrorReason::RequestInvalid, "invalid sampler '" + req.sampler + "' for SDXL models");
-    if (!req.scheduler.empty() && !parse_scheduler(req.scheduler))
-        throw JobFailure(ErrorReason::RequestInvalid, "invalid scheduler '" + req.scheduler + "' for SDXL models");
-    // Resolve sampler + scheduler from request (default = Euler A + Karras).
-    const auto sampler_choice   = parse_sampler(req.sampler).value_or(Sampler::EulerA);
-    const auto scheduler_choice = parse_scheduler(req.scheduler).value_or(SigmaScheduler::Karras);
+    // REJECT a sampler or schedule SDXL does not run instead of silently substituting: a typo, or a sampler
+    // this family does not have, once ran euler_a/karras and reported SUCCESS. RequestInvalid (wire
+    // param_invalid): terminal, never re-queued. A request that names none takes Euler a on Karras.
+    const auto sampler_choice   = request_sampler(req, ModelFamily::SDXL, Sampler::EulerA, "SDXL");
+    const auto scheduler_choice = sdxl_scheduler(req);
     spdlog::info("sampler={} scheduler={}",
                  to_string(sampler_choice), to_string(scheduler_choice));
     auto sigmas = build_sigmas_for_sampler(sampler_choice, scheduler_choice,
@@ -2040,13 +2062,11 @@ SDXLPipeline::generate_batch_no_decode(const std::vector<BaseDenoiseBatchItem>& 
     const auto* first_request = items.front().request;
     if (!first_request) throw std::logic_error("SDXL denoise batch has no request");
     const auto& first = *first_request;
+    // (none: a request SDXL refuses, which shares nothing)
     const auto sampler_of = [](const GenerateParams& request) {
-        return request.sampler.empty() ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(request.sampler);
+        return family_sampler(request, ModelFamily::SDXL, Sampler::EulerA);
     };
-    const auto scheduler_of = [](const GenerateParams& request) {
-        return request.scheduler.empty() ? std::optional<SigmaScheduler>{SigmaScheduler::Karras}
-                                         : parse_scheduler(request.scheduler);
-    };
+    const auto scheduler_of = [](const GenerateParams& request) { return sdxl_scheduler_of(request); };
     const auto resolved_prediction = [&](const GenerateParams& request) {
         return request.prediction == PredictionType::Epsilon && detected_v_prediction()
             ? PredictionType::VPrediction : request.prediction;

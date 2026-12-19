@@ -547,7 +547,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     if (veda_on) {
         plan::key_file(key, "veda_predictor", h3_dir() / tuning.h3_veda_predictor);
     }
-    key.choice("sampler", normalize_sampler_key(req.sampler));
+    key.choice("sampler", to_string(h3_sampler(req)));
     // (the steps are structure: FBCache's warmup and final-step rails make the passes differ, so the step
     // loop is not one repeated body; which sigmas are zero picks the samplers' branches)
     const auto& sigmas = pass.sigmas;
@@ -798,7 +798,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             H3VedaScope veda_scope(&veda);
             veda_planned = veda.enabled;
             auto output = h3_integrate_latents(video, refining ? kept_audio : audio, sigmas,
-                req.sampler, refining ? 1.0 : 4.0, h3_seed_plus(req.seed, refining ? 4 : 3), refining,
+                h3_sampler(req), refining ? 1.0 : 4.0, h3_seed_plus(req.seed, refining ? 4 : 3), refining,
                 [&](const torch::Tensor& v, const torch::Tensor& a, double sigma, int step) {
                     cache.step = step;
                     profile.step = step;

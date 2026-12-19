@@ -84,19 +84,50 @@ std::vector<double> flow_sgm_uniform_sigmas(int steps, double shift) {
     return sig;
 }
 
+// Normalize a user-supplied sampler name: lowercase, strip {-, _, ' '}, and FOLD
+// '+' → 'p'. Folds a few synonyms.
+//
+// '+' is folded to 'p', NOT stripped. In the A1111 display spelling the "++" of
+// "DPM++ 2M" IS the "pp" of the canonical "dpmpp_2m" — so "dpm++2m" must normalize
+// to "dpmpp2m" (stripping would give the wrong key "dpm2m", matching nothing).
+// No canonical name contains '+', so the fold collides with nothing. The one
+// folding both parsers use (parse_sampler, parse_scheduler), at the intake.
+static std::string normalize_sampler_key(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == ' ' || c == '-' || c == '_') continue;
+        if (c == '+') { out.push_back('p'); continue; }
+        out.push_back(ascii_lower(c));
+    }
+    return out;
+}
+
 const char* to_string(SigmaScheduler s) {
     switch (s) {
-        case SigmaScheduler::Normal: return "normal";
-        case SigmaScheduler::Karras: return "karras";
+        case SigmaScheduler::Normal:     return "normal";
+        case SigmaScheduler::Karras:     return "karras";
+        case SigmaScheduler::Beta:       return "beta";
+        case SigmaScheduler::Beta57:     return "beta57";
+        case SigmaScheduler::Simple:     return "simple";
+        case SigmaScheduler::SgmUniform: return "sgm_uniform";
+        case SigmaScheduler::Ltxv:       return "ltxv";
+        case SigmaScheduler::Manual:     return "manual";
     }
     return "?";
 }
 
 std::optional<SigmaScheduler> parse_scheduler(const std::string& s) {
-    auto k = ascii_lower(s);
-    if (k.empty() || k == "normal" || k == "default" || k == "linear" || k == "linspace")
-        return SigmaScheduler::Normal;
-    if (k == "karras") return SigmaScheduler::Karras;
+    // (the sampler key's folding: case, spaces, '-' and '_' -- "SGM Uniform" is "sgm_uniform")
+    const auto k = normalize_sampler_key(s);
+    if (k == "normal" || k == "default" || k == "linear" || k == "linspace") return SigmaScheduler::Normal;
+    if (k == "karras")                                                       return SigmaScheduler::Karras;
+    if (k == "beta")                                                         return SigmaScheduler::Beta;
+    if (k == "beta57")                                                       return SigmaScheduler::Beta57;
+    if (k == "simple")                                                       return SigmaScheduler::Simple;
+    if (k == "sgmuniform")                                                   return SigmaScheduler::SgmUniform;
+    if (k == "ltxv" || k == "ltxvscheduler")                                 return SigmaScheduler::Ltxv;
+    if (k == "manual")                                                       return SigmaScheduler::Manual;
     return std::nullopt;
 }
 
@@ -147,6 +178,9 @@ torch::Tensor linspace_sigmas(int steps, const DDPMSchedule& ddpm,
 torch::Tensor build_sigmas(SigmaScheduler sched, int steps,
                            const DDPMSchedule& ddpm, torch::Device device)
 {
+    // (the DDPM schedules: a flow family's ladders are its own, and SDXL's request rule admits only these two)
+    if (sched != SigmaScheduler::Normal && sched != SigmaScheduler::Karras)
+        throw std::logic_error(std::string("build_sigmas: '") + to_string(sched) + "' is not a DDPM schedule");
     if (sched == SigmaScheduler::Karras) {
         const double sigma_max = ddpm.sigmas[DDPMSchedule::num_timesteps - 1].item<double>();
         const double sigma_min = ddpm.sigmas[0].item<double>();
@@ -239,33 +273,11 @@ const char* to_string(Sampler s) {
         case Sampler::DPMPP_2S_A:   return "dpmpp_2s_a";
         case Sampler::UniPC:        return "unipc";
         case Sampler::DDIM:         return "ddim";
+        case Sampler::ErSde:        return "er_sde";
+        case Sampler::ResMultistep: return "res_multistep";
+        case Sampler::Lcm:          return "lcm";
     }
     return "?";
-}
-
-// Normalize a user-supplied sampler name: lowercase, strip {-, _, ' '}, and FOLD
-// '+' → 'p'. Folds a few synonyms.
-//
-// '+' is folded to 'p', NOT stripped. In the A1111 display spelling the "++" of
-// "DPM++ 2M" IS the "pp" of the canonical "dpmpp_2m" — so "dpm++2m" must normalize
-// to "dpmpp2m" (stripping would give the wrong key "dpm2m", matching nothing).
-// This matters because sampler_supported() compares normalize_sampler_key(user)
-// against normalize_sampler_key(menu entry), and the menu's canonical name is
-// "dpmpp_2m" -> "dpmpp2m". Previously '+' survived normalization, so "dpm++2m"
-// stayed "dpm++2m", never matched, and sampler_supported() rejected a name that
-// parse_sampler() accepts (it has explicit "dpm++..." branches). On Anima that is a
-// TERMINAL ParamInvalid throw (never retried) for a perfectly valid sampler.
-// No canonical name contains '+', so the fold collides with nothing — and it makes
-// every explicit "dpm++..." branch in parse_sampler() below redundant.
-std::string normalize_sampler_key(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if (c == ' ' || c == '-' || c == '_') continue;
-        if (c == '+') { out.push_back('p'); continue; }
-        out.push_back(ascii_lower(c));
-    }
-    return out;
 }
 
 std::optional<Sampler> parse_sampler(const std::string& s) {
@@ -281,6 +293,9 @@ std::optional<Sampler> parse_sampler(const std::string& s) {
     if (k == "dpmpp2sa" || k == "dpmpp2sancestral")              return Sampler::DPMPP_2S_A;
     if (k == "unipc")                                            return Sampler::UniPC;
     if (k == "ddim")                                             return Sampler::DDIM;
+    if (k == "ersde")                                            return Sampler::ErSde;
+    if (k == "resmultistep")                                     return Sampler::ResMultistep;
+    if (k == "lcm")                                              return Sampler::Lcm;
     return std::nullopt;
 }
 
@@ -291,16 +306,16 @@ const std::map<ModelFamily, std::vector<SamplerOption>>& sampler_menu() {
         // through parse_sampler / parse_scheduler; nn_seed marks the SDE combos
         // whose Brownian tree needs a non-negative seed.
         const std::vector<SamplerOption> sdxl = {
-            {"euler_a",      "",       "Euler a",             false},
-            {"euler_a",      "karras", "Euler a Karras",      false},
-            {"euler",        "",       "Euler",               false},
-            {"heun",         "",       "Heun",                false},
-            {"dpmpp_2m",     "karras", "DPM++ 2M Karras",     false},
-            {"dpmpp_2m_sde", "karras", "DPM++ 2M SDE Karras", true},
-            {"dpmpp_sde",    "karras", "DPM++ SDE Karras",    true},
-            {"dpmpp_2s_a",   "karras", "DPM++ 2S a Karras",   false},
-            {"unipc",        "",       "UniPC",               false},
-            {"ddim",         "",       "DDIM",                false},
+            {Sampler::EulerA, std::nullopt, "Euler a",             false},
+            {Sampler::EulerA, SigmaScheduler::Karras, "Euler a Karras",      false},
+            {Sampler::Euler, std::nullopt, "Euler",               false},
+            {Sampler::Heun, std::nullopt, "Heun",                false},
+            {Sampler::DPMPP_2M, SigmaScheduler::Karras, "DPM++ 2M Karras",     false},
+            {Sampler::DPMPP_2M_SDE, SigmaScheduler::Karras, "DPM++ 2M SDE Karras", true},
+            {Sampler::DPMPP_SDE, SigmaScheduler::Karras, "DPM++ SDE Karras",    true},
+            {Sampler::DPMPP_2S_A, SigmaScheduler::Karras, "DPM++ 2S a Karras",   false},
+            {Sampler::UniPC, std::nullopt, "UniPC",               false},
+            {Sampler::DDIM, std::nullopt, "DDIM",                false},
         };
         m[ModelFamily::SDXL] = sdxl;
         m[ModelFamily::SD15] = sdxl;
@@ -311,18 +326,18 @@ const std::map<ModelFamily, std::vector<SamplerOption>>& sampler_menu() {
         // recommended painterly curve) and karras (rho=7, ComfyUI's karras
         // scheduler on a flow model).
         const std::vector<SamplerOption> anima = {
-            {"er_sde",   "",       "ER SDE",            false},
-            {"er_sde",   "beta57", "ER SDE (beta57)",   false},
-            {"er_sde",   "karras", "ER SDE Karras",     false},
-            {"euler",    "",       "Euler",             false},
-            {"euler",    "beta57", "Euler (beta57)",    false},
-            {"euler",    "karras", "Euler Karras",      false},
-            {"euler_a",  "",       "Euler a",           false},
-            {"euler_a",  "beta57", "Euler a (beta57)",  false},
-            {"euler_a",  "karras", "Euler a Karras",    false},
-            {"dpmpp_2m", "",       "DPM++ 2M",          false},
-            {"dpmpp_2m", "beta57", "DPM++ 2M (beta57)", false},
-            {"dpmpp_2m", "karras", "DPM++ 2M Karras",   false},
+            {Sampler::ErSde, std::nullopt, "ER SDE",            false},
+            {Sampler::ErSde, SigmaScheduler::Beta57, "ER SDE (beta57)",   false},
+            {Sampler::ErSde, SigmaScheduler::Karras, "ER SDE Karras",     false},
+            {Sampler::Euler, std::nullopt, "Euler",             false},
+            {Sampler::Euler, SigmaScheduler::Beta57, "Euler (beta57)",    false},
+            {Sampler::Euler, SigmaScheduler::Karras, "Euler Karras",      false},
+            {Sampler::EulerA, std::nullopt, "Euler a",           false},
+            {Sampler::EulerA, SigmaScheduler::Beta57, "Euler a (beta57)",  false},
+            {Sampler::EulerA, SigmaScheduler::Karras, "Euler a Karras",    false},
+            {Sampler::DPMPP_2M, std::nullopt, "DPM++ 2M",          false},
+            {Sampler::DPMPP_2M, SigmaScheduler::Beta57, "DPM++ 2M (beta57)", false},
+            {Sampler::DPMPP_2M, SigmaScheduler::Karras, "DPM++ 2M Karras",   false},
             // Heun (and any predictor-corrector / 2-eval-per-step sampler) is DISABLED for Anima:
             // it calls the model twice per step, which FBCache (a per-step block cache, default-on
             // for Anima) can't track — the mismatched predictor/corrector states diverge to a black
@@ -335,14 +350,14 @@ const std::map<ModelFamily, std::vector<SamplerOption>>& sampler_menu() {
         // on the same schedule. Euler a and ER SDE use the rectified-flow noise.
         // sgm_uniform (ComfyUI's, owner 2026-12-15) is advertised so a bot sends it only to a
         // burrow that runs it.
-        m[ModelFamily::Moss] = { {"euler",    "", "Euler",    false},
-                      {"euler",    "sgm_uniform", "Euler SGM Uniform", false},
-                      {"euler_a",  "", "Euler a",  false},
-                      {"dpmpp_2m", "", "DPM++ 2M", false},
-                      {"er_sde",   "", "ER SDE",   false} };
+        m[ModelFamily::Moss] = { {Sampler::Euler, std::nullopt, "Euler",    false},
+                      {Sampler::Euler, SigmaScheduler::SgmUniform, "Euler SGM Uniform", false},
+                      {Sampler::EulerA, std::nullopt, "Euler a",  false},
+                      {Sampler::DPMPP_2M, std::nullopt, "DPM++ 2M", false},
+                      {Sampler::ErSde, std::nullopt, "ER SDE",   false} };
         // Z-Image / Flux2 still run a fixed Euler (sampler choice not wired yet).
         const std::vector<SamplerOption> flow = {
-            {"euler", "", "Euler", false},
+            {Sampler::Euler, std::nullopt, "Euler", false},
         };
         m[ModelFamily::ZImage] = flow;
         m[ModelFamily::Flux2]  = flow;
@@ -364,23 +379,22 @@ const std::map<ModelFamily, std::vector<SamplerOption>>& sampler_menu() {
         // is an ordinary flow latent on the video schedule (sigma*noise +
         // (1-sigma)*scale*x0, minimax_h3_dit.cpp), so re-noising it with unit noise
         // at the next video sigma is what LCM's CONST noise scaling does.
-        m[ModelFamily::MinimaxH3]     = { {"euler",         "",     "Euler",                false},
-                        {"euler",         "beta", "Euler (Beta)",         false},
-                        {"res_multistep", "",     "RES Multistep",        false},
-                        {"res_multistep", "beta", "RES Multistep (Beta)", false},
-                        {"lcm",           "",     "LCM",                  false} };
+        m[ModelFamily::MinimaxH3]     = { {Sampler::Euler, std::nullopt, "Euler",                false},
+                        {Sampler::Euler, SigmaScheduler::Beta, "Euler (Beta)",         false},
+                        {Sampler::ResMultistep, std::nullopt, "RES Multistep",        false},
+                        {Sampler::ResMultistep, SigmaScheduler::Beta, "RES Multistep (Beta)", false},
+                        {Sampler::Lcm, std::nullopt, "LCM",                  false} };
         return m;
     }();
     return kMenu;
 }
 
-bool sampler_supported(ModelFamily family, const std::string& sampler) {
+bool sampler_supported(ModelFamily family, Sampler sampler) {
     const auto& menu = sampler_menu();
     auto it = menu.find(family);
     if (it == menu.end()) return true;   // family not sampler-gated (legacy) → allow
-    const std::string want = normalize_sampler_key(sampler);
     for (const auto& o : it->second)
-        if (normalize_sampler_key(o.sampler) == want) return true;
+        if (o.sampler == sampler) return true;
     return false;
 }
 
@@ -1360,6 +1374,11 @@ torch::Tensor sample(
             // plumb ddim_eta through the request, swap this for the
             // request-supplied value.
             return sample_ddim(x_init, sigmas, denoise, generator, /*eta=*/0.0);
+        case Sampler::ErSde:
+        case Sampler::ResMultistep:
+        case Sampler::Lcm:
+            // (the flow families' integrators: their pipelines run them, and no family's rule passes one here)
+            throw std::logic_error(std::string("sample: '") + to_string(s) + "' is not a k-diffusion sampler");
     }
     throw std::runtime_error("sample: unknown sampler enum");
 }

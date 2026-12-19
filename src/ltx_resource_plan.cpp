@@ -394,7 +394,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                    blw = geometry.two_stage() ? plan_request.size("blw", geometry.blw) : lw,
                    audio = plan_request.size("audio", LtxAudioGeom::num_latents(geometry.frames, geometry.fps));
         key.count("passes", request.passes);
-        key.count("steps", request.steps).flag("scheduler_ltxv", ltx_scheduler_is_ltxv(request.scheduler));
+        key.count("steps", request.steps).flag("scheduler_ltxv", request.scheduler == SigmaScheduler::Ltxv);
         {
             // (which steps end at sigma 0, and which add ancestral noise: sample_dit's branches)
             std::string branches;

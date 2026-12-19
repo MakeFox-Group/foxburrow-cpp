@@ -1,5 +1,4 @@
 #include "foxburrow/failure.hpp"
-#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/model_file_unreadable.hpp"
@@ -218,11 +217,6 @@ const std::vector<double>& ltx_refine_sigmas() {
     return s;
 }
 
-bool ltx_scheduler_is_ltxv(const std::string& scheduler) {
-    const std::string s = ascii_lower(scheduler);
-    return s == "ltxv" || s == "ltxvscheduler" || s == "ltxv_scheduler";
-}
-
 std::vector<double> ltx_sigmas(int steps, int64_t tokens,
                                double base_shift, double max_shift,
                                bool stretch, double terminal,
@@ -328,19 +322,18 @@ namespace {
 // [ltx] eta; default 0.0 keeps the distilled behaviour unchanged.
 inline double ltx_eta() { return runtime_tuning().ltx_eta; }
 
-// Per-REQUEST eta: the sampler string finally means something. A non-ancestral
-// request ("euler") runs deterministic (eta 0); ancestral spellings — and the
-// empty/legacy default — keep the [ltx] eta, so the distilled path's behaviour
+// Per-REQUEST eta: the sampler finally means something. A non-ancestral
+// request (Euler) runs deterministic (eta 0); the ancestral samplers — and an
+// unnamed one (the bot names none) — keep the [ltx] eta, so the distilled path's behaviour
 // is bit-for-bit unchanged. This exists because the dev schedule is extremely
 // top-heavy (most steps make tiny sigma decrements) and ancestral noise
 // re-injects nearly everything those steps remove; the HIGH-quality path
 // therefore requests "euler" while distilled keeps euler_ancestral_cfg_pp.
 }  // namespace
 double ltx_eta_for(const GenerateParams& req) {
-    if (!req.sampler.empty()
-        && req.sampler.find("ancestral") == std::string::npos)
-        return 0.0;
-    return ltx_eta();
+    const bool unnamed = !req.sampler && req.sampler_word.empty();
+    if (unnamed || req.sampler == Sampler::EulerA || req.sampler == Sampler::DPMPP_2S_A) return ltx_eta();
+    return 0.0;
 }
 namespace {
 
@@ -472,7 +465,7 @@ std::vector<double> LtxPipeline::stage_sigmas(const GenerateParams& req, const G
     const auto& lt = runtime_tuning();
     return ltx_sigmas(req.steps, geo.base_tokens(), lt.ltx_sched_base_shift, lt.ltx_sched_max_shift,
                       lt.ltx_sched_stretch, lt.ltx_sched_terminal,
-                      /*manual_8step_ladder=*/!ltx_scheduler_is_ltxv(req.scheduler));
+                      /*manual_8step_ladder=*/req.scheduler != SigmaScheduler::Ltxv);
 }
 
 LtxPipeline::LatentDims LtxPipeline::LatentDims::of(const Geometry& geo) {
@@ -1027,7 +1020,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
         auto x = tok.tokens.to(torch::kFloat32);
 
         const auto& lt = runtime_tuning();
-        const bool use_ltxv = ltx_scheduler_is_ltxv(req.scheduler);
+        const bool use_ltxv = req.scheduler == SigmaScheduler::Ltxv;
         // The refinement runs the blueprint's own three steps from 0.85.
         const auto sig = stage_sigmas(req, geo, refining);
         const int steps = static_cast<int>(sig.size()) - 1;
@@ -1062,7 +1055,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
 
         spdlog::info("[ltx] schedule: {} ({} steps, scheduler='{}')",
                      refining ? "two-stage refinement" : use_ltxv ? "ltxv-formula" : "distilled-manual",
-                     steps, req.scheduler);
+                     steps, scheduler_text(req));
         {
             std::string lad;
             for (double v : sig) {

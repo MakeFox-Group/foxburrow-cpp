@@ -1,5 +1,4 @@
 #include "foxburrow/failure.hpp"
-#include "foxburrow/ascii_case.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
@@ -60,7 +59,7 @@
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/weight_manifest.hpp"
 #include "foxburrow/weight_transfer.hpp"
-#include "foxburrow/sampler.hpp"                // sample()/parse_sampler/sampler_supported — flow-match reuse
+#include "foxburrow/sampler.hpp"                // sample() and the k-diffusion samplers — flow-match reuse
 #include "foxburrow/stage_bus.hpp"              // stage_model_or, LoraBakeScope, ComponentLoadScope
 #include "foxburrow/stage_kind.hpp"             // StageKind::LOAD_DIT / LOAD_VAE / APPLY_LORA
 #include "foxburrow/t5_tokenizer.hpp"
@@ -198,14 +197,10 @@ std::vector<double> make_karras_sigmas(int steps) {
 // NOTE: this CHANGES Anima img2img/hires output for a given denoise value — it
 // now means what it means everywhere else. Visible change, not a refactor,
 // exactly as the SDXL convergence was.
-std::vector<double> build_anima_schedule_core(const std::string& scheduler, int steps,
+std::vector<double> build_anima_schedule_core(SigmaScheduler scheduler, int steps,
                                               float strength, bool truncate) {
-    std::string sched_norm;
-    for (char c : scheduler)
-        if (c != ' ' && c != '-' && c != '_')
-            sched_norm += ascii_lower(c);
-    auto sig = sched_norm == "beta57" ? make_beta57_sigmas(steps)
-             : sched_norm == "karras" ? make_karras_sigmas(steps)
+    auto sig = scheduler == SigmaScheduler::Beta57 ? make_beta57_sigmas(steps)
+             : scheduler == SigmaScheduler::Karras ? make_karras_sigmas(steps)
              : make_sigmas(steps);
     if (truncate) {
         const float s = std::clamp(strength, 0.0f, 1.0f);
@@ -219,12 +214,12 @@ std::vector<double> build_anima_schedule_core(const std::string& scheduler, int 
     return sig;
 }
 
-// The schedule this request asked for, or "" for Anima's default. GenerateParams
-// carries SDXL's "karras" default when the request names none; only an explicit
-// scheduler selects a non-default Anima schedule.
-const std::string& anima_scheduler(const GenerateParams& req) {
-    static const std::string kDefault;
-    return req.scheduler_requested ? req.scheduler : kDefault;
+// The schedule Anima runs for this request: Beta57 or Karras as named, else its default SGM-uniform ladder --
+// for an unnamed request, Normal and SgmUniform, and (as it always has; the bot's routing sends a leftover
+// word expecting the default: plan DESIGN 9.2 E8) any other word, which the sampling logs.
+SigmaScheduler anima_scheduler(const GenerateParams& req) {
+    if (req.scheduler == SigmaScheduler::Beta57 || req.scheduler == SigmaScheduler::Karras) return *req.scheduler;
+    return SigmaScheduler::SgmUniform;
 }
 
 // Base pass: truncate only for img2img (init_image present), keyed on denoising_strength.
@@ -1343,16 +1338,10 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // (alpha = 1 - sigma) — dispatched below. A sampler not offered for Anima is
     // rejected with a clean TERMINAL error ('invalid' → ParamInvalid, never
     // retried — so a permanent mismatch can't drive a re-queue loop).
-    if (!sampler_supported(ModelFamily::Anima, req.sampler))
-        throw JobFailure(ErrorReason::RequestInvalid, "invalid sampler '" + req.sampler + "' for Anima models");
-    // er_sde is a flow-match-native SDE that isn't in the k-diffusion Sampler enum,
-    // so detect it by normalized name.
-    std::string samp_norm;
-    for (char c : req.sampler)
-        if (c != ' ' && c != '-' && c != '_')
-            samp_norm += ascii_lower(c);
-    const bool is_er_sde = (samp_norm == "ersde");
-    const Sampler sampler_choice = parse_sampler(req.sampler).value_or(Sampler::Euler);
+    // (an unnamed request runs Euler a, as the request's old "euler_a" default did)
+    const Sampler sampler_choice = request_sampler(req, ModelFamily::Anima, Sampler::EulerA, "Anima");
+    // er_sde is the flow-match-native SDE, run here, not by the k-diffusion dispatcher.
+    const bool is_er_sde = sampler_choice == Sampler::ErSde;
 
     // The trailing 0.0 is the terminal step the k-diffusion samplers expect; for a full
     // (txt2img) schedule sig[0] == flow_time_shift(3,1) == 1.0, matching the unit-scale
@@ -1505,8 +1494,12 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     const double refine_s_noise = deterministic_refine ? 0.0 : 1.0;
     const double refine_eta     = deterministic_refine ? 0.0 : 1.0;
     spdlog::info("[anima-sample] sampler='{}' scheduler='{}' sigmas={} first={:.4f} second={:.4f}",
-                 req.sampler, anima_scheduler(req), sig.size(), sig.empty() ? 0.0 : sig[0],
+                 to_string(sampler_choice), to_string(anima_scheduler(req)), sig.size(), sig.empty() ? 0.0 : sig[0],
                  sig.size() > 1 ? sig[1] : 0.0);
+    if ((req.scheduler || !req.scheduler_word.empty()) && anima_scheduler(req) == SigmaScheduler::SgmUniform
+        && req.scheduler != SigmaScheduler::Normal && req.scheduler != SigmaScheduler::SgmUniform)
+        spdlog::warn("[anima-sample] the schedule '{}' is not one Anima runs: its default sgm_uniform ladder ran",
+                     scheduler_text(req));
     if (is_er_sde)
         // First-sigma offset = ModelSamplingDiscreteFlow(shift 3).percent_to_sigma(1e-4).
         x_final = sample_er_sde_rf(x_init, sigmas, denoise, &gen, refine_s_noise, /*max_stage=*/3,

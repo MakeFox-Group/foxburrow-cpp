@@ -403,7 +403,8 @@ namespace {
     X(hires_upscale, Key) X(hires_width, Size) X(hires_height, Size) X(hires_steps, Key)                   \
     X(hires_denoise, Key) X(hires_upscaler, Key)                                                            \
     X(cache_interval, Key) X(cache_branch_id, Key) X(hires_cache_interval, Key)                            \
-    X(prediction, Key) X(zsnr, Key) X(sampler, Key) X(scheduler, Key) X(scheduler_requested, Key)
+    X(prediction, Key) X(zsnr, Key) X(sampler, Key) X(sampler_word, Key) X(scheduler, Key)                 \
+    X(scheduler_word, Key)
 
 enum class ParamPlan { Key, Size, Irrelevant };
 
@@ -427,6 +428,12 @@ template <class T>
     requires(std::is_integral_v<T> || std::is_enum_v<T>)
 void key_param(plan::PlanKey& key, std::string_view name, T v) { key.count(name, static_cast<std::int64_t>(v)); }
 void key_param(plan::PlanKey& key, std::string_view name, const EncodedImageBytes& v) { key.flag(name, !v.empty()); }
+template <class T>
+    requires(std::is_enum_v<T>)
+void key_param(plan::PlanKey& key, std::string_view name, const std::optional<T>& v) {
+    key.flag(std::string(name) + ".set", v.has_value());
+    if (v) key.count(name, static_cast<std::int64_t>(*v));
+}
 void key_param(plan::PlanKey& key, std::string_view name, const std::vector<EncodedImageBytes>& v) {
     key.count(name, static_cast<std::int64_t>(v.size()));
     for (std::size_t i = 0; i < v.size(); ++i) key.flag(std::string(name) + "." + std::to_string(i), !v[i].empty());

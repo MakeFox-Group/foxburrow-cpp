@@ -1409,7 +1409,8 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             req.steps = fixed;
             if (req.hires_steps > 0) req.hires_steps = fixed;
             req.cfg_scale = 1.0f;
-            req.sampler = "euler";
+            req.sampler = Sampler::Euler;
+            req.sampler_word.clear();
         }
         // (a distilled name resolves to its base file under another name)
         if (parts.moss_distill_time) {

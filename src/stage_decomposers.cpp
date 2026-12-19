@@ -1638,9 +1638,8 @@ bool sdxl_denoise_fusion_candidate(const std::shared_ptr<Stage>& stage) {
     if (!denoise || !denoise->fusion_plain()) return false;
     const auto job = generate_job_for(*denoise);
     const auto request = params_copy_for(*job, denoise.get());
-    const auto sampler = request.sampler.empty()
-        ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(request.sampler);
-    return sampler && *sampler == Sampler::EulerA
+    const auto sampler = family_sampler(request, ModelFamily::SDXL, Sampler::EulerA);
+    return sampler == Sampler::EulerA
         && request.init_mask.empty()
         && request.subseed_strength == 0.0f && request.cache_interval <= 1
         && (!denoise->fusion_hires() || request.hires_cache_interval <= 1)
@@ -1658,10 +1657,10 @@ static bool sdxl_denoise_stages_match(const SdxlDenoiseStage& a, const SdxlDenoi
 static bool sdxl_denoise_structure_matches(const GenerateParams& ar, const GenerateParams& br) {
     if (!ar.prepared_sdxl || !br.prepared_sdxl
         || ar.prepared_sdxl->commitment() != br.prepared_sdxl->commitment()) return false;
-    const auto as = ar.sampler.empty() ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(ar.sampler);
-    const auto bs = br.sampler.empty() ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(br.sampler);
-    const auto ac = ar.scheduler.empty() ? std::optional<SigmaScheduler>{SigmaScheduler::Karras} : parse_scheduler(ar.scheduler);
-    const auto bc = br.scheduler.empty() ? std::optional<SigmaScheduler>{SigmaScheduler::Karras} : parse_scheduler(br.scheduler);
+    const auto as = family_sampler(ar, ModelFamily::SDXL, Sampler::EulerA);
+    const auto bs = family_sampler(br, ModelFamily::SDXL, Sampler::EulerA);
+    const auto ac = sdxl_scheduler_of(ar);
+    const auto bc = sdxl_scheduler_of(br);
     return as && bs && ac && bc && *as == *bs && *ac == *bc
         && ar.width == br.width && ar.height == br.height && ar.steps == br.steps
         && ar.prediction == br.prediction && ar.zsnr == br.zsnr
@@ -3228,7 +3227,8 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
         request.resolved_loras = prepared->loras;
         request.hires_upscale = 1.0f;
         request.hires_width = request.hires_height = 0;
-        request.sampler = "euler";
+        request.sampler = Sampler::Euler;
+        request.sampler_word.clear();
         // A full MOSS job runs guided (any CFG but 1, negative branch on): the figure is for such a
         // job, so a CFG 1 request asking first does not set a ceiling no guided job reaches. (The
         // distilled variant never guides; its own key.)

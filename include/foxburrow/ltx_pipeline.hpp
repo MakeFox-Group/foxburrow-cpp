@@ -114,8 +114,9 @@ const std::vector<double>& ltx_distilled_sigmas();
 // The blueprint's SECOND pass, run after the x2 latent upsample. Three steps,
 // starting at 0.85 — it is a refinement, not a re-generation.
 const std::vector<double>& ltx_refine_sigmas();
-// The ancestral eta a request samples with: 0 for a named non-ancestral sampler, else [ltx] eta (the planner
-// keys it: at 0 the sampler draws no ancestral noise).
+// The ancestral eta a request samples with: [ltx] eta for an unnamed sampler or an ancestral one (Euler a,
+// DPM++ 2S a), else 0 (the planner keys it: at 0 the sampler draws no ancestral noise). (The schedule: the
+// LTXVScheduler formula for SigmaScheduler::Ltxv, the distilled manual ladder for anything else.)
 double ltx_eta_for(const GenerateParams& req);
 
 // manual_8step_ladder: when true (the historical default) an 8-step job returns
@@ -127,11 +128,6 @@ std::vector<double> ltx_sigmas(int steps, int64_t tokens,
                                double base_shift = 0.95, double max_shift = 2.05,
                                bool stretch = true, double terminal = 0.1,
                                bool manual_8step_ladder = true);
-
-// True when the scheduler string selects the LTXVScheduler formula ("ltxv" /
-// "ltxvscheduler", case-insensitive). Anything else — including the empty
-// string and the SDXL default "karras" — keeps the distilled manual ladder.
-bool ltx_scheduler_is_ltxv(const std::string& scheduler);
 
 // [B,T,C,h,w] latent -> [B, T*h*w, C] tokens, plus a [3, L] (t,h,w) position grid.
 struct LtxTokens {

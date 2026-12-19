@@ -94,7 +94,10 @@ std::optional<DitShape> dit_shape_for(const GenerateParams& params, ModelFamily 
                 + "|passes=" + passes
                 + "|refine=" + std::to_string(params.refine_steps) + "@" + milli(params.refine_sigma)
                 + "|steps=" + std::to_string(params.steps)
-                + "|sampler=" + params.sampler + "/" + params.scheduler
+                // (the words the record has always held: an unnamed sampler and schedule were the struct's
+                //  "euler_a" and "karras" defaults until E8, so the records written before still match)
+                + "|sampler=" + (params.sampler || !params.sampler_word.empty() ? sampler_text(params) : "euler_a")
+                + "/" + (params.scheduler || !params.scheduler_word.empty() ? scheduler_text(params) : "karras")
                 + "|shift=" + milli(params.flow_shift)
                 + "|cfg=" + milli(params.cfg_scale)
                 + "|frames=" + std::to_string(params.frames) + "@" + std::to_string(params.fps)

@@ -554,8 +554,25 @@ Work is engine-first within a tier so one build and one test round cover as much
       the stage's committed plan or `build.cards`; publish checks each forecast. The audit lost its
       notes for the slot mappings, the store symmetry and the scheduler sequences at a compaction and
       reports them only as "no defect recorded": T1, T4 and the store round trip are their check.
-    - OWED: step 9's measurement, the audit of step 8 with audit 1's fixes (running), one build, T1 to
-      T8.
+    - AUDIT 3 (Sonnet, step 8 and audit 1's fixes, 12-18): audit 1's fixes all confirmed correct. Step
+      8: 1 compile error, 1 HIGH, 4 MEDIUM, 6 LOW, 1 NIT, ALL FIXED:
+      main.cpp lacked plan_cache.hpp; the choice of probes ran inside the Placement build before it was
+      reported, unbounded in the history: now its own Probe-class task (`PlanTask::select`), at most 64
+      probes a build; a refusal of one size (`key_differs`: a width's residue of 8 is in the key;
+      `bindings_differ`; `exact_tier`) silenced the whole stage: only `no_explicit_planner`,
+      `unknown_symbol`, `not_plannable` and a failure do now, and every probe that ran is remembered
+      (`probe_done_`), so a size whose tile key the planner does not ask is probed once, not after every
+      traced build; `would_trace` passed when ANY variant was covered where `plan_stage` uses the FIRST
+      that applies (the design's C2 text had the same gap): now that variant's R3 alone, under the
+      entry's lock with no copy, returning a bool; the work queue was asked under `plan_mu_`: removed;
+      a failing probe warned per size: once, then the stage is probed no more; the history counted per
+      request (a job's size once or twice by its tile verdict, and again by a build made ahead): now
+      once per ordinary build, by the plan worker, only for a stage that can be probed
+      (`plan::note_bindings`), 4,096 sizes kept per op; one probe runs at a time (`probes_running_`);
+      a probe is dropped for a failed or cancelled stage; the history file is not rewritten when it
+      holds another version's lines.
+    - OWED: step 9's measurement, an audit of audit 3's fixes and 2.4-a (running beside the build), one
+      build, T1 to T8.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

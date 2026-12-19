@@ -199,14 +199,20 @@ public:
 private:
     const PlanProbe* previous_;
 };
-// Why a job of `key` (a template key's text) at `bindings` would run a full trace now ("no variant yet", a
-// guard, an R3 entry: plan_stage's own reasons), or nothing when a variant's guards and R3 pass. No operator
-// is prepared. A key served by exact traces only is never probed: nothing.
-std::optional<std::string> would_trace(const std::string& key, std::span<const std::int64_t> bindings);
+// Whether a job of `key` (a template key's text) at `bindings` would run a full trace now, by plan_stage's
+// own rule: the FIRST variant whose guards pass is the one it would use, and it traces when that variant's
+// R3 lacks these sizes (or no variant applies, or the key has none yet). No operator is prepared. A key
+// served by exact traces only is never probed: false.
+bool would_trace(const std::string& key, std::span<const std::int64_t> bindings);
 // The binding history (<cache dir>/plan_bindings.tsv): the sizes this burrow's jobs have asked of each
 // (family, op, symbol names), with their counts. It does not depend on the build, so a new build, cold in the
 // plan store, still knows which sizes to cover first. Sizes only: no user text.
 void configure_binding_history(const std::filesystem::path& file);
+// One job's stage asked (family, op) at these sizes: counted once per build, by the scheduler's plan worker,
+// for a stage that can be probed (never by plan_stage: one build asks several keys of an op, and placement
+// and a build made ahead ask the same sizes again).
+void note_bindings(const std::string& family, const std::string& op, const std::vector<std::string>& symbols,
+                   const std::vector<std::int64_t>& bindings);
 // The history's sizes for (family, op, symbols), most asked first, then most recent.
 std::vector<std::vector<std::int64_t>> binding_history(const std::string& family, const std::string& op,
                                                        const std::vector<std::string>& symbols);

@@ -299,6 +299,13 @@ private:
     // waits for always finds one. The class is the task's, never the job's: an admin's job has none of its own.
     enum class PlanTaskClass : std::uint8_t { Fanout, Placement, Ahead, Background, Probe };
     static constexpr std::size_t kPlanTaskClasses = 5;
+    // What a build that traced asked, for the choice of its probes: the keys and their symbols' names
+    // (PlanProbe's), their family and op, and the sizes the build asked itself.
+    struct ProbeSelection {
+        std::vector<std::string> keys, symbols;
+        std::string family, op;
+        std::vector<std::vector<std::int64_t>> built;
+    };
     struct PlanTask {
         std::shared_ptr<Stage> stage;
         int lane = -1;
@@ -321,7 +328,16 @@ private:
         // while queued or running (probe_queued_).
         std::shared_ptr<const plan::PlanProbe> probe{};
         std::string probe_id{};
+        // The choice of a build's probes (also PlanTaskClass::Probe, so off the build's own path): which of
+        // the history's sizes would still be traced, most asked first, at most kProbesPerBuild.
+        std::shared_ptr<const ProbeSelection> select{};
     };
+    static constexpr std::size_t kProbesPerBuild = 64;
+    // under plan_mu_: the probes that ran (key, card and sizes: traced, covered or refused for those sizes;
+    // not asked again), and the Probe-class tasks running (one at a time: a probe's trace is CPU beside its
+    // own job's host thread).
+    std::unordered_set<std::string> probe_done_;
+    std::size_t probes_running_ = 0;
     // under plan_mu_: the probes queued or running (key and sizes), and the stages whose probes were refused
     // (their planner cannot make one: asked no more).
     std::unordered_set<std::string> probe_queued_;

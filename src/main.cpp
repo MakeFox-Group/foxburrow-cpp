@@ -8,6 +8,7 @@
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
+#include "foxburrow/plan_cache.hpp"   // plan::configure_binding_history
 #include "foxburrow/plan_store.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 // foxburrow-cpp daemon entry point.

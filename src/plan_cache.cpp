@@ -959,6 +959,7 @@ struct BindingHistory {
         std::uint64_t count = 0;
         std::int64_t last = 0;
     };
+    static constexpr std::size_t kTuples = 4096;   // (sizes kept per (family, op, names))
     std::mutex mu;
     std::filesystem::path file;
     // (family \t op \t names) -> values -> seen
@@ -983,25 +984,6 @@ struct BindingHistory {
                 std::to_string(seen.last)};
     }
 };
-
-void note_bindings(const PlanRequest& request) {
-    std::vector<std::string> names;
-    for (const auto& symbol : request.symbols) names.push_back(symbol.name);
-    const auto joined = BindingHistory::joined(names);
-    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    auto& history = BindingHistory::instance();
-    std::lock_guard lock(history.mu);
-    auto& seen = history.seen[request.key.family() + "\t" + request.key.op() + "\t" + joined][request.bindings];
-    ++seen.count;
-    seen.last = now;
-    // (under the lock: the file's lines in the order of the counts; rare, a line per doubling)
-    if (std::has_single_bit(seen.count))
-        measurement_table::append(history.file,
-                                  BindingHistory::line(request.key.family(), request.key.op(), joined,
-                                                       request.bindings, seen),
-                                  "plan binding history");
-}
 
 thread_local const PlanProbe* active_probe = nullptr;
 
@@ -1108,31 +1090,50 @@ PlanProbeScope::PlanProbeScope(const PlanProbe* probe) : previous_(active_probe)
 PlanProbeScope::~PlanProbeScope() { active_probe = previous_; }
 const PlanProbe* PlanProbeScope::current() { return active_probe; }
 
-std::optional<std::string> would_trace(const std::string& key, std::span<const std::int64_t> bindings) {
+bool would_trace(const std::string& key, std::span<const std::int64_t> bindings) {
     const auto entry = Cache::instance().known_entry(key);
-    if (!entry) return "no variant yet";
-    std::vector<VariantState> variants;
-    {
-        std::lock_guard lock(entry->mu);
-        if (entry->exact_only) return std::nullopt;
-        variants = entry->variants;
-    }
-    std::string reason = "no variant yet";
-    for (std::size_t i = 0; i < variants.size(); ++i) {
-        const auto& state = variants[i];
+    if (!entry) return true;
+    // (under the entry's lock: arithmetic over the variant's formulas, no operator prepared, no copy of the
+    //  variants' verified sets)
+    std::lock_guard lock(entry->mu);
+    if (entry->exact_only) return false;
+    for (const auto& state : entry->variants) {
         // (not this key's symbols: no job of it has these sizes, and no probe)
-        if (state.variant->pool().symbols().size() != bindings.size()) return std::nullopt;
-        std::string why;
+        if (state.variant->pool().symbols().size() != bindings.size()) return false;
         try {
             const auto covered = state.variant->evaluate(bindings, -1, nullptr, nullptr, true, true);
-            why = !covered.applies ? covered.reason : r3_missing(state, covered.signature, bindings, state.variant->pool());
-        } catch (const std::exception& e) {
-            why = std::string("variant not used: ") + e.what();
+            if (!covered.applies) continue;
+            // (the variant plan_stage would use: the first that applies)
+            return !r3_missing(state, covered.signature, bindings, state.variant->pool()).empty();
+        } catch (const std::exception&) {
+            return true;   // (a variant that cannot be evaluated is not used: plan_stage traces)
         }
-        if (why.empty()) return std::nullopt;
-        if (i == 0) reason = "variant 1: " + why.substr(0, 120);
     }
-    return reason;
+    return true;
+}
+
+void note_bindings(const std::string& family, const std::string& op, const std::vector<std::string>& symbols,
+                   const std::vector<std::int64_t>& bindings) {
+    const auto joined = BindingHistory::joined(symbols);
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    auto& history = BindingHistory::instance();
+    std::lock_guard lock(history.mu);
+    auto& tuples = history.seen[family + "\t" + op + "\t" + joined];
+    // (bounded: the least asked tuple, the oldest among those, makes room; its line stays in the file until
+    //  the next start's compaction reads it back at its last count)
+    if (tuples.size() >= BindingHistory::kTuples && !tuples.count(bindings)) {
+        tuples.erase(std::ranges::min_element(tuples, [](const auto& a, const auto& b) {
+            return a.second.count != b.second.count ? a.second.count < b.second.count : a.second.last < b.second.last;
+        }));
+    }
+    auto& seen = tuples[bindings];
+    ++seen.count;
+    seen.last = now;
+    // (under the lock: the file's lines in the order of the counts; rare, a line per doubling)
+    if (std::has_single_bit(seen.count))
+        measurement_table::append(history.file, BindingHistory::line(family, op, joined, bindings, seen),
+                                  "plan binding history");
 }
 
 void configure_binding_history(const std::filesystem::path& file) {
@@ -1154,8 +1155,10 @@ void configure_binding_history(const std::filesystem::path& file) {
         return values;
     };
     std::size_t lines = 0;
+    bool foreign = false;   // (a line of another version: a newer build's, kept: the file is not rewritten)
     for (const auto& fields : measurement_table::read(file)) {
         ++lines;
+        if (fields.size() >= 2 && fields[0] == "binding" && fields[1] != "1") foreign = true;
         if (fields.size() != 8 || fields[0] != "binding" || fields[1] != "1") continue;
         const auto values = numbers(fields[5]);
         const auto count = numbers(fields[6]);
@@ -1173,7 +1176,9 @@ void configure_binding_history(const std::filesystem::path& file) {
             compacted.push_back(BindingHistory::line(name.substr(0, first), name.substr(first + 1, second - first - 1),
                                                      name.substr(second + 1), values, seen));
     }
-    if (lines > compacted.size()) (void)measurement_table::rewrite(file, compacted, "plan binding history");
+    // (one line a tuple again; only the daemon opens this file, main.cpp, so no other process's lines are lost)
+    if (!foreign && lines > compacted.size())
+        (void)measurement_table::rewrite(file, compacted, "plan binding history");
 }
 
 std::vector<std::vector<std::int64_t>> binding_history(const std::string& family, const std::string& op,
@@ -1373,7 +1378,6 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     // is noted and run when the scope replays (DeferredPlanChecks); a replay's use is not counted again.
     std::uint64_t generation;
     bool check_due = false;
-    bool asked_by_a_job = false;   // (a plan worker's build of a job's stage: not placement's reads, not a probe)
     std::string answer_key;   // (the memo's key for this tier's answers: templated_memo_key)
     {
         std::lock_guard lock(entry->mu);
@@ -1384,7 +1388,6 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             check_due = deferred->take(memo_key, generation);
         } else if (!probe) {
             ++entry->uses;
-            asked_by_a_job = PlanWorkerScope::active() && !PlanNoTraceScope::active();
             if (!entry->checking && entry->uses >= entry->next_check && PlanWorkerScope::active()) {
                 const std::weak_ptr<TemplateEntry> weak = entry;
                 const bool noted = deferred && deferred->note(memo_key, generation, [weak] {
@@ -1398,8 +1401,6 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             }
         }
     }
-    // (the sizes jobs ask of this op: what its coverage probes trace first, binding_history)
-    if (asked_by_a_job && !request.per_stage && request.memoize && !request.symbols.empty()) note_bindings(request);
     const auto end_check = [&] {   // (with the entry locked)
         if (!check_due) return;
         entry->checking = false;

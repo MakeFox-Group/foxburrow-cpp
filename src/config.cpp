@@ -776,20 +776,40 @@ void validate_numeric_ranges(const Config& c) {
 
 }  // namespace
 
+namespace {
+// The [server] log keys: THE one parse, for load_config_from_ini and load_log_config alike.
+void parse_log_keys(const Section& s, ServerConfig& server) {
+    server.log_level = get_or<std::string>(s, "log_level", server.log_level);
+    const std::set<std::string> levels{
+        "trace", "debug", "info", "warning", "error", "critical", "off"};
+    if (!levels.contains(server.log_level))
+        throw std::runtime_error("config: [server] log_level must be trace, debug, "
+                                 "info, warning, error, critical, or off");
+    server.log_dir = get_or<std::string>(s, "log_dir", server.log_dir);
+    if (server.log_dir.empty())
+        throw std::runtime_error("config: [server] log_dir must not be empty");
+    server.log_keep_gib = get_or<int>(s, "log_keep_gib", server.log_keep_gib);
+    if (server.log_keep_gib < 0)
+        throw std::runtime_error("config: [server] log_keep_gib must be 0 (keep everything) or more");
+}
+}  // namespace
+
+ServerConfig load_log_config(const std::filesystem::path& path) {
+    const auto ini = parse_ini(path);
+    ServerConfig server;
+    if (const auto* s = find_section(ini, "server")) parse_log_keys(*s, server);
+    return server;
+}
+
 Config load_config_from_ini(const std::filesystem::path& path) {
     auto ini = parse_ini(path);
     Config c;
 
     if (auto* s = find_section(ini, "server")) {
         c.server.address        = get_or<std::string>(*s, "address",        c.server.address);
-        c.server.log_level      = get_or<std::string>(*s, "log_level", c.server.log_level);
+        parse_log_keys(*s, c.server);
         c.server.stage_output_fingerprints = get_or<bool>(*s, "stage_output_fingerprints", c.server.stage_output_fingerprints);
         c.server.kernel_profile_path = get_or<std::string>(*s, "kernel_profile_path", c.server.kernel_profile_path);
-        const std::set<std::string> levels{
-            "trace", "debug", "info", "warning", "error", "critical", "off"};
-        if (!levels.contains(c.server.log_level))
-            throw std::runtime_error("config: [server] log_level must be trace, debug, "
-                                     "info, warning, error, critical, or off");
         c.server.port           = get_or<int>(*s, "port",                   c.server.port);
         c.server.io_threads     = get_or<int>(*s, "io_threads",             c.server.io_threads);
         c.server.hasher_threads = get_or<int>(*s, "hasher_threads",         c.server.hasher_threads);

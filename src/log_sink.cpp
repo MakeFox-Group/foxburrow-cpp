@@ -1,0 +1,404 @@
+#include "foxburrow/log_sink.hpp"
+
+#include "foxburrow/config.hpp"
+#include "foxburrow/crash_context.hpp"
+#include "foxburrow/file_publish.hpp"   // reap_oldest_used: the one oldest-first reaper
+
+#include <spdlog/pattern_formatter.h>
+#include <spdlog/sinks/sink.h>
+#include <spdlog/spdlog.h>
+
+#include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <ctime>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <regex>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace foxburrow::log {
+namespace {
+
+// Every line carries its full date: segments of many runs sit side by side, and a time alone matches the same
+// minute of every earlier day. THE pattern (moved here from main.cpp).
+constexpr const char* kPattern = "[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] %v";
+constexpr const char* kLink = "foxburrowd.log";
+constexpr std::uint64_t kDefaultCap = 256ull << 20;   // the default budget's 32nd: log_keep_gib = 0's segment size
+
+// A segment's name: owned by the engine and the reader (daemon_log.py) alike. Nothing else is ever read as one,
+// counted or removed.
+const std::regex& segment_pattern() {
+    static const std::regex pattern(R"(^foxburrowd-(\d{8}T\d{6}Z)-(\d{4,})\.log$)");
+    return pattern;
+}
+
+std::string utc_stamp(std::time_t t) {
+    std::tm tm{};
+    gmtime_r(&t, &tm);
+    char text[32];
+    std::strftime(text, sizeof text, "%Y%m%dT%H%M%SZ", &tm);
+    return text;
+}
+
+std::string utc_offset() {
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&now, &tm);
+    const long minutes = tm.tm_gmtoff / 60;
+    char text[16];
+    std::snprintf(text, sizeof text, "%c%02ld:%02ld", minutes < 0 ? '-' : '+', std::labs(minutes) / 60,
+                  std::labs(minutes) % 60);
+    return text;
+}
+
+std::string segment_name(const std::string& run, unsigned seq) {
+    char text[16];
+    std::snprintf(text, sizeof text, "%04u", seq);
+    return "foxburrowd-" + run + "-" + text + ".log";
+}
+
+// The whole buffer, looping on short writes and EINTR; 0 or the errno that stopped it.
+int write_all(int fd, const char* data, std::size_t size) {
+    while (size > 0) {
+        const auto n = ::write(fd, data, size);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return errno;
+        }
+        data += n;
+        size -= static_cast<std::size_t>(n);
+    }
+    return 0;
+}
+
+class SegmentSink final : public spdlog::sinks::sink {
+public:
+    SegmentSink(std::filesystem::path dir, int dirfd, std::string run, std::uint64_t keep_bytes)
+        : dir_(std::move(dir)), dirfd_(dirfd), run_(std::move(run)), keep_bytes_(keep_bytes),
+          segment_cap_(keep_bytes ? keep_bytes / 32 : kDefaultCap),
+          formatter_(std::make_unique<spdlog::pattern_formatter>(kPattern)) {}
+
+    // The run's first segment: opened, headed, made fds 1 and 2, the symlink pointed at it. Throws.
+    void start() {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto name = segment_name(run_, 1);
+        const int fd = ::openat(dirfd_, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            if (errno == EEXIST)
+                throw std::runtime_error("log segment " + name + " already exists: another foxburrowd started in "
+                                         "this second on this log directory");
+            throw std::runtime_error("cannot open log segment " + (dir_ / name).string() + ": " + std::strerror(errno));
+        }
+        seq_ = 1;
+        segment_ = name;
+        segment_bytes_ = write_header_(fd, "none");
+        if (::dup2(fd, STDOUT_FILENO) < 0 || ::dup2(fd, STDERR_FILENO) < 0) {
+            const int err = errno;
+            ::close(fd);
+            throw std::runtime_error(std::string("cannot point stdout and stderr at the log segment: ") + std::strerror(err));
+        }
+        ::close(fd);
+        if (!point_link_(name))
+            throw std::runtime_error("cannot point " + (dir_ / kLink).string() + " at " + name + ": " + std::strerror(errno));
+        segment_bytes_atomic_.store(segment_bytes_, std::memory_order_relaxed);
+        reap_due_.store(true, std::memory_order_relaxed);
+    }
+
+    void log(const spdlog::details::log_msg& msg) override {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            spdlog::memory_buf_t line;
+            formatter_->format(msg, line);
+            if (segment_bytes_ > 0 && segment_bytes_ + line.size() > next_rotation_at_()) rotate_locked_();
+            write_line_locked_(line.data(), line.size());
+        }
+        if (reap_due_.exchange(false)) reap_();
+    }
+
+    void flush() override {}   // every line is in the kernel when log() returns
+
+    void set_pattern(const std::string& pattern) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        formatter_ = std::make_unique<spdlog::pattern_formatter>(pattern);
+    }
+
+    void set_formatter(std::unique_ptr<spdlog::formatter> formatter) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        formatter_ = std::move(formatter);
+    }
+
+    // The boot reap's result, for the one boot line about the kept history.
+    void reap_now() { reap_due_.store(false); reap_(); }
+
+    nlohmann::json status() const {
+        nlohmann::json out;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            out["segment"] = segment_;
+        }
+        out["dir"] = dir_.string();
+        out["run"] = run_;
+        out["segment_bytes"] = segment_bytes_atomic_.load(std::memory_order_relaxed);
+        out["kept_bytes"] = kept_bytes_.load(std::memory_order_relaxed);
+        out["keep_bytes"] = keep_bytes_;
+        out["segments"] = segments_.load(std::memory_order_relaxed);
+        out["lost_lines"] = lost_lines_.load(std::memory_order_relaxed);
+        out["lost_bytes"] = lost_bytes_.load(std::memory_order_relaxed);
+        out["rotation_failures"] = rotation_failures_.load(std::memory_order_relaxed);
+        out["symlink_failures"] = symlink_failures_.load(std::memory_order_relaxed);
+        return out;
+    }
+
+    std::string oldest_kept() const {
+        std::lock_guard<std::mutex> lk(scan_mu_);
+        return oldest_;
+    }
+
+private:
+    // A line in the one pattern, written straight to `fd` (not through spdlog): the header, the footer, the loss
+    // report. Returns its size.
+    std::size_t write_raw_line_(int fd, spdlog::level::level_enum level, const std::string& text) {
+        spdlog::memory_buf_t line;
+        formatter_->format(spdlog::details::log_msg("", level, text), line);
+        (void)write_all(fd, line.data(), line.size());
+        return line.size();
+    }
+
+    std::size_t write_header_(int fd, const std::string& previous) {
+        char host[256] = {};
+        (void)::gethostname(host, sizeof host - 1);
+        std::error_code ec;
+        const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+        struct stat st{};
+        const bool stat_ok = !ec && ::stat(exe.c_str(), &st) == 0;
+        return write_raw_line_(fd, spdlog::level::info,
+            "[log] segment " + std::to_string(seq_) + " of run " + run_ + " pid=" + std::to_string(::getpid()) +
+            " host=" + host + " exe=" + (ec ? std::string("?") : exe.string()) +
+            " exe_mtime=" + (stat_ok ? utc_stamp(st.st_mtime) : std::string("?")) + " utc_offset=" + utc_offset() +
+            " previous=" + previous + " log_keep_gib=" + std::to_string(keep_bytes_ >> 30) +
+            " segment_cap_mib=" + std::to_string(segment_cap_ >> 20));
+    }
+
+    // Where the live segment is next closed: at the cap, or (after a failed attempt) another cap's worth later, so
+    // a full disk costs one openat a cap's worth of lines, not one a line.
+    std::uint64_t next_rotation_at_() const { return segment_cap_ * (1 + failed_attempts_); }
+
+    void write_line_locked_(const char* data, std::size_t size) {
+        if (const int err = write_all(STDOUT_FILENO, data, size); err != 0) {
+            lost_lines_.fetch_add(1, std::memory_order_relaxed);
+            lost_bytes_.fetch_add(size, std::memory_order_relaxed);
+            ++unreported_lines_;
+            unreported_bytes_ += size;
+            last_errno_ = err;
+            return;
+        }
+        segment_bytes_ += size;
+        if (unreported_lines_ > 0) {
+            // The first line that could be written after a loss says so (cumulative counts are in status).
+            segment_bytes_ += write_raw_line_(STDOUT_FILENO, spdlog::level::warn,
+                "[log] " + std::to_string(unreported_lines_) + " line(s), " + std::to_string(unreported_bytes_) +
+                " bytes lost before this line: " + std::strerror(last_errno_));
+            unreported_lines_ = 0;
+            unreported_bytes_ = 0;
+        }
+        segment_bytes_atomic_.store(segment_bytes_, std::memory_order_relaxed);
+    }
+
+    void rotate_locked_() {
+        const auto name = segment_name(run_, seq_ + 1);
+        const int fd = ::openat(dirfd_, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            // No rotation: the live segment takes the lines (it can pass the cap); said in it, and counted.
+            rotation_failures_.fetch_add(1, std::memory_order_relaxed);
+            ++failed_attempts_;
+            segment_bytes_ += write_raw_line_(STDOUT_FILENO, spdlog::level::warn,
+                "[log] cannot open next segment " + name + ": " + std::strerror(errno) + "; writing on in " + segment_);
+            return;
+        }
+        const auto previous = segment_;
+        ++seq_;
+        failed_attempts_ = 0;
+        const auto header = write_header_(fd, previous);
+        // The old segment's last line names its successor; then fds 1 and 2 move (a concurrent raw write to fd 2
+        // lands wholly in one file or the other).
+        (void)write_raw_line_(STDOUT_FILENO, spdlog::level::info, "[log] segment continues in " + name);
+        const bool moved = ::dup2(fd, STDOUT_FILENO) >= 0 && ::dup2(fd, STDERR_FILENO) >= 0;
+        ::close(fd);
+        if (!moved) {
+            // fds 1 and 2 still name the old segment: it stays the live one, and says so.
+            rotation_failures_.fetch_add(1, std::memory_order_relaxed);
+            ++failed_attempts_;
+            --seq_;
+            segment_bytes_ += write_raw_line_(STDOUT_FILENO, spdlog::level::warn,
+                "[log] cannot move stdout and stderr to " + name + ": " + std::strerror(errno) + "; writing on in " +
+                previous);
+            return;
+        }
+        segment_ = name;
+        segment_bytes_ = header;
+        if (!point_link_(name)) {
+            symlink_failures_.fetch_add(1, std::memory_order_relaxed);
+            segment_bytes_ += write_raw_line_(STDOUT_FILENO, spdlog::level::warn,
+                std::string("[log] cannot point ") + kLink + " at " + name + ": " + std::strerror(errno));
+        }
+        reap_due_.store(true, std::memory_order_relaxed);
+    }
+
+    // The symlink, relative, replaced atomically (a temp link renamed over it).
+    bool point_link_(const std::string& target) {
+        const auto temp = ".foxburrowd.log." + std::to_string(::getpid()) + ".tmp";
+        ::unlinkat(dirfd_, temp.c_str(), 0);
+        if (::symlinkat(target.c_str(), dirfd_, temp.c_str()) != 0) return false;
+        if (::renameat(dirfd_, temp.c_str(), dirfd_, kLink) != 0) {
+            const int err = errno;
+            ::unlinkat(dirfd_, temp.c_str(), 0);
+            errno = err;
+            return false;
+        }
+        return true;
+    }
+
+    // The oldest closed segments past the budget, removed outside the write lock (an unlink of a large file can
+    // take milliseconds; no logging thread waits for it, and reap_oldest_used logs each removal).
+    void reap_() {
+        std::lock_guard<std::mutex> scan(scan_mu_);
+        std::string live;
+        std::uint64_t live_bytes = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            live = segment_;
+            live_bytes = segment_bytes_;
+        }
+        std::vector<UsedFile> closed;
+        std::uint64_t total = live_bytes;
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(dir_, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto name = it->path().filename().string();
+            if (name == live || !std::regex_match(name, segment_pattern())) continue;
+            std::error_code size_ec, time_ec;
+            const auto bytes = std::filesystem::file_size(it->path(), size_ec);
+            const auto mtime = std::filesystem::last_write_time(it->path(), time_ec);
+            if (size_ec || time_ec) continue;
+            closed.push_back({it->path(), bytes, mtime});
+            total += bytes;
+        }
+        if (keep_bytes_ > 0) {
+            const auto cap = keep_bytes_ > live_bytes ? keep_bytes_ - live_bytes : 0;
+            const auto removed = reap_oldest_used(closed, cap, "log");
+            for (const auto& gone : removed) {
+                total -= gone.bytes;
+                std::erase_if(closed, [&](const UsedFile& f) { return f.path == gone.path; });
+            }
+        }
+        std::sort(closed.begin(), closed.end(), [](const UsedFile& a, const UsedFile& b) { return a.used < b.used; });
+        oldest_ = closed.empty() ? live : closed.front().path.filename().string();
+        kept_bytes_.store(total, std::memory_order_relaxed);
+        segments_.store(closed.size() + 1, std::memory_order_relaxed);
+    }
+
+    const std::filesystem::path dir_;
+    const int dirfd_;
+    const std::string run_;
+    const std::uint64_t keep_bytes_;
+    const std::uint64_t segment_cap_;
+
+    mutable std::mutex mu_;                 // the write path: formatter, segment, counters below
+    std::unique_ptr<spdlog::formatter> formatter_;
+    unsigned seq_ = 0;
+    std::string segment_;
+    std::uint64_t segment_bytes_ = 0;
+    unsigned failed_attempts_ = 0;
+    std::uint64_t unreported_lines_ = 0, unreported_bytes_ = 0;
+    int last_errno_ = 0;
+
+    mutable std::mutex scan_mu_;            // one reap at a time; oldest_
+    std::string oldest_;
+
+    std::atomic<bool> reap_due_{false};
+    std::atomic<std::uint64_t> segment_bytes_atomic_{0}, kept_bytes_{0}, segments_{0};
+    std::atomic<std::uint64_t> lost_lines_{0}, lost_bytes_{0}, rotation_failures_{0}, symlink_failures_{0};
+};
+
+std::shared_ptr<SegmentSink>& the_sink() {
+    static std::shared_ptr<SegmentSink> sink;
+    return sink;
+}
+
+// Removes a temp symlink a dead process left (".foxburrowd.log.<pid>.tmp"): kill(pid, 0) fails with ESRCH.
+void remove_stale_link_temps(int dirfd, const std::filesystem::path& dir) {
+    static const std::regex temp(R"(^\.foxburrowd\.log\.(\d+)\.tmp$)");
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = it->path().filename().string();
+        std::smatch m;
+        if (!std::regex_match(name, m, temp)) continue;
+        const long pid = std::strtol(m[1].str().c_str(), nullptr, 10);
+        if (pid > 0 && ::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH) ::unlinkat(dirfd, name.c_str(), 0);
+    }
+}
+
+}  // namespace
+
+void open(const std::filesystem::path& config_path) {
+    if (the_sink()) throw std::logic_error("the log is already open");
+    const auto settings = load_log_config(config_path);
+    const auto run = utc_stamp(std::time(nullptr));
+
+    std::error_code ec;
+    std::filesystem::create_directories(settings.log_dir, ec);
+    if (ec) throw std::runtime_error("cannot create log directory " + settings.log_dir + ": " + ec.message());
+    const auto dir = std::filesystem::absolute(settings.log_dir, ec);
+    if (ec) throw std::runtime_error("cannot resolve log directory " + settings.log_dir + ": " + ec.message());
+    const int dirfd = ::open(dir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (dirfd < 0) throw std::runtime_error("cannot open log directory " + dir.string() + ": " + std::strerror(errno));
+    remove_stale_link_temps(dirfd, dir);
+
+    // A plain foxburrowd.log (an older engine's single file, appended by its unit) is set aside under a name outside
+    // the segment pattern: never read as a segment, never removed. Renamed, never deleted, never written beside.
+    std::optional<std::string> legacy;
+    std::uint64_t legacy_bytes = 0;
+    struct stat st{};
+    if (::fstatat(dirfd, kLink, &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISLNK(st.st_mode)) {
+        legacy = "foxburrowd-legacy-" + utc_stamp(st.st_mtime) + ".log";
+        legacy_bytes = static_cast<std::uint64_t>(st.st_size);
+        if (::renameat(dirfd, kLink, dirfd, legacy->c_str()) != 0)
+            throw std::runtime_error("cannot set the old log " + (dir / kLink).string() + " aside as " + *legacy +
+                                     ": " + std::strerror(errno));
+    }
+
+    auto sink = std::make_shared<SegmentSink>(dir, dirfd, run, static_cast<std::uint64_t>(settings.log_keep_gib) << 30);
+    sink->start();
+    crash::open_crash_log((dir / "foxburrowd.crash.log").c_str());
+    auto logger = std::make_shared<spdlog::logger>("", sink);
+    logger->set_level(spdlog::level::from_str(settings.log_level));
+    spdlog::set_default_logger(std::move(logger));
+    the_sink() = sink;
+
+    spdlog::info("[log] {} (run {}, segments of {} MiB, keeping {})", dir.string(), run,
+                 (settings.log_keep_gib ? (static_cast<std::uint64_t>(settings.log_keep_gib) << 30) / 32 : kDefaultCap) >> 20,
+                 settings.log_keep_gib ? std::to_string(settings.log_keep_gib) + " GiB" : std::string("everything"));
+    if (legacy)
+        spdlog::warn("[log] the old single log ({} MiB) was set aside as {}: never read as a segment, never removed",
+                     legacy_bytes >> 20, *legacy);
+    sink->reap_now();
+    const auto state = sink->status();
+    spdlog::info("[log] history kept: {} MiB in {} segment(s), the oldest {}",
+                 state["kept_bytes"].get<std::uint64_t>() >> 20, state["segments"].get<std::uint64_t>(),
+                 sink->oldest_kept());
+}
+
+nlohmann::json status_json() {
+    const auto& sink = the_sink();
+    return sink ? sink->status() : nlohmann::json();
+}
+
+}  // namespace foxburrow::log

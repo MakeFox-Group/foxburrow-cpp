@@ -63,6 +63,13 @@ struct ReadyInventory;
 struct ServerConfig {
     std::string address = "0.0.0.0";
     std::string log_level = "info";
+    // The engine's log directory (relative to the working directory, as data/profiles): segments
+    // foxburrowd-<RUN>-<SEQ>.log, the live one behind the symlink foxburrowd.log, and the crash log.
+    // Read once at start, before any other setting (log_sink.hpp).
+    std::string log_dir = "logs";
+    // The kept history, in GiB: the oldest closed segments are removed past it; a segment is closed at a
+    // 32nd of it (256 MiB at 8). 0 keeps everything (segments then close at 256 MiB).
+    int log_keep_gib = 8;
     // Empty disables activity profiling; otherwise write a TSV on drained shutdown.
     std::string kernel_profile_path;
     bool stage_output_fingerprints = false;
@@ -1410,6 +1417,10 @@ struct Config {
 // Parse an INI file. Throws std::runtime_error on parse error.
 // Returns the populated Config. Missing keys take their struct-default values.
 Config load_config_from_ini(const std::filesystem::path& path);
+
+// Only the [server] log settings (log_level, log_dir, log_keep_gib), read and validated as
+// load_config_from_ini reads them (one parser), for the log to open before anything else is read.
+ServerConfig load_log_config(const std::filesystem::path& path);
 
 // Runtime hot-reload registry. main.cpp registers a handler that knows
 // the INI path and the live PinnedHostCache + Scheduler instances; the

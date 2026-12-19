@@ -7555,6 +7555,26 @@ Consequences for the design (replacing what the Summary, Risks and Owner decisio
    no longer conditional: every batch that changes the runtime or a native package is checked once on a self-contained
    single-file publish run as the test bot (into the scratchpad, never `~/dev/bot/bin`).
 
+#### Progress (12-19)
+
+- Runtime pin proven before it was written (scratch project, `dotnet restore`, `project.assets.json`
+  `downloadDependencies` read): with `RuntimeFrameworkVersion` set as a property and `SelfContained` true, all three packs
+  (`Microsoft.NETCore.App.Runtime`, `Microsoft.AspNetCore.App.Runtime`, `Microsoft.NETCore.App.Host`, linux-x64) resolve
+  to exactly the pinned version (net10.0 at 10.0.15, net9.0 at 9.0.23); with `-p:SelfContained=false` only the apphost is
+  restored, at the SDK's own 10.0.10 (the build runs on the shared runtime). No `FrameworkReference` metadata is needed:
+  the property drives the ASP.NET Core pack too.
+- [x] Batch A written (bot 42897b7a, c4aa558e): the in-major bumps, the Pkcs lift, and the published runtime pinned to
+  9.0.23 (the last .NET 9; prod carried 9.0.19). Release build exit 0; the only warnings left are ImageSharp 3.1.12's six
+  advisories (batch B).
+- [x] Batches C and D written in the same pass (bot 894768ae), because prod already has SDK 10.0.111 (step 0) and a
+  single test round over the build covers A, C and D together (owner rule: as much work as possible between builds):
+  net10.0 for the bot and the two tool projects; the publish pin 10.0.16; the SIGTERM registration (a static field on
+  FoxMain, `Environment.Exit(0)`); `field` renamed to `fieldText`; 13 references removed (the 4 the framework supplies,
+  the Pkcs lift, 8 unused) and `SixLabors.Fonts` (unused; Drawing brings it); the 12 dead usings deleted; the two lifts
+  commented; MySqlConnector 3.0.0, Stripe.net 53.3.0, Tiktoken 3.1.5, AsyncKeyedLock 8.1.7.
+- [ ] Batch B: waits for the owner's Six Labors community key (Owner decision 1).
+- [ ] Build gate, tests A1-A4, C1-C5, D1-D4 on the one build; audits.
+
 #### Step-by-step implementation plan
 
 Each batch: edit, commit and push the moment the code is written (owner rule); build with the exact test-bot

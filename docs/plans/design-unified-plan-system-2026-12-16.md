@@ -703,6 +703,35 @@ item 6 (the embedder, served only by burrows not yet on this build).
   block was taken or held between its free and that request on the first run only. The planner's
   `PoolSimulation` and the arena's pool are both best fit, no split. fe0dee3d's trace names the cause
   (`[pool-reuse]` for a smaller request taking a traced-size block, and every fitting block's state at a growth).
+  - **CAUSE (read 12-19 10:56, f5c43eb3, the first run after the boot):** small requests take large freed blocks.
+    `[pool-reuse] asked=368640 block=50331648` (a 360 KiB tensor in a freed 48 MiB block), `asked=1572864
+    block=33554432`, `asked=122880 block=33554432`. The next 48 MiB request then finds every 48 MiB block
+    `live` (the new growth record: `fitting: 50331648:live 50331648:live`) and grows the pool. Both pools'
+    best fit has no upper bound: a request takes the smallest freed block that holds it, whatever its size.
+    So which block a tiny tensor lands in depends on what happens to be free at that moment. Any allocation
+    present in one run and not the other (a first-use one here) moves a large block, and the plan, built
+    from a different run, carves one block fewer. The defect is the unbounded reuse rule. The first-run
+    allocation only exposes it.
+  - **RESEARCH.** PyTorch's caching allocator (c10/cuda/CUDACachingAllocator.cpp, 2.6) separates small
+    (<= 1 MiB, packed in 2 MiB buffers) and large requests into two pools (`get_pool`). It does not let a
+    block it will not split serve a request much smaller than itself. `get_free_block`: "Do not return an
+    oversized block for a large request" and "Allow oversized block size to be rounded up but within a
+    limit" (`max_non_split_rounding_size`); the design comment: "oversize cached blocks will still satisfy
+    requests within 1MB of the oversize cached block size". Our pools never split, so every block is in
+    PyTorch's oversize case, and ours alone had no bound. Size-class allocators bound the same waste by a
+    ratio (buddy systems at most 2x, Knuth TAOCP vol. 1 §2.5; jemalloc's classes at most 1.25x).
+  - **DESIGN (decided).** One rule, `pool_block_serves(block, asked)` in `pool_simulation.hpp`: a freed block
+    serves a request only when it is at most twice the request (`block - asked <= asked`). The arena's pool
+    loop stops at the first cached size past the bound (the index is ascending). `PoolSimulation::allocate`
+    treats such a block as no fit. The plan and the run then make the same choice by construction, and an
+    allocation one side has and the other lacks costs its own size, never a large block. A ratio, not an
+    additive margin as in PyTorch: our sizes scale with the job (tokens, pixels), and a fixed margin would
+    reject reuse between a layer's passes at large sizes and allow 100x waste at small ones. Why 2x: it
+    keeps every reuse the logs show between tensors of one family (16 MiB in a 32 MiB expansion block, the
+    same layer at the next pass) and refuses every theft read (21x to 136x). Effects: the stage pool's waste
+    is at most half a block (it was unbounded), and some plans grow where they had counted a theft as
+    reuse. Training's segment replays and the prewarm use the same pool model, so they stay exact; a much
+    smaller shape (beyond 2x) no longer lives in a larger shape's blocks.
 - [ ] **E22** (FOUND 12-19, OPEN) **h3_text_encode text-only: plans of 750-762 MiB are 170.2 MiB short, every
   time** (17 stages 12-18 10:28 to 12-19 09:34, cuda:0, peak 920-932 MiB). The stage holds three 250 MiB spans
   (262,144,000) and plans counting three (906-972 MiB) fit; those miss by 0.1-0.4 MiB, also a defect (a second,

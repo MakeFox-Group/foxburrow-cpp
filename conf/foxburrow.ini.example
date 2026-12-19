@@ -329,8 +329,10 @@ fp8_dynamic_act = false
 fp8_per_channel = false
 fp8_protect_ffn_down = true
 
-# [moss-full-precision] -- REQUIRED for every INT8 MOSS DiT in [dirs] moss (the
-# daemon refuses to start without it): the full-precision weights each was
+# [moss-full-precision] -- for every INT8 MOSS DiT in [dirs] moss that is to take
+# LoRAs or reference pictures (a DiT with no line here is refused those jobs at
+# intake; the daemon refuses to start if a file named here is not there): the
+# full-precision weights each was
 # quantised from. A LoRA stack (an edit's adapter included) is merged into these
 # on the card, a chunk of rows at a time, and quantised once; merged into the
 # INT8 weights it lost about half of every LoRA.

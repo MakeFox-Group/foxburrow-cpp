@@ -110,12 +110,16 @@ std::int64_t file_mtime_ns(const std::filesystem::path& p) {
 
 // Read the JSON header of a safetensors file without mapping the data section.
 // Returns parsed JSON; empty object on failure.
+// `unread` (when asked for) says the empty answer is of the READING (the file would not open, changed
+// under the read, or the read failed), not of the file's bytes.
 nlohmann::json read_safetensors_header(const std::filesystem::path& path,
                                       std::uint64_t& header_span,
-                                      const FileVersion& expected) {
+                                      const FileVersion& expected,
+                                      bool* unread = nullptr) {
     header_span = 0;
+    if (unread) *unread = true;
+    UniqueFile file(std::fopen(path.c_str(), "rb"));
     try {
-        UniqueFile file(std::fopen(path.c_str(), "rb"));
         if (!file || FileVersion::read_descriptor(::fileno(file.get())) != expected)
             return nlohmann::json::object();
         auto metadata = read_safetensors_metadata(
@@ -128,7 +132,15 @@ nlohmann::json read_safetensors_header(const std::filesystem::path& path,
         if (FileVersion::read_descriptor(::fileno(file.get())) != expected)
             return nlohmann::json::object();
         header_span = 8 + metadata.bytes;
+        if (unread) *unread = false;
         return std::move(metadata.header);
+    } catch (const std::runtime_error&) {
+        // (the reader's own words about the bytes, unless the stream itself failed)
+        if (unread) *unread = std::ferror(file.get()) != 0;
+        return nlohmann::json::object();
+    } catch (const nlohmann::json::exception&) {
+        if (unread) *unread = false;
+        return nlohmann::json::object();
     } catch (const std::exception&) {
         return nlohmann::json::object();
     }
@@ -1380,6 +1392,23 @@ void ModelRegistry::start() {
         for (const auto& root : cfg_.roots) {
             const auto& d = root.path;
             std::error_code ec;
+            if (root.role == RootRole::Files) {
+                // (a named file that appears, changes or goes is an event in its directory)
+                const auto parent = d.parent_path();
+                if (parent.empty() || !std::filesystem::is_directory(parent, ec)) continue;
+                const std::string at = parent.lexically_normal().string() + "/";
+                const bool walked = std::any_of(cfg_.roots.begin(), cfg_.roots.end(), [&](const RegistryRoot& other) {
+                    if (other.role == RootRole::Files) return false;
+                    std::string prefix = other.path.lexically_normal().string();
+                    if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+                    return !prefix.empty() && at.compare(0, prefix.size(), prefix) == 0;
+                });
+                if (!walked) {
+                    file_root_parents_.insert(parent.string());
+                    add_watch_locked(parent);
+                }
+                continue;
+            }
             if (!std::filesystem::is_directory(d, ec)) continue;
             add_watch_locked(d);
             for (auto& sub : std::filesystem::recursive_directory_iterator(d, ec)) {
@@ -1660,6 +1689,7 @@ void ModelRegistry::watch_loop() {
             }
             std::filesystem::path full = std::filesystem::path(parent) / ev->name;
             const bool is_dir = (ev->mask & IN_ISDIR) != 0;
+            if (file_root_parents_.count(parent) != 0 && (is_dir || !under_side_root(full))) continue;
 
             // Directory appeared (created or moved in) → watch it too.
             if (is_dir && (ev->mask & (IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE))) {
@@ -1898,6 +1928,9 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
             // (an embeddings directory is made when the first one is uploaded: no error that it is not)
             if (root.role == RootRole::Embeddings)
                 spdlog::warn("registry: {} does not exist: no embeddings until it does", root.path.string());
+            else if (root.role == RootRole::Files)
+                spdlog::error("registry: a file the configuration names is not there (or is no file): {}",
+                              root.path.string());
             else
                 spdlog::error("registry: configured directory does not exist — everything under it is "
                               "missing: {}", root.path.string());
@@ -2012,9 +2045,10 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
     // A unit that is gone from the disk (or no longer a whole unit) is gone from the registry. Not when
     // the walk itself failed: an unreadable directory proves nothing absent.
     if (ec) return;
-    std::string prefix = root.path.lexically_normal().string();
+    // (a Files root is its one file: the range below is that path alone, as the configuration spells
+    // it, which is its key)
+    std::string prefix = root.role == RootRole::Files ? root.path.string() : root.path.lexically_normal().string();
     if (prefix.empty()) return;
-    // (a Files root is its one file: the range below is that path alone)
     if (prefix.back() != '/' && root.role != RootRole::Files) prefix.push_back('/');
     // Only what THIS root registers: its role's kinds, and nothing under another side root nested in it.
     const auto in_nested_root = [&](const std::string& path) {
@@ -2047,7 +2081,9 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
         spdlog::info("registry: {} '{}' is gone from {}", word, e->name, root.path.string());
         // (Its cache row goes with a file that is gone, not with a root that is: a mount that comes
         // back finds its rows and hashes nothing again.)
-        if (missing) continue;
+        // (Nor with a root found EMPTY, which is what a mount that went away leaves. A row left for a
+        // file truly gone answers for no other file and goes at the cache's next load.)
+        if (missing || units.empty()) continue;
         if (auto* cache = cache_for_dir(e->path.parent_path())) cache->erase_entry(e->path.filename().string());
     }
     // (whatever this walk listed from a cache row or dropped: the set is compared by who is told)
@@ -2673,11 +2709,12 @@ void ModelRegistry::report_hash_progress() {
         }
         prog_running_ = false;
         hash_bulk_mode_.store(false, std::memory_order_relaxed);
-        settled = true;
+        // (taken with the run's end, under its lock: the next run's files set it for their own drain)
+        settled = drain_changes_lists_.exchange(false, std::memory_order_acq_rel);
     }
     }   // progress_mu_ released
 
-    if (settled && drain_changes_lists_.exchange(false, std::memory_order_acq_rel)) {
+    if (settled) {
         // GATES FIRST, THEN THE PUSH. fire_inventory_settled runs the model
         // gate recompute synchronously on this thread; the bus publish only
         // enqueues for the WS thread, and that thread reads each card's
@@ -2744,7 +2781,6 @@ void ModelRegistry::fire_inventory_settled() {
 
 void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     if (!e) return;
-    if (e->kind != ModelKind::Embedding) drain_changes_lists_.store(true, std::memory_order_release);
     ModelEntry work;
     // TWO kinds of work come off the queue, through this one function:
     //   * a file not hashed yet (Pending): it goes Hashing, is hashed, classified, and becomes Ready;
@@ -2757,6 +2793,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         std::unique_lock lock(mu_);
         const auto live = by_path_.find(e->path.string());
         if (live == by_path_.end() || live->second != e) return;
+        if (e->kind != ModelKind::Embedding) drain_changes_lists_.store(true, std::memory_order_release);
         reread = e->status == HashStatus::Rereading;
         if (e->status != HashStatus::Pending && !reread) return;
         work = *e;  // immutable inputs for every unlocked read and diagnostic
@@ -2861,12 +2898,14 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         const bool side = side_kind(work.kind);
         const bool headerless = side && work.path.extension() != ".safetensors";
         std::uint64_t header_bytes = 0;
+        bool unread = false;
         const auto header = headerless ? nlohmann::json::object()
-                                       : read_safetensors_header(work.path, header_bytes, *before);
+                                       : read_safetensors_header(work.path, header_bytes, *before, &unread);
         if (header.empty() && !headerless) {
             // (a side unit has no watcher to say it changed: one whose own bytes are no safetensors
-            // file is left alone until they change, not read again at every sweep)
-            if (side) content_defect = before;
+            // file is left alone until they change, not read again at every sweep. One that could
+            // not be READ is tried again.)
+            if (side && !unread) content_defect = before;
             throw std::runtime_error("invalid safetensors metadata");
         }
         if (header_bytes > work.size_bytes)

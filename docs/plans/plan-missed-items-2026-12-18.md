@@ -11913,8 +11913,7 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   back nothing is hashed again.
 - B5 embedding files are found by extension in any case, as before.
 - B6 a sweep asked for during the start's walk is kept and run after it.
-- B7 `find_checkpoint` reads the [moss] settings only for a name that missed and ends in the distill
-  suffix.
+- B7 `find_checkpoint` reads the [moss] settings only for a name that missed (never on a hit).
 - B8 a single-file root prunes its own path only.
 - B9 only a file whose own bytes say it is no embedding (`NotAPromptEmbedding`) is parked; a failed read
   is tried again.
@@ -11935,3 +11934,24 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   with a reference picture added): Anima, MOSS, MOSS + reference (edit adapter and full-precision
   files through `resolve_bundle`) and SDXL + embedding all ran; the two refusals as expected.
 - Refusal set 3 + 1; cohort round 6/6, 0 tripwires. AUDIT 25 (of the fixes) running.
+
+### AUDIT 25 (of the audit 24 fixes): 10 findings + nits; fixed, in build 77
+- C1 the "model part not found" words made a part that IS here but being read again a terminal
+  failure: the words go only on a part the burrow does not have; "not ready yet" is tried again.
+- C2 a side unit whose header could not be READ (would not open, changed under the read, a failed
+  read) was parked like one whose bytes are wrong: `read_safetensors_header` says which (`unread`).
+- C3/C7 a file the [moss] settings name under a LoRA directory was made a root of its own as well:
+  the walked test covers the LoRA directories and asks for the .safetensors extension.
+- C4 a root found EMPTY (a mount gone, its mountpoint left) keeps its cache rows as a missing one does.
+- C5 a single-file root's prune compares the path as the configuration spells it (the key).
+- C6 `drain_changes_lists_` is set under the registry's lock and taken under the run's lock at its end.
+- C8 `moss_named_files()` with no [dirs] moss still gives the full-precision files.
+- C9 only the reader's own words about the bytes (and a JSON error) make `NotAPromptEmbedding`; one
+  size check, in `read_file`.
+- C10 `conf/foxburrow.ini.example` carries the corrected [moss-full-precision] comment (the live ini is
+  not in the repository).
+- Nits: a missing named FILE is said as a file; an empty [moss] part setting is "not configured"; a
+  named file's directory is watched (for that file only), so one copied in is seen at once.
+- NOT fixed, by design: `wants_hires()` (above 1.001) is the one hires test, scheduling class included.
+  A named file reached only through a symlinked directory under a walked root, or under a model root
+  nested in a side root (already an error at start), is not found: the configuration's fault, said.

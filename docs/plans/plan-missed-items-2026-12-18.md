@@ -12377,10 +12377,28 @@ through the one rule and the one key below.
   write (a close after writing, a path there again after its removal) the change time counts; after a link,
   rename or chmod it does not. One rule for the changed and the judged-defect tests. (The cost, recorded: a
   file moved out and back within the 200 ms pairing window is read again.) LOW a duplicate upload is refused
-  when the registry holds the file as never a LoRA (`refused_as_lora`), and counts it gone only when the stat
+  when the registry holds the file as never a LoRA (`refused_as_lora`, since 41 `lora_verdict`), and counts it gone only when the stat
   says not found. (The reconcile sweep's parked-defect test stays strict: it decides a re-read, where strict
   is the safe side.)
-- AUDIT 39 (of 6f92cd9f) launched with build 93.
+- TESTS builds 92 and 94: ns_test 19/19 each.
+
+### AUDITS 39, 41, 43 (engine; of 6f92cd9f, e9131a91, 108407a8): every finding fixed or answered
+- 39 MEDIUM the private upload's early answer and its duplicate answer judged a defective file differently:
+  one test for both; LOW the never-a-LoRA test trusted an entry of a file the path had before; LOW a window
+  between a refusal's removal and its forget let a racing link leave an unregistered non-LoRA file:
+  `adopt_written` drops an entry of the path's earlier file when the file on disk is these bytes; LOW a
+  stale ctime made the removal hand-off re-read a file moved out and back (see 41); NITs.
+- 41 HIGH the stale-entry test in `adopt_written` read the entry's versions without the lock: read under it;
+  MEDIUM the readiness half of the one test ignored versions, so a stale Ready entry could refuse or ready
+  the file there now: ONE VERDICT, `lora_verdict(path, sha256)` -> Ready / Never / Pending, judged only by an
+  entry of the bytes on disk, replaces `refused_as_lora` and the unversioned test (early answer, duplicate
+  answer and the readiness said). LOW the 39 refresh of a kept entry's version on a look that ignores the
+  change time hid a file moved out, rewritten to its old size and time, and moved back: REMOVED. DECISION:
+  correctness over cost; a file moved out and back unchanged is read again by the write-strict removal
+  hand-off (rare; recorded in the code). NITs: the retry line, the 422 text.
+- 43 (of 108407a8): no HIGH or MEDIUM. LOW the re-read cost above (the recorded decision); LOW a Ready LoRA
+  whose recorded version is gone answers Pending (ready false) until re-read: the conservative side, never a
+  false 422 or a false ready; NIT this file's `refused_as_lora` mention (now `lora_verdict`).
 
 ### Bot second pass (3.2-3.4): written, compiling (f033280b, 58b9fc0f; AUDIT 40 launched)
 - [x] 1.2 D-table and 1.4 presence readers: `FoxPlacement.IsReadyOn` is the one availability test; every
@@ -12403,4 +12421,44 @@ through the one rule and the one key below.
   `CheckpointHashes`.
 - [x] `Generate.NoWorkers`, `Models.NoWorkers` removed from all five resx; `/model` answers a model that is
   ready nowhere as an unknown name (`Models.NoMatch`), one switched off as today.
-- [ ] compile (warnings as errors), audit 40 findings, test-bot tests T1-T12.
+- [x] compile (warnings as errors): clean, 0 warnings (bot a2646e66 after a missing using).
+- [x] AUDIT 40 (of f033280b, 58b9fc0f): 1 HIGH, 2 MEDIUM, 6 LOW, 3 NIT; ALL fixed in 150fcebf (compiles clean):
+  - HIGH a burrow online but still streaming its LoRAs (or not heard from since the bot started) counted as
+    having nothing, so a reconnect or a bot start ended queued jobs and refused requests for what the fleet
+    serves: `FoxPlacement.UntoldMayHold` (in `CheckChosen`, so the request refusal and the terminal rule both,
+    and in the two never-fits terminal paths): an enabled burrow not heard from since the start, or online
+    (or remembered) before its inventory was told whole (`BurrowSnapshot.InventoryComplete`, from
+    `LoraInventoryComplete`) and able to run the kind with the model ready, MAY hold it; what is not known
+    missing is never refused, and the job waits until it is known (then ends at once). Consistent with
+    `ImageSizeNeverServed`'s rule for an unheard burrow (logged once).
+  - MEDIUM a change of a burrow's listed models (video checkpoints, text encoders) did not move its inventory
+    generation, so an Absent exclusion never lifted: it does.
+  - MEDIUM an invalid `BurrowNamespace` fell back to the default namespace (fail open, a silent fallback):
+    `FoxBurrowHttp.Namespace` throws `NamespaceRefusedException`; nothing is sent to any burrow and no session
+    is made until it is corrected (ERROR once per value; `CheckNamespace` closes the session).
+  - LOW Absent recorded the generation when the answer came: the offer's snapshot's (dispatch) or the one when
+    the claim was sent (`NoteAttemptSent`, run time).
+  - LOW never-fits burrows kept `AbsentEverywhere` false (an hour's wait): refused for a part or never fitting
+    both count, with at least one refusal for a part.
+  - LOW a sent-back LoRA the burrow is still reading (ready false) read as nothing sent: counts as coming.
+    A look that throws leaves the job waiting for the next look (two minutes), as before.
+  - LOW the terminal text could name a queued H3 job's turbo LoRA: `FoxGenerate.BotLoraOf`.
+  - LOW a run-time `model_not_found` re-queued uncounted without bound (the burrow's class is a word match,
+    "not found" included): only a burrow's FIRST such refusal of a job is uncounted; a repeat counts.
+  - LOW a burrow LLM provider had its own client: `FoxBurrowHttp.ClientFor`.
+  - LOW (answered, no change) the model-type row's `Supported` needs a ready model of the type: the design's.
+  - NITs the shadowing name; stale comments; docs/web/api/models.md; send-back looks pruned with the job.
+- [ ] AUDIT 42 (of 150fcebf) running.
+- Test bot on 150fcebf; the test DB's `BurrowNamespace` = `test` (the hello says `namespace='test'`),
+  `LoraRescueGraceSec` row deleted.
+- [x] T1 (Arden, 12-19 03:55, on a2646e66): "❌ The following LORAs are not available: no_such_lora_zz." with
+  suggestions; no queue row.
+- [x] T2 `sdxl_memegun_v2-step00001500_XL` (catalogue, its file on no burrow): the same LoRA-missing text (was
+  NoWorkersForTaskDetail); no row.
+- [x] T3 the chatbot asked for `indigoFurryMixXL_noobaiEPS11`: tool error "❌ The selected model is not
+  available right now. Please try a different /model." (Generate.ModelUnavailable); no row for it (the
+  chatbot then chose another model itself).
+- [x] T4 `/model fantasyFurJuice_v111` (enabled on the test DB, listed by no burrow): "❌ No model matches
+  "fantasyFurJuice_v111"." (Models.NoMatch).
+- [ ] T5-T11 (T1-T4 again on 150fcebf for the untold rule); T12 grep gate: only comments and presence readers
+  named the old members; two stale comments corrected.

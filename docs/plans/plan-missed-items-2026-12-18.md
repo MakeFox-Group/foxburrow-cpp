@@ -8483,9 +8483,16 @@ Each item of 8.5, re-read in today's code (bot master 9ea8cd4e + f033280b, engin
   exists in the bot (`grep lora_down\|hada_w1 src/makefoxsrv`). The availability rule (R6) has one function.
 
 Steps (status):
-1. [ ] engine: lora_structure.hpp/.cpp; the classify answer's `structure_error`; revision 17 row (rereads
+1. [x] (cc727415, audit 91 running) engine: lora_structure.hpp/.cpp; the classify answer's `structure_error`; revision 17 row (rereads
    nothing); `parse_safetensors_header_text` replaces the handler-only `classify_safetensors_header_text`; CMake.
-2. [ ] bot: R1 deletions; R2 validator trimmed + StructureRevision; R6; R7 docs.
+2. [x] (bot, 2026-12-19) R1 deletions (and LoraFinding.Found: an older engine's finding is not taken at all);
+   R2 validator trimmed to container integrity + hash, `StructureRevision = 17` for the classify call and the
+   retry trigger, `structure_error` refuses the upload with the engine's reason (the trainer's publish and the
+   admin's re-inspection of an archived upload keep only the integrity check: the trainer's own output, and a
+   file the engine checked at upload); R6 `AvailableLoraNames` judges each LoRA by `FoxModelTypes.FitsAny`
+   against `ReadyArchitectures(burrow)` (`Compatible` and `FitsAny` share one rule, `FitsPicture`); a name with
+   no catalogue row (a private LoRA's hash) cannot be judged and stays listed (never stripped); R7 stats.md
+   documents both forms of GetWorkerStatus, loras.md the availability rule.
 3. [ ] audit; glucose build test: a real LoRA's header to /loras/classify answers no structure_error; the same
    header with one factor's shape changed answers the reason; no LoRA row is re-read at boot for revision 17.
 

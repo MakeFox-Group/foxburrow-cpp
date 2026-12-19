@@ -32,6 +32,9 @@ struct BundleParts {
     // (when it is a file the burrow has) the file, so that it can be hashed first.
     std::string missing;
     std::filesystem::path missing_file;
+    // The part may yet be ready here (a file being hashed or read again, or one whose read failed and
+    // is tried again): such a job is tried again, where one whose part this burrow does not have is not.
+    bool retry = false;
 
     std::vector<std::filesystem::path> files() const;
 };

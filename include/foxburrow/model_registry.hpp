@@ -663,6 +663,8 @@ public:
     // (Never a file under a [dirs] moss root: MOSS's own parts, its FLUX.2 VAE among them, are taken by
     // their paths and are no other family's.)
     std::optional<ModelEntry> first_ready(ModelKind kind, ReadyPick pick = ReadyPick::First) const;
+    // Whether any model file is still to be hashed or read again (what it is, is not known until then).
+    bool reading_files() const;
     // Whether a file lies under a configured [dirs] moss root.
     bool under_moss_root(const std::filesystem::path& file) const;
 

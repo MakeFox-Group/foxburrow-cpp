@@ -162,12 +162,16 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // directories and the LoRA directories, for their .safetensors files; a directory of side units
     // registers its own units only, so lying under one is not being walked.
     for (const auto& file : moss_named_files()) {
-        const std::string path = file.lexically_normal().string();
+        // (as the walk would key it: the directory as it is spelled, then a plain path below it. A
+        // file spelled any other way is asked for by that spelling, and is a root of its own by it.)
+        const std::string spelled = file.string();
         const auto holds = [&](const std::filesystem::path& dir) {
-            std::string prefix = dir.lexically_normal().string();
+            std::string prefix = dir.string();
             if (prefix.empty()) return false;
             if (prefix.back() != '/') prefix.push_back('/');
-            return path.compare(0, prefix.size(), prefix) == 0;
+            if (spelled.compare(0, prefix.size(), prefix) != 0) return false;
+            const std::string below = spelled.substr(prefix.size());
+            return !below.empty() && std::filesystem::path(below).lexically_normal().string() == below;
         };
         const bool walked = file.extension() == ".safetensors" &&
             (std::any_of(rcfg.roots.begin(), rcfg.roots.end(), [&](const RegistryRoot& root) {
@@ -1653,8 +1657,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         // ("model part not found": the words the error classifier reads as a model that is not here.
         // Not for a part that IS here and is being read again: that job is tried again.)
         if (!parts.missing.empty())
-            throw std::runtime_error(parts.missing_file.empty() ? "model part not found: " + parts.missing
-                                                                : parts.missing);
+            throw std::runtime_error(parts.retry ? parts.missing : "model part not found: " + parts.missing);
     }
     Pipeline::Bundle bundle;
     if (family == ModelFamily::Moss) {

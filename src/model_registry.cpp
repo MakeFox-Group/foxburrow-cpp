@@ -135,8 +135,10 @@ nlohmann::json read_safetensors_header(const std::filesystem::path& path,
         if (unread) *unread = false;
         return std::move(metadata.header);
     } catch (const std::runtime_error&) {
-        // (the reader's own words about the bytes, unless the stream itself failed)
-        if (unread) *unread = std::ferror(file.get()) != 0;
+        // (the reader's own words about the bytes, unless the stream itself failed or the file
+        // changed under the read)
+        if (unread) *unread = std::ferror(file.get()) != 0 ||
+                              FileVersion::read_descriptor(::fileno(file.get())) != expected;
         return nlohmann::json::object();
     } catch (const nlohmann::json::exception&) {
         if (unread) *unread = false;
@@ -1397,10 +1399,13 @@ void ModelRegistry::start() {
                 // (a named file that appears, changes or goes is an event in its directory)
                 const auto parent = d.parent_path();
                 if (parent.empty() || !std::filesystem::is_directory(parent, ec)) continue;
-                const std::string at = parent.lexically_normal().string() + "/";
+                // (by where the directories ARE, not how they are spelled: one directory has one watch,
+                // and a root's own is never taken for a named file's)
+                const std::string at = std::filesystem::weakly_canonical(parent, ec).string() + "/";
                 const bool walked = std::any_of(cfg_.roots.begin(), cfg_.roots.end(), [&](const RegistryRoot& other) {
                     if (other.role == RootRole::Files) return false;
-                    std::string prefix = other.path.lexically_normal().string();
+                    std::error_code oec;
+                    std::string prefix = std::filesystem::weakly_canonical(other.path, oec).string();
                     if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
                     return !prefix.empty() && at.compare(0, prefix.size(), prefix) == 0;
                 });
@@ -2803,7 +2808,6 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         std::unique_lock lock(mu_);
         const auto live = by_path_.find(e->path.string());
         if (live == by_path_.end() || live->second != e) return;
-        if (e->kind != ModelKind::Embedding) drain_changes_lists_.store(true, std::memory_order_release);
         reread = e->status == HashStatus::Rereading;
         if (e->status != HashStatus::Pending && !reread) return;
         work = *e;  // immutable inputs for every unlocked read and diagnostic
@@ -2848,6 +2852,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                         departed_name = e->name;
                     e->status = HashStatus::Failed;
                     e->defect_version = content_defect;
+                    // (a model file that failed may have left a list; a side unit that failed was on
+                    // none, and one tried again at every sweep must not cost every bot an inventory)
+                    if (!side_kind(e->kind)) drain_changes_lists_.store(true, std::memory_order_release);
                     publish_name_locked(e, promoted);
                     erase_index_if(by_sha256_, e->sha256, e);
                     erase_index_if(by_sha256_data_, e->sha256_data, e);
@@ -3035,6 +3042,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                 // Liveness, version validation and every Ready index change
                 // belong to one transaction. No stale second lock acquisition.
                 *e = std::move(committed);
+                // (set in the transaction that makes it Ready: the settle that takes the flag, whichever
+                // run's end that is, comes after and sees it)
+                if (e->kind != ModelKind::Embedding) drain_changes_lists_.store(true, std::memory_order_release);
                 name_taken = !publish_name_locked(e, promoted);
                 if (!side_kind(e->kind)) {
                     by_sha256_[work.sha256] = e;
@@ -3662,7 +3672,20 @@ std::optional<ModelEntry> ModelRegistry::ready_file(const std::filesystem::path&
 bool ModelRegistry::known_file(const std::filesystem::path& path) const {
     std::shared_lock lock(mu_);
     const auto it = by_path_.find(path.string());
-    return it != by_path_.end() && it->second->status != HashStatus::Failed;
+    // (a file whose READ failed is tried again at the next sweep: known. One whose own bytes are wrong
+    // is not a file of this burrow's until it changes.)
+    return it != by_path_.end() &&
+           (it->second->status != HashStatus::Failed || !it->second->defect_version);
+}
+
+bool ModelRegistry::reading_files() const {
+    std::shared_lock lock(mu_);
+    for (const auto& [path, e] : by_path_)
+        if (!side_kind(e->kind) && e->kind != ModelKind::LoRA &&
+            (e->status == HashStatus::Pending || e->status == HashStatus::Hashing ||
+             e->status == HashStatus::Rereading))
+            return true;
+    return false;
 }
 
 std::optional<ModelEntry> ModelRegistry::find_embedding(std::string_view sha256) const {

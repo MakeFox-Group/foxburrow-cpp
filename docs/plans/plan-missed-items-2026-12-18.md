@@ -11975,3 +11975,18 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
 - The LTX and H3 pipelines' `bundle_.x ? bundle_.x : ModelSource(path())` fallbacks are gone
   (`Pipeline::Bundle::part` throws for a bundle without the part; stage rows name the bundle's file);
   `h3_dit_path()` deleted.
+
+### AUDIT 26 (of the audit 25 fixes): 7 low findings + 2 nits; fixed, in build 78
+- D1/D2 `BundleParts::retry` says a missing part may yet be ready: a named file being hashed, read
+  again, or whose READ failed (`known_file` counts it: it is tried again); a part found by kind when
+  none is ready while any model file is still being read (`reading_files()`). Only a part the burrow
+  does not have fails a job for good.
+- D3 a header read cut short because the file changed under it is of the reading, not of the bytes.
+- D4/D5 the drain flag is set in the transaction that makes a file Ready (and when a MODEL file
+  fails): a side unit that cannot be read and is tried at every sweep pushes no inventory, and the
+  flag cannot be taken by an earlier run's end before its file is Ready.
+- D6 a named file's directory is compared with the roots by where they are (canonical), not spelling.
+- D7 the dispatcher's walked test matches as the walk keys files (the directory as spelled, a plain
+  path below); a file spelled any other way is a root of its own by that spelling.
+- Nits: C8 changes nothing reachable ([moss] settings exist only with [dirs] moss): harmless, kept;
+  the example ini says the distilled variant needs no full-precision line.

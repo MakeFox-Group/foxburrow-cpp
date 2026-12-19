@@ -5439,30 +5439,22 @@ bool handle_private_lora_upload(tcp::socket& socket,
         send(http::status::bad_request, false, err_json(e.what(), "bad_args"));
         return false;   // body not consumed → close
     }
-    // Ready as a LoRA of the URL's hash: what may be said ready (never any Ready entry at the place).
-    const auto ready_lora = [&]() -> std::optional<bool> {
-        const auto entry = foxburrow::ready_file(dest);
-        if (!entry) return std::nullopt;   // (not Ready: being read)
-        return entry->kind == foxburrow::ModelKind::LoRA && entry->sha256 == sha256;
-    };
-    // THE ONE TEST of a file at the place that will never be this LoRA (the early answer and a duplicate
-    // upload's answer both): held as never a LoRA, or Ready as anything but this LoRA.
-    const auto never_this_lora = [&]() {
-        return foxburrow::refused_as_lora(dest) || ready_lora() == std::optional<bool>(false);
-    };
+    // THE ONE VERDICT of the file at the place (lora_verdict: of the bytes there now only), for the early
+    // answer, a duplicate upload's answer and the readiness said alike.
+    const auto verdict = [&]() { return foxburrow::lora_verdict(dest, sha256); };
     std::error_code fec;
     if (std::filesystem::exists(dest, fec)) {
-        const auto ready = ready_lora();
-        if (never_this_lora()) {
-            // (a file of another kind at the place, one a refusal could not remove: not this LoRA)
+        const auto found = verdict();
+        if (found == foxburrow::LoraVerdict::Never) {
+            // (a file at the place that will never be this LoRA, one a refusal could not remove)
             send(http::status::unprocessable_entity, false,
-                 err_json("a file that is no LoRA is kept under this hash here", "bad_file"));
+                 err_json("a file that is not this LoRA is kept under this hash here", "bad_file"));
             return false;   // body not consumed → close
         }
         nlohmann::json ok;
         ok["ok"] = true; ok["sha256"] = sha256; ok["status"] = "present";
         // (whether jobs may name it yet: the inventory says so when it is, if not now)
-        ok["ready"] = ready.value_or(false);
+        ok["ready"] = found == foxburrow::LoraVerdict::Ready;
         send(http::status::ok, false, ok);
         return false;   // body not consumed → close
     }
@@ -5547,14 +5539,14 @@ bool handle_private_lora_upload(tcp::socket& socket,
     // (a file another upload linked that is Ready as another kind, or that its adoption refused and removed
     // already, will never be this LoRA: the same bytes, by the name; refused as the early answer refuses it)
     // (gone: only when the stat says not found, never on another error of it)
-    if (!linked && (never_this_lora() || (!std::filesystem::exists(dest, fec) && !fec))) {
+    if (!linked && (verdict() == foxburrow::LoraVerdict::Never || (!std::filesystem::exists(dest, fec) && !fec))) {
         spdlog::warn("http[{}] {} upload {} refused: the same bytes, linked by another upload, are no LoRA",
                      conn_id, what, sha256);
         send(http::status::unprocessable_entity, keep_alive, err_json("the upload is not a LoRA", "bad_file"));
         return keep_alive;
     }
     // (a file another upload linked: ready only as a Ready LoRA of this hash, never as any Ready entry)
-    const bool ready = adoption == foxburrow::Adoption::Ready || ready_lora().value_or(false);
+    const bool ready = adoption == foxburrow::Adoption::Ready || verdict() == foxburrow::LoraVerdict::Ready;
     spdlog::info("http[{}] {} upload {} ({:.1f} MiB) -> {} ({})",
                  conn_id, what, sha256, total / 1048576.0, dest.string(), ready ? "ready" : "not ready yet");
     // (said stored only when ready, as the public upload: a concurrent upload's file still being read may

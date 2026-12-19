@@ -1628,15 +1628,11 @@ void ModelRegistry::watch_loop() {
                 const bool judged_defect = kit->second->status == HashStatus::Failed && kit->second->defect_version &&
                                            cur_version && same_file(*cur_version, *kit->second->defect_version, written);
                 const bool failed = kit->second->status == HashStatus::Failed;
-                if ((!failed || judged_defect) && !changed) {
-                    // (the same file: its recorded version follows its change time, so a later write-strict
-                    // look, the removal hand-off after a move out and back say, does not take a link,
-                    // rename or chmod for a rewrite)
-                    if (cur_version && kit->second->file_version && !(*cur_version == *kit->second->file_version))
-                        kit->second->file_version = cur_version;
-                    if (judged_defect && cur_version) kit->second->defect_version = cur_version;
-                    return;
-                }
+                // (the recorded version is never refreshed by a look that ignores the change time: a file
+                // moved out of every watched place, rewritten to its old size and time, and moved back looks
+                // as an untouched one does, and only the write-strict look of the removal hand-off reads it
+                // again; the price is a re-read of a file moved out and back unchanged)
+                if ((!failed || judged_defect) && !changed) return;
                 if (changed && kit->second->status != HashStatus::Failed)
                     spdlog::info("registry: '{}' was REPLACED on disk ({} -> {} bytes) "
                                  "— re-hashing rather than serving the old identity",
@@ -1657,7 +1653,7 @@ void ModelRegistry::watch_loop() {
                 withdraw_name_locked(false, name_key(*kit->second), kit->second, promoted);
                 by_path_.erase(kit);
                 if (failed)
-                    spdlog::info("registry: '{}' failed to read before — "
+                    spdlog::info("registry: '{}' failed before — "
                                  "read again once it settles", full.stem().string());
             }
         }
@@ -3801,17 +3797,20 @@ bool ModelRegistry::known_file(const std::filesystem::path& path) const {
     return it != by_path_.end() && it->second->status != HashStatus::Failed;
 }
 
-bool ModelRegistry::refused_as_lora(const std::filesystem::path& path) const {
-    // (a verdict of the file on disk only: an entry of a file the path had before says nothing of it)
+LoraVerdict ModelRegistry::lora_verdict(const std::filesystem::path& path, std::string_view sha256) const {
+    // (the file on disk first, then its entry under the lock: a file replaced in between is of another
+    // version, which says Pending, never a verdict of the wrong bytes)
     const auto now = FileVersion::read(path);
-    if (!now) return false;
+    if (!now) return LoraVerdict::Pending;
     std::shared_lock lock(mu_);
     const auto it = by_path_.find(path.string());
-    if (it == by_path_.end()) return false;
+    if (it == by_path_.end()) return LoraVerdict::Pending;
     const auto& e = *it->second;
     const auto of_it = [&](const std::optional<FileVersion>& v) { return v && same_written_bytes(*now, *v); };
-    return (e.status == HashStatus::Ready && e.kind != ModelKind::LoRA && of_it(e.file_version)) ||
-           (e.status == HashStatus::Failed && of_it(e.defect_version));
+    if (e.status == HashStatus::Ready && of_it(e.file_version))
+        return e.kind == ModelKind::LoRA && ascii_iequals(e.sha256, sha256) ? LoraVerdict::Ready : LoraVerdict::Never;
+    if (e.status == HashStatus::Failed && of_it(e.defect_version)) return LoraVerdict::Never;
+    return LoraVerdict::Pending;
 }
 
 bool ModelRegistry::read_failed_file(const std::filesystem::path& path) const {
@@ -3888,9 +3887,9 @@ Adoption adopt_written(const std::filesystem::path& file, const SafetensorsHashe
     return registry ? registry->adopt_written(file, hashes) : Adoption::Reading;
 }
 
-bool refused_as_lora(const std::filesystem::path& path) {
+LoraVerdict lora_verdict(const std::filesystem::path& path, std::string_view sha256) {
     const auto* registry = g_unit_registry.load(std::memory_order_acquire);
-    return registry && registry->refused_as_lora(path);
+    return registry ? registry->lora_verdict(path, sha256) : LoraVerdict::Pending;
 }
 
 bool known_file(const std::filesystem::path& path) {
@@ -4052,7 +4051,12 @@ Adoption ModelRegistry::adopt_written(const std::filesystem::path& file, const S
     auto e = entry();
     // (an entry of another file, the one the path had before, while the file on disk is these bytes: the
     // watcher has not seen the change yet; the stale entry is dropped and these bytes registered now)
-    if (e && !ours(e->file_version) && !ours(e->defect_version)) {
+    // (the entry's versions are read under the lock: its writers hold it)
+    const auto of_another_file = [&]() {
+        std::shared_lock lock(mu_);
+        return !ours(e->file_version) && !ours(e->defect_version);
+    };
+    if (e && of_another_file()) {
         if (const auto now = FileVersion::read(file); now && same_written_bytes(*now, hashes.file_version)) {
             forget_path(spelled, e);
             e = entry();

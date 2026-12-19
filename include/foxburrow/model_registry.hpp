@@ -392,6 +392,16 @@ enum class Adoption {
                // is none a LoRA may have: the file is removed and was never this burrow's
 };
 
+// What the file now at a path is to a writer of one LoRA (ModelRegistry::lora_verdict): judged only by an
+// entry of THOSE bytes (an entry of a file the path had before says nothing of the file there now).
+enum class LoraVerdict {
+    Ready,     // Ready as a LoRA with the asked hash
+    Never,     // will never be that LoRA: Ready as another kind or another hash, or failed with a defect of
+               // these bytes
+    Pending,   // anything else: being read, a read that failed and is retried, an entry of another file, no
+               // entry, no file
+};
+
 // Where a path is visible: its namespace, whether it is a private LoRA, and whether its place is one
 // a file may have at all (a directory under ns/ that is no valid name, or a file directly in ns/, is
 // refused: not registered).
@@ -782,9 +792,9 @@ public:
     // gates again (fire_inventory_settled, LoraAdopted) once discovery is complete (before, the walk's
     // own settle does).
     Adoption adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes);
-    // Whether the file at the path will never be a LoRA as it is: Ready as another kind, or failed with a
-    // defect of its bytes (adopt_written refuses such a file; this says so to another writer of it).
-    bool refused_as_lora(const std::filesystem::path& path) const;
+    // THE ONE VERDICT of the file now at the path for a writer of the LoRA of `sha256` (LoraVerdict): what
+    // a writer that found the file there, or lost the race to place it, answers by.
+    LoraVerdict lora_verdict(const std::filesystem::path& path, std::string_view sha256) const;
     // The registry's state at one moment (ReadySnapshot).
     ReadySnapshot ready_snapshot(const Viewer& viewer = {}) const;
 
@@ -1090,7 +1100,8 @@ std::optional<ModelEntry> ready_file(const std::filesystem::path& path);   // (M
 Adoption adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes);   // (ModelRegistry::adopt_written)
 // (ModelRegistry::known_file; in a tool that has no registry, whether the file is on the disk)
 bool known_file(const std::filesystem::path& path);
-bool refused_as_lora(const std::filesystem::path& path);   // (ModelRegistry::refused_as_lora; false with none)
+// (ModelRegistry::lora_verdict; Pending with no registry)
+LoraVerdict lora_verdict(const std::filesystem::path& path, std::string_view sha256);
 // THE unit a request that names none is given: the kind's usual one when it is ready (RealESRGAN_x2plus for
 // an upscaler, JTP-3 for a tagger, RMBG-2.0 for a background remover), else the first ready by name. Empty
 // when the kind has no ready unit. The one empty-name rule for the side kinds.

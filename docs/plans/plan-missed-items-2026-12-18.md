@@ -9337,6 +9337,11 @@ Run through the real daemon and the testset runner / test bot, read the log and 
     fitted and why it could not (`live`, `pending-events`, `other-stream`, ...). Read after the next build.
   - Also found by these runs (18cce50c): the testset harness counted the test bot's own in-flight jobs as
     unreleased reservations at the end of a run.
+  - **RESOLVED 12-19 (design file item E21, closed c057ddb3):** the trace showed small tensors taking freed
+    large blocks (`[pool-reuse] asked=368640 block=50331648`): both pools' best fit had no upper bound. One
+    rule now bounds reuse in the arena and the plan's simulation (`plan::pool_block_serves`, a block at most
+    four times the request, the ratio measured on 195 real plan traces). On the 4x build every stage's first
+    run fitted its plan, 0 overdrafts. The diagnostic itself slowed a prod MOSS job while on (recorded there).
 - Incident during the restart's cleanup (mine, repaired): taking them for ns_test's leftovers, I removed three test
   bot LoRAs under `ns/test/` (T9's two CivitAI files, T11's trained result). Restored from the test bot's own
   copies (`~/dev/bot/data/archive/loras`, `data/lora-training`), sha256 verified, glucose re-hashed them at once.

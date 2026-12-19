@@ -1245,6 +1245,27 @@ Work is engine-first within a tier so one build and one test round cover as much
   - The welcome runs the session-start cancels and ReconcileAttempts before the burrow is routable.
   Then: the one build (engine on glucose with d5ea090c..eec05c3d; the test bot in Debug for the T6/T7
   injections), tests T1-T10.
+  Audit 64 (bot, 12-19): a CRITICAL build break (a second member named _claimsInFlight: renamed
+  _claimsBeingSent) and LOWs, all fixed in bot c30020e5: R4 cancels with keep_training_state=false (nothing of a
+  finished run is resumed); StallClaims reads the live session's token before stalling (none, or disposed:
+  no stall, the session's end clears it anyway); the stall cleared at OnOfflineCleanup only by the worker
+  object still registered; warnings (R6) keyed apart from actions; R3's dispatch-list test (it takes the
+  queue's lock) moved off the receive loop into AdoptListed, re-checked there; R5 asks again after a failed
+  read; the KEEP injection does not stall (no cancel, so no ack would end it); bare gen/seq read only in an
+  attempts entry. Audit 65 (engine eec05c3d + the test driver): a refused cancel's id not echoed or logged
+  whole; the driver's checks made to prove their points (log lines, stale frames dropped). Audit 66 running.
+  BUILT 12-19 06:40: engine c4c0f727..0a78d8d5 on glucose (ns test 19/19); bot c30020e5 in Debug.
+  T1-T5 PASSED 12-19 (tools/testset/run_claim_fence.py, real SDXL claims, namespace fencetest):
+  - T1: B took the running job up at attempt 2 (`[reclaim] ... while it runs here`); A's cancel of attempt 1
+    answered `superseded`, the job ran on and B got attempt 2's result; A's cancel naming attempt 2
+    answered `cancelled` and the job ended cancelled.
+  - T2: a cancel of a job never claimed answered `fenced`; the claim at that epoch `superseded`; attempt 6 ran.
+  - T3: 20 claim+cancel pairs on one session: 18 `superseded`+`fenced`, 2 `claim_ok`+`cancelled`; none live
+    after.
+  - T4: a finished attempt's cancel answered `released`; the next attempt ran afresh, no re-delivery.
+  - T5: a claim with reply_within_ms=1 behind a 40 MB picture answered `expired` after 134 ms queued, logged,
+    nothing submitted.
+  Next: T6-T10 on the test bot once audit 66 is in.
 - 5.6 NuGet packages updated where safe.
 
 ### Tier 6: smaller fixes (each still a valid finding in today's code)

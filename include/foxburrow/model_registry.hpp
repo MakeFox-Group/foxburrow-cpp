@@ -22,6 +22,7 @@
 #include <map>
 #include <shared_mutex>
 #include <cctype>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -887,6 +888,9 @@ private:
     int                                       inotify_fd_ = -1;
     std::thread                               watch_thread_;
     std::unordered_map<int, std::string>      wd_to_dir_;
+    // Directories watched ONLY for a single-file root in them (set before the watcher starts): what
+    // else happens there is not the registry's.
+    std::set<std::string>                     file_root_parents_;
     std::mutex                                wd_mu_;
     void                                      watch_loop();
     bool                                      add_watch_locked(

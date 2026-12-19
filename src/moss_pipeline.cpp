@@ -163,11 +163,12 @@ std::vector<std::filesystem::path> moss_full_precision_files() {
 
 std::vector<std::filesystem::path> moss_named_files() {
     const auto settings = moss_settings();
-    if (settings.dir.empty()) return {};
     auto files = moss_full_precision_files();
-    for (const auto& name : {settings.text_encoder, settings.vae, settings.edit_adapter})
-        if (!name.empty()) files.push_back(settings.dir / name);
-    for (auto& file : moss_distill_files()) files.push_back(std::move(file));
+    if (!settings.dir.empty()) {
+        for (const auto& name : {settings.text_encoder, settings.vae, settings.edit_adapter})
+            if (!name.empty()) files.push_back(settings.dir / name);
+        for (auto& file : moss_distill_files()) files.push_back(std::move(file));
+    }
     // (each as the settings spell it: the spelling it is asked for by)
     std::sort(files.begin(), files.end());
     files.erase(std::unique(files.begin(), files.end()), files.end());

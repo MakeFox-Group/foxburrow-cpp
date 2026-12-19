@@ -158,15 +158,22 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     if (!config_.embeddings_dir.empty()) rcfg.roots.push_back({config_.embeddings_dir, RootRole::Embeddings});
     // The parts the configuration names by path OUTSIDE every directory walked whole (the [moss]
     // settings may name any of theirs so: the edit adapter, the full-precision files): each a root of
-    // its own, so that it is found, hashed and kept as every file is. (A directory of side units
-    // registers its own units only, so lying under one is not being walked.)
+    // its own, so that it is found, hashed and kept as every file is. Walked whole are the family
+    // directories and the LoRA directories, for their .safetensors files; a directory of side units
+    // registers its own units only, so lying under one is not being walked.
     for (const auto& file : moss_named_files()) {
         const std::string path = file.lexically_normal().string();
-        const bool walked = std::any_of(rcfg.roots.begin(), rcfg.roots.end(), [&](const RegistryRoot& root) {
-            std::string prefix = root.path.lexically_normal().string();
-            if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
-            return !side_role(root.role) && !prefix.empty() && path.compare(0, prefix.size(), prefix) == 0;
-        });
+        const auto holds = [&](const std::filesystem::path& dir) {
+            std::string prefix = dir.lexically_normal().string();
+            if (prefix.empty()) return false;
+            if (prefix.back() != '/') prefix.push_back('/');
+            return path.compare(0, prefix.size(), prefix) == 0;
+        };
+        const bool walked = file.extension() == ".safetensors" &&
+            (std::any_of(rcfg.roots.begin(), rcfg.roots.end(), [&](const RegistryRoot& root) {
+                 return !side_role(root.role) && holds(root.path);
+             }) ||
+             std::any_of(config_.lora_dirs.begin(), config_.lora_dirs.end(), holds));
         if (!walked) rcfg.roots.push_back({file, RootRole::Files});
     }
     add_roots(config_.lora_dirs, RootRole::Loras);
@@ -1643,8 +1650,11 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             throw std::invalid_argument("invalid request: this burrow has no MOSS edit adapter ([moss] edit_adapter) "
                                         "and takes no reference pictures");
         parts = resolve_bundle(*registry_, *entry, ask);
-        // ("model part not found": the words the error classifier reads as a model that is not here)
-        if (!parts.missing.empty()) throw std::runtime_error("model part not found: " + parts.missing);
+        // ("model part not found": the words the error classifier reads as a model that is not here.
+        // Not for a part that IS here and is being read again: that job is tried again.)
+        if (!parts.missing.empty())
+            throw std::runtime_error(parts.missing_file.empty() ? "model part not found: " + parts.missing
+                                                                : parts.missing);
     }
     Pipeline::Bundle bundle;
     if (family == ModelFamily::Moss) {

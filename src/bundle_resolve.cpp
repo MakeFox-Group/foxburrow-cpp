@@ -24,6 +24,10 @@ BundleParts resolve_bundle(const ModelRegistry& registry, const ModelEntry& mode
     BundleParts parts;
     // A part the configuration names by its path: the registry's Ready file there.
     const auto file = [&](std::optional<ModelEntry>& slot, const std::filesystem::path& path, std::string_view what) {
+        if (!path.has_filename()) {   // (a setting left empty names its directory)
+            parts.missing = std::string(what) + " is not configured on this burrow";
+            return false;
+        }
         slot = registry.ready_file(path);
         if (slot) return true;
         if (registry.known_file(path)) {

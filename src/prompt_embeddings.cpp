@@ -30,7 +30,7 @@ std::string lower(std::string_view text) {
 std::vector<char> read_file(const std::filesystem::path& path) {
     const auto size = std::filesystem::file_size(path);
     if (size < 8 || size > kMaxFileBytes)
-        throw std::runtime_error("size " + std::to_string(size) + " is not that of an embedding");
+        throw NotAPromptEmbedding("size " + std::to_string(size) + " is not that of an embedding");
     std::vector<char> bytes(static_cast<std::size_t>(size));
     std::ifstream in(path, std::ios::binary);
     if (!in.read(bytes.data(), static_cast<std::streamsize>(size)) || in.peek() != std::char_traits<char>::eof())
@@ -111,13 +111,15 @@ std::string prompt_embedding_word(std::string_view sha256) {
 }
 
 void check_prompt_embedding(const std::filesystem::path& file) {
-    const auto size = std::filesystem::file_size(file);
-    if (size < 8 || size > kMaxFileBytes)
-        throw NotAPromptEmbedding("size " + std::to_string(size) + " is not that of an embedding");
-    const auto bytes = read_file(file);
+    const auto bytes = read_file(file);   // (its size is the file's own say; a read that failed is not)
+    // (what the reader says of the BYTES: a library's or the machine's failure is not the file's)
     try {
         read_pair(bytes);
-    } catch (const std::exception& error) {
+    } catch (const NotAPromptEmbedding&) {
+        throw;
+    } catch (const std::runtime_error& error) {
+        throw NotAPromptEmbedding(error.what());
+    } catch (const nlohmann::json::exception& error) {
         throw NotAPromptEmbedding(error.what());
     }
 }

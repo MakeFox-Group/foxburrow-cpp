@@ -613,6 +613,21 @@ one key per trace (`moss_vae_decode` 192 keys, `moss_hires_encode` 80, `moss_ini
 `anima_vae_decode` 23). No item closed: the window is 14 minutes and is about to restart with the fourth
 build.
 
+**P3 READING 12-18 21:13 (glucose restarted 20:00:34 on 97314714, the build that closes plan item 2.4; the
+window and the plan store restart with it: 73 minutes).** 0 template discards on all 29 ops, 0 `[plan]`
+discard or warning lines, 0 `[error]` lines; `/api/v1/plan`: settle_checks 830, differences 0, refusals 0,
+errors 0, failures 0; 0 forecast misses, 0 failed ahead builds, 0 failed probes; keys 1211, variants 1598,
+traces 3616, evaluations 8186, memo hits 32137. Log trace lines per ten minutes, falling as coverage fills:
+551, 618, 132, 71, 94, 118, 34 (the first two include item 2.4's test sets and their coverage probes).
+Template answer share per op (keys / traces): sdxl vae_decode 0.90 (445 / 1435), vae_encode 0.85 (84 /
+363), denoise_base 0.46 (64 / 178), denoise_hires 0.40; moss_dit_sample 0.90, moss_vae_decode 0.91 (146 /
+299), moss_init_latent, moss_text_encode, moss_hires_encode 1.00; anima_vae_decode 0.96 (117 / 295),
+anima_dit_sample 1.00; h3 every op 1.00; ltx_dit_sample 0.85, ltx_vae_decode 0.44 (40 / 170), the other
+ltx ops 1.00; upscale rrdb 1.00; tagger 1.00 (5040 answers). MOSS and Anima now answer from templates (the
+19:13 window showed none: too few jobs then, and their coverage probes did not exist yet). Every R3 trace
+was served by a further variant. No item closed: the window is 73 minutes; items 3, 4, 5, 8, 9, 11, 12
+close after hours of 0 discards with the trace rate settled, and no further restart is planned for 2.4.
+
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

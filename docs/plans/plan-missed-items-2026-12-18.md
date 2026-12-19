@@ -1503,8 +1503,8 @@ Bot:
   `UserMessage`), and the burrow takes its encoding from its vision-encoding cache, or encodes it as part of the
   request, inside the slot. 3 holds (`AssistRecord.SystemPromptSha1`: "the file is read at each attempt"). 6
   holds (the chain's next model; ends when none is left). 9 holds (`FoxQueue.Status.cs`: "typing…" only where a
-  Telegram wait is why the user sees nothing). 10 holds (`AssistNoWorkerError`). 4, 5, 7, 8, 11: unchanged code
-  paths, as written. All eleven go into the owner question list as they stand (2 with its new answer).
+  Telegram wait is why the user sees nothing). 10 holds (`AssistNoWorkerError`). 4, 5, 7, 8, 11: NOT yet re-read
+  against today's code (to do before the question list goes to the owner).
 
 - 7.8 OPEN (found 12-18 at the build): **check targets that no longer compile.** The check tools are outside
   the ordinary build (EXCLUDE_FROM_ALL), so they rot unseen: `video_encoder_check` had not linked since

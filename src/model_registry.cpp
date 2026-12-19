@@ -3523,7 +3523,7 @@ ModelRegistry::Stats ModelRegistry::stats() const {
 // every "usable inventory" consumer — the REST list endpoints, the WS inventory
 // frames, and the capability advertisement — and an unhashed model has an empty
 // sha256 and must not be listed, advertised, or routed work until hashing
-// completes. The unfiltered view (with per-entry status) is list_all(), used by
+// completes. The unfiltered view (with per-entry status) is list_known(), used by
 // stats() and the admin `?include_unhashed=1` debug path.
 std::optional<ModelEntry> ModelRegistry::default_checkpoint() const {
     std::shared_lock lock(mu_);
@@ -3595,15 +3595,36 @@ std::vector<ModelEntry> ModelRegistry::list_loras_of_arch(std::optional<ModelFam
     return out;
 }
 
-std::vector<ModelEntry> ModelRegistry::list_all() const {
+std::vector<ModelEntry> ModelRegistry::list_known(ModelKind kind, std::optional<ModelFamily> lora_arch) const {
     std::vector<ModelEntry> out;
-    std::shared_lock lock(mu_);
-    out.reserve(by_path_.size());
-    // (every status, but still the catalogue: private LoRAs are in no listing)
-    for (auto& [_, e] : by_path_)
-        if (e->kind != ModelKind::LoRA || !is_private_lora(e->path)) out.push_back(*e);
+    {
+        std::shared_lock lock(mu_);
+        // (every status, but still the catalogue: private LoRAs are in no listing)
+        for (const auto& [_, e] : by_path_) {
+            if (e->kind != kind) continue;
+            if (kind == ModelKind::LoRA && (is_private_lora(e->path) || (lora_arch && e->lora_arch != lora_arch))) continue;
+            out.push_back(*e);
+        }
+    }
     std::sort(out.begin(), out.end(),
               [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
+    return out;
+}
+
+std::vector<ModelEntry> ModelRegistry::find_known(std::string_view key) const {
+    const auto same = [](std::string_view a, std::string_view b) {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+            return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+        });
+    };
+    std::vector<ModelEntry> out;
+    if (key.empty()) return out;
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : by_path_) {
+        // (the catalogue's files: no side unit, no embedding, no private LoRA)
+        if (side_kind(e->kind) || (e->kind == ModelKind::LoRA && is_private_lora(e->path))) continue;
+        if (same(e->name, key) || (!e->sha256.empty() && same(e->sha256, key))) out.push_back(*e);
+    }
     return out;
 }
 

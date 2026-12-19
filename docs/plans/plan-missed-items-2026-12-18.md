@@ -11816,7 +11816,7 @@ STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.
 - [ ] 2.5 (a, b, c WRITTEN 12-19, in build 80; T6 the snapshot's cost is to be measured) `ready_inventory()`: one snapshot for the ops advertisement, the card gates, `ws_push_inventory`,
       REST lists, welcome and status; delta dependants (E5).
 - [ ] 2.6 (WRITTEN 12-19, not built) Job-path hashing removed (C1/C2): `ModelSource` from an entry; `content_digest` cache deleted.
-- [ ] 2.7 E8: `find_known`, `/loras/detail?include_unhashed=1`; `list_all` folded in.
+- [ ] 2.7 (WRITTEN 12-19, not built) E8: `find_known`, `/loras/detail?include_unhashed=1`; `list_all` folded in.
 Each step: written whole, committed, then ONE build per two or three steps, audit, targeted test on glucose.
 
 ### Tier 3 stage 2, TEST 1 (build 72 = steps 2.1-2.3; glucose restarted 12-19 00:20:39)
@@ -12111,3 +12111,10 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   (weights and tags.json sidecar), upscaler (prepare and `is_warm`), background remover, vision
   embedder, text embedder, the host warmer's two SDXL calls.
 - A part that left since intake: `unknown model: <file>` (ModelNotFound), as 4.7 says.
+
+### Tier 3 stage 2.7 as written (12-19, not built): "on disk, not hashed", only where asked
+- `ModelRegistry::find_known(key)` (file name or full SHA-256, any state; no side unit, embedding or
+  private LoRA) and `list_known(kind, arch)`; `list_all` is deleted (it copied every entry to filter one
+  kind). `GET /models/detail` and `/loras/detail` with `include_unhashed=1` answer through `find_known`,
+  full form with `status` (pending / hashing / ready / failed; a file read again is `pending`).
+- Nothing pushed, nothing a routing reader sees.

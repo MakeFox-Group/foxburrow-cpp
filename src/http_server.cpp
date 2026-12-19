@@ -6626,9 +6626,8 @@ void handle_one_request(
                 auto ser = [&](const std::vector<ModelEntry>& v) {
                     return want_full ? entries_to_json(v) : entries_to_slim_json(v);
                 };
-                // Ready-only listings come from the registry's filtered
-                // accessors; the rare ?include_unhashed view filters the full
-                // list_all() (which carries every status) by kind/arch.
+                // The rare ?include_unhashed view is the registry's list_known
+                // (every status), by kind/arch.
                 // (the Ready lists are the one inventory's: a checkpoint with its family's parts,
                 // MOSS with its run-time variants; built once for the request, when first asked)
                 std::optional<foxburrow::ReadyInventory> listed;
@@ -6638,18 +6637,11 @@ void handle_one_request(
                 };
                 auto ckpts_of = [&](ModelKind k) -> std::vector<ModelEntry> {
                     if (!want_unhashed || k == ModelKind::MossDiT) return inventory().checkpoints_of(k);
-                    std::vector<ModelEntry> out;
-                    for (auto& e : reg.list_all()) if (e.kind == k) out.push_back(e);
-                    return out;
+                    return reg.list_known(k);
                 };
                 auto loras_of = [&](std::optional<foxburrow::ModelFamily> arch) -> std::vector<ModelEntry> {
                     if (!want_unhashed) return reg.list_loras_of_arch(arch);
-                    std::vector<ModelEntry> out;
-                    for (auto& e : reg.list_all())
-                        if (e.kind == ModelKind::LoRA
-                            && (!arch || e.lora_arch == arch))
-                            out.push_back(e);
-                    return out;
+                    return reg.list_known(ModelKind::LoRA, arch);
                 };
                 // Serialized LoRA list. The default view (slim + Ready-only,
                 // i.e. !want_full — which subsumes !want_unhashed) reads
@@ -6666,6 +6658,9 @@ void handle_one_request(
                 // or name — "all the metadata, but not all at once". Resolves
                 // each key as hash (full/short/data) then checkpoint/lora name;
                 // missing keys are simply absent. Always the full serializer.
+                // With ?include_unhashed=1 a key names every file on disk it fits,
+                // whatever its state (`status` says which): for an install, sync
+                // or copy asking what is there. Nothing that routes may ask so.
                 auto detail = [&]() -> nlohmann::json {
                     nlohmann::json arr = nlohmann::json::array();
                     std::size_t requested = 0;
@@ -6684,6 +6679,12 @@ void handle_one_request(
                             if (b == std::string::npos) continue;
                             key = key.substr(b, e - b + 1);
                             ++requested;
+                            if (want_unhashed) {
+                                for (const auto& known : reg.find_known(key))
+                                    if (seen.insert(known.path.string()).second)
+                                        arr.push_back(entry_to_detail_json(known));
+                                continue;
+                            }
                             std::optional<ModelEntry> m = reg.find_by_hash(key);
                             if (!m) m = reg.find_checkpoint(key);
                             if (!m) m = reg.find_lora(key);

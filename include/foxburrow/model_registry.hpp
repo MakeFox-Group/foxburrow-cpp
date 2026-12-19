@@ -686,7 +686,13 @@ public:
     // the REST lists' ?full=1 view alone: every other list is the inventory's (ready_inventory.hpp),
     // which carries identities.
     std::vector<ModelEntry> list_loras_of_arch(std::optional<ModelFamily> arch) const;
-    std::vector<ModelEntry> list_all() const;
+    // ON DISK, WHATEVER ITS STATE, for the places that ask exactly that (an install, a sync or a copy
+    // checking what is there: REST ?include_unhashed=1). Never for routing: a file that is not Ready
+    // cannot be used. list_known: the catalogue's files of one kind, by name. find_known: those a key
+    // names, by file name (stem) or, once hashed, by full SHA-256; a name several files share gives
+    // each of them.
+    std::vector<ModelEntry> list_known(ModelKind kind, std::optional<ModelFamily> lora_arch = std::nullopt) const;
+    std::vector<ModelEntry> find_known(std::string_view key) const;
 
     // A Ready side unit by its name (exact, as its file or directory is spelled), and the Ready names of
     // a side kind, sorted. Two roots of one role holding the same name: the first Ready one by path.

@@ -1265,7 +1265,14 @@ Work is engine-first within a tier so one build and one test round cover as much
   - T4: a finished attempt's cancel answered `released`; the next attempt ran afresh, no re-delivery.
   - T5: a claim with reply_within_ms=1 behind a 40 MB picture answered `expired` after 134 ms queued, logged,
     nothing submitted.
-  Next: T6-T10 on the test bot once audit 66 is in.
+  Audit 66 (bot c30020e5): R3 marked an attempt acted before its off-loop re-check, so a declined adoption
+  silenced a later R2/R4 cancel for the session; the reload guard could leave a stall no object clears; R3's
+  re-check lacked R0; a stall set as the session ended leaked. Fixed in bot 285f14f4: a stall names the worker
+  object that set it (an ending object clears only its own, EndClaimStallOf; the burrow answering clears any),
+  and is undone when the session ended as it was set; a declined adoption is taken back; R3 declines a job
+  whose claim is being sent. NIT left: _reconcileWarned holds the attempts warned of until the next welcome
+  (bounded by what the burrow lists). T9's debug line added (bot 00574034). Audit 67 running.
+  Next: T6-T10 on the test bot once audit 67 is in.
 - 5.6 NuGet packages updated where safe.
 
 ### Tier 6: smaller fixes (each still a valid finding in today's code)
@@ -7047,7 +7054,7 @@ engine (REQUIREMENTS 29). Each test proves one point.
 - **T7. Bot: adopt.** `INJ_LOSTACK_KEEP`, which also skips the timeout cancel, and glucose the only eligible
   burrow (the job names a glucose-only model).
 
-  Pass: the next status frame triggers R3: the test bot logs `found again on burrow ... taken up there`, and
+  Pass: the next status frame triggers R3: the test bot logs `waits to be placed ... held to be taken up there`, and
   glucose logs `[reclaim] ... kept as it is`. One run, the picture delivered.
 - **T8. Bot: cancel a replaced orphan.** The same as T7, but the job is eligible on two burrows (glucose and
   the test bot's second burrow, if online; otherwise a second glucose session is not possible, and T1 already

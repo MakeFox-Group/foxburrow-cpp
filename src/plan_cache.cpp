@@ -1689,6 +1689,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             if (unskipped) answer = std::move(unskipped);
             else if (!settle_diff.empty()) answer.reset();
             if (!answer) throw;
+            // (a build made ahead whose trace met unprepared weights: nothing unverified is answered or
+            //  remembered for it; the stage is planned when it is ready)
+            if (PlanAheadScope::active() && dynamic_cast<const PlannedBeforePreparation*>(&e)) throw;
             spdlog::warn("[plan] family={} op={} cuda={} {}: the full trace for {} failed: {}", request.key.family(),
                          request.key.op(), request.key.cuda_index(), request.detail,
                          check_due ? "the periodic check" : "verification", e.what());

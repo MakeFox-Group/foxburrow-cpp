@@ -1877,7 +1877,7 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_p
     const bool encode = components.vae_encode;
     const bool vae_needed = decode || encode;
     const auto& weights = dit;
-    if (denoise && !weights) throw std::logic_error("Anima DiT planning preceded weight preparation");
+    if (denoise && !weights) throw PlannedBeforePreparation("Anima DiT planning preceded weight preparation");
     const auto candidates = only ? std::vector<TileCandidate>{*only}
                                  : plan_candidates(components, card, request, width, height);
     std::vector<plan::PlanDraft> alternatives;

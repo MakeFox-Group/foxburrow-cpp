@@ -2545,11 +2545,11 @@ MossPipeline::Masters MossPipeline::masters(const PreparedGenerateHost& prepared
     Masters selection;
     if (roles.text) {
         selection.text = prepared.moss_text_weights ? prepared.moss_text_weights->snapshot() : nullptr;
-        if (!selection.text) throw std::logic_error("MOSS text planning preceded weight preparation");
+        if (!selection.text) throw PlannedBeforePreparation("MOSS text planning preceded weight preparation");
     }
     if (!roles.denoise) return selection;
     selection.master = prepared.moss_dit_weights ? prepared.moss_dit_weights->snapshot() : nullptr;
-    if (!selection.master) throw std::logic_error("MOSS DiT planning preceded weight preparation");
+    if (!selection.master) throw PlannedBeforePreparation("MOSS DiT planning preceded weight preparation");
     selection.factors = prepared.dit_lora_factors ? prepared.dit_lora_factors->snapshot() : nullptr;
     // A pending bake: this stage merges the stack on its card as it loads the
     // clean DiT, and its card copy is the baked master's.
@@ -2621,7 +2621,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     const auto& pending_bake = selection.pending;
     const bool merging = selection.merging;
     const auto& dit_identity = selection.identity;
-    if (text && !text_master) throw std::logic_error("MOSS text planning preceded weight preparation");
+    if (text && !text_master) throw PlannedBeforePreparation("MOSS text planning preceded weight preparation");
 
     // The whole picture first: the streamed VAE (row_streaming.hpp) needs only a few full activations, so it
     // fits most of the time and gives the untiled result; tiles are the fallback.

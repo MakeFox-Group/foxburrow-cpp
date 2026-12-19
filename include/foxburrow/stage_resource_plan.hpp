@@ -312,6 +312,12 @@ public:
 private:
     bool previous_;
 };
+// A planner reached weights or a model source its job has not prepared yet. Never an ordinary build's (a
+// stage is ready only after what prepares it); a build made ahead of the stage's inputs can meet it where
+// the preparation is a running producer's own work: GET /plan ahead `not_prepared`, asked again when ready.
+struct PlannedBeforePreparation : std::logic_error {
+    using std::logic_error::logic_error;
+};
 struct AheadAllocationRefused : std::runtime_error {
     AheadAllocationRefused()
         : std::runtime_error("a plan made ahead of its inputs asked the device allocator for memory") {}

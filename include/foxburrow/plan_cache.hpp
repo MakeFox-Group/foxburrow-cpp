@@ -361,7 +361,7 @@ struct PlanCacheStats {
 // "asked" (queued), "built" (its build ended with plans), then of the ordinary build that follows it when the
 // stage is ready "hit" (it traced nothing: the forecast planned the sizes the stage got) or "retraced"; or why
 // it was not planned ahead: "producer_not_placed",
-// "producer_outputs_undeclared", "no_plan" (the planner returned none: it reads a product that is not on the
+// "producer_outputs_undeclared", "not_prepared" (its weights are prepared by a producer still running), "no_plan" (the planner returned none: it reads a product that is not on the
 // bus), "allocation_refused" (the planner read a phantom's data: PlanAheadScope), "failed" (it threw).
 void count_ahead(const std::string& stage_op, std::string_view what);
 // A stage's published output against what its running plan planned for that slot (StageResourcePlan::outputs):

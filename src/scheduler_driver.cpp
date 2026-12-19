@@ -1421,6 +1421,14 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 std::vector<torch::Tensor> inputs;
                 try { inputs = stage->retained_inputs(bus_); } catch (...) { continue; }
                 bool eligible = inputs.size() == stage->inputs().size(), phantoms = false;
+                // Every control dependency done: what the stage is prepared by (its weights' host
+                // preparation, its job's load stages) is published only then, and its planner reads it.
+                // (glucose 12-18, T1: asked on its inputs alone, the MOSS, Anima, H3 and LTX sampling stages
+                // were planned before their weights were prepared, and every such build failed.)
+                for (const auto& ref : stage->after()) {
+                    const auto before = by_id.find(ref.producer_stage_id);
+                    if (before == by_id.end() || before->second->state() != StageState::Done) { eligible = false; break; }
+                }
                 std::string_view unavailable;
                 for (std::size_t index = 0; eligible && index < inputs.size(); ++index) {
                     const auto& ref = stage->inputs()[index];
@@ -1449,7 +1457,9 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 // (every input published already: the stage is ready by the next pass, and asked there)
                 if (!phantoms) continue;
                 pooled.insert(stage->id());
-                if (ask(stage, job, PlanTaskClass::Ahead, &inputs, true)) plan::count_ahead(stage->op_tag(), "asked");
+                // (one "asked" a card, as "built" and the outcomes after it are counted)
+                for (auto asked = ask(stage, job, PlanTaskClass::Ahead, &inputs, true); asked; --asked)
+                    plan::count_ahead(stage->op_tag(), "asked");
             }
         }
         std::erase_if(ahead_unavailable_noted_, [&](const StageId& id) { return !candidates.count(id); });
@@ -2036,6 +2046,9 @@ void SchedulerDriver::plan_worker() {
             } catch (const AheadAllocationRefused& error) {
                 failure = error.what();
                 forecast_outcome = "allocation_refused";
+            } catch (const PlannedBeforePreparation& error) {
+                failure = error.what();
+                forecast_outcome = "not_prepared";
             } catch (const std::exception& error) {
                 failure = error.what();
                 forecast_outcome = "failed";

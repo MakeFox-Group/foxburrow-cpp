@@ -866,9 +866,18 @@ namespace {
 // in one its formula, the allocation that made it, else the tensor's own span when it covers the whole
 // storage. Never a plain number in a formula's place (that would pin a shape-dependent size): such an
 // output fails the trace. The one formula of output_bytes and of a planned output's storage_bytes.
-Dim output_storage_bytes(PlanTrace* trace, const at::Tensor& t) {
+// `published` (a PlannedOutput's storage_bytes): the storage's own byte count, which a tensor that spans its
+// storage has as its span, unaligned. An allocation's formula is the bytes ASKED OF THE ALLOCATOR, rounded up
+// to the trace's alignment: right for output_bytes' charge, and 1 to 511 bytes over what the bus will hold
+// (glucose 12-18, T1: every forecast of a storage not a multiple of 512 missed by that rounding). A view of
+// a larger storage has no formula for its storage's own bytes: the allocation's then, the nearest known.
+Dim output_storage_bytes(PlanTrace* trace, const at::Tensor& t, bool published = false) {
     const auto nbytes = static_cast<std::int64_t>(t.storage().nbytes());
     if (!trace) return Dim(nbytes);
+    if (published) {
+        const auto span = foxburrow::plan::storage_bytes(trace->layout_of(t), t.element_size());
+        if (span.traced_value() == nbytes) return span;
+    }
     if (const auto id = foxburrow::plan::detail::traced_allocation_id(t)) {
         const auto& a = trace->allocations().at(*id);
         if (a.formula != foxburrow::plan::kNoExpr) return Dim::symbolic(a.asked, a.formula);
@@ -932,7 +941,7 @@ void record_outputs(foxburrow::plan::PlanDraft& draft, const std::vector<at::Ten
             }
         }
         // (the storage's bytes as asked; of an empty output, which output_bytes does not count, its own)
-        const auto bytes = t.numel() ? output_storage_bytes(trace, t)
+        const auto bytes = t.numel() ? output_storage_bytes(trace, t, true)
                                      : Dim(static_cast<std::int64_t>(t.storage().nbytes()));
         foxburrow::PlannedOutput planned;
         foxburrow::plan::DraftOutput formulas;

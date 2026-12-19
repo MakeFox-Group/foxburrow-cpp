@@ -586,7 +586,29 @@ Work is engine-first within a tier so one build and one test round cover as much
       job, as without probes.
     - BUILD 12-18: the first build failed on one file (`moss_template` / `anima_template` still took a
       width and height they no longer read: removed).
-    - OWED: step 9's measurement, the build, T1 to T8.
+    - BUILT 12-18 (fae5f1d5), glucose restarted 18:25 with `plan_trace_dir` set.
+    - T1 PASSED 12-18 18:25-18:31 (`round43_fanout.ini`: SDXL, SDXL hires, Anima, MOSS, LTX, H3, upscale,
+      beside prod traffic): 7 of 7 jobs, 0 `fanout differs` lines, settle differences 0.
+    - FOUND at T1, FIXED (not built yet):
+      (1) every forecast of an output whose storage is not a multiple of 512 bytes missed
+      (`h3_text_encode`, `h3_dit_sample`, `h3_audio_decode`, `anima_text_encode`: planned 12,800,
+      published 12,368): `record_outputs` took the allocation's formula, the bytes asked of the
+      allocator rounded up to the trace's alignment, where the bus holds the storage's own bytes: now
+      the tensor's span when it spans its storage (`output_storage_bytes(..., published)`).
+      (2) builds made ahead FAILED for `moss_dit_sample` (7), `h3_dit_sample` (3), `ltx_dit_sample` (2),
+      `ltx_connect` (2), `anima_dit_sample` (1), `h3_audio_decode` (1): "planning preceded weight
+      preparation" / "model source reached execution before host preparation". A stage was asked ahead
+      on its inputs' producers alone: now only when every control dependency (`Stage::after`, what
+      prepares it) is Done; and a planner that still meets unprepared weights (prepared by a running
+      producer's own work) throws the typed `PlannedBeforePreparation`: GET /plan ahead `not_prepared`,
+      no warning, and no unverified template answer kept for it (`plan_stage` rethrows under
+      `PlanAheadScope`: before, ltx_connect and h3_audio_decode were answered by a template whose
+      verification trace had failed, with a warning).
+      (3) "asked" was counted once a stage and "built" once a card: both once a card now.
+      OPEN to read after the next build: `sdxl_esrgan` ahead `no_plan` 2 (its planner returned nothing
+      while the decode ran).
+    - T5 (first reading, same run, prod's SDXL traffic): probes `sdxl_denoise_base` queued 12, traced 9.
+    - OWED: step 9's measurement, a second build with the fixes above, T2 to T8.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

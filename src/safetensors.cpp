@@ -1,4 +1,5 @@
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/stage_resource_plan.hpp"   // PlannedBeforePreparation
 #include "foxburrow/safetensors_metadata.hpp"
 #include "foxburrow/io_meter.hpp"   // disk-read phase accounting
 #include "foxburrow/runtime_tuning.hpp"   // [defaults] cold-read threads/granularity
@@ -135,7 +136,7 @@ std::shared_ptr<SafetensorsFile> ModelSource::read() const {
             }
         }
     }
-    throw std::logic_error("model source reached execution before host preparation: " + path_.string());
+    throw PlannedBeforePreparation("model source reached execution before host preparation: " + path_.string());
 }
 
 std::shared_ptr<ModelBase> ModelSource::prepare(const ModelRef& role,

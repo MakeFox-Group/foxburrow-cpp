@@ -156,8 +156,8 @@ int main(int argc, char** argv) {
         destroying.get();
         check(waited, "owned task destruction waits for completion");
         EventBus events;
-        StageBus bus;
-        SchedulerDriver driver(events, bus);
+        StageBus stage_bus;
+        SchedulerDriver driver(events, stage_bus);
         check(driver.try_begin_warm(true), "warm permit granted");
         auto stopping = std::async(std::launch::async, [&] { driver.stop(); });
         const bool warm_waited = stopping.wait_for(hold) == std::future_status::timeout;

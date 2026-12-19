@@ -1,9 +1,11 @@
+#include "foxburrow/checksum.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/model_cache.hpp"
 #include "foxburrow/model_source.hpp"
+#include "foxburrow/versioned_file_cache.hpp"
 #include "foxburrow/weights.hpp"
 #include <boost/property_tree/ini_parser.hpp>
 #include <c10/cuda/CUDAGuard.h>
@@ -18,7 +20,13 @@ int main(int argc, char** argv) {
         torch::set_num_threads(settings.get<int>("check.cpu_threads"));
         const auto config = foxburrow::load_config_from_ini(settings.get<std::string>("check.daemon_config"));
         foxburrow::ModelCache::init(config.caches);
-        foxburrow::ModelSource source(settings.get<std::string>("check.model"));
+        // (a source is read only through a verified identity: the file's version and its digest, as the
+        //  registry gives the daemon one; a check tool hashes the file itself)
+        const std::filesystem::path model_path = settings.get<std::string>("check.model");
+        const auto version = foxburrow::FileVersion::read(model_path);
+        if (!version) throw std::runtime_error("cannot stat " + model_path.string());
+        const foxburrow::ModelSource source(
+            foxburrow::FileContentIdentity{model_path, *version, foxburrow::sha256_file(model_path)});
         const auto owner = source.prepare({foxburrow::ModelFamily::LTX,
             foxburrow::ModelSubkind::LtxTae, "temporal-decode-check"},
             {{"per_channel_statistics.mean-of-means", torch::kFloat32},

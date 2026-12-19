@@ -1,6 +1,7 @@
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/model_base.hpp"
+#include "foxburrow/model_loader.hpp"   // Model<>::materialise (the one load)
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
 #include "foxburrow/stage_bus.hpp"
@@ -25,21 +26,24 @@ void check(bool ok, const char* message) {
 
 // CPU tensors isolate publication and ownership from driver allocation.
 // The actual native card identity still exercises per-card/per-lane indexing.
-class TestModel final : public foxburrow::Model<torch::nn::Linear> {
-public:
-    explicit TestModel(bool separate = false)
-        : Model(foxburrow::ContentKey{}), separate_(separate) {}
-    bool needs_private_copy() const noexcept override { return separate_; }
-protected:
-    foxburrow::DeviceCopy materialise(foxburrow::Gpu&) override {
-        return {std::make_shared<torch::nn::Linear>(4, 4), 80};
-    }
-private:
-    bool separate_;
-};
+// A model through the one loader (Model<> is final: its recipe is the seam): a cold load that makes a CPU
+// Linear, measured as 80 bytes; `separate` asks for one copy per lane.
+std::shared_ptr<foxburrow::Model<torch::nn::Linear>> test_model(bool separate = false) {
+    foxburrow::LoadSpec spec;
+    spec.label = "ownership-check";
+    spec.private_copy = separate;
+    foxburrow::LoadRecipe<torch::nn::Linear> recipe;
+    recipe.cold_load = [](torch::nn::Linear& module, const foxburrow::LoadContext&) {
+        module = torch::nn::Linear(4, 4);
+    };
+    recipe.measure = [](torch::nn::Linear&, torch::Device) -> std::size_t { return 80; };
+    return std::make_shared<foxburrow::Model<torch::nn::Linear>>(foxburrow::ContentKey{}, std::move(spec),
+                                                                 std::move(recipe));
+}
 
 void ownership(foxburrow::Gpu& card) {
-    TestModel model;
+    const auto owned = test_model();
+    auto& model = *owned;
     auto copy = model.copy_on(card);
     auto mirror = copy;
     copy = {};
@@ -63,7 +67,8 @@ void ownership(foxburrow::Gpu& card) {
     warm = {};
     check(model.drop_copy_idx(card.cuda_index()), "warm lookup release permits retirement");
 
-    TestModel separate(true);
+    const auto owned_separate = test_model(true);
+    auto& separate = *owned_separate;
     { auto first = separate.copy_on(card, 0); }
     auto second = separate.copy_on(card, 1);
     check(!separate.drop_copy_idx(card.cuda_index()), "a later lane protects card-wide retirement");

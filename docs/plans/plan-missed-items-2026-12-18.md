@@ -1554,6 +1554,15 @@ Bot:
   of the ordinary build where `FB_BUILD_CHECKS=ON` (glucose's build directory; OFF by default so no fleet build
   can fail on a bench it never runs). TO DO at the next build: configure glucose's build with
   `-DFB_BUILD_CHECKS=ON`, build with `-k 0`, repair or remove every target that fails.
+  **DONE 12-19 12:11-12:18:** glucose's build directory configured with `-DFB_BUILD_CHECKS=ON` and built with
+  `-k 0`: every check target compiled but three, each repaired against today's types (their subjects all still
+  exist, none removed): `model_ownership_check` (`Model<>` is final since 9.1: the test model is now a real
+  `Model<torch::nn::Linear>` through the one loader, its recipe's `cold_load` making the CPU Linear and
+  `measure` answering 80 bytes, `LoadSpec::private_copy` for the per-lane case); `ltx_temporal_check`
+  (`ModelSource` reads only a verified identity: the tool stats and hashes its file, `FileVersion::read` +
+  `sha256_file`); `job_lifetime_check` (the card's `EventBus bus` and the driver's `StageBus bus` collided in
+  one scope; the driver's renamed). `job_lifetime_check` RUN: PASS. The two that carve an arena
+  (`model_ownership_check`, `ltx_temporal_check`) are run only on an idle card, never beside the service.
 
 ### Tier 8: the unverified section, SETTLED 12-18 (each checked; what is left is an action here or above)
 Closed, nothing to do:

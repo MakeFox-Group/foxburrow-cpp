@@ -2167,9 +2167,18 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
     }
 }
 
+namespace {
+// The same bytes: the version hashes were computed at, and the file as it is now. A link or rename
+// since moves the change time only.
+bool same_written_bytes(const FileVersion& now, const FileVersion& hashed) {
+    return now.device == hashed.device && now.inode == hashed.inode && now.size == hashed.size &&
+           now.modified.tv_sec == hashed.modified.tv_sec && now.modified.tv_nsec == hashed.modified.tv_nsec;
+}
+}  // namespace
+
 void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_is_moss, ModelKind hint,
                               bool only_new, const std::filesystem::path& file, std::string name,
-                              std::vector<Sidecar> sidecars) {
+                              std::vector<Sidecar> sidecars, const SafetensorsHashes* verified) {
     std::error_code fec;
     bool known_changed = false;
 
@@ -2442,6 +2451,15 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
         }
     }
 
+    // (a file this burrow wrote: the hashes it computed over these bytes, and the caller reads it now)
+    bool adopted = false;
+    if (verified && !cached_ready && e->file_version && same_written_bytes(*e->file_version, verified->file_version) &&
+        !verified->sha256_full.empty()) {
+        e->sha256 = verified->sha256_full;
+        e->sha256_data = verified->sha256_data;
+        adopted = true;
+    }
+
     if (side_kind(hint)) {
         // The kind is the root's role, whatever a row says; and the row's sidecars must be THESE files
         // as they are now, or the unit goes to a hasher (which hashes only what has no hash).
@@ -2507,7 +2525,7 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
             if (!e->sha256_data.empty()) by_sha256_data_[e->sha256_data] = e;
         }
         name_taken = !publish_name_locked(e, promoted);
-        queue_it = !cached_ready || e->status == HashStatus::Rereading;
+        queue_it = (!cached_ready || e->status == HashStatus::Rereading) && !(adopted && e->status == HashStatus::Pending);
         // Unknown / ZImageVAE / ZImageTextEncoder kinds wait for the hasher
         // to classify; they go into by_path_ but aren't user-selectable by
         // short-name. The pipeline pulls them via first_ready(kind).
@@ -3637,6 +3655,8 @@ std::vector<ModelEntry> ModelRegistry::find_known(const std::vector<std::string>
             hit = e->sha256.compare(0, short_hashes[i].size(), short_hashes[i]) == 0;
         if (hit) out.push_back(*e);
     }
+    lock.unlock();
+    std::sort(out.begin(), out.end(), [](const ModelEntry& a, const ModelEntry& b) { return a.name < b.name; });
     return out;
 }
 
@@ -3745,6 +3765,11 @@ std::optional<ModelEntry> ready_file(const std::filesystem::path& path) {
     return registry ? registry->ready_file(path) : std::nullopt;
 }
 
+bool adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes) {
+    auto* registry = g_unit_registry.load(std::memory_order_acquire);
+    return registry && registry->adopt_written(file, hashes);
+}
+
 bool known_file(const std::filesystem::path& path) {
     const auto* registry = g_unit_registry.load(std::memory_order_acquire);
     if (registry) return registry->known_file(path);
@@ -3808,6 +3833,46 @@ std::vector<std::string> ModelRegistry::moss_root_prefixes() const {
 
 bool ModelRegistry::under_moss_root(const std::filesystem::path& file) const {
     return under_root_prefixes(moss_root_prefixes(), file);
+}
+
+bool ModelRegistry::adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes) {
+    const std::string spelled = file.string();
+    const auto dir = std::find_if(lora_dirs_.begin(), lora_dirs_.end(), [&](const std::filesystem::path& d) {
+        std::string prefix = d.string();
+        if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+        return !prefix.empty() && spelled.compare(0, prefix.size(), prefix) == 0;
+    });
+    if (dir == lora_dirs_.end()) {
+        spdlog::error("registry: {} was written by this burrow outside every LoRA directory: not registered", spelled);
+        return false;
+    }
+    const auto entry = [&]() -> std::shared_ptr<ModelEntry> {
+        std::shared_lock lock(mu_);
+        const auto it = by_path_.find(spelled);
+        return it == by_path_.end() ? nullptr : it->second;
+    };
+    auto e = entry();
+    if (!e) {
+        scan_file(*dir, false, ModelKind::LoRA, /*only_new=*/false, file, file.stem().string(), {}, &hashes);
+        e = entry();
+        if (!e) return false;
+    }
+    {
+        // (found by the watcher first, still waiting for a hasher: it takes these hashes too)
+        std::unique_lock lock(mu_);
+        const auto it = by_path_.find(spelled);
+        if (it == by_path_.end() || it->second != e) return false;
+        if (e->status == HashStatus::Ready) return e->sha256 == hashes.sha256_full;
+        if (e->status != HashStatus::Pending || !e->file_version ||
+            !same_written_bytes(*e->file_version, hashes.file_version))
+            return false;
+        e->sha256 = hashes.sha256_full;
+        e->sha256_data = hashes.sha256_data;
+    }
+    process_entry(e);   // (the header read and the classification; a queued copy of it is a no-op later)
+    std::shared_lock lock(mu_);
+    const auto it = by_path_.find(spelled);
+    return it != by_path_.end() && it->second == e && e->status == HashStatus::Ready && e->sha256 == hashes.sha256_full;
 }
 
 ReadySnapshot ModelRegistry::ready_snapshot() const {

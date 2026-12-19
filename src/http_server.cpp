@@ -1607,7 +1607,8 @@ public:
             // (as the inventory a session is sent lists them: the frames say what changes from here)
             auto start = listing_now(*d);
             families_listed_ = std::move(start.family_listed);
-            for (const auto& [variant, entry] : start.variants) variants_sent_.insert(variant);
+            variants_sent_.clear();
+            for (const auto& [variant, entry] : start.variants) variants_sent_[variant] = entry.sha256;
             // Same reasoning as StatusBroadcaster: an unguarded thread entry turns
             // any transient fault in inventory serialisation into a process kill.
             thr_ = std::thread([this] {
@@ -1862,12 +1863,17 @@ private:
             // while the distillation's files are ready, so a variant joins or leaves with its DiT, its
             // family's parts and the distillation alike, whichever moved.
             for (const auto& [variant, entry] : now_listing.variants)
-                if (!variants_sent_.count(variant)) add_arr.push_back(entry_to_slim_json(entry));
-            for (const auto& variant : variants_sent_)
+            {
+                // (a variant whose DiT was replaced under its name is said again, with the new file)
+                const auto sent = variants_sent_.find(variant);
+                if (sent == variants_sent_.end() || sent->second != entry.sha256)
+                    add_arr.push_back(entry_to_slim_json(entry));
+            }
+            for (const auto& [variant, sha256] : variants_sent_)
                 if (!now_listing.variants.count(variant) && !reg.find_lora(variant) && !reg.find_checkpoint(variant))
                     rm_arr.push_back(variant);   // (never a live LoRA's name or a real file's)
             variants_sent_.clear();
-            for (const auto& [variant, entry] : now_listing.variants) variants_sent_.insert(variant);
+            for (const auto& [variant, entry] : now_listing.variants) variants_sent_[variant] = entry.sha256;
             families_listed_ = std::move(now_listing.family_listed);
 
             const bool private_changed = private_now.hashes != private_hashes_sent_;
@@ -1917,7 +1923,7 @@ private:
     std::set<std::string> private_names_;
     // Which families' parts resolved when the loop last looked (the dependants' rule above).
     std::map<foxburrow::ModelFamily, bool> families_listed_;
-    std::set<std::string> variants_sent_;   // (the MOSS run-time variants the frames have listed)
+    std::map<std::string, std::string> variants_sent_;   // (the MOSS run-time variants listed: name -> its file's sha256)
     std::vector<std::string> private_hashes_sent_;
     // The embedding hashes as every session last learnt them (welcome or the
     // last frame that carried them). Set at install, from the same registry the
@@ -5332,6 +5338,8 @@ bool handle_private_lora_upload(tcp::socket& socket,
     if (std::filesystem::exists(dest, fec)) {
         nlohmann::json ok;
         ok["ok"] = true; ok["sha256"] = sha256; ok["status"] = "present";
+        // (whether jobs may name it yet: the inventory says so when it is, if not now)
+        ok["ready"] = foxburrow::ready_file(dest).has_value();
         send(http::status::ok, false, ok);
         return false;   // body not consumed → close
     }
@@ -5381,7 +5389,10 @@ bool handle_private_lora_upload(tcp::socket& socket,
                      conn_id, what, ec ? ec.message() : std::string("disk write error"));
         return false;
     }
-    if (foxburrow::sha256_file(tmp) != sha256) {
+    // Both digests in one read: the registry takes them as they are (adopt_written), so the file is
+    // never read for its hash again.
+    const auto hashes = foxburrow::compute_safetensors_hashes(tmp);
+    if (!hashes || hashes->sha256_full != sha256) {
         std::filesystem::remove(tmp, fec);
         send(http::status::unprocessable_entity, keep_alive,
              err_json("the " + what + "'s bytes do not match the sha256 in the URL", "hash_mismatch"));
@@ -5397,10 +5408,14 @@ bool handle_private_lora_upload(tcp::socket& socket,
         return keep_alive;
     }
     std::filesystem::remove(tmp, fec);
-    spdlog::info("http[{}] {} upload {} ({:.1f} MiB) -> {}",
-                 conn_id, what, sha256, total / 1048576.0, dest.string());
+    // READY WHEN SAID TO BE SAVED: registered with the hashes just verified and read at once (a
+    // concurrent upload's file, linked first, is the same bytes and answers by its own entry).
+    const bool ready = foxburrow::adopt_written(dest, *hashes) || foxburrow::ready_file(dest).has_value();
+    spdlog::info("http[{}] {} upload {} ({:.1f} MiB) -> {} ({})",
+                 conn_id, what, sha256, total / 1048576.0, dest.string(), ready ? "ready" : "not ready yet");
     nlohmann::json ok;
     ok["ok"] = true; ok["sha256"] = sha256; ok["bytes"] = total; ok["status"] = "stored";
+    ok["ready"] = ready;
     send(http::status::created, keep_alive, ok);
     return keep_alive;
 }

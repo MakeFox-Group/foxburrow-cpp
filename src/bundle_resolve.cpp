@@ -155,7 +155,12 @@ BundleParts resolve_bundle(const ReadyParts& registry, const ModelEntry& model, 
         case ModelFamily::SDXL:
             // (the checkpoint is the model; a standalone VAE, the request's or the burrow's default,
             // is a part like any other: a Ready file of the registry)
-            if (!ask.sdxl_vae.empty()) file(parts.vae, ask.sdxl_vae, "the VAE");
+            if (!ask.sdxl_vae.empty() && file(parts.vae, ask.sdxl_vae, "the VAE") &&
+                parts.vae->kind != ModelKind::StandaloneVAE && parts.vae->kind != ModelKind::NamedFile) {
+                // (a file of another kind at that path is no VAE: a checkpoint named as one)
+                parts.missing = "the VAE " + ask.sdxl_vae.filename().string() + " is not a VAE";
+                parts.vae.reset();
+            }
             break;
         default:
             break;   // (SD1.5: the checkpoint is the model)

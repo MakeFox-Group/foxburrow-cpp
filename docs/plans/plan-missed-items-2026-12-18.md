@@ -12143,3 +12143,28 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   ("model source changed"); the registry reads it again and intake refuses it meanwhile. As before.
 - G7 the snapshot's LoRA-directory test takes both spellings of each directory.
 - The inventory never lists a MOSS variant whose name is a real file's.
+
+### TEST 8 (build 83 = 2.6 + 2.7 + audit 28/29 fixes; glucose restarted 12-19 02:45:51)
+- Families 4 ok + 3 refused as written; refusals 3 + 1; cohort 6/6; video 2/2 (H3, LTX).
+
+### AUDIT 30 (the audit 29 fixes): 2 medium, 4 low, nits; fixed, in the next build
+- H1 MEDIUM a plain MOSS DiT replaced under its name kept its variant's old hash on the bots:
+  `variants_sent_` is name -> sha256, a changed hash is said again.
+- H2 MEDIUM a bare VAE name with no `[dirs] vaes` gave an empty ask (intake passed it, preparation
+  failed): it is asked as `<name>.safetensors`, which this burrow does not have, and refused at intake.
+- H3 the default VAE's named-file test compares places, not spellings.
+- H4 `moss_full_precision_files` reads each entry of the settings directly (no re-lookup by file name).
+- H5 a Ready file at the VAE path that is not a VAE (a checkpoint) is refused: "is not a VAE".
+- H6 `find_known` answers sorted by name. Nits: the variant check matches names in any case, as the
+  registry does; a comment rewrapped; `variants_sent_` reset at install.
+
+### Tier 3 stage 3 (engine contracts for the bot), C2 WRITTEN 12-19, not built
+- C2: a file this burrow wrote and verified itself is Ready when it says it is saved.
+  `ModelRegistry::adopt_written(file, hashes)` (and the free `adopt_written`): registered under its LoRA
+  directory with the hashes computed over these bytes (one read, both digests:
+  `compute_safetensors_hashes`, replacing `sha256_file` at both writers), not queued, read and classified
+  on the caller's thread. `scan_file` takes the hashes (`verified`) and does not queue such an entry; one
+  the watcher found first, still Pending, takes them too. A link or rename since the hash moves only the
+  change time (`same_written_bytes`). The PUT answers `"ready": true|false` beside `"status"` (additive);
+  the training's install says in the log when a save is not ready yet.
+- C3 (namespaces): next.

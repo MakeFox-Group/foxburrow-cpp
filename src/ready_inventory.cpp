@@ -4,6 +4,7 @@
 #include "foxburrow/moss_pipeline.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 
 namespace foxburrow {
@@ -87,7 +88,13 @@ ReadyInventory ready_inventory(const ModelRegistry& registry, const BundleAsk& a
             // (a real file of the variant's name is listed as itself)
             if (e.kind == ModelKind::MossDiT && e.moss_steps == 0 && distill &&
                 !std::any_of(snapshot.files.begin(), snapshot.files.end(), [&](const ModelEntry& f) {
-                    return checkpoint_kind(f.kind) && f.name == e.name + distill_suffix;
+                    // (names are matched as the registry matches them: in any case)
+                    const auto variant = e.name + distill_suffix;
+                    return checkpoint_kind(f.kind) && f.name.size() == variant.size() &&
+                           std::equal(f.name.begin(), f.name.end(), variant.begin(), [](char a, char b) {
+                               return std::tolower(static_cast<unsigned char>(a)) ==
+                                      std::tolower(static_cast<unsigned char>(b));
+                           });
                 })) {
                 ModelEntry variant = e;
                 variant.name += distill_suffix;

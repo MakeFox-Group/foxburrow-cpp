@@ -33,7 +33,8 @@ struct ReadyInventory {
     // private ones': a card's gate covers both).
     ModelGroups groups;
     // The families a file still to be hashed or read again may be of: one read again is of the family
-    // it was; one not yet read (outside the LoRA directories) may be of any (reading_unclassified). What such a family does not list may only be not read yet.
+    // it was; one not yet read (outside the LoRA directories) may be of any (reading_unclassified).
+    // What such a family does not list may only be not read yet.
     std::set<ModelFamily> reading_families;
     bool reading_unclassified = false;
     bool reading(ModelFamily family) const { return reading_unclassified || reading_families.count(family) > 0; }

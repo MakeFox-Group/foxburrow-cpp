@@ -164,9 +164,17 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // registers its own units only, so lying under one is not being walked.
     rcfg.named_files = moss_named_files();
     // (the SDXL default VAE when it is named by a path: a bare name is a unit of [dirs] vaes)
-    if (const auto vae = resolve_vae_path(config_.vae_sdxl_default, config_.vaes_dir);
-        !vae.empty() && vae.parent_path() != config_.vaes_dir)
-        rcfg.named_files.push_back(vae);
+    {
+        // (where the paths ARE, not how they are spelled: a trailing slash or "./" is the same place)
+        const auto place = [](const std::filesystem::path& p) {
+            std::string text = p.lexically_normal().string();
+            while (text.size() > 1 && text.back() == '/') text.pop_back();
+            return text;
+        };
+        if (const auto vae = resolve_vae_path(config_.vae_sdxl_default, config_.vaes_dir);
+            !vae.empty() && (config_.vaes_dir.empty() || place(vae.parent_path()) != place(config_.vaes_dir)))
+            rcfg.named_files.push_back(vae);
+    }
     for (const auto& file : rcfg.named_files) {
         // (as the walk would key it: the directory as it is spelled, then a plain path below it. A
         // file spelled any other way is asked for by that spelling, and is a root of its own by it.)
@@ -1061,8 +1069,12 @@ BundleAsk Dispatcher::bundle_ask_for(const GenerateParams& req) const {
     ask.text_encoder_override = req.text_encoder_override;
     ask.has_loras = std::any_of(req.loras.begin(), req.loras.end(), [](const auto& l) { return !l.name.empty(); });
     ask.has_ref_images = !req.ref_images.empty();
-    if (const auto chosen = sdxl_vae_choice(req); !chosen.empty())
+    if (const auto chosen = sdxl_vae_choice(req); !chosen.empty()) {
         ask.sdxl_vae = resolve_vae_path(chosen, config_.vaes_dir);
+        // (a bare name with no [dirs] vaes names no file this burrow has: asked as itself, it is
+        // refused at intake as one this burrow does not have, not passed over)
+        if (ask.sdxl_vae.empty()) ask.sdxl_vae = chosen + ".safetensors";
+    }
     return ask;
 }
 

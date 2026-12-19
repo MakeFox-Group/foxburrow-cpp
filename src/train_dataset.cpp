@@ -4,8 +4,10 @@
 #include "foxburrow/checksum.hpp"
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/content_digest.hpp"
+#include "foxburrow/model_registry.hpp"
 #include "foxburrow/wire_words.hpp"
 
+#include <spdlog/spdlog.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -202,13 +204,21 @@ std::string install_private_lora(const std::filesystem::path& source) {
     static std::atomic<std::uint64_t> sequence{0};
     const auto partial = dir / ("." + sha256 + "." + std::to_string(::getpid()) + "."
                                 + std::to_string(sequence.fetch_add(1)) + ".partial");
+    std::optional<SafetensorsHashes> hashes;
     try {
         std::filesystem::copy_file(source, partial, std::filesystem::copy_options::overwrite_existing);
+        // (the copy's own bytes, both digests in one read: what the registry takes for it)
+        hashes = compute_safetensors_hashes(partial);
+        if (!hashes || hashes->sha256_full != sha256)
+            throw std::runtime_error("the copy of " + source.string() + " is not the bytes that were hashed");
         std::filesystem::rename(partial, destination);
     } catch (...) {
         std::filesystem::remove(partial, ec);
         throw;
     }
+    // Ready when this returns (the training's result names it at once); said when it is not.
+    if (!adopt_written(destination, *hashes) && !ready_file(destination))
+        spdlog::warn("[train] private lora {} saved but not ready yet (the inventory says when it is)", sha256);
     return sha256;
 }
 

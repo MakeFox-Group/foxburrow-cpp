@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/checksum.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
@@ -713,6 +714,13 @@ public:
     std::optional<ModelEntry> ready_file(const std::filesystem::path& path) const override;
     bool known_file(const std::filesystem::path& path) const override;
     bool read_failed_file(const std::filesystem::path& path) const override;
+    // A FILE THIS BURROW WROTE AND VERIFIED ITSELF (a private LoRA sent to it, a training save), under
+    // a LoRA directory: registered with the hashes it computed over these bytes and read at once, on
+    // the caller's thread, so it is Ready when the burrow says it is saved. Nothing hashes it again.
+    // `hashes.file_version` is the version they were computed at; a link or rename since moves only
+    // the change time. Returns whether the file is Ready with that hash (false: it is being read by a
+    // hasher already, or its bytes are no LoRA; the inventory says when it is ready).
+    bool adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes);
     // The registry's state at one moment (ReadySnapshot).
     ReadySnapshot ready_snapshot() const;
 
@@ -751,8 +759,11 @@ private:
     // One file of a walk (or one unit's weight file): its cache row read, the entry registered and,
     // unless the row makes it Ready, queued. `known_changed`: a side unit already registered whose
     // files changed, to be retired and registered again.
+    // `verified`: the file's hashes, computed by this burrow over these very bytes (adopt_written):
+    // the entry takes them and is not queued (the caller reads its header at once).
     void scan_file(const std::filesystem::path& root_dir, bool root_is_moss, ModelKind hint, bool only_new,
-                   const std::filesystem::path& file, std::string name, std::vector<Sidecar> sidecars);
+                   const std::filesystem::path& file, std::string name, std::vector<Sidecar> sidecars,
+                   const SafetensorsHashes* verified = nullptr);
     bool under_side_root(const std::filesystem::path& file) const;
 
     // Walk every configured directory and register anything the registry does
@@ -990,6 +1001,7 @@ void set_unit_registry(const ModelRegistry* registry);
 std::optional<ModelEntry> ready_unit(ModelKind kind, std::string_view name);   // nullopt: unknown or not ready
 std::vector<std::string> ready_unit_names(ModelKind kind);
 std::optional<ModelEntry> ready_file(const std::filesystem::path& path);   // (ModelRegistry::ready_file)
+bool adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes);   // (ModelRegistry::adopt_written)
 // (ModelRegistry::known_file; in a tool that has no registry, whether the file is on the disk)
 bool known_file(const std::filesystem::path& path);
 // THE unit a request that names none is given: the kind's usual one when it is ready (RealESRGAN_x2plus for

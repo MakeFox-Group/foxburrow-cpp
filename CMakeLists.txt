@@ -269,6 +269,20 @@ endif()
 get_filename_component(NVSHMEM_LIB_DIR "${NVSHMEM_HOST_LIBRARY}" DIRECTORY)
 message(STATUS "NVSHMEM: ${NVSHMEM_HOST_LIBRARY}")
 
+# foxburrow_torch — what linking libtorch takes here, for foxburrow_core and for a check built from its own
+# sources (failure_check): libtorch and NVSHMEM, the rpath the transitive nvshmem load needs, fmt header-only.
+add_library(foxburrow_torch INTERFACE)
+target_link_libraries(foxburrow_torch INTERFACE ${TORCH_LIBRARIES} ${NVSHMEM_HOST_LIBRARY})
+# libtorch_nvshmem.so is loaded transitively by libtorch.so and needs libnvshmem_host.so.3.
+# --disable-new-dtags is critical: it emits DT_RPATH instead of DT_RUNPATH, and only DT_RPATH propagates to
+# transitive sharedlib loads (our RUNPATH would resolve only DIRECT NEEDED entries).
+target_link_options(foxburrow_torch INTERFACE "-Wl,-rpath,${NVSHMEM_LIB_DIR}" "-Wl,--disable-new-dtags")
+# libtorch 2.13 bundles fmt v12 (header-only) under its include tree; the -isystem libtorch/include ordering
+# makes those headers win over the system fmt v11 headers, so code compiles against fmt::v12 symbols while the
+# system libfmt (v11) only provides fmt::v11: undefined reference to fmt::v12::vformat at link. Force fmt fully
+# header-only so every symbol is defined inline from libtorch's bundled headers.
+target_compile_definitions(foxburrow_torch INTERFACE FMT_HEADER_ONLY)
+
 # fdk-aac — the AAC-LC encoder for video soundtracks (MiniMax-H3 generates audio
 # jointly with video, so its MP4s need a real audio track). Runtime library only;
 # the header comes from fdk-aac-free-devel.
@@ -646,10 +660,9 @@ target_include_directories(foxburrow_core SYSTEM PRIVATE third_party)
 set_property(SOURCE src/attention_kernel_plan.cu APPEND PROPERTY
     INCLUDE_DIRECTORIES "${cutlass_attention_SOURCE_DIR}/include")
 target_link_libraries(foxburrow_core PUBLIC
-    ${TORCH_LIBRARIES}
+    foxburrow_torch
     ${FOXBURROW_CUDNN_LIBRARY}
     ${TORCH_CUPTI_LIBRARY}
-    ${NVSHMEM_HOST_LIBRARY}
     Boost::system
     nlohmann_json::nlohmann_json
     OpenSSL::Crypto
@@ -666,26 +679,6 @@ target_link_libraries(foxburrow_core PUBLIC
     # path is just to link.
     nvidia-ml
 )
-# RPATH the nvshmem dir into anything linking foxburrow_core so the daemon
-# binary resolves libnvshmem_host.so.3 without LD_LIBRARY_PATH at runtime.
-# --disable-new-dtags is critical: it emits DT_RPATH instead of DT_RUNPATH,
-# and only DT_RPATH propagates to transitive sharedlib loads. libtorch_nvshmem.so
-# is loaded transitively by libtorch.so and needs libnvshmem_host.so.3 — without
-# DT_RPATH, our RUNPATH only resolves DIRECT NEEDED entries and the transitive
-# nvshmem load fails at runtime.
-set_property(TARGET foxburrow_core APPEND PROPERTY
-    INTERFACE_LINK_OPTIONS
-        "-Wl,-rpath,${NVSHMEM_LIB_DIR}"
-        "-Wl,--disable-new-dtags")
-# libtorch 2.13 bundles fmt v12 (header-only) under its include tree; the
-# -isystem libtorch/include ordering makes those headers win over the system
-# fmt v11 headers, so code compiles against fmt::v12 symbols while the system
-# libfmt (v11) only provides fmt::v11 — undefined reference to fmt::v12::vformat
-# at link. Force fmt fully header-only so every symbol is defined inline from
-# libtorch's bundled headers, with no dependency on the system libfmt version.
-# Harmless with older libtorch (fmt is already effectively header-only here via
-# spdlog::spdlog_header_only, and 2.12 bundled the matching fmt v11).
-target_compile_definitions(foxburrow_core PUBLIC FMT_HEADER_ONLY)
 
 # ── foxburrowd — the ONLY executable ────────────────────────────────────────
 # The test_*/smoke/inspect/bw_bench targets were removed: they had rotted against
@@ -855,7 +848,7 @@ add_executable(failure_check tests/failure_check.cpp src/failure.cpp src/vmm_dri
 target_include_directories(failure_check PRIVATE include)
 target_include_directories(failure_check SYSTEM PRIVATE third_party)
 target_link_libraries(failure_check PRIVATE
-    ${TORCH_LIBRARIES}
+    foxburrow_torch
     CUDA::cudart
     spdlog::spdlog_header_only
     ${CMAKE_DL_LIBS}

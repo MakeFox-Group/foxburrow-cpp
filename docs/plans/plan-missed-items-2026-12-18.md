@@ -10338,6 +10338,42 @@ built, because it rewrites the same functions.
     - `Failure` has no `missing` member. 3.1 as built refuses a job whose parts are not ready at intake, with a
       text (`bundle_resolve.cpp` `missing`); no job terminal carries a list. The member is added with its
       first producer.
+  - **E1 WRITTEN 12-19 (3b916337).** These decisions refine the design, from what was read while writing it:
+    - **Card effect: no `CountError` column.** `Gpu::record_error()` runs for EVERY failure that reaches the
+      runner's catch (`gpu_runner.cpp:1710`, `:1773`), whatever its class. It is a statistics counter feeding the
+      pulse (`gpu.cpp:3743`), and stays exactly so. The column keeps only the effects that differ by reason.
+    - **`CudaTransient` counts toward recovery** (`CountExecutionFailure`, not None): today
+      `GpuRecovery::execution_error` counts "CUDA error: unknown error" and `CUDA_ERROR_UNKNOWN`
+      (`gpu_recovery.hpp:52-62`). The same function counts `CUDA_ERROR_CONTEXT_IS_DESTROYED` and
+      `CUDA_ERROR_INVALID_CONTEXT` when spelled the driver's way, but not the runtime's "context is destroyed".
+      Typed, both spellings are `CudaContextInvalid`, which counts (wire param_invalid, as today).
+    - **`LibraryRefused`** (wire retryable, card None, FailNow), a 41st reason: a library declined the call on this
+      card. Today these texts matched no rule and fell through to retryable. It covers every NVENC status but out
+      of memory (a refused USER video is `VideoEncoderRefused`, thrown by the encoder with the video named, E3),
+      and cuDNN's version, licence and NOT_SUPPORTED* groups.
+    - **Library statuses** (exhaustive switches over `cublasStatus_t` and `NVENCSTATUS`; cuDNN by its 9.25 names,
+      since the engine never includes cuDNN):
+      - cuBLAS: ALLOC_FAILED and NOT_INITIALIZED are DeviceOom. Today the runner's `is_oom_text` already took
+        the ladder on "cublasCreate", whose failure is NOT_INITIALIZED (the prod cublasCreate flood was VRAM).
+        EXECUTION_FAILED and INTERNAL_ERROR are LibraryInternal; the rest are CudaJobFault, param_invalid as
+        today through torch's "CUDA error: " prefix.
+      - NVENC: OUT_OF_MEMORY is DeviceOom; the ladder's evict and emptyCache free exactly the driver memory NVENC
+        draws from (the runner's own comment, `stage_failure.cpp:36-39`).
+      - cuDNN: INTERNAL_ERROR_DEVICE_ALLOCATION_FAILED is DeviceOom and INTERNAL_ERROR_HOST_ALLOCATION_FAILED is
+        HostFull; today both were LibraryInternal by the "INTERNAL_ERROR" prefix. EXECUTION_FAILED_CUDA_DRIVER
+        is LibraryDriverExec; other INTERNAL_ERROR*/EXECUTION_FAILED* are LibraryInternal; BAD_PARAM* are
+        Invariant. 8.x's ALLOC_FAILED stays DeviceOom, as today.
+    - **The foreign-text adapter** matches the runtime's `cudaGetErrorString` and the driver's `cuGetErrorString`
+      (through the engine's bound driver table, `fb::vmm::error_string`) as the LONGEST string the text begins
+      with that ends at a word's end. "unspecified launch failure" is a prefix of "unspecified launch failure in
+      prior launch"; both are sticky.
+    - **No word parsers in the engine.** `error_reason_from_wire` and an `error_class_from_wire` were dropped:
+      the engine writes these words and never reads them back (remove unused functions). T1 checks the words'
+      uniqueness directly.
+    - **`ArenaOutOfMemory` lives in `arena_oom.hpp`.** `failure.hpp` is included by every thrower, so it carries
+      no c10 or VMM header. `classify_failure` reads `refused_by` through the derived type.
+    - **`failure_check` is built from its own three sources** (`failure.cpp`, `vmm_driver.cpp`, the check),
+      not `foxburrow_core`. E1 is proven without rebuilding the engine; the engine's one build is at E9.
 - E2. `Failure` through `WorkQueue` (`on_stage_failed`, `on_job_failed`, 30 callers), `Job`, `JobFailed`,
   `TerminalSnapshot`, `TerminalRecord`, the frames (`error_reason`, `vocabularies`, feature), REST words and
   the test tools.

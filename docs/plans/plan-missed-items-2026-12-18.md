@@ -1635,6 +1635,25 @@ New or folded actions:
   window and run is taken with `|| flunk` (a failed reader inside `<(...)` used to count 0 and pass);
   test_parallel_gen defines `red` before using it; `grep -q` reads a here-string. Sink: partial writes count in
   the segment size, the status atomic follows the report, and a line is not written after a report that failed.
+  AUDIT 91 (Sonnet, on 2b218840 + cc727415): 1 HIGH, 2 MEDIUM, 5 LOW, 5 NIT; all fixed in 43feaa17 but one NIT kept.
+  HIGH (8.5): the DoRA check indexed an empty output shape (a scalar `.diff`, `.weight` or norm plus a
+  `.dora_scale`: an out-of-range read on a client's header): refused as invalid dimensions. LOW (8.5): shape
+  elements are now checked where every header is parsed (`parse_safetensors_metadata`): integers 0..INT64_MAX only
+  (a float truncated, a large unsigned wrapped). MEDIUM (8.4): the reader's closed-proof hung on a footer whose
+  write failed (dropped) or was pushed out of the 4 KiB tail: the rotation now moves fds 1 and 2 FIRST and writes the
+  old segment's footer after, through a kept descriptor, so only a raw write already under way at the move can land
+  after it (the reader looks 64 KiB back); a footer not written in full is owed, retried before every line until it
+  is, said once in the live segment, counted in status (`footer_failures`, `footers_owed`). LOW (8.4): a failed move
+  no longer leaves a footer in a segment that stays live (the footer comes after the move). MEDIUM: the audit tests
+  held a whole run (up to 32 x 256 MiB) in a shell variable: `daemon_log.py run --grep REGEX` streams the matching
+  lines (`log_run_grep`, `log_run_count`, `require_run_grep`). LOW: an absent-ok mark followed runs by this host's
+  clock (an old run could read as new after an RTC reset): with no segment present it follows every run
+  (`EVERY_RUN`), with segments present it marks the newest one's end. LOW: the watchdog's failing mark was silent and
+  a missing python3 undetected; readiness is rechecked each poll (OFF and back ON, each said), a failing mark is said
+  once with its reason. LOW: `stress_allocator.sh` and `test_parallel_gen.sh` now end on a window they cannot read.
+  NITs fixed: `\'` in 14 test messages, a stale comment, includes. KEPT (NIT): a key that is exactly an adapter
+  suffix (empty stem) is refused by the engine where the bot's old rule took it: strict by intent at upload, and no
+  real trainer writes one.
 - 8.5 The 12-14 model-types audit's LOW and NIT items still in today's code (each re-read, then fixed):
   the compatibility paths with no removal trigger (`FoxBurrowWords.cs:258` IsRetired, `FoxModelTypes`
   OldEngineClassifies: every burrow now runs an engine past them, to confirm, then delete); the bot's own
@@ -8517,7 +8536,7 @@ Each item of 8.5, re-read in today's code (bot master 9ea8cd4e + f033280b, engin
   exists in the bot (`grep lora_down\|hada_w1 src/makefoxsrv`). The availability rule (R6) has one function.
 
 Steps (status):
-1. [x] (cc727415, audit 91 running) engine: lora_structure.hpp/.cpp; the classify answer's `structure_error`; revision 17 row (rereads
+1. [x] (cc727415; audit 91 fixed in 43feaa17, audit 92 running) engine: lora_structure.hpp/.cpp; the classify answer's `structure_error`; revision 17 row (rereads
    nothing); `parse_safetensors_header_text` replaces the handler-only `classify_safetensors_header_text`; CMake.
 2. [x] (bot, 2026-12-19) R1 deletions (and LoraFinding.Found: an older engine's finding is not taken at all);
    R2 validator trimmed to container integrity + hash, `StructureRevision = 17` for the classify call and the

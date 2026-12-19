@@ -1160,7 +1160,7 @@ bool Gpu::try_claim_stage(const Stage& stage, WorkClass work,
             for (const auto& waiting : queue.stages_of(job))
                 // (Pending too: its host-storage prep is still running, the
                 // usual case right after the mark, and it is Ready within moments)
-                if (waiting->role() != StageRole::Prep && !waiting->uses_model_weights()
+                if (!waiting->prep() && !waiting->uses_model_weights()
                     && (waiting->state() == StageState::Ready || waiting->state() == StageState::Pending)
                     && !waiting->oom_devices().count(cuda_index_)
                     && stage_allowed_on(*waiting, *this, owner)) {

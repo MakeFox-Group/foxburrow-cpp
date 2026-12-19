@@ -12,7 +12,7 @@
 #include "foxburrow/stage_model_identity.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/job.hpp"        // SchedulingClass + JobId
-#include "foxburrow/stage_role.hpp" // StageRole + the classify_stage default
+#include "foxburrow/stage_op.hpp"   // StageOp: what the stage does, as a type
 #include "foxburrow/alloc_owner.hpp"  // Stage IS an allocation owner
 
 #include <atomic>
@@ -41,7 +41,6 @@ class StageBus;   // forward (defined in stage.hpp)
 namespace foxburrow {
 
 using StageId = std::string;
-using OpTag   = std::string;
 
 class JobWaitClock;
 
@@ -76,9 +75,8 @@ struct OutputDecl {
 class Stage : public fb::AllocOwner {
 public:
     // The id is NOT passed in — it's POSITIONAL, minted by the engine (admit_stage_dag) from the stage's
-    // index in decompose()'s vector. Subclasses pass only job_id/op_tag/sched/model.
-    Stage(JobId job_id, OpTag op_tag,
-          SchedulingClass sc, ModelRef model);
+    // index in decompose()'s vector. Subclasses pass only job_id/op/sched/model.
+    Stage(JobId job_id, StageOp op, SchedulingClass sc, ModelRef model);
     ~Stage() override;
 
     Stage(const Stage&) = delete;
@@ -96,7 +94,12 @@ public:
     const JobId&    job_id()       const { return job_id_; }
     std::uint64_t   attempt_id()   const { return attempt_id_; }
     void            set_attempt_id(std::uint64_t id) { attempt_id_ = id; }
-    const OpTag&    op_tag()       const { return op_tag_; }
+    // What the stage does (stage_op.hpp), and its word, made once here: logs, plan keys, statistics.
+    const StageOp&     op()           const { return op_; }
+    const std::string& op_tag()       const { return op_tag_; }
+    // Runs on the CPU lane, never on a card (the operation's row: a host prepare, a LoRA host bake, a storage
+    // prep, a training's preparation or export, a bgremove's finalize).
+    bool               prep()         const { return op_.prep(); }
     // Physical composite stages override this with every original DAG member.
     // Admission uses the complete set for job reservations and family caps;
     // completion still belongs to the original stage ids.
@@ -279,11 +282,6 @@ public:
     // encode, finalize, tiny stages) → no per-card gate, same as footprint_pixels.
     virtual std::size_t footprint_edge() const { return 0; }
 
-    // Lifecycle role (Prep / Head / Denoise / TailDrain / Atomic) — drives the driver's per-stage routing
-    // and the CPU-lane gating for Prep. Defaults to the op_tag substring scan (classify_stage); subclasses
-    // override to DECLARE their role explicitly rather than have it inferred from the op-tag string.
-    virtual StageRole role() const { return classify_stage(op_tag_); }
-
     // A Prep stage whose host source is already warm needs no bounded CPU lane
     // slot: it runs in microseconds and would otherwise queue behind multi-GiB
     // cold checkpoint loads. maltose 2026-09-21: a hires job's 32 MiB ESRGAN
@@ -431,7 +429,8 @@ private:
     StageId         id_;
     JobId           job_id_;
     std::uint64_t   attempt_id_ = 0;
-    OpTag           op_tag_;
+    StageOp         op_;
+    std::string     op_tag_;
     SchedulingClass sched_class_;
     ModelRef        model_;
     std::shared_ptr<const StageModelIdentity> model_identity_;

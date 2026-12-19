@@ -1803,11 +1803,10 @@ SdxlClipShapes make_sdxl_clip_shapes(c10::ScalarType dtype) {
 class TrainPrepStage final : public Stage {
 public:
     TrainPrepStage(JobId job, SchedulingClass scheduling, ModelRef model, OutputRef base_ready)
-        : Stage(std::move(job), std::string("train_") + std::string(family_to_string(model.family)) + "_prep",
+        : Stage(std::move(job), StageOp{model.family, StageStep::TrainPrep},
                 scheduling, model) {
         declare_after(base_ready);
     }
-    StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override { return {host_plan("train-dataset-preparation")}; }
@@ -2189,11 +2188,10 @@ class SdxlTrainCacheLatentsStage final : public Stage {
 public:
     SdxlTrainCacheLatentsStage(JobId job, SchedulingClass scheduling, ModelRef model,
                                OutputRef prepared, int bucket, int width, int height)
-        : Stage(std::move(job), "train_sdxl_cache_latents", scheduling, std::move(model)),
+        : Stage(std::move(job), StageOp{ModelFamily::SDXL, StageStep::TrainCacheLatents}, scheduling, std::move(model)),
           bucket_(bucket), width_(width), height_(height) {
         declare_after(prepared);
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return identity_keys(*this, {ModelSubkind::SdxlVae});
     }
@@ -2287,10 +2285,9 @@ private:
 class SdxlTrainCacheTextStage final : public Stage {
 public:
     SdxlTrainCacheTextStage(JobId job, SchedulingClass scheduling, ModelRef model, OutputRef prepared)
-        : Stage(std::move(job), "train_sdxl_cache_text", scheduling, std::move(model)) {
+        : Stage(std::move(job), StageOp{ModelFamily::SDXL, StageStep::TrainCacheText}, scheduling, std::move(model)) {
         declare_after(prepared);
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return identity_keys(*this, {ModelSubkind::SdxlClipL, ModelSubkind::SdxlClipG});
     }
@@ -3136,11 +3133,10 @@ class SdxlTrainSegmentStage final : public Stage {
 public:
     SdxlTrainSegmentStage(JobId job, SchedulingClass scheduling, ModelRef model,
                           const std::vector<OutputRef>& after, int begin, int end, bool text_encoders)
-        : Stage(std::move(job), "train_sdxl_segment", scheduling, std::move(model)),
+        : Stage(std::move(job), StageOp{ModelFamily::SDXL, StageStep::TrainSegment}, scheduling, std::move(model)),
           begin_(begin), end_(end), text_encoders_(text_encoders) {
         declare_after(after);
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return identity_keys(*this, sdxl_training_components(text_encoders_));
     }
@@ -3348,12 +3344,11 @@ class SdxlTrainSampleStage final : public Stage {
 public:
     SdxlTrainSampleStage(JobId job, SchedulingClass scheduling, ModelRef model,
                          const std::vector<OutputRef>& after, int sample, bool baseline, bool text_encoders)
-        : Stage(std::move(job), "train_sdxl_preview", scheduling, std::move(model)),
+        : Stage(std::move(job), StageOp{ModelFamily::SDXL, StageStep::TrainPreview}, scheduling, std::move(model)),
           sample_(sample), baseline_(baseline), text_encoders_(text_encoders) {
         declare_after(after);
         declare_output({0, 1});
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return identity_keys(*this, sdxl_training_components(text_encoders_));
     }
@@ -3758,11 +3753,10 @@ class SdxlTrainValidateStage final : public Stage {
 public:
     SdxlTrainValidateStage(JobId job, SchedulingClass scheduling, ModelRef model,
                            const std::vector<OutputRef>& after, std::string tag, bool baseline, bool text_encoders)
-        : Stage(std::move(job), "train_sdxl_validate", scheduling, std::move(model)),
+        : Stage(std::move(job), StageOp{ModelFamily::SDXL, StageStep::TrainValidate}, scheduling, std::move(model)),
           tag_(std::move(tag)), baseline_(baseline), text_encoders_(text_encoders) {
         declare_after(after);
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return identity_keys(*this, sdxl_training_components(text_encoders_));
     }
@@ -4011,11 +4005,10 @@ class SdxlTrainSampleDecodeStage final : public Stage {
 public:
     SdxlTrainSampleDecodeStage(JobId job, SchedulingClass scheduling, ModelRef model,
                                OutputRef latent, int sample, std::string tag)
-        : Stage(std::move(job), "train_sdxl_preview_decode", scheduling, std::move(model)),
+        : Stage(std::move(job), StageOp{ModelFamily::SDXL, StageStep::TrainPreviewDecode}, scheduling, std::move(model)),
           sample_(sample), tag_(std::move(tag)) {
         declare_input(latent);
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return identity_keys(*this, {ModelSubkind::SdxlVae});
     }
@@ -4167,10 +4160,9 @@ void key_anima_host(plan::PlanKey& key, const PreparedGenerateHost& host) {
 class AnimaTrainCacheTextStage final : public Stage {
 public:
     AnimaTrainCacheTextStage(JobId job, SchedulingClass scheduling, ModelRef model, OutputRef prepared)
-        : Stage(std::move(job), "train_anima_cache_text", scheduling, std::move(model)) {
+        : Stage(std::move(job), StageOp{ModelFamily::Anima, StageStep::TrainCacheText}, scheduling, std::move(model)) {
         declare_after(prepared);
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return identity_keys(*this, {ModelSubkind::AnimaQwen3});
     }
@@ -4224,10 +4216,9 @@ public:
 class AnimaTrainCacheContextStage final : public Stage {
 public:
     AnimaTrainCacheContextStage(JobId job, SchedulingClass scheduling, ModelRef model, OutputRef text)
-        : Stage(std::move(job), "train_anima_cache_context", scheduling, std::move(model)) {
+        : Stage(std::move(job), StageOp{ModelFamily::Anima, StageStep::TrainCacheContext}, scheduling, std::move(model)) {
         declare_after(text);
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return identity_keys(*this, {ModelSubkind::AnimaDit});
     }
@@ -4324,11 +4315,10 @@ class AnimaTrainCacheLatentsStage final : public Stage {
 public:
     AnimaTrainCacheLatentsStage(JobId job, SchedulingClass scheduling, ModelRef model,
                                 OutputRef prepared, int bucket, int width, int height)
-        : Stage(std::move(job), "train_anima_encode_latents", scheduling, std::move(model)),
+        : Stage(std::move(job), StageOp{ModelFamily::Anima, StageStep::TrainEncodeLatents}, scheduling, std::move(model)),
           bucket_(bucket), width_(width), height_(height) {
         declare_after(prepared);
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return identity_keys(*this, {ModelSubkind::AnimaVae});
     }
@@ -4529,11 +4519,10 @@ class AnimaTrainSegmentStage final : public Stage {
 public:
     AnimaTrainSegmentStage(JobId job, SchedulingClass scheduling, ModelRef model,
                            const std::vector<OutputRef>& after, int begin, int end, bool text_encoder)
-        : Stage(std::move(job), "train_anima_segment", scheduling, std::move(model)),
+        : Stage(std::move(job), StageOp{ModelFamily::Anima, StageStep::TrainSegment}, scheduling, std::move(model)),
           begin_(begin), end_(end), text_encoder_(text_encoder) {
         declare_after(after);
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return identity_keys(*this, anima_training_components(text_encoder_));
     }
@@ -4799,12 +4788,11 @@ class AnimaTrainSampleStage final : public Stage {
 public:
     AnimaTrainSampleStage(JobId job, SchedulingClass scheduling, ModelRef model,
                           const std::vector<OutputRef>& after, int sample, bool baseline, bool text_encoder)
-        : Stage(std::move(job), "train_anima_preview", scheduling, std::move(model)),
+        : Stage(std::move(job), StageOp{ModelFamily::Anima, StageStep::TrainPreview}, scheduling, std::move(model)),
           sample_(sample), baseline_(baseline), text_encoder_(text_encoder) {
         declare_after(after);
         declare_output({0, 1});
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return identity_keys(*this, anima_training_components(text_encoder_));
     }
@@ -4976,11 +4964,10 @@ class AnimaTrainValidateStage final : public Stage {
 public:
     AnimaTrainValidateStage(JobId job, SchedulingClass scheduling, ModelRef model,
                             const std::vector<OutputRef>& after, std::string tag, bool baseline, bool text_encoder)
-        : Stage(std::move(job), "train_anima_validate", scheduling, std::move(model)),
+        : Stage(std::move(job), StageOp{ModelFamily::Anima, StageStep::TrainValidate}, scheduling, std::move(model)),
           tag_(std::move(tag)), baseline_(baseline), text_encoder_(text_encoder) {
         declare_after(after);
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return identity_keys(*this, anima_training_components(text_encoder_));
     }
@@ -5214,11 +5201,10 @@ class AnimaTrainSampleDecodeStage final : public Stage {
 public:
     AnimaTrainSampleDecodeStage(JobId job, SchedulingClass scheduling, ModelRef model,
                                 OutputRef latent, int sample, std::string tag)
-        : Stage(std::move(job), "train_anima_preview_decode", scheduling, std::move(model)),
+        : Stage(std::move(job), StageOp{ModelFamily::Anima, StageStep::TrainPreviewDecode}, scheduling, std::move(model)),
           sample_(sample), tag_(std::move(tag)) {
         declare_input(latent);
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return identity_keys(*this, {ModelSubkind::AnimaVae});
     }
@@ -5501,11 +5487,10 @@ class TrainExportStage final : public Stage {
 public:
     TrainExportStage(JobId job, SchedulingClass scheduling, ModelRef model,
                      const std::vector<OutputRef>& after)
-        : Stage(std::move(job), std::string("train_") + std::string(family_to_string(model.family)) + "_export",
+        : Stage(std::move(job), StageOp{model.family, StageStep::TrainExport},
                 scheduling, model) {
         declare_after(after);
     }
-    StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override { return {host_plan("train-export")}; }

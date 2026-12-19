@@ -559,7 +559,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         if (shape && dit_never_fits(card.cuda_index(), *shape, card.placeable_vram())) return false;
         const auto stages = wq.stages_of(job.id());
         for (const auto& stage : stages) {
-            if (!stage || stage->role() == StageRole::Prep) continue;
+            if (!stage || stage->prep()) continue;
             const auto state = stage->state();
             if (state == StageState::Done || state == StageState::Failed ||
                 state == StageState::Cancelled) continue;
@@ -702,7 +702,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                     return !plan_built(stage->id(), card.cuda_index()) && !plan_given_up(stage->id(), card.cuda_index());
                 if (s != StageState::Pending) return false;
                 return std::ranges::none_of(stages, [&](const auto& other) {
-                    if (!other || other == stage || other->role() == StageRole::Prep) return false;
+                    if (!other || other == stage || other->prep()) return false;
                     const auto o = other->state();
                     return o == StageState::Ready;
                 });
@@ -2607,7 +2607,7 @@ void SchedulerDriver::plan_worker() {
         // (a stage of a job that has a shape, Job::probe_shape; never a preparation, a training segment's
         // or a tag stage)
         auto shape = wanted && !failed && !task_ahead && !task_forecast && owner &&
-                     task.stage->role() != StageRole::Prep &&
+                     !task.stage->prep() &&
                      task.stage->sched_class() != SchedulingClass::Train &&
                      task.stage->sched_class() != SchedulingClass::Tag
             ? owner->probe_shape() : std::vector<std::pair<std::string, std::int64_t>>{};
@@ -3344,7 +3344,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     for (auto& stage : wq.ready_stages()) {
         auto owner = wq.get_job_for_stage(stage->id());
         if (terminal_job(owner)) continue;
-        if (stage->role() != StageRole::Prep) {
+        if (!stage->prep()) {
             // A TAG STAGE IS NOT POOLED. It does not compete for a scheduler
             // slot or for memory: it goes to a tagger now and queues there.
             if (stage->sched_class() == SchedulingClass::Tag) {

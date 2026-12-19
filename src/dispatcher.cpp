@@ -2034,7 +2034,7 @@ void Dispatcher::reload_gpu_policy(const foxburrow::Config& config) {
         if (state == JobState::Done || state == JobState::Failed
             || state == JobState::Cancelled) continue;
         for (const auto& stage : WorkQueue::instance().stages_of(job->id())) {
-            if (!stage || stage->role() == StageRole::Prep) continue;
+            if (!stage || stage->prep()) continue;
             const auto stage_state = stage->state();
             if (stage_state == StageState::Running || stage_state == StageState::Done
                 || stage_state == StageState::Failed || stage_state == StageState::Cancelled)

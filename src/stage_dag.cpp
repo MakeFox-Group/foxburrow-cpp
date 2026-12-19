@@ -6,10 +6,10 @@
 
 namespace foxburrow {
 
-Stage::Stage(JobId job_id, OpTag op_tag,
-             SchedulingClass sc, ModelRef model)
+Stage::Stage(JobId job_id, StageOp op, SchedulingClass sc, ModelRef model)
     : job_id_(std::move(job_id)),    // id_ is minted later by admit_stage_dag (positional)
-      op_tag_(std::move(op_tag)),
+      op_(op),
+      op_tag_(foxburrow::op_tag(op)),
       sched_class_(sc),
       model_(std::move(model)) {}
 

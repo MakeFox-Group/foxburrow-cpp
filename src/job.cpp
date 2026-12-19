@@ -308,7 +308,7 @@ namespace {
 class TagStage final : public Stage {
 public:
     TagStage(JobId job, ModelRef model, double threshold, int top_k)
-        : Stage(std::move(job), "tag", SchedulingClass::Tag, std::move(model)),
+        : Stage(std::move(job), StageOp{.step = StageStep::Tag}, SchedulingClass::Tag, std::move(model)),
           threshold_(threshold), top_k_(top_k) {
         declare_input(OutputRef{0, 0});
         declare_input(OutputRef{0, 1});
@@ -358,11 +358,10 @@ private:
 class TagHostPrepStage final : public Stage {
 public:
     TagHostPrepStage(const std::shared_ptr<TagStage>& target, EncodedImageBytes image)
-        : Stage(target->job_id(), "tag_load", SchedulingClass::Tag, target->model_ref()),
+        : Stage(target->job_id(), StageOp{.step = StageStep::Tag, .modifier = StageModifier::Load}, SchedulingClass::Tag, target->model_ref()),
           target_(target), image_(std::move(image)) {
         declare_output({0, 1}); declare_output({1, 1}); declare_output({2, 1});
     }
-    StageRole role() const override { return StageRole::Prep; }
     // A pooled tagger reads nothing: image decode only, no cpu_load slot.
     bool prep_is_warm() const override { return tagger_is_warm(model_ref().label); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
@@ -391,7 +390,7 @@ private:
 class BgremoveStage final : public Stage {
 public:
     BgremoveStage(JobId jid, ModelRef model)
-        : Stage(jid, "bgremove", SchedulingClass::Bgremove, std::move(model)) {
+        : Stage(jid, StageOp{.step = StageStep::BgRemove}, SchedulingClass::Bgremove, std::move(model)) {
         declare_input(OutputRef{0, 0}); declare_output({0, 1});
     }
     std::shared_ptr<ModelBase> prepared_model() const {
@@ -421,11 +420,10 @@ public:
 class BgremoveHostPrepStage final : public Stage {
 public:
     BgremoveHostPrepStage(const std::shared_ptr<BgremoveStage>& target, EncodedImageBytes image)
-        : Stage(target->job_id(), "bgremove_load", SchedulingClass::Bgremove, target->model_ref()),
+        : Stage(target->job_id(), StageOp{.step = StageStep::BgRemove, .modifier = StageModifier::Load}, SchedulingClass::Bgremove, target->model_ref()),
           target_(target), image_(std::move(image)) {
         declare_output({0, 1}); declare_output({1, 1});
     }
-    StageRole role() const override { return StageRole::Prep; }
     bool prep_is_warm() const override { return bgremover_is_warm(model_ref().label); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     void run(Lane&, StageBus& bus) override {
@@ -448,11 +446,10 @@ private:
 class BgremoveFinalizeStage final : public Stage {
 public:
     BgremoveFinalizeStage(JobId jid, ModelRef model, std::string format)
-        : Stage(jid, "bgremove_finalize", SchedulingClass::Bgremove, std::move(model)),
+        : Stage(jid, StageOp{.step = StageStep::BgRemoveFinalize}, SchedulingClass::Bgremove, std::move(model)),
           format_(std::move(format)) {
         declare_input(OutputRef{1, 0}); declare_input(OutputRef{0, 1});
     }
-    StageRole role() const override { return StageRole::Prep; }
     torch::Device input_device(const Gpu&, std::size_t) const override { return torch::Device(torch::kCPU); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     void run(Lane&, StageBus& bus) override {
@@ -473,7 +470,7 @@ private:
 class EmbedStage final : public Stage {
 public:
     EmbedStage(JobId jid, ModelRef model, int max_soft_tokens)
-        : Stage(std::move(jid), "embed", SchedulingClass::Embed, std::move(model)), max_soft_tokens_(max_soft_tokens) {
+        : Stage(std::move(jid), StageOp{.step = StageStep::Embed}, SchedulingClass::Embed, std::move(model)), max_soft_tokens_(max_soft_tokens) {
         for (int slot = 0; slot < 4; ++slot) declare_input(OutputRef{0, slot});
     }
     std::shared_ptr<ModelBase> prepared_model() const {
@@ -539,11 +536,10 @@ private:
 class EmbedHostPrepStage final : public Stage {
 public:
     EmbedHostPrepStage(const std::shared_ptr<EmbedStage>& target, EncodedImageBytes image, int max_soft_tokens)
-        : Stage(target->job_id(), "embed_load", SchedulingClass::Embed, target->model_ref()),
+        : Stage(target->job_id(), StageOp{.step = StageStep::Embed, .modifier = StageModifier::Load}, SchedulingClass::Embed, target->model_ref()),
           target_(target), image_(std::move(image)), max_soft_tokens_(max_soft_tokens) {
         for (int slot = 0; slot < 4; ++slot) declare_output({slot, 1});
     }
-    StageRole role() const override { return StageRole::Prep; }
     bool prep_is_warm() const override { return embedder_is_warm(model_ref().label); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     void run(Lane&, StageBus& bus) override {
@@ -754,7 +750,7 @@ JobResult text_embed_result(const std::shared_ptr<ModelBase>& prepared, const st
 class TextEmbedStage final : public Stage {
 public:
     TextEmbedStage(JobId jid, ModelRef model, bool list)
-        : Stage(std::move(jid), "embed", SchedulingClass::Embed, std::move(model)), list_(list) {
+        : Stage(std::move(jid), StageOp{.step = StageStep::Embed}, SchedulingClass::Embed, std::move(model)), list_(list) {
         declare_input(OutputRef{0, 0});
     }
     std::shared_ptr<ModelBase> prepared_model() const {
@@ -821,7 +817,7 @@ private:
 class TextEmbedComposite final : public Stage {
 public:
     TextEmbedComposite(std::vector<std::shared_ptr<TextEmbedStage>> members, std::vector<std::uint64_t> epochs)
-        : Stage(members.front()->job_id(), members.front()->op_tag(), members.front()->sched_class(),
+        : Stage(members.front()->job_id(), members.front()->op(), members.front()->sched_class(),
                 members.front()->model_ref()),
           members_(std::move(members)), epochs_(std::move(epochs)) {
         if (members_.size() < 2 || members_.size() != epochs_.size())
@@ -911,11 +907,10 @@ class TextEmbedHostPrepStage final : public Stage {
 public:
     TextEmbedHostPrepStage(const std::shared_ptr<TextEmbedStage>& target, EncodedImageBytes texts,
                            std::vector<std::size_t> sizes)
-        : Stage(target->job_id(), "embed_load", SchedulingClass::Embed, target->model_ref()),
+        : Stage(target->job_id(), StageOp{.step = StageStep::Embed, .modifier = StageModifier::Load}, SchedulingClass::Embed, target->model_ref()),
           target_(target), texts_(std::move(texts)), sizes_(std::move(sizes)) {
         declare_output({0, 1});
     }
-    StageRole role() const override { return StageRole::Prep; }
     bool prep_is_warm() const override { return text_embedder_is_warm(model_ref().label); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     void run(Lane&, StageBus& bus) override {
@@ -960,7 +955,7 @@ private:
 class UpscaleStage final : public Stage {
 public:
     UpscaleStage(JobId jid, ModelRef model, int tile_size, int tile_pad, int tile_batch)
-        : Stage(std::move(jid), "upscale", SchedulingClass::Upscale, std::move(model)),
+        : Stage(std::move(jid), StageOp{.step = StageStep::Upscale}, SchedulingClass::Upscale, std::move(model)),
           tile_size_(tile_size), tile_pad_(tile_pad), tile_batch_(tile_batch) {
         declare_input(OutputRef{0, 0});
     }
@@ -1012,9 +1007,8 @@ class UpscaleHostPrepStage final : public Stage {
 public:
     UpscaleHostPrepStage(const std::shared_ptr<UpscaleStage>& target,
                         EncodedImageBytes image)
-        : Stage(target->job_id(), "upscale_load", SchedulingClass::Upscale, target->model_ref()),
+        : Stage(target->job_id(), StageOp{.step = StageStep::Upscale, .modifier = StageModifier::Load}, SchedulingClass::Upscale, target->model_ref()),
           target_(target), image_(std::move(image)) { declare_output({0, 1}); }
-    StageRole role() const override { return StageRole::Prep; }
     bool prep_is_warm() const override { return upscaler_is_warm(model_ref().label); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     void run(Lane&, StageBus& bus) override {

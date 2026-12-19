@@ -147,7 +147,7 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
             }
         }
         for (const auto& stage : wq.stages_of(job->id())) {
-            if (!stage || stage->role() == StageRole::Prep) continue;
+            if (!stage || stage->prep()) continue;
             const auto s = stage->state();
             if (s == StageState::Done || s == StageState::Failed || s == StageState::Cancelled
                 || s == StageState::Running) continue;

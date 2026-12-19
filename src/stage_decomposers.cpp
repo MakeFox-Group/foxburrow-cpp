@@ -109,7 +109,7 @@ inline foxburrow::GenerateParams params_copy_for(const GenerateJob& g, const Sta
         if (const auto storage = stage->retain_host_preparation()) req.prepared_anima_image = storage->anima_image;
         if (const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage->model_identity())) {
             req.prepared_host = identity->snapshot();
-            if (!req.prepared_host && stage->role() != StageRole::Prep)
+            if (!req.prepared_host && !stage->prep())
                 throw std::logic_error("GPU stage reached execution before host preparation publication");
             if (req.prepared_host) req.resolved_loras = req.prepared_host->loras;
         }
@@ -195,9 +195,8 @@ class GenerateHostPrepStage final : public Stage {
 public:
     GenerateHostPrepStage(JobId job, SchedulingClass sc, ModelRef model,
                          std::shared_ptr<PreparedGenerateModel> prepared)
-        : Stage(std::move(job), std::string(family_to_string(model.family)) + "_load", sc, model),
+        : Stage(std::move(job), StageOp{model.family, StageStep::Load}, sc, model),
           prepared_(std::move(prepared)) { set_model_identity(prepared_); }
-    StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
@@ -221,13 +220,12 @@ class GenerateStageStoragePrep final : public Stage {
 public:
     GenerateStageStoragePrep(const std::shared_ptr<Stage>& target,
                              std::shared_ptr<PreparedGenerateModel> prepared)
-        : Stage(target->job_id(), target->op_tag() + "_load", target->sched_class(), target->model_ref()),
+        : Stage(target->job_id(), storage_prep_of(target->op()), target->sched_class(), target->model_ref()),
           target_(target), prepared_(std::move(prepared)) {
         declare_after_target(*target);
         if (target->op_tag() == "ltx_image_encode") declare_output({0, 1});
         set_model_identity(prepared_);
     }
-    StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
@@ -353,11 +351,10 @@ private:
 class UpscalerSourcePrep final : public Stage {
 public:
     explicit UpscalerSourcePrep(const std::shared_ptr<Stage>& target)
-        : Stage(target->job_id(), target->op_tag() + "_load", target->sched_class(), target->model_ref()),
+        : Stage(target->job_id(), storage_prep_of(target->op()), target->sched_class(), target->model_ref()),
           target_(target) {
         declare_after_target(*target);
     }
-    StageRole role() const override { return StageRole::Prep; }
     bool prep_is_warm() const override {
         return upscaler_is_warm(model_ref().label);
     }
@@ -659,7 +656,7 @@ constexpr int kSlotSdxlLoadReady = 0;
 // CPU-only LoRA host-bake, run as a DAG-ROOT prep stage AHEAD of text_encode for baked-LoRA jobs.
 // It NEVER touches the GPU (g is ignored): the bake is pure CPU and lands the baked SDXLCheckpoint in
 // the cache under the same composite key text_encode's prepare_pipeline_for_generate looks up, so the
-// GPU chain hits it warm — byte-identical output. classify_stage routes it to StageRole::Prep, the
+// GPU chain hits it warm — byte-identical output. Its row (StageStep::Bake) makes it a Prep, the
 // bounded off-GPU bake lane, so the home card reads Idle during the bake and the scheduler fills it.
 class SdxlBakePrepStage : public Stage {
 public:
@@ -668,8 +665,7 @@ public:
     // that gives this stage GPU work has to state what it needs.
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     SdxlBakePrepStage(JobId jid, SchedulingClass sc, ModelRef m, int /*consumers*/)
-        : Stage(jid, "sdxl_bake", sc, std::move(m)) {}
-    StageRole role() const override { return StageRole::Prep; }   // off-GPU cpu_bake lane
+        : Stage(jid, StageOp{ModelFamily::SDXL, StageStep::Bake}, sc, std::move(m)) {}
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
@@ -705,13 +701,12 @@ public:
     // stage ordered after the GPU bake (`after`).
     SdxlLoadPrepStage(JobId jid, SchedulingClass sc, ModelRef m, int /*consumers*/,
                       bool prepare_inputs = true, std::optional<OutputRef> after = std::nullopt)
-        : Stage(jid, "sdxl_load", sc, std::move(m)), prepare_inputs_(prepare_inputs)
+        : Stage(jid, StageOp{ModelFamily::SDXL, StageStep::Load}, sc, std::move(m)), prepare_inputs_(prepare_inputs)
     {
         // No bus output: downstream preps / text_encode order after us via control `after` edges (the warm
         // cache is the real handoff). Roots the DAG unless `after` orders it behind a GPU bake.
         if (after) declare_after(*after);
     }
-    StageRole role() const override { return StageRole::Prep; }   // off-GPU cpu_load lane
     // Ordered after a GPU bake, this stage re-enters an already published
     // preparation (checkpoint and bake both pooled) and prepares image and
     // prompt inputs: no disk read, so no cpu_load slot.
@@ -753,9 +748,8 @@ class SdxlGpuBakeStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     SdxlGpuBakeStage(JobId jid, SchedulingClass sc, ModelRef m, OutputRef after)
-        : Stage(jid, "sdxl_gpu_bake", sc, std::move(m)) { declare_after(after); }
+        : Stage(jid, StageOp{ModelFamily::SDXL, StageStep::GpuBake}, sc, std::move(m)) { declare_after(after); }
     // Single-shot GPU work with no resident component of its own.
-    StageRole role() const override { return StageRole::Atomic; }
     // Consumes nothing (control edges only); a repeat run hits the pooled bake.
     bool retriable() const override { return true; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
@@ -824,7 +818,7 @@ public:
     SdxlTextEncodeStage(JobId jid, SchedulingClass sc, ModelRef m,
                         int /*consumers*/, int width, int height,
                         std::optional<OutputRef> prep_ref = std::nullopt)
-        : Stage(jid, "sdxl_text_encode",
+        : Stage(jid, StageOp{ModelFamily::SDXL, StageStep::TextEncode},
                 sc, std::move(m)),
           width_(width), height_(height)
     {
@@ -833,7 +827,6 @@ public:
         // prompts ride the side-channel ctx, and the denoise stages order after us via control `after`.
         if (prep_ref) declare_after(*prep_ref);
     }
-    StageRole role() const override { return StageRole::Head; }
     // RETRIABLE — the same trivially-safe case as LtxTextEncodeStage (0a73fd6),
     // and for the same measured reason. The runner's backstop frees real memory
     // for this stage and then discards the job:
@@ -940,7 +933,7 @@ public:
     SdxlDenoiseStage(JobId jid, SchedulingClass sc, ModelRef m,
                      OutputRef te_ref, std::optional<OutputRef> latent_ref,
                      int consumers, int width, int height, std::optional<OutputRef> initial_latent = std::nullopt)
-        : Stage(jid, latent_ref ? "sdxl_denoise_hires" : "sdxl_denoise_base",
+        : Stage(jid, StageOp{ModelFamily::SDXL, latent_ref ? StageStep::DenoiseHires : StageStep::DenoiseBase},
                 sc, std::move(m)),
           width_(width), height_(height), hires_(latent_ref.has_value()), initial_latent_(initial_latent.has_value())
     {
@@ -953,7 +946,6 @@ public:
         declare_after(te_ref);
         declare_output({kSlotSdxlXFinal, consumers});   // == kSlotImageBytes == 0; vae_decode takes slot 0
     }
-    StageRole role() const override { return StageRole::Denoise; }
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(std::max(0, width_))
              * static_cast<std::size_t>(std::max(0, height_));
@@ -1022,7 +1014,7 @@ class SdxlDenoiseComposite final : public Stage {
 public:
     SdxlDenoiseComposite(std::vector<std::shared_ptr<SdxlDenoiseStage>> members,
                          std::vector<std::uint64_t> epochs)
-        : Stage(members.front()->job_id(), members.front()->op_tag(),
+        : Stage(members.front()->job_id(), members.front()->op(),
                 members.front()->sched_class(), members.front()->model_ref()),
           members_(std::move(members)), epochs_(std::move(epochs)) {
         if (members_.size() < 2 || members_.size() != epochs_.size())
@@ -1087,7 +1079,6 @@ public:
     std::vector<ContentKey> keep_set(const Gpu& card) const override {
         return members_.front()->keep_set(card);
     }
-    StageRole role() const override { return StageRole::Denoise; }
     std::size_t footprint_pixels() const override {
         return members_.front()->footprint_pixels();
     }
@@ -1227,7 +1218,7 @@ public:
 
     SdxlInitialVaeEncodeStage(JobId job, SchedulingClass scheduling, ModelRef model,
         OutputRef preparation, int width, int height)
-        : Stage(std::move(job), "sdxl_vae_encode", scheduling, std::move(model)),
+        : Stage(std::move(job), StageOp{ModelFamily::SDXL, StageStep::VaeEncode}, scheduling, std::move(model)),
           width_(width), height_(height) {
         declare_after(preparation);
         declare_output({0, 1});
@@ -1263,13 +1254,12 @@ public:
                             int width, int height,
                             int out_slot = kSlotSdxlImage)
         // id is positional now; the base + hires decode instances are simply different indices in the DAG.
-        : Stage(jid, "sdxl_vae_decode_final", sc, std::move(m)),
+        : Stage(jid, StageOp{ModelFamily::SDXL, StageStep::VaeDecodeFinal}, sc, std::move(m)),
           out_slot_(out_slot), width_(width), height_(height)
     {
         declare_input(dep_ref);
         declare_output({out_slot, consumers});
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         auto plans = sdxl_vae_plans_for(*this, card, width_, height_, false, false, inputs);
@@ -1306,7 +1296,7 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     SdxlEnhanceSourceStage(JobId jid, SchedulingClass sc, ModelRef m,
                            int consumers)
-        : Stage(jid, "sdxl_enhance_source",
+        : Stage(jid, StageOp{ModelFamily::SDXL, StageStep::EnhanceSource},
                 sc, std::move(m))
     {
         // Independent DAG root: decodes req.init_image and consumes NOTHING from text_encode, so the two run
@@ -1314,7 +1304,6 @@ public:
         // edge to text_encode instead — see the decompose.)
         declare_output({kSlotImageBytes, consumers});
     }
-    StageRole role() const override { return StageRole::Atomic; }   // single-shot CPU decode, home-stapled
     std::optional<PlannedOutput> declared_output(int slot) const override {
         if (slot != kSlotImageBytes) return std::nullopt;
         // (the request is read once: its grid does not change, and the pass that plans ahead asks every pass)
@@ -1428,14 +1417,13 @@ public:
     SdxlEsrganStage(JobId jid, SchedulingClass sc, ModelRef m,
                     OutputRef base_ref, int consumers,
                     int hires_width, int hires_height)
-        : Stage(jid, "sdxl_esrgan",
+        : Stage(jid, StageOp{ModelFamily::SDXL, StageStep::Esrgan},
                 sc, std::move(m)),
           width_(hires_width), height_(hires_height)
     {
         declare_input(base_ref);
         declare_output({kSlotImageBytes, consumers});
     }
-    StageRole role() const override { return StageRole::Atomic; }
     std::optional<PlannedOutput> declared_output(int slot) const override {
         if (slot != kSlotImageBytes) return std::nullopt;
         return image_output(slot, width_, height_);
@@ -1505,7 +1493,7 @@ public:
     SdxlVaeEncodeHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
                             OutputRef up_ref, std::optional<OutputRef> te_ref,
                             int consumers, int hires_width, int hires_height)
-        : Stage(jid, "sdxl_vae_encode_hires",
+        : Stage(jid, StageOp{ModelFamily::SDXL, StageStep::VaeEncodeHires},
                 sc, std::move(m)),
           width_(hires_width), height_(hires_height)
     {
@@ -1513,7 +1501,6 @@ public:
         if (te_ref) declare_after(*te_ref);
         declare_output({kSlotImageBytes, consumers});
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         return sdxl_vae_plans_for(*this, card, width_, height_, true);
@@ -1559,7 +1546,7 @@ public:
         // identity in queue_stages and its progress reporting — and the mapping
         // table deliberately does not mint new kinds, because StageKind must
         // stay in lockstep with the bot's DB enum.
-        : Stage(jid, "sdxl_hires_latent", sc, std::move(m)),
+        : Stage(jid, StageOp{ModelFamily::SDXL, StageStep::HiresLatent}, sc, std::move(m)),
           width_(hires_width), height_(hires_height)
     {
         declare_input(base_ref);
@@ -1567,7 +1554,6 @@ public:
         // hires `latent` input is wired identically either way.
         declare_output({kSlotImageBytes, consumers});
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>& inputs) const override {
         if (inputs.size() != 1 || !inputs[0].defined()) return {};
@@ -1603,13 +1589,12 @@ public:
     SdxlFinalizeStage(JobId jid, SchedulingClass sc, ModelRef m,
                       OutputRef img_ref, int output_width = 0,
                       int output_height = 0)
-        : Stage(jid, "sdxl_finalize",
+        : Stage(jid, StageOp{ModelFamily::SDXL, StageStep::Finalize},
                 sc, std::move(m)),
           output_width_(output_width), output_height_(output_height)
     {
         declare_input(img_ref);
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override {
         StageResourcePlan plan;
@@ -1998,13 +1983,12 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::ZImageQwen3});
     }
-    ZImageTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc,
+    ZImageTextEncodeStage(JobId jid, StageOp op, SchedulingClass sc,
                           ModelRef m, int consumers)
         : Stage(jid, std::move(op), sc, std::move(m))
     {
         declare_output({kSlotTextHidden, consumers});
     }
-    StageRole role() const override { return StageRole::Head; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, 0, 0);
@@ -2024,14 +2008,13 @@ public:
 class ZImageInitLatentStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    ZImageInitLatentStage(JobId jid, OpTag op, SchedulingClass sc,
+    ZImageInitLatentStage(JobId jid, StageOp op, SchedulingClass sc,
                           ModelRef m, int consumers, int width, int height)
         : Stage(jid, std::move(op), sc, std::move(m)),
           width_(width), height_(height)
     {
         declare_output({kSlotInitLatent, consumers});
     }
-    StageRole role() const override { return StageRole::Head; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         if (width_ <= 0 || height_ <= 0 || width_ % 16 || height_ % 16)
@@ -2056,7 +2039,7 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::ZImageS3Dit});
     }
-    ZImageDitSampleStage(JobId jid, OpTag op, SchedulingClass sc,
+    ZImageDitSampleStage(JobId jid, StageOp op, SchedulingClass sc,
                          ModelRef m,
                          OutputRef text_hidden_ref,
                          OutputRef init_latent_ref,
@@ -2068,7 +2051,6 @@ public:
         declare_input(init_latent_ref);
         declare_output({kSlotXFinal, consumers});
     }
-    StageRole role() const override { return StageRole::Denoise; }
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(std::max(0, width_))
              * static_cast<std::size_t>(std::max(0, height_));
@@ -2100,7 +2082,7 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::ZImageVae});
     }
-    ZImageVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc,
+    ZImageVaeDecodeStage(JobId jid, StageOp op, SchedulingClass sc,
                          ModelRef m, OutputRef x_final_ref, int consumers,
                          int width, int height)
         : Stage(jid, std::move(op), sc, std::move(m)),
@@ -2109,7 +2091,6 @@ public:
         declare_input(x_final_ref);
         declare_output({kSlotImageFp32, consumers});
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, width_, height_);
@@ -2131,13 +2112,12 @@ private:
 class ZImageFinalizeStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    ZImageFinalizeStage(JobId jid, OpTag op, SchedulingClass sc,
+    ZImageFinalizeStage(JobId jid, StageOp op, SchedulingClass sc,
                         ModelRef m, OutputRef img_ref)
         : Stage(jid, std::move(op), sc, std::move(m))
     {
         declare_input(img_ref);
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>& inputs) const override {
         return {image_pack_resource_plan(inputs, 3)};
@@ -2194,24 +2174,24 @@ ZImageStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) 
         return static_cast<int>(stages.size()) - 1;
     };
     const int te  = push(std::make_shared<ZImageTextEncodeStage>(
-        jid, "zimage_text_encode", g.sched_class(),
+        jid, StageOp{ModelFamily::ZImage, StageStep::TextEncode}, g.sched_class(),
         mk(ModelSubkind::ZImageQwen3), /*consumers=*/1));
     const int il  = push(std::make_shared<ZImageInitLatentStage>(
-        jid, "zimage_init_latent", g.sched_class(),
+        jid, StageOp{ModelFamily::ZImage, StageStep::InitLatent}, g.sched_class(),
         mk(ModelSubkind::ZImageS3Dit), /*consumers=*/1, w, h));
     const int dit = push(std::make_shared<ZImageDitSampleStage>(
-        jid, "zimage_dit_sample", g.sched_class(),
+        jid, StageOp{ModelFamily::ZImage, StageStep::DitSample}, g.sched_class(),
         mk(ModelSubkind::ZImageS3Dit),
         OutputRef{te, kSlotTextHidden},
         OutputRef{il, kSlotInitLatent},
         /*consumers=*/1, w, h));
     const int vae = push(std::make_shared<ZImageVaeDecodeStage>(
-        jid, "zimage_vae_decode", g.sched_class(),
+        jid, StageOp{ModelFamily::ZImage, StageStep::VaeDecode}, g.sched_class(),
         mk(ModelSubkind::ZImageVae),
         OutputRef{dit, kSlotXFinal},
         /*consumers=*/1, w, h));
     push(std::make_shared<ZImageFinalizeStage>(
-        jid, "zimage_finalize", g.sched_class(),
+        jid, StageOp{ModelFamily::ZImage, StageStep::Finalize}, g.sched_class(),
         mk(ModelSubkind::ZImageS3Dit),
         OutputRef{vae, kSlotImageFp32}));
     return stages;
@@ -2236,12 +2216,11 @@ public:
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::Flux2Qwen3});
     }
     Flux2TextEncodeStage(JobId jid, SchedulingClass sc, ModelRef m, int consumers)
-        : Stage(jid, "flux2_text_encode",
+        : Stage(jid, StageOp{ModelFamily::Flux2, StageStep::TextEncode},
                 sc, std::move(m))
     {
         declare_output({kSlotF2TextHidden, consumers});
     }
-    StageRole role() const override { return StageRole::Head; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, 0, 0);
@@ -2262,13 +2241,12 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     Flux2InitLatentStage(JobId jid, SchedulingClass sc, ModelRef m,
                          int consumers, int width, int height)
-        : Stage(jid, "flux2_init_latent",
+        : Stage(jid, StageOp{ModelFamily::Flux2, StageStep::InitLatent},
                 sc, std::move(m)),
           width_(width), height_(height)
     {
         declare_output({kSlotF2InitNoise, consumers});
     }
-    StageRole role() const override { return StageRole::Head; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         if (width_ <= 0 || height_ <= 0 || width_ % 16 || height_ % 16)
@@ -2298,7 +2276,7 @@ public:
     Flux2DitSampleStage(JobId jid, SchedulingClass sc, ModelRef m,
                         OutputRef text_ref, OutputRef noise_ref,
                         int consumers, int width, int height)
-        : Stage(jid, "flux2_dit_sample",
+        : Stage(jid, StageOp{ModelFamily::Flux2, StageStep::DitSample},
                 sc, std::move(m)),
           width_(width), height_(height)
     {
@@ -2306,7 +2284,6 @@ public:
         declare_input(noise_ref);
         declare_output({kSlotF2ImgLat, consumers});
     }
-    StageRole role() const override { return StageRole::Denoise; }
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(std::max(0, width_))
              * static_cast<std::size_t>(std::max(0, height_));
@@ -2341,14 +2318,13 @@ public:
     Flux2VaeDecodeStage(JobId jid, SchedulingClass sc, ModelRef m,
                         OutputRef lat_ref, int consumers,
                         int width, int height)
-        : Stage(jid, "flux2_vae_decode",
+        : Stage(jid, StageOp{ModelFamily::Flux2, StageStep::VaeDecode},
                 sc, std::move(m)),
           width_(width), height_(height)
     {
         declare_input(lat_ref);
         declare_output({kSlotF2ImageFp32, consumers});
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, width_, height_);
@@ -2372,12 +2348,11 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     Flux2FinalizeStage(JobId jid, SchedulingClass sc, ModelRef m,
                        OutputRef img_ref)
-        : Stage(jid, "flux2_finalize",
+        : Stage(jid, StageOp{ModelFamily::Flux2, StageStep::Finalize},
                 sc, std::move(m))
     {
         declare_input(img_ref);
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>& inputs) const override {
         return {image_pack_resource_plan(inputs, 3)};
@@ -2473,14 +2448,13 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaQwen3});
     }
-    AnimaTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
+    AnimaTextEncodeStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m, int consumers)
         : Stage(jid, std::move(op), sc, std::move(m))
     {
         declare_output({kSlotAnimaQh, consumers});
         declare_output({kSlotAnimaT5, consumers});
         declare_output({kSlotAnimaT5w, consumers});
     }
-    StageRole role() const override { return StageRole::Head; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, 0, 0);
@@ -2501,7 +2475,7 @@ public:
 class AnimaInitLatentStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    AnimaInitLatentStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+    AnimaInitLatentStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m,
                          int consumers, int width, int height, bool inpaint)
         : Stage(jid, std::move(op), sc, std::move(m)), width_(width), height_(height), inpaint_(inpaint)
     {
@@ -2511,7 +2485,6 @@ public:
             declare_output({kSlotAnimaKeep, consumers});
         }
     }
-    StageRole role() const override { return StageRole::Head; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
         const auto [w, h] = AnimaPipeline::latent_size(width_, height_);
@@ -2634,7 +2607,7 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaDit});
     }
-    AnimaDitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+    AnimaDitSampleStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m,
                         OutputRef qh,
                         OutputRef t5,
                         OutputRef t5w,
@@ -2654,7 +2627,6 @@ public:
         }
         declare_output({kSlotAnimaXFinal, consumers});
     }
-    StageRole role() const override { return StageRole::Denoise; }
     // OOM-retriable: run() takes inputs via take_or_cached, so the runner can re-run
     // this stage in place after a hard-evict instead of failing + re-running the DAG.
     bool retriable() const override { return true; }
@@ -2699,7 +2671,7 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaVae});
     }
-    AnimaVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+    AnimaVaeDecodeStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m,
                         OutputRef x_final, int consumers, int width, int height)
         : Stage(jid, std::move(op), sc, std::move(m)), width_(width), height_(height)
     {
@@ -2708,7 +2680,6 @@ public:
     }
     // Full-frame VAE decode can OOM against a fragmented pool; retry in place.
     bool retriable() const override { return true; }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, width_, height_);
@@ -2729,12 +2700,11 @@ private:
 class AnimaFinalizeStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    AnimaFinalizeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, OutputRef img)
+    AnimaFinalizeStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m, OutputRef img)
         : Stage(jid, std::move(op), sc, std::move(m))
     {
         declare_input(img);
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>& inputs) const override {
         return {image_pack_resource_plan(inputs, 1)};
@@ -2764,12 +2734,11 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaVae});
     }
-    AnimaEnhanceSourceStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
+    AnimaEnhanceSourceStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m, int consumers)
         : Stage(jid, std::move(op), sc, std::move(m))
     {
         declare_output({kSlotAnimaBasePix, consumers});
     }
-    StageRole role() const override { return StageRole::Head; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, 0, 0);
@@ -2790,7 +2759,7 @@ public:
 class AnimaEsrganStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    AnimaEsrganStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+    AnimaEsrganStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m,
                      OutputRef base_pix, int consumers, int hr_width, int hr_height)
         : Stage(jid, std::move(op), sc, std::move(m)), hr_w_(hr_width), hr_h_(hr_height)
     {
@@ -2799,7 +2768,6 @@ public:
     }
     // Backstop retriable: an OOM in the forward propagates here (there is no in-forward recovery wrapper).
     bool retriable() const override { return true; }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return device_image_upscale_plans(*this, card, inputs, hr_w_, hr_h_);
@@ -2824,7 +2792,7 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaVae});
     }
-    AnimaHiresEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+    AnimaHiresEncodeStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m,
                           OutputRef up_pix, int consumers, int hr_width, int hr_height)
         : Stage(jid, std::move(op), sc, std::move(m)), hr_w_(hr_width), hr_h_(hr_height)
     {
@@ -2834,7 +2802,6 @@ public:
     // VAE encode can OOM against a fragmented pool; retry in place (teardown frees the
     // pool) instead of failing the whole job. Takes its input via take_or_cached.
     bool retriable() const override { return true; }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, hr_w_, hr_h_);
@@ -2856,12 +2823,11 @@ class AnimaInpaintEncodeStage final : public Stage {
 public:
     AnimaInpaintEncodeStage(JobId jid, SchedulingClass sc, ModelRef model,
                            OutputRef after, int width, int height)
-        : Stage(jid, "anima_inpaint_encode", sc, std::move(model)), width_(width), height_(height) {
+        : Stage(jid, StageOp{ModelFamily::Anima, StageStep::InpaintEncode}, sc, std::move(model)), width_(width), height_(height) {
         declare_after(after);
         declare_output({kSlotAnimaClean, 1});
         declare_output({kSlotAnimaKeep, 1});
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {ModelSubkind::AnimaVae});
     }
@@ -2890,7 +2856,7 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaDit});
     }
-    AnimaDitSampleHiresStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+    AnimaDitSampleHiresStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m,
                              OutputRef qh,
                              OutputRef t5,
                              OutputRef t5w,
@@ -2910,7 +2876,6 @@ public:
         }
         declare_output({kSlotAnimaXFinalHr, consumers});
     }
-    StageRole role() const override { return StageRole::Denoise; }
     // OOM-retriable: run() takes inputs via take_or_cached, so the runner can re-run
     // this stage in place after a hard-evict instead of failing + re-running the DAG.
     bool retriable() const override { return true; }
@@ -2957,12 +2922,11 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaVae});
     }
-    AnimaEnhanceEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
+    AnimaEnhanceEncodeStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m, int consumers)
         : Stage(jid, std::move(op), sc, std::move(m))
     {
         declare_output({kSlotAnimaInit, consumers});
     }
-    StageRole role() const override { return StageRole::Head; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, 0, 0);
@@ -2984,14 +2948,13 @@ public:
 class AnimaHiresLatentStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    AnimaHiresLatentStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+    AnimaHiresLatentStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m,
                           OutputRef base_latent, int consumers, int hr_width, int hr_height)
         : Stage(jid, std::move(op), sc, std::move(m)), hr_w_(hr_width), hr_h_(hr_height)
     {
         declare_input(base_latent);
         declare_output({kSlotAnimaXHrInit, consumers});
     }
-    StageRole role() const override { return StageRole::Head; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return image_family_resource_plans(*this, card, inputs, hr_w_, hr_h_);
@@ -3054,24 +3017,24 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // the hires dit_sample (2 consumers); enhance has no base pass (1).
     const int te_consumers = (hires && !enhance) ? 2 : 1;
     const int te = push(std::make_shared<AnimaTextEncodeStage>(
-        jid, "anima_text_encode", g.sched_class(), mk(ModelSubkind::AnimaQwen3), te_consumers));
+        jid, StageOp{ModelFamily::Anima, StageStep::TextEncode}, g.sched_class(), mk(ModelSubkind::AnimaQwen3), te_consumers));
 
     if (!hires) {
         // txt2img / img2img base — init_latent + dit_sample read req.init_image
         // themselves, so one linear chain serves both (no branch).
         const int il  = push(std::make_shared<AnimaInitLatentStage>(
-            jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h, inpaint));
+            jid, StageOp{ModelFamily::Anima, StageStep::InitLatent}, g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h, inpaint));
         const int dit = push(std::make_shared<AnimaDitSampleStage>(
-            jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
+            jid, StageOp{ModelFamily::Anima, StageStep::DitSample}, g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
             OutputRef{te, kSlotAnimaQh},
             OutputRef{te, kSlotAnimaT5},
             OutputRef{te, kSlotAnimaT5w},
             OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h, inpaint));
         const int vae = push(std::make_shared<AnimaVaeDecodeStage>(
-            jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
+            jid, StageOp{ModelFamily::Anima, StageStep::VaeDecode}, g.sched_class(), mk(ModelSubkind::AnimaVae),
             OutputRef{dit, kSlotAnimaXFinal}, /*consumers=*/1, w, h));
         push(std::make_shared<AnimaFinalizeStage>(
-            jid, "anima_finalize", g.sched_class(), mk(ModelSubkind::AnimaDit),
+            jid, StageOp{ModelFamily::Anima, StageStep::Finalize}, g.sched_class(), mk(ModelSubkind::AnimaDit),
             OutputRef{vae, kSlotAnimaImage}));
         return stages;
     }
@@ -3090,27 +3053,27 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         int base_pix, base_pix_slot;
         if (enhance) {
             base_pix = push(std::make_shared<AnimaEnhanceSourceStage>(
-                jid, "anima_enhance_source", g.sched_class(), mk(ModelSubkind::AnimaVae), /*consumers=*/1));
+                jid, StageOp{ModelFamily::Anima, StageStep::EnhanceSource}, g.sched_class(), mk(ModelSubkind::AnimaVae), /*consumers=*/1));
             base_pix_slot = kSlotAnimaBasePix;
         } else {
             const int il  = push(std::make_shared<AnimaInitLatentStage>(
-                jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h, inpaint));
+                jid, StageOp{ModelFamily::Anima, StageStep::InitLatent}, g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h, inpaint));
             const int dit = push(std::make_shared<AnimaDitSampleStage>(
-                jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
+                jid, StageOp{ModelFamily::Anima, StageStep::DitSample}, g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
                 OutputRef{te, kSlotAnimaQh},
                 OutputRef{te, kSlotAnimaT5},
                 OutputRef{te, kSlotAnimaT5w},
                 OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h, inpaint));
             base_pix = push(std::make_shared<AnimaVaeDecodeStage>(
-                jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
+                jid, StageOp{ModelFamily::Anima, StageStep::VaeDecode}, g.sched_class(), mk(ModelSubkind::AnimaVae),
                 OutputRef{dit, kSlotAnimaXFinal}, /*consumers=*/1, w, h));
             base_pix_slot = kSlotAnimaImage;
         }
         const int esr = push(std::make_shared<AnimaEsrganStage>(
-            jid, "anima_esrgan", g.sched_class(), mk(ModelSubkind::AnimaVae),
+            jid, StageOp{ModelFamily::Anima, StageStep::Esrgan}, g.sched_class(), mk(ModelSubkind::AnimaVae),
             OutputRef{base_pix, base_pix_slot}, /*consumers=*/1, hr_w, hr_h));
         hr_init = push(std::make_shared<AnimaHiresEncodeStage>(
-            jid, "anima_hires_encode", g.sched_class(), mk(ModelSubkind::AnimaVae),
+            jid, StageOp{ModelFamily::Anima, StageStep::HiresEncode}, g.sched_class(), mk(ModelSubkind::AnimaVae),
             OutputRef{esr, kSlotAnimaUpPix}, /*consumers=*/1, hr_w, hr_h));
     } else {
         // Base LATENT: enhance encodes the supplied image → z0; txt2img-hires uses the base
@@ -3118,13 +3081,13 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         int base_lat, base_lat_slot;
         if (enhance) {
             base_lat = push(std::make_shared<AnimaEnhanceEncodeStage>(
-                jid, "anima_enhance_encode", g.sched_class(), mk(ModelSubkind::AnimaVae), /*consumers=*/1));
+                jid, StageOp{ModelFamily::Anima, StageStep::EnhanceEncode}, g.sched_class(), mk(ModelSubkind::AnimaVae), /*consumers=*/1));
             base_lat_slot = kSlotAnimaInit;
         } else {
             const int il  = push(std::make_shared<AnimaInitLatentStage>(
-                jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h, inpaint));
+                jid, StageOp{ModelFamily::Anima, StageStep::InitLatent}, g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h, inpaint));
             base_lat = push(std::make_shared<AnimaDitSampleStage>(
-                jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
+                jid, StageOp{ModelFamily::Anima, StageStep::DitSample}, g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
                 OutputRef{te, kSlotAnimaQh},
                 OutputRef{te, kSlotAnimaT5},
                 OutputRef{te, kSlotAnimaT5w},
@@ -3132,7 +3095,7 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             base_lat_slot = kSlotAnimaXFinal;
         }
         hr_init = push(std::make_shared<AnimaHiresLatentStage>(
-            jid, "anima_hires_latent", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
+            jid, StageOp{ModelFamily::Anima, StageStep::HiresLatent}, g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
             OutputRef{base_lat, base_lat_slot}, /*consumers=*/1, hr_w, hr_h));
     }
 
@@ -3142,16 +3105,16 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         : -1;
     // Shared hires tail: all clean conditioning is already published before denoise.
     const int dh = push(std::make_shared<AnimaDitSampleHiresStage>(
-        jid, "anima_dit_sample_hires", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
+        jid, StageOp{ModelFamily::Anima, StageStep::DitSampleHires}, g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
         OutputRef{te, kSlotAnimaQh},
         OutputRef{te, kSlotAnimaT5},
         OutputRef{te, kSlotAnimaT5w},
         OutputRef{hr_init, kSlotAnimaXHrInit}, /*consumers=*/1, hr_w, hr_h, inpaint_stage));
     const int fvae = push(std::make_shared<AnimaVaeDecodeStage>(
-        jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
+        jid, StageOp{ModelFamily::Anima, StageStep::VaeDecode}, g.sched_class(), mk(ModelSubkind::AnimaVae),
         OutputRef{dh, kSlotAnimaXFinalHr}, /*consumers=*/1, hr_w, hr_h));
     push(std::make_shared<AnimaFinalizeStage>(
-        jid, "anima_finalize", g.sched_class(), mk(ModelSubkind::AnimaDit),
+        jid, StageOp{ModelFamily::Anima, StageStep::Finalize}, g.sched_class(), mk(ModelSubkind::AnimaDit),
         OutputRef{fvae, kSlotAnimaImage}));
     return stages;
 }
@@ -3304,12 +3267,11 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
 class MossStage : public Stage {
 public:
     using Body = std::function<void(MossPipeline&, GenerateParams&, StageBus&, MossStage&, torch::Device)>;
-    MossStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model, StageRole role,
+    MossStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef model,
               std::vector<ModelSubkind> components, int width, int height, bool retriable, Body body)
-        : Stage(std::move(jid), std::move(op), sc, std::move(model)), role_(role),
+        : Stage(std::move(jid), op, sc, std::move(model)),
           components_(std::move(components)), width_(width), height_(height), retriable_(retriable),
           body_(std::move(body)) {}
-    StageRole role() const override { return role_; }
     bool retriable() const override { return retriable_; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         std::vector<ContentKey> keys;
@@ -3318,18 +3280,18 @@ public:
         return keys;
     }
     std::size_t footprint_pixels() const override {
-        return role_ == StageRole::Denoise
+        return op().sampling()
             ? static_cast<std::size_t>(std::max(0, width_)) * std::max(0, height_) + reference_pixels_ : 0;
     }
     std::size_t footprint_edge() const override {
-        return role_ == StageRole::Denoise ? static_cast<std::size_t>(std::max({0, width_, height_})) : 0;
+        return op().sampling() ? static_cast<std::size_t>(std::max({0, width_, height_})) : 0;
     }
     // The pixels of the reference pictures a denoise reads beside the picture
     // it makes: its forwards attend to their tokens too.
     void reference_pixels(std::size_t pixels) { reference_pixels_ = pixels; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
-        if (role_ == StageRole::Denoise)
+        if (op().sampling())
             request_moss_pixel_ceiling(*this, card, inputs, width_, height_);
         return image_family_resource_plans(*this, card, inputs, width_, height_);
     }
@@ -3350,7 +3312,6 @@ public:
     int width() const { return width_; }
     int height() const { return height_; }
 private:
-    StageRole role_;
     std::vector<ModelSubkind> components_;
     int width_, height_;
     std::size_t reference_pixels_ = 0;
@@ -3361,9 +3322,8 @@ private:
 class MossFinalizeStage final : public Stage {
 public:
     MossFinalizeStage(JobId jid, SchedulingClass sc, ModelRef m, OutputRef image)
-        : Stage(std::move(jid), "moss_finalize", sc, std::move(m)) { declare_input(image); }
+        : Stage(std::move(jid), StageOp{ModelFamily::Moss, StageStep::Finalize}, sc, std::move(m)) { declare_input(image); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>& inputs) const override {
         return {image_pack_resource_plan(inputs, 1)};
     }
@@ -3383,12 +3343,11 @@ public:
 class MossEsrganStage final : public Stage {
 public:
     MossEsrganStage(JobId jid, SchedulingClass sc, ModelRef m, OutputRef base, int hr_w, int hr_h)
-        : Stage(std::move(jid), "moss_esrgan", sc, std::move(m)), hr_w_(hr_w), hr_h_(hr_h) {
+        : Stage(std::move(jid), StageOp{ModelFamily::Moss, StageStep::Esrgan}, sc, std::move(m)), hr_w_(hr_w), hr_h_(hr_h) {
         declare_input(base);
         declare_output({kSlotMossImage, 1});
     }
     bool retriable() const override { return true; }
-    StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card, const std::vector<torch::Tensor>& inputs) const override {
         return device_image_upscale_plans(*this, card, inputs, hr_w_, hr_h_);
@@ -3435,15 +3394,15 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };
-    auto stage = [&](const char* op, ModelSubkind component, StageRole role, int width, int height,
-                     bool retriable, MossStage::Body body) {
-        return std::make_shared<MossStage>(jid, op, g.sched_class(), mk(component), role,
+    auto stage = [&](StageOp op, ModelSubkind component, int width, int height, bool retriable,
+                     MossStage::Body body) {
+        return std::make_shared<MossStage>(jid, op, g.sched_class(), mk(component),
             component == S::Unknown ? std::vector<ModelSubkind>{} : std::vector<ModelSubkind>{component},
             width, height, retriable, std::move(body));
     };
 
     const int text_consumers = (hires && !enhance) ? 2 : 1;
-    auto text = stage("moss_text_encode", S::MossText, StageRole::Head, 0, 0, true,
+    auto text = stage(StageOp{ModelFamily::Moss, StageStep::TextEncode}, S::MossText, 0, 0, true,
         [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
             s.publish(bus, kSlotMossText, p.stage_text_encode(r), d);
         });
@@ -3461,7 +3420,7 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         const auto [reference_width, reference_height] =
             MossPipeline::reference_size(header.width, header.height, params.ref_max_edge);
         reference_pixels += static_cast<std::size_t>(reference_width) * static_cast<std::size_t>(reference_height);
-        auto encode = stage(MossPipeline::reference_op(index).c_str(), S::MossVae, StageRole::Head, 0, 0, true,
+        auto encode = stage(MossPipeline::reference_op(index), S::MossVae, 0, 0, true,
             [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
                 s.publish(bus, kSlotMossRef, p.stage_ref_encode(r), d);
             });
@@ -3470,7 +3429,7 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     }
 
     const auto init_latent = [&]() {
-        auto il = stage("moss_init_latent", params.init_image.empty() ? S::Unknown : S::MossVae, StageRole::Head, w, h, true,
+        auto il = stage(StageOp{ModelFamily::Moss, StageStep::InitLatent}, params.init_image.empty() ? S::Unknown : S::MossVae, w, h, true,
             [inpaint](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
                 auto out = p.stage_init_latent(r);
                 s.publish(bus, kSlotMossInit, std::move(out.noise), d);
@@ -3483,10 +3442,10 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         if (inpaint) { il->output(kSlotMossClean, 1); il->output(kSlotMossKeep, 1); }
         return push(il);
     };
-    const auto denoise = [&](const char* op, int init_stage, int init_slot, int width, int height,
+    const auto denoise = [&](StageOp op, int init_stage, int init_slot, int width, int height,
                              int inpaint_stage, bool hires_pass) {
         const bool with_inpaint = inpaint_stage >= 0;
-        auto dit = stage(op, S::MossDit, StageRole::Denoise, width, height, true,
+        auto dit = stage(op, S::MossDit, width, height, true,
             [with_inpaint, hires_pass, reference_count = reference_stages.size()](
                     MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
                 auto text_states = s.take(bus, 0, d);
@@ -3509,7 +3468,7 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         return push(dit);
     };
     const auto decode = [&](int latent_stage, int width, int height) {
-        auto vae = stage("moss_vae_decode", S::MossVae, StageRole::TailDrain, width, height, true,
+        auto vae = stage(StageOp{ModelFamily::Moss, StageStep::VaeDecode}, S::MossVae, width, height, true,
             [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
                 s.publish(bus, kSlotMossImage, p.stage_vae_decode(r, s.take(bus, 0, d)), d);
             });
@@ -3524,7 +3483,7 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
 
     if (!hires) {
         const int il = init_latent();
-        const int dit = denoise("moss_dit_sample", il, kSlotMossInit, w, h, inpaint ? il : -1, false);
+        const int dit = denoise(StageOp{ModelFamily::Moss, StageStep::DitSample}, il, kSlotMossInit, w, h, inpaint ? il : -1, false);
         finalize(decode(dit, w, h));
         return stages;
     }
@@ -3534,7 +3493,7 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     if (use_esrgan) {
         int base_pixels;
         if (enhance) {
-            auto source = stage("moss_enhance_source", S::Unknown, StageRole::Head, 0, 0, false,
+            auto source = stage(StageOp{ModelFamily::Moss, StageStep::EnhanceSource}, S::Unknown, 0, 0, false,
                 [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
                     s.publish(bus, kSlotMossImage, p.stage_decode_init_pixels(r), d);
                 });
@@ -3542,12 +3501,12 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             base_pixels = push(source);
         } else {
             const int il = init_latent();
-            const int dit = denoise("moss_dit_sample", il, kSlotMossInit, w, h, inpaint ? il : -1, false);
+            const int dit = denoise(StageOp{ModelFamily::Moss, StageStep::DitSample}, il, kSlotMossInit, w, h, inpaint ? il : -1, false);
             base_pixels = decode(dit, w, h);
         }
         const int esrgan = push(std::make_shared<MossEsrganStage>(jid, g.sched_class(), mk(S::MossVae),
             OutputRef{base_pixels, kSlotMossImage}, hr_w, hr_h));
-        auto encode = stage("moss_hires_encode", S::MossVae, StageRole::TailDrain, hr_w, hr_h, true,
+        auto encode = stage(StageOp{ModelFamily::Moss, StageStep::HiresEncode}, S::MossVae, hr_w, hr_h, true,
             [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
                 s.publish(bus, kSlotMossInit, p.stage_hires_encode(r, s.take(bus, 0, d)), d);
             });
@@ -3557,7 +3516,7 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     } else {
         int base_latent, base_slot;
         if (enhance) {
-            auto source = stage("moss_enhance_encode", S::MossVae, StageRole::Head, w, h, true,
+            auto source = stage(StageOp{ModelFamily::Moss, StageStep::EnhanceEncode}, S::MossVae, w, h, true,
                 [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
                     s.publish(bus, kSlotMossInit, p.stage_encode_init_only(r), d);
                 });
@@ -3566,10 +3525,10 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             base_slot = kSlotMossInit;
         } else {
             const int il = init_latent();
-            base_latent = denoise("moss_dit_sample", il, kSlotMossInit, w, h, inpaint ? il : -1, false);
+            base_latent = denoise(StageOp{ModelFamily::Moss, StageStep::DitSample}, il, kSlotMossInit, w, h, inpaint ? il : -1, false);
             base_slot = kSlotMossLatent;
         }
-        auto upscale = stage("moss_hires_latent", S::Unknown, StageRole::Head, hr_w, hr_h, false,
+        auto upscale = stage(StageOp{ModelFamily::Moss, StageStep::HiresLatent}, S::Unknown, hr_w, hr_h, false,
             [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
                 s.publish(bus, kSlotMossInit, p.stage_hires_init(r, s.take(bus, 0, d)), d);
             });
@@ -3579,7 +3538,7 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     }
     int inpaint_stage = -1;
     if (inpaint) {
-        auto conditioning = stage("moss_inpaint_encode", S::MossVae, StageRole::TailDrain, hr_w, hr_h, true,
+        auto conditioning = stage(StageOp{ModelFamily::Moss, StageStep::InpaintEncode}, S::MossVae, hr_w, hr_h, true,
             [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
                 auto out = p.stage_inpaint_encode(r, true);   // (at hr_w x hr_h: the hires canvas)
                 s.publish(bus, kSlotMossClean, std::move(out.clean), d);
@@ -3590,7 +3549,7 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         conditioning->output(kSlotMossKeep, 1);
         inpaint_stage = push(conditioning);
     }
-    const int dh = denoise("moss_dit_sample_hires", hr_init, kSlotMossInit, hr_w, hr_h, inpaint_stage, true);
+    const int dh = denoise(StageOp{ModelFamily::Moss, StageStep::DitSampleHires}, hr_init, kSlotMossInit, hr_w, hr_h, inpaint_stage, true);
     finalize(decode(dh, hr_w, hr_h));
     return stages;
 }
@@ -3675,11 +3634,10 @@ public:
 
 class LtxTextEncodeStage final : public LtxStage {
 public:
-    LtxTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model, int consumers)
+    LtxTextEncodeStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef model, int consumers)
         : LtxStage(std::move(jid), std::move(op), sc, std::move(model)) {
         declare_output({kSlotLtxCtx, consumers});
     }
-    StageRole role() const override { return StageRole::Head; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {ModelSubkind::LtxGemma});
     }
@@ -3696,11 +3654,10 @@ public:
 
 class LtxConnectStage final : public LtxStage {
 public:
-    LtxConnectStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model, OutputRef context, int consumers)
+    LtxConnectStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef model, OutputRef context, int consumers)
         : LtxStage(std::move(jid), std::move(op), sc, std::move(model)) {
         declare_input(context); declare_output({kSlotLtxCtx, consumers});
     }
-    StageRole role() const override { return StageRole::Head; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {ModelSubkind::LtxConnector});
     }
@@ -3714,13 +3671,12 @@ public:
 
 class LtxImageEncodeStage final : public LtxStage {
 public:
-    LtxImageEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model,
+    LtxImageEncodeStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef model,
         int consumers, LtxPipeline::Geometry geometry)
         : LtxStage(std::move(jid), std::move(op), sc, std::move(model)), geometry_(geometry) {
         declare_output({kSlotLtxCond, consumers});
     }
     void set_prepared_image(OutputRef image) { declare_input(image); }
-    StageRole role() const override { return StageRole::Head; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {ModelSubkind::LtxTae});
     }
@@ -3736,14 +3692,13 @@ private:
 
 class LtxDitSampleStage final : public LtxStage {
 public:
-    LtxDitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model,
+    LtxDitSampleStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef model,
         OutputRef context, std::optional<OutputRef> condition, int consumers, LtxPipeline::Geometry geometry)
         : LtxStage(std::move(jid), std::move(op), sc, std::move(model)), geometry_(geometry),
           has_condition_(condition.has_value()) {
         declare_input(context); if (condition) declare_input(*condition);
         declare_output({kSlotLtxLatent, consumers});
     }
-    StageRole role() const override { return StageRole::Denoise; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {ModelSubkind::LtxDit});
     }
@@ -3764,12 +3719,11 @@ private:
 
 class LtxVaeDecodeStage final : public LtxStage {
 public:
-    LtxVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model,
+    LtxVaeDecodeStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef model,
         OutputRef latent, int consumers, LtxPipeline::Geometry geometry)
         : LtxStage(std::move(jid), std::move(op), sc, std::move(model)), geometry_(geometry) {
         declare_input(latent); declare_output({kSlotLtxClip, consumers});
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {ModelSubkind::LtxTae});
     }
@@ -3787,10 +3741,9 @@ private:
 
 class LtxEncodeVideoStage final : public LtxStage {
 public:
-    LtxEncodeVideoStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model,
+    LtxEncodeVideoStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef model,
         OutputRef clip, LtxPipeline::Geometry geometry)
         : LtxStage(std::move(jid), std::move(op), sc, std::move(model)), geometry_(geometry) { declare_input(clip); }
-    StageRole role() const override { return StageRole::TailDrain; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     bool uses_model_weights() const override { return false; }   // NVENC only
     void run(Lane& lane, StageBus& bus) override {
@@ -3847,25 +3800,25 @@ LtxStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const bool i2v = !g.params().init_image.empty();
 
     const int te = push(std::make_shared<LtxTextEncodeStage>(
-        jid, "ltx_text_encode", g.sched_class(), mk(ModelSubkind::LtxGemma), 1));
+        jid, StageOp{ModelFamily::LTX, StageStep::TextEncode}, g.sched_class(), mk(ModelSubkind::LtxGemma), 1));
 
     std::optional<OutputRef> cond_ref;
     if (i2v) {
         const int ie = push(std::make_shared<LtxImageEncodeStage>(
-            jid, "ltx_image_encode", g.sched_class(), mk(ModelSubkind::LtxTae), 1, geo));
+            jid, StageOp{ModelFamily::LTX, StageStep::ImageEncode}, g.sched_class(), mk(ModelSubkind::LtxTae), 1, geo));
         cond_ref = OutputRef{ie, kSlotLtxCond};
     }
     const int cn = push(std::make_shared<LtxConnectStage>(
-        jid, "ltx_connect", g.sched_class(), mk(ModelSubkind::LtxConnector),
+        jid, StageOp{ModelFamily::LTX, StageStep::Connect}, g.sched_class(), mk(ModelSubkind::LtxConnector),
         OutputRef{te, kSlotLtxCtx}, 1));
     const int dit = push(std::make_shared<LtxDitSampleStage>(
-        jid, "ltx_dit_sample", g.sched_class(), mk_dit(),
+        jid, StageOp{ModelFamily::LTX, StageStep::DitSample}, g.sched_class(), mk_dit(),
         OutputRef{cn, kSlotLtxCtx}, cond_ref, 1, geo));
     const int vae = push(std::make_shared<LtxVaeDecodeStage>(
-        jid, "ltx_vae_decode", g.sched_class(), mk(ModelSubkind::LtxTae),
+        jid, StageOp{ModelFamily::LTX, StageStep::VaeDecode}, g.sched_class(), mk(ModelSubkind::LtxTae),
         OutputRef{dit, kSlotLtxLatent}, 1, geo));
     push(std::make_shared<LtxEncodeVideoStage>(
-        jid, "ltx_encode_video", g.sched_class(), mk(ModelSubkind::LtxTae),
+        jid, StageOp{ModelFamily::LTX, StageStep::EncodeVideo}, g.sched_class(), mk(ModelSubkind::LtxTae),
         OutputRef{vae, kSlotLtxClip}, geo));
     return stages;
 }
@@ -3915,13 +3868,12 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::H3Text});
     }
-    H3TextEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
+    H3TextEncodeStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m, int consumers)
         : Stage(jid, std::move(op), sc, std::move(m))
     {
         declare_output({kSlotH3States, consumers});
         declare_output({kSlotH3Tags, consumers});
     }
-    StageRole role() const override { return StageRole::Head; }
     bool retriable() const override { return true; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
@@ -3950,13 +3902,12 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::H3VideoVae});
     }
-    H3ImageEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+    H3ImageEncodeStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m,
                        int consumers, foxburrow::MinimaxH3Pipeline::Geometry geo)
         : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
     {
         declare_output({kSlotH3Cond, consumers});
     }
-    StageRole role() const override { return StageRole::Head; }
     bool retriable() const override { return true; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
@@ -3979,7 +3930,7 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::H3Dit});
     }
-    H3DitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+    H3DitSampleStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m,
                      OutputRef states, OutputRef tags, std::optional<OutputRef> cond,
                      int consumers, foxburrow::MinimaxH3Pipeline::Geometry geo)
         : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo),
@@ -3991,7 +3942,6 @@ public:
         declare_output({kSlotH3Video, consumers});
         declare_output({kSlotH3Audio, consumers});
     }
-    StageRole role() const override { return StageRole::Denoise; }
     bool retriable() const override { return true; }
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(geo_.video_tokens()) * 1024ull;
@@ -4051,7 +4001,7 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::H3Dit});
     }
-    H3DitRefineStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+    H3DitRefineStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m,
                      OutputRef states, OutputRef tags, OutputRef video, OutputRef audio,
                      std::optional<OutputRef> cond, int consumers,
                      foxburrow::MinimaxH3Pipeline::Geometry geo)
@@ -4066,7 +4016,6 @@ public:
         declare_output({kSlotH3Video, consumers});
         declare_output({kSlotH3Audio, consumers});
     }
-    StageRole role() const override { return StageRole::Denoise; }
     bool retriable() const override { return true; }
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(geo_.video_tokens()) * 1024ull;
@@ -4107,7 +4056,7 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::H3VideoVae});
     }
-    H3VaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+    H3VaeDecodeStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m,
                      OutputRef latent, int consumers,
                      foxburrow::MinimaxH3Pipeline::Geometry geo)
         : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
@@ -4115,7 +4064,6 @@ public:
         declare_input(latent);
         declare_output({kSlotH3Clip, consumers});
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     bool retriable() const override { return true; }
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(geo_.video_tokens()) * 1024ull;
@@ -4147,7 +4095,7 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::H3AudioVae});
     }
-    H3AudioDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+    H3AudioDecodeStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m,
                        OutputRef latent, int consumers,
                        foxburrow::MinimaxH3Pipeline::Geometry geo)
         : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
@@ -4155,7 +4103,6 @@ public:
         declare_input(latent);
         declare_output({kSlotH3Wave, consumers});
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     bool retriable() const override { return true; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
@@ -4180,7 +4127,7 @@ class H3EncodeVideoStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     bool uses_model_weights() const override { return false; }   // NVENC only
-    H3EncodeVideoStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+    H3EncodeVideoStage(JobId jid, StageOp op, SchedulingClass sc, ModelRef m,
                        OutputRef clip, OutputRef wave,
                        foxburrow::MinimaxH3Pipeline::Geometry geo)
         : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
@@ -4188,7 +4135,6 @@ public:
         declare_input(clip);
         declare_input(wave);
     }
-    StageRole role() const override { return StageRole::TailDrain; }
     // Retain decoded clip and audio through a bounded retry of this stage.
     bool retriable() const override { return true; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
@@ -4256,33 +4202,33 @@ MinimaxH3StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ct
     const int denoises = two_pass ? 2 : 1;
 
     auto text_stage = std::make_shared<H3TextEncodeStage>(
-        jid, "h3_text_encode", g.sched_class(), mk(ModelSubkind::H3Text), denoises);
+        jid, StageOp{ModelFamily::MinimaxH3, StageStep::TextEncode}, g.sched_class(), mk(ModelSubkind::H3Text), denoises);
     const int te = push(text_stage);
 
     std::optional<OutputRef> cond_ref;
     if (fl2va) {
         const int ie = push(std::make_shared<H3ImageEncodeStage>(
-            jid, "h3_image_encode", g.sched_class(),
+            jid, StageOp{ModelFamily::MinimaxH3, StageStep::ImageEncode}, g.sched_class(),
             mk(ModelSubkind::H3VideoVae), denoises, geo));
         cond_ref = OutputRef{ie, kSlotH3Cond};
     }
     auto dit_stage = std::make_shared<H3DitSampleStage>(
-        jid, "h3_dit_sample", g.sched_class(), mk(ModelSubkind::H3Dit),
+        jid, StageOp{ModelFamily::MinimaxH3, StageStep::DitSample}, g.sched_class(), mk(ModelSubkind::H3Dit),
         OutputRef{te, kSlotH3States}, OutputRef{te, kSlotH3Tags}, cond_ref, 1, geo);
     int dit = push(dit_stage);
     if (two_pass)
         dit = push(std::make_shared<H3DitRefineStage>(
-            jid, "h3_dit_sample", g.sched_class(), mk(ModelSubkind::H3Dit),
+            jid, StageOp{ModelFamily::MinimaxH3, StageStep::DitSample}, g.sched_class(), mk(ModelSubkind::H3Dit),
             OutputRef{te, kSlotH3States}, OutputRef{te, kSlotH3Tags},
             OutputRef{dit, kSlotH3Video}, OutputRef{dit, kSlotH3Audio}, cond_ref, 1, geo));
     const int vae = push(std::make_shared<H3VaeDecodeStage>(
-        jid, "h3_vae_decode", g.sched_class(), mk(ModelSubkind::H3VideoVae),
+        jid, StageOp{ModelFamily::MinimaxH3, StageStep::VaeDecode}, g.sched_class(), mk(ModelSubkind::H3VideoVae),
         OutputRef{dit, kSlotH3Video}, 1, geo));
     const int aud = push(std::make_shared<H3AudioDecodeStage>(
-        jid, "h3_audio_decode", g.sched_class(), mk(ModelSubkind::H3AudioVae),
+        jid, StageOp{ModelFamily::MinimaxH3, StageStep::AudioDecode}, g.sched_class(), mk(ModelSubkind::H3AudioVae),
         OutputRef{dit, kSlotH3Audio}, 1, geo));
     push(std::make_shared<H3EncodeVideoStage>(
-        jid, "h3_encode_video", g.sched_class(), mk(ModelSubkind::H3VideoVae),
+        jid, StageOp{ModelFamily::MinimaxH3, StageStep::EncodeVideo}, g.sched_class(), mk(ModelSubkind::H3VideoVae),
         OutputRef{vae, kSlotH3Clip}, OutputRef{aud, kSlotH3Wave}, geo));
     return stages;
 }

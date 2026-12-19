@@ -383,7 +383,7 @@ std::vector<std::shared_ptr<Job>> WorkQueue::jobs_needing_decomposition() const 
 bool WorkQueue::has_ready_preparation() const {
     std::lock_guard lock(mu_);
     for (const auto& [id, entry] : stages_)
-        if (entry.stage->role() == StageRole::Prep && entry.stage->state() == StageState::Ready) return true;
+        if (entry.stage->prep() && entry.stage->state() == StageState::Ready) return true;
     return false;
 }
 
@@ -720,7 +720,7 @@ void WorkQueue::on_stage_complete(const StageId& id) {
                 const auto found = stages_.find(stage_id);
                 if (found != stages_.end() && owner->stage_consumes_request_storage(
                         found->second.stage->op_tag(),
-                        found->second.stage->role() == StageRole::Prep)) {
+                        found->second.stage->prep())) {
                     has_storage_consumer = true;
                     if (found->second.stage->state() != StageState::Done) {
                         storage_consumers_complete = false;
@@ -754,7 +754,7 @@ void WorkQueue::on_stage_complete(const StageId& id) {
     // Prep stages are not weighed: they run off the cards, on no lane (the
     // encode's host-storage prep waits for the decodes, so it is still to run
     // when the last of them completes).
-    const auto runs_on_card = [](const auto& stage) { return stage->role() != StageRole::Prep; };
+    const auto runs_on_card = [](const auto& stage) { return !stage->prep(); };
     // (one completion at a time is at the mark: begin_encode_mark, given back below)
     if (std::ranges::any_of(unfinished, runs_on_card)
         && std::ranges::none_of(unfinished, [&](const auto& stage) {

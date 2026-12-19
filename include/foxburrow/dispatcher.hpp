@@ -170,14 +170,14 @@ public:
                                             GenerateParams& req);
 
     // CPU-only resolve + SDXL LoRA host-bake into the SDXLCheckpoint cache, run by the off-GPU bake prep
-    // stage (StageRole::Prep) AHEAD of text_encode so the card isn't held Busy during the bake. Warms the
+    // stage (a Prep: Stage::prep) AHEAD of text_encode so the card isn't held Busy during the bake. Warms the
     // SAME cache key prepare_pipeline_for_generate looks up. No-op for non-SDXL / no-LoRA requests.
     // `job_id` (when given) takes a job-lifetime HOLD on the baked bag (Job::add_hold), so the pool
     // cannot evict it between the bake prep and the text_encode that consumes it.
     void bake_loras_for(GenerateParams& req, const std::string& job_id);
 
     // CPU-only resolve + clean-checkpoint disk LOAD into the SDXLCheckpoint cache, run by the off-GPU
-    // load prep stage (StageRole::Prep) AHEAD of the bake/text_encode for every SDXL job so a COLD disk
+    // load prep stage (a Prep: Stage::prep) AHEAD of the bake/text_encode for every SDXL job so a COLD disk
     // read isn't held on a Busy card. Warms the SAME base_path key prepare_pipeline_for_generate +
     // bake_loras_for look up. Instant when the checkpoint is already resident; no-op for non-SDXL.
     // `job_id` (when given) takes a job-lifetime HOLD on the clean bag — this is what makes the

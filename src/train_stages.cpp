@@ -5285,7 +5285,7 @@ private:
 // the job: a file that trains well and loads wrong is not a result.
 void verify_export(const TrainJob& job, const std::filesystem::path& path, const TrainState& state) {
     torch::NoGradGuard no_grad;
-    const auto file = read_own_file([&] { return SafetensorsFile::open(path); });
+    const auto file = own_file([&] { return SafetensorsFile::open(path); });
     if (!file) throw std::runtime_error("training export cannot be read back");
     // (the file's own form, as the loader that serves it reads it)
     auto lora = std::make_shared<Weights>(master_from_file(*file, path.filename().string(), "", torch::kHalf));
@@ -5423,9 +5423,11 @@ std::pair<std::filesystem::path, std::size_t> write_trained_lora(const TrainJob&
         metadata["foxburrow_prodigy_d"] = d.str();
     }
     const auto directory = train_job_directory(job.id());
-    std::filesystem::create_directories(directory);
     const auto path = directory / file_name;
-    safetensors_write(path, tensors, metadata);
+    own_file([&] {
+        std::filesystem::create_directories(directory);
+        safetensors_write(path, tensors, metadata);
+    });
     {
         std::lock_guard lock(job.run()->mu);
         job.run()->files.push_back(path);

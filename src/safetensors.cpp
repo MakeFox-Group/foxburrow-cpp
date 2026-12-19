@@ -916,20 +916,27 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         }
 
         TensorEntry e;
-        e.dtype = v.at("dtype").get<std::string>();
+        std::uint64_t start = 0, end = 0;
+        try {
+            e.dtype = v.at("dtype").get<std::string>();
 
-        const auto& shape_json = v.at("shape");
-        e.shape.reserve(shape_json.size());
-        for (const auto& s : shape_json) {
-            e.shape.push_back(s.get<int64_t>());
-        }
+            const auto& shape_json = v.at("shape");
+            e.shape.reserve(shape_json.size());
+            for (const auto& s : shape_json) {
+                e.shape.push_back(s.get<int64_t>());
+            }
 
-        const auto& offs = v.at("data_offsets");
-        if (!offs.is_array() || offs.size() != 2) {
-            throw JobFailure(ErrorReason::ModelUnusable, "safetensors data_offsets malformed for: " + key);
+            const auto& offs = v.at("data_offsets");
+            if (!offs.is_array() || offs.size() != 2) {
+                throw JobFailure(ErrorReason::ModelUnusable, "safetensors data_offsets malformed for: " + key);
+            }
+            start = offs[0].get<std::uint64_t>();
+            end = offs[1].get<std::uint64_t>();
+        } catch (const nlohmann::json::exception& error) {
+            // (a field of the wrong JSON type: the file's content, as every other malformed header is)
+            throw JobFailure(ErrorReason::ModelUnusable,
+                             "safetensors entry '" + key + "' has a field of the wrong type: " + error.what());
         }
-        const auto start = offs[0].get<std::uint64_t>();
-        const auto end = offs[1].get<std::uint64_t>();
         if (end < start || end > data_section_bytes) {
             throw JobFailure(ErrorReason::ModelUnusable, "safetensors data_offsets out of range for: " + key);
         }

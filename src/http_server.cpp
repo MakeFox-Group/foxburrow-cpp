@@ -8922,7 +8922,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         extra.update(attempt_epoch_field(fence_epoch(ev.job_id)));
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, std::string(foxburrow::to_wire(j->kind())), foxburrow::JobState::Running,
-                      foxburrow::JobState::Running, ev.gpu_index, 
+                      foxburrow::JobState::Running, ev.gpu_index,
                       foxburrow::to_string(foxburrow::stage_kind_from_op_tag(ev.op_tag)), percent,
                       static_cast<double>(waited_here_ms(*j)), static_cast<double>(served_here_ms(*j)), extra));
     });
@@ -8947,7 +8947,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             ? static_cast<int>(std::min<std::int64_t>(99, ev.step * 100 / ev.total_steps)) : -1;
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, std::string(foxburrow::to_wire(j->kind())), foxburrow::JobState::Running,
-                      foxburrow::JobState::Running, 
+                      foxburrow::JobState::Running,
                       ev.gpu_index, foxburrow::to_string(StageKind::TRAIN), percent,
                       static_cast<double>(waited_here_ms(*j)), static_cast<double>(served_here_ms(*j)), extra));
     });
@@ -9290,7 +9290,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             j ? std::string(foxburrow::to_wire(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, foxburrow::JobState::Cancelled, /*old_state=*/std::nullopt, /*gpu_index=*/-1,
-                      /*stage=*/"", 
+                      /*stage=*/"",
                       /*progress_pct=*/-1, static_cast<double>(waited_here_ms(*j)),
                       static_cast<double>(served_here_ms(*j)), attempt_epoch_field(term_epoch)));
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {

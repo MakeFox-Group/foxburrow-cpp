@@ -2203,22 +2203,32 @@ const char* family_defining_stage(Capability cap) {
 bool Dispatcher::capability_runnable(Capability cap, std::optional<int> pin) const {
     // THE CONFIGURATION'S ANSWER, NOT THE MOMENT'S: a card quarantined or offline is a state that passes, and a
     // job refused for it would be refused as never runnable here (wont_fit_forever). Health is not read.
-    const bool tag = cap == kCapTag || cap == kCapTags;
-    if (tag && (!tagging_available() || !pin)) return tagging_available();
-    if (tag) {
-        // (a pinned tag job: its lane's card must be a tagging card, and allow the op)
-        if (*pin < 0 || static_cast<std::size_t>(*pin) >= Gpus::instance().lane_count()) return false;
-        const int cuda = Gpus::instance().lane(*pin).card().cuda_index();
-        const auto all = taggers();
-        if (std::none_of(all.begin(), all.end(), [&](const TaggerStatus& t) { return t.cuda == cuda; }))
-            return false;
+    if (cap == kCapTag || cap == kCapTags) {
+        // A TAGGING CARD whose section allows the op (a pinned job's: its lane's card), loaded or not: a tagger
+        // loading, or on a card quarantined or being defragmented, is the moment's (build_job refuses that as
+        // wont_fit, a capacity miss).
+        if (!Gpus::initialised()) return false;
+        std::optional<int> pinned_cuda;
+        if (pin) {
+            if (*pin < 0 || static_cast<std::size_t>(*pin) >= Gpus::instance().lane_count()) return false;
+            pinned_cuda = Gpus::instance().lane(*pin).card().cuda_index();
+        }
+        for (auto* lane : Gpus::instance().tagger_lanes()) {
+            if (pinned_cuda && lane->card().cuda_index() != *pinned_cuda) continue;
+            const int index = lane->index();
+            if (index < 0 || static_cast<std::size_t>(index) >= workers_.size()) continue;
+            const auto& w = workers_[static_cast<std::size_t>(index)];
+            std::shared_lock lk(w->gpu_mu);
+            if (gpu_allows_op(w->gpu, "tag")) return true;
+        }
+        return false;
     }
-    const char* defining = tag ? "tag" : family_defining_stage(cap);
+    const char* defining = family_defining_stage(cap);
     for (const auto& w : workers_) {
         // (workers are one per scheduler lane: main.cpp expands a card's parallel_stages into as many)
         if (!w || (pin && *pin != w->index)) continue;
         std::shared_lock lk(w->gpu_mu);
-        if ((tag || w->gpu.capabilities_derived.count(cap)) && (!defining || gpu_allows_op(w->gpu, defining)))
+        if (w->gpu.capabilities_derived.count(cap) && (!defining || gpu_allows_op(w->gpu, defining)))
             return true;
     }
     return false;

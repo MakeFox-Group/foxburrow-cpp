@@ -66,23 +66,28 @@ std::vector<UnreadableFile> take_model_files_unreadable();
 // from its path, no permission), the typed failure (throw_model_file_error "stat") with the stat's own errno.
 std::optional<FileVersion> model_file_version_now(const std::filesystem::path& path);
 
-// READS ONE OF THE BURROW'S OWN FILES (a training's committed state, its export) through the model-file
-// readers: a failure to read it is that work's, a fault a retry may get past, never "a model this burrow
-// lacks" (which would end the training and release its dataset and state).
-template <class Read>
-auto read_own_file(Read&& read) -> decltype(read()) {
+// READS OR WRITES ONE OF THE BURROW'S OWN FILES (a training's committed state, its checkpoints and export)
+// through the model-file readers and the writer: a failure is that work's, OwnFileFailed, a fault a retry here
+// may get past (retried and charged, the state being here). Never "a model this burrow lacks" (which would end
+// the training and release its dataset and state), and never the disk's DiskWriteFailed (a capacity bounce,
+// uncharged, to a burrow that has none of the run's state).
+template <class Access>
+auto own_file(Access&& access) -> decltype(access()) {
     try {
-        return std::forward<Read>(read)();
+        return std::forward<Access>(access)();
     } catch (const ModelFileUnreadable& unreadable) {
-        throw JobFailure(ErrorReason::OwnFileUnreadable, std::system_error(unreadable.code(),
-                                                                           unreadable.operation()).what());
+        throw JobFailure(ErrorReason::OwnFileFailed, std::system_error(unreadable.code(),
+                                                                       unreadable.operation()).what());
     } catch (const JobFailure& failure) {
-        // (a model reason the readers gave it: the file's content, or its change while read)
+        // (a model reason the readers gave it, or the writer's disk refusal)
         const auto reason = failure.reason();
         if (reason != ErrorReason::ModelUnusable && reason != ErrorReason::ModelFileUnreadable
-            && reason != ErrorReason::ModelFileChanged)
+            && reason != ErrorReason::ModelFileChanged && reason != ErrorReason::DiskWriteFailed)
             throw;
-        throw JobFailure(ErrorReason::OwnFileUnreadable, failure.what());
+        throw JobFailure(ErrorReason::OwnFileFailed, failure.what());
+    } catch (const std::filesystem::filesystem_error& error) {
+        // (its directory made or its file published: the same work's file)
+        throw JobFailure(ErrorReason::OwnFileFailed, error.what());
     }
 }
 

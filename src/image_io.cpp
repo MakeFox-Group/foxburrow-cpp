@@ -71,13 +71,12 @@ void* codec_realloc(void* pointer, std::size_t old_bytes, std::size_t bytes) noe
 #include "stb_image.h"
 
 namespace {
-// A decode stb could not finish: the picture's own fault, unless the heap refused an unfunded decode's
-// allocation (unfunded_allocation_failed), which is the host's. (A funded decode's allocator failure is rethrown
-// from its scope before this is reached.)
-[[noreturn]] void throw_decode_failure(const char* what) {
+// A decode stb could not finish: the picture's own fault, unless `host` (the heap refused an unfunded decode's
+// allocation: unfunded_allocation_failed, consumed by the caller), which is the host's. (A funded decode's
+// allocator failure is rethrown from its scope before this is reached; it passes false.)
+[[noreturn]] void throw_decode_failure(const char* what, bool host) {
     const char* reason = stbi_failure_reason();
     const std::string text = std::string(what) + (reason != nullptr ? reason : "unknown");
-    const bool host = std::exchange(unfunded_allocation_failed, false);
     if (host) throw foxburrow::JobFailure(foxburrow::ErrorReason::HostFull, text);
     throw foxburrow::RequestInvalid(text);
 }
@@ -148,7 +147,7 @@ torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
     unsigned char* raw = stbi_load_from_memory(
         data, static_cast<int>(len), &W, &H, &C_in, desired);
     if (!raw) {
-        throw_decode_failure("image_io: stbi_load failed: ");
+        throw_decode_failure("image_io: stbi_load failed: ", std::exchange(unfunded_allocation_failed, false));
     }
     // Adopt native pixels directly; shared ownership also covers exceptions
     // while constructing the tensor's storage object.
@@ -256,8 +255,12 @@ torch::Tensor lanczos_resize_u8(const torch::Tensor& src, int new_h, int new_w) 
         lanczos3_kernel, lanczos3_support,
         lanczos3_kernel, lanczos3_support);
 
+    unfunded_allocation_failed = false;
     if (!stbir_resize_extended(&r)) {
-        throw std::runtime_error("stbir_resize_extended failed");
+        // (its arguments were checked above: what it can still fail on is its own allocation, the host's)
+        if (std::exchange(unfunded_allocation_failed, false))
+            throw foxburrow::JobFailure(foxburrow::ErrorReason::HostFull, "image resize: out of host memory");
+        throw std::logic_error("stbir_resize_extended failed with its arguments checked and its memory given");
     }
     return dst;
 }

@@ -85,7 +85,7 @@ int main() {
         {ErrorReason::ModelFileUnreadable, ErrorClass::ModelNotFound},
         {ErrorReason::ModelUnusable, ErrorClass::ModelNotFound},   // (changed: was by text)
         {ErrorReason::ModelFileChanged, ErrorClass::Retryable},   // (new: was an unclassified retry)
-        {ErrorReason::OwnFileUnreadable, ErrorClass::Retryable},   // (new: was an unclassified retry)
+        {ErrorReason::OwnFileFailed, ErrorClass::Retryable},   // (new: was an unclassified retry)
         {ErrorReason::LoraFamilyMismatch, ErrorClass::ParamInvalid},
         {ErrorReason::BakeNonFinite, ErrorClass::ParamInvalid},
         {ErrorReason::ConditioningNonFinite, ErrorClass::Retryable},

@@ -851,7 +851,7 @@ std::filesystem::path train_state_path(const std::string& job_id) {
 
 void write_train_state(const std::string& job_id, const TrainParams& params, const TrainState& state) {
     const auto path = train_state_path(job_id);
-    std::filesystem::create_directories(path.parent_path());
+    own_file([&] { std::filesystem::create_directories(path.parent_path()); });
     std::ostringstream scale;
     scale.precision(17);
     scale << state.loss_scale;
@@ -867,7 +867,7 @@ void write_train_state(const std::string& job_id, const TrainParams& params, con
     std::ostringstream scalars;
     scalars.precision(17);
     for (const auto value : state.scalars) scalars << value << ' ';
-    safetensors_write(path, tensors, {
+    own_file([&] { safetensors_write(path, tensors, {
         {"optimizer_scalars", scalars.str()},
         {"step", std::to_string(state.step)},
         {"optimizer_born", std::to_string(state.optimizer_born)},
@@ -877,7 +877,7 @@ void write_train_state(const std::string& job_id, const TrainParams& params, con
         {"loss_ema", ema.str()},
         {"request_digest", params.request_digest},
         {"layout_digest", layout_digest(state)},
-    }, /*durable=*/true);   // what a run is picked up from after a crash: never half a file
+    }, /*durable=*/true); });   // what a run is picked up from after a crash: never half a file
 }
 
 std::int64_t read_train_state_step(const TrainParams& params) {
@@ -885,7 +885,7 @@ std::int64_t read_train_state_step(const TrainParams& params) {
     std::error_code error;
     if (!std::filesystem::exists(path, error))
         throw std::runtime_error("no committed training state for job '" + params.resume_job + "'");
-    const auto file = read_own_file([&] { return SafetensorsFile::open_header(path); });
+    const auto file = own_file([&] { return SafetensorsFile::open_header(path); });
     if (!file) throw std::runtime_error("training state of job '" + params.resume_job + "' is unreadable");
     if (state_field(*file, "request_digest") != params.request_digest)
         throw std::runtime_error("the committed training state of job '" + params.resume_job
@@ -906,7 +906,7 @@ std::int64_t read_train_state_step(const TrainParams& params) {
 }
 
 void load_train_state(const TrainParams& params, TrainState& state) {
-    const auto file = read_own_file([&] { return SafetensorsFile::open(train_state_path(params.resume_job)); });
+    const auto file = own_file([&] { return SafetensorsFile::open(train_state_path(params.resume_job)); });
     if (!file) throw std::runtime_error("training state of job '" + params.resume_job + "' is unreadable");
     if (state_field(*file, "request_digest") != params.request_digest
         || state_field(*file, "layout_digest") != layout_digest(state))

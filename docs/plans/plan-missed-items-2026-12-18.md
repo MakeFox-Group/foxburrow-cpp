@@ -11795,3 +11795,11 @@ STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.
 - [ ] 2.6 Job-path hashing removed (C1/C2): `ModelSource` from an entry; `content_digest` cache deleted.
 - [ ] 2.7 E8: `find_known`, `/loras/detail?include_unhashed=1`; `list_all` folded in.
 Each step: written whole, committed, then ONE build per two or three steps, audit, targeted test on glucose.
+
+### Tier 3 stage 2, TEST 1 (build 72 = steps 2.1-2.3; glucose restarted 12-19 00:20:39)
+- First start: 3074 files, 3067 ready from the cache, 7+2 side units hashed in 8 s (2 upscalers, 3 taggers,
+  RMBG-2.0, gemma4-vision, qwen3-embedding-0.6b, the standalone VAE). The tagging card's first seat found
+  JTP-3 unready (one error line, expected on a first start) and seated itself at 00:21:16.
+- Refusal set: 3 refused with the same texts, the ready-LoRA job ok. Cohort round (hires, uses the
+  upscaler through the registry): 6/6, 0 tripwires, 0 error lines after the seat.
+- Prod monitor 00:26: no problem; the two jobs the restart cut were re-queued.

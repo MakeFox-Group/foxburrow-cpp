@@ -200,6 +200,42 @@ constexpr std::optional<ClaimKind> claim_kind_from_wire(std::string_view word) {
     return std::nullopt;
 }
 
+// ── Hint states ─────────────────────────────────────────────────────────────
+// A readiness hint's answer (the `ack` of a `hint` frame; a cold_model refusal's `state`) (plan DESIGN 9.2 §5).
+// Warm, Loading, Queued: the read is there, running or behind others. HostFull, Failed: it cannot start here.
+// UnknownModel, Unsupported: nothing here to make ready. BadArgs: the frame's own fault. Cancelled, Unknown:
+// a cancel's answer (the hint was there / was not). (The design's NotReady is not written: no answer is it;
+// a file on disk and not ready is UnknownModel.)
+enum class HintState : std::uint8_t {
+    Warm, Loading, Queued, HostFull, Failed, UnknownModel, Unsupported, BadArgs, Cancelled, Unknown
+};
+struct HintStateWord {
+    HintState        state;
+    std::string_view word;
+};
+inline constexpr std::array<HintStateWord, 10> kHintStateWords{{
+    {HintState::Warm,         "warm"},
+    {HintState::Loading,      "loading"},
+    {HintState::Queued,       "queued"},
+    {HintState::HostFull,     "host_full"},
+    {HintState::Failed,       "failed"},
+    {HintState::UnknownModel, "unknown_model"},
+    {HintState::Unsupported,  "unsupported"},
+    {HintState::BadArgs,      "bad_args"},
+    {HintState::Cancelled,    "cancelled"},
+    {HintState::Unknown,      "unknown"},
+}};
+static_assert([] {
+    for (std::size_t i = 0; i < kHintStateWords.size(); ++i)
+        if (static_cast<std::size_t>(kHintStateWords[i].state) != i) return false;
+    return static_cast<std::size_t>(HintState::Unknown) + 1 == kHintStateWords.size();
+}(), "kHintStateWords: one row per HintState, in enum order");
+// (a value outside the enum reads as unknown, never out of bounds)
+constexpr std::string_view to_wire(HintState state) {
+    const auto index = static_cast<std::size_t>(state);
+    return kHintStateWords[index < kHintStateWords.size() ? index : kHintStateWords.size() - 1].word;
+}
+
 // ── Advertised job kinds ────────────────────────────────────────────────────
 // The kinds of work a burrow says it runs (its `job_kinds`). Not JobKind
 // (job.hpp: what a claim's `kind` is parsed into), SchedulingClass or

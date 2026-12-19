@@ -33,6 +33,7 @@
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model_registry.hpp"
+#include "foxburrow/wire_words.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -82,7 +83,7 @@ public:
     bool map_fresh() const;
 
     // ---- hints (bot -> burrow, per job) -------------------------------------
-    struct HintAck { std::string state; int eta_ms = 0; };
+    struct HintAck { HintState state = HintState::Unknown; int eta_ms = 0; };
     // The lease a REFUSED CLAIM registers its read under (hint_id = the job
     // id). The bot refreshes it with its own hints while it keeps holding the
     // job (lease/3 cadence); unrefreshed — the job placed elsewhere, or a bot
@@ -91,9 +92,9 @@ public:
     static constexpr int kClaimHintTtlMs = 20000;
     // "Get a GPU ready for <stem>": host-warm it (claim-origin priority) and
     // count it as demand for its family until cancelled or expired.
-    // Idempotent: a repeat refreshes the ttl. state: warm | loading | queued |
-    // host_full | failed | unknown_model | unsupported. (A file on disk and not
-    // ready is unknown_model.)
+    // Idempotent: a repeat refreshes the ttl. state: Warm, Loading, Queued,
+    // HostFull, Failed, UnknownModel or Unsupported. (A file on disk and not
+    // ready is UnknownModel.)
     HintAck set_hint(const std::string& hint_id, const std::string& stem, int ttl_ms);
     bool    cancel_hint(const std::string& hint_id);
     // Live hints naming `stem` (readiness advert: which models the bot is waiting on).

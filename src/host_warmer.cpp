@@ -259,13 +259,13 @@ HostWarmer::HintAck HostWarmer::set_hint(const std::string& hint_id, const std::
     HintAck ack;
     auto entry = disp_.registry().find_checkpoint(stem);
     // (a file on disk and not ready is unknown, and is moved to the front of the hash queue)
-    if (!entry) { disp_.registry().prioritize_known(stem); ack.state = "unknown_model"; return ack; }
+    if (!entry) { disp_.registry().prioritize_known(stem); ack.state = HintState::UnknownModel; return ack; }
     if (family_of(entry->kind) != ModelFamily::SDXL) {
         // Non-SDXL families have no host-only load path today (their masters
         // are built in-lane), so there is nothing here to get ready — and an
         // "unsupported" hint must not linger as drain demand for a family the
         // bot's own `demand` frame already describes. Not registered.
-        ack.state = "unsupported";
+        ack.state = HintState::Unsupported;
         return ack;
     }
     const std::string fam(family_to_string(family_of(entry->kind)));
@@ -279,8 +279,8 @@ HostWarmer::HintAck HostWarmer::set_hint(const std::string& hint_id, const std::
     const auto pr = probe_sdxl(*entry, /*kick=*/true, "hint");
     bool will_get_ready = true;
     switch (pr.kind) {
-        case ProbeKind::Warm:           ack.state = "warm";      break;
-        case ProbeKind::Loading:        ack.state = "loading";   ack.eta_ms = pr.eta_ms; break;
+        case ProbeKind::Warm:           ack.state = HintState::Warm;      break;
+        case ProbeKind::Loading:        ack.state = HintState::Loading;   ack.eta_ms = pr.eta_ms; break;
         case ProbeKind::Cold: {
             // The probe answered Cold BEFORE its own kick pumped, and that pump
             // usually starts the read on the spot. "queued" for a read already
@@ -291,18 +291,18 @@ HostWarmer::HintAck HostWarmer::set_hint(const std::string& hint_id, const std::
             // running read's own remaining ETA.
             std::lock_guard lk(mu_);
             if (auto it = inflight_.find(entry->name); it != inflight_.end()) {
-                ack.state  = "loading";
+                ack.state  = HintState::Loading;
                 ack.eta_ms = remaining_eta_locked_(it->second,
                                                    static_cast<std::size_t>(entry->size_bytes));
             } else {
-                ack.state  = "queued";
+                ack.state  = HintState::Queued;
                 ack.eta_ms = pr.eta_ms;
             }
             break;
         }
-        case ProbeKind::FailedRecently: ack.state = "failed";    will_get_ready = false; break;
-        case ProbeKind::HostFull:       ack.state = "host_full"; will_get_ready = false; break;
-        default:                        ack.state = "unsupported"; will_get_ready = false; break;
+        case ProbeKind::FailedRecently: ack.state = HintState::Failed;    will_get_ready = false; break;
+        case ProbeKind::HostFull:       ack.state = HintState::HostFull; will_get_ready = false; break;
+        default:                        ack.state = HintState::Unsupported; will_get_ready = false; break;
     }
     if (!will_get_ready) {
         // The ack tells the bot this burrow will NOT get ready for the job on

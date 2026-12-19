@@ -2704,7 +2704,7 @@ struct Refusal {
     RefusalCode code;
     std::string message;
     int         retry_after_ms = 0;
-    std::string state;
+    std::optional<foxburrow::HintState> state;   // cold_model only: the state of the read it registered
 };
 
 struct BuildContext {
@@ -2883,7 +2883,7 @@ std::optional<Refusal> claim_host_cache_gate(BuildContext& ctx, const RequestPar
                         // a bot-sent hint.
                         const auto hk = warmer.set_hint(
                             ctx.id, entry->name, foxburrow::HostWarmer::kClaimHintTtlMs);
-                        if (hk.state == "warm") {
+                        if (hk.state == foxburrow::HintState::Warm) {
                             // Landed between the probe and the hint: take it.
                             auto pr2 = warmer.probe_sdxl(*entry, /*kick=*/false);
                             if (pr2.kind == PK::Warm) { held_master = std::move(pr2.master); break; }
@@ -2899,11 +2899,11 @@ std::optional<Refusal> claim_host_cache_gate(BuildContext& ctx, const RequestPar
                         // (evict_to_fit_, bot's map order). A recent failure
                         // is accepted too, so the prep fails with the real
                         // error class.
-                        if (hk.state == "host_full") { note_host_full(); break; }
-                        if (hk.state == "failed") break;
+                        if (hk.state == foxburrow::HintState::HostFull) { note_host_full(); break; }
+                        if (hk.state == foxburrow::HintState::Failed) break;
                         const int eta = hk.eta_ms > 0 ? hk.eta_ms : pr.eta_ms;
                         spdlog::info("[claim] job {} refused cold_model: '{}' not in host RAM "
-                                     "(hint {}, eta {} ms)", ctx.id, p.model, hk.state, eta);
+                                     "(hint {}, eta {} ms)", ctx.id, p.model, foxburrow::to_wire(hk.state), eta);
                         // The registered hint's read is now loading/pending:
                         // advertise it in the next frame, as the WS hint
                         // handler does, instead of at the heartbeat — the
@@ -2911,7 +2911,8 @@ std::optional<Refusal> claim_host_cache_gate(BuildContext& ctx, const RequestPar
                         dispatcher.fire_status_dirty();
                         return Refusal{RefusalCode::ColdModel,
                             "checkpoint '" + p.model + "' is not in host RAM on this burrow ("
-                            + (pr.kind == PK::Loading ? "read in flight" : "read " + hk.state)
+                            + (pr.kind == PK::Loading ? "read in flight"
+                                                      : "read " + std::string(foxburrow::to_wire(hk.state)))
                             + "); re-offer when warm",
                             eta, hk.state};
                     }
@@ -3353,7 +3354,7 @@ void ws_handle_claim(WSSession& session,
         session.push_json(frame);
     };
     auto err = [&](RefusalCode code, const std::string& msg,
-                   int retry_after_ms = 0, const std::string& state = {}) {
+                   int retry_after_ms = 0, std::optional<foxburrow::HintState> state = std::nullopt) {
         // THE REASON, IN THE LOG. This lambda pushed the code and message to
         // the bot and wrote nothing here, so a wont_fit refusal appeared in
         // the daemon's own log ONLY as the 9-card inventory dump below —
@@ -3382,7 +3383,7 @@ void ws_handle_claim(WSSession& session,
         // preps, the hint ack's own vocabulary — so the refusal is an ANSWER
         // the bot's cold hold records at once, not an ask it must wait a frame
         // for. Additive; bots that predate the field ignore it.
-        if (!state.empty()) e["state"] = state;
+        if (state) e["state"] = std::string(foxburrow::to_wire(*state));
         // The refusal ETA (plan §5.6): when present, the bot sizes its backoff
         // and per-burrow cooldown from it instead of a flat default. Bots that
         // predate the field ignore it.
@@ -6222,18 +6223,21 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         a["of"]      = "hint";
         a["op"]      = op;
         a["hint_id"] = hint_id;
+        using foxburrow::HintState;
+        HintState state = HintState::BadArgs;
         if (hint_id.empty() || hint_id.size() > 128) {
-            a["state"] = "bad_args";
+            state = HintState::BadArgs;
         } else if (op == "cancel") {
-            a["state"] = dispatcher.host_warmer().cancel_hint(hint_id) ? "cancelled" : "unknown";
+            state = dispatcher.host_warmer().cancel_hint(hint_id) ? HintState::Cancelled : HintState::Unknown;
         } else if (model.empty() || model.size() > 128) {
-            a["state"] = "bad_args";
+            state = HintState::BadArgs;
         } else {
             const int ttl_ms = std::clamp(jint(j, "ttl_ms", 15000), 1000, 600000);
             const auto hk = dispatcher.host_warmer().set_hint(hint_id, model, ttl_ms);
-            a["state"] = hk.state;
+            state = hk.state;
             if (hk.eta_ms > 0) a["eta_ms"] = hk.eta_ms;
         }
+        a["state"] = std::string(foxburrow::to_wire(state));
         session->push_json(a);
         // A hint changes the readiness advert.
         dispatcher.fire_status_dirty();

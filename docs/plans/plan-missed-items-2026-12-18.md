@@ -1088,7 +1088,7 @@ Work is engine-first within a tier so one build and one test round cover as much
 
 ### Tier 3: the readiness system (engine and bot together)
 - Tier 3 IN DESIGN 12-18 23:59: two design agents run (Opus 5.5, medium), one file each, rolled in here
-  when done: `design-3.1-engine-readiness.md` (the engine: the duplication search of every discovery, hash,
+  when done: `design-3.1-engine-readiness.md` (ROLLED IN 12-19 00:10 as "DESIGN 3.1 (engine readiness), second pass" at the end of this file; the engine: the duplication search of every discovery, hash,
   header read and presence test; the advertisement and intake paths; the one path) and
   `design-3.2-bot-availability.md` (the bot: every reader of a burrow's sets, the one availability function,
   the accepted-job race of 3.3, the test-bot registration of 3.4).
@@ -10348,3 +10348,695 @@ For each first-pass allocation in the duplication list:
 #### Owner decisions
 None. Every choice above is technical and settled by the code and the evidence. Keeping the limit at 8 follows
 the design's own §5.6 ruling.
+
+## DESIGN 3.1 (engine readiness), second pass 12-19: written against 4d2e8517, rolled in 12-19 00:10
+
+(The design agent's file, whole. Where it differs from the earlier engine design of Tier 3 in this file, THIS
+one holds: it was checked claim by claim against today's code. Its open questions Q1-Q8 are answered under
+"Tier 3 decisions" when the bot design is rolled in.)
+
+## Design 3.1 (engine): one found-hashed-read-ready path, nothing advertised before it is ready, intake rejects at once, no dispatcher waits
+
+This design includes searching every bit of code for duplication and correcting it.
+
+Status: DESIGN ONLY (nothing implemented). Engine HEAD 4d2e8517 (2026-12-18). Bot read-only at the same date.
+Scope: the ENGINE half of Tier 3.1 (`docs/plans/plan-missed-items-2026-12-18.md` lines 1079-1080). The owner
+rulings of "Item 3 (list D.24)" (plan lines 12-126) are SETTLED and this file designs to them; it does not
+re-open them. Bot work (3.2), the accepted-job race on the bot (3.3) and test/prod isolation (3.4) are not
+designed here, except where the engine must give them something.
+
+Relation to the earlier "DESIGN 3.1-3.4" (plan lines 3777-4815, written at HEAD fbc7dc80): this file
+re-verifies every engine claim at HEAD 4d2e8517 and replaces that design's engine part (E1-E8) where the two
+differ. The differences, each argued below:
+- **No wire field is added.** The earlier design added a typed `missing` list to `claim_error` and to the failed
+  job event, and a pushed `pending` list to `inventory_done`/`inventory_delta`. The owner ruled "No new reason
+  type; the job-event format is unchanged" (plan line 34). This design changes no frame: the rejection is today's
+  `model_not_ready` with today's text, the bot learns readiness from the inventory it already reads, and "on
+  disk, not hashed" is answered on request by an existing REST flag (section 4.8).
+- **Deltas stay per name** (today's `InventoryDeltaBroadcaster`), not a snapshot diff: the existing coalescer is
+  kept and taught dependants; no rebuild of a 37,000-entry snapshot per change.
+- **Seven registry functions are unused today** and are deleted, not "fixed" (section 1, row R7).
+- **Four more duplicates the earlier design missed**: `check_moss_full_precision`'s detached hasher, the MOSS
+  header reader with its own `VersionedFileCache`, the `exists()`-based file preferences of H3/LTX/MOSS, and the
+  duplicated status/welcome advertisement rendering (section 1).
+- The 9.2 design's two reasons `ModelUnknown` / `ModelAbsent` (plan line 8911-8912) contradict "the SAME
+  rejection as a never-seen file"; they must be one (open question Q2).
+
+Contents: 1 duplication search; 2 today's state machine and advertisement; 3 today's intake; 4 the design;
+5 open questions; 6 tests; 7 web research.
+
+---
+
+### 1. The duplication search (every place a job-usable file is discovered, hashed, read, classified or tested)
+
+Search method: read `model_registry.{hpp,cpp}`, `dispatcher.cpp`, `host_warmer.cpp`, `http_server.cpp`,
+`config_runtime.cpp`, every `*_cache.cpp`, `text_embedder.cpp`, `prompt_embeddings.cpp`, `content_digest.cpp`,
+`moss_pipeline.cpp`, `ltx_pipeline.cpp`, `minimax_h3_pipeline.cpp`; then `grep -rn` over `src include tools tests`
+for `filesystem::exists`, `directory_iterator`, `available_names`, `file_content_identity`, `HashStatus`,
+`classification_stale`, `await_ready`, `prioritize`, `find_checkpoint`, `find_lora`, `list_checkpoints_of_kind`,
+`"unknown lora"`, `"unknown checkpoint"`, `not finished hashing`, `sha256`. Nothing in `tools/` or `tests/` touches
+the registry's readiness API (grep: no hits).
+
+#### 1.1 The registry itself (`include/foxburrow/model_registry.hpp`, `src/model_registry.cpp`)
+
+| # | Where | What it does | Duplicate of / defect |
+|---|---|---|---|
+| R1 | hpp:180-185 `HashStatus {Pending, Hashing, Ready, Failed}`; hpp:246-257 `status`, `classification_stale`, `classification_revision` | the state of one file | a fifth state hidden in a bool: "Ready but read by an older classifier" |
+| R2 | hpp:261-263 `ModelEntry::wire_lora_arch()`, hpp:291-292 `ModelIdentity::wire_lora_arch()` | hides a stale entry's arch from the wire | exists only because stale entries are advertised; 10 call sites |
+| R3 | hpp:336-353 eight `*_dirs` vectors in `Config`; cpp:1211-1228 walk tiers; cpp:1318 seed; cpp:1745-1753 sweep | where files are found | the same list repeated per family; side kinds (upscalers, taggers, bgremovers, embedders, embeddings, standalone VAEs, `[moss-full-precision]` files) are not in it at all |
+| R4 | cpp:1777-2170 `scan_directory`: `.safetensors` only (:1837), fpcache restore (:1925-2108), revision chain `untouched_by_9/10/11/13/15` (:1977-2037), restore as Ready + stale (:2057-2078), name published for every non-Failed entry (:2151) | discovery + cache restore | the revision chain is a hand-written per-revision rule list; Pending entries own names |
+| R5 | cpp:2172-2241 `enqueue_locked`, `hasher_loop`, `Queued{stale, at_tail}`, `stale_tail_`, `fresh_pending_` | hash queue | two classes of work in one deque by index arithmetic |
+| R6 | cpp:2383-2658 `process_entry`: hash (:2564-2582), header validity (:2520-2540), `classify` (:2549), reread kept Ready (:2389-2406), `kept_stale` (:2431-2433), reread publishes nothing per file (:2624-2635) | hash + header + classify | the one real ready path; the reread branch keeps unready files advertised |
+| R7 | cpp:3150 `find_zimage_dit`, :3192 `list_zimage_dits`, :3204 `find_flux2_dit`, :3230 `list_flux2_dits`, :3242 `find_anima_dit`, :3268 `list_anima_dits`, :3071 `lora_names` | lookups | **UNUSED** (grep over src/include/tools/tests: only their own definitions). Also unfiltered on Ready. Delete |
+| R8 | cpp:3159, 3169, 3212, 3221, 3250, 3259 `first_zimage_vae`, `first_zimage_text_encoder(pref)`, `first_flux2_vae`, `first_flux2_text_encoder`, `first_anima_vae`, `first_anima_text_encoder` | "a Ready file of kind K" | six copies of one loop over `by_path_` |
+| R9 | cpp:3024 `checkpoint_names()`; callers dispatcher.cpp:1093, :1561 | "empty model name = first checkpoint" | the default chosen twice, at resolve time, after intake |
+| R10 | cpp:2953-2975 `await_ready` + `ready_cv_` (hpp:669) | blocks a lane thread up to 2-5 min | forbidden by the owner; callers dispatcher.cpp:1105, :1151, :1625, :1680 |
+| R11 | cpp:2660-2683 `find_checkpoint` (MOSS distilled variant via `moss_distill_available()` + `moss_variant_offered()` header read, :2670-2681); cpp:2685 `find_lora`; cpp:2693 `find_lora_by_sha256` | name/hash lookup | return Pending/Hashing/stale entries (names are published for them); callers must re-test status (6 places) |
+| R12 | cpp:3001 `stats`, :3046 `private_loras`, :3060 `private_lora_files`, :3081 `list_checkpoints_of_kind`, :3104 `list_loras_of_arch`, :3117 `list_lora_identities_of_arch`, :3136 `list_all` | listings | each filters `status == Ready` itself; stale entries pass every one of them |
+| R13 | cpp:1964, :2585 `remember_file_content_identity` | seeds content_digest's process cache from the registry | a second identity store fed by the first (see C1) |
+
+#### 1.2 Family parts resolved outside the registry
+
+| # | Where | What it does | Defect |
+|---|---|---|---|
+| F1 | `minimax_h3_pipeline.cpp:285-320` `h3_dit_path`, `h3_text_path` (INI name), `h3_video_vae_path` (`exists(int8)` preference, :301-303), `h3_audio_vae_path`, `h3_adaln_curve_grid_path`, `h3_tokenizer_path` | H3's four weight files + tokenizer by configured path | the registry classifies these files (`H3TextEncoder`, `H3VideoVAE`, `H3AudioVAE`) but the job never asks it; an unhashed or missing TE is found at run time |
+| F2 | `dispatcher.cpp:1840-1848` TE override: `exists(h3_text_dir()/override)`; :1855-1856 VAEs; :1857-1864 VDN branch/adapter with `content_tag()` (lazy hash on the job path); :1865-1869 adaLN grid `exists()` + `content_tag()` | H3 bundle | per-request part tested by `exists()` at run time; hashing on the job path |
+| F3 | `ltx_pipeline.cpp:372-384` `ltx_proj_path`, `ltx_vae_path`, `ltx_dit_path` (`exists(nvfp4)`), `ltx_gemma_path` (`exists(nvfp4)`); used `dispatcher.cpp:1892-1898` | LTX's four files | same as F1 |
+| F4 | `moss_pipeline.cpp:102-106` `moss_path`; :108-115 `moss_distill_available` (three `exists()`); :255-272 `moss_edit_available` (`exists()` + its own once-per-cause log set); used `dispatcher.cpp:1758-1797`, `:3805`, `http_server.cpp:134`, `:1805`, `:1831` | MOSS TE, VAE, distill files, edit adapter | presence by `exists()`, asked on every status frame |
+| F5 | `moss_pipeline.cpp:274-284` `moss_baked_steps` (header `__metadata__` read); :286-321 `moss_offered_steps` (own `VersionedFileCache<int>` + own "reported" map); :323-336 `moss_offered_names`, `moss_variant_offered` | MOSS DiT classification extra (baked step count; unreadable = not offered) | a second header reader and a second per-version cache beside the registry's classify step |
+| F6 | `moss_pipeline.cpp:147-243` `adopt_full_precision_identity`, `hash_full_precision_identity`, `check_moss_full_precision` (own recursive walk of `[dirs] moss`, own DiT test `layers.0.proj.qkv.weight` dtype I8 (:207-208), own `FpCache` reads/writes, a DETACHED hashing thread (:234-242)) | `[moss-full-precision]` sources | **a third hasher** with its own cache writes; files live outside every scanned dir (`conf/foxburrow.ini:361-364`, `/home/makefoxbot/models/moss-ref/`) |
+| F7 | `dispatcher.cpp:1798-1831` Z-Image/Flux2/Anima bundles via R8; TE preference by name substring "bf16"/"fp16" (:1801-1810) | fixed parts | correct source (registry) but chosen at run time, after intake, and a missing part fails the accepted job ("no VAE file in registry") |
+| F8 | `dispatcher.cpp:1919-1920`, `:1943-1944`, `moss_pipeline.cpp:349-357` tokenizers (`qwen_tok_`, `t5_tok_` loaded at boot, `main.cpp:1503-1513`; MOSS tokenizer lazily by path) | family tokenizers | a family is advertised even when its tokenizer is absent; the job fails at preparation ("Anima tokenizers are not initialized") |
+| F9 | `dispatcher.cpp:3649-3662` `weakly_canonical` of each `moss_dirs` entry, compared with each Flux2VAE's parent | "is this VAE MOSS's" | a directory-role test written inline in the advertisement |
+
+#### 1.3 Side kinds with their own listing (no hash, no header, `exists()` per call)
+
+| # | Where | Listing | Resolve | Default name |
+|---|---|---|---|---|
+| S1 upscalers | `upscaler_cache.cpp:231-243` `available_names` | :246-255 `resolve` (own extension list) | :262-266 and again :301-305 ("RealESRGAN_x2plus" else first); claim default `http_server.cpp:2809`; `FoxBurrowWorker.cs:6410` | |
+| S2 taggers | `tagger_cache.cpp:257-288` | :210-245 `resolve_tagger` (a SECOND copy of the PILOT2/JTP-3 layout rules) | `dispatcher.cpp:3306-3318` ("JTP-3") | |
+| S3 bg removers | `bgremover_cache.cpp:182-198` | :157-167 | :207, :261; claim default "RMBG-2.0" `http_server.cpp:2820` | |
+| S4 vision embedders | `embedder_cache.cpp:204-218` | :133-142 | :225, :261; `http_server.cpp:1575-1577`; `embed_local.cpp:19-24` | |
+| S5 text embedders | `text_embedder.cpp:485-502` | :324-336 | :506, :546; `http_server.cpp:1549-1551` | |
+| S6 standalone VAEs | `dispatcher.cpp:2350-2360` (inline walk of `vaes_dir`) | `config.cpp:1680-1692` `resolve_vae_path` (path built, never tested) | `[vae] sdxl` | |
+| S7 embeddings | `prompt_embeddings.cpp` (629 lines): `EmbeddingStore` with its own walker thread, inotify, sweep, index file and sha256 (:311-552), `has` :581, `snapshot` :587 | own clip_l/clip_g validity test | n/a | |
+
+Readers of those listings (all switch to the registry): `dispatcher.cpp:162-193` (startup log), `:208-237`
+(pins by name), `:297-307` (`warm_pinned_models`), `:357-361` (`pinned_taggers`), `:2334-2340`
+(`non_registry_model_groups`), `:3728-3749` (advertisement, each wrapped in `catch (...) {}` that would hide a
+throw silently), `http_server.cpp:579`, `:1549`, `:1575`, `:1982` (`limits.upscalers`), `:6260` (welcome
+`limits.upscalers`, a second copy), `:8113` (`/taggers`), `:8136` (`/bgremovers`).
+
+#### 1.4 Hashing on the job path (after acceptance)
+
+| # | Where | What |
+|---|---|---|
+| C1 | `content_digest.cpp:62-171` `FileDigests` cache, `file_content_identity` (full-file sha256 on first use), `known_file_content_identity`, `file_content_identity_in_flight`, `remember_file_content_identity` | process-wide lazy hasher keyed by canonical path |
+| C2 | callers: `dispatcher.cpp:1020`, `:1111-1112`, `:1160-1161`, `:1478`, `:1484`; `lora_master.cpp:22-23`; `sdxl_checkpoint_loader.cpp:121`; `upscaler_cache.cpp:283`, `:314-315`; `tagger_cache.cpp:368`; `component_id.hpp:96` (`directory_content_identity`); `model_source.hpp:90`, `:103` (`content_tag`, 59 call sites); `moss_pipeline.cpp:176` | registry files get a hit (seeded by R13); every side-kind file and every `content_tag()` of a non-registry part is hashed on a job's preparation thread: a wait after acceptance |
+
+#### 1.5 Readiness tests and waits outside the registry
+
+| # | Where | What |
+|---|---|---|
+| D1 | `dispatcher.cpp:1102-1106` SDXL checkpoint Pending/Hashing → `prioritize` + `await_ready(5 min)` | wait |
+| D2 | `dispatcher.cpp:1147-1158` SDXL LoRA Pending/Hashing/stale → `await_ready(2 min)` → "SDXL lora is not ready or compatible: X" | wait; text classifies `Retryable` (no rule in `events.hpp:139-348` matches it) |
+| D3 | `dispatcher.cpp:1577-1602` `ckpt_resolve_cache_` (second resolve cache, size+mtime) | duplicate of the registry lookup |
+| D4 | `dispatcher.cpp:1618-1620`, `:1673-1675` "accept: model scan still running" bounces (`discovery_complete`) | a routing bounce after acceptance |
+| D5 | `dispatcher.cpp:1622-1632` checkpoint `await_ready(5 min)`; `:1677-1687` LoRA `await_ready(2 min)`; "timed out waiting for ..." (`Retryable`) | wait |
+| D6 | `dispatcher.cpp:1633-1635` "checkpoint failed", `:1688-1690` "lora failed" | Failed tested at run time |
+| D7 | `dispatcher.cpp:1691-1704` LoRA family mismatch ("arch=... doesn't match" → `ParamInvalid`; "is of no architecture this burrow recognises" → **`Retryable`**, no rule matches) | the wrong-family refusal, after acceptance |
+| D8 | `dispatcher.cpp:1644-1646` model sha re-check ("accept: checkpoint ... is now file") | intentional run-time check, kept (file replaced after intake) |
+| D9 | `host_warmer.cpp:166-173`, `:265-272`, `:361`, `:534-553` | its own Pending/Hashing → `prioritize`, Ready tests; `set_hint` answers `not_ready` distinct from `unknown_model` |
+| D10 | `config_runtime.cpp:188-197` erase "h3" only when no H3 DiT is Ready and `discovery_complete()` | readiness of one part (the DiT) of one family, in the card gates |
+| D11 | `http_server.cpp:4901-4940` `validate_models_ready`; `:3022-3028` training's own copy of the checkpoint test and its text; `:4980` `EmbeddingStore::has` | intake |
+| D12 | `http_server.cpp:2793-2794` tag (`tagging_available`), `dispatcher.cpp:3306-3318` `resolve_tagger_name`, `http_server.cpp:1549-1584` embed (`wont_fit_forever`); upscale `:2802-2813` and bgremove `:2814-2823` check NOTHING at intake (a missing upscaler fails at run: "upscaler not found", `upscaler_cache.cpp:269`) | per-kind intake rules |
+
+#### 1.6 Advertisement builders (each enumerates kinds on its own)
+
+| # | Where | Kinds it lists |
+|---|---|---|
+| A1 | `dispatcher.cpp:3551-3823` `build_ops_advertisement` | 20 `list_checkpoints_of_kind` calls + five side caches; job kinds from group emptiness |
+| A2 | `config_runtime.cpp:17-118` `model_groups_for` + `dispatcher.cpp:2328-2361` `non_registry_model_groups` | the same groups again, for card gates |
+| A3 | `http_server.cpp:1963-2086` `ws_push_inventory` | SDXL, ZImage, Flux2, Anima, MOSS, LTX checkpoints (NOT SD15, NOT H3); LoRAs; private; embeddings; `limits.upscalers` |
+| A4 | `http_server.cpp:1598-1897` `InventoryDeltaBroadcaster` | per changed name: `find_checkpoint`/`find_lora` + Ready test + MOSS variant re-derivation (:1801-1835) |
+| A5 | `http_server.cpp:3759-3776` status frame and `:6396-6412` welcome | the same rendering of A1 written twice |
+| A6 | `http_server.cpp:6583-6660` REST `/models` (no LTX, no H3), `/models/all` (all), per-family routes | a third and fourth kind list |
+| A7 | `http_server.cpp:122-142` `moss_offered_checkpoints` | MOSS DiTs + variants; used by A3, A6 |
+
+The family checkpoint kinds have ONE definition already: `checkpoint_kind()` (`model_registry.hpp:301-306`). A1,
+A2, A3 and A6 do not use it, which is how A3 lost SD15 and H3 and A6 lost LTX and H3.
+
+---
+
+### 2. Today's state machine and what is advertised
+
+#### 2.1 States of one entry
+
+```
+             scan (no row / row at another FileVersion)                  hasher: hash + header + classify
+  (file) ───────────────────────────────────────────────> Pending ──> Hashing ──────────────────────────> Ready
+     │                                                       ^           │ content defect / I/O error        │
+     │ scan, row at this FileVersion, cv current             │           v                                   │
+     └──────────────────────────────────────────> Ready      │        Failed (defect_version parks it)       │
+     │ scan, row at this FileVersion, cv older               │                                               │
+     └──────────────────────────────────────────> Ready + classification_stale ──(reread on queue tail)──────┘
+                                                             │                       │ FileVersion moved
+                                                             └───────────────────────┘ (back to Pending, :2481-2511)
+```
+
+- `classification_stale` is set at exactly one place, `model_registry.cpp:2073`, from `classifier_current`
+  (`:2036-2037`). It is cleared at `:2138`, `:2435`, `:2444`, `:2497`, `:2546`, `:2774`, `:2886`.
+- **Verified (owner check): nothing but the version number can mark a record stale.** `classifier_current` reads
+  only the row's `cv`, its cached `kind`, `lora_arch` and the scan root's MOSS-ness (`:1973-2037`) against
+  `kClassifierRevision` (`model_registry.hpp:214`, 15). The only other things that send a cached row back are the
+  file's own content stamp (`FileVersion`, device not compared, `stamp_without_device` `:247`) and the fpcache row
+  schema `v` = 3 (`:261`, `:1937`): both describe the file and the cache format, not the binary. The ELF build id
+  exists in the tree only for the plan store (`plan_store.cpp:232`, `:326`, `:1047`), never the registry.
+  `kClassifierRevision` is otherwise read only by the welcome and the classify answer (`http_server.cpp:6206`,
+  `:7574`).
+- Whether the number is raised only when answers change: the history comment (`model_registry.hpp:202-213`) shows
+  each of 12-15 changed answers. Not mechanically checkable today; the revision table of 4.1 makes it reviewable.
+
+#### 2.2 What is advertised today, and whether unready entries appear
+
+| Path | File:line | Pending/Hashing | Stale (classification_stale) | Fixed parts checked |
+|---|---|---|---|---|
+| `inventory` / `inventory_loras` / `inventory_done` (welcome-time and `fetch_inventory`, `push_inventory_all` on settle) | `http_server.cpp:1963-2086`, `:1093-1112`, `:9127` | no (`list_*` filter Ready) | **YES**, listed, `arch` omitted | no |
+| `inventory_delta` added/removed | `http_server.cpp:1794-1842` | no (removed until Ready) | **YES** (`lora_ready` tests status only, `:1816`) | no |
+| `inventory_done.private_loras`, delta `private_loras` | `:2079`, `:1757`, `:1858` | no | **YES** (`private_loras` `model_registry.cpp:3051`) | no |
+| `embeddings` | `:2083`, `:1846-1863` | EmbeddingStore's own rules (listed only after its walk hashed it) | n/a | n/a |
+| status `models_available` + `job_kinds` | `:3759-3776` via A1 | no | **YES** (`kGroupLoras` from `list_checkpoints_of_kind(LoRA)`, `dispatcher.cpp:3722`) | **no**: H3 DiT listed whether or not its TE/VAEs exist; `job_kinds.video` true with only the DiT |
+| welcome `models_available`, `job_kinds`, `limits.upscalers` | `:6396-6412`, `:6260` | no | **YES** | no |
+| REST `/api/v1/models*`, `/api/v1/loras*` | `:6583-6680` | only with `?include_unhashed=1` | **YES** | no |
+| card gates (`allow_models`/`deny_models` groups, h3 erasure) | `config_runtime.cpp:17-118`, `:188-197` | no | **YES** | DiT only |
+| side kinds (upscalers, taggers, bgremovers, embedders) | A1 `:3728-3749` | listed the moment the file EXISTS, before any hash (C2 hashes it on the job path) | n/a | n/a |
+
+Answer to plan check 1 (still true at 4d2e8517): a stale entry is advertised everywhere a Ready one is.
+
+---
+
+### 3. Today's intake
+
+#### 3.1 Where a job is accepted
+
+| Door | File:line | Check | Code / text |
+|---|---|---|---|
+| REST `/generate` family | `http_server.cpp:2421-2423` | `validate_models_ready` | `model_not_ready` |
+| WS `claim` generate/img2img | `:2853-2856` | `validate_models_ready` | `model_not_ready` |
+| WS `claim` train | `:3022-3028` | own copy | `model_not_ready`; family mismatch `bad_params` |
+| REST `/api/v1/jobs/<kind>` | `:7133-7141` | `validate_models_ready` | `{"code":"model_not_ready"}` |
+| WS claim tag | `:2793-2801` | `tagging_available`, `resolve_tagger_name` | `wont_fit`; thrown `invalid_argument` |
+| WS claim embed (both) | `:1500-1586` via `:2826`, `:2392` | model in `available_names()` | `wont_fit_forever` "embed: this burrow has no text embedder 'X'" / "... vision encoder 'X'" |
+| WS claim upscale / bgremove | `:2802-2823` | nothing | (fails at run, `ModelNotFound`) |
+
+#### 3.2 The unknown texts (frozen; unchanged by this design)
+
+`validate_models_ready` (`http_server.cpp:4901-4940`):
+- `checkpoint 'NAME' is not available (unknown or not finished hashing)` (`:4907-4908`)
+- `checkpoint 'NAME' on this burrow is file SHA, not the requested SHA` (`:4913-4914`)
+- `lora 'sha256=HEX' is not available on this burrow` (`:4929`)
+- `lora 'NAME' is not available (unknown or not finished hashing)` (`:4935-4936`)
+- `embedding 'sha256=HEX' is not available on this burrow` (`resolve_prompt_embeddings`, `:4981`)
+
+All go out as `claim_error` with `code: "model_not_ready"` (the bot maps it to `AffinityStale`,
+`FoxBurrowWorker.cs:6545`). The unknown and the unhashed cases are ALREADY one rejection; the gap is that a
+stale entry passes it (the test is `status == Ready` only) and then waits in the dispatcher.
+
+Run-time texts (job event, `classify_error`, `events.hpp:263-273`): `unknown checkpoint: X`, `unknown lora: X`,
+`lora failed: X`, `no VAE ...`, `no text encoder ...`, `... not found` → `ModelNotFound`. Wrong family:
+`lora 'X' arch=A doesn't match B` → `ParamInvalid` (`:338-347`).
+
+---
+
+### 4. The design
+
+Rules it implements (plan lines 33-43, 64-72, 87-125): a file that is not hashed and ready does not exist to
+anything outside the burrow's own intake work; nothing waits; advertisement shows only ready things and a model
+only with its family's fixed parts ready; intake tests the whole job and rejects at once with the never-seen
+rejection, prioritizing silently; "on disk, not hashed" is a separate answer for install/sync/copy checks; a
+ready LoRA of the wrong family keeps its own refusal; staleness is the cache's number, never the build.
+
+#### 4.1 E1: one state per file (`model_registry.hpp/.cpp`)
+
+**State.** Extend the existing enum (R1); no new type:
+```cpp
+enum class HashStatus { Pending, Hashing, Rereading, Ready, Failed };
+```
+- `Rereading` = hashed, cached classification from an older `cv`, waiting for this classifier. It replaces
+  `ModelEntry::classification_stale` (deleted) and the reread special case in `process_entry` (R6: `reread`,
+  `in_flight = Ready`, `kept_stale`).
+- **Usable iff `status == Ready`.** That one predicate is the readiness rule everywhere.
+- `wire_lora_arch()` (both, R2) is deleted: a Ready entry's `lora_arch` is always this classifier's; its 10
+  callers read `lora_arch`. `ModelIdentity::lora_arch` keeps its comment minus the stale clause.
+
+**Names belong to Ready entries only.** `publish_name_locked` (`:965-982`) publishes a checkpoint/LoRA name only
+when `status == Ready`; every other status withdraws (the existing `withdraw_name_locked` path, which already
+prefers a Ready successor). Consequences:
+- `find_checkpoint`, `find_lora`, `find_lora_by_sha256`, `find_by_hash` return usable entries only; the six
+  caller re-tests of `status` (`dispatcher.cpp:1107`, `:1155`, `:1622-1636`, `:1677-1690`, `http_server.cpp:4906`,
+  `:4928`, `:4934`, `:3023`, `:2891`, `host_warmer.cpp:167`, `:267-272`, `:361`, `:548-552`) are deleted.
+- `by_sha256_` already holds Ready only; it stays.
+- One new read, `find_known(std::string_view stem_or_sha) -> std::optional<ModelEntry>` over `by_path_` (any
+  status). What exists: `by_path_` lookup in `prioritize` (`:2981`) and the debug filter over `list_all()`
+  (`http_server.cpp:6513-6527`). It is the only door to unready entries, used by exactly two callers: intake's
+  silent `prioritize` (4.5) and the "on disk, not hashed" answer (4.8). `list_all()` is folded into it (its only
+  caller is that debug filter).
+
+**Scan restore** (`:2057-2078`): a complete row with a current classification is restored Ready and published (as
+today). A complete row from an older classifier is restored `Rereading`, its name NOT published, and queued on the
+reread queue. A cache hit still publishes `ModelReady` only when Ready.
+
+**The revision table replaces the `untouched_by_N` chain** (`:1977-2037`). Same predicates, moved verbatim,
+written once:
+```cpp
+struct ClassifierRevisionChange { int revision; bool (*rereads)(const CachedRowFacts&); };
+inline constexpr ClassifierRevisionChange kClassifierRevisionChanges[] = {
+  {9,  /* LoRA cached arch=anima */}, {10, /* Unknown | Z-Image LoRA | MossDiT | under a moss dir */},
+  {11, /* Unknown */}, {13, /* Unknown | LoRA */}, {14, /* Unknown | LoRA */}, {15, /* Unknown | LoRA */},
+  {16, /* MossDiT (4.1 MOSS steps below) */}};
+// a row with cv = c is current iff no change with c < revision <= kClassifierRevision rereads it
+```
+`kClassifierRevision` becomes `kClassifierRevisionChanges.back().revision` (one source). A row with no `cv`
+(`cvit == end`) is not current (as today). Raising the number now means appending one row whose predicate names
+what changed: the owner's "the number rises only when the classifier's answers change", reviewable line by line.
+
+**MOSS baked steps join classification (F5).** `classify()` already reads the header; it also reads
+`__metadata__.foxburrow_moss_steps` for a `MossDiT` into `ModelEntry::moss_steps` (the field exists, hpp:277) with
+`moss_baked_steps`' validation (1..64; an invalid value makes the file Unknown with that reason, which is today's
+"not offered" outcome, now logged once by the registry's Unknown path). Written to the fpcache row as `ms`.
+Revision 16 rereads MossDiT rows only (a handful per burrow). Deleted: `moss_offered_steps` and its
+`VersionedFileCache` + `reported` map; `moss_baked_steps(ModelSource)` (`dispatcher.cpp:1768`, `:1927` read
+`entry.moss_steps` instead).
+
+**Queues.** `hasher_loop` serves three queues in strict order, replacing `queue_` + `Queued{stale, at_tail}` +
+`stale_tail_` (R5):
+1. `prioritized_` (from `prioritize`),
+2. `reread_` (Rereading; ordered by last use, then path),
+3. `fresh_` (Pending).
+Rereads first: each is a header read (no re-hash, `process_entry` skips hashing when `sha256` is set, `:2564`),
+and each returns a file to the advertised set; a fresh 6 GB hash would hold hundreds of them back.
+`prioritize(path)` moves the entry from `reread_` or `fresh_` to `prioritized_` (same O(n) walk as today, now of
+one queue; it runs only on an intake miss). `fresh_pending_` keeps its meaning; `fire_inventory_settled` fires when
+`fresh_` drains (gates) and again when everything drains (as `report_hash_progress` does now, `:2317-2331`).
+
+**Last use (persisted, for reread order).** The fpcache row gains extra `lu` (UTC day number,
+`floor<days>(system_clock::now())`). Intake records the day in memory per entry when a job resolves the file; the
+hasher thread writes changed `lu` values through the existing `put_keeping` row write in batches (no write on the
+HTTP thread, no new file, no schema file: fpcache extras are an open key map). A crash loses at most the unwritten
+batch, which only reorders rereads.
+
+**`process_entry`.** One path for both kinds of work: Pending → Hashing, Rereading stays Rereading while owned.
+Success → Ready, name published, `ModelReady` published (a reread's completion is now an advertisement change, so
+the "reread says nothing per file" rule `:2624-2635` is deleted). I/O failure on a Rereading entry: stays
+Rereading, re-queued by the next sweep (never advertised meanwhile). Content defect: Failed (as today). Changed
+FileVersion: Pending, hashed like a new file (as today, `:2481-2511`).
+
+**Roots: one list instead of eight `*_dirs` (R3), with the side kinds added.**
+```cpp
+struct RegistryRoot { std::filesystem::path path; ModelKind hint; bool single_file = false; };
+std::vector<RegistryRoot> roots;   // replaces checkpoint_dirs ... moss_dirs
+```
+What exists: the eight vectors and three loops over them (`:1211-1228` walk tiers, `:1318` watch seeding,
+`:1745-1753` sweep), each repeating the family list. Tier order (checkpoints, family dirs, side kinds, LoRAs
+last) is the order of `roots`, built once in `Dispatcher` (`dispatcher.cpp:140-150`) from the config. New hints:
+- `Upscaler` ← `upscaler_dirs`: `.pth`, `.pt`, `.safetensors` (today's `is_upscaler_file`); hashed; a `.pth/.pt`
+  has no safetensors header, so its classification is the role (the loader parses it at load, as today).
+- `Tagger` ← `tagger_dirs`; `BgRemover` ← `bgremover_dirs`; `VisionEmbedder`, `TextEmbedder` ← `embedder_dirs`
+  (told apart by today's `is_qwen3_dir` / `is_text_embedder_dir` tests, moved into classification);
+  `StandaloneVAE` ← `vaes_dir`; `Embedding` ← `[dirs] embeddings` (classification = EmbeddingStore's clip_l
+  [n,768] + clip_g [n,1280], 1 <= n <= 75 test, moved).
+- `single_file = true` roots for the parts named by path outside every scanned dir: each `[moss-full-precision]`
+  weight and LoRA file (F6). Watched through its parent directory (the watch code already watches directories,
+  `add_watch_locked` `:1328`); only the named file is registered.
+- **Multi-file units.** The registered entry is the weight file; its `name` is the unit's (the directory name for
+  `<dir>/<name>/model.safetensors`, else the stem). Sidecars (`tags.json`, `tokenizer.json`) are listed in
+  `ModelEntry::sidecars` as `{path, FileVersion, sha256}` (the field DESIGN 9.1 D.7 asks for, plan line
+  8475-8477), hashed in the classify step (kilobytes). A missing sidecar makes the unit Unknown with that reason;
+  a watcher event on a sidecar puts the owning entry back to Pending (weight hash kept when its FileVersion is
+  unchanged). This replaces S2's two copies of the PILOT2/JTP-3 layout rules with one classifier.
+- Directory roles replace F9: an entry's role comes from its root, so "a Flux2VAE under a moss root is MOSS's"
+  is the entry's hint, not a `weakly_canonical` comparison per advertisement.
+
+**Deleted by E1:** `await_ready`, `ready_cv_`, `classification_stale`, `wire_lora_arch` (2), `Queued::stale`,
+`Queued::at_tail`, `stale_tail_`, `enqueue_locked(stale)`, the `untouched_by_N` chain, `list_all`, and the unused
+R7 functions `find_zimage_dit`, `list_zimage_dits`, `find_flux2_dit`, `list_flux2_dits`, `find_anima_dit`,
+`list_anima_dits`, `lora_names`. `EmbeddingStore` keeps only `load(sha256)` of vectors, fed the path by the
+registry (its walker thread, inotify, sweep, index file, `has`, `snapshot`, `generation`, `set_on_change` go).
+
+#### 4.2 E2: one way to find a ready file of a kind
+
+Generalise R8/R9 instead of adding siblings:
+```cpp
+std::optional<ModelEntry> find_ready(ModelKind kind, std::string_view name) const;      // by name, Ready only
+std::optional<ModelEntry> first_ready(ModelKind kind, ReadyPick pick = ReadyPick::ByName) const; // Smallest|Largest|ByName
+std::optional<ModelEntry> default_ready(ModelKind kind) const;
+```
+- `find_checkpoint` stays the name for checkpoint kinds (MOSS variant logic intact, but `moss_variant_offered`
+  reads `entry.moss_steps` and the distill parts' readiness, no header read); `find_ready` serves the side kinds.
+- `first_ready` replaces the six `first_*` (R8). The Z-Image TE preference ("bf16"/"fp16" in the DiT name →
+  Largest) moves with the bundle resolver (4.3).
+- `default_ready(kind)` (the name DESIGN 9.1 D.7 uses) is the one empty-name rule: Upscaler "RealESRGAN_x2plus"
+  if Ready else first Ready by name; Tagger "JTP-3" likewise (and permitted by `tagger_model_available`); every
+  other kind, first Ready by name (SDXL checkpoint: replaces `checkpoint_names().front()`, R9). Called at INTAKE,
+  so the accepted job carries a concrete name and preparation cannot pick a different file than intake checked.
+  Deleted: `checkpoint_names`, the claim's literal defaults `"RealESRGAN_x2plus"` (`http_server.cpp:2809`) and
+  `"RMBG-2.0"` (`:2820`), the cache-side defaults (S1-S5), `resolve_tagger_name`'s default half.
+
+#### 4.3 E3: "ready" for a model includes its family's fixed parts (one resolver, shared with the job)
+
+One function decides which files a job of a model uses, and the advertisement asks the same function:
+```cpp
+struct BundleParts { std::vector<ModelEntry> parts; };               // every file, each a Ready entry
+struct PartMissing { ModelKind kind; std::string what; };            // for the log and the refusal text
+std::expected<BundleParts, PartMissing> resolve_bundle(const ModelRegistry::ReadView&,
+                                                       const ModelEntry& model, const BundleAsk& ask);
+// BundleAsk: the request's own part choices (vae_override, text_encoder_override, hires_upscaler,
+// has_loras, has_ref_images, distilled variant); empty for the advertisement's question
+```
+What exists: the per-family file choice inside `resolve_generate_host_` (`dispatcher.cpp:1757-1908`), the H3/LTX/
+MOSS path functions (F1-F4), `moss_edit_available`/`moss_distill_available` (F4), `moss_full_precision_of` (F6)
+and the advertisement's own per-kind lists (A1). `resolve_bundle` is that file choice extracted, reading registry
+entries instead of paths; the dispatcher's bundle build keeps everything that is not file choice (ModelSource
+selection prefixes, step overrides, prepared text) and takes its files from the result.
+
+Per family (each part must be a Ready registry entry; "preference" means the preferred file if Ready else the
+other, decided by registry state, never by `exists()`):
+- SDXL / SD15: the checkpoint; the `[vae] sdxl` default when configured (StandaloneVAE); `ask.vae_override` when
+  given (not "embedded").
+- Z-Image / Flux2 / Anima: DiT + `first_ready(VAE kind)` + `first_ready(TE kind, pick)`; the family tokenizer
+  object loaded (F8: a startup object, see Q4).
+- LTX: DiT + Gemma (NVFP4 preferred, `kGemmaFileNvfp4`) + projection + TAE, all Ready entries under the LTX root.
+- H3: DiT + TE (`[minimax_h3] text_encoder`, or `ask.text_encoder_override`, both found as Ready `H3TextEncoder`
+  entries by file name under the H3 root, replacing `exists()` at `dispatcher.cpp:1842`) + video VAE (int8 file
+  preferred) + audio VAE + tokenizer; VDN branch and adapter when `h3_vdn` is on; the adaLN grid when
+  `ask.has_loras` and the grid file is known to the registry (Q6).
+- MOSS: DiT + TE + VAE (`[moss]` names) + tokenizer; the three distill files for the distilled variant name;
+  the edit adapter when `ask.has_ref_images`; the `[moss-full-precision]` entries of this DiT when
+  `ask.has_loras` (`moss_bakes_dit_loras`).
+
+Advertisement asks with an empty `BundleAsk`: a model is listed only when its fixed parts resolve. Variants and
+capabilities that depend on optional parts ask for them explicitly: the MOSS distilled name only when the distill
+files are Ready; `job_kinds.edit` only when a MOSS model resolves with `has_ref_images`. This replaces
+`moss_edit_available()` and `moss_distill_available()` (and the edit adapter's own once-per-cause log: the
+registry already logs a missing or Unknown file once).
+
+`check_moss_full_precision` keeps only its configuration check (every MOSS DiT has a `[moss-full-precision]`
+entry naming files that exist: a startup configuration error, kept as a throw); its walk-and-DiT-test reads the
+registry's MossDiT entries; its hashing thread, `adopt_full_precision_identity` and `hash_full_precision_identity`
+are deleted (those files are registry roots now, F6).
+
+#### 4.4 E4: one readiness snapshot for every advertisement
+
+```cpp
+struct ReadyInventory {
+  std::uint64_t generation;                                 // registry change counter at build
+  std::vector<ModelIdentity> checkpoints;                   // every checkpoint_kind() entry whose bundle resolves
+                                                            // (+ MOSS variants; moss_steps on each)
+  std::vector<ModelIdentity> loras;                         // Ready catalogue LoRAs whose family has a listed model
+  std::vector<std::string> private_lora_hashes, private_lora_names;
+  std::vector<std::string> embedding_hashes;
+  ModelGroups model_groups;                                 // today's models_available / gate groups
+  std::set<AdvertisedJobKind> job_kinds_models;             // the model half of each job kind
+};
+ReadyInventory ModelRegistry::ready_inventory() const;      // one shared-lock pass over by_path_
+```
+What it replaces, one function for all: `model_groups_for` + `non_registry_model_groups` (A2), the per-kind lists
+and `add_if_allowed` sources of `build_ops_advertisement` (A1), `ws_push_inventory`'s lists (A3),
+`moss_offered_checkpoints` (A7), the REST lists (A6), `private_loras()` and `EmbeddingStore::snapshot()`
+(R12, S7). Checkpoint kinds come from `checkpoint_kind()` (hpp:301), so every list has every family (fixes A3's
+missing SD15/H3 and A6's missing LTX/H3; the bot already ignores unknown families by kind word).
+
+Consumers:
+- `build_ops_advertisement(const ReadyInventory&)`: ops union unchanged; `models_available` = the snapshot's groups
+  through the per-card `gpu_allows_model` probe (unchanged); job kinds = ops test AND `job_kinds_models`.
+  Generate: any listed image checkpoint; GenerateHires/Upscale: a Ready Upscaler; Tag: a Ready Tagger that
+  `tagger_model_available`; BgRemove, Embed, TextEmbed: their kind; Video: a listed LTX or H3 checkpoint (bundle
+  resolved, so a DiT without its TE no longer advertises video); Edit: MOSS with the edit adapter. The five
+  `catch (...) {}` around side-cache listings (`dispatcher.cpp:3728-3749`) go with the caches (they hid throws
+  silently).
+- The status frame and the welcome render through ONE `advertisement_json(const OpsAdvertisement&)` (A5's two
+  copies, `http_server.cpp:3759-3776` and `:6396-6412`, become calls). Same JSON.
+- `apply_gpu_model_gates` keeps card properties only (MOSS sm_89, `config_runtime.cpp:199-215`); the h3 erasure
+  (D10) is deleted: a card is not offered H3 work unless the snapshot lists an H3 checkpoint, which already
+  implies its parts. The `discovery_complete()` guard goes with it.
+- `ws_push_inventory`, `limits.upscalers` (both copies), `/taggers`, `/bgremovers`, REST lists: the snapshot.
+
+Cost: one walk of `by_path_` (glucose ~3,000; maltose ~37,000 entries), copying identities only (as
+`list_lora_identities_of_arch` does today). The advertisement is built per status frame (5 s) today with ~20
+locked list calls; one walk replaces them. T6 measures it.
+
+#### 4.5 E5: deltas, unchanged in shape, taught dependants
+
+`InventoryDeltaBroadcaster` (`http_server.cpp:1598-1897`) keeps its per-name coalescing (500 ms) and frame shape.
+Changes:
+- A changed name is added iff `find_checkpoint`/`find_lora` returns it (Ready-only after E1) AND, for a
+  checkpoint, its bundle resolves (the same `resolve_bundle`). The MOSS variant re-derivation (`:1797-1835`)
+  reads `moss_steps` and the distill parts' readiness instead of `moss_offered_steps` + `exists()`.
+- **Dependants.** When a fixed-part entry (any non-checkpoint, non-LoRA kind) becomes Ready or leaves Ready, the
+  registry publishes `ModelReady`/`ModelRemoved` for every checkpoint name of that family (one loop over the
+  checkpoint name map, under the same lock as the state change). They land in the same coalesced frame, so the
+  bot never sees a model listed in a frame where its part is gone. When a model family loses its last listed
+  model, its LoRAs leave too (same loop, LoRAs of that `lora_arch`).
+- `private_loras` and `embeddings` keep their whole-set-when-changed rule, read from `ready_inventory()`.
+- `send_embeddings_if_changed` keys on the registry's generation instead of the EmbeddingStore's.
+
+Alternative rejected: rebuild `ready_inventory()` per coalesced change and diff. Simpler to reason about, but a
+37,000-entry rebuild per 500 ms window during a reread, and it rewrites a broadcaster whose name semantics
+(renames, private moves, untyped removal) are already right.
+
+#### 4.6 E6: intake tests the whole job and rejects at once
+
+One function replaces `validate_models_ready`, `resolve_prompt_embeddings`' store test, the training copy
+(D11), and the side-kind model tests (D12):
+```cpp
+std::optional<IntakeRefusal> check_job_ready(ModelRegistry&, JobIntake& job);   // IntakeRefusal{code, text}
+```
+For a generate (all under one `ReadView`):
+1. Model: empty → `default_ready` (written back into the params). `find_checkpoint`; `sha256_is_requested`;
+   `resolve_bundle(model, ask)` with the request's VAE override, TE override, hires/enhance upscaler, LoRAs,
+   reference pictures.
+2. Each LoRA: `sha256=HEX` → `find_lora_by_sha256` and rewrite to its name (as today); else `find_lora`.
+3. Each `<emb:HEX>` → `find_ready(Embedding, hex)`; vectors loaded now (as today, `:5007-5016`).
+4. **Wrong family (owner rule 7)** for a READY LoRA: the dispatcher's two tests (`dispatcher.cpp:1691-1704`)
+   move here, with their texts unchanged, code `bad_params` (the code training already uses for a family
+   mismatch, `http_server.cpp:3029-3031`; the bot maps it to `PermanentReject`, which is right: a hash has one
+   family on every burrow of one classifier revision). The SDXL path's merged "SDXL lora is not ready or
+   compatible" (D2) is deleted: not-ready is (5), wrong family is this one.
+5. **Any miss** (model, part, LoRA, embedding not Ready): `find_known(name or hash)`; if the file is known and
+   not Ready, `prioritize(path)`, silently. Then the refusal is today's code and today's text for that item,
+   chosen by item kind, exactly as a never-seen name gets it (3.2). A missing PART is refused with the model's
+   text (`checkpoint 'NAME' is not available (unknown or not finished hashing)`): to the client the model is
+   not there. The part is named only in the burrow's log line.
+For the other kinds, each keeps the rejection a never-seen name gets today, now fed by `find_ready`:
+embed `wont_fit_forever` (`:1549-1584`), tag `wont_fit`; upscale and bgremove gain an intake test with
+`model_not_ready` and `upscaler 'NAME' is not available (unknown or not finished hashing)` /
+`background remover 'NAME' ...` (an existing code and the existing text pattern; today a never-seen upscaler is
+accepted and fails at run with `ModelNotFound`, so this is the same answer given at the door instead of after
+acceptance). Training: steps 1, 5 and its existing family `bad_params`.
+
+Callers: `http_server.cpp:2421`, `:2855`, `:3022`, `:7134`, the four side-kind claim branches, and REST
+`/generate`. `ReadView` is copied out before any `prioritize` (registry lock not held across it: the queue lock
+order `mu_` → `q_mu_` is kept by releasing `mu_` first, as `prioritize` itself does at `:2979-2985`).
+
+The hint door (D9): `HostWarmer::set_hint` answers `unknown_model` for a known-unready stem (and prioritizes);
+the `not_ready` state word is no longer sent. The bot already treats the two alike (`FoxColdWait.cs:40`, `:242`;
+`FoxBurrowWorker.cs:5946`). `host_warmer.cpp:166-173`, `:534-553` use `find_checkpoint` (Ready-only) plus one
+`prioritize_known(stem)`.
+
+#### 4.7 E7: no wait after acceptance (`dispatcher.cpp`)
+
+Deleted: D1 (`:1102-1106`), D2's wait and merged text (`:1145-1158`), D3 `ckpt_resolve_cache_` + `ckpt_resolve_mu_`
+(`:1577-1602`, `:1636-1639`), D4 both bounces (`:1603-1620`, `:1669-1675`), D5 (`:1622-1632`, `:1677-1687`),
+D6 (`:1633-1635`, `:1688-1690`), D7 (moved to intake), `checkpoint_names()` defaults (`:1091-1096`, `:1559-1564`).
+Kept: D8 (the file under the name changed after intake: `accept:` → Capacity, the bot re-routes).
+
+At resolve the entry can only be absent if the file was removed or replaced after intake. Then the resolver throws
+today's texts (`unknown checkpoint: X`, `unknown lora: X`, and for a part `unknown model: <part file>`), which
+`classify_error` already maps to `ModelNotFound` (`events.hpp:268-273`). No new field, no new class.
+
+Job-path hashing (C1/C2): every file a job opens comes from a Ready entry whose `sha256` is its identity.
+`ModelSource` gains a constructor from a `ModelEntry` (path + FileVersion + sha256, plus sidecars); its
+`content_tag()` returns that and `require_current()` checks the FileVersion (the existing changed-file
+protection). `file_content_identity` / `known_` / `_in_flight` / `remember_` / `directory_content_identity` and
+the `FileDigests` cache are deleted when their last caller is converted (DESIGN 9.1 converts the cache classes
+that hold most of them; this design converts `dispatcher.cpp:1020`, `:1111`, `:1160`, `:1478`, `:1484`,
+`lora_master.cpp:22`, `sdxl_checkpoint_loader.cpp:121`, `moss_pipeline.cpp:176`, `component_id.hpp:96`, and the
+upscaler `is_warm` probe, which becomes "pool has the key built from the entry's sha256").
+
+#### 4.8 E8: "on disk, not hashed", only for the places that ask
+
+No pushed list. The existing REST flag `?include_unhashed=1` (`http_server.cpp:6480-6527`, full form with
+`status`) is the answer, extended to the existing detail route: `GET /api/v1/loras/detail?keys=<sha256|stem>
+&include_unhashed=1` resolves each key through `find_known` (any status) and returns the full form with
+`status` ∈ today's words (`pending` for Pending and Rereading, `hashing`, `ready`, `failed`; no new word). The
+private upload already answers `"status":"present"` for a file on disk (`:5210-5214`): an install check, kept.
+Install, sync and copy checks call these; no routing reader may (3.2's concern). Rule 6 holds: no failed state is
+sent anywhere routing reads.
+
+Why pull, not push (the earlier design's `pending` list): the owner limited it to "the places that ask exactly
+that"; a pushed list goes to every session, changes the inventory frames, and for maltose's tens of thousands of
+files during a reread would be most of the traffic.
+
+#### 4.9 Threading and locking
+
+- Registry: `mu_` (FairSharedMutex, non-recursive) guards entries and name maps; `q_mu_` the three queues; order
+  `mu_` → `q_mu_` (as today, `fail_or_retry` `:2422-2441`). `ready_inventory()` and `resolve_bundle` run under
+  ONE shared hold through a private `ReadView` (no public locking method is called under it: that would
+  self-deadlock behind a later ticket). No file I/O under `mu_`: MOSS steps are now an entry field, so the
+  advertisement reads no header (today `moss_offered_steps` reads headers on the status thread).
+- Dependant publication (4.5) collects names under the exclusive hold and publishes after unlocking (the existing
+  `promoted` pattern, `publish_name_promotions` `:1029`).
+- `lu` writes happen on hasher threads through the fpcache's own lock (`caches_mu_` is a leaf).
+- Intake: copies entries out, releases `mu_`, then `prioritize` (`mu_` shared, release, `q_mu_`).
+- EmbeddingStore's thread and the MOSS full-precision thread are gone: one fewer detached thread.
+
+#### 4.10 What could regress, and its handling
+
+1. **A classifier bump withdraws the files it rereads** until each is read. With revision 15 that is every LoRA.
+   The burrow never waits (owner ruling); LoRAs rejoin one by one, last-used first, rereads ahead of fresh hashes;
+   bumps roll one burrow at a time so others serve (same-models-all-burrows). Logged: Rereading count at start
+   and at zero. T2 measures the window.
+2. **A burrow just restarted**: warm rows at the current number are Ready at scan time exactly as today; only
+   stale rows and new files are absent, and the burrow serves at once.
+3. **First start after this build**: side kinds are hashed once (upscalers tens of MB; embedders and text
+   embedders several GB). Until then Upscale/Hires/Embed/TextEmbed/Tag are not advertised on that burrow (minutes;
+   persisted afterwards in fpcache). Revision 16 rereads MossDiT rows only.
+4. **A folded-part mistake hides a family.** Prevention: advertisement and job share `resolve_bundle`; detection:
+   T3, T5 diff the advertisement against a capture taken before the build.
+5. **An `exists()`-based preference becomes a state-based one** (H3 int8 VAE, LTX NVFP4 Gemma): while the
+   preferred file hashes, the other is used if Ready. Identity follows the sha, so masters never mix.
+6. **Old bot + new burrow**: no frame changes. The bot sees fewer items (stale LoRAs, part-less models); a claim
+   that races a removal gets `model_not_ready` → `AffinityStale` as today (the 3.3 design decides more).
+7. **Intake now refuses upscale/bgremove names and wrong-family LoRAs** that used to fail after acceptance:
+   earlier, same answers.
+
+#### 4.11 Edits per file (summary)
+
+- `include/foxburrow/model_registry.hpp`: `HashStatus::Rereading`; delete `classification_stale`, both
+  `wire_lora_arch`, `await_ready`, `ready_cv_`, `Queued` stale fields, `stale_tail_`, R7 functions, `lora_names`,
+  `checkpoint_names`, six `first_*`, `list_all`; add `RegistryRoot`, `ModelEntry::sidecars`, `find_known`,
+  `find_ready`, `first_ready`, `default_ready`, `ready_inventory`, `ReadView`, `kClassifierRevisionChanges`;
+  new `ModelKind`s `Upscaler`, `Tagger`, `BgRemover`, `VisionEmbedder`, `TextEmbedder`, `StandaloneVAE`,
+  `Embedding` (with `family_of` → Unknown and `model_kind_word` → "unknown", as other parts).
+- `src/model_registry.cpp`: scan restore, revision table, three queues, `process_entry` single path,
+  `publish_name_locked` Ready-only, dependants, roots, side-kind classification, sidecars, MOSS steps, `lu`.
+- `include/foxburrow/ready_inventory.hpp` (new, the snapshot struct) or inside `model_registry.hpp`.
+- `src/bundle_resolve.cpp` (new home of `resolve_bundle`, extracted from `dispatcher.cpp:1757-1908`).
+- `src/dispatcher.cpp`: E7 deletions; bundle via `resolve_bundle`; `build_ops_advertisement(ReadyInventory)`;
+  delete `non_registry_model_groups`; pins and `warm_pinned_models`/`pinned_taggers` read the snapshot (a pin is
+  a name policy: it applies when the file is Ready; `warm_pinned_models` re-runs on settle).
+- `src/config_runtime.cpp`: delete `model_groups_for`, the h3 erasure; `model_gate_groups` takes the snapshot.
+- `src/http_server.cpp`: `check_job_ready` and its callers; `ws_push_inventory`, REST, `limits.upscalers`,
+  `/taggers`, `/bgremovers` from the snapshot; one `advertisement_json`; delta dependants; `moss_offered_checkpoints`
+  deleted; detail `include_unhashed`.
+- `src/host_warmer.cpp`: Ready-only lookups, `unknown_model` for unready.
+- `src/moss_pipeline.cpp`: delete `moss_offered_steps`, `moss_baked_steps`, `moss_distill_available`,
+  `moss_edit_available`, the full-precision hashing; keep config validation.
+- `src/ltx_pipeline.cpp`, `src/minimax_h3_pipeline.cpp`: path functions keep only the configured names that
+  `resolve_bundle` looks up (no `exists()`).
+- `src/upscaler_cache.cpp`, `tagger_cache.cpp`, `bgremover_cache.cpp`, `embedder_cache.cpp`, `text_embedder.cpp`:
+  delete `available_names`, `resolve`, `resolve_tagger`, defaults; `prepare` takes a Ready entry (DESIGN 9.1
+  later deletes the classes themselves).
+- `src/prompt_embeddings.cpp`: keep `load`; delete the store's discovery.
+- `src/content_digest.cpp`: delete the lazy hasher once its callers are converted.
+- `src/config.cpp`: `resolve_vae_path` deleted (StandaloneVAE by name via `find_ready`).
+- `include/foxburrow/events.hpp`: no rule added; "timed out waiting", "SDXL lora is not ready", "checkpoint failed"
+  texts no longer exist, so nothing depends on their (wrong) Retryable fall-through.
+
+---
+
+### 5. Open questions (could not be settled from the code)
+
+- **Q1. A machine-readable "what was missing" for the bot (3.3).** The earlier design's typed `missing` field
+  contradicts "job-event format unchanged". This design adds nothing; the bot can learn from the inventory delta
+  (the removal is sent in the same coalescing window) and the item is named in the existing text. Checked:
+  `FoxBurrowWorker.cs:6518-6570` maps codes only. If 3.3 needs the item typed, that is an owner call on the wire.
+- **Q2. DESIGN 9.2's `ModelUnknown` vs `ModelAbsent`** (plan lines 8911-8912) would make unready distinguishable
+  from unknown on the wire, against Item 3 rule 1. Recommend one reason. Checked the 9.2 enum text only.
+- **Q3. LoRA-shaped files in `[dirs] moss`** (distill `lora.safetensors`, the edit adapter, any LoRA kept beside
+  the DiTs): `scan_directory` walks the moss root with hint Unknown and `publish_name_locked` has no root test, so
+  such a file classified as a MOSS LoRA would be listed as a catalogue LoRA named "lora"/"adapter_model". Not
+  verifiable without the disk (no ssh from a design agent). Check: `GET /api/v1/loras` on glucose for those names.
+  The roles of 4.1 fix it either way (files under a family root are parts, never catalogue LoRAs).
+- **Q4. Tokenizers.** CLIP vocab/merges, Qwen3 and T5 tokenizers are boot assets (`main.cpp:1488-1513`); the H3
+  and MOSS tokenizers are files under family roots (`h3_tokenizer_path`, `[moss] tokenizer`). Recommendation:
+  family tokenizers under a family root become part files (hashed, no header: role kind `Tokenizer`), boot assets
+  stay boot validation, and `resolve_bundle` requires the loaded object. Owner to confirm the split.
+- **Q5. The LLM** (`[llm] dir`, `config.cpp:844-856`) is one model loaded by its service at start, never a user
+  choice. Left outside the registry; its readiness is the service's. Confirm.
+- **Q6. H3 adaLN grid** is "optional: absent means adapters skipped loudly" (`minimax_h3_pipeline.cpp:308-316`).
+  Present but not yet Ready: this design refuses H3 LoRA jobs at intake until it is Ready (never a silent quality
+  change). Alternative: treat as absent (logged). Owner pick; recommendation as designed.
+- **Q7. Reread window per burrow after a bump** (plan check 5, for the record): measured by T2 on glucose and
+  extrapolated to maltose's count; not knowable from code.
+- **Q8. `prioritize` is an O(n) walk** of one queue under `q_mu_`; on maltose's ~37,000-entry reread queue that is
+  per intake miss. Fine at today's miss rate; if T4's timing shows otherwise, index the queues by entry.
+
+---
+
+### 6. Test plan (quick, targeted; glucose with the running daemon; minutes each)
+
+- **T1 Stale not advertised, rejoins.** Daemon stopped for the build restart: back up one LoRA dir's `.fpcache`,
+  lower one row's `cv` by one. Start. Pass: `GET /api/v1/loras` lacks the hash at once; a claim naming it gets
+  `model_not_ready` with today's text, immediately (no dispatcher line); the log shows `prioritize` and the reread;
+  the hash appears in the next delta. Restore the file.
+- **T2 Reread duration (record only).** A test build with one appended revision row touching LoRAs, never
+  deployed: start-to-zero Rereading time and per-file mean from the log; extrapolate to maltose; write here.
+- **T3 Folded parts.** `mv` the H3 audio VAE out (same filesystem) and back. Pass: H3 checkpoints leave
+  `models_available.h3_checkpoints` and `job_kinds.video` follows LTX only, in one delta; both return in one delta.
+- **T4 Intake, no wait.** Copy a LoRA with one metadata byte changed (new hash) and claim it within the hash
+  window. Pass: immediate `model_not_ready`, `prioritize` logged, Ready within seconds after. `grep -rn
+  await_ready src include` empty.
+- **T5 Side kinds.** Capture `/api/v1/status` `models_available` and `limits.upscalers` before the build; after:
+  identical sets once hashed. A junk `x.safetensors` in the upscaler dir: Unknown, logged once, not listed.
+- **T6 Snapshot cost.** Debug line per `ready_inventory()` (entries walked, microseconds). Pass under 1 ms on
+  glucose; maltose estimate from its count.
+- **T7 Wrong family.** Claim an SDXL checkpoint with a Ready Z-Image LoRA. Pass: `bad_params` with the existing
+  "arch=... doesn't match" text at the claim, no job started.
+- **T8 Run-time removal.** Claim with a LoRA, `mv` it out before resolve (between claim log and stage start).
+  Pass: job event `unknown lora: X`, classified `ModelNotFound` (unchanged class), no wait line.
+- **T9 Presence report.** `GET /api/v1/loras/detail?keys=<new hash>&include_unhashed=1` during hashing: `status`
+  `pending`/`hashing`; without the flag: absent.
+- **T10 Unused code gone.** `grep` for every deleted symbol of 4.11: no matches.
+- Final: the canonical testset once, at the milestone (memory `foxburrow-testset`).
+
+---
+
+### 7. Web research: gating work on artifact readiness
+
+- **Kubernetes readiness.** "Readiness probes determine when a container is ready to accept traffic"; on failure
+  "the EndpointSlice controller removes the Pod's IP address from the EndpointSlices of all Services". Startup
+  probes hold readiness checks off "allowing the application time to finish its initialization".
+  https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/ .
+  Applies: readiness decides routing only; an unready thing is simply not in the endpoint set (not advertised),
+  and is never killed or reported failed for it. Differs: Kubernetes gates a whole process at start; here the
+  burrow is online at once and each file joins individually (owner ruling), i.e. readiness per artifact.
+- **Triton model repository.** Models that cannot load are "UNAVAILABLE" and "will not be available for
+  inferencing"; "When reloading a model fails, the already loaded model will be unchanged"; POLL mode "is not
+  recommended for use in production environments".
+  https://github.com/triton-inference-server/server/blob/main/docs/user_guide/model_management.md . The repository
+  index carries per-model `state` and `reason` and a `ready` filter that returns "only models ready for
+  inferencing". https://github.com/triton-inference-server/server/blob/main/docs/protocol/extension_model_repository.md .
+  Applies: one state per model, routing lists filtered to ready, an unfiltered status view for operators (our
+  `include_unhashed`, 4.8). The "failed reload keeps the old" rule does NOT apply to a stale classification: the
+  owner ruled the old answer unusable.
+- **Open Inference Protocol (KServe v2).** "The 'model ready' health API indicates if a specific model is ready
+  for inferencing"; "server ready" means all models are, usable "directly to implement the Kubernetes
+  readinessProbe". https://github.com/kserve/open-inference-protocol/blob/main/specification/protocol/inference_rest.md .
+  Applies: per-model readiness is the routing primitive; server readiness is a union we deliberately do not
+  require (the burrow serves what is ready).
+- **TorchServe.** With `initial_workers` 0, "TorchServe will not run inference until there is at least one work
+  assigned"; synchronous registration returns only after workers are adjusted.
+  https://docs.pytorch.org/serve/management_api.html . Applies: a registered model is not servable until its
+  runtime parts exist, the analogue of "ready includes the family's fixed parts".
+- **Service discovery, advertise when verified.** Consul checks start critical, which "prevents services from
+  registering as `passing` and entering the service pool before their health is verified".
+  https://developer.hashicorp.com/consul/docs/services/usage/checks . containerd: "until ingestion is complete,
+  its content is not visible through Provider or Manager". https://pkg.go.dev/github.com/containerd/containerd/v2/core/content .
+  Applies: new files start unadvertised (Pending) and become visible only on a completed, verified ingest
+  (hash + header + classify), exactly E1.
+
+Where these systems and the owner's rules differ, the rules win: several of them load or wait on demand
+(TorchServe's synchronous registration, Triton's explicit load), and the owner forbids any wait after
+acceptance and any route to a burrow that does not have the file ready.
+

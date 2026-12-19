@@ -2505,6 +2505,19 @@ std::shared_ptr<MossPipeline::PlanMeasurement> MossPipeline::plan_measurement() 
     return std::make_shared<PlanMeasurement>();
 }
 
+namespace {
+// A reference is encoded at its own size, the CPU stage's prepared picture's, not the request's. Without the
+// picture its stage's preparation is not there to plan from: not made yet, or let go after the stage ran (a
+// coverage probe, which runs at the lowest class, can come after it): PlannedBeforePreparation, a probe's
+// `not_prepared`, never a failure of the stage's planner.
+void reference_canvas(const GenerateParams& request, int& width, int& height) {
+    if (!request.prepared_anima_image)
+        throw PlannedBeforePreparation("MOSS reference planning has no prepared picture");
+    width = request.prepared_anima_image->width;
+    height = request.prepared_anima_image->height;
+}
+}  // namespace
+
 std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, const Gpu& card,
     const std::vector<torch::Tensor>& metadata, const MossStageSizes* sizes, const GenerateParams& request,
     int width, int height, std::deque<StageResourcePlan>& traced, const Masters* given, const TileCandidate* only,
@@ -2519,12 +2532,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     const bool is_reference = roles.reference;
     const bool hires = op.step == StageStep::DitSampleHires || op.step == StageStep::HiresEncode
         || op.step == StageStep::HiresLatent;
-    // A reference is encoded at its own size (the CPU stage's prepared picture), not the request's.
-    if (is_reference) {
-        if (!request.prepared_anima_image) throw std::logic_error("MOSS reference planning has no prepared picture");
-        width = request.prepared_anima_image->width;
-        height = request.prepared_anima_image->height;
-    }
+    if (is_reference) reference_canvas(request, width, height);
     const bool vae = roles.vae();
 
     // (the caller's snapshot, shared with its key and components; one taken here otherwise)
@@ -2759,11 +2767,7 @@ std::vector<TileCandidate> MossPipeline::plan_candidates(const StageOp& op, cons
                                                          const GenerateParams& request, int width, int height) {
     const auto roles = moss_roles(op, request);
     if (!roles.vae()) return {TileCandidate{}};
-    if (roles.reference) {
-        if (!request.prepared_anima_image) throw std::logic_error("MOSS reference planning has no prepared picture");
-        width = request.prepared_anima_image->width;
-        height = request.prepared_anima_image->height;
-    }
+    if (roles.reference) reference_canvas(request, width, height);
     return tile_candidates(vae_tile_ladder(request, width, height, min_vae_tile(roles.encode)),
                            vae_tile_batch_limit(request, card, roles.encode));
 }

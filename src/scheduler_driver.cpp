@@ -2323,7 +2323,9 @@ void SchedulerDriver::plan_worker() {
                                         outcome == "not_plannable";
                         size_refused = !stage_refused;
                     } catch (const PlannedBeforePreparation&) {
-                        outcome = "not_prepared";   // (its weights are not prepared yet: these sizes again later)
+                        // (what it plans from is not prepared yet, or was let go after the stage ran: these
+                        //  sizes again later)
+                        outcome = "not_prepared";
                         unfinished = true;
                     } catch (const AheadAllocationRefused&) {
                         outcome = "allocation_refused";

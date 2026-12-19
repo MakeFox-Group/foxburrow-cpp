@@ -1270,6 +1270,10 @@ std::vector<std::pair<std::string, std::int64_t>> GenerateJob::probe_shape() con
     if (family_ != ModelFamily::SDXL && family_ != ModelFamily::Moss && family_ != ModelFamily::Anima) return {};
     if (!params_.init_image.empty() || !params_.init_mask.empty()) return {};
     if (params_.width <= 0 || params_.height <= 0 || params_.steps <= 0) return {};
+    // (Anima's prepared text carries its step schedule, PreparedAnimaText::base: the job's own steps are the
+    // only ones its denoise can be planned at; four probes of another step count failed on that, glucose
+    // 12-18, T8. Its canvas alone is its shape.)
+    if (family_ == ModelFamily::Anima) return {{"width", params_.width}, {"height", params_.height}};
     return {{"width", params_.width}, {"height", params_.height}, {"steps", params_.steps}};
 }
 

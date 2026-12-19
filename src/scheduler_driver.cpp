@@ -2135,9 +2135,10 @@ void SchedulerDriver::plan_worker() {
         const auto elapsed = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count();
         // (not a stage asked ahead of its own preparation: counted, `not_prepared`, and planned at its turn)
-        if (elapsed > 250.0 || (!failure.empty() && !(task_forecast && forecast_outcome == "not_prepared")))
+        const bool unprepared = task_forecast && forecast_outcome == "not_prepared";
+        if (elapsed > 250.0 || (!failure.empty() && !unprepared))
             spdlog::info("[plan-build] stage={} op={} cuda={} elapsed_ms={:.0f}{}{}", id, op, cuda, elapsed,
-                         failure.empty() ? "" : " failed: ", failure);
+                         failure.empty() ? "" : unprepared ? " ahead of its preparation: " : " failed: ", failure);
         structure.log(id, op, cuda, owner ? owner->id() : std::string("-"), task_ahead, elapsed, task.inputs);
         const auto task_id = task.id;
         // (kept for the checks' replay, which repeats this one)

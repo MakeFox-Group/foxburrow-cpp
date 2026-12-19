@@ -721,17 +721,18 @@ item 6 (the embedder, served only by burrows not yet on this build).
     PyTorch's oversize case, and ours alone had no bound. Size-class allocators bound the same waste by a
     ratio (buddy systems at most 2x, Knuth TAOCP vol. 1 §2.5; jemalloc's classes at most 1.25x).
   - **DESIGN (decided).** One rule, `pool_block_serves(block, asked)` in `pool_simulation.hpp`: a freed block
-    serves a request only when it is at most twice the request (`block - asked <= asked`). The arena's pool
+    serves a request only when it is at most a fixed ratio of the request (first set at 2x; **SUPERSEDED by
+    the measured 4x below, "RATIO MEASURED": `block <= kPoolReuseRatio * asked`**). The arena's pool
     loop stops at the first cached size past the bound (the index is ascending). `PoolSimulation::allocate`
     treats such a block as no fit. The plan and the run then make the same choice by construction, and an
     allocation one side has and the other lacks costs its own size, never a large block. A ratio, not an
     additive margin as in PyTorch: our sizes scale with the job (tokens, pixels), and a fixed margin would
-    reject reuse between a layer's passes at large sizes and allow 100x waste at small ones. Why 2x: it
-    keeps every reuse the logs show between tensors of one family (16 MiB in a 32 MiB expansion block, the
-    same layer at the next pass) and refuses every theft read (21x to 136x). Effects: the stage pool's waste
-    is at most half a block (it was unbounded), and some plans grow where they had counted a theft as
-    reuse. Training's segment replays and the prewarm use the same pool model, so they stay exact; a much
-    smaller shape (beyond 2x) no longer lives in a larger shape's blocks.
+    reject reuse between a layer's passes at large sizes and allow 100x waste at small ones. The first
+    reasoning for 2x (it keeps the logged reuse within one family, 16 MiB in a 32 MiB block, and refuses
+    every theft read, 21x to 136x) is replaced by the measurement below. Effects at 4x: a reused block
+    wastes at most three quarters of itself (it was unbounded), and some plans grow where they had counted
+    a theft as reuse. Training's segment replays and the prewarm use the same pool model, so they stay
+    exact; a much smaller shape (beyond 4x) no longer lives in a larger shape's blocks.
   - **IMPLEMENTED 6538adc3; audit fixes in the next commit.** The audit found the arena testing the rule on
     the raw request where the Meta allocator asks the 512-aligned size: a 100-byte tensor would refuse the
     512-byte block the plan reused (any request just past a 512 multiple likewise). The arena now tests
@@ -765,27 +766,28 @@ item 6 (the embedder, served only by burrows not yet on this build).
     | anima_dit_sample | 203 | 350 | 350 | 315 | 284 | 294 | 279 | 286 |
     | ltx_text_encode | 191 | 320 | 320 | 252 | 244 | 229 | 252 | 253 |
     | ltx_connect | 124 | 224 | 212 | 176 | 176 | 170 | 168 | 168 |
-    | **total** | | 27532 | 26261 | 22451 | 21149 | 20663 | 20191 | 19839 |
+    | **total** (with sdxl_text_encode, 5-9, and anima_text_encode, 0-1, not listed) | | 27532 | 26261 | 22451 | 21149 | 20663 | 20191 | 19839 |
 
     **DECISION: 4x** (`kPoolReuseRatio`, pool_simulation.hpp). 4% over unbounded in total (2x: 13%, 8x: 2%).
     Every theft read in E21 (21x to 136x) is still refused. What a mismatch between plan and run can cost is
     bounded by four times the allocation that differs; at 8x it would be eight times, for 2% less memory.
-    A tighter bound is not better: below 2x the pools grow fast (1.25x: 39% over unbounded). Not monotone per
-    op (LTX VAE decode is smallest at 3x, H3 VAE decode at 8x, ltx_dit at 3x): no single ratio is best for
+    A tighter bound is not better: below 2x the pools grow fast (1.5x: 32%, 1.25x: 39% over unbounded). Not monotone per
+    op (LTX VAE decode is smallest at 3x, H3 VAE decode at 8x): no single ratio is best for
     every op. 4x is within 11% of each op's best: anima_vae_decode 11% (5,113 against 4,605 unbounded),
     ltx_vae_decode 10%, sdxl_vae_encode_hires 8%, the rest 6% or less. The H3/MOSS DiT and text traces were not taken (stored
     templates answered them); their 2x readings above stand until the P3 window on the 4x build.
-  - **E23 (NEW, 12-19): a never-split pool is 2-3x its live peak, whatever the bound.** Every row above:
-    anima_vae_decode holds 2,151 MiB at once and its pool is 4,605 MiB even unbounded; sdxl_vae_encode_hires
-    2,619 against 3,290. The waste is the never-split, never-coalesce block pool itself: a block made for one
+  - **E23 (NEW, 12-19): a never-split pool is well over its live peak, whatever the bound.** Unbounded, the
+    pools above are 1.26x (sdxl_vae_encode_hires, 3,290 against 2,619) to 2.14x (anima_vae_decode, 4,605
+    against 2,151) their ops' live peak, 1.5x in total (19,832 against 12,842); at 4x, up to 2.4x (anima
+    5,113). (The commit e7c66a3c's subject says 2-3x: wrong, this is the reading.) The waste is the never-split, never-coalesce block pool itself: a block made for one
     tensor size serves only sizes near it. The plan system knows each stage's whole allocation sequence
     before it runs (the template replays it), which is exactly what static memory planning needs: assign
     each tensor an offset in one region so that tensors alive at once do not overlap. Research: TFLite's
     greedy-by-size offset assignment, and Pisarchyk & Lee, "Efficient Memory Management for Deep Neural Net
     Inference" (arXiv:2001.03288, 2020), reach within a few percent of the live peak on real networks;
     XLA's buffer assignment and TVM's static planner do the same for compiled graphs. Here that would make
-    a stage's workspace its live peak plus fragmentation (about 2,200 MiB for anima_vae_decode instead of
-    5,113) and make plan == run hold by construction (the run takes the plan's offsets, not a best fit).
+    a stage's workspace close to its live peak (about 2,200 MiB for anima_vae_decode instead of 5,113; about
+    12,842 MiB in total for this set, the sum of the live peaks, instead of 20,657) and make plan == run hold by construction (the run takes the plan's offsets, not a best fit).
     The open questions before a design: tensors the run makes that the trace did not (the first-run
     allocations E21 met: a fallback region, or a refusal that names them), library workspaces sized at run
     time, and loop bodies the template extrapolates (offsets must repeat a period). Recorded as the next

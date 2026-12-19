@@ -9,6 +9,9 @@
 
 namespace foxburrow::plan {
 
+// How many times its request a reused block may be (pool_block_serves).
+inline constexpr std::size_t kPoolReuseRatio = 4;
+
 // THE ONE REUSE RULE of a pool that never splits a block (the arena's private and stage pools, cuda_arena.cpp,
 // and this simulation, which must choose as they do): a freed block serves a request only when it is at most
 // four times the request. Unbounded, a 360 KiB tensor took a freed 48 MiB block and the next 48 MiB request grew
@@ -17,7 +20,6 @@ namespace foxburrow::plan {
 // get_free_block); a ratio here, as size classes do, because our sizes scale with the job. Four, measured (design
 // E21, 195 real plan traces of five families replayed): the pools total 4% over unbounded (2x: 13%), and every
 // theft read (21x to 136x) is refused.
-inline constexpr std::size_t kPoolReuseRatio = 4;
 constexpr bool pool_block_serves(std::size_t block, std::size_t asked) noexcept {
     return block >= asked && (asked > SIZE_MAX / kPoolReuseRatio || block <= asked * kPoolReuseRatio);
 }

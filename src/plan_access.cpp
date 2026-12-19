@@ -870,7 +870,8 @@ namespace {
 // storage has as its span, unaligned. An allocation's formula is the bytes ASKED OF THE ALLOCATOR, rounded up
 // to the trace's alignment: right for output_bytes' charge, and 1 to 511 bytes over what the bus will hold
 // (glucose 12-18, T1: every forecast of a storage not a multiple of 512 missed by that rounding). A view of
-// a larger storage has no formula for its storage's own bytes: the allocation's then, the nearest known.
+// a larger storage an operator made: that allocation's span (TraceAllocation::span); a planned allocation's
+// view has only the aligned formula, the nearest known.
 Dim output_storage_bytes(PlanTrace* trace, const at::Tensor& t, bool published = false) {
     const auto nbytes = static_cast<std::int64_t>(t.storage().nbytes());
     if (!trace) return Dim(nbytes);

@@ -2655,6 +2655,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         text_resident = text_upload = dit_resident = dit_upload = dit_blocks = dit_block_upload = 0;
         vae_resident = vae_upload = 0;
         block_layouts.clear();
+        dit_config = {};
         const plan::PlanTracePause untraced;
         if (text) {
             MetaAllocationTraceScope weights(512);

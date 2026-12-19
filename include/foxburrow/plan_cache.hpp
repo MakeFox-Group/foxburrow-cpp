@@ -177,7 +177,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request);
 // A probe is an ordinary plan_stage call (evaluation, verification trace, R4, discards): what a real job of
 // those sizes would get. No template is served unverified and no size is guessed.
 struct PlanProbe {
-    std::vector<std::string> keys;        // the template keys the stage's own build asked: a probe asks no other
+    std::vector<std::string> keys;        // the template keys the stage's own build asked (a probe without a
+                                          // shape asks no other)
     std::vector<std::string> symbols;     // their symbol names, in order
     std::vector<std::int64_t> bindings;   // the sizes probed, in that order
     // The shape of the job that asked those sizes (Job::probe_shape: a picture job's width, height and
@@ -185,6 +186,9 @@ struct PlanProbe {
     // (apply_probe_shape, job.hpp). With a shape the planner asks what a job of that shape asks, so a key
     // that is not among `keys` (a tiling candidate only that size has) is planned too.
     std::vector<std::pair<std::string, std::int64_t>> shape;
+    // The sizes the stage's own build asked of those keys: a shaped probe that plans them again was not
+    // moved by its shape ("bindings_differ").
+    std::vector<std::vector<std::int64_t>> own;
 };
 // One entry of the binding history: sizes some job asked, and that job's shape.
 struct PlanBindingRecord {
@@ -192,7 +196,7 @@ struct PlanBindingRecord {
     std::vector<std::pair<std::string, std::int64_t>> shape;
 };
 // A probe that was not made, with the counted reason: "key_differs" (the stage's planner asked another key at
-// the probe's sizes: they are not the same key), "bindings_differ" (it did not plan the probe's sizes),
+// the probe's sizes: they are not the same key), "bindings_differ" (it did not plan the probe's sizes; with a shape: it planned the job's own again),
 // "exact_tier" (the key is served by exact traces: no template to cover).
 struct PlanProbeRefused : std::runtime_error {
     explicit PlanProbeRefused(const std::string& why) : std::runtime_error(why) {}

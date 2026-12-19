@@ -603,7 +603,7 @@ public:
     // One build per key at a time: a caller asking for what another is building waits for it.
     template <class T>
     // `built` (if given): whether this caller ran `build` itself (else it waited for another's, whose throw is
-    // then rethrown here too).
+    // then rethrown here too, but for the two errors that are the leader's own state: see below).
     T once(std::unordered_map<std::string, std::shared_future<std::shared_ptr<const T>>>& flights,
            const std::string& key, const std::function<T()>& build, bool* built = nullptr) {
         for (;;) {
@@ -623,21 +623,27 @@ public:
                 try {
                     producer->set_value(std::make_shared<const T>(build()));
                 } catch (...) {
+                    // (the flight is gone before its waiters hear of the failure: one that asks again never
+                    //  finds the ended flight and turns on the cache's lock until this thread takes it)
+                    {
+                        std::lock_guard lock(mu_);
+                        flights.erase(key);
+                    }
                     producer->set_exception(std::current_exception());
+                    return *future.get();
                 }
                 std::lock_guard lock(mu_);
                 flights.erase(key);
                 return *future.get();
             }
-            // A build made ahead of its stage (PlanAheadScope) ends with errors only it can have: its weights
-            // not prepared yet, a device allocation it may not make. They are its own, never a waiter's whose
-            // stage is ready: that one asks again (leading the flight now, or waiting for another's).
+            // "Not prepared yet" and "may not allocate" are the asking stage's own state (its weights, its
+            // being planned ahead), never a waiter's: a waiter asks again, leading the flight now (its own
+            // answer or its own error) or waiting for another's. Each turn ends a flight: no waiter turns
+            // more often than there are askers.
             try {
                 return *future.get();
             } catch (const PlannedBeforePreparation&) {
-                if (PlanAheadScope::active()) throw;
             } catch (const AheadAllocationRefused&) {
-                if (PlanAheadScope::active()) throw;
             }
         }
     }
@@ -1280,8 +1286,11 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         if (std::ranges::find(probe->keys, key) != probe->keys.end()) {
             // (a probe with a shape plans what a job of that shape asks ON THIS JOB: the symbols the shape
             //  does not decide, a prompt's token counts, are this job's own and need not be the history's)
+            // (and never the sizes the stage's own build asked: a planner the shape does not move plans
+            //  those again, which covers nothing)
             bool same = request.symbols.size() == probe->symbols.size() &&
-                        (!probe->shape.empty() || request.bindings == probe->bindings);
+                        (probe->shape.empty() ? request.bindings == probe->bindings
+                                              : std::ranges::find(probe->own, request.bindings) == probe->own.end());
             for (std::size_t k = 0; same && k < request.symbols.size(); ++k)
                 same = request.symbols[k].name == probe->symbols[k];
             if (!same) throw PlanProbeRefused("bindings_differ");

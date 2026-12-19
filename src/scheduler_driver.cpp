@@ -1846,6 +1846,7 @@ void SchedulerDriver::plan_worker() {
                         probe->symbols = choice.symbols;
                         probe->bindings = std::move(sizes);
                         probe->shape = std::move(asked_shape);
+                        probe->own = choice.built;
                         PlanTask probing{task.stage, task.lane, task.inputs, PlanTaskClass::Probe};
                         probing.probe_id = id_of(choice.keys.front(), probe->bindings);
                         probing.probe = std::move(probe);

@@ -369,8 +369,10 @@ private:
     // `ahead_of`: set for a build made ahead (plan_cohort_ahead: the cohort's entry of cohort_ahead_asked_).
     // An ordinary build whose key has one made ahead still queued takes its place, with the formed cohort's
     // own members and inputs, in the Placement class: what placement waits for never waits behind the Ahead
-    // class. False when nothing was queued (the key is being built, or given up, or planning has stopped).
-    bool build_detached(std::shared_ptr<Stage> composite, std::vector<torch::Tensor> inputs, int cuda,
+    // class. What came of it: Queued; Busy (the key is being built: ask again shortly); Refused (given up
+    // until it is read, no lane, or planning has stopped: asking again changes nothing).
+    enum class DetachedAsk : std::uint8_t { Queued, Busy, Refused };
+    DetachedAsk build_detached(std::shared_ptr<Stage> composite, std::vector<torch::Tensor> inputs, int cuda,
                         std::vector<std::shared_ptr<Stage>> members, const std::string* ahead_of = nullptr);
     // A cohort still waiting for peers (the barrier): its composites, at the width it waits for and at the
     // width ready now, are planned on `lane`'s card while it waits, so the pass that forms the cohort reads a
@@ -386,15 +388,24 @@ private:
     std::unordered_map<std::string, int> composite_misses_;  // under plan_mu_: key -> builds since last read
     // (under plan_mu_) The cohorts asked ahead, by card, width and members (in id order: a cohort is asked
     // once whichever member's pass asks), each with when it may be asked again: never once its build is
-    // queued, shortly when it could not be (a peer not prepared yet, its key being built for another cohort).
-    // Entries past their time are dropped when it has grown. And the keys whose book a build made ahead left,
-    // until the cohort reads it or an ordinary build of the key replaces it.
-    std::unordered_map<std::string, std::chrono::steady_clock::time_point> cohort_ahead_asked_;
+    // queued or ended for good; after 50 ms when it could not be queued (a peer's conditioning not published,
+    // its key being built for another cohort); after `wait`, doubled each time and never past
+    // kCohortAheadLongestWait, when its build ended with nothing for a reason that may pass (a peer not
+    // prepared, no plan, its card not answering). An entry is dropped a minute after it was first asked (no
+    // barrier lasts that long), when the map has grown. And the keys whose book a build made ahead left, until
+    // the cohort reads it or an ordinary build of the key replaces it.
+    struct CohortAsked {
+        std::chrono::steady_clock::time_point first, next;
+        std::chrono::milliseconds wait{100};
+    };
+    static constexpr std::chrono::milliseconds kCohortAheadLongestWait{1600};
+    std::unordered_map<std::string, CohortAsked> cohort_ahead_asked_;
     std::unordered_set<std::string> cohort_ahead_built_;
     std::unordered_set<std::string> composite_given_up_;  // under plan_mu_: keys whose give-up was said, until read
-    // under plan_mu_: key -> the answers its builds made (the last kCompositeBookAnswers of them, a build's
-    // own first), given to each composite of that key (PlanBook). One key serves cohorts of many sizes and
-    // layouts, so a build never drops another cohort's answers.
+    // under plan_mu_: key -> the answers its builds made, given to each composite of that key (PlanBook): a
+    // build's own, every one, then those the key had before, in no order, to kCompositeBookAnswers in all.
+    // One key serves cohorts of many sizes and layouts, so a build does not drop another cohort's answers;
+    // one of an older template generation is refused where it is read (unbuilt), never served.
     static constexpr std::size_t kCompositeBookAnswers = 64;
     std::unordered_map<std::string, std::shared_ptr<const PlanBook>> composite_books_;
     // Starts one plan worker if the limit allows (plan_mu_ held; tick thread). False when one cannot start.

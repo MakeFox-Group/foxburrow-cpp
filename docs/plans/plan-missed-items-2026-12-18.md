@@ -830,6 +830,17 @@ Work is engine-first within a tier so one build and one test round cover as much
     came back ("no_plan" otherwise) and "hit" only when no ordinary build of the key came between; NITs
     (comments, the outcome list in plan_cache.hpp). A build that ended ahead of a peer's preparation
     is asked again after 100 ms.
+  - **AUDIT 9 (3bbb4cf5) 12-18: 0 CRITICAL, 0 HIGH; 1 MEDIUM, 5 LOW, 3 NIT, all fixed.** The supersede
+    path, the likenesses and the book merge held. MEDIUM: a build made ahead that ends with no plan
+    for a reason that stays was asked again every 100 ms for the whole barrier, with an info line each
+    time: now asked again after 100 ms doubled each time (100, 200, ... 1600) and then no more, the
+    line at debug. LOW: the formed cohort's build is queued before the one made ahead is taken out (a
+    failure between could strand the key); the book's merge is copied outside the lock and its comment
+    says what is kept; asked entries drop a minute after first asked, not by their retry time; a build
+    dropped for a card not answering is asked again; a key given up until read is not asked every
+    50 ms (`DetachedAsk::Refused`). NIT: "unshared" said for a build none of whose answers a formed
+    cohort reads; "asked" counted before a worker can count the outcome; `build_detached` holds its
+    lock once.
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the
   head loop so a chunk's `delta_s` stays under a fixed 768 MiB. The plan charges the real bytes, so admission
   is not guessed; but the chunk is a fixed number where the stage's own activation budget exists (rule: no

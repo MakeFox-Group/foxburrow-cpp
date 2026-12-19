@@ -33,16 +33,19 @@ struct ModelRef;
 // The stage owns prepared sources through asynchronous GPU completion. Cached
 // loader closures retain identity without retaining entire source files forever.
 //
-// Construction captures a file version with stat; headers and content hashes
-// are lazy. This is an immutable execution snapshot: metadata, identity and
+// Constructed from a Ready file's registered identity (content_identity,
+// model_registry.hpp): the path, the version that was hashed and its hash. The
+// header is lazy; nothing here hashes a file. This is an immutable execution snapshot: metadata, identity and
 // bytes must describe that version. A retained header remains usable after a
 // move or replacement; a source with no retained header fails if its file
 // changed. New ModelSource values discover replacements through HeaderCache.
 class ModelSource {
 public:
     ModelSource() = default;
-    explicit ModelSource(std::filesystem::path p)
-        : path_(std::move(p)), captured_version_(FileVersion::read(path_)) {}
+    explicit ModelSource(const FileContentIdentity& identity)
+        : path_(identity.path), captured_version_(identity.version) {
+        cell_->content_sha256 = identity.sha256;
+    }
 
     // Present iff a path was set. Mirrors the shared_ptr truthiness the
     // Bundle members had, so `if (bundle.vae)` reads as before.
@@ -81,28 +84,19 @@ public:
         return !(a == b);
     }
 
-    // Content belongs to the source version captured with this bundle. A
-    // later replacement must resolve a new source instead of reading new
-    // bytes into a device copy whose key described the previous file.
+    // The content of the version this source was made for: the registry's hash of it. A later
+    // replacement must resolve a new source instead of reading new bytes into a device copy whose
+    // key described the previous file (header() and the readers check the version).
     std::string content_tag() const {
         std::lock_guard lock(cell_->mu);
-        if (cell_->content_sha256) return *cell_->content_sha256;
-        const auto identity = file_content_identity(path_);
-        if (!captured_version_ || identity.version != captured_version_)
-            throw std::runtime_error("model source changed after capture: " + path_.string());
-        cell_->content_sha256 = identity.sha256;
-        return identity.sha256;
+        if (!cell_->content_sha256) throw std::logic_error("model source has no file");
+        return *cell_->content_sha256;
     }
 
-    // Eviction may inspect an old resident source after its path disappeared.
-    // Reuse captured identity, or a current verified cache hit; never hash
-    // model bytes merely to ask whether an unheld component can be dropped.
+    // The same, for a probe that may hold an empty source (an eviction looking at a bundle without
+    // the part): nullopt then.
     std::optional<std::string> known_content_tag() const {
         std::lock_guard lock(cell_->mu);
-        if (cell_->content_sha256) return cell_->content_sha256;
-        const auto identity = known_file_content_identity(path_);
-        if (!identity || identity->version != captured_version_) return std::nullopt;
-        cell_->content_sha256 = identity->sha256;
         return cell_->content_sha256;
     }
 

@@ -879,8 +879,7 @@ std::string payload_key(const char* comp, c10::ScalarType dt, const std::string&
 SDXLCheckpointPayloads read_cached_payloads(ModelRegistry& reg,
                                             const std::filesystem::path& path,
                                             c10::ScalarType dt,
-                                            const std::string& verified_tag = {}) {
-    const std::string ctag = verified_tag.empty() ? content_tag(path) : verified_tag;
+                                            const std::string& ctag) {
     auto rd = [&](const char* comp) {
         auto v = reg.file_extra(path, payload_key(comp, dt, ctag));
         return v ? payload_from_hex(*v) : ComponentPayloadHash{};
@@ -890,10 +889,8 @@ SDXLCheckpointPayloads read_cached_payloads(ModelRegistry& reg,
 // Same read, reachable from outside this TU (Stage::keep_set). Defined as a
 // free function so the member below is a one-liner and the anonymous-namespace
 // helper above stays the single implementation.
-SDXLCheckpointPayloads payloads_for_path(ModelRegistry& reg,
-                                         const std::filesystem::path& path,
-                                         c10::ScalarType dt) {
-    return read_cached_payloads(reg, path, dt);
+SDXLCheckpointPayloads payloads_for_entry(ModelRegistry& reg, const ModelEntry& entry, c10::ScalarType dt) {
+    return read_cached_payloads(reg, entry.path, dt, entry.sha256);
 }
 void persist_payloads(ModelRegistry& reg, const std::filesystem::path& path,
                       c10::ScalarType dt, const SDXLCheckpoint& ck,
@@ -1026,10 +1023,10 @@ Pipeline* ensure_pipeline(WorkerT* w,
 
 // CPU loader shared by admitted preparation and host-cache warming.
 SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
-    std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae, bool include_unet,
-    SdxlHostReadOptions read_options, std::optional<FileContentIdentity> verified_source)
+    FileContentIdentity identity, torch::Dtype target_dtype, bool want_embedded_vae, bool include_unet,
+    SdxlHostReadOptions read_options)
 {
-    const auto identity = verified_source ? *verified_source : file_content_identity(base_path);
+    const std::filesystem::path base_path = identity.path;
     return [this, base_path, target_dtype, want_embedded_vae, identity, include_unet, read_options](
                ModelPool::Preparation& preparation) {
         identity.require_current();
@@ -1039,9 +1036,9 @@ SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
             read_cached_payloads(*registry_, base_path, target_dtype, identity.sha256);
         const bool had = cached.complete();
         auto ck = std::make_shared<const SDXLCheckpoint>(
-            load_sdxl_checkpoint(base_path, target_dtype, want_embedded_vae,
+            load_sdxl_checkpoint(identity, target_dtype, want_embedded_vae,
                                  preparation,
-                                 &cached, identity, include_unet, read_options));
+                                 &cached, include_unet, read_options));
         // Persist on a miss OR when this load materialised an embedded VAE the cache lacked — else the VAE
         // payload would recompute on every load forever (#14/#15). persist is idempotent.
         if (include_unet && (!had || (ck->vae_payload.valid() && !cached.vae.valid())))
@@ -1053,7 +1050,7 @@ SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
 SDXLCheckpointPayloads Dispatcher::sdxl_payloads_for(std::string_view label) const {
     auto e = registry_->find_checkpoint(label);
     if (!e) return SDXLCheckpointPayloads{};
-    return payloads_for_path(*registry_, e->path, config_.inference_dtype);
+    return payloads_for_entry(*registry_, *e, config_.inference_dtype);
 }
 
 namespace {
@@ -1112,10 +1109,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
             throw std::runtime_error("checkpoint '" + name + "' is not an SDXL one");
         }
-        const auto source = cached_only ? known_file_content_identity(entry->path)
-            : std::optional<FileContentIdentity>{file_content_identity(entry->path)};
-        if (!source) return std::shared_ptr<PreparedSdxlWeights>{};
-        next->base = *source;
+        next->base = content_identity(*entry);   // (the registry's hash: nothing is hashed here)
         next->label = entry->name;
         next->inference_dtype = config_.inference_dtype;
         next->unet_tuning = runtime_tuning().sdxl;
@@ -1130,15 +1124,16 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             requested_vae_dtype = compute_dtype_from_string(req.vae_dtype, c10::kFloat);
         next->vae_dtype = global_vae_cache().effective_dtype(!chosen.empty(), requested_vae_dtype);
         if (!chosen.empty()) {
+            // (a Ready unit: intake refused a job whose VAE is not. Absent now means the file was
+            // removed or replaced since.)
             const auto path = resolve_vae_path(chosen, config_.vaes_dir);
-            ModelSource vae_source(path);
-            next->verified_vae_source = vae_source;
-            if (const auto known = vae_source.known_content_tag()) {
-                next->vae_commitment = *known;
-                next->verified_vae_source = std::move(vae_source);
-            } else {
-                next->vae_commitment = "unresolved-vae:" + std::to_string(owner.attempt_id());
+            const auto unit = registry_->ready_file(path);
+            if (!unit) {
+                if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
+                throw std::runtime_error("unknown model: " + path.filename().string());
             }
+            next->verified_vae_source = ModelSource(content_identity(*unit));
+            next->vae_commitment = unit->sha256;
         }
         for (const auto& request : req.loras) {
             auto lora = registry_->find_lora(request.name);
@@ -1151,10 +1146,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                 if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
                 throw std::runtime_error(*why);
             }
-            const auto identity = cached_only ? known_file_content_identity(lora->path)
-                : std::optional<FileContentIdentity>{file_content_identity(lora->path)};
-            if (!identity) return std::shared_ptr<PreparedSdxlWeights>{};
-            resolved_loras.push_back({*identity, request.name, request.scale});
+            resolved_loras.push_back({content_identity(*lora), request.name, request.scale});
         }
         return next;
     };
@@ -1214,8 +1206,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             if (cached_only || resolved_loras.size() < 2) {
                 for (std::size_t i = 0; i < resolved_loras.size(); ++i) {
                     const auto& lora = resolved_loras[i];
-                    masters[i] = lora_master_handle(lora.source.path, ModelFamily::SDXL, lora.name, cached_only,
-                        cached_only ? std::nullopt : std::optional<FileContentIdentity>{lora.source});
+                    masters[i] = lora_master_handle(lora.source, ModelFamily::SDXL, lora.name, cached_only);
                 }
             } else {
                 auto* transaction = ModelPool::current_transaction();
@@ -1237,8 +1228,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                                     load_context.attempt_id);
                             CpuMeter::Scope cpu(stage_load_stage_id());
                             const auto& lora = resolved_loras[i];
-                            masters[i] = lora_master_handle(lora.source.path, ModelFamily::SDXL, lora.name, false,
-                                std::optional<FileContentIdentity>{lora.source});
+                            masters[i] = lora_master_handle(lora.source, ModelFamily::SDXL, lora.name);
                         } catch (...) { failures[i] = std::current_exception(); }
                         if (load_context.active) {
                             timed[i] = take_stage_timed_intervals();
@@ -1266,8 +1256,8 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                 const auto key = pool_key(next->base, "");
                 next->checkpoint_master = ModelCache::system().pool_for(key.type()).get(key);
                 if (!next->checkpoint_master && !cached_only) {
-                    auto loader = make_clean_sdxl_loader(next->base.path, config_.inference_dtype,
-                                                        next->embedded_vae, !next->unet_blocks, read_options, next->base);
+                    auto loader = make_clean_sdxl_loader(next->base, config_.inference_dtype,
+                                                        next->embedded_vae, !next->unet_blocks, read_options);
                     next->checkpoint_master = load_sdxl_checkpoint_master(
                         next->base, next->inference_dtype, next->embedded_vae, loader, !next->unet_blocks);
                 }
@@ -1469,14 +1459,14 @@ void Dispatcher::load_checkpoint_for(GenerateParams& req, const std::string& job
 }
 
 ContentKey Dispatcher::warm_sdxl_checkpoint_key(const ModelEntry& entry) const {
-    return sdxl_checkpoint_pool_key(file_content_identity(entry.path),
+    return sdxl_checkpoint_pool_key(content_identity(entry),
         config_.inference_dtype, config_.vae_sdxl_default.empty(), {});
 }
 
 std::shared_ptr<ModelBase> Dispatcher::warm_sdxl_checkpoint_host(const ModelEntry& entry) {
     const bool embedded = config_.vae_sdxl_default.empty();
-    const auto identity = file_content_identity(entry.path);
-    const auto loader = make_clean_sdxl_loader(entry.path, config_.inference_dtype, embedded);
+    const auto identity = content_identity(entry);
+    const auto loader = make_clean_sdxl_loader(identity, config_.inference_dtype, embedded);
     return load_sdxl_checkpoint_master(identity, config_.inference_dtype, embedded, loader);
 }
 
@@ -1584,7 +1574,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     } else {
         std::vector<std::pair<std::shared_ptr<const Weights>, float>> loras_resolved;
         std::vector<LoraRequest> loras_kept;
-        std::vector<std::filesystem::path> lora_paths;
+        std::vector<FileContentIdentity> lora_sources;   // (each LoRA's registered identity)
         for (const auto& lreq : req.loras) {
             auto le = registry_->find_lora(lreq.name);
             // (Ready, or absent: a file removed or replaced since intake accepted the job)
@@ -1600,14 +1590,14 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             // single lora name); a pool hit emits nothing. The bake still
             // emits its per-LoRA BAKE_LORA rows where the delta is consumed.
             loras_kept.push_back(lreq);
-            lora_paths.push_back(le->path);
+            lora_sources.push_back(content_identity(*le));
         }
         // Read the stack concurrently (see the SDXL identity path for why);
         // the loader gate still bounds concurrent disk reads.
         loras_resolved.resize(loras_kept.size());
         if (loras_kept.size() < 2) {
             for (std::size_t i = 0; i < loras_kept.size(); ++i)
-                loras_resolved[i] = {lora_master(lora_paths[i], want_arch, loras_kept[i].name), loras_kept[i].scale};
+                loras_resolved[i] = {lora_master(lora_sources[i], want_arch, loras_kept[i].name), loras_kept[i].scale};
         } else {
             auto* transaction = ModelPool::current_transaction();
             auto* preparation = HostPreparationScope::current();
@@ -1627,7 +1617,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
                                 load_context.stage_id + "#lora" + std::to_string(i), -1,
                                 load_context.attempt_id);
                         CpuMeter::Scope cpu(stage_load_stage_id());
-                        loras_resolved[i] = {lora_master(lora_paths[i], want_arch, loras_kept[i].name), loras_kept[i].scale};
+                        loras_resolved[i] = {lora_master(lora_sources[i], want_arch, loras_kept[i].name), loras_kept[i].scale};
                     } catch (...) { failures[i] = std::current_exception(); }
                     if (load_context.active) {
                         timed[i] = take_stage_timed_intervals();
@@ -1663,11 +1653,11 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     }
     Pipeline::Bundle bundle;
     if (family == ModelFamily::Moss) {
-        bundle.primary = ModelSource(entry->path);
+        bundle.primary = ModelSource(content_identity(*entry));
         // Only the language model of the Qwen3.5 file: its LM head, MTP head
         // and vision tower are never prepared, read or uploaded.
-        bundle.text_encoder = ModelSource(parts.text_encoder->path).selected({kQwen35Prefix});
-        bundle.vae = ModelSource(parts.vae->path);
+        bundle.text_encoder = ModelSource(content_identity(*parts.text_encoder)).selected({kQwen35Prefix});
+        bundle.vae = ModelSource(content_identity(*parts.vae));
         // A file with its distillation baked in (tools/moss_bake_lora.py) runs
         // as it was distilled, whatever the request asked (owner, 2026-11-24:
         // enforced, never refused): its own steps for the base and any hires
@@ -1685,11 +1675,11 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             // (here, in the job's host preparation: before a reference is decoded or encoded)
             if (!req.ref_images.empty())
                 throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant takes no reference pictures");
-            bundle.moss_distill_time = ModelSource(parts.moss_distill_time->path);
+            bundle.moss_distill_time = ModelSource(content_identity(*parts.moss_distill_time));
             // The distillation adapter rides the stack, after the request's own
             // LoRAs, at its trained strength.
             req.resolved_loras.emplace_back(
-                lora_master(parts.moss_distill_lora->path, ModelFamily::Moss, entry->name + "#dmd"), 1.0f);
+                lora_master(content_identity(*parts.moss_distill_lora), ModelFamily::Moss, entry->name + "#dmd"), 1.0f);
         }
         // Reference pictures are read through the edit adapter: it rides the
         // stack of every request that carries them, after the request's own
@@ -1697,37 +1687,37 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         // burrow has none: validate_init_image_support.)
         if (parts.moss_edit_adapter)
             req.resolved_loras.emplace_back(
-                lora_master(parts.moss_edit_adapter->path, ModelFamily::Moss, entry->name + "#edit"), 1.0f);
+                lora_master(content_identity(*parts.moss_edit_adapter), ModelFamily::Moss, entry->name + "#edit"), 1.0f);
     } else if (family == ModelFamily::ZImage || family == ModelFamily::Flux2 || family == ModelFamily::Anima) {
-        bundle.primary = ModelSource(entry->path);
-        bundle.vae          = ModelSource(parts.vae->path);
-        bundle.text_encoder = ModelSource(parts.text_encoder->path);
+        bundle.primary = ModelSource(content_identity(*entry));
+        bundle.vae          = ModelSource(content_identity(*parts.vae));
+        bundle.text_encoder = ModelSource(content_identity(*parts.text_encoder));
     } else if (family == ModelFamily::MinimaxH3) {
         // ALL FOUR H3 weight files out of the shared checkpoint cache. Opening
         // any of them per job puts a cold disk read on the critical path, and
         // the set is ~34 GiB — the video VAE alone is 5.2.
-        bundle.primary      = ModelSource(entry->path);
+        bundle.primary      = ModelSource(content_identity(*entry));
         // Per-request text encoder (bot-selected, e.g. by video quality), else
         // the INI default. A different file is a different ModelSource, so the
         // two encoders keep separate host masters and both stay warm.
-        bundle.text_encoder = ModelSource(parts.text_encoder->path);
+        bundle.text_encoder = ModelSource(content_identity(*parts.text_encoder));
         // Say which one, every job. "Which encoder did this clip use" was
         // unanswerable from the log (the load line prints the label, and an
         // embedding-cache hit prints nothing at all).
         spdlog::info("[h3] text encoder for this job: {} ({})",
                      bundle.text_encoder.path().filename().string(),
                      req.text_encoder_override.empty() ? "INI default" : "per-request override");
-        bundle.vae          = ModelSource(parts.vae->path);
-        bundle.audio_vae    = ModelSource(parts.audio_vae->path);
+        bundle.vae          = ModelSource(content_identity(*parts.vae));
+        bundle.audio_vae    = ModelSource(content_identity(*parts.audio_vae));
         if (parts.h3_vdn_branch) {
-            bundle.h3_vdn_branch = ModelSource(parts.h3_vdn_branch->path);
-            bundle.h3_vdn_adapter = ModelSource(parts.h3_vdn_adapter->path);
+            bundle.h3_vdn_branch = ModelSource(content_identity(*parts.h3_vdn_branch));
+            bundle.h3_vdn_adapter = ModelSource(content_identity(*parts.h3_vdn_adapter));
             bundle.h3_auxiliary_identity = ":vdn:" + bundle.h3_vdn_branch.content_tag() +
                 ":" + bundle.h3_vdn_adapter.content_tag() +
                 (runtime_tuning().h3_vdn_fp8_out ? ":fp8-out" : ":native-out");
         }
         if (parts.h3_adaln_grid) {
-            bundle.h3_adaln_curve_grid = ModelSource(parts.h3_adaln_grid->path);
+            bundle.h3_adaln_curve_grid = ModelSource(content_identity(*parts.h3_adaln_grid));
             (void)bundle.h3_adaln_curve_grid.content_tag();
         }
     } else if (family == ModelFamily::LTX) {
@@ -1752,13 +1742,13 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         // A separate pool because the set is ~39 GiB and a video burrow wants all
         // of it hot for the life of the process. Sharing the checkpoint cache
         // would let SDXL traffic evict it by LRU and hand the cold read back.
-        bundle.primary         = ModelSource(entry->path);
-        bundle.text_encoder    = ModelSource(parts.text_encoder->path);
-        bundle.text_projection = ModelSource(parts.text_projection->path);
+        bundle.primary         = ModelSource(content_identity(*entry));
+        bundle.text_encoder    = ModelSource(content_identity(*parts.text_encoder));
+        bundle.text_projection = ModelSource(content_identity(*parts.text_projection));
         bundle.text_connectors = bundle.primary.selected({
             "model.diffusion_model.video_embeddings_connector.",
             "model.diffusion_model.audio_embeddings_connector."});
-        bundle.vae             = ModelSource(parts.vae->path);
+        bundle.vae             = ModelSource(content_identity(*parts.vae));
     } else if (family == ModelFamily::SDXL) {
         if (!prepared)
             throw std::logic_error("SDXL execution requires a prepared model identity");

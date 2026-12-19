@@ -561,7 +561,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
     if (!text_) {
         auto loaded = ltx_text_cache().get(
             payload, device_, dtype_, "ltx_gemma", "LTX-Gemma3",
-            /*evict_priority=*/1.0, gs.path(),
+            /*evict_priority=*/1.0,
             [gs, ps](LtxTextEncoder& m, torch::Device dev, c10::ScalarType dt,
                      const std::shared_ptr<const Weights>& host_w) {
                 // Cold disk read + H2D of the Gemma text encoder — its own timed
@@ -636,7 +636,7 @@ LtxConnector& LtxPipeline::load_conn() {
     TORCH_CHECK(source, "LTX connector has no prepared source");
     const auto payload = payload_hash_of(source.content_tag() + ":ltx_conn");
     const auto loaded = ltx_conn_cache().get(payload, device_, dtype_, "ltx_connector", "LTX-Connector",
-        0.25, source.path(),
+        0.25,
         [source](LtxConnector& model, torch::Device device, c10::ScalarType dtype,
                  const std::shared_ptr<const Weights>& master) {
             TORCH_CHECK(master, "LTX connector requires prepared host weights");
@@ -659,7 +659,7 @@ LtxConnector& LtxPipeline::load_audio_conn() {
     TORCH_CHECK(source, "LTX audio connector has no prepared source");
     const auto payload = payload_hash_of(source.content_tag() + ":ltx_aconn");
     const auto loaded = ltx_audio_conn_cache().get(payload, device_, dtype_, "ltx_audio_connector", "LTX-AudioConnector",
-        0.25, source.path(),
+        0.25,
         [source](LtxConnector& model, torch::Device device, c10::ScalarType dtype,
                  const std::shared_ptr<const Weights>& master) {
             TORCH_CHECK(master, "LTX audio connector requires prepared host weights");
@@ -686,7 +686,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
     const auto payload = payload_hash_of(source.content_tag() + ":ltx_dit" + key);
     const auto loras = req.resolved_loras;
     const auto loaded = ltx_dit_cache().get(payload, device_, dtype_, "ltx_dit", "LTX-DiT" + key,
-        1.0, source.path(),
+        1.0,
         [source, loras, streamed = plan->streamed, depth = plan->prefetch_depth](LtxDiT& model,
             torch::Device device, c10::ScalarType dtype, const std::shared_ptr<const Weights>& master) {
             TORCH_CHECK(master, "LTX DiT requires prepared host weights");
@@ -724,7 +724,6 @@ LtxVideoVAE& LtxPipeline::load_tae() {
     const ModelSource& source = Bundle::part(bundle_.vae, "LTX video VAE");
     const auto payload = payload_hash_of(source.content_tag() + ":ltx_vae");
     const auto loaded = ltx_vae_cache().get(payload, device_, dtype_, "ltx_tae", "LTX-VAE", 0.5,
-        source.path(),
         [](LtxVideoVAE&, torch::Device, c10::ScalarType, const std::shared_ptr<const Weights>&) {
             throw std::logic_error("LTX VAE materialization requires its prepared source master");
         }, "ltx", nullptr,

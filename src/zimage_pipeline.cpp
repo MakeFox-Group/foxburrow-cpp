@@ -411,7 +411,6 @@ struct ZImagePipeline::Impl {
         auto loaded = zimage_dit_cache().get(
             payload, device, inference_dtype, "s3_dit",
             stage_model_or("S3-DiT"), /*evict_priority=*/1.0,
-            bundle.primary.path(),
             [src = bundle.primary, file_prefix, streamed](S3DiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
                 m = S3DiT();
                 auto f = src.read();   // transient: resident params copied out below, then freed
@@ -507,7 +506,6 @@ struct ZImagePipeline::Impl {
         auto loaded = zimage_vae_cache().get(
             payload, device, c10::kFloat, "vae",
             stage_model_or("Z-Image VAE"), /*evict_priority=*/1.0,
-            bundle.vae.path(),
             [src = bundle.vae](FluxAutoencoderKL& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 m = FluxAutoencoderKL();
                 auto f = src.read();   // transient; the master is captured from the module after

@@ -11815,7 +11815,7 @@ STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.
       always has its bundle).
 - [ ] 2.5 (a, b, c WRITTEN 12-19, in build 80; T6 the snapshot's cost is to be measured) `ready_inventory()`: one snapshot for the ops advertisement, the card gates, `ws_push_inventory`,
       REST lists, welcome and status; delta dependants (E5).
-- [ ] 2.6 Job-path hashing removed (C1/C2): `ModelSource` from an entry; `content_digest` cache deleted.
+- [ ] 2.6 (WRITTEN 12-19, not built) Job-path hashing removed (C1/C2): `ModelSource` from an entry; `content_digest` cache deleted.
 - [ ] 2.7 E8: `find_known`, `/loras/detail?include_unhashed=1`; `list_all` folded in.
 Each step: written whole, committed, then ONE build per two or three steps, audit, targeted test on glucose.
 
@@ -12093,3 +12093,21 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   open (one inventory per status frame; a registry change stamp to reuse it is the fix if measured).
 - F7 the MOSS root prefixes are read when asked (a link made or turned after the start counts), once
   per pass, not once per file.
+
+### Tier 3 stage 2.6 as written (12-19, not built): nothing after acceptance hashes a file
+- `content_identity(entry)` / `content_identity(unit, member)` (`model_registry.hpp`): a Ready file's
+  path, hashed version and SHA-256, from the registry; a logic error for a file that is not Ready.
+- `ModelSource` is constructed from that identity only (the path constructor is gone); `content_tag()`
+  returns the registered hash and can no longer hash; `known_content_tag()` is the same for an empty
+  source.
+- DELETED: `FileDigests`, `file_content_identity`, `known_file_content_identity`,
+  `file_content_identity_in_flight`, `remember_file_content_identity` (and the registry's two seeding
+  calls), `DirectoryContentIdentity` + `directory_content_identity` (no caller), the path form of
+  `content_tag`, `ContentKey::of_file` (no caller), the component cache's source-path fallback key and
+  its argument at 20 call sites, the SDXL loader's and the LoRA master's "resolve the digest when not
+  given" branches, the standalone VAE's "unresolved-vae" commitment.
+- Converted: every bundle part (`dispatcher.cpp`), SDXL base / LoRAs / standalone VAE, the other
+  families' LoRA stacks, MOSS's distillation LoRA, edit adapter and full-precision files, the tagger
+  (weights and tags.json sidecar), upscaler (prepare and `is_warm`), background remover, vision
+  embedder, text embedder, the host warmer's two SDXL calls.
+- A part that left since intake: `unknown model: <file>` (ModelNotFound), as 4.7 says.

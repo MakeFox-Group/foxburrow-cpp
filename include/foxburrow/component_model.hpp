@@ -685,9 +685,6 @@ public:
                const char* subkind,
                std::string label,
                double evict_priority,
-               // Identity of the source file. Used ONLY as the fallback key
-               // when the payload hash is invalid; nothing is pinned or held.
-               const std::filesystem::path& src_path,
                const LoadFn& loader,
                const char* family = "sdxl",
                std::shared_ptr<std::size_t> min_bytes = nullptr,
@@ -728,7 +725,7 @@ public:
                bool private_copy = false)
     {
         remember_slot(subkind);
-        const ContentKey key = key_for(payload, dtype, subkind, family, label, src_path);
+        const ContentKey key = key_for(payload, dtype, subkind, family, label);
 
         // ONE master store, for every family.
         //
@@ -867,14 +864,11 @@ private:
 
     static ContentKey key_for(const ComponentPayloadHash& payload, c10::ScalarType dtype,
                               const char* subkind, const char* family,
-                              const std::string& label, const std::filesystem::path& src)
+                              const std::string& label)
     {
-        ComponentPayloadHash base = payload;
-        if (!base.valid()) {
-            if (src.empty())
-                throw std::invalid_argument("component cache requires verified content identity");
-            base = payload_hash_of(content_tag(src) + ":" + subkind);
-        }
+        // (the payload is built from the source's registered hash: no file is hashed for a key)
+        if (!payload.valid()) throw std::invalid_argument("component cache requires verified content identity");
+        const ComponentPayloadHash& base = payload;
         ContentKey k;
         // The ref carries the FAMILY, which is what ModelType::of() reads to
         // resolve the pool -- so `types = ltx` really does claim these masters.

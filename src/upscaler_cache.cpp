@@ -246,7 +246,11 @@ std::shared_ptr<ModelBase> UpscalerCache::prepare(const std::string& requested) 
             return pinned_.count(kk) > 0;
         };
 
-    const auto source = file_content_identity(path);
+    // (the unit's registered identity: resolve() found it Ready a moment ago; gone now is the
+    // file removed since)
+    const auto unit = ready_unit(ModelKind::Upscaler, name);
+    if (!unit || unit->path != path) throw std::runtime_error("unknown model: " + name);
+    const auto source = content_identity(*unit);
     ContentKey key;
     key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler, name};
     key.hash = payload_hash_of(source.sha256 + ":rrdbnet:fp16:channels-last");
@@ -268,19 +272,14 @@ bool UpscalerCache::is_warm(const std::string& requested) {
         name = default_unit_name(ModelKind::Upscaler);
         if (name.empty()) return false;
     }
-    const auto path = resolve(name);
-    if (path.empty()) return false;
-    // "Warm" means this prep will not read the disk itself. A peer that is
-    // hashing or producing the same master right now (the first hires jobs
-    // after a boot arrive together) makes ours a latch wait, not a read;
-    // counting it on the cpu_load lane parked a 67 MB upscaler behind 5 GB
-    // checkpoint reads for 26 s (maltose 2026-09-22 05:09).
-    if (file_content_identity_in_flight(path)) return true;
-    const auto known = known_file_content_identity(path);
-    if (!known) return false;
+    const auto unit = ready_unit(ModelKind::Upscaler, name);
+    if (!unit) return false;
+    // "Warm" means this prep will not read the disk itself: the master is in the pool, or a peer
+    // is producing it right now (the first hires jobs after a boot arrive together) and ours is a
+    // latch wait, not a read. The key is the unit's registered hash: nothing is hashed to ask.
     ContentKey key;
     key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler, name};
-    key.hash = payload_hash_of(known->sha256 + ":rrdbnet:fp16:channels-last");
+    key.hash = payload_hash_of(unit->sha256 + ":rrdbnet:fp16:channels-last");
     auto& pool = ModelCache::system().pool_for(key.type());
     return static_cast<bool>(pool.get(key)) || pool.producing(key);
 }

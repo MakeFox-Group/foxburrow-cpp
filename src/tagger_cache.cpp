@@ -206,6 +206,7 @@ struct ResolvedTaggerFiles {
     std::string kind;                       // "pilot2" or "jtp3"
     std::filesystem::path weights;
     std::filesystem::path tags_json;        // only for pilot2; empty for jtp3
+    ModelEntry unit;                        // the registry's Ready unit: its files' identities
 };
 
 // (the registry's unit: PILOT2 has its tags.json beside the weights, JTP-3 carries its own)
@@ -213,8 +214,8 @@ ResolvedTaggerFiles resolve_tagger(const std::string& name) {
     const auto unit = ready_unit(ModelKind::Tagger, name);
     if (!unit) return {};
     for (const auto& sidecar : unit->sidecars)
-        if (sidecar.path.filename() == "tags.json") return {"pilot2", unit->path, sidecar.path};
-    return {"jtp3", unit->path, {}};
+        if (sidecar.path.filename() == "tags.json") return {"pilot2", unit->path, sidecar.path, *unit};
+    return {"jtp3", unit->path, {}, *unit};
 }
 
 }  // namespace
@@ -294,10 +295,10 @@ std::shared_ptr<ModelBase> TaggerCache::prepare(const std::string& requested) {
     }
     const auto resolved = resolve_tagger(name);
     if (resolved.kind.empty()) throw std::runtime_error("tagger not found: " + name);
-    const ModelSource source(resolved.weights);
+    const ModelSource source(content_identity(resolved.unit, resolved.weights));
     const auto source_digest = source.content_tag();
     const auto labels = resolved.tags_json.empty() ? std::optional<FileContentIdentity>{}
-        : std::optional<FileContentIdentity>{file_content_identity(resolved.tags_json)};
+        : std::optional<FileContentIdentity>{content_identity(resolved.unit, resolved.tags_json)};
     ContentKey key;
     key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Tagger, name};
     const auto dtype = resolved.kind == "pilot2" ? c10::kHalf : c10::kBFloat16;

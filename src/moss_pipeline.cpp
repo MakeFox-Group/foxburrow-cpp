@@ -129,11 +129,19 @@ std::shared_ptr<const MossFullPrecision> moss_full_precision_of(const std::files
             throw std::runtime_error("MOSS: [moss-full-precision] " + file + " is relative and [dirs] moss is not set");
         return settings.dir / path;
     };
+    // (each a Ready file of the registry: intake refused a job whose full-precision files are not.
+    // Absent now means removed or replaced since.)
+    const auto source = [&](const std::string& file) {
+        const auto path = resolve(file);
+        const auto entry = ready_file(path);
+        if (!entry) throw std::runtime_error("unknown model: " + path.filename().string());
+        return ModelSource(content_identity(*entry));
+    };
     auto full = std::make_shared<MossFullPrecision>();
     // Only the blocks: a stack merges into nothing else at full precision.
-    full->weights = ModelSource(resolve(found->second.weights)).selected({"layers."});
+    full->weights = source(found->second.weights).selected({"layers."});
     for (const auto& [file, strength] : found->second.loras)
-        full->loras.emplace_back(ModelSource(resolve(file)), strength);
+        full->loras.emplace_back(source(file), strength);
     return full;
 }
 
@@ -1553,7 +1561,7 @@ Qwen35TextEncoder& MossPipeline::load_text(const PreparedGenerateHost& prepared)
     const auto config = text_config_of(prepared.bundle.text_encoder);
     ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, stage_model_or("MOSS-Qwen3.5"));
     auto loaded = moss_text_cache().get(master->key().hash, impl_->device, impl_->dtype, "moss_text",
-        stage_model_or("MOSS-Qwen3.5"), 0.4, prepared.bundle.text_encoder.path(),
+        stage_model_or("MOSS-Qwen3.5"), 0.4,
         [config](Qwen35TextEncoder& model, torch::Device device, c10::ScalarType dtype,
                  const std::shared_ptr<const Weights>& host) {
             if (!host) throw std::logic_error("MOSS text encoder has no prepared master");
@@ -1652,7 +1660,7 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
     if (streamed) streamed_bytes = master->weights.bytes_under("layers.");
     ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("MOSS-DiT"));
     auto loaded = moss_dit_cache().get(payload, impl_->device, impl_->dtype, "moss_dit",
-        stage_model_or("MOSS-DiT"), 0.5, prepared.bundle.primary.path(),
+        stage_model_or("MOSS-DiT"), 0.5,
         [config, streamed, baked_key](MossDiT& model, torch::Device device, c10::ScalarType dtype,
                            const std::shared_ptr<const Weights>& host) {
             if (!host) throw std::logic_error("MOSS DiT has no prepared master");
@@ -1738,7 +1746,7 @@ Flux2VAE& MossPipeline::load_vae() {
     if (!source) throw std::logic_error("MOSS has no VAE source");
     ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("MOSS-VAE"));
     auto loaded = moss_vae_cache().get(vae_payload(source), impl_->device, torch::kFloat32, "moss_vae",
-        stage_model_or("MOSS-VAE"), 1.0, source.path(),
+        stage_model_or("MOSS-VAE"), 1.0,
         [](Flux2VAE& model, torch::Device device, c10::ScalarType dtype, const std::shared_ptr<const Weights>& host) {
             if (!host) throw std::logic_error("MOSS VAE has no prepared master");
             ShapeModuleConstructionScope shape;

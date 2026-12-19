@@ -183,7 +183,7 @@ std::shared_ptr<ModelBase> BgremoverCache::prepare(const std::string& requested,
     if (!unit) throw std::runtime_error("bgremover not found: '" + name + "'");
     const auto& path = unit->path;
 
-    const ModelSource source(path);
+    const ModelSource source(content_identity(*unit));
     ContentKey key;
     key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Bgremover, name};
     key.hash = component_representation_hash(payload_hash_of(source.content_tag()), dtype, "birefnet");

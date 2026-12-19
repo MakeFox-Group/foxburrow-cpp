@@ -485,7 +485,7 @@ std::shared_ptr<ModelBase> TextEmbedderCache::prepare(const std::string& request
     if (!unit) throw std::runtime_error("text embedder not found: '" + name + "'");
     const auto dir = unit->path.parent_path();
 
-    const ModelSource source(dir / "model.safetensors");
+    const ModelSource source(content_identity(*unit, dir / "model.safetensors"));
     ContentKey key;
     key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Qwen3TextEmbedder, name};
     // (the file's content names it; the label says which of the two forms it is)

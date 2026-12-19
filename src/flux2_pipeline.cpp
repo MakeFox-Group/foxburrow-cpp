@@ -323,7 +323,6 @@ struct Flux2Pipeline::Impl {
         auto loaded = flux2_dit_cache().get(
             payload, device, inference_dtype, "flux2_dit",
             stage_model_or("Flux2 DiT"), /*evict_priority=*/1.0,
-            bundle.primary.path(),
             [src = bundle.primary, streamed](Flux2DiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
                 auto f = src.read();   // transient
                 Klein9BParams params;   // klein-9b-kv has identical arch to klein-9b
@@ -413,7 +412,6 @@ struct Flux2Pipeline::Impl {
         auto loaded = flux2_vae_cache().get(
             payload, device, torch::kFloat32, "vae",
             stage_model_or("Flux2 VAE"), /*evict_priority=*/1.0,
-            bundle.vae.path(),
             [src = bundle.vae](Flux2VAE& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 m = Flux2VAE();
                 m->to(dev);

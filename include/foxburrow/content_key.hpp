@@ -100,8 +100,6 @@ struct ContentKey {
     // Identity of a model that IS a file. The digest covers the file's bytes,
     // so the same file reached by two paths -- or requested under two
     // checkpoint labels -- is one master with one residency entry.
-    [[nodiscard]] static ContentKey of_file(const ModelRef&,
-                                            const std::filesystem::path&);
 
     // Identity of a bake. Distinct from the base by construction: different
     // weights, different key, own pool entry and own eviction priority.

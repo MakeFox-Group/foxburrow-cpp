@@ -37,15 +37,14 @@ struct SdxlHostReadOptions {
 // fields are populated.
 // `include_unet=false` loads only conditioning/VAE masters and returns a null
 // UNet with a distinct verified descriptor commitment, never a partial tensor bag.
-// `source_identity` binds cached payloads and disk bytes to one verified file;
-// when omitted, the loader resolves the full file digest before reading.
+// `source` (a Ready file's registered identity) binds cached payloads and disk bytes to one
+// verified file.
 SDXLCheckpoint load_sdxl_checkpoint(
-    const std::filesystem::path& path,
+    const FileContentIdentity& source,
     c10::ScalarType target_dtype,
     bool want_embedded_vae,
     ModelPool::Preparation& preparation,
     const SDXLCheckpointPayloads* cached_payloads = nullptr,
-    std::optional<FileContentIdentity> source_identity = std::nullopt,
     bool include_unet = true, SdxlHostReadOptions read_options = {});
 
 // Set the worker-thread count load_sdxl_checkpoint's phase-2 fans out

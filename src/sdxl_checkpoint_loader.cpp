@@ -86,14 +86,14 @@ int materialise_threads() {
 }
 
 SDXLCheckpoint load_sdxl_checkpoint(
-    const std::filesystem::path& path,
+    const FileContentIdentity& identity,
     c10::ScalarType target_dtype,
     bool want_embedded_vae,
     ModelPool::Preparation& preparation,
     const SDXLCheckpointPayloads* cached_payloads,
-    std::optional<FileContentIdentity> source_identity,
     bool include_unet, SdxlHostReadOptions read_options)
 {
+    const std::filesystem::path& path = identity.path;
     using clk = std::chrono::steady_clock;
     auto ms_since = [](clk::time_point a) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -118,7 +118,6 @@ SDXLCheckpoint load_sdxl_checkpoint(
     // Resolve shared preparation before opening tensor storage. A warm or
     // already-in-progress component contributes no disk range or new slab.
     const auto t_open_begin = clk::now();
-    const auto identity = source_identity ? *source_identity : file_content_identity(path);
     const std::array<const char*, 4> prefixes{kPrefixUnet, kPrefixClipL, kPrefixClipG, kPrefixVae};
     const std::array<ComponentPayloadHash, 4> known = cached_payloads
         ? std::array{cached_payloads->unet, cached_payloads->clip_l,

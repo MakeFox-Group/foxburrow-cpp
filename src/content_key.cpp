@@ -4,17 +4,6 @@
 
 namespace foxburrow {
 
-ContentKey ContentKey::of_file(const ModelRef& ref,
-                               const std::filesystem::path& path) {
-    // Full verified bytes, qualified by component. The shared digest cache
-    // checks versions on warm queries without re-reading model data.
-    ContentKey k;
-    k.ref  = ref;
-    k.hash = payload_hash_of(content_tag(path) + ":" +
-                             std::string(to_string(ref.subkind)));
-    return k;
-}
-
 ContentKey ContentKey::of_bake(const ContentKey& base,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& loras) {
     // A bake produces DIFFERENT WEIGHTS, so it is a different model: its own

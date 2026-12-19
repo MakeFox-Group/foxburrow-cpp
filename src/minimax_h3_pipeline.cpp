@@ -452,7 +452,7 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text(const PreparedGenerateHost& p
         const int te_depth = plan->prefetch_depth;
         auto loaded = h3_text_cache().get(
             payload, device_, dtype_, "h3_text", "H3-Qwen3VL",
-            /*evict_priority=*/0.4, ts.path(),
+            /*evict_priority=*/0.4,
             [ts, stream_te, te_depth, include_vision](MinimaxH3TextEncoder& m, torch::Device dev,
                                       c10::ScalarType dt,
                                       const std::shared_ptr<const Weights>& host_w) {
@@ -554,8 +554,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         const auto loras = req.prepared_host->loras;
         const bool streamed = plan->streamed;
         const int depth = plan->prefetch_depth;
-        auto loaded = h3_dit_cache().get(payload, device_, dtype_, "h3_dit", "H3-DiT", 0.5,
-            ds.path(), [ds, sources, loras, streamed, depth](MinimaxH3DiT& model, torch::Device device,
+        auto loaded = h3_dit_cache().get(payload, device_, dtype_, "h3_dit", "H3-DiT", 0.5, [ds, sources, loras, streamed, depth](MinimaxH3DiT& model, torch::Device device,
                 c10::ScalarType dtype, const std::shared_ptr<const Weights>& host) {
                 ComponentLoadScope load_scope(StageKind::LOAD_DIT, "H3-DiT");
                 if (!host) throw std::logic_error("H3 DiT has no prepared host master");
@@ -640,7 +639,7 @@ MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
     if (!vvae_) {
         auto loaded = h3_vvae_cache().get(
             payload, device_, dtype_, "h3_video_vae", "H3-VideoVAE",
-            /*evict_priority=*/0.5, vs.path(),
+            /*evict_priority=*/0.5,
             [vs](MinimaxH3VideoVAE& m, torch::Device dev, c10::ScalarType,
                  const std::shared_ptr<const Weights>& host_w) {
                 ComponentLoadScope _ls(StageKind::LOAD_VAE, "H3-VideoVAE");
@@ -730,7 +729,7 @@ MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
             payload, device_, dtype_, "h3_audio_vae", "H3-AudioVAE",
             // 0.6 GiB that runs once per job — but it is also the cheapest thing
             // on the card to keep, so it sits mid-table rather than lowest.
-            /*evict_priority=*/0.35, as.path(),
+            /*evict_priority=*/0.35,
             // The pipeline dtype is deliberately ignored: see the fp32 note below.
             [as](MinimaxH3AudioVAE& m, torch::Device dev, c10::ScalarType,
                  const std::shared_ptr<const Weights>& host_w) {

@@ -7,10 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
-#include <mutex>
-#include <optional>
 #include <stdexcept>
-#include <unordered_map>
 
 namespace foxburrow {
 
@@ -59,85 +56,9 @@ std::string ContentDigest::finish() {
     return hex;
 }
 
-namespace {
-struct DigestCell {
-    std::mutex mu;
-    std::optional<FileContentIdentity> identity;
-};
-class FileDigests {
-public:
-    std::shared_ptr<DigestCell> cell(const std::filesystem::path& path) {
-        std::lock_guard lock(mu_);
-        auto& value = cells_[path.string()];
-        if (!value) value = std::make_shared<DigestCell>();
-        return value;
-    }
-    std::shared_ptr<DigestCell> find(const std::filesystem::path& path) {
-        std::lock_guard lock(mu_);
-        const auto it = cells_.find(path.string());
-        return it == cells_.end() ? nullptr : it->second;
-    }
-private:
-    std::mutex mu_;
-    std::unordered_map<std::string, std::shared_ptr<DigestCell>> cells_;
-};
-// Never destroyed: a background thread may still be asking when static teardown starts.
-FileDigests& file_digests() { static auto* cache = new FileDigests; return *cache; }
-
-std::vector<std::filesystem::path> directory_files(const std::filesystem::path& root) {
-    std::vector<std::filesystem::path> files;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
-        // (the registry's own file and its writes in progress, .fpcache.<pid>.<n>.tmp: no part of the model)
-        if (entry.path().filename().string().rfind(".fpcache", 0) == 0) continue;
-        if (entry.is_regular_file()) files.push_back(entry.path());
-    }
-    std::sort(files.begin(), files.end());
-    return files;
-}
-}  // namespace
-
 void FileContentIdentity::require_current() const {
     if (FileVersion::read(path) != version)
         throw std::runtime_error("model source changed after content resolution: " + path.string());
-}
-
-FileContentIdentity file_content_identity(const std::filesystem::path& path) {
-    const auto canonical = std::filesystem::canonical(path);
-    const auto cell = file_digests().cell(canonical);
-    std::lock_guard lock(cell->mu);
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        const auto version = FileVersion::read(canonical);
-        if (!version) throw std::runtime_error("cannot resolve model content: " + canonical.string());
-        if (cell->identity && cell->identity->version == version) return *cell->identity;
-        const auto hashes = compute_safetensors_hashes(canonical);
-        if (!hashes || hashes->file_version != version || FileVersion::read(canonical) != version)
-            continue;
-        cell->identity = FileContentIdentity{canonical, *version, hashes->sha256_full};
-        return *cell->identity;
-    }
-    throw std::runtime_error("cannot verify stable model content: " + canonical.string());
-}
-
-std::optional<FileContentIdentity> known_file_content_identity(const std::filesystem::path& path) {
-    std::error_code error;
-    const auto canonical = std::filesystem::canonical(path, error);
-    if (error) return std::nullopt;
-    const auto cell = file_digests().find(canonical);
-    if (!cell) return std::nullopt;
-    std::unique_lock lock(cell->mu, std::try_to_lock);
-    if (!lock || !cell->identity || FileVersion::read(canonical) != cell->identity->version)
-        return std::nullopt;
-    return cell->identity;
-}
-
-bool file_content_identity_in_flight(const std::filesystem::path& path) {
-    std::error_code error;
-    const auto canonical = std::filesystem::canonical(path, error);
-    if (error) return false;
-    const auto cell = file_digests().find(canonical);
-    if (!cell) return false;
-    std::unique_lock lock(cell->mu, std::try_to_lock);
-    return !lock;
 }
 
 std::string read_versioned_text(const std::filesystem::path& path, const FileVersion& version) {
@@ -153,67 +74,6 @@ std::string read_versioned_text(const std::filesystem::path& path, const FileVer
         FileVersion::read(path) != version)
         throw std::runtime_error("model text changed or failed while reading: " + path.string());
     return text;
-}
-
-void remember_file_content_identity(const std::filesystem::path& path,
-                                    const FileVersion& version,
-                                    const std::string& sha256) {
-    if (!is_sha256_digest(sha256))
-        throw std::invalid_argument("invalid verified SHA-256 digest");
-    std::error_code error;
-    const auto canonical = std::filesystem::canonical(path, error);
-    if (error) return;
-    const auto cell = file_digests().cell(canonical);
-    std::lock_guard lock(cell->mu);
-    if (FileVersion::read(canonical) == version)
-        cell->identity = FileContentIdentity{canonical, version, sha256};
-}
-
-DirectoryContentIdentity directory_content_identity(const std::filesystem::path& root) {
-    DirectoryContentIdentity identity;
-    identity.root = std::filesystem::canonical(root);
-    ContentDigest digest;
-    digest.field("foxburrow-directory-v1");
-    const auto files = directory_files(identity.root);
-    if (files.empty()) throw std::runtime_error("model directory contains no files: " + root.string());
-    digest.integer(files.size());
-    for (const auto& path : files) {
-        auto file = file_content_identity(path);
-        digest.field(path.lexically_relative(identity.root).generic_string());
-        digest.field(file.sha256);
-        // Preserve the lexical path to detect retargeted symlinks as well.
-        file.path = path;
-        identity.files.push_back(std::move(file));
-    }
-    identity.sha256 = digest.finish();
-    identity.require_current();
-    return identity;
-}
-
-void DirectoryContentIdentity::require_current() const {
-    const auto paths = directory_files(root);
-    if (paths.size() != files.size())
-        throw std::runtime_error("model directory changed after content resolution: " + root.string());
-    for (std::size_t i = 0; i < paths.size(); ++i) {
-        if (paths[i] != files[i].path)
-            throw std::runtime_error("model directory changed after content resolution: " + root.string());
-        files[i].require_current();
-    }
-}
-
-void DirectoryContentIdentity::require_member(const std::filesystem::path& path,
-                                               const FileVersion& version) const {
-    if (member_version(path) != version)
-        throw std::runtime_error("model shard differs from resolved content: " + path.string());
-}
-
-FileVersion DirectoryContentIdentity::member_version(const std::filesystem::path& path) const {
-    const auto found = std::find_if(files.begin(), files.end(), [&](const auto& file) {
-        return file.path == path;
-    });
-    if (found == files.end())
-        throw std::runtime_error("file is absent from resolved model source: " + path.string());
-    return found->version;
 }
 
 }  // namespace foxburrow

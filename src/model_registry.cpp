@@ -2317,7 +2317,6 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
         if (size_mtime_match && (schema_ok || migrate) && !row->sha256.empty()) {
             // A complete digest at this exact file version is reusable.
             e->sha256 = row->sha256;
-            remember_file_content_identity(e->path, *e->file_version, e->sha256);
             auto sd = row->extras.find("sha256_data");
             if (sd != row->extras.end()) e->sha256_data = sd->second;
 
@@ -3033,7 +3032,6 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         }
         if (FileVersion::read(work.path) != before)
             throw std::runtime_error("source changed while reading");
-        remember_file_content_identity(work.path, *before, work.sha256);
         work.status = HashStatus::Ready;
         auto row = fingerprint_row(work);
         if (work.kind == ModelKind::Unknown) row.extras["why"] = unknown_reason;
@@ -3729,6 +3727,23 @@ std::string default_unit_name(ModelKind kind) {
                                  : kind == ModelKind::Tagger ? "JTP-3"
                                  : kind == ModelKind::BgRemover ? "RMBG-2.0" : "";
     return std::find(names.begin(), names.end(), usual) != names.end() ? std::string(usual) : names.front();
+}
+
+FileContentIdentity content_identity(const ModelEntry& entry) {
+    if (entry.status != HashStatus::Ready || !entry.file_version || entry.sha256.empty())
+        throw std::logic_error("file has no registered identity (it is not a Ready file): " + entry.path.string());
+    return FileContentIdentity{entry.path, *entry.file_version, entry.sha256};
+}
+
+FileContentIdentity content_identity(const ModelEntry& unit, const std::filesystem::path& member) {
+    if (member == unit.path) return content_identity(unit);
+    for (const auto& sidecar : unit.sidecars)
+        if (sidecar.path == member) {
+            if (unit.status != HashStatus::Ready || !sidecar.version || sidecar.sha256.empty())
+                throw std::logic_error("file has no registered identity (its unit is not Ready): " + member.string());
+            return FileContentIdentity{sidecar.path, *sidecar.version, sidecar.sha256};
+        }
+    throw std::logic_error("file is no part of the unit " + unit.name + ": " + member.string());
 }
 
 bool under_root_prefixes(const std::vector<std::string>& prefixes, const std::filesystem::path& file) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/content_digest.hpp"
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/fp_cache.hpp"
@@ -445,6 +446,13 @@ ModelFamily lora_family_for(ModelFamily job_family);
 // name was replaced after intake.
 std::optional<std::string> lora_family_refusal(const ModelEntry& lora, std::string_view asked,
                                                ModelFamily job_family);
+
+// THE IDENTITY OF A READY FILE, for everything that opens it: its path, the version the registry
+// hashed, and that hash. A job's files are Ready entries (intake saw to it), so nothing after
+// acceptance hashes a file; an entry that is not Ready has no identity and asking is a defect.
+// The second form is a side unit's member: its own file, or one of its sidecars.
+FileContentIdentity content_identity(const ModelEntry& entry);
+FileContentIdentity content_identity(const ModelEntry& unit, const std::filesystem::path& member);
 
 // Which of several Ready files of one kind a family's part is: the first by path, or the smallest or
 // largest where a family ships two precisions of one part. (A tie in size, like First, goes to the

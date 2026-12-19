@@ -89,13 +89,6 @@ inline std::string Digest128::hex() const {
     return out;
 }
 
-// Full verified content, memoized by replacement/write-aware file version.
-// Paths and timestamps invalidate the memo; they never identify model bytes.
-inline std::string content_tag(const std::filesystem::path& path) {
-    return std::filesystem::is_directory(path)
-        ? directory_content_identity(path).sha256 : file_content_identity(path).sha256;
-}
-
 // Inverse of Digest128::hex() — parse 32 hex chars back to a digest (for the
 // .fpcache-persisted payloads). Returns zero on any malformed input.
 inline Digest128 digest_from_hex(std::string_view s) noexcept {

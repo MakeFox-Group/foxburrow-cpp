@@ -46,7 +46,7 @@ ComponentStore<Qwen3Model>::Loaded load_diffusion_qwen3(
     if (streamed && (!total_layers || depth < 1))
         throw std::logic_error("diffusion text streaming layout is absent from committed plan");
     ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, label);
-    return qwen_module_cache().get(payload, device, dtype, "qwen3", label, 1.0, source.path(),
+    return qwen_module_cache().get(payload, device, dtype, "qwen3", label, 1.0,
         [geometry, streamed, depth, needs_factors = family == ModelFamily::Anima, factor_owner = std::weak_ptr<const PreparedLoraFactors>(factors)]
                                   (Qwen3Model& model, torch::Device target, c10::ScalarType target_dtype,
                                    const std::shared_ptr<const Weights>& prepared) {

@@ -407,9 +407,8 @@ private:
     // keys combine verified base content with the exact ordered LoRA identity;
     // no synthetic file path or rounded display signature authorizes reuse.
     SdxlCheckpointLoader make_clean_sdxl_loader(
-        std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae,
-        bool include_unet = true, SdxlHostReadOptions read_options = {},
-        std::optional<FileContentIdentity> verified_source = std::nullopt);
+        FileContentIdentity source, torch::Dtype target_dtype, bool want_embedded_vae,
+        bool include_unet = true, SdxlHostReadOptions read_options = {});
     struct Worker {
         // A worker no longer carries a residency handle. It used to take a
         // shared_ptr to the PHYSICAL card's ledger, with a standing warning that

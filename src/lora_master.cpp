@@ -13,16 +13,11 @@
 
 namespace foxburrow {
 
-std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path& path,
-    ModelFamily family, const std::string& name, bool cached_only,
-    std::optional<FileContentIdentity> verified_source) {
-    // The full digest is cached by file version; the same verified bytes
-    // share a master regardless of path or display name.
-    if (verified_source && !cached_only) verified_source->require_current();
-    const auto known = verified_source ? verified_source : cached_only ? known_file_content_identity(path)
-                                  : std::optional<FileContentIdentity>{file_content_identity(path)};
-    if (!known) return nullptr;
-    const auto& identity = *known;
+std::shared_ptr<LoraMasterModel> lora_master_handle(const FileContentIdentity& identity,
+    ModelFamily family, const std::string& name, bool cached_only) {
+    // The same verified bytes share a master regardless of path or display name.
+    if (!cached_only) identity.require_current();
+    const auto& path = identity.path;
     ContentKey key;
     key.ref  = ModelRef{family, ModelSubkind::Lora,
                         path.filename().string()};
@@ -72,9 +67,9 @@ std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path&
     return m;
 }
 
-std::shared_ptr<const Weights> lora_master(const std::filesystem::path& path,
+std::shared_ptr<const Weights> lora_master(const FileContentIdentity& source,
     ModelFamily family, const std::string& name) {
-    return lora_master_handle(path, family, name)->bag();
+    return lora_master_handle(source, family, name)->bag();
 }
 
 }  // namespace foxburrow

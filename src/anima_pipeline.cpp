@@ -681,7 +681,7 @@ AnimaDiT& AnimaPipeline::load_dit(
     }
     ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Anima-DiT"));
     auto loaded = anima_dit_cache().get(payload, impl_->device, impl_->dtype, "anima_dit",
-        stage_model_or("Anima-DiT"), loras.empty() ? 1.0 : 0.1, impl_->bundle.primary.path(),
+        stage_model_or("Anima-DiT"), loras.empty() ? 1.0 : 0.1,
         [streamed](AnimaDiT& model, torch::Device dev, c10::ScalarType dtype, const std::shared_ptr<const Weights>& weights) {
             if (!weights) throw std::logic_error("Anima DiT lost its prepared master");
             ShapeModuleConstructionScope shape;
@@ -773,7 +773,7 @@ QwenImageVAE& AnimaPipeline::load_vae() {
     }
     ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("Anima-VAE"));
     auto loaded = anima_vae_cache().get(payload, impl_->device, torch::kFloat32, "anima_vae",
-        stage_model_or("Anima-VAE"), 1.0, source.path(),
+        stage_model_or("Anima-VAE"), 1.0,
         [streamed](QwenImageVAE& model, torch::Device dev, c10::ScalarType dtype, const std::shared_ptr<const Weights>& weights) {
             if (!weights) throw std::logic_error("Anima VAE has no prepared host master");
             ShapeModuleConstructionScope shape;

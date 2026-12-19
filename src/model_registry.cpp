@@ -3873,19 +3873,32 @@ std::vector<std::filesystem::path> ModelRegistry::readable_again() {
         // again is tried again on the doubling wait)
         std::optional<HashStatus> status;
         bool side_unit = false;
+        bool judged = false;   // (Failed WITH a defect: its bytes were read and judged, no unreadable file)
         {
             std::shared_lock lock(mu_);
             if (const auto entry = by_path_.find(it->first); entry != by_path_.end()) {
                 status = entry->second->status;
                 side_unit = side_kind(entry->second->kind);
+                judged = entry->second->defect_version.has_value();
             }
         }
-        if (!status || *status == HashStatus::Ready) { it = withdrawn_.erase(it); continue; }
+        if ((status == HashStatus::Ready) || (status == HashStatus::Failed && judged)) {
+            it = withdrawn_.erase(it);
+            continue;
+        }
         const auto later = [&] {
             it->second.wait = std::min(it->second.wait * 2, kWithdrawnLongestWait);
             it->second.next = now + it->second.wait;
             ++it;
         };
+        if (!status) {
+            // (no entry: gone from its path, or between its tracking again and the settle that registers it;
+            // only the file's absence lets it go)
+            const int err = read_again_errno(it->first, /*read_failed=*/false);
+            if (err == ENOENT || err == ENOTDIR) { it = withdrawn_.erase(it); continue; }
+            later();
+            continue;
+        }
         if (*status != HashStatus::Failed) { later(); continue; }
         const int err = read_again_errno(it->first, it->second.read_failed);
         if (err == ENOENT || err == ENOTDIR) {

@@ -906,8 +906,8 @@ private:
     // The withdrawn files whose time has come and that read again (they open; one whose read failed reads its
     // first and last block): each is tracked by the watcher as a file written there (read again once it
     // settles), or, one the watcher does not track (a side unit, a file not .safetensors), handed to the sweep.
-    // A file stays withdrawn here until it is Ready again or gone (one gone from its path is forgotten), so a
-    // read that fails again is tried again on the doubling wait.
+    // A file stays withdrawn here until it is Ready again, judged (Failed with a defect: its bytes were read)
+    // or gone from its path (forgotten), so a read that fails again is tried again on the doubling wait.
     std::vector<std::filesystem::path> readable_again();
 
     // Hashing-progress reporter. `note_hash_enqueued` is called once per file

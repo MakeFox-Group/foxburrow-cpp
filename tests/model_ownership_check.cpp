@@ -300,7 +300,7 @@ int main(int argc, char** argv) {
         // Every card held before any runs (one process per card, before the first context on each).
         std::vector<int> cards;
         for (int card; devices >> card;) {
-            foxburrow::hold_card(card);
+            foxburrow::hold_card_for_tool(card);   // (a card held elsewhere: said, exit 2, as every tool)
             cards.push_back(card);
         }
         for (const int index : cards) {

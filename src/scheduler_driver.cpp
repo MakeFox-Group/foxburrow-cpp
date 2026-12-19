@@ -1420,8 +1420,8 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                     if (planned == plan->outputs.end()) { unavailable = "producer_outputs_undeclared"; continue; }
                     // (on the producer's card: where the real input will be, so its arrival decides the
                     // layout the stage reads exactly as it will for the real one, fb::input_layout)
-                    inputs[index] = fb::phantom_input(*planned, torch::Device(torch::kCUDA,
-                                                                                static_cast<c10::DeviceIndex>(cuda)));
+                    inputs[index] = fb::phantom_input(*planned, planned->host ? torch::Device(torch::kCPU)
+                        : torch::Device(torch::kCUDA, static_cast<c10::DeviceIndex>(cuda)));
                     phantoms = true;
                 }
                 if (!eligible) continue;

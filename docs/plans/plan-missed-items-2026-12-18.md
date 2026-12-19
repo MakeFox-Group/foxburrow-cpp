@@ -482,9 +482,15 @@ Work is engine-first within a tier so one build and one test round cover as much
       NOT DECLARED (their consumers are counted `producer_outputs_undeclared` and planned when ready, as
       before): every stage that publishes something other than what its trace finishes with: the SDXL
       VAE decode and the upscaler (a CPU image), SDXL VAE encodes, the SDXL text encoder (side channel),
-      cohorts, H3's cached text. OPEN 2.4-a: declare those by hand from the request's sizes (a
-      `PlannedOutput` needs a device for a host tensor first), so `sdxl_esrgan` and `sdxl_denoise_hires`
-      are planned ahead too.
+      cohorts, H3's cached text. 2.4-a PARTLY DONE 12-18: `PlannedOutput::host` and
+      `declare_image_output` (stage_decomposers.cpp): the three stages that publish a host picture
+      (`sdxl_vae_decode_final`, `sdxl_enhance_source`, `sdxl_esrgan`) declare it on every plan from the
+      sizes they are built with, so `sdxl_esrgan` and the hires encode are planned ahead; checked at
+      publish like every forecast. STILL OPEN 2.4-a: the SDXL VAE encodes' latent (a shared-model
+      trace of the VAE alone, whose stage output is made after it) is not declared, so
+      `sdxl_denoise_hires` is planned when ready. Its declaration needs the encode's published layout
+      read from one real run (T4's forecast lines give it). Also merged: the Anima and MOSS upscale
+      stages' two identical planners into `device_image_upscale_plans`.
     - step 6 WRITTEN: `plan::check_forecast` in `StageBus::publish`; per stage op `checks` / `misses` in
       GET /api/v1/plan `forecasts`; a miss is logged at its first and at each doubling. NOT as designed:
       counted per stage op tag, not on the plan-key op record (the publish knows the stage, not the key).

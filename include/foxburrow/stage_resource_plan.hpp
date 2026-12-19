@@ -93,6 +93,9 @@ struct PlannedOutput {
     std::int64_t storage_offset = 0;
     std::int64_t storage_bytes = 0;   // the storage's bytes as asked (fb::output_bytes' formula before alignment)
     int dtype = 0;                    // c10::ScalarType's number (this header does not include torch)
+    // Published in host memory (a decoded picture), declared by its stage and never by a trace: not stored
+    // with a plan, and its phantom is a host tensor.
+    bool host = false;
     bool operator==(const PlannedOutput&) const = default;
 };
 

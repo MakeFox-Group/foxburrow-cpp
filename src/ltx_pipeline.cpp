@@ -27,7 +27,7 @@
 #include "foxburrow/module_load.hpp"   // stream_component -- the one fit decision
 
 #include <unordered_set>
-#include "foxburrow/component_model.hpp"
+#include "foxburrow/model_loader.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/image_preparation.hpp"
 #include "foxburrow/host_tensor_allocation.hpp"
@@ -370,30 +370,13 @@ std::filesystem::path ltx_gemma_path() {
     return g_ltx_dir / kGemmaFile;
 }
 
-// One process-wide cache per component, so the VRAM ledger sees LTX residency
-// and can evict ACROSS families. Without these the pipeline held its modules
-// privately: the registry reported tracked=0 against 14.7 GiB of untracked
-// memory, and admission could neither account for LTX nor free SDXL to make
-// room for it.
-ComponentStore<LtxTextEncoder>& ltx_text_cache() {
-    static ComponentStore<LtxTextEncoder> inst; return inst;
-}
+// Every component loads through the one loader (model_loader.hpp), so the VRAM ledger sees LTX residency and
+// can evict ACROSS families. (Held privately, the registry reported tracked=0 against 14.7 GiB of untracked
+// memory, and admission could neither account for LTX nor free SDXL to make room for it.)
 // Width of the LTX audio stream: 2048, half the video dim. Used for the audio
 // text head, the audio connector, and the DiT's audio modules.
 constexpr int64_t kLtxAudioDim = 2048;
 
-ComponentStore<LtxConnector>& ltx_audio_conn_cache() {
-    static ComponentStore<LtxConnector> inst; return inst;
-}
-ComponentStore<LtxConnector>& ltx_conn_cache() {
-    static ComponentStore<LtxConnector> inst; return inst;
-}
-ComponentStore<LtxDiT>& ltx_dit_cache() {
-    static ComponentStore<LtxDiT> inst; return inst;
-}
-ComponentStore<LtxVideoVAE>& ltx_vae_cache() {
-    static ComponentStore<LtxVideoVAE> inst; return inst;
-}
 std::unordered_set<TenantId> ltx_active(std::initializer_list<TenantId> ts) {
     std::unordered_set<TenantId> s;
     for (auto t : ts) if (t != kNoTenant) s.insert(t);
@@ -541,7 +524,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
     const ModelSource& ps = Bundle::part(bundle_.text_projection, "LTX text projection");
     const auto payload = ltx_text_payload(gs, ps);
     // Store, not handle — see load_conn().
-    if (const auto warm = ltx_text_cache().resident_copy(payload, device_, dtype_, lane_slot());
+    if (const auto warm = resident_component(payload, device_, dtype_, ModelSubkind::LtxGemma, lane_slot());
         text_ && warm.valid()) {
         text_ = warm.as<LtxTextEncoder>();
         text_token_ = warm.token();
@@ -550,16 +533,11 @@ LtxTextEncoder& LtxPipeline::load_text() {
         unload_text();
     }
     if (!text_) {
-        auto loaded = ltx_text_cache().get(
-            payload, device_, dtype_, "ltx_gemma", "LTX-Gemma3",
-            /*evict_priority=*/1.0,
-            [gs, ps](LtxTextEncoder& m, torch::Device dev, c10::ScalarType dt,
-                     const std::shared_ptr<const Weights>& host_w) {
-                // Cold disk read + H2D of the Gemma text encoder — its own timed
-                // LOAD_TEXT_ENCODER row, named by the actual file so the queue log
-                // shows which encoder (nvfp4 vs fp8) this job used.
-                ComponentLoadScope _ls(StageKind::LOAD_TEXT_ENCODER,
-                                       gs.path().filename().string());
+        LoadRecipe<LtxTextEncoder> recipe;
+        recipe.cold_load = [gs, ps](LtxTextEncoder& m, const LoadContext& ctx) {
+                const auto dev = ctx.device;
+                const auto dt = ctx.dtype;
+                const auto& host_w = ctx.master;
                 m = LtxTextEncoder();
                 // MASTER FIRST. host_w is the whole Gemma file at file dtype
                 // (host_fn below); load() reads through a WeightSource so it is
@@ -572,15 +550,12 @@ LtxTextEncoder& LtxPipeline::load_text() {
                 auto pf = ps.read();
                 const WeightSource gsrc = host_w ? WeightSource(*host_w) : WeightSource(*gf);
                 m->load(gsrc, WeightSource(*pf), dev, dt);
-            },
-            /*family=*/"ltx", /*min_bytes=*/nullptr,
-            /*builder=*/{}, /*finish=*/{}, /*stream_total_bytes=*/0,
-            // HOST MASTER for Gemma at FILE dtype -- it is packed NVFP4 and the
-            // per-arch dequant-vs-packed fork happens inside load(), so the
-            // master must hold the file's own bytes and let that fork run per
-            // card. Same rule as the LTX DiT. The master OWNS its bytes
-            // (capture_file_to_host clones), so the file dies right here.
-            /*host_fn=*/[gs](torch::Device, c10::ScalarType dt) {
+            };
+        // HOST MASTER for Gemma at FILE dtype -- it is packed NVFP4 and the per-arch dequant-vs-packed fork happens
+        // inside load(), so the master must hold the file's own bytes and let that fork run per card. Same rule as
+        // the LTX DiT. The master OWNS its bytes, so the file dies right here.
+        recipe.host = [gs](const LoadContext& ctx) {
+                const auto dt = ctx.dtype;
                 auto f = gs.read();
                 Weights weights("ltx:gemma", "", dt, f->home_node());
                 weights.set_storage_allocator(f->storage_allocator());
@@ -591,13 +566,16 @@ LtxTextEncoder& LtxPipeline::load_text() {
                 }
                 weights.finalize();
                 return weights;
-            },
-            // Lane identity for the device-copy slot. Streamed components get
-            // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
-            /*lane_slot=*/lane_slot());
+            };
+        // (its LOAD_TEXT_ENCODER row is named by the actual file, so the queue log shows which encoder, nvfp4 or
+        // fp8, this job used)
+        auto loaded = component_on<LtxTextEncoder>(payload, device_,
+            LoadSpec{.subkind = ModelSubkind::LtxGemma, .label = "LTX-Gemma3", .dtype = dtype_,
+                     .load_stage = StageKind::LOAD_TEXT_ENCODER, .load_name = gs.path().filename().string()},
+            std::move(recipe), lane_slot());
         text_ = loaded.model;
         text_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
-        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
+        // (writer fence: recorded by the loader's materialise before the copy is published)
         text_token_ = loaded.token;
     }
     return text_;
@@ -626,18 +604,19 @@ LtxConnector& LtxPipeline::load_conn() {
     const auto source = bundle_.text_connectors;
     TORCH_CHECK(source, "LTX connector has no prepared source");
     const auto payload = payload_hash_of(source.content_tag() + ":ltx_conn");
-    const auto loaded = ltx_conn_cache().get(payload, device_, dtype_, "ltx_connector", "LTX-Connector",
-        0.25,
-        [source](LtxConnector& model, torch::Device device, c10::ScalarType dtype,
-                 const std::shared_ptr<const Weights>& master) {
-            TORCH_CHECK(master, "LTX connector requires prepared host weights");
-            ComponentLoadScope load(StageKind::LOAD_CONNECTOR, "LTX-Connector");
-            model = LtxConnector(LtxDiTImpl::config_from(source.header()));
-            model->load(WeightSource(*master), device, dtype);
-        }, "ltx", nullptr, {}, {}, 0,
-        [source](torch::Device, c10::ScalarType dtype) {
-            return ltx_source_master(source, dtype, "model.diffusion_model.video_embeddings_connector.");
-        }, lane_slot());
+    LoadRecipe<LtxConnector> recipe;
+    recipe.cold_load = [source](LtxConnector& model, const LoadContext& ctx) {
+        TORCH_CHECK(ctx.master, "LTX connector requires prepared host weights");
+        model = LtxConnector(LtxDiTImpl::config_from(source.header()));
+        model->load(WeightSource(*ctx.master), ctx.device, ctx.dtype);
+    };
+    recipe.host = [source](const LoadContext& ctx) {
+        return ltx_source_master(source, ctx.dtype, "model.diffusion_model.video_embeddings_connector.");
+    };
+    const auto loaded = component_on<LtxConnector>(payload, device_,
+        LoadSpec{.subkind = ModelSubkind::LtxConnector, .label = "LTX-Connector", .dtype = dtype_,
+                 .load_stage = StageKind::LOAD_CONNECTOR},
+        std::move(recipe), lane_slot());
     conn_ = loaded.model; conn_mu_ = loaded.mu; conn_token_ = loaded.token;
     return conn_;
 }
@@ -649,18 +628,19 @@ LtxConnector& LtxPipeline::load_audio_conn() {
     const auto source = bundle_.text_connectors;
     TORCH_CHECK(source, "LTX audio connector has no prepared source");
     const auto payload = payload_hash_of(source.content_tag() + ":ltx_aconn");
-    const auto loaded = ltx_audio_conn_cache().get(payload, device_, dtype_, "ltx_audio_connector", "LTX-AudioConnector",
-        0.25,
-        [source](LtxConnector& model, torch::Device device, c10::ScalarType dtype,
-                 const std::shared_ptr<const Weights>& master) {
-            TORCH_CHECK(master, "LTX audio connector requires prepared host weights");
-            ComponentLoadScope load(StageKind::LOAD_CONNECTOR, "LTX-AudioConnector");
-            model = LtxConnector(LtxDiTImpl::config_from(source.header()), kLtxAudioDim, true);
-            model->load(WeightSource(*master), device, dtype);
-        }, "ltx", nullptr, {}, {}, 0,
-        [source](torch::Device, c10::ScalarType dtype) {
-            return ltx_source_master(source, dtype, "model.diffusion_model.audio_embeddings_connector.");
-        }, lane_slot());
+    LoadRecipe<LtxConnector> recipe;
+    recipe.cold_load = [source](LtxConnector& model, const LoadContext& ctx) {
+        TORCH_CHECK(ctx.master, "LTX audio connector requires prepared host weights");
+        model = LtxConnector(LtxDiTImpl::config_from(source.header()), kLtxAudioDim, true);
+        model->load(WeightSource(*ctx.master), ctx.device, ctx.dtype);
+    };
+    recipe.host = [source](const LoadContext& ctx) {
+        return ltx_source_master(source, ctx.dtype, "model.diffusion_model.audio_embeddings_connector.");
+    };
+    const auto loaded = component_on<LtxConnector>(payload, device_,
+        LoadSpec{.subkind = ModelSubkind::LtxAudioConnector, .label = "LTX-AudioConnector", .dtype = dtype_,
+                 .load_stage = StageKind::LOAD_CONNECTOR},
+        std::move(recipe), lane_slot());
     aconn_ = loaded.model; aconn_mu_ = loaded.mu; aconn_token_ = loaded.token;
     return aconn_;
 }
@@ -676,20 +656,19 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
     if (dit_ && key != dit_lora_key_) unload_dit();
     const auto payload = payload_hash_of(source.content_tag() + ":ltx_dit" + key);
     const auto loras = req.resolved_loras;
-    const auto loaded = ltx_dit_cache().get(payload, device_, dtype_, "ltx_dit", "LTX-DiT" + key,
-        1.0,
-        [source, loras, streamed = plan->streamed, depth = plan->prefetch_depth](LtxDiT& model,
-            torch::Device device, c10::ScalarType dtype, const std::shared_ptr<const Weights>& master) {
+    LoadRecipe<LtxDiT> recipe;
+    recipe.cold_load = [loras, streamed = plan->streamed, depth = plan->prefetch_depth](LtxDiT& model,
+            const LoadContext& ctx) {
+            const auto device = ctx.device;
+            const auto dtype = ctx.dtype;
+            const auto& master = ctx.master;
             TORCH_CHECK(master, "LTX DiT requires prepared host weights");
             auto config = LtxDiTImpl::config_from(WeightSource(*master));
             config.stream_blocks = streamed;
             config.prefetch_depth = depth;
             model = LtxDiT(config);
             model->set_stream_host(master);
-            {
-                ComponentLoadScope load(StageKind::LOAD_DIT, source.path().filename().string());
-                model->load(WeightSource(*master), device, dtype);
-            }
+            model->load(WeightSource(*master), device, dtype);
             for (const auto& [weights, scale] : loras) {
                 ComponentLoadScope load(StageKind::APPLY_LORA, weights->label());
                 model->apply_lora(WeightSource(*weights), scale, device, dtype);
@@ -697,9 +676,17 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             if (loras.size() > 1)
                 for (const auto& module : model->modules(false))
                     if (auto* linear = dynamic_cast<nn::LinearImpl*>(module.get())) linear->compact_loras();
-        }, "ltx", nullptr, {}, {},
-        plan->streamed ? checked_resource_add(plan->initial_h2d_bytes, plan->h2d_bytes_per_forward) : 0,
-        [source](torch::Device, c10::ScalarType dtype) { return ltx_source_master(source, dtype); }, lane_slot());
+        };
+    recipe.host = [source](const LoadContext& ctx) { return ltx_source_master(source, ctx.dtype); };
+    // The label names the representation and, with LoRAs fused, the stack in the bake form (baked_label): a
+    // LoRA'd DiT is pooled and weighed as a bake, one user's variant, as SDXL's and Anima's are.
+    const auto loaded = component_on<LtxDiT>(payload, device_,
+        LoadSpec{.subkind = ModelSubkind::LtxDit, .label = baked_label("LTX-DiT:" + mode, lora_key(req)),
+                 .dtype = dtype_, .load_stage = StageKind::LOAD_DIT, .load_name = source.path().filename().string(),
+                 .streamed = plan->streamed,
+                 .stream_total_bytes = plan->streamed
+                     ? checked_resource_add(plan->initial_h2d_bytes, plan->h2d_bytes_per_forward) : 0},
+        std::move(recipe), lane_slot());
     dit_ = loaded.model; dit_token_ = loaded.token; dit_mu_ = loaded.mu; dit_lora_key_ = key;
     return dit_;
 }
@@ -714,15 +701,16 @@ bool LtxPipeline::dit_loaded() const { return static_cast<bool>(dit_); }
 LtxVideoVAE& LtxPipeline::load_tae() {
     const ModelSource& source = Bundle::part(bundle_.vae, "LTX video VAE");
     const auto payload = payload_hash_of(source.content_tag() + ":ltx_vae");
-    const auto loaded = ltx_vae_cache().get(payload, device_, dtype_, "ltx_tae", "LTX-VAE", 0.5,
-        [](LtxVideoVAE&, torch::Device, c10::ScalarType, const std::shared_ptr<const Weights>&) {
-            throw std::logic_error("LTX VAE materialization requires its prepared source master");
-        }, "ltx", nullptr,
-        [](LtxVideoVAE& model, torch::Device, c10::ScalarType) {
-            ShapeModuleConstructionScope shape;
-            model = LtxVideoVAE();
-        },
-        {}, 0, [source](torch::Device, c10::ScalarType dtype) { return ltx_vae_host_weights(source, dtype); }, lane_slot());
+    // (no cold path: the master is built from the source, and every load pours it)
+    LoadRecipe<LtxVideoVAE> recipe;
+    recipe.build = [](LtxVideoVAE& model, const LoadContext&) {
+        ShapeModuleConstructionScope shape;
+        model = LtxVideoVAE();
+    };
+    recipe.host = [source](const LoadContext& ctx) { return ltx_vae_host_weights(source, ctx.dtype); };
+    const auto loaded = component_on<LtxVideoVAE>(payload, device_,
+        LoadSpec{.subkind = ModelSubkind::LtxTae, .label = "LTX-VAE", .dtype = dtype_, .load_stage = StageKind::LOAD_VAE},
+        std::move(recipe), lane_slot());
     tae_ = loaded.model; tae_mu_ = loaded.mu; tae_token_ = loaded.token;
     return tae_;
 }

@@ -88,7 +88,7 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
     fb::WeightTenantScope _tenant(tenant);
 
     // 3. Billed as the load it is, named by the component itself (never the stage's model override).
-    ComponentLoadScope _load(spec_.load_stage, spec_.label);
+    ComponentLoadScope _load(spec_.load_stage, spec_.load_name.empty() ? spec_.label : spec_.load_name);
     const auto before = allocated_bytes_on(device);
     const auto t0 = clock::now();
 

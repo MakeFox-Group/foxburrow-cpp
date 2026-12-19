@@ -38,7 +38,7 @@
 
 #include "foxburrow/component_id.hpp"           // payload_hash_of / content_tag
 #include "foxburrow/shared_module_guard.hpp"
-#include "foxburrow/component_model.hpp"       // ComponentStore / ComponentModel masters
+#include "foxburrow/model_loader.hpp"       // the one loader: content-addressed component masters
 #include "foxburrow/sdxl_components.hpp"       // pooled checkpoint host tier (baked DiT bags)
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/util/ScopeExit.h>
@@ -268,22 +268,6 @@ std::vector<double> build_anima_hires_schedule(const GenerateParams& req) {
 // (anima_masking_fill removed — identical to the SDXL original except its final clamp,
 //  now shared as inpaint_common::masking_fill(..., clamp01=false): Anima images are in
 //  [-1,1], so the SDXL [0,1] clamp must NOT be applied here.)
-
-// Content-addressed, GpuLedger-registered GPU caches — the SAME tier SDXL uses
-// for CLIP (the content-addressed loader). Each anima checkpoint's DiT is unique content →
-// its own entry; the Qwen3-0.6B text encoder reuses the shared load_diffusion_qwen3
-// (a byte-identical Qwen file across models resolves to ONE refcounted GPU copy).
-// Registering here is what makes anima's residency VISIBLE to the scheduler credit
-// + eviction ledger (the old bare load_resident was off-ledger → the placement
-// wedge). family="anima" tags every entry.
-ComponentStore<AnimaDiT>& anima_dit_cache() {
-    static ComponentStore<AnimaDiT> inst;
-    return inst;
-}
-ComponentStore<QwenImageVAE>& anima_vae_cache() {
-    static ComponentStore<QwenImageVAE> inst;
-    return inst;
-}
 
 }  // namespace
 
@@ -680,10 +664,13 @@ AnimaDiT& AnimaPipeline::load_dit(
             throw std::logic_error("Anima streamed DiT requires a complete block layout");
         total_blocks = prepared->weights.bytes_under("blocks.");
     }
-    ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Anima-DiT"));
-    auto loaded = anima_dit_cache().get(payload, impl_->device, impl_->dtype, "anima_dit",
-        stage_model_or("Anima-DiT"), loras.empty() ? 1.0 : 0.1,
-        [streamed](AnimaDiT& model, torch::Device dev, c10::ScalarType dtype, const std::shared_ptr<const Weights>& weights) {
+    // Content-addressed through the one loader: each checkpoint's DiT (and each LoRA stack baked into it) is its
+    // own content; the stage's label carries the stack ("#lora:"), so a LoRA variant is weighed as a bake.
+    LoadRecipe<AnimaDiT> recipe;
+    recipe.cold_load = [streamed](AnimaDiT& model, const LoadContext& ctx) {
+            const auto dev = ctx.device;
+            const auto dtype = ctx.dtype;
+            const auto& weights = ctx.master;
             if (!weights) throw std::logic_error("Anima DiT lost its prepared master");
             ShapeModuleConstructionScope shape;
             model = AnimaDiT(2048, anima_dit_block_count(*weights));
@@ -710,12 +697,17 @@ AnimaDiT& AnimaPipeline::load_dit(
             upload(model->named_parameters());
             upload(model->named_buffers());
             model->set_streaming_source(weights, dev, dtype, fb::WeightTenantScope::current());
-        }, "anima", nullptr, {}, {}, total_blocks,
-        [owner = std::weak_ptr<PreparedAnimaWeights>(prepared)](torch::Device, c10::ScalarType) {
+        };
+    recipe.host = [owner = std::weak_ptr<PreparedAnimaWeights>(prepared)](const LoadContext&) {
             const auto current = owner.lock();
             if (!current) throw std::logic_error("Anima prepared master expired before loading");
             return current->weights;
-        }, lane_slot(), streamed);
+        };
+    auto loaded = component_on<AnimaDiT>(payload, impl_->device,
+        LoadSpec{.subkind = ModelSubkind::AnimaDit, .label = stage_model_or("Anima-DiT"), .dtype = impl_->dtype,
+                 .load_stage = StageKind::LOAD_DIT, .streamed = streamed, .stream_total_bytes = total_blocks,
+                 .private_copy = streamed},
+        std::move(recipe), lane_slot());
     impl_->dit = loaded.model;
     impl_->dit_token = loaded.token;
     impl_->dit_mu = loaded.mu;
@@ -772,10 +764,11 @@ QwenImageVAE& AnimaPipeline::load_vae() {
         for (const auto dim : entry->shape) bytes = checked_resource_mul(bytes, static_cast<std::size_t>(dim));
         total = checked_resource_add(total, bytes);
     }
-    ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("Anima-VAE"));
-    auto loaded = anima_vae_cache().get(payload, impl_->device, torch::kFloat32, "anima_vae",
-        stage_model_or("Anima-VAE"), 1.0,
-        [streamed](QwenImageVAE& model, torch::Device dev, c10::ScalarType dtype, const std::shared_ptr<const Weights>& weights) {
+    LoadRecipe<QwenImageVAE> recipe;
+    recipe.cold_load = [streamed](QwenImageVAE& model, const LoadContext& ctx) {
+            const auto dev = ctx.device;
+            const auto dtype = ctx.dtype;
+            const auto& weights = ctx.master;
             if (!weights) throw std::logic_error("Anima VAE has no prepared host master");
             ShapeModuleConstructionScope shape;
             model = QwenImageVAE();
@@ -794,8 +787,9 @@ QwenImageVAE& AnimaPipeline::load_vae() {
                 if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
                     throw std::logic_error("Anima VAE prepared master is incomplete");
             }
-        }, "anima", nullptr, {}, {}, total,
-        [source](torch::Device, c10::ScalarType dtype) {
+        };
+    recipe.host = [source](const LoadContext& ctx) {
+            const auto dtype = ctx.dtype;
             const auto file = source.read();
             Weights prepared("Anima-VAE", "", dtype, file->home_node());
             prepared.set_storage_allocator(file->storage_allocator());
@@ -805,7 +799,12 @@ QwenImageVAE& AnimaPipeline::load_vae() {
                 prepared.insert(name, std::move(tensor));
             }
             return prepared;
-        }, lane_slot(), streamed);
+        };
+    auto loaded = component_on<QwenImageVAE>(payload, impl_->device,
+        LoadSpec{.subkind = ModelSubkind::AnimaVae, .label = stage_model_or("Anima-VAE"), .dtype = torch::kFloat32,
+                 .load_stage = StageKind::LOAD_VAE, .streamed = streamed, .stream_total_bytes = total,
+                 .private_copy = streamed},
+        std::move(recipe), lane_slot());
     impl_->vae = loaded.model;
     impl_->vae_token = loaded.token;
     impl_->vae_mu = loaded.mu;

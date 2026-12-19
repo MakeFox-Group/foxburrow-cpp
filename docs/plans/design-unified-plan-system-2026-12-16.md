@@ -628,6 +628,16 @@ ltx ops 1.00; upscale rrdb 1.00; tagger 1.00 (5040 answers). MOSS and Anima now 
 was served by a further variant. No item closed: the window is 73 minutes; items 3, 4, 5, 8, 9, 11, 12
 close after hours of 0 discards with the trace rate settled, and no further restart is planned for 2.4.
 
+**P3 READING 12-18 23:20 (glucose restarted 23:13:42 on be899dfa, the twelfth build of plan item 2.5c
+tonight; the window and the plan store restart with each: 7 minutes).** 0 template discards on all 15 ops
+seen, 0 `[plan]` discard lines since the 21:13 reading; `/api/v1/plan`: settle_checks 88, differences 0,
+refusals 0, errors 0, failures 0; 0 forecast misses; keys 269, variants 288, traces 413, evaluations 5262,
+memo hits 4383. Too short a window for a rate: every trace is a first one ("no variant yet") or an R3 trace
+served by a further variant (sdxl vae_decode 175 first + 96 R3 over 174 keys, answer share 0.42; denoise_base
+0.40; tagger 1.00, 5040 answers). No item closed: items 3, 4, 5, 8, 9, 11, 12 close after hours of 0
+discards with the trace rate settled, and 2.5c's builds restart the window each time; the window that can
+close them starts when 2.5c's last build is up.
+
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

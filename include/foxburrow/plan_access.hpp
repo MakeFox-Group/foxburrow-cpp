@@ -319,6 +319,8 @@ at::Tensor phantom_like(const at::Tensor& like, const std::vector<std::int64_t>&
 // `tensor` as a phantom: its sizes, strides, offset, storage size, element type and device, and no data. A
 // phantom already (phantom_input's) is itself. What a build queued for later keeps of a job's tensor.
 at::Tensor likeness(const at::Tensor& tensor);
+// The same, standing on `device`: a forecast of a tensor that will arrive from there.
+at::Tensor likeness_on(const at::Tensor& tensor, const at::Device& device);
 // The bus slots of the outputs this thread's trace finishes with (plan_cache's traces set it around a
 // request's trace; set and read on the tracing thread only). Null or empty: none are recorded.
 class TraceOutputSlots {

@@ -967,6 +967,18 @@ Work is engine-first within a tier so one build and one test round cover as much
     committed dropped the stage from its cohort); only a cohort's candidate is worked out again; the
     arrivals in what was asked are those of the members at that width, sorted with their ids; the
     sources are kept as likenesses (no latent held through the function); comments.
+  - **AUDIT 19 (868b70fb) 12-18: 0 CRITICAL, 0 HIGH, 0 MEDIUM; 2 LOW, 1 NIT.** Fixed: a remembered
+    stage offered on a failed recompute is kept through the pass's end by the offer itself (it rested
+    on `plan_asked_`); the arrival card is read from the tensor, before its likeness is made; the path
+    where a stage fuses no longer is commented.
+  - **TEST 12 (build be899dfa, 23:13) 6/6, settle 0 differences, forecasts 0 misses; `sdxl_cohort`
+    hit 1: round 2's hires cohort placed at width 2, its width 3 built ahead under another key.** The
+    members' likenesses, chained from encodes not placed yet, stood on the card each encode's plan
+    happened to be recorded for; the encodes all ran on cuda 0; the correction is possible only from
+    the encode's placement on, 180 ms before the cohort forms, and the build takes 500 ms (test 11's
+    correction came in time by luck). FIX WRITTEN: a chained member's device inputs are forecast as
+    arriving from the cohort's own card (`fb::likeness_on`); a member whose producer is then placed
+    elsewhere is asked again from there, as before.
   - **AUDIT 15 (91354290, 957caf6c) 12-18: 0 CRITICAL, 0 HIGH; 1 MEDIUM, 3 LOW, 2 NIT.** Confirmed: the
     three declared pictures equal what their stages publish. Fixed: a stage remembered as asked ahead
     still has its cards asked every pass (a card that refused then, or was offline, was never asked);

@@ -1447,6 +1447,8 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             std::shared_ptr<Stage> stage;
             std::vector<torch::Tensor> inputs;
             std::optional<int> pin;
+            // (an input the likeness of a producer not placed yet: which card it arrives from is not known)
+            bool chained = false;
         };
         std::vector<CohortForecast> cohort_forecasts;
         for (const auto& job : wq.list_jobs()) {
@@ -1491,10 +1493,13 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                                                            producer->second->state() == StageState::Done);
                     });
                 const auto offer_remembered = [&] {
-                    if (refresh) cohort_forecasts.push_back({stage, asked_before->second.inputs, job->pinned_gpu()});
+                    if (!refresh) return;
+                    cohort_forecasts.push_back({stage, asked_before->second.inputs, job->pinned_gpu(), true});
+                    candidates.insert(stage->id());   // (so the pass's end keeps what is remembered)
                 };
                 if (const auto asked = asked_before; asked != asked_ahead_.end() && !refresh) {
-                    if (asked->second.cohort) cohort_forecasts.push_back({stage, asked->second.inputs, job->pinned_gpu()});
+                    if (asked->second.cohort)
+                        cohort_forecasts.push_back({stage, asked->second.inputs, job->pinned_gpu(), asked->second.chained});
                     for (auto queued = ask(stage, job, PlanTaskClass::Ahead, &asked->second.inputs, true); queued; --queued)
                         plan::count_ahead(stage->op_tag(), "asked");
                     continue;
@@ -1564,7 +1569,8 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 // (a stage whose job has just left the queue is no candidate: nothing here may end the pass)
                 bool cohort = false;
                 try { cohort = sdxl_denoise_fusion_candidate(stage); } catch (const std::exception&) {}
-                if (cohort) cohort_forecasts.push_back({stage, inputs, job->pinned_gpu()});
+                // (one worked out again that fuses no longer is offered no more: remembered as no candidate)
+                if (cohort) cohort_forecasts.push_back({stage, inputs, job->pinned_gpu(), chained});
                 // (every input published already: the stage is ready by the next pass, and asked there)
                 if (!phantoms) continue;
                 // (remembered as likenesses, none a tensor of the bus)
@@ -1647,15 +1653,32 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                     if (card.power_status() != Gpu::Power::Online || cards.count(card.cuda_index())) continue;
                     if (leader.stage->oom_devices().count(card.cuda_index())) continue;
                     std::vector<std::shared_ptr<Stage>> members{leader.stage};
-                    std::vector<std::vector<torch::Tensor>> member_inputs{leader.inputs};
-                    for (const auto* peer : peers) {
-                        if (members.size() >= width) break;
-                        if (gpu_stage_allowed(lane, *peer->stage) && (!peer->pin || *peer->pin == lane) &&
-                            !peer->stage->oom_devices().count(card.cuda_index())) {
-                            members.push_back(peer->stage);
-                            member_inputs.push_back(peer->inputs);
+                    // WHERE A CHAINED MEMBER'S INPUTS ARRIVE FROM is not known until its producer is placed, and
+                    // is part of the cohort's key. Forecast: from this card, the cohort's own (test 12: the
+                    // likeness stood on the card its producer's plan happened to be recorded for, the build
+                    // ahead answered a key the cohort never asked, and the correction, possible only from the
+                    // producer's placement on, came 180 ms before the cohort formed with 500 ms to build).
+                    // A member whose producer is then placed on another card is asked again from there.
+                    const torch::Device here(torch::kCUDA, static_cast<c10::DeviceIndex>(card.cuda_index()));
+                    const auto arriving = [&](const CohortForecast& member) {
+                        auto inputs = member.inputs;
+                        if (member.chained)
+                            for (auto& input : inputs)
+                                if (input.defined() && input.is_cuda()) input = fb::likeness_on(input, here);
+                        return inputs;
+                    };
+                    std::vector<std::vector<torch::Tensor>> member_inputs;
+                    try {
+                        member_inputs.push_back(arriving(leader));
+                        for (const auto* peer : peers) {
+                            if (members.size() >= width) break;
+                            if (gpu_stage_allowed(lane, *peer->stage) && (!peer->pin || *peer->pin == lane) &&
+                                !peer->stage->oom_devices().count(card.cuda_index())) {
+                                members.push_back(peer->stage);
+                                member_inputs.push_back(arriving(*peer));
+                            }
                         }
-                    }
+                    } catch (const std::exception&) { continue; }   // (nothing here may end the pass)
                     if (members.size() < 2) continue;   // (another lane of the card may take more of them)
                     cards.insert(card.cuda_index());
                     // (in a set only once a card was asked for it: one no card takes may lead its own)
@@ -1965,8 +1988,9 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
             if (!whole(own)) return;
             std::string from;
             for (auto& input : own) {
+                const auto device = input.device();
+                from += device.is_cuda() ? std::to_string(device.index()) : std::string("h");
                 input = fb::likeness(input);
-                from += input.is_cuda() ? std::to_string(input.get_device()) : std::string("h");
             }
             arrivals.push_back(std::move(from));
             sources.push_back(std::move(own));

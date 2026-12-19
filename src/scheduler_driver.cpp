@@ -1890,6 +1890,9 @@ std::optional<std::pair<PlannedOutput, int>> SchedulerDriver::planned_output_of(
         const PlannedOutput* output = nullptr;
         bool alike = true;
         for (const auto& [memo_key, answer] : book->answers) {
+            // (an answer's alternatives in the order placement prefers them: the first that declares the slot
+            //  is the answer's. The SDXL encode's untiled plan publishes its latent row-major and its tiled
+            //  one channels-last: the one placement takes when the card has room is the first.)
             for (const auto& plan : answer.plans) {
                 const auto declared = std::ranges::find(plan.outputs, slot, &PlannedOutput::slot);
                 if (declared == plan.outputs.end()) continue;
@@ -1908,12 +1911,12 @@ std::optional<std::pair<PlannedOutput, int>> SchedulerDriver::planned_output_of(
                                    std::to_string(o.storage_offset) + " dtype=" + std::to_string(o.dtype) +
                                    (o.host ? " host" : "") + " storage=" + std::to_string(o.storage_bytes);
                         };
-                        spdlog::info("[plan-build] stage={} op={} cuda={}: its plans lay slot {} out differently ({} "
-                                     "against {}), so the stage after it is not planned ahead of it",
+                        spdlog::info("[plan-build] stage={} op={} cuda={}: two of its requests lay slot {} out "
+                                     "differently ({} against {}), so the stage after it is not planned ahead of it",
                                      producer.id(), producer.op_tag(), cuda, slot, text(*output), text(*declared));
                     }
                 }
-                if (!alike) break;
+                break;
             }
             if (!alike) break;
         }

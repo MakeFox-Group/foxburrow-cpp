@@ -405,10 +405,11 @@ private:
     static constexpr int kAheadUnpreparedAsks = 5;
     std::unordered_map<StageId, AskedAhead> asked_ahead_;
     // What a stage not placed yet will publish in `slot`: the output the stage itself declares
-    // (Stage::declared_output), else as its own builds planned it: the output that every plan declaring the
-    // slot, of every answer in its book, lays out alike (sizes, strides, offset, element type, host or card;
-    // a stage's book also holds the answers of requests that publish nothing, and alternatives whose storage
-    // is asked a little differently), on the first card (`first_cuda` before the others) whose build of it has
+    // (Stage::declared_output), else as its own builds planned it: the output of the first alternative that
+    // declares the slot (the one placement prefers; a forecast that turns out the other is a miss, counted,
+    // never a plan run on other sizes), which every answer in its book that declares it must lay out alike
+    // (sizes, strides, offset, element type, host or card; a stage's book also holds the answers of requests
+    // that publish nothing), on the first card (`first_cuda` before the others) whose build of it has
     // ended. None otherwise, and `why` says which: "producer_not_planned" (no build of it has ended),
     // "producer_outputs_undeclared" (no plan declares the slot), "producer_plans_differ". (tick thread.)
     std::optional<std::pair<PlannedOutput, int>> planned_output_of(const Stage& producer, int slot, int first_cuda,

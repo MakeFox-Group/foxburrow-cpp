@@ -912,6 +912,15 @@ Work is engine-first within a tier so one build and one test round cover as much
     latent out differently between themselves, so the chain still stops at the encode and the cohort
     is seen about 0.5 s ahead; which two layouts is now said once a producer. Round 2's cohort was not
     asked ahead at all, with no line: to be read with the next run.
+  - **TEST 7 (build df1e0345, 22:46) 6/6, settle 0 differences, forecasts 0 misses: THE FIRST COHORT
+    PLACED FROM A PLAN BUILT AHEAD.** Round 1: asked ahead 22:47:06.952, built at widths 2 and 3
+    (593/576 ms) by 07.547, formed 07.549, `[sdxl-cohort] physical_stage=...#7 width=3 cuda=0
+    pass=hires`, `sdxl_cohort` hit 1. Round 2: asked 450 ms ahead at width 2 only and built 50 ms
+    late; it narrowed. The reason the cohort is seen so late, said by the new line: the encode's
+    alternatives lay its latent out differently (untiled row-major `strides=[122880,30720,160,1]`,
+    tiled channels-last `[122880,1,640,4]`). FIX WRITTEN: an answer's output is its first
+    alternative's that declares the slot, the one placement prefers; only two REQUESTS that differ
+    stop the chain. A forecast that turns out the other alternative is a miss, counted, as any.
   - **AUDIT 15 (91354290, 957caf6c) 12-18: 0 CRITICAL, 0 HIGH; 1 MEDIUM, 3 LOW, 2 NIT.** Confirmed: the
     three declared pictures equal what their stages publish. Fixed: a stage remembered as asked ahead
     still has its cards asked every pass (a card that refused then, or was offline, was never asked);

@@ -12067,3 +12067,5 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   is followed by the settle's full inventory, and the next frame's comparison is then a no-op.
 - `/taggers`, `/bgremovers`, `/upscalers`, `limits.upscalers`: these already read the registry's Ready
   units (stage 2.2); nothing to change. One `advertisement_json` and T6: still open.
+- 2.5c WRITTEN 12-19, not built: `write_advertisement_json` is the one writer of ops / models / job
+  kinds / pixel limits / samplers for the status frame and the welcome (two copies deleted).

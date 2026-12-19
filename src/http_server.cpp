@@ -3496,6 +3496,43 @@ void ws_handle_claim(WSSession& session,
     if (kind_str == "train") announce_saved_loras(id);
 }
 
+// WHAT THIS BURROW CAN DO, as a status frame and a welcome both say it: the ops, the models by group,
+// the job kinds, the pixel ceilings and the samplers. One writer, so the two frames cannot differ.
+void write_advertisement_json(nlohmann::json& out, Dispatcher& dispatcher) {
+    const auto ad = dispatcher.build_ops_advertisement();
+    nlohmann::json ops = nlohmann::json::array();
+    for (const auto& o : ad.ops_available) ops.push_back(o);
+    out["ops_available"] = std::move(ops);
+
+    nlohmann::json models = nlohmann::json::object();
+    for (const auto& [group, set] : ad.models_available) {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& m : set) arr.push_back(m);
+        models[foxburrow::to_wire(group)] = std::move(arr);
+    }
+    out["models_available"] = std::move(models);
+
+    nlohmann::json jk;
+    for (const auto kind : foxburrow::kAdvertisedJobKinds)
+        jk[std::string(foxburrow::to_wire(kind))] = ad.job_kinds.count(kind) > 0;
+    out["job_kinds"] = std::move(jk);
+
+    // Pixel-area limits: the bot gates assignment on them up front (an out-of-budget job gets a
+    // clean error, not a retry storm). `generate` and `generate_hires` are SDXL's; each family's own
+    // figure is under by_capability, and a bot that knows the field routes the others by theirs.
+    const auto lim = dispatcher.pixel_limits();
+    nlohmann::json pl;
+    pl["generate"]       = lim.generate_pixels;
+    pl["generate_hires"] = lim.generate_hires_pixels;
+    nlohmann::json by_capability = nlohmann::json::object();
+    for (const auto& [capability, pixels] : dispatcher.capability_pixel_limits())
+        by_capability[foxburrow::wire_key(capability)] = pixels;
+    pl["by_capability"] = std::move(by_capability);
+    out["pixel_limits"] = std::move(pl);
+
+    out["samplers_available"] = build_samplers_available_json();
+}
+
 // Per-GPU snapshot array — names, free/used VRAM, the resident model set,
 // per-card caps, health, and the dedicated `idle` admittability bool.
 // Factored out of status_snapshot_json so the welcome frame can carry gpus[]
@@ -3802,44 +3839,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     // to decide which burrow can handle each request type). The old
     // `capabilities` array above is back-compat and will be retired
     // once every bot deployment has migrated.
-    {
-        auto ad = dispatcher.build_ops_advertisement();
-        nlohmann::json ops = nlohmann::json::array();
-        for (const auto& o : ad.ops_available) ops.push_back(o);
-        out["ops_available"] = std::move(ops);
-
-        nlohmann::json models = nlohmann::json::object();
-        for (const auto& [group, set] : ad.models_available) {
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& m : set) arr.push_back(m);
-            models[foxburrow::to_wire(group)] = std::move(arr);
-        }
-        out["models_available"] = std::move(models);
-
-        nlohmann::json jk;
-        for (const auto kind : foxburrow::kAdvertisedJobKinds)
-            jk[std::string(foxburrow::to_wire(kind))] = ad.job_kinds.count(kind) > 0;
-        out["job_kinds"] = std::move(jk);
-
-        // Pixel-area limits — used by the bot to gate assignment
-        // upfront (so out-of-budget jobs get a clean error instead
-        // of a 5× retry storm).
-        auto lim = dispatcher.pixel_limits();
-        nlohmann::json pl;
-        pl["generate"]        = lim.generate_pixels;
-        pl["generate_hires"]  = lim.generate_hires_pixels;
-        // Each family by its own figure: the two above are SDXL's, and a bot
-        // that knows this field routes the others by theirs.
-        {
-            nlohmann::json by_capability = nlohmann::json::object();
-            for (const auto& [capability, pixels] : dispatcher.capability_pixel_limits())
-                by_capability[foxburrow::wire_key(capability)] = pixels;
-            pl["by_capability"] = std::move(by_capability);
-        }
-        out["pixel_limits"] = std::move(pl);
-
-        out["samplers_available"] = build_samplers_available_json();
-    }
+    write_advertisement_json(out, dispatcher);
 
     // Per-GPU snapshot — names, free/used VRAM, the resident model set, the
     // per-card caps + the dedicated `idle` admittability bool. Factored into
@@ -6512,40 +6512,8 @@ void handle_one_request(
                         // welcome comment promises "route immediately without
                         // waiting for the first status_update", but CanRunJobKind
                         // gates on job_kinds, so they MUST be here too (not only
-                        // in status_update). Same assembly as the status frame.
-                        {
-                            auto ad = dispatcher.build_ops_advertisement();
-                            nlohmann::json ops = nlohmann::json::array();
-                            for (const auto& o : ad.ops_available) ops.push_back(o);
-                            welcome["ops_available"] = std::move(ops);
-
-                            nlohmann::json models = nlohmann::json::object();
-                            for (const auto& [group, set] : ad.models_available) {
-                                nlohmann::json arr = nlohmann::json::array();
-                                for (const auto& m : set) arr.push_back(m);
-                                models[foxburrow::to_wire(group)] = std::move(arr);
-                            }
-                            welcome["models_available"] = std::move(models);
-
-                            nlohmann::json jk;
-                            for (const auto kind : foxburrow::kAdvertisedJobKinds)
-                                jk[std::string(foxburrow::to_wire(kind))] = ad.job_kinds.count(kind) > 0;
-                            welcome["job_kinds"] = std::move(jk);
-
-                            auto lim = dispatcher.pixel_limits();
-                            nlohmann::json pl;
-                            pl["generate"]       = lim.generate_pixels;
-                            pl["generate_hires"] = lim.generate_hires_pixels;
-                            {
-                                nlohmann::json by_capability = nlohmann::json::object();
-                                for (const auto& [capability, pixels] : dispatcher.capability_pixel_limits())
-                                    by_capability[foxburrow::wire_key(capability)] = pixels;
-                                pl["by_capability"] = std::move(by_capability);
-                            }
-                            welcome["pixel_limits"] = std::move(pl);
-
-                            welcome["samplers_available"] = build_samplers_available_json();
-                        }
+                        // in status_update). The same function as the status frame's.
+                        write_advertisement_json(welcome, dispatcher);
                         session->push_json(welcome);
                     }
 

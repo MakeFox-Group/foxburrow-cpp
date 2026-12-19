@@ -1425,13 +1425,19 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 std::vector<torch::Tensor> inputs;
                 try { inputs = stage->retained_inputs(bus_); } catch (...) { continue; }
                 bool eligible = inputs.size() == stage->inputs().size(), phantoms = false;
-                // Every control dependency done: what the stage is prepared by (its weights' host
-                // preparation, its job's load stages) is published only then, and its planner reads it.
+                // Every preparation done (a control dependency of role Prep: its weights' host preparation,
+                // its job's load stages): what they publish is published only then, and its planner reads it.
                 // (glucose 12-18, T1: asked on its inputs alone, the MOSS, Anima, H3 and LTX sampling stages
                 // were planned before their weights were prepared, and every such build failed.)
+                // (a control dependency that is a stage of the chain itself, running now, as an input's
+                // producer is: nothing it prepares is the planner's; second build 12-18: required Done too,
+                // no MOSS, Anima, H3 or LTX stage was asked ahead at all)
                 for (const auto& ref : stage->after()) {
                     const auto before = by_id.find(ref.producer_stage_id);
-                    if (before == by_id.end() || before->second->state() != StageState::Done) { eligible = false; break; }
+                    if (before == by_id.end()) { eligible = false; break; }
+                    const auto state = before->second->state();
+                    const bool prepares = before->second->role() == StageRole::Prep;
+                    if (state != StageState::Done && (prepares || state != StageState::Running)) { eligible = false; break; }
                 }
                 std::string_view unavailable;
                 for (std::size_t index = 0; eligible && index < inputs.size(); ++index) {

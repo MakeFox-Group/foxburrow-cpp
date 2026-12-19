@@ -623,6 +623,16 @@ Work is engine-first within a tier so one build and one test round cover as much
       `sdxl_finalize` 4 of 4 hit; probes queued 21, traced 7, covered 1, dropped 13 (job ended first).
       Between 18:39 and 18:47 (first build, no `plan_trace_dir`) the builds were still 16 to 29 s: the
       trace directory was not the cause.
+    - SECOND BUILD, tests 18:51 to 19:00 (`round43_fanout.ini` 7 of 7, `round43_probes.ini` 6 of 6, beside
+      prod): no error, settle 0 / 0 / 0, 176 forecast checks with 1 miss (`h3_dit_sample`, to read).
+      Ahead: `sdxl_vae_decode_final` 14 of 14 hit, `sdxl_finalize` 16 of 16, `sdxl_vae_encode_hires` 5
+      of 5 (2.4-a's declared picture); `sdxl_denoise_hires` 5 `producer_outputs_undeclared` (2.4-a's open
+      half). Probes: queued 113, traced 51, covered 4, dropped 58 (the job ended first).
+      `denoise_base` builds: 15, mean 1.36 s, max 1.74 s.
+      FOUND: no MOSS, Anima, H3 or LTX stage was asked ahead at all: the control-dependency rule of the
+      T1 fix required every `after` stage Done, and a chain stage is an `after` of the next
+      (`h3_vae_decode` was then built when ready, 9 s). FIXED (third build): a preparation (role Prep)
+      must be Done; a chain stage may be running.
     - T5 (first reading, same run, prod's SDXL traffic): probes `sdxl_denoise_base` queued 12, traced 9.
     - OWED: step 9's measurement, a second build with the fixes above, T2 to T8.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan

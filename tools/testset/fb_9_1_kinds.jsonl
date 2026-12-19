@@ -1,0 +1,10 @@
+{"kind": "upscale", "model": "RealESRGAN_x2plus", "upscaler": "RealESRGAN_x2plus", "width": 512, "height": 768, "_case": "t2-0-upscale"}
+{"kind": "bgremove", "model": "RMBG-2.0", "_case": "t2-1-bgremove"}
+{"_case": "t2-2-tag", "_input_height": 512, "_input_width": 512, "kind": "tag", "model": "JTP-3", "threshold": 0, "top_k": 50}
+{"_case": "t2-3-text_3w", "kind": "embed", "text": "friends talked by"}
+{"_case": "t2-4-vision_512x512", "_input_width": 512, "_input_height": 512, "kind": "embed"}
+{"cfg": 4.0, "height": 768, "kind": "generate", "model": "indigoRealisticMixXL_naiEPS2", "prompt": "forest at dawn, mist, sunbeams, highly detailed", "sampler": "Euler A", "seed": 900119, "steps": 20, "width": 640, "hires_upscale": 2.0, "hires_denoise": 0.5, "hires_upscaler": "RealESRGAN_x2plus", "_output_width": 1280, "_output_height": 1536, "_case": "t2-5-generate"}
+{"kind": "generate", "width": 1024, "height": 1024, "steps": 12, "cfg": 4, "sampler": "euler", "seed": 1, "model": "novaFurryAM_v30", "prompt": "a fox in a forest", "_case": "t2-6-anima-parts", "_max_wall_s": 240}
+{"kind": "generate", "width": 1024, "height": 1024, "steps": 8, "cfg": 1, "sampler": "euler", "seed": 1, "model": "kromoss8step", "prompt": "a fox in a forest", "_case": "t2-7-moss-parts", "_max_wall_s": 240}
+{"cfg": 1, "fps": 24, "frames": 121, "height": 608, "kind": "generate", "model": "minimax_h3_fl2va_pruned_w4a8_mixed", "prompt": "a fox walking beside a quiet stream, continuous cinematic motion", "sampler": "res_multistep", "seed": 978200, "steps": 40, "width": 480, "_audio_sample_rate": 32000, "_audio_channels": 2, "fbcache": true, "_case": "t2-8-h3-lifecycle", "_required_gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96", "_forbidden_gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"}
+{"cfg": 1, "fps": 24, "frames": 121, "gpu": 0, "height": 512, "kind": "generate", "model": "sulphur-2-ltx-2.3-distill-nvfp4", "prompt": "a fox walking beside a quiet stream, continuous cinematic motion", "sampler": "Euler A", "seed": 978201, "steps": 8, "width": 416, "_case": "t2-9-ltx-lifecycle", "_required_gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96"}

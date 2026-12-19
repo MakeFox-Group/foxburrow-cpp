@@ -1083,7 +1083,7 @@ void sdxl_request_pixel_ceiling(std::shared_ptr<const PreparedSdxlWeights> prepa
         PixelCeilingRequest asking;
         asking.family = ModelFamily::SDXL;
         asking.hires = hires;
-        asking.op = hires ? "sdxl_denoise_hires" : "sdxl_denoise_base";
+        asking.op = StageOp{ModelFamily::SDXL, hires ? StageStep::DenoiseHires : StageStep::DenoiseBase};
         asking.weights = commitment;
         asking.text_weight = text_weight;
         // (a hires picture's sides are whole multiples of 64, as the pipeline

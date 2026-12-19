@@ -22,7 +22,7 @@ struct Point {
     std::size_t bytes = 0;
 };
 
-using RecordKey = std::tuple<int, std::string, std::string>;
+using RecordKey = std::tuple<int, StageOp, std::string>;
 
 struct Setup {
     std::vector<Point> points;
@@ -66,13 +66,13 @@ std::optional<DitShape> dit_shape_for(const GenerateParams& params, ModelFamily 
     std::string branch;
     if (family == ModelFamily::LTX) {
         const auto geometry = LtxPipeline::geometry_for(params);
-        shape.op_tag = "ltx_dit_sample";
+        shape.op = StageOp{ModelFamily::LTX, StageStep::DitSample};
         shape.tokens = geometry.tokens();
         passes = geometry.two_stage() ? "2" : "1";
         branch = std::string("|audio=") + (runtime_tuning().ltx_audio ? "1" : "0");
     } else if (family == ModelFamily::MinimaxH3) {
         const auto geometry = MinimaxH3Pipeline::geometry_for(params);
-        shape.op_tag = "h3_dit_sample";
+        shape.op = StageOp{ModelFamily::MinimaxH3, StageStep::DitSample};
         shape.tokens = geometry.video_tokens();
         passes = MinimaxH3Pipeline::two_pass_for(params) ? "2" : "1";
     } else {
@@ -111,7 +111,7 @@ void note_dit_never_fits(int cuda, const DitShape& shape, std::size_t smallest_c
     if (shape.tokens <= 0 || smallest_complete_bytes == 0) return;
     std::lock_guard lock(record_mutex());
     auto& all = record();
-    auto& setup = all[{cuda, shape.op_tag, shape.setup}];
+    auto& setup = all[{cuda, shape.op, shape.setup}];
     setup.touched = ++record_clock();
     auto& points = setup.points;
     const Point miss{shape.tokens, smallest_complete_bytes};
@@ -139,7 +139,7 @@ void note_dit_never_fits(int cuda, const DitShape& shape, std::size_t smallest_c
 bool dit_never_fits(int cuda, const DitShape& shape, std::size_t placeable) {
     if (placeable == 0) return false;
     std::lock_guard lock(record_mutex());
-    const auto it = record().find({cuda, shape.op_tag, shape.setup});
+    const auto it = record().find({cuda, shape.op, shape.setup});
     if (it == record().end()) return false;
     return std::ranges::any_of(it->second.points, [&](const Point& p) {
         return p.tokens <= shape.tokens && p.bytes > placeable;

@@ -3661,7 +3661,7 @@ void ws_handle_claim(WSSession& session,
                 bool allowed = false, possible = false;
                 for (std::size_t lane = 0; lane < gpus.lane_count() && !possible; ++lane) {
                     if (pin && *pin != static_cast<int>(lane)) continue;
-                    if (!foxburrow::gpu_op_allowed(static_cast<int>(lane), shape->op_tag)
+                    if (!foxburrow::gpu_op_allowed(static_cast<int>(lane), shape->op)
                         || !foxburrow::gpu_model_allowed(static_cast<int>(lane), gj->params().model)) continue;
                     allowed = true;
                     auto& card = gpus.lane(static_cast<int>(lane)).card();
@@ -3671,7 +3671,7 @@ void ws_handle_claim(WSSession& session,
                 if (allowed && !possible)
                     return err(RefusalCode::WontFitForever,
                         "won't fit on any card (resolution too large for this GPU): no complete execution plan of "
-                        + shape->op_tag + " at " + std::to_string(shape->tokens)
+                        + foxburrow::op_tag(shape->op) + " at " + std::to_string(shape->tokens)
                         + " latent tokens fits any card's arena on this burrow");
             }
 

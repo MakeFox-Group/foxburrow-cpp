@@ -144,7 +144,7 @@ Outcome work_out_card(State& s, const PixelCeilingRequest& request, const std::s
     // would be cuDNN and attention state the card has no other use for, and
     // its figure would bound nothing (the dispatcher advertises it nothing).
     const bool runs_family = std::ranges::any_of(card.lane_indices(), [&](int lane) {
-        return gpu_op_allowed(lane, request.op);
+        return gpu_op_allowed(lane, *request.op);
     });
     if (!runs_family) return Outcome::NotThisCard;
     // Away, being rebuilt, or without a sealed budget yet: asked about again.
@@ -275,7 +275,7 @@ bool pixel_ceiling_wanted(ModelFamily family, bool hires, const std::string& wei
 }
 
 void request_pixel_ceiling(PixelCeilingRequest request) {
-    if (!request.smallest_plan || !request.architecture || request.op.empty()) return;
+    if (!request.smallest_plan || !request.architecture || !request.op) return;
     // (a coverage probe plans for the plan cache alone: the card's ceiling is asked by a job's own build)
     if (plan::PlanProbeScope::current()) return;
     auto& s = state();

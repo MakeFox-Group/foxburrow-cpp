@@ -67,7 +67,7 @@ struct Schedulable {
     // there is exempt from the family refusal.
     std::string     job_id{};
     std::uint64_t   attempt_id = 0;
-    OpTag           op_tag;
+    StageOp         op;
     ModelRef        model_ref;
     SchedulingClass sched_class = SchedulingClass::Generate;
     std::function<std::vector<StageResourcePlan>(const Gpu&)> plans_for{};
@@ -141,8 +141,8 @@ using PlacementDecision = std::variant<Placement, RejectReason>;
 // the Dispatcher (which owns the GpuConfigs); the scheduler consults it so a
 // denied op (e.g. `tag` on a card with deny_ops=tag) is never auto-routed there.
 // Returns true (permissive) when no predicate is installed (tests / pre-wire).
-void install_gpu_op_allowed(std::function<bool(int gpu_index, const std::string& op_tag)> fn);
-bool gpu_op_allowed(int gpu_index, const std::string& op_tag);
+void install_gpu_op_allowed(std::function<bool(int gpu_index, const StageOp& op)> fn);
+bool gpu_op_allowed(int gpu_index, const StageOp& op);
 
 // STREAM ONLY WHEN CLEARLY BEST (owner, 2026-10-16, for the 5080's LTX DiT:
 // "it has to be really really sure that this is the best decision. There has to
@@ -150,13 +150,13 @@ bool gpu_op_allowed(int gpu_index, const std::string& op_tag);
 // training"). A card whose [GPU-…] stream_when_best names a stage offers that
 // stage's streamed plans, but placement and the claim use one only when this
 // says so: no unfinished work of another job can run only on `card`, and every
-// other online card that runs `op_tag` is busy for longer than `streamed_ms`
+// other online card that runs `op` is busy for longer than `streamed_ms`
 // times kStreamWhenBestMargin. `why` says which way and why.
 inline constexpr double kStreamWhenBestMargin = 1.25;
 // `wait_for`: on a "wait" because another card is free sooner, that card; else -1.
 // `stage`: the stage asked about, so only cards it could run on are waited for.
 // `wait_ms`: on a "wait", how long it is worth (the card due free, plus the stream).
-bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::string& op_tag,
+bool stream_clearly_best(const Gpu& card, const std::string& job_id, const StageOp& op,
                          double streamed_ms, std::string& why, int* wait_for = nullptr,
                          const Stage* stage = nullptr, double* wait_ms = nullptr);
 // Whether the stage may run on the card by policy: a working arena, a lane that
@@ -182,7 +182,7 @@ void publish_video_keeps(std::unordered_map<int, std::vector<std::string>> keeps
 // `upcoming`: the card's queued component uses, when the caller already worked them out.
 // `record` false: a probe that only asks (records no wait, keeps no card, logs nothing).
 void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::string& stage_id,
-                         const std::string& op_tag, int copy_lane, const ComponentDemandSnapshot* demand,
+                         const StageOp& op, int copy_lane, const ComponentDemandSnapshot* demand,
                          std::vector<StageResourcePlan>& plans,
                          const UpcomingComponentUses* upcoming = nullptr,
                          bool record = true, const Stage* stage = nullptr);
@@ -191,7 +191,7 @@ void install_gpu_model_allowed(std::function<bool(int, const std::string&)> fn);
 bool gpu_model_allowed(int lane, const std::string& model);
 bool gpu_stage_allowed(int lane, const Stage& stage);
 void install_gpu_placement_preference(
-    std::function<int(int, const std::string&, const ModelRef&)> fn);
+    std::function<int(int, const StageOp&, const ModelRef&)> fn);
 
 // Which plans placement may read (SchedulerDriver). A card `ready` refuses offers none ("not plannable yet").
 // With `missed` set (the driver sets it for every stage it places, composites included), plans are read under

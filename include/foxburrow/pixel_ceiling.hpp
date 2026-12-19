@@ -33,9 +33,11 @@
 // has it worked out as well.
 
 #include "foxburrow/model_family.hpp"
+#include "foxburrow/stage_op.hpp"
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace foxburrow {
@@ -49,8 +51,8 @@ struct PixelCeilingRequest {
     // that size, and each has its own figure.
     bool hires = false;
     // The family's denoise op: a card that allows it on no lane never runs
-    // the family, and is not planned for it.
-    std::string op;
+    // the family, and is not planned for it. (None: the asking is not taken up.)
+    std::optional<StageOp> op;
     // What the asking is about besides the cards: the weights' identity, cheap
     // to form. One asking per value is taken up.
     std::string weights;

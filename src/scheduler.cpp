@@ -35,17 +35,17 @@ namespace foxburrow {
 // Per-card op-access predicate (deny_ops/allow_ops). Installed by the Dispatcher
 // at startup; permissive (true) until then so tests / pre-wire never block work.
 namespace {
-std::function<bool(int, const std::string&)> g_gpu_op_allowed;
+std::function<bool(int, const StageOp&)> g_gpu_op_allowed;
 }
-void install_gpu_op_allowed(std::function<bool(int, const std::string&)> fn) {
+void install_gpu_op_allowed(std::function<bool(int, const StageOp&)> fn) {
     g_gpu_op_allowed = std::move(fn);
 }
-bool gpu_op_allowed(int gpu_index, const std::string& op_tag) {
-    return g_gpu_op_allowed ? g_gpu_op_allowed(gpu_index, op_tag) : true;
+bool gpu_op_allowed(int gpu_index, const StageOp& op) {
+    return g_gpu_op_allowed ? g_gpu_op_allowed(gpu_index, op) : true;
 }
 
 namespace { std::function<bool(int, const std::string&)> g_gpu_model_allowed; }
-namespace { std::function<int(int, const std::string&, const ModelRef&)> g_gpu_preference; }
+namespace { std::function<int(int, const StageOp&, const ModelRef&)> g_gpu_preference; }
 void install_gpu_placement_preference(
     std::function<int(int, const std::string&, const ModelRef&)> fn) {
     g_gpu_preference = std::move(fn);
@@ -57,7 +57,7 @@ bool gpu_model_allowed(int lane, const std::string& model) {
     return !g_gpu_model_allowed || g_gpu_model_allowed(lane, model);
 }
 bool gpu_stage_allowed(int lane, const Stage& stage) {
-    if (!gpu_op_allowed(lane, stage.op_tag())) return false;
+    if (!gpu_op_allowed(lane, stage.op())) return false;
     const auto& card = Gpus::instance().lane(lane).card();
     const auto keys = stage.keep_set(card);
     for (const auto& key : keys)
@@ -78,7 +78,7 @@ bool stage_allowed_on(const Stage& stage, const Gpu& card, std::shared_ptr<const
     // for the job's other stages placement only steers away from it)
     if (const auto* generate = dynamic_cast<const GenerateJob*>(owner.get())) {
         const auto shape = dit_shape_for(generate->params(), generate->family());
-        if (shape && stage.op_tag() == shape->op_tag
+        if (shape && stage.op() == shape->op
             && dit_never_fits(card.cuda_index(), *shape, card.placeable_vram())) return false;
     }
     return true;
@@ -95,7 +95,7 @@ bool stage_could_run_on(const Stage& stage, const Gpu& card) {
     return stage_allowed_on(stage, card);
 }
 
-bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::string& op_tag,
+bool stream_clearly_best(const Gpu& card, const std::string& job_id, const StageOp& op,
                          double streamed_ms, std::string& why, int* wait_for, const Stage* asked,
                          double* wait_ms) {
     if (wait_for) *wait_for = -1;
@@ -136,9 +136,9 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
         const auto pinned_to = [&](int lane) { return !pin || *pin == lane; };
         if (job->kind() == JobKind::Train) {
             if (const auto* train = dynamic_cast<const GenerateJob*>(job.get())) {
-                const auto op = "train_" + std::string(family_to_string(train->family())) + "_segment";
+                const StageOp segment{train->family(), StageStep::TrainSegment};
                 if (needs_here([&](int lane) {
-                        return pinned_to(lane) && gpu_op_allowed(lane, op)
+                        return pinned_to(lane) && gpu_op_allowed(lane, segment)
                             && gpu_model_allowed(lane, train->params().model);
                     })) {
                     why = "training job " + job->id() + " can run only here";
@@ -170,7 +170,7 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
     int soonest = -1;
     for (const auto* other : gpus.all()) {
         if (other->cuda_index() == card.cuda_index() || other->power_status() != Gpu::Power::Online) continue;
-        if (!on_card(*other, [&](int lane) { return gpu_op_allowed(lane, op_tag); })) continue;
+        if (!on_card(*other, [&](int lane) { return gpu_op_allowed(lane, op); })) continue;
         if (asked ? !stage_could_run_on(*asked, *other) : (other->defragging() || !other->training_owner().empty()))
             continue;
         double busy_ms = 0.0;
@@ -179,7 +179,7 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
     }
     char text[160];
     if (soonest < 0) {
-        why = "no other card runs " + op_tag;
+        why = "no other card runs " + op_tag(op);
         return true;
     }
     if (!(streamed_ms > 0.0)) { why = "the streamed run is unpriced"; return false; }
@@ -249,7 +249,7 @@ void publish_video_keeps(std::unordered_map<int, std::vector<std::string>> keeps
 }
 
 void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::string& stage_id,
-                         const std::string& op_tag, int copy_lane, const ComponentDemandSnapshot* demand,
+                         const StageOp& op, int copy_lane, const ComponentDemandSnapshot* demand,
                          std::vector<StageResourcePlan>& plans, const UpcomingComponentUses* upcoming,
                          bool record, const Stage* asked) {
     const auto gated = [](const StageResourcePlan& plan) { return plan.streamed && plan.stream_when_best; };
@@ -273,7 +273,7 @@ void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::
             if (candidate && candidate->id() == stage_id) found_stage = candidate;
         asked = found_stage.get();
     }
-    const bool stream = stream_clearly_best(card, job_id, op_tag, streamed_ms, why, &wait_for, asked, &wait_ms);
+    const bool stream = stream_clearly_best(card, job_id, op, streamed_ms, why, &wait_for, asked, &wait_ms);
     if (!stream) std::erase_if(plans, gated);
     // (a probe that only asks -- the video drain's -- records, keeps and says nothing)
     if (!record) return;
@@ -313,7 +313,7 @@ void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::
     }
     if (say)
         spdlog::info("[stream-decision] stage={} job={} op={} cuda={} verdict={} reason={}",
-                     stage_id, job_id, op_tag, card.cuda_index(), stream ? "stream" : "wait", why);
+                     stage_id, job_id, op_tag(op), card.cuda_index(), stream ? "stream" : "wait", why);
 }
 
 namespace {
@@ -677,7 +677,7 @@ PlacementDecision Scheduler::place(const Stage& stage,
     s.unplannable_gpus = unplannable_gpus;
     s.job_id      = stage.job_id();
     s.attempt_id  = stage.attempt_id();
-    s.op_tag      = stage.op_tag();
+    s.op          = stage.op();
     s.model_ref   = stage.model_ref();
     // The stage's declared content keep-set, re-queried per candidate card.
     // Capturing &stage is safe: place() is synchronous and the caller owns the
@@ -750,7 +750,7 @@ PlacementDecision Scheduler::place(const Stage& stage,
     // are at rest and admit no plan of it: nothing there will end, and the
     // cards it was kept off are asked in the same pass, not when that wait
     // has run out.
-    if (s.dit_shape && s.op_tag != s.dit_shape->op_tag && !s.never_fit_gpus.empty()) {
+    if (s.dit_shape && s.op != s.dit_shape->op && !s.never_fit_gpus.empty()) {
         if (const auto* reject = std::get_if<RejectReason>(&decision);
             reject && (!reject->transient || reject->at_rest_only)) {
             s.never_fit_gpus.clear();
@@ -881,12 +881,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         }
         // A pin must NOT override the card's deny_ops (defense-in-depth alongside
         // the HTTP gate): tag pinned to a deny_ops=tag card is rejected, never run.
-        if (!gpu_op_allowed(idx, sch.op_tag) || !models_allowed(idx)) {
+        if (!gpu_op_allowed(idx, sch.op) || !models_allowed(idx)) {
             // (F5) A lane's "denies op" is OpDenied, capacity (routing miss →
             // re-route). A USER PIN to a card that cannot run the op is a
             // deterministic request error, RequestInvalid — the bot should
             // terminalise, not bounce it forever.
-            return RejectReason{"pinned_gpu cannot run op " + sch.op_tag
+            return RejectReason{"pinned_gpu cannot run op " + op_tag(sch.op)
                                 + " (user pin; invalid for this op)", false, false, ErrorReason::RequestInvalid};
         }
     }
@@ -966,7 +966,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 // (a streamed plan the card may use only when clearly best is
                 // dropped unless it is; structural fit still counts it)
                 auto plans = plans_of(lane);
-                gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op_tag, gpus.lane(lane).split_slot(),
+                gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op, gpus.lane(lane).split_slot(),
                                     sch.component_demand.get(), plans, upcoming_for_evict(card), true, sch.stage);
                 selected = select_stage_resource_plan(card, plans,
                                                       gpus.lane(lane).split_slot(), {}, false,
@@ -1097,7 +1097,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             const auto& g = gpus.lane(lane).card();
             if (g.power_status() != Gpu::Power::Online || g.defragging()) continue;
             if (!sch.blocked_gpus.empty() && sch.blocked_gpus.count(lane) > 0) continue;
-            if (!gpu_op_allowed(lane, sch.op_tag) || !models_allowed(lane)) continue;
+            if (!gpu_op_allowed(lane, sch.op) || !models_allowed(lane)) continue;
             if (!card_accepts_job(g)) continue;
             if (!card_allows_edge(lane)) continue;
             candidates.push_back(lane);
@@ -1114,7 +1114,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     const auto& card = gpus.lane(lane).card();
                     offered[index] = sch.plans_for(card);
                     auto plans = offered[index];
-                    gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op_tag, gpus.lane(lane).split_slot(),
+                    gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op, gpus.lane(lane).split_slot(),
                                         sch.component_demand.get(), plans, upcoming_for_evict(card), true, sch.stage);
                     results[index] = select_stage_resource_plan(card, plans, gpus.lane(lane).split_slot(), {}, false,
                         sch.component_demand.get(), sch.stage_id, upcoming_for_evict(card),
@@ -1165,7 +1165,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         if (g.power_status() != Gpu::Power::Online) {
             // An offline card allowed this work might hold it: while one is,
             // a structural miss everywhere else is not a permanent refusal.
-            if (gpu_op_allowed(static_cast<int>(i), sch.op_tag) && models_allowed(static_cast<int>(i)))
+            if (gpu_op_allowed(static_cast<int>(i), sch.op) && models_allowed(static_cast<int>(i)))
                 offline_candidate = true;
             last_reason = "all candidates offline";
             last_why = ErrorReason::CardUnavailable;
@@ -1188,7 +1188,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // the burrow until the stall watchdog: the driver keeps such a card
         // back on every pass.)
         if (sch.unplannable_gpus.count(static_cast<int>(i)) > 0) {
-            if (gpu_op_allowed(static_cast<int>(i), sch.op_tag) && models_allowed(static_cast<int>(i))) {
+            if (gpu_op_allowed(static_cast<int>(i), sch.op) && models_allowed(static_cast<int>(i))) {
                 ++unplannable_lanes;
                 if (unplannable_lane < 0) unplannable_lane = static_cast<int>(i);
                 last_reason = lane_tag(gpus, static_cast<int>(i)) + " could not build this stage's plans";
@@ -1224,8 +1224,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // (the 4070 denies every wan_* stage, yet dominated the log).
         // deny_ops: never auto-route a denied op here (e.g. tag → a deny_ops=tag
         // card). This is the auto-route counterpart to the pinned-branch + HTTP gate.
-        if (!gpu_op_allowed(static_cast<int>(i), sch.op_tag) || !models_allowed(static_cast<int>(i))) {
-            last_reason = lane_tag(gpus, static_cast<int>(i)) + " denies op " + sch.op_tag;
+        if (!gpu_op_allowed(static_cast<int>(i), sch.op) || !models_allowed(static_cast<int>(i))) {
+            last_reason = lane_tag(gpus, static_cast<int>(i)) + " denies op " + op_tag(sch.op);
             last_why = ErrorReason::OpDenied;
             continue;
         }
@@ -1282,7 +1282,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 structural_miss_lane = static_cast<int>(i);
                 // The DiT itself missing here: remember it for this job's
                 // setup, so its later jobs keep off the card from the start.
-                if (sch.dit_shape && sch.op_tag == sch.dit_shape->op_tag && sch.plans_for) {
+                if (sch.dit_shape && sch.op == sch.dit_shape->op && sch.plans_for) {
                     std::size_t smallest = 0;
                     for (const auto& plan : plans_of(static_cast<int>(i)))
                         if (plan.complete && (smallest == 0 || plan.structural_bytes() < smallest))
@@ -1442,12 +1442,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // several GiB, defeating the argmax's whole purpose.
         vc.fits_free      = (deficit == 0);
         vc.policy_preference = g_gpu_preference
-            ? g_gpu_preference(static_cast<int>(i), sch.op_tag, sch.model_ref) : 0;
+            ? g_gpu_preference(static_cast<int>(i), sch.op, sch.model_ref) : 0;
         vcands.push_back(vc);
 
         spdlog::debug("[sched] {} cand {} value={:.0f}ms (switch_cost={:.0f} "
                       "layout={:.0f} occupy={:.0f} heat={:.0f} load={:.0f})",
-                      sch.op_tag, lane_tag(gpus, static_cast<int>(i)),
+                      op_tag(sch.op), lane_tag(gpus, static_cast<int>(i)),
                       -score, switch_cost_ms, layout_pen, occupy_pen, -value_heat, lp);
 
         // §7.8.4 forced-path externality (harm to others = victim reload ms) + the
@@ -1472,7 +1472,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     if (urg.force && sch.urgency.clock && sch.urgency.clock->note_budget_spent())
         spdlog::info("[urgency] job={} spent its budget: waited {:.0f} ms of {:.0f} ms (tier {}; stage {})",
                      sch.urgency.job_id, sch.urgency.waited_ms, sch.urgency.budget_ms,
-                     sch.urgency.tier == foxburrow::ServiceTier::Free ? "free" : "premium", sch.op_tag);
+                     sch.urgency.tier == foxburrow::ServiceTier::Free ? "free" : "premium", op_tag(sch.op));
     // Free-card preference (principle: never evict/reload on a busy card when a
     // card that fits WITHOUT eviction exists — which INCLUDES a card already
     // holding this stage's encoders, fits_free via the payload credit, so this is
@@ -1504,7 +1504,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             if (fpick.found && vpick.found && fpick.gpu_id != vpick.gpu_id)
                 spdlog::info("[sched] {} full-rank winner {} differs from "
                               "free-only winner {} (evicting placement judged "
-                              "cheaper by value())", sch.op_tag,
+                              "cheaper by value())", op_tag(sch.op),
                               lane_tag(gpus, vpick.gpu_id),
                               lane_tag(gpus, fpick.gpu_id));
         }
@@ -1544,7 +1544,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     spdlog::info("[force] {} job={} waited={:.0f}ms of budget={:.0f}ms → forced onto "
                                  "{} (was {}) — ext={:.0f}ms self={:.0f}ms "
                                  "resident={:.0f}ms run={:.0f}ms",
-                                 sch.op_tag, sch.urgency.job_id, sch.urgency.waited_ms, sch.urgency.budget_ms,
+                                 op_tag(sch.op), sch.urgency.job_id, sch.urgency.waited_ms, sch.urgency.budget_ms,
                                  lane_tag(gpus, fdec.target.gpu_id),
                                  lane_tag(gpus, best.gpu_index),
                                  fcands[k].externality, fcands[k].spill_self_ms,
@@ -1573,7 +1573,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         int passed_over_misses = 0;
         for (const int lane : passed_over) {
             if (wait) break;
-            if (!gpu_op_allowed(lane, sch.op_tag) || !models_allowed(lane) || !card_allows_edge(lane)) continue;
+            if (!gpu_op_allowed(lane, sch.op) || !models_allowed(lane) || !card_allows_edge(lane)) continue;
             bool may_hold = sch.never_fit_gpus.count(lane) == 0;
             if (may_hold) {
                 try {
@@ -1778,7 +1778,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         spdlog::info("[placement] {} model='{}' -> {} {} ({:.0f} MiB resident{}) "
                      "| warm eligible lanes={} (idle {}) [{}] "
                      "| idle lanes={}/{} | cands={}{}",
-                     sch.op_tag, sch.model_ref.label,
+                     op_tag(sch.op), sch.model_ref.label,
                      lane_tag(gpus, best.gpu_index),
                      winner_warm ? "WARM" : "cold",
                      winner_bytes / (1024.0 * 1024.0),

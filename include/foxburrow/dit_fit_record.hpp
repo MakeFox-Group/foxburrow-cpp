@@ -26,6 +26,7 @@
 
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/pipeline.hpp"
+#include "foxburrow/stage_op.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -35,7 +36,7 @@
 namespace foxburrow {
 
 struct DitShape {
-    std::string op_tag;          // the DiT stage's op: ltx_dit_sample / h3_dit_sample
+    StageOp     op;              // the DiT stage's op: ltx_dit_sample / h3_dit_sample
     std::string setup;           // what besides the tokens sizes its plans
     std::int64_t tokens = 0;     // the job's full-size latent tokens
 };

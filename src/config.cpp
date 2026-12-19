@@ -34,58 +34,6 @@ bool retired_config_name(const std::string& token, const std::string& where) {
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// Canonical operator tags + group expansions.
-// ---------------------------------------------------------------------------
-
-const std::set<std::string>& known_op_tags() {
-    static const std::set<std::string> tags = {
-        // SDXL leaves
-        "clip_l_encode", "clip_g_encode",
-        "unet_sample",
-        "vae_encode", "vae_decode",
-        "esrgan", "bicubic",
-        // video leaves (Wan): NVENC H.264 encode of the decoded clip. A leaf of
-        // its own because a card can be perfectly able to run a DiT and have no
-        // NVENC session available — gating it as vae_encode would conflate the
-        // two and silently deny/permit the wrong thing.
-        "video_encode",
-        // standalone job kinds (these are also leaves — each one IS its
-        // whole pipeline today; the operator tag and the job kind match)
-        "tag", "bgremove",
-        // EMBED: an image's vision encoding for the LLM (LLM_DESIGN §6.1)
-        "embed",
-        // LoRA training: every GPU stage of a training job gates as this one
-        // leaf, whatever it encodes or samples on the way.
-        "train_step",
-    };
-    return tags;
-}
-
-const std::map<std::string, std::set<std::string>>& op_groups() {
-    static const std::map<std::string, std::set<std::string>> groups = {
-        // The "generate" pipeline as a whole
-        {"generate",   {"clip_l_encode", "clip_g_encode", "unet_sample",
-                        "vae_encode", "vae_decode", "esrgan", "bicubic"}},
-        // The Wan video pipeline as a whole (text/image encode, denoise, VAE
-        // decode, NVENC). Written out so `allow_ops = video` grants exactly the
-        // set a video job needs and nothing else.
-        {"video",      {"clip_l_encode", "unet_sample", "vae_encode",
-                        "vae_decode", "video_encode"}},
-        // /upscale and the upscale half of hires-fix
-        {"upscale",    {"esrgan", "bicubic"}},
-        // VAE-only convenience
-        {"vae",        {"vae_encode", "vae_decode"}},
-        // Single-op groups so users can write "tag" / "bgremove" in their
-        // ops list and have it Just Work.
-        {"tag",        {"tag"}},
-        {"bgremove",   {"bgremove"}},
-        {"embed",      {"embed"}},
-        {"train",      {"train_step"}},
-    };
-    return groups;
-}
-
 namespace {
 // Opt-in capabilities: ones a card has only when its section lists them
 // (allow_capabilities), never by derivation from its ops.
@@ -100,98 +48,67 @@ bool trains_any(const CapabilitySet& capabilities) {
     return false;
 }
 
-// The opt-in capability a training stage requires; none for any other tag.
-std::optional<Capability> training_capability_of(const std::string& op_tag) {
-    // (a training stage is named "train_<family>_...", for the families the
-    // table has a training capability of)
-    for (const Capability& training : opt_in_capabilities()) {
-        const std::string prefix = "train_" + std::string(family_to_string(training.family)) + "_";
-        if (op_tag.rfind(prefix, 0) == 0) return training;
-    }
+// The opt-in capability a training stage requires; none for any other op.
+std::optional<Capability> training_capability_of(const StageOp& op) {
+    if (!op.training()) return std::nullopt;
+    for (const Capability& training : opt_in_capabilities())
+        if (training.family == op.family) return training;
     return std::nullopt;
+}
+
+// The capability whose denial fences a standalone job's stage (`deny_capabilities = bgremove` keeps a bgremove
+// stage off the card, not only the advertising): the bare steps', by their gate. None for any other op.
+std::optional<Capability> aux_capability_of(GateOp gate) {
+    switch (gate) {
+        case GateOp::Esrgan:   return kCapUpscale;
+        case GateOp::BgRemove: return kCapBgRemove;
+        case GateOp::Tag:      return kCapTag;
+        case GateOp::Embed:    return kCapEmbed;
+        default:               return std::nullopt;
+    }
+}
+bool aux_capability_denied(const GpuConfig& g, GateOp gate) {
+    const auto capability = aux_capability_of(gate);
+    if (!capability) return false;
+    // `tag`/`tags` are inserted from ONE gate but erased as exact words, so an operator who denied only the
+    // plural still got the singular. Either spelling denies.
+    return g.deny_capabilities.count(*capability) > 0
+        || (*capability == kCapTag && g.deny_capabilities.count(kCapTags) > 0);
 }
 
 }  // namespace
 
-// Map a STAGE op_tag onto the canonical leaf op it actually executes.
-//
-// allow_ops/deny_ops are written in the leaf vocabulary (known_op_tags: vae_decode,
-// unet_sample, ...) and expand_op_gates REJECTS anything else at startup. But the
-// scheduler gates stages by their op_tag — "sdxl_vae_decode_final", "anima_dit_sample"
-// — which are a DIFFERENT namespace and never string-match a leaf. The result was that
-// per-GPU op gating did nothing at all for the entire stage path:
-//   • deny_ops = unet_sample silently did NOT stop sdxl_denoise_base, and
-//   • any non-empty allow_ops denied EVERY stage, bricking the card.
-// Only atomic job kinds (tag/upscale/bgremove) worked, via main.cpp's kindop
-// table. Normalising here fixes both directions for every caller, so no call site can
-// bypass it. Returns "" for structural stages (load/bake/init_latent/finalize) that
-// execute no gated operator — those stay ungated so a restricted card can still finish
-// a DAG it legitimately holds.
-std::string canonical_gate_op(const std::string& op_tag) {
-    // Identity for the leaf vocabulary — keeps compute_derived_caps' allows({...})
-    // probes and any already-canonical caller working unchanged.
-    if (known_op_tags().count(op_tag) > 0) return op_tag;
-    // BEFORE the substring rules: a training cache stage encodes latents and
-    // text, and must never be gated (or allowed) as a generation VAE/CLIP op.
-    if (op_tag.rfind("train_", 0) == 0) return "train_step";
-
-    std::string s = op_tag;
-    // (an image family's stage is "<family>_...": kImageFamilies, the one list)
-    for (const ModelFamily family : kImageFamilies) {
-        const std::string fam = std::string(family_to_string(family)) + "_";
-        if (s.size() > fam.size() && s.compare(0, fam.size(), fam) == 0) { s = s.substr(fam.size()); break; }
-    }
-    auto has = [&](const char* needle) { return s.find(needle) != std::string::npos; };
-
-    // ORDER MATTERS: text_encode must be tested before the generic encode/decode
-    // fallbacks, or a text-encode stage would be gated as a VAE encode.
-    if (has("text_encode") || has("encode_prompt") || has("clip")) return "clip_l_encode";
-    // BEFORE the generic encode fallbacks: "ltx_encode_video" contains "encode"
-    // and would otherwise be gated as a VAE encode, so deny_ops = vae_encode
-    // would kill NVENC and deny_ops = video_encode would do nothing.
-    if (has("encode_video") || has("nvenc")) return "video_encode";
-    if (has("vae_encode"))  return "vae_encode";
-    if (has("vae_decode"))  return "vae_decode";
-    if (has("esrgan"))      return "esrgan";
-    if (has("bicubic"))     return "bicubic";
-    if (has("denoise") || has("dit_sample") || has("unet") || has("sample"))
-        return "unet_sample";
-    // Family stages that decode/encode pixels without "vae_" in the tag
-    // (e.g. *_enhance_source decodes, *_hires_encode encodes).
-    if (has("decode"))      return "vae_decode";
-    if (has("encode"))      return "vae_encode";
-    return {};   // structural / CPU-lane stage — not an operator-gated op
+bool gpu_allows_gate(const GpuConfig& g, GateOp gate) {
+    if (gate == GateOp::None) return true;   // structural stage — never operator-gated
+    if (g.deny_ops.count(gate) > 0) return false;
+    return g.allow_ops.empty() || g.allow_ops.count(gate) > 0;
 }
 
-bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
-    // Stage-level deny first, against the RAW tag.
-    if (g.deny_stages.count(op_tag) > 0) return false;
+bool gpu_allows_op(const GpuConfig& g, const StageOp& op) {
+    // Stage-level deny first: the operator's stage list.
+    if (g.deny_stages.count(op) > 0) return false;
 
     // Engine prohibitions are explicit policy. Derived whole-job capabilities
     // cannot forbid a permitted stage simply because another stage is absent.
-    // (the families this daemon runs: a stage of one is named "<family>_...")
-    for (const ModelFamily family : main_lane_generate_families()) {
-        const std::string prefix = std::string(family_to_string(family)) + "_";
-        if (op_tag.size() > prefix.size() && op_tag.compare(0, prefix.size(), prefix) == 0) {
-            if (g.deny_capabilities.count(Capability::of(family))) return false;
-            break;
-        }
-    }
+    // (a generation stage of a family this daemon runs on its main lane)
+    if (!op.training() && std::ranges::find(main_lane_generate_families(), op.family)
+                              != main_lane_generate_families().end()
+        && g.deny_capabilities.count(Capability::of(op.family)))
+        return false;
 
     // TRAINING FENCE — default deny. Training is opt-in per card and per model
-    // family: an empty allow_ops allows every leaf op, so without this every
+    // family: an empty allow_ops allows every op, so without this every
     // card would accept training stages. A card that denies a family's
     // generation may still be allowed to train it; the two are independent.
-    if (const auto capability = training_capability_of(op_tag)) {
+    if (const auto capability = training_capability_of(op)) {
         if (!g.allow_capabilities.count(*capability)) return false;
         if (g.deny_capabilities.count(*capability)) return false;
     }
 
-    // AUX CAPABILITY FENCE — the same defect as the family fence above, for the
-    // capabilities whose stage is a BARE leaf tag rather than a family-prefixed
-    // one. The loop above only matches "<family>_*", so `deny_capabilities =
-    // bgremove` stopped the card being advertised for bgremove and did nothing
-    // to stop a bgremove stage landing on it.
+    // AUX CAPABILITY FENCE — the family fence above, for the standalone jobs'
+    // stages, which no family owns. Without it `deny_capabilities = bgremove`
+    // stopped the card being advertised for bgremove and did nothing to stop a
+    // bgremove stage landing on it.
     //
     // MEASURED: with `deny_capabilities = ... bgremove` on the 5090 and the
     // other card budget-starved, a bgremove stage placed on the 5090 anyway,
@@ -203,36 +120,13 @@ bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
     //
     // Gated on deny_capabilities (the operator's RAW list) rather than
     // capabilities_derived, and that is load-bearing: compute_derived_caps
-    // BUILDS the derived set by probing this very function with these exact
-    // leaf tags, so consulting the derived set here would ask "is bgremove
+    // BUILDS the derived set by probing this very function with these bare
+    // ops, so consulting the derived set here would ask "is bgremove
     // allowed" while deciding whether bgremove is allowed, and the capability
     // could never derive at all.
-    {
-        struct AuxCap { const char* leaf; Capability cap; };
-        static constexpr AuxCap kAux[] = {
-            {"esrgan",      kCapUpscale},
-            {"bgremove",    kCapBgRemove},
-            {"tag",         kCapTag},
-            {"embed",       kCapEmbed},
-        };
-        for (const auto& a : kAux) {
-            if (op_tag != a.leaf) continue;
-            if (g.deny_capabilities.count(a.cap) > 0) return false;
-            // `tag`/`tags` are inserted from ONE gate but erased as exact
-            // words, so an operator who denied only the plural still got the
-            // singular. Honour either spelling rather than leaving that
-            // asymmetry to bite on the placement path too.
-            if (a.cap == kCapTag && g.deny_capabilities.count(kCapTags) > 0)
-                return false;
-            break;
-        }
-    }
+    if (row_of(op.step).scope == StepScope::Bare && aux_capability_denied(g, op.gate())) return false;
 
-    const std::string tag = canonical_gate_op(op_tag);
-    if (tag.empty()) return true;   // structural stage — never operator-gated
-    if (g.deny_ops.count(tag) > 0) return false;
-    if (g.allow_ops.empty()) return true;
-    return g.allow_ops.count(tag) > 0;
+    return gpu_allows_gate(g, op.gate());
 }
 
 bool gpu_allows_model(const GpuConfig& g, const std::string& model_id) {
@@ -251,9 +145,9 @@ bool gpu_allows_model(const GpuConfig& g, const std::string& model_id) {
     return check(g.allow_models);
 }
 
-int gpu_placement_preference(const GpuConfig& g, const std::string& op_tag,
+int gpu_placement_preference(const GpuConfig& g, const StageOp& op,
                             const std::string& engine, const std::string& model_id) {
-    int preference = static_cast<int>(g.prefer_stages.count(op_tag))
+    int preference = static_cast<int>(g.prefer_stages.count(op))
                    + static_cast<int>(g.prefer_engines.count(engine));
     for (const auto& preferred : g.prefer_models) {
         if (model_id == preferred ||
@@ -266,52 +160,56 @@ int gpu_placement_preference(const GpuConfig& g, const std::string& op_tag,
     return preference;
 }
 
-void expand_op_gates(GpuConfig& g) {
-    const auto& groups = op_groups();
-    const auto& known  = known_op_tags();
-    auto expand_into = [&](std::set<std::string>& s, const char* which) {
-        std::set<std::string> expanded;
-        bool retired_only = !s.empty();
-        for (const auto& tok : s) {
-            if (retired_config_name(tok, "[GPU-" + g.uuid + "] " + which)) continue;
-            retired_only = false;
-            auto git = groups.find(tok);
-            if (git != groups.end()) {
-                for (const auto& m : git->second) expanded.insert(m);
-                continue;
-            }
-            if (known.count(tok) == 0) {
-                throw std::runtime_error(
-                    "[GPU-" + g.uuid + "]: " + which + " contains unknown op '"
-                    + tok + "' — must be a tag from known_op_tags() or a "
-                    "group from op_groups()");
-            }
-            expanded.insert(tok);
+std::set<GateOp> parse_gate_ops(const std::vector<std::string>& words, const std::string& where) {
+    std::set<GateOp> ops;
+    bool retired_only = !words.empty();
+    for (const auto& word : words) {
+        if (retired_config_name(word, where)) continue;
+        retired_only = false;
+        if (const auto group = std::ranges::find(kGateOpGroups, word, &GateOpGroup::word);
+            group != kGateOpGroups.end()) {
+            for (const GateOp op : group->ops)
+                if (op != GateOp::None) ops.insert(op);
+            continue;
         }
-        // An allow list that named only the captioner would come out empty,
-        // and an empty allow list means "allow everything". That card was
-        // captioner-only; what it runs now is the operator's decision.
-        if (retired_only && std::string_view(which) == "allow_ops") {
-            throw std::runtime_error(
-                "[GPU-" + g.uuid + "]: allow_ops named only the removed VLM captioner, "
-                "so this card has nothing left to run -- give it a new allow_ops or "
-                "disable it");
+        const auto op = value_of(kGateOpWords, word);
+        if (!op) {
+            std::string known;
+            for (const auto& row : kGateOpWords) known += std::string(known.empty() ? "" : ", ") + std::string(row.word);
+            for (const auto& group : kGateOpGroups) known += ", " + std::string(group.word);
+            throw std::runtime_error(where + " contains unknown op '" + word + "' (known: " + known + ")");
         }
-        s = std::move(expanded);
-    };
-    expand_into(g.allow_ops, "allow_ops");
-    expand_into(g.deny_ops,  "deny_ops");
+        ops.insert(*op);
+    }
+    // An allow list that named only the captioner would come out empty, and an
+    // empty allow list means "allow everything". That card was captioner-only;
+    // what it runs now is the operator's decision.
+    if (retired_only && where.ends_with("allow_ops"))
+        throw std::runtime_error(where + " named only the removed VLM captioner, so this card has nothing "
+                                 "left to run -- give it a new allow_ops or disable it");
+    return ops;
+}
+
+std::set<StageOp> parse_stage_ops(const std::vector<std::string>& words, const std::string& where) {
+    std::set<StageOp> ops;
+    for (const auto& word : words) {
+        const auto op = stage_op_from_tag(word);
+        if (!op)
+            throw std::runtime_error(where + " names '" + word + "', which is no stage's op: a stage is "
+                                     "'<family>_<step>', 'train_<family>_<step>' or a standalone job's step, "
+                                     "with '_load' for its storage preparation");
+        ops.insert(*op);
+    }
+    return ops;
 }
 
 void compute_derived_caps(GpuConfig& g) {
     g.capabilities_derived.clear();
-    auto allows = [&](std::initializer_list<const char*> ops) {
-        for (const char* op : ops) {
-            if (!gpu_allows_op(g, op)) return false;
-        }
-        return true;
+    using enum GateOp;
+    auto allows = [&](std::initializer_list<GateOp> ops) {
+        return std::ranges::all_of(ops, [&](GateOp op) { return gpu_allows_gate(g, op); });
     };
-    if (allows({"clip_l_encode", "clip_g_encode", "unet_sample", "vae_decode"})) {
+    if (allows({ClipLEncode, ClipGEncode, UnetSample, VaeDecode})) {
         g.capabilities_derived.insert(Capability::of(ModelFamily::SDXL));
         g.capabilities_derived.insert(Capability::of(ModelFamily::ZImage));
         // Z-Image hires is a single-pass generate at the upscaled target
@@ -332,7 +230,7 @@ void compute_derived_caps(GpuConfig& g) {
         // MOSS-Image: the same op-set (text_encode, dit_sample, vae_decode).
         g.capabilities_derived.insert(Capability::of(ModelFamily::Moss));
         g.capabilities_derived.insert(Capability::hires_of(ModelFamily::Moss));
-        if (allows({"vae_encode", "esrgan", "bicubic"})) {
+        if (allows({VaeEncode, Esrgan, Bicubic})) {
             g.capabilities_derived.insert(Capability::hires_of(ModelFamily::SDXL));
             g.capabilities_derived.insert(Capability::hires_of(ModelFamily::Flux2));
         }
@@ -345,14 +243,13 @@ void compute_derived_caps(GpuConfig& g) {
     // leaf because LTX is text-to-video only here — no image conditioning path
     // exists yet, so demanding it would deny cards that could run every stage
     // this family actually has.
-    if (allows({"clip_l_encode", "unet_sample", "vae_decode", "video_encode"})) {
+    if (allows({ClipLEncode, UnetSample, VaeDecode, VideoEncode})) {
         g.capabilities_derived.insert(Capability::of(ModelFamily::LTX));
     }
     // MiniMax-H3. Needs vae_encode as well as the LTX leaf set: fl2va conditions
     // on PIXEL keyframes, so a card that cannot run the encoder cannot run this
     // family at all — unlike LTX, which is text-to-video here.
-    if (allows({"clip_l_encode", "unet_sample", "vae_encode", "vae_decode",
-                "video_encode"})) {
+    if (allows({ClipLEncode, UnetSample, VaeEncode, VaeDecode, VideoEncode})) {
         g.capabilities_derived.insert(Capability::of(ModelFamily::MinimaxH3));
     }
     // SD15 is a documented PLACEHOLDER — no SD15Pipeline ships (the dispatcher pipeline factory has only
@@ -366,11 +263,14 @@ void compute_derived_caps(GpuConfig& g) {
     //         g.capabilities_derived.insert(Capability::hires_of(ModelFamily::SD15));
     //     }
     // }
-    if (gpu_allows_op(g, "esrgan"))      g.capabilities_derived.insert(kCapUpscale);
-    if (gpu_allows_op(g, "tag"))         g.capabilities_derived.insert(kCapTag);
-    if (gpu_allows_op(g, "tag"))         g.capabilities_derived.insert(kCapTags); // legacy plural
-    if (gpu_allows_op(g, "bgremove"))    g.capabilities_derived.insert(kCapBgRemove);
-    if (gpu_allows_op(g, "embed"))       g.capabilities_derived.insert(kCapEmbed);
+    // (the standalone jobs, by their own stage: its gate and the fence of a denied capability)
+    if (gpu_allows_op(g, StageOp{.step = StageStep::Upscale}))  g.capabilities_derived.insert(kCapUpscale);
+    if (gpu_allows_op(g, StageOp{.step = StageStep::Tag})) {
+        g.capabilities_derived.insert(kCapTag);
+        g.capabilities_derived.insert(kCapTags);   // legacy plural
+    }
+    if (gpu_allows_op(g, StageOp{.step = StageStep::BgRemove})) g.capabilities_derived.insert(kCapBgRemove);
+    if (gpu_allows_op(g, StageOp{.step = StageStep::Embed}))    g.capabilities_derived.insert(kCapEmbed);
     // Opt-in capabilities exist only where the operator listed them.
     for (const Capability& capability : opt_in_capabilities())
         if (g.allow_capabilities.count(capability) && gpu_allows_op(g, "train_step"))
@@ -1643,32 +1543,26 @@ Config load_config_from_ini(const std::filesystem::path& path) {
                 "allow_ops/deny_ops + allow_models/deny_models lists. See "
                 "conf/foxburrow.ini.example for the new syntax.");
         }
-        // allow_ops / deny_ops — expand groups now, validate against
-        // the canonical op list. Unknown names hard-error.
-        for (const auto& t : split_csv(get_or<std::string>(s, "allow_ops", ""))) {
-            g.allow_ops.insert(t);
-        }
-        for (const auto& t : split_csv(get_or<std::string>(s, "deny_ops", ""))) {
-            g.deny_ops.insert(t);
-        }
-        // deny_stages — raw stage op_tags, NOT canonicalised and NOT expanded.
-        for (const auto& t : split_csv(get_or<std::string>(s, "deny_stages", ""))) {
-            g.deny_stages.insert(t);
-        }
-        for (const auto& t : split_csv(get_or<std::string>(s, "resident_stages", "")))
-            g.resident_stages.insert(t);
-        for (const auto& t : split_csv(get_or<std::string>(s, "stream_when_best", ""))) {
+        // allow_ops / deny_ops — groups expanded, every word an op or a group.
+        g.allow_ops = parse_gate_ops(split_csv(get_or<std::string>(s, "allow_ops", "")), "[" + name + "] allow_ops");
+        g.deny_ops = parse_gate_ops(split_csv(get_or<std::string>(s, "deny_ops", "")), "[" + name + "] deny_ops");
+        // The stage lists: every word a stage's op.
+        const auto stages = [&](const char* key) {
+            return parse_stage_ops(split_csv(get_or<std::string>(s, key, "")), "[" + name + "] " + key);
+        };
+        g.deny_stages = stages("deny_stages");
+        g.resident_stages = stages("resident_stages");
+        g.stream_when_best = stages("stream_when_best");
+        for (const auto& op : g.stream_when_best) {
             // (the stages whose streamed plans are gated: ltx_resource_plan.cpp)
-            if (t != "ltx_dit_sample")
-                throw std::runtime_error("[" + name + "] stream_when_best names '" + t
+            if (op != StageOp{ModelFamily::LTX, StageStep::DitSample})
+                throw std::runtime_error("[" + name + "] stream_when_best names '" + op_tag(op)
                     + "': only ltx_dit_sample can stream when best");
-            if (g.resident_stages.count(t))
-                throw std::runtime_error("[" + name + "] names '" + t
+            if (g.resident_stages.count(op))
+                throw std::runtime_error("[" + name + "] names '" + op_tag(op)
                     + "' in both resident_stages and stream_when_best");
-            g.stream_when_best.insert(t);
         }
-        for (const auto& t : split_csv(get_or<std::string>(s, "prefer_stages", "")))
-            g.prefer_stages.insert(t);
+        g.prefer_stages = stages("prefer_stages");
         for (const auto& t : split_csv(get_or<std::string>(s, "prefer_engines", "")))
             g.prefer_engines.insert(t);
         for (const auto& t : split_csv(get_or<std::string>(s, "prefer_models", "")))
@@ -1723,7 +1617,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             }
             g.allow_capabilities.insert(*allowed);
         }
-        expand_op_gates(g);
         compute_derived_caps(g);
         // allow_models / deny_models — store raw; model groups need the
         // registry, so finalization happens later via

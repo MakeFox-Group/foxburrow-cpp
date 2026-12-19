@@ -25,6 +25,7 @@
 
 #include "foxburrow/card_lock.hpp"   // cuda_device_uuid, hold_card
 #include "foxburrow/model_type.hpp"
+#include "foxburrow/stage_op.hpp"
 #include "foxburrow/wire_words.hpp"
 
 #include <cstddef>
@@ -38,20 +39,6 @@
 #include <vector>
 
 namespace foxburrow {
-
-// Canonical set of operator tags the daemon can run. Every Stage in a
-// JobGraph declares a tag from this list; the per-card allow/deny lists
-// (foxburrow.ini) accept these names + the group aliases defined in
-// op_groups() (e.g. "generate" → all clip/unet/vae ops). Unknown names
-// hard-error at config load.
-//
-// Order matters only for diagnostics — keep grouped by family.
-extern const std::set<std::string>& known_op_tags();
-
-// Group aliases for foxburrow.ini ergonomics. Listing a group in
-// allow_ops/deny_ops expands to its member ops at config load. The set
-// returned is the in-memory expansion (flat — no nested groups).
-extern const std::map<std::string, std::set<std::string>>& op_groups();
 
 // True (after a warning naming `where`) when `token` is one of the removed VLM
 // captioner's INI names. Callers skip it rather than reject it, so an INI
@@ -1236,25 +1223,25 @@ struct GpuConfig {
     // commonly-used auxiliaries that should be warm but can step aside when a
     // bigger pipeline (e.g. SDXL hires-fix) needs the VRAM.
     std::set<std::string> preload_models;
-    // Operator-level allow/deny gates (foxburrow.ini: allow_ops, deny_ops).
-    // Empty allow_ops = allow all. deny_ops is always applied. Group names
-    // (e.g. "generate", "upscale") are expanded at load time so these sets
-    // hold flat op tags only. Combined gate: op O passes iff
+    // Operator-level allow/deny gates (foxburrow.ini: allow_ops, deny_ops), in
+    // kGateOpWords' words (stage_op.hpp). Empty allow_ops = allow all. deny_ops
+    // is always applied. Group words (kGateOpGroups: "generate", "upscale") are
+    // expanded at load. Combined gate: op O passes iff
     //   (allow_ops empty || O in allow_ops) && (O not in deny_ops)
-    std::set<std::string> allow_ops;
-    std::set<std::string> deny_ops;
-    // Stage-level deny gate (foxburrow.ini: deny_stages). Matches a stage's RAW
-    // op_tag (e.g. "wan_dit_sample") BEFORE canonical_gate_op collapses it to a
-    // leaf op, which is the whole point: canonicalisation deliberately maps every
-    // family's denoise onto "unet_sample", so deny_ops cannot express "this card
-    // may not run Wan's DiT" without also disabling SDXL and Anima on it.
+    std::set<GateOp> allow_ops;
+    std::set<GateOp> deny_ops;
+    // Stage-level deny gate (foxburrow.ini: deny_stages). Names a stage's own op
+    // (its op tag, e.g. "ltx_dit_sample"), not the op it is gated as, which is the
+    // whole point: every family's denoise is gated as "unet_sample", so deny_ops
+    // cannot express "this card may not run LTX's DiT" without also disabling
+    // SDXL and Anima on it.
     //
     // Use it to keep one oversized stage off a card while still letting that card
     // help with the rest of the same family's DAG — e.g. a 12 GiB card that should
     // not host the 10 GiB video DiT but is perfectly able to run the text encode,
-    // the VAE stages and the NVENC stage. Unknown tags are NOT an error here (a
-    // stage tag is not a fixed vocabulary the way leaf ops are).
-    std::set<std::string> deny_stages;
+    // the VAE stages and the NVENC stage. A word that names no stage's op is a
+    // startup error (stage_op_from_tag), as a word naming no op is in deny_ops.
+    std::set<StageOp> deny_stages;
     // Stages this card runs only with their model's weights RESIDENT
     // (foxburrow.ini: resident_stages, raw stage op_tags like deny_stages). A
     // stage that would have to stream its weights block by block to fit here
@@ -1262,7 +1249,7 @@ struct GpuConfig {
     // goes to a card that holds it. For a card on a slow bus, where streamed
     // weights cross it on every step: `resident_stages = ltx_dit_sample`.
     // Honoured by the stages that plan a streamed alternative (ltx_dit_sample).
-    std::set<std::string> resident_stages;
+    std::set<StageOp> resident_stages;
     // Stages this card may STREAM only when that is clearly the best decision
     // (foxburrow.ini: stream_when_best, raw stage op_tags). Their streamed plans
     // are offered and make the card structurally able to run them, but
@@ -1271,9 +1258,9 @@ struct GpuConfig {
     // that could run the stage is busy for clearly longer than the stream
     // takes. For glucose's 5080 (owner, 2026-10-16): `stream_when_best =
     // ltx_dit_sample`. A tag in both this and resident_stages is an error.
-    std::set<std::string> stream_when_best;
+    std::set<StageOp> stream_when_best;
     // Advisory tie preferences; these never grant or revoke eligibility.
-    std::set<std::string> prefer_stages;
+    std::set<StageOp> prefer_stages;
     std::set<std::string> prefer_engines;
     std::set<std::string> prefer_models;
     // Model-level allow/deny gates (foxburrow.ini: allow_models, deny_models).
@@ -1310,7 +1297,7 @@ struct GpuConfig {
     CapabilitySet allow_capabilities;
     // Derived from allow_ops/deny_ops after parsing: what the card may do, as
     // capabilities (SDXL, SDXL's hires pass, upscale, tag, bgremove, ...).
-    // Computed in compute_derived_caps() immediately after expand_op_gates().
+    // Computed in compute_derived_caps() once the gates are parsed.
     // Ordered by the capabilities' words, as it is written to the wire.
     CapabilitySet capabilities_derived;
 
@@ -1436,11 +1423,11 @@ using ReloadHandler = std::function<std::vector<std::string>()>;
 void register_reload_handler(ReloadHandler h);
 std::vector<std::string> trigger_reload();
 
-// Check whether this card is permitted to run the named operator.
-// `op_tag` must be a canonical op tag from known_op_tags() (groups are
-// already expanded by the loader). Returns true unless the card's
-// configured gates exclude it.
-bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag);
+// Whether the card's allow_ops / deny_ops permit the op (GateOp::None always passes).
+bool gpu_allows_gate(const GpuConfig& g, GateOp gate);
+// Whether this card may run a stage of the op: its deny_stages, the fences of a
+// denied family, training or standalone-job capability, then its gate.
+bool gpu_allows_op(const GpuConfig& g, const StageOp& op);
 
 // Check whether this card is permitted to use the named model.
 // `model_id` can be a top-level label (e.g. "yiffymix_v61XL",
@@ -1450,14 +1437,15 @@ bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag);
 // allow_models / deny_models sets stored on g are already
 // group-expanded at config-finalize time.
 bool gpu_allows_model(const GpuConfig& g, const std::string& model_id);
-int gpu_placement_preference(const GpuConfig& g, const std::string& op_tag,
+int gpu_placement_preference(const GpuConfig& g, const StageOp& op,
                             const std::string& engine, const std::string& model_id);
 
-// Convert raw allow_ops/deny_ops/allow_models/deny_models strings (as
-// parsed from the INI, with group names un-expanded) into their flat
-// forms. Throws on unknown op tag. Model groups need the registry —
-// see apply_gpu_model_gates().
-void expand_op_gates(GpuConfig& g);
+// An allow_ops / deny_ops list's words as ops, groups expanded (kGateOpGroups);
+// a word naming neither an op nor a group throws. `where` names the line.
+std::set<GateOp> parse_gate_ops(const std::vector<std::string>& words, const std::string& where);
+// A stage list's words (deny_stages, resident_stages, stream_when_best,
+// prefer_stages) as ops; a word naming no stage's op throws.
+std::set<StageOp> parse_stage_ops(const std::vector<std::string>& words, const std::string& where);
 
 // Populate g.capabilities_derived from the expanded allow/deny op
 // gates. A legacy capability C is "derived as available" iff every op
@@ -1465,9 +1453,9 @@ void expand_op_gates(GpuConfig& g);
 //   sdxl, zimage → {clip_l_encode, clip_g_encode, unet_sample, vae_decode}
 //   sd15         → {clip_l_encode, unet_sample, vae_decode}
 //   *_hires      → corresponding base + {vae_encode, esrgan, bicubic}
-//   upscale      → {esrgan}
-//   tag          → {tag}
-//   bgremove     → {bgremove}
+//   upscale      → the upscale stage (gate esrgan, fenced by deny_capabilities)
+//   tag, embed   → their stage, as upscale
+//   bgremove     → its stage, as upscale
 // This is a back-compat shim and will be removed once every
 // gpu_has_capability(...) caller migrates to gpu_allows_op(...).
 void compute_derived_caps(GpuConfig& g);

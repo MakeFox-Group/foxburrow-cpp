@@ -223,7 +223,7 @@ public:
         : Stage(target->job_id(), storage_prep_of(target->op()), target->sched_class(), target->model_ref()),
           target_(target), prepared_(std::move(prepared)) {
         declare_after_target(*target);
-        if (target->op_tag() == "ltx_image_encode") declare_output({0, 1});
+        if (target->op().is(ModelFamily::LTX, StageStep::ImageEncode)) declare_output({0, 1});
         set_model_identity(prepared_);
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
@@ -245,7 +245,8 @@ public:
                 components.push_back(key.ref.subkind);
         // Init-latent stages perform VAE encoding only for image conditioning.
         const auto job = generate_job_for(*this);
-        if (!job->params().init_image.empty() && target->op_tag().find("init_latent") != std::string::npos) {
+        const auto step = target->op().step;
+        if (!job->params().init_image.empty() && step == StageStep::InitLatent) {
             switch (prepared->family) {
                 case ModelFamily::ZImage: components.push_back(ModelSubkind::ZImageVae); break;
                 case ModelFamily::Flux2: components.push_back(ModelSubkind::Flux2Vae); break;
@@ -257,7 +258,7 @@ public:
         auto* dispatcher = dispatcher_for_generate();
         if (!dispatcher) throw std::logic_error("stage host preparation has no dispatcher");
         std::optional<LtxTextPreparationPlan> ltx_text_plan;
-        if (target->op_tag() == "ltx_text_encode") {
+        if (target->op().is(ModelFamily::LTX, StageStep::TextEncode)) {
             const auto& req = job->params();
             const auto negative = req.cfg_scale > 1.0 && !req.negative_prompt.empty()
                 ? std::optional<std::string>(req.negative_prompt) : std::nullopt;
@@ -266,7 +267,7 @@ public:
         std::optional<LtxImagePreparationPlan> image_plan;
         std::optional<HostPreparationStep> image_step;
         std::shared_ptr<const PreparedLtxImage> prepared_image;
-        if (target->op_tag() == "ltx_image_encode") {
+        if (target->op().is(ModelFamily::LTX, StageStep::ImageEncode)) {
             image_plan = LtxPipeline::plan_image(job->params(),
                 LtxPipeline::geometry_for(job->params()), family_compute_dtype(ModelFamily::LTX, dispatcher->config().inference_dtype));
             image_step = HostPreparationStep{
@@ -280,19 +281,18 @@ public:
         const bool moss = prepared->family == ModelFamily::Moss;
         if ((prepared->family == ModelFamily::Anima || moss) && !job->params().init_image.empty()) {
             const auto& req = job->params();
-            const auto& op = target->op_tag();
-            const std::string family = moss ? "moss_" : "anima_";
-            const bool image_input = op == family + "init_latent" || op == family + "inpaint_encode" ||
-                op == family + "enhance_encode" || op == family + "enhance_source" ||
-                (op == family + "vae_decode" && inpaint_only_masked(req));
+            // (the target is this job's stage, so of its family)
+            const bool image_input = step == StageStep::InitLatent || step == StageStep::InpaintEncode ||
+                step == StageStep::EnhanceEncode || step == StageStep::EnhanceSource ||
+                (step == StageStep::VaeDecode && inpaint_only_masked(req));
             if (image_input) {
                 // Both families' latents are /16 pixels (the DiT's 2x2 patch; MOSS's VAE patches): each family's
                 // own size (MossPipeline::request_sizes, AnimaPipeline::latent_size).
                 const auto anima_latent = AnimaPipeline::latent_size(req.width, req.height);
                 int height = moss ? MossPipeline::latent_extent(req.height) * 16 : anima_latent.second * 8;
                 int width = moss ? MossPipeline::latent_extent(req.width) * 16 : anima_latent.first * 8;
-                if (op == family + "enhance_source") width = height = 0;
-                if (op == family + "inpaint_encode" || op == family + "vae_decode") {
+                if (step == StageStep::EnhanceSource) width = height = 0;
+                if (step == StageStep::InpaintEncode || step == StageStep::VaeDecode) {
                     auto refs = target->inputs();
                     refs.insert(refs.end(),target->after().begin(),target->after().end());
                     const auto retained = bus.retained_inputs(refs);
@@ -312,7 +312,7 @@ public:
                     }};
             }
         }
-        if (const int reference = moss ? MossPipeline::reference_index(target->op_tag()) : -1; reference >= 0) {
+        if (const int reference = moss ? MossPipeline::reference_index(target->op()) : -1; reference >= 0) {
             // A MOSS reference picture: decoded and resized here, at the size its
             // own dimensions give (MossPipeline::reference_size), for its encode stage.
             const auto& req = job->params();
@@ -331,7 +331,7 @@ public:
         if (prepared_image)
             bus.publish(id(), 0, prepared_image->pixels, torch::Device(torch::kCPU));
         try {
-            if (target->op_tag().find("esrgan") != std::string::npos) {
+            if (step == StageStep::Esrgan) {
                 // (an upscaler stage is built only for a job that names its upscaler, found ready at intake)
                 storage->owners.push_back(prepare_upscaler(job->params().hires_upscaler));
             }
@@ -2566,7 +2566,7 @@ static void request_anima_pixel_ceiling(const Stage& stage, const Gpu& card,
         request.hires_upscale = 1.0f;
         PixelCeilingRequest asking;
         asking.family = ModelFamily::Anima;
-        asking.op = stage.op_tag();
+        asking.op = stage.op();
         asking.weights = architecture;
         asking.text_weight = text;
         asking.step = 16;   // an eighth for the latent, two more for the DiT's patch
@@ -3156,7 +3156,7 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
     // (a coverage probe asks nothing of the card's ceiling: request_pixel_ceiling)
     if (plan::PlanProbeScope::current()) return;
     try {
-        if (stage.op_tag() != "moss_dit_sample" || inputs.size() != 2 || width < 16 || height < 16) return;
+        if (!stage.op().is(ModelFamily::Moss, StageStep::DitSample) || inputs.size() != 2 || width < 16 || height < 16) return;
         for (const auto& input : inputs)
             if (!input.defined()) return;
         const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage.model_identity());
@@ -3227,7 +3227,7 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
         if (!prepared->bundle.moss_distill_time) request.cfg_scale = 3.0f;
         PixelCeilingRequest asking;
         asking.family = ModelFamily::Moss;
-        asking.op = stage.op_tag();
+        asking.op = stage.op();
         asking.weights = architecture;
         asking.text_weight = text;
         asking.step = 16;   // the latent is a sixteenth of the picture a side

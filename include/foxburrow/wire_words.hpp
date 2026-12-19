@@ -36,6 +36,54 @@ namespace foxburrow {
 // for a card's drain families).
 constexpr std::string_view to_wire(ModelFamily family) { return family_to_string(family); }
 
+// ── THE WORD TABLE ──────────────────────────────────────────────────────────
+// One row per value of an enum the engine and the bot say to each other: its value and its word (plan DESIGN 9.2
+// §7). Every vocabulary that is only a word per value is one of these, read by the three functions below; a
+// vocabulary whose rows carry more (kCapabilityWords, failure.hpp's kErrorReasons) keeps its own row type.
+template <class E>
+struct WireWord {
+    E                value;
+    std::string_view word;
+};
+// Each value once and each word once: checked by a static_assert beside every table, so a row written twice is
+// a build failure. (A dense enum's table also checks words_in_enum_order, so a value without a row is one too.)
+template <class E, std::size_t N>
+consteval bool words_unique(const std::array<WireWord<E>, N>& table) {
+    for (std::size_t i = 0; i < N; ++i)
+        for (std::size_t k = i + 1; k < N; ++k)
+            if (table[i].value == table[k].value || table[i].word == table[k].word) return false;
+    return true;
+}
+// Row i is the value i, and the table ends at `last`: every value of a dense enum has its row.
+template <class E, std::size_t N>
+consteval bool words_in_enum_order(const std::array<WireWord<E>, N>& table, E last) {
+    for (std::size_t i = 0; i < N; ++i)
+        if (static_cast<std::size_t>(table[i].value) != i) return false;
+    return static_cast<std::size_t>(last) + 1 == N && words_unique(table);
+}
+// The value's word; "unknown" for a value no row has (from a cast or a corrupted field, never one made here).
+template <class E, std::size_t N>
+constexpr std::string_view word_of(const std::array<WireWord<E>, N>& table, E value) {
+    for (const auto& row : table)
+        if (row.value == value) return row.word;
+    return "unknown";
+}
+// The value a word names; none for any other word (the caller says what an unknown word means).
+template <class E, std::size_t N>
+constexpr std::optional<E> value_of(const std::array<WireWord<E>, N>& table, std::string_view word) {
+    for (const auto& row : table)
+        if (row.word == word) return row.value;
+    return std::nullopt;
+}
+// The table's words in its order, for a welcome's `vocabularies` list.
+template <class E, std::size_t N>
+std::vector<std::string> words_of(const std::array<WireWord<E>, N>& table) {
+    std::vector<std::string> words;
+    words.reserve(N);
+    for (const auto& row : table) words.emplace_back(row.word);
+    return words;
+}
+
 // ── Error classes ───────────────────────────────────────────────────────────
 // Failure classification for JobFailed / job_event state=failed wire
 // frames. Bot dispatch uses this to decide retry vs fail-fast.
@@ -79,12 +127,8 @@ enum class ErrorClass : std::uint8_t {
     WontFitForever   = 8,
 };
 
-struct ErrorClassWord {
-    ErrorClass       error_class;
-    std::string_view word;
-};
 // In enum order: the welcome's error_classes list is written from it.
-inline constexpr std::array<ErrorClassWord, 9> kErrorClassWords{{
+inline constexpr std::array<WireWord<ErrorClass>, 9> kErrorClassWords{{
     {ErrorClass::Unknown,         "unknown"},
     {ErrorClass::Retryable,       "retryable"},
     {ErrorClass::ParamInvalid,    "param_invalid"},
@@ -95,17 +139,8 @@ inline constexpr std::array<ErrorClassWord, 9> kErrorClassWords{{
     {ErrorClass::Capacity,        "capacity"},
     {ErrorClass::WontFitForever,  "wont_fit_forever"},
 }};
-static_assert([] {
-    for (std::size_t i = 0; i < kErrorClassWords.size(); ++i)
-        if (static_cast<std::size_t>(kErrorClassWords[i].error_class) != i) return false;
-    return static_cast<std::size_t>(ErrorClass::WontFitForever) + 1 == kErrorClassWords.size();
-}(), "kErrorClassWords: one row per ErrorClass, in enum order");
-
-// (a value outside the enum, from a cast or a corrupted field, reads as "unknown", never out of bounds)
-constexpr std::string_view to_wire(ErrorClass error_class) {
-    const auto index = static_cast<std::size_t>(error_class);
-    return kErrorClassWords[index < kErrorClassWords.size() ? index : 0].word;
-}
+static_assert(words_in_enum_order(kErrorClassWords, ErrorClass::WontFitForever));
+constexpr std::string_view to_wire(ErrorClass error_class) { return word_of(kErrorClassWords, error_class); }
 
 // ── Refusal codes ───────────────────────────────────────────────────────────
 // The `code` of a claim_error, a submit_error and an `error` frame: why the burrow did not take a frame's work
@@ -129,11 +164,7 @@ enum class RefusalCode : std::uint8_t {
     SubmitInflight,      // a second submit or claim while one waits for its binary part
     UnknownCommand,      // a frame type this burrow does not know
 };
-struct RefusalCodeWord {
-    RefusalCode      code;
-    std::string_view word;
-};
-inline constexpr std::array<RefusalCodeWord, 17> kRefusalCodeWords{{
+inline constexpr std::array<WireWord<RefusalCode>, 17> kRefusalCodeWords{{
     {RefusalCode::BadParams,           "bad_params"},
     {RefusalCode::MissingPayload,      "missing_payload"},
     {RefusalCode::MissingPictures,     "missing_pictures"},
@@ -152,16 +183,8 @@ inline constexpr std::array<RefusalCodeWord, 17> kRefusalCodeWords{{
     {RefusalCode::SubmitInflight,      "submit_inflight"},
     {RefusalCode::UnknownCommand,      "unknown_command"},
 }};
-static_assert([] {
-    for (std::size_t i = 0; i < kRefusalCodeWords.size(); ++i)
-        if (static_cast<std::size_t>(kRefusalCodeWords[i].code) != i) return false;
-    return static_cast<std::size_t>(RefusalCode::UnknownCommand) + 1 == kRefusalCodeWords.size();
-}(), "kRefusalCodeWords: one row per RefusalCode, in enum order");
-// (a value outside the enum reads as bad_params, never out of bounds)
-constexpr std::string_view to_wire(RefusalCode code) {
-    const auto index = static_cast<std::size_t>(code);
-    return kRefusalCodeWords[index < kRefusalCodeWords.size() ? index : 0].word;
-}
+static_assert(words_in_enum_order(kRefusalCodeWords, RefusalCode::UnknownCommand));
+constexpr std::string_view to_wire(RefusalCode code) { return word_of(kRefusalCodeWords, code); }
 // A capacity refusal (the bot re-routes the job): the two wont_fit words.
 constexpr bool capacity_refusal(RefusalCode code) {
     return code == RefusalCode::WontFit || code == RefusalCode::WontFitForever;
@@ -171,11 +194,7 @@ constexpr bool capacity_refusal(RefusalCode code) {
 // The work a claim, a submit_<kind> frame or a REST /jobs/<kind> asks for (plan DESIGN 9.2 §3): the bot's
 // ClaimKind, and Tag, which a submit_tag or a REST tag asks for.
 enum class ClaimKind : std::uint8_t { Generate, Img2Img, Upscale, BgRemove, Embed, Train, Tag };
-struct ClaimKindWord {
-    ClaimKind        kind;
-    std::string_view word;
-};
-inline constexpr std::array<ClaimKindWord, 7> kClaimKindWords{{
+inline constexpr std::array<WireWord<ClaimKind>, 7> kClaimKindWords{{
     {ClaimKind::Generate, "generate"},
     {ClaimKind::Img2Img,  "img2img"},
     {ClaimKind::Upscale,  "upscale"},
@@ -184,20 +203,10 @@ inline constexpr std::array<ClaimKindWord, 7> kClaimKindWords{{
     {ClaimKind::Train,    "train"},
     {ClaimKind::Tag,      "tag"},
 }};
-static_assert([] {
-    for (std::size_t i = 0; i < kClaimKindWords.size(); ++i)
-        if (static_cast<std::size_t>(kClaimKindWords[i].kind) != i) return false;
-    return static_cast<std::size_t>(ClaimKind::Tag) + 1 == kClaimKindWords.size();
-}(), "kClaimKindWords: one row per ClaimKind, in enum order");
-// (a value outside the enum reads as generate, never out of bounds)
-constexpr std::string_view to_wire(ClaimKind kind) {
-    const auto index = static_cast<std::size_t>(kind);
-    return kClaimKindWords[index < kClaimKindWords.size() ? index : 0].word;
-}
+static_assert(words_in_enum_order(kClaimKindWords, ClaimKind::Tag));
+constexpr std::string_view to_wire(ClaimKind kind) { return word_of(kClaimKindWords, kind); }
 constexpr std::optional<ClaimKind> claim_kind_from_wire(std::string_view word) {
-    for (const auto& row : kClaimKindWords)
-        if (row.word == word) return row.kind;
-    return std::nullopt;
+    return value_of(kClaimKindWords, word);
 }
 
 // ── Hint states ─────────────────────────────────────────────────────────────
@@ -209,11 +218,7 @@ constexpr std::optional<ClaimKind> claim_kind_from_wire(std::string_view word) {
 enum class HintState : std::uint8_t {
     Warm, Loading, Queued, HostFull, Failed, UnknownModel, Unsupported, BadArgs, Cancelled, Unknown
 };
-struct HintStateWord {
-    HintState        state;
-    std::string_view word;
-};
-inline constexpr std::array<HintStateWord, 10> kHintStateWords{{
+inline constexpr std::array<WireWord<HintState>, 10> kHintStateWords{{
     {HintState::Warm,         "warm"},
     {HintState::Loading,      "loading"},
     {HintState::Queued,       "queued"},
@@ -225,16 +230,46 @@ inline constexpr std::array<HintStateWord, 10> kHintStateWords{{
     {HintState::Cancelled,    "cancelled"},
     {HintState::Unknown,      "unknown"},
 }};
-static_assert([] {
-    for (std::size_t i = 0; i < kHintStateWords.size(); ++i)
-        if (static_cast<std::size_t>(kHintStateWords[i].state) != i) return false;
-    return static_cast<std::size_t>(HintState::Unknown) + 1 == kHintStateWords.size();
-}(), "kHintStateWords: one row per HintState, in enum order");
-// (a value outside the enum reads as unknown, never out of bounds)
-constexpr std::string_view to_wire(HintState state) {
-    const auto index = static_cast<std::size_t>(state);
-    return kHintStateWords[index < kHintStateWords.size() ? index : kHintStateWords.size() - 1].word;
-}
+static_assert(words_in_enum_order(kHintStateWords, HintState::Unknown));
+constexpr std::string_view to_wire(HintState state) { return word_of(kHintStateWords, state); }
+
+// ── GPU health ──────────────────────────────────────────────────────────────
+// A card's health as /status, status_update and the welcome's gpus[] say it (plan DESIGN 9.2 §5).
+enum class GpuHealth : std::uint8_t { Healthy, Quarantined };
+inline constexpr std::array<WireWord<GpuHealth>, 2> kGpuHealthWords{{
+    {GpuHealth::Healthy,     "healthy"},
+    {GpuHealth::Quarantined, "quarantined"},
+}};
+static_assert(words_in_enum_order(kGpuHealthWords, GpuHealth::Quarantined));
+constexpr std::string_view to_wire(GpuHealth health) { return word_of(kGpuHealthWords, health); }
+
+// ── Burrow features ─────────────────────────────────────────────────────────
+// The additive frames and fields a burrow speaks, as its welcome's `features` says them (plan DESIGN 9.2 §5);
+// a bot gates each behaviour on its feature. ResultRestV1 is also a bot's own, in its hello. HostFull is the
+// hint ack's state (no claim is refused host_full since 2026-09-03); it stays because a fielded bot may gate on it.
+enum class BurrowFeature : std::uint8_t {
+    CacheMap, HostFull, HostCache, Readiness, ResultRestV1, EpochCancelV1, LoraSha256, ClaimAttemptsV1,
+    LoraPrivate, EmbeddingsSha256, TrainPictures, KeptResults, ErrorReasonV1, Hint, ColdModel
+};
+inline constexpr std::array<WireWord<BurrowFeature>, 15> kBurrowFeatureWords{{
+    {BurrowFeature::CacheMap,         "cache_map"},
+    {BurrowFeature::HostFull,         "host_full"},
+    {BurrowFeature::HostCache,        "host_cache"},
+    {BurrowFeature::Readiness,        "readiness"},
+    {BurrowFeature::ResultRestV1,     "result_rest_v1"},
+    {BurrowFeature::EpochCancelV1,    "epoch_cancel_v1"},
+    {BurrowFeature::LoraSha256,       "lora_sha256"},
+    {BurrowFeature::ClaimAttemptsV1,  "claim_attempts_v1"},
+    {BurrowFeature::LoraPrivate,      "lora_private"},
+    {BurrowFeature::EmbeddingsSha256, "embeddings_sha256"},
+    {BurrowFeature::TrainPictures,    "train_pictures"},
+    {BurrowFeature::KeptResults,      "kept_results"},
+    {BurrowFeature::ErrorReasonV1,    "error_reason_v1"},
+    {BurrowFeature::Hint,             "hint"},
+    {BurrowFeature::ColdModel,        "cold_model"},
+}};
+static_assert(words_in_enum_order(kBurrowFeatureWords, BurrowFeature::ColdModel));
+constexpr std::string_view to_wire(BurrowFeature feature) { return word_of(kBurrowFeatureWords, feature); }
 
 // ── Advertised job kinds ────────────────────────────────────────────────────
 // The kinds of work a burrow says it runs (its `job_kinds`). Not JobKind

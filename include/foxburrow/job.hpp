@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <array>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -53,12 +54,6 @@ enum class JobKind : std::uint8_t {
     Train         = 30,    // composite (LoRA training; see train_job.hpp)
 };
 
-// The words of a job's kind and state, as GET /jobs writes them and its ?kind= / ?state= filters read them
-// (plan DESIGN 9.2 §3). A kind outside the list is "unknown".
-std::string_view to_wire(JobKind kind);
-std::optional<JobKind> job_kind_from_wire(std::string_view word);
-std::string_view to_wire(JobState state);
-std::optional<JobState> job_state_from_wire(std::string_view word);
 
 // Coarse scheduling class — drives priority bias inside the scheduler
 // (Tag gets a fast-lane bonus, Hires a separate admission cap, etc.).
@@ -80,6 +75,33 @@ enum class JobState : std::uint8_t {
     Failed     = 4,
     Cancelled  = 5,
 };
+
+// The words of a job's kind and state, as GET /jobs, job_event and the outbox write them and the ?kind= /
+// ?state= filters read them (plan DESIGN 9.2 §3, §5). JobKind::Unknown has no word ("unknown" by word_of).
+inline constexpr std::array<WireWord<JobKind>, 6> kJobKindWords{{
+    {JobKind::Generate, "generate"},
+    {JobKind::Upscale,  "upscale"},
+    {JobKind::Tag,      "tag"},
+    {JobKind::Bgremove, "bgremove"},
+    {JobKind::Embed,    "embed"},
+    {JobKind::Train,    "train"},
+}};
+static_assert(words_unique(kJobKindWords));   // (JobKind is not dense)
+inline constexpr std::array<WireWord<JobState>, 6> kJobStateWords{{
+    {JobState::Queued,    "queued"},
+    {JobState::Assigned,  "assigned"},
+    {JobState::Running,   "running"},
+    {JobState::Done,      "done"},
+    {JobState::Failed,    "failed"},
+    {JobState::Cancelled, "cancelled"},
+}};
+static_assert(words_in_enum_order(kJobStateWords, JobState::Cancelled));
+constexpr std::string_view to_wire(JobKind kind) { return word_of(kJobKindWords, kind); }
+constexpr std::optional<JobKind> job_kind_from_wire(std::string_view word) { return value_of(kJobKindWords, word); }
+constexpr std::string_view to_wire(JobState state) { return word_of(kJobStateWords, state); }
+constexpr std::optional<JobState> job_state_from_wire(std::string_view word) {
+    return value_of(kJobStateWords, word);
+}
 
 struct JobResult {
     // Final delivery payload. Atomic jobs write here in run(); composite

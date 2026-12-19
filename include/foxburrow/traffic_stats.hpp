@@ -43,6 +43,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "foxburrow/wire_words.hpp"
+
 namespace foxburrow {
 
 // Local kind tag for the counter array indices. Distinct from
@@ -62,14 +64,15 @@ inline constexpr std::size_t kTrafficKindCount = 5;
 // status_update and /capacity. One list, so that a kind added above cannot be
 // left out of one of them (/capacity had four words for five kinds and read a
 // null pointer for the fifth).
-inline constexpr auto kTrafficKindWords =
-    std::to_array<const char*>({"generate", "upscale", "tag", "bgremove", "embed"});
-static_assert(kTrafficKindWords.size() == kTrafficKindCount);
-// (a value outside the enum reads as "?", never out of bounds)
-constexpr std::string_view to_wire(TrafficKind kind) {
-    const auto index = static_cast<std::size_t>(kind);
-    return index < kTrafficKindWords.size() ? std::string_view(kTrafficKindWords[index]) : std::string_view("?");
-}
+inline constexpr std::array<WireWord<TrafficKind>, kTrafficKindCount> kTrafficKindWords{{
+    {TrafficKind::Generate, "generate"},
+    {TrafficKind::Upscale,  "upscale"},
+    {TrafficKind::Tag,      "tag"},
+    {TrafficKind::Bgremove, "bgremove"},
+    {TrafficKind::Embed,    "embed"},
+}};
+static_assert(words_in_enum_order(kTrafficKindWords, TrafficKind::Embed));
+constexpr std::string_view to_wire(TrafficKind kind) { return word_of(kTrafficKindWords, kind); }
 
 // Install the LIVE occupancy source for snapshot()'s in_flight/queued columns:
 // returns {queued, in_flight} per TrafficKind index. main() wires this to

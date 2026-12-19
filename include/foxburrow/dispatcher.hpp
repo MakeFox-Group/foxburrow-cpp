@@ -242,10 +242,10 @@ public:
         // Kept alongside health{,_reason,_quarantined_at_ms} for
         // back-compat; existing bot dispatch reads health.
         bool        online = true;
-        // Worker::Health stringified ("healthy" or "quarantined").
+        // Worker::Health, with the power state folded in (GpuHealth's words).
         // Surfaced in status_update so the bot can mark a card down
         // immediately + the operator can see WHY it's down.
-        std::string health = "healthy";
+        GpuHealth health = GpuHealth::Healthy;
         std::string health_reason;          // empty when healthy
         std::int64_t health_quarantined_at_ms = 0;  // unix-ms or 0
         std::size_t queue_depth = 0;

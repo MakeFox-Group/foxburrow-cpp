@@ -2346,8 +2346,8 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     }
     nlohmann::json mc;
     // (the kinds there are and their words: kTrafficKindWords, the one list)
-    for (std::size_t kind = 0; kind < foxburrow::kTrafficKindCount; ++kind)
-        mc[foxburrow::kTrafficKindWords[kind]] = dispatcher.max_concurrent(static_cast<foxburrow::TrafficKind>(kind));
+    for (const auto& row : foxburrow::kTrafficKindWords)
+        mc[std::string(row.word)] = dispatcher.max_concurrent(row.value);
     // Aggregate main-lane ceiling: how many non-tag jobs can ACTUALLY
     // run in parallel on this burrow. The async_thread serializes
     // generate/upscale/bgremove per worker, so the honest cap
@@ -3833,7 +3833,7 @@ nlohmann::json build_gpus_json(Dispatcher& dispatcher,
         // (queue_depth == Gpu::pending_work()). The bare `busy` field above
         // omits pending_work/warming, so the bot can't derive this — hence a
         // dedicated bool. This mirrors max_concurrent_main_lane's per-card term.
-        g["idle"]       = !wst.warming_up && wst.health != "quarantined"
+        g["idle"]       = !wst.warming_up && wst.health != foxburrow::GpuHealth::Quarantined
                           && wst.online   // B3: a card taken offline locally (power=Offline) is not idle-admittable
                           && !wst.busy && wst.queue_depth == 0;
         g["online"]     = wst.online;
@@ -3847,7 +3847,7 @@ nlohmann::json build_gpus_json(Dispatcher& dispatcher,
         // max_concurrent_* and ops_available, so a bot that doesn't
         // know about `health` still sees the lowered capacity. New
         // bot clients can additionally surface the reason to operators.
-        g["health"]                  = wst.health;
+        g["health"]                  = std::string(foxburrow::to_wire(wst.health));
         g["health_reason"]           = wst.health_reason;
         g["health_quarantined_at"]   = wst.health_quarantined_at_ms;
         // EXPECTATIONS §15: each loaded model is a STRUCTURED object
@@ -3994,7 +3994,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         e["p99_ms"]              = snap[i].p99_ms;
         e["completed_last_hour"] = snap[i].completed_last_hour;
         e["completed_lifetime"]  = snap[i].completed_lifetime;
-        endpoints[kKinds[i]]     = std::move(e);
+        endpoints[std::string(kKinds[i].word)] = std::move(e);
     }
     out["endpoints"] = std::move(endpoints);
 
@@ -5908,7 +5908,9 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         const auto features = j.find("features");
         session->set_result_rest_support(features != j.end() && features->is_array() &&
             std::any_of(features->begin(), features->end(), [](const auto& feature) {
-                return feature.is_string() && feature == "result_rest_v1";
+                return feature.is_string()
+                       && feature.template get<std::string>()
+                              == foxburrow::to_wire(foxburrow::BurrowFeature::ResultRestV1);
             }));
         // ARCHITECTURE.md §11: handshake.
         // Log the client's identity + version so
@@ -6759,8 +6761,9 @@ void handle_one_request(
                         nlohmann::json tot;
                         for (std::size_t kind = 0; kind < foxburrow::kTrafficKindCount; ++kind) {
                             const auto traffic_kind = static_cast<foxburrow::TrafficKind>(kind);
-                            mc[foxburrow::kTrafficKindWords[kind]]  = dispatcher.max_concurrent(traffic_kind);
-                            tot[foxburrow::kTrafficKindWords[kind]] = dispatcher.total_for_kind(traffic_kind);
+                            const std::string word(foxburrow::to_wire(traffic_kind));
+                            mc[word]  = dispatcher.max_concurrent(traffic_kind);
+                            tot[word] = dispatcher.total_for_kind(traffic_kind);
                         }
                         mc[foxburrow::wire_key(foxburrow::kLaneMain)]  = dispatcher.max_concurrent_main_lane();
                         tot[foxburrow::wire_key(foxburrow::kLaneMain)] = dispatcher.total_main_lane();
@@ -6858,7 +6861,13 @@ void handle_one_request(
                         nlohmann::json reason_list = nlohmann::json::array();
                         for (const auto& row : foxburrow::kErrorReasons) reason_list.push_back(std::string(row.word));
                         welcome["vocabularies"] = {{"error_classes", ec_list},
-                                                   {"error_reasons", std::move(reason_list)}};
+                                                   {"error_reasons", std::move(reason_list)},
+                                                   {"refusal_codes", foxburrow::words_of(foxburrow::kRefusalCodeWords)},
+                                                   {"claim_kinds", foxburrow::words_of(foxburrow::kClaimKindWords)},
+                                                   {"job_states", foxburrow::words_of(foxburrow::kJobStateWords)},
+                                                   {"hint_states", foxburrow::words_of(foxburrow::kHintStateWords)},
+                                                   {"gpu_health", foxburrow::words_of(foxburrow::kGpuHealthWords)},
+                                                   {"features", foxburrow::words_of(foxburrow::kBurrowFeatureWords)}};
                         welcome["error_classes"] = std::move(ec_list);
                         // FEATURE ADVERT: the additive frames/fields this
                         // daemon speaks, so a bot gates each new behaviour on
@@ -6871,30 +6880,24 @@ void handle_one_request(
                         // speaks it, and because removing a string a fielded
                         // bot may gate on buys nothing.
                         {
-                            nlohmann::json feats = nlohmann::json::array(
-                                {"cache_map", "host_full", "host_cache", "readiness", "result_rest_v1", "epoch_cancel_v1",
-                                 // <lora:sha256=HEX:w> resolves by content (validate_models_ready).
-                                 "lora_sha256",
-                                 // plan 5.5: `attempts` lists (welcome, status) by job and epoch, a cancel's
-                                 // typed `outcome`, the fence floor a cancel raises, a claim's `reply_within_ms`
-                                 // deadline, and claims handled off the session's frame order.
-                                 "claim_attempts_v1",
-                                 // inventory_done / inventory_delta carry private_loras.
-                                 "lora_private",
-                                 // <emb:SHA256> names a standalone embedding; inventory_done
-                                 // carries `embeddings`, an inventory_delta carries it when it changed.
-                                 "embeddings_sha256",
-                                 // A training claim may list its pictures (params.dataset.images, each
-                                 // by sha256; train_pictures_check / train_picture bring them), and
-                                 // readiness[] says per card which training could start now
-                                 // (train_caps, train_lane).
-                                 "train_pictures",
-                                 // The ownership lists (welcome, status_update) carry kept_results:
-                                 // the finished jobs whose result has not been acknowledged.
-                                 "kept_results",
-                                 // Every failure (job_event, result_ready, the outbox terminal, REST) carries
-                                 // `error_reason` beside error/error_class; the welcome carries `vocabularies`.
-                                 "error_reason_v1"});
+                            // (every feature of the table but hint and cold_model, written below; the comments
+                            // say what each one is)
+                            //   lora_sha256: <lora:sha256=HEX:w> resolves by content (validate_models_ready).
+                            //   claim_attempts_v1 (plan 5.5): `attempts` lists (welcome, status) by job and
+                            //     epoch, a cancel's typed `outcome`, the fence floor a cancel raises, a claim's
+                            //     `reply_within_ms` deadline, and claims handled off the session's frame order.
+                            //   lora_private: inventory_done / inventory_delta carry private_loras.
+                            //   embeddings_sha256: <emb:SHA256> names a standalone embedding; inventory_done
+                            //     carries `embeddings`, an inventory_delta carries it when it changed.
+                            //   train_pictures: a training claim may list its pictures (params.dataset.images,
+                            //     each by sha256; train_pictures_check / train_picture bring them), and
+                            //     readiness[] says per card which training could start now (train_caps,
+                            //     train_lane).
+                            //   kept_results: the ownership lists (welcome, status_update) carry kept_results:
+                            //     the finished jobs whose result has not been acknowledged.
+                            //   error_reason_v1: every failure (job_event, result_ready, the outbox terminal,
+                            //     REST) carries `error_reason` beside error/error_class; the welcome carries
+                            //     `vocabularies`.
                             // hint / cold_model only where a hint read can
                             // actually START: a warm never takes the loader
                             // gate's last permit (accepted work never waits
@@ -6904,9 +6907,12 @@ void handle_one_request(
                             // wait out its whole force backstop for nothing.
                             // The cache map is still honoured as an eviction
                             // ORDER there; it just never prefetches.
-                            if (foxburrow::model_loader_gate().permits() >= 2) {
-                                feats.push_back("hint");
-                                feats.push_back("cold_model");
+                            const bool hint_reads = foxburrow::model_loader_gate().permits() >= 2;
+                            nlohmann::json feats = nlohmann::json::array();
+                            for (const auto& row : foxburrow::kBurrowFeatureWords) {
+                                const bool needs_reads = row.value == foxburrow::BurrowFeature::Hint
+                                                         || row.value == foxburrow::BurrowFeature::ColdModel;
+                                if (!needs_reads || hint_reads) feats.push_back(std::string(row.word));
                             }
                             welcome["features"] = std::move(feats);
                         }
@@ -7891,7 +7897,7 @@ void handle_one_request(
                     e["p99_ms"]              = snap[i].p99_ms;
                     e["completed_last_hour"] = snap[i].completed_last_hour;
                     e["completed_lifetime"]  = snap[i].completed_lifetime;
-                    out["endpoints"][ekeys[i]] = std::move(e);
+                    out["endpoints"][std::string(ekeys[i].word)] = std::move(e);
                 }
 
                 int primaries = 0, aux = 0, mixed = 0, warming = 0;

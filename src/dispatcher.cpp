@@ -488,7 +488,7 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
                 derived_reason = card.offline_reason();
             }
         }
-        s.health = derived_quarantined ? "quarantined" : "healthy";
+        s.health = derived_quarantined ? GpuHealth::Quarantined : GpuHealth::Healthy;
         if (derived_quarantined) {
             if (derived_reason.empty()) {
                 std::lock_guard rl(w->health_reason_mu);

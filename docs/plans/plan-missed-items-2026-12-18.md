@@ -11882,3 +11882,17 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
 - A10 a model directory configured INSIDE a side directory is not walked and is said as an error at start.
 - Nits: the nested-side-root test is asked of directories only; a side unit met by the start's walk
   passes the settle gate too.
+
+### Tier 3 stage 2, TEST 3 (build 75 = audit 23 fixes + 2.3b + 2.4a; glucose restarted 12-19 00:52:36)
+- (Build 74 failed at link: `bundle_resolve.cpp` was not in the core library's source list. Added.)
+- Start: 4149 files (1072 embeddings and 3 `[moss-full-precision]` files are new to the registry), 3127
+  ready from the cache, 1022 hashed within about 2 s, 0 failed; all 1072 embedding rows written. The
+  three full-precision files (outside `[dirs] moss`, each a root of its own) ready 2 s after the start.
+  JTP-3 seated at its first attempt.
+- New set `tier3_families.ini`: Anima and MOSS jobs ran with their parts taken from `resolve_bundle`; an
+  SDXL job naming an embedding ran; an unknown embedding and an unknown hires upscaler were refused at
+  intake with `model_not_ready` and the expected texts.
+- FOUND, not of this change (OPEN, to fix): the set's Z-Image job was ACCEPTED and then failed with
+  "lane 4 (cuda:1) denies op zimage_init_latent". A job whose ops no lane of the burrow allows must be
+  refused at intake, not after acceptance.
+- Refusal set 3 + 1 as expected; cohort round 6/6, 0 tripwires.

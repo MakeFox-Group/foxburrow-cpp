@@ -1,0 +1,6 @@
+{"kind":"generate","width":1024,"height":1024,"steps":12,"cfg":4,"sampler":"euler","seed":1,"model":"novaFurryAM_v30","prompt":"a fox in a forest","_case":"anima-parts","_max_wall_s":240}
+{"kind":"generate","width":1024,"height":1024,"steps":8,"cfg":1,"sampler":"euler","seed":1,"model":"kromoss8step","prompt":"a fox in a forest","_case":"moss-parts","_max_wall_s":240}
+{"kind":"generate","width":1024,"height":1024,"steps":8,"cfg":1,"sampler":"euler","seed":1,"model":"z_image_turbo_bf16","prompt":"a fox in a forest","_case":"zimage-parts","_max_wall_s":240}
+{"kind":"generate","width":1024,"height":1024,"steps":8,"cfg":6,"sampler":"euler_a","seed":1,"model":"novaFurryXL_V160","prompt":"a fox <emb:000b204acc870a3672ea7c72c5156cfce7b560603ba7b8348b37cbc9041d8d94>","_case":"embedding-runs","_max_wall_s":180}
+{"kind":"generate","width":1024,"height":1024,"steps":8,"cfg":6,"sampler":"euler_a","seed":1,"model":"novaFurryXL_V160","prompt":"a fox <emb:0000000000000000000000000000000000000000000000000000000000000000>","_case":"unknown-embedding"}
+{"kind":"generate","width":768,"height":768,"steps":8,"cfg":6,"sampler":"euler_a","seed":1,"model":"novaFurryXL_V160","prompt":"a fox","hires_upscale":1.5,"hires_upscaler":"no_such_upscaler_tier3","_case":"unknown-hires-upscaler"}

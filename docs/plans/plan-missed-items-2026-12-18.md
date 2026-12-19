@@ -8434,10 +8434,12 @@ Each item of 8.5, re-read in today's code (bot master 9ea8cd4e + f033280b, engin
   in Retry). Design:
   - engine: `adapter_structure_error(header)` (new `include/foxburrow/lora_structure.hpp`, `src/lora_structure.cpp`)
     — the bot's rules ported once, on the header's shapes and dtypes only, the suffixes from
-    `kLoraAdapterSuffixes` (the one list). The classifier calls it for every file it finds to be a LoRA: a LoRA
-    whose modules do not fit together is Unknown with the check's reason. That is a change of what classify()
-    makes of a file: classifier revision 17, rereading every LoRA row (the table, `model_registry.hpp`). Gain
-    beyond the upload: a damaged LoRA already on a burrow's disk is no longer advertised (it failed jobs before).
+    `kLoraAdapterSuffixes` (the one list). The `/loras/classify` answer carries its verdict for a file the
+    classifier calls a LoRA (`structure_error`, absent when the modules fit). It does NOT change what classify()
+    makes of a file on disk: the bot's rules are an upload's (strict: any key outside the formats refuses), and
+    applied to the 35,000+ LoRAs already listed they would turn working LoRAs Unknown, which the owner's rule
+    forbids (memory bot-never-strips-loras; a damaged one already fails its job with the reason). Classifier
+    revision 17 is the protocol mark that the answer carries it: its table row rereads nothing.
   - bot: the validator keeps the container's integrity (header JSON, descriptors, dtype widths, offsets covering
     the data exactly, size limits) and the hash; the module rules and the suffix list are deleted. Uploads ask
     only a burrow of revision 17 or later (`FoxBurrowWorker.StructureRevision = 17`, used by
@@ -8467,10 +8469,11 @@ Each item of 8.5, re-read in today's code (bot master 9ea8cd4e + f033280b, engin
   exists in the bot (`grep lora_down\|hada_w1 src/makefoxsrv`). The availability rule (R6) has one function.
 
 Steps (status):
-1. [ ] engine: lora_structure.hpp/.cpp; classifier call; revision 17 row; CMake.
+1. [ ] engine: lora_structure.hpp/.cpp; the classify answer's `structure_error`; revision 17 row (rereads
+   nothing); `parse_safetensors_header_text` replaces the handler-only `classify_safetensors_header_text`; CMake.
 2. [ ] bot: R1 deletions; R2 validator trimmed + StructureRevision; R6; R7 docs.
-3. [ ] audit; glucose build test (a malformed LoRA header to /loras/classify answers unknown with the reason; the
-   re-read of glucose's LoRAs at revision 17 reports how many it now calls Unknown, each read by name).
+3. [ ] audit; glucose build test: a real LoRA's header to /loras/classify answers no structure_error; the same
+   header with one factor's shape changed answers the reason; no LoRA row is re-read at boot for revision 17.
 
 ### Design: the unified loader (action plan 9.1, list A.1), 2026-12-18
 

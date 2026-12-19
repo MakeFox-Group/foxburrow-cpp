@@ -1,4 +1,5 @@
 #include "foxburrow/log_sink.hpp"   // the log object of status
+#include "foxburrow/lora_structure.hpp"   // the classify answer's structure_error
 #include "foxburrow/ascii_case.hpp"
 #include "foxburrow/job_wait_clock.hpp"
 #include "foxburrow/plan_cache.hpp"
@@ -8113,6 +8114,8 @@ void handle_one_request(
             //     "arch": the architecture a test found in a LoRA (absent: none),
             //     "reason": why the kind is unknown: the classifier's own words,
             //               or that the file is a family's component,
+            //     "structure_error": for a LoRA whose modules do not fit together,
+            //                        the first reason (lora_structure.hpp; absent: they fit),
             //     "classifier_revision": N }
             // Parsed once, by the parser and under the limits a file's header
             // is (parse_safetensors_metadata), within this server's body limit.
@@ -8120,10 +8123,13 @@ void handle_one_request(
                 nlohmann::json out;
                 try {
                     std::string reason;
-                    const auto result = foxburrow::classify_safetensors_header_text(req.body(), reason);
+                    const auto header = foxburrow::parse_safetensors_header_text(req.body());
+                    const auto result = foxburrow::classify_safetensors_header(header, reason);
                     out["kind"] = foxburrow::model_kind_word(result.kind);
                     if (result.kind == ModelKind::LoRA && result.lora_arch)
                         out["arch"] = std::string(foxburrow::family_to_string(*result.lora_arch));
+                    if (result.kind == ModelKind::LoRA)
+                        if (auto error = foxburrow::adapter_structure_error(header)) out["structure_error"] = *error;
                     if (result.kind == ModelKind::Unknown)
                         out["reason"] = reason;
                     else if (out["kind"] == "unknown")

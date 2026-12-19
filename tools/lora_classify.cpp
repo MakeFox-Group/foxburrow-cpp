@@ -66,7 +66,8 @@ int main(int argc, char** argv) {
                 // (through the checked parse a burrow's classify call uses, so
                 // the answer is a burrow's answer)
                 std::string reason;
-                const auto result = foxburrow::classify_safetensors_header_text(record.at("header").dump(), reason);
+                const auto result = foxburrow::classify_safetensors_header(
+                    foxburrow::parse_safetensors_header_text(record.at("header").dump()), reason);
                 print_row(name, result, reason);
             } catch (const std::exception& error) {
                 print_failure(name, error.what());

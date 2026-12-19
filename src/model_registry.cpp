@@ -1028,10 +1028,10 @@ Classification classify_safetensors_header(const nlohmann::json& header, std::st
     return out;
 }
 
-Classification classify_safetensors_header_text(std::string_view header_json, std::string& unknown_reason) {
-    const auto header = parse_safetensors_metadata(header_json);
+nlohmann::json parse_safetensors_header_text(std::string_view header_json) {
+    auto header = parse_safetensors_metadata(header_json);
     if (!header.is_object() || header.empty()) throw std::runtime_error("not a safetensors header");
-    return classify_safetensors_header(header, unknown_reason);
+    return header;
 }
 
 Classification classify_safetensors_file(const std::filesystem::path& path, std::string& unknown_reason) {

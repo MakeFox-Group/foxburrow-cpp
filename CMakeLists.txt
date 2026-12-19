@@ -538,6 +538,7 @@ add_library(foxburrow_core STATIC
     src/safetensors.cpp
     src/file_publish.cpp
     src/log_sink.cpp
+    src/lora_structure.cpp
     src/safetensors_writer.cpp
     src/fp8_weight_cache.cpp
     src/weight_disk_cache.cpp

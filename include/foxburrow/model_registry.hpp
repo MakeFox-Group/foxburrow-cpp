@@ -236,6 +236,9 @@ enum class RenameResult {
 //      read with its classification and kept with it (ModelEntry::moss_steps,
 //      the row's `moss_steps`; not part of a classify call's answer): no
 //      listing reads a header for it.
+//   17 a classify call's answer for a LoRA says whether its modules fit
+//      together (`structure_error`, lora_structure.hpp): the mark a bot asks
+//      an upload's header of. What a file on disk is called is unchanged.
 //
 // THE TABLE is the one place a revision is written. Each row says which cached rows that revision's change
 // reads again; a cached row stands, its header unread, when no later change reads it again. Raising the
@@ -266,6 +269,8 @@ inline constexpr ClassifierRevisionChange kClassifierRevisionChanges[] = {
     {15, [](const CachedRowFacts& f) { return f.unknown || f.lora; }},
     // 16: a MOSS DiT's row carries its baked step count.
     {16, [](const CachedRowFacts& f) { return f.moss_dit; }},
+    // 17: only the classify call's answer gained a field; nothing cached is read again.
+    {17, [](const CachedRowFacts&) { return false; }},
 };
 inline constexpr int kClassifierRevision = std::end(kClassifierRevisionChanges)[-1].revision;
 // (rows older than this are read again whatever they hold)
@@ -497,7 +502,9 @@ Classification classify_safetensors_header(const nlohmann::json& header, std::st
 // The same for the header's JSON text, parsed and checked under the limits a
 // file's header is (parse_safetensors_metadata). Throws std::runtime_error for
 // text that is not a safetensors header within those limits.
-Classification classify_safetensors_header_text(std::string_view header_json, std::string& unknown_reason);
+// A safetensors header's JSON text, parsed as a file's header is (parse_safetensors_metadata); throws when it is
+// no header (not an object, or empty).
+nlohmann::json parse_safetensors_header_text(std::string_view header_json);
 // The same for a file on disk, read by the registry's own header reader. Throws
 // std::runtime_error for a file that cannot be read as a safetensors file.
 Classification classify_safetensors_file(const std::filesystem::path& path, std::string& unknown_reason);

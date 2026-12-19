@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
                     "a denied stage was allowed");
             require(foxburrow::gpu_allows_op(gpu, StageOp{ModelFamily::LTX, StageStep::VaeDecode}),
                     "an allowed stage was refused");
-            require(!foxburrow::gpu_allows_op(gpu, StageOp{.step = StageStep::Upscale}),
+            require(!foxburrow::gpu_allows_op(gpu, foxburrow::kUpscaleOp),
                     "the upscale stage passed without its esrgan op");
         }
         {

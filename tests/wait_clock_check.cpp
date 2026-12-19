@@ -147,7 +147,9 @@ void clock_checks() {
 
 class TestStage final : public foxburrow::Stage {
 public:
-    TestStage() : Stage("job-under-test", "test_stage", foxburrow::SchedulingClass::Generate, foxburrow::ModelRef{}) {}
+    TestStage()
+        : Stage("job-under-test", foxburrow::StageOp{foxburrow::ModelFamily::SDXL, foxburrow::StageStep::Finalize},
+                foxburrow::SchedulingClass::Generate, foxburrow::ModelRef{}) {}
     std::vector<foxburrow::ContentKey> keep_set(const foxburrow::Gpu&) const override { return {}; }
     void run(foxburrow::Lane&, foxburrow::StageBus&) override {}
 };

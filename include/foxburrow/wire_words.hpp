@@ -507,7 +507,7 @@ constexpr std::optional<Capability> capability_from_wire(std::string_view word) 
 // Compared by each value's place among the table's words, worked out once at
 // compile time and looked up by (family, use): never by the words themselves,
 // and with no scan (these sets are searched on the placement paths).
-inline constexpr std::size_t kFamilyCount = static_cast<std::size_t>(ModelFamily::Mochi) + 1;
+inline constexpr std::size_t kFamilyCount = static_cast<std::size_t>(kLastModelFamily) + 1;
 inline constexpr std::size_t kCapabilityUseCount = static_cast<std::size_t>(CapabilityUse::CpuLoad) + 1;
 
 inline constexpr auto kCapabilityRank = [] {

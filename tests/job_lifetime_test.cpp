@@ -29,7 +29,7 @@ public:
 class ProbeStage final : public Stage {
 public:
     explicit ProbeStage(const JobId& job, bool dependent = false)
-        : Stage(job, "completion_probe", SchedulingClass::Tag, {}) {
+        : Stage(job, kTagOp, SchedulingClass::Tag, {}) {
         if (dependent) declare_after({0, 0, {}});
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }

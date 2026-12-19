@@ -510,6 +510,7 @@ add_library(foxburrow_core STATIC
     src/progress.cpp
     src/sdxl_helpers.cpp
     src/stage.cpp
+    src/stage_op.cpp
     src/tensor_transfer.cpp
     src/traffic_stats.cpp
     src/upscale_op.cpp
@@ -836,7 +837,8 @@ target_link_libraries(config_check PRIVATE spdlog::spdlog_header_only nlohmann_j
 
 # log_sink_check — the log's rotation (plan 8.4 T2, T4): footers, headers, and raw stderr following each
 # rotation, on a temporary directory. Host-only, seconds; in the default target so it cannot rot.
-add_executable(log_sink_check tests/log_sink_check.cpp src/log_sink.cpp src/config.cpp src/file_publish.cpp)
+add_executable(log_sink_check tests/log_sink_check.cpp src/log_sink.cpp src/config.cpp src/file_publish.cpp
+               src/stage_op.cpp)
 target_include_directories(log_sink_check PRIVATE include)
 target_link_libraries(log_sink_check PRIVATE spdlog::spdlog_header_only nlohmann_json::nlohmann_json)
 

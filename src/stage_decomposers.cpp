@@ -1539,9 +1539,9 @@ public:
     SdxlLatentUpscaleHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
                                 OutputRef base_ref, int consumers,
                                 int hires_width, int hires_height)
-        // Op tag "hires_latent", not a new spelling: stage_kind_from_op_tag
-        // already maps that to StageKind::UPSCALE with a comment describing
-        // exactly this stage, and Anima's equivalent is "anima_hires_latent".
+        // Op HiresLatent, not a new step: its row (kStageSteps) already
+        // reports StageKind::UPSCALE for exactly this stage, and Anima's
+        // equivalent is the same step.
         // An unmapped tag reports StageKind::UNKNOWN, which loses the stage's
         // identity in queue_stages and its progress reporting — and the mapping
         // table deliberately does not mint new kinds, because StageKind must

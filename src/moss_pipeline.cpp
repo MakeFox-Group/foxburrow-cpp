@@ -1839,6 +1839,7 @@ std::pair<int, int> MossPipeline::reference_size(int width, int height, int limi
     return {aligned(width), aligned(height)};
 }
 
+static_assert(MossPipeline::kMaxReferences <= 10, "a reference's number is one digit of its op word (op_tag)");
 StageOp MossPipeline::reference_op(std::size_t index) {
     return StageOp{ModelFamily::Moss, StageStep::RefEncode, StageModifier::None, static_cast<std::uint8_t>(index)};
 }

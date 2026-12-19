@@ -20,7 +20,7 @@ namespace foxburrow {
 
 enum class ClaimStatus { Pooled, Claimed, Withdrawn };
 
-using ComponentGroupKey = std::string;   // == component_group(model_ref().label)
+using ComponentGroupKey = std::string;   // the stage's model_ref().label
 
 struct PooledStage {
     std::shared_ptr<Stage> stage;

@@ -2112,7 +2112,7 @@ std::vector<Dispatcher::TaggerStatus> Dispatcher::taggers() const {
                 && !w->warming_up.load(std::memory_order_relaxed)) {
                 std::shared_lock lock(w->gpu_mu);
                 permitted =
-                    gpu_allows_op(w->gpu, StageOp{.step = StageStep::Tag}) && gpu_allows_model(w->gpu, status.model);
+                    gpu_allows_op(w->gpu, kTagOp) && gpu_allows_model(w->gpu, status.model);
             }
         }
         status.ready = permitted && card.tagger_ready() && !card.defragging();
@@ -2207,9 +2207,8 @@ bool Dispatcher::capability_runnable(Capability cap, std::optional<int> pin) con
     // job refused for it would be refused as never runnable here (wont_fit_forever). Health is not read.
     if (cap == kCapTag || cap == kCapTags) {
         // A TAGGING CARD whose section allows the op and its tagger's model (a pinned job's: its lane's card),
-        // loaded or not: a tagger
-        // loading, or on a card quarantined or being defragmented, is the moment's (build_job refuses that as
-        // wont_fit, a capacity miss).
+        // loaded or not: a tagger loading, or on a card quarantined or being defragmented, is the moment's
+        // (build_job refuses that as wont_fit, a capacity miss).
         if (!Gpus::initialised()) return false;
         std::optional<int> pinned_cuda;
         if (pin) {
@@ -2222,7 +2221,7 @@ bool Dispatcher::capability_runnable(Capability cap, std::optional<int> pin) con
             if (index < 0 || static_cast<std::size_t>(index) >= workers_.size()) continue;
             const auto& w = workers_[static_cast<std::size_t>(index)];
             std::shared_lock lk(w->gpu_mu);
-            if (gpu_allows_op(w->gpu, StageOp{.step = StageStep::Tag}) &&
+            if (gpu_allows_op(w->gpu, kTagOp) &&
                 gpu_allows_model(w->gpu, lane->card().tagger_model()))
                 return true;
         }

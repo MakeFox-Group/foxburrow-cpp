@@ -451,7 +451,7 @@ void SchedulerDriver::reconcile_embed_exclusive(WorkQueue& wq) {
         if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
         if (!card.training_owner().empty()) return false;   // a training card is not taken over
         for (const int lane : card.lane_indices())
-            if (gpu_op_allowed(lane, StageOp{.step = StageStep::Embed})) return true;
+            if (gpu_op_allowed(lane, kEmbedOp)) return true;
         return false;
     };
     auto resident = [](Gpu& card) {
@@ -3350,7 +3350,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 place_tag_stage(stage, owner);
                 continue;
             }
-            ready_pool_.admit(stage, stage->job_id(), component_group(stage->model_ref().label));
+            ready_pool_.admit(stage, stage->job_id(), stage->model_ref().label);
             continue;
         }
         std::optional<HostDeferred> deferred;
@@ -4202,7 +4202,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     ready_pool_.restore_cohort(cohort_claims, lane);
                 } else if (!terminal_job(owner)) {
                     ready_pool_.admit(stage, stage->job_id(),
-                                      component_group(stage->model_ref().label));
+                                      stage->model_ref().label);
                     wake();
                 }
                 break;

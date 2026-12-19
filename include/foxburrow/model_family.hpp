@@ -71,6 +71,14 @@ constexpr std::string_view family_to_string(ModelFamily f) {
     }
 }
 
+// The last family, for the code that walks every family or sizes a table by them (stage_op_from_tag,
+// kFamilyCount). Checked: it has a word and the value after it has none, so a family added after it without
+// moving this is a build failure.
+inline constexpr ModelFamily kLastModelFamily = ModelFamily::Mochi;
+static_assert(family_to_string(kLastModelFamily) != "unknown"
+                  && family_to_string(static_cast<ModelFamily>(static_cast<int>(kLastModelFamily) + 1)) == "unknown",
+              "kLastModelFamily is not the last ModelFamily");
+
 // VIDEO FAMILIES — the ones whose working set is measured in tens of GiB.
 //
 // This exists because per-FAMILY caps cannot bound a SUM. `ltx:1` and `h3:1`

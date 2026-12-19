@@ -55,5 +55,4 @@ enum class StageKind {
 // ALL_CAPS name matching the queue_stages ENUM. Never throws; total over the enum.
 const char* to_string(StageKind k);
 
-
 }  // namespace foxburrow

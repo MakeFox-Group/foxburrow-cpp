@@ -308,7 +308,7 @@ namespace {
 class TagStage final : public Stage {
 public:
     TagStage(JobId job, ModelRef model, double threshold, int top_k)
-        : Stage(std::move(job), StageOp{.step = StageStep::Tag}, SchedulingClass::Tag, std::move(model)),
+        : Stage(std::move(job), kTagOp, SchedulingClass::Tag, std::move(model)),
           threshold_(threshold), top_k_(top_k) {
         declare_input(OutputRef{0, 0});
         declare_input(OutputRef{0, 1});
@@ -392,7 +392,7 @@ private:
 class BgremoveStage final : public Stage {
 public:
     BgremoveStage(JobId jid, ModelRef model)
-        : Stage(jid, StageOp{.step = StageStep::BgRemove}, SchedulingClass::Bgremove, std::move(model)) {
+        : Stage(jid, kBgRemoveOp, SchedulingClass::Bgremove, std::move(model)) {
         declare_input(OutputRef{0, 0}); declare_output({0, 1});
     }
     std::shared_ptr<ModelBase> prepared_model() const {
@@ -474,7 +474,7 @@ private:
 class EmbedStage final : public Stage {
 public:
     EmbedStage(JobId jid, ModelRef model, int max_soft_tokens)
-        : Stage(std::move(jid), StageOp{.step = StageStep::Embed}, SchedulingClass::Embed, std::move(model)),
+        : Stage(std::move(jid), kEmbedOp, SchedulingClass::Embed, std::move(model)),
           max_soft_tokens_(max_soft_tokens) {
         for (int slot = 0; slot < 4; ++slot) declare_input(OutputRef{0, slot});
     }
@@ -758,7 +758,7 @@ JobResult text_embed_result(const std::shared_ptr<ModelBase>& prepared, const st
 class TextEmbedStage final : public Stage {
 public:
     TextEmbedStage(JobId jid, ModelRef model, bool list)
-        : Stage(std::move(jid), StageOp{.step = StageStep::Embed}, SchedulingClass::Embed, std::move(model)),
+        : Stage(std::move(jid), kEmbedOp, SchedulingClass::Embed, std::move(model)),
           list_(list) {
         declare_input(OutputRef{0, 0});
     }
@@ -967,7 +967,7 @@ private:
 class UpscaleStage final : public Stage {
 public:
     UpscaleStage(JobId jid, ModelRef model, int tile_size, int tile_pad, int tile_batch)
-        : Stage(std::move(jid), StageOp{.step = StageStep::Upscale}, SchedulingClass::Upscale, std::move(model)),
+        : Stage(std::move(jid), kUpscaleOp, SchedulingClass::Upscale, std::move(model)),
           tile_size_(tile_size), tile_pad_(tile_pad), tile_batch_(tile_batch) {
         declare_input(OutputRef{0, 0});
     }

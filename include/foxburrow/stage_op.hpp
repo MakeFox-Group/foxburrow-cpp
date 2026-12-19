@@ -144,57 +144,57 @@ constexpr StageStepRow bare(StageStep step, std::string_view suffix, K kind, G g
                             unsigned flags = kPlain, K load_kind = K::LOAD_CHECKPOINT) {
     return row(StepScope::Bare, step, suffix, kind, gate, band, flags, load_kind);
 }
+// (the table is written inside this namespace, never brought out by a using-directive: its helpers and the
+//  enumerators `using enum` names hide foxburrow's own `train` namespace and `TrainPreview` struct only here)
+inline constexpr std::array<StageStepRow, kStageStepCount> kRows{{
+    fam(TextEncode, "text_encode", K::TEXT_ENCODE, G::ClipLEncode, at(8)),
+    fam(InitLatent, "init_latent", K::INIT_LATENT, G::None, at(10)),
+    fam(DenoiseBase, "denoise_base", K::DENOISE_BASE, G::UnetSample, span(25, 60), kSampling),
+    fam(DenoiseHires, "denoise_hires", K::DENOISE_HIRES, G::UnetSample, span(88, 98), kSampling),
+    fam(DitSample, "dit_sample", K::DIT_SAMPLE, G::UnetSample, span(20, 60), kSampling),
+    // (the hires DiT pass reports as DENOISE_HIRES, so the stage log tells the two passes apart)
+    fam(DitSampleHires, "dit_sample_hires", K::DENOISE_HIRES, G::UnetSample, span(88, 98), kSampling),
+    fam(VaeDecode, "vae_decode", K::VAE_DECODE, G::VaeDecode, at(60)),
+    fam(VaeDecodeFinal, "vae_decode_final", K::VAE_DECODE, G::VaeDecode, at(60)),
+    fam(VaeEncode, "vae_encode", K::VAE_ENCODE, G::VaeEncode, at(80)),
+    fam(VaeEncodeHires, "vae_encode_hires", K::VAE_ENCODE, G::VaeEncode, at(80)),
+    // (the latent-space hires upscale: bilinear on the base latent, then re-noised)
+    fam(HiresLatent, "hires_latent", K::UPSCALE, G::None, none),
+    fam(HiresEncode, "hires_encode", K::VAE_ENCODE, G::VaeEncode, at(80)),
+    fam(EnhanceSource, "enhance_source", K::ENHANCE_SOURCE, G::None, none),
+    fam(EnhanceEncode, "enhance_encode", K::VAE_ENCODE, G::VaeEncode, none),
+    fam(InpaintEncode, "inpaint_encode", K::VAE_ENCODE, G::VaeEncode, none),
+    fam(RefEncode, "ref_encode", K::VAE_ENCODE, G::VaeEncode, none),
+    fam(ImageEncode, "image_encode", K::VAE_ENCODE, G::VaeEncode, at(12)),
+    fam(Connect, "connect", K::CONNECT, G::None, none),
+    // (a video's NVENC stage IS its finalize: it publishes the result; FINALIZE keeps the bot's ENUM)
+    fam(EncodeVideo, "encode_video", K::FINALIZE, G::VideoEncode, at(96)),
+    // (H3's audio VAE: a VAE decode, which keeps the bot's ENUM)
+    fam(AudioDecode, "audio_decode", K::VAE_DECODE, G::VaeDecode, none),
+    fam(Esrgan, "esrgan", K::ESRGAN, G::Esrgan, at(70)),
+    fam(Finalize, "finalize", K::FINALIZE, G::None, at(98)),
+    fam(Bake, "bake", K::BAKE_LORA, G::None, none, kPrep),
+    fam(GpuBake, "gpu_bake", K::BAKE_LORA, G::None, none),
+    fam(Load, "load", K::LOAD_CHECKPOINT, G::None, none, kPrep),
+    train(TrainPrep, "prep", K::TRAIN_PREP, kPrep),
+    train(TrainCacheText, "cache_text", K::TEXT_ENCODE),
+    train(TrainCacheContext, "cache_context", K::TEXT_ENCODE),
+    train(TrainCacheLatents, "cache_latents", K::VAE_ENCODE),
+    train(TrainEncodeLatents, "encode_latents", K::VAE_ENCODE),
+    train(TrainSegment, "segment", K::TRAIN),
+    train(TrainPreview, "preview", K::DENOISE_BASE),
+    train(TrainPreviewDecode, "preview_decode", K::VAE_DECODE),
+    train(TrainValidate, "validate", K::DENOISE_BASE),
+    train(TrainExport, "export", K::FINALIZE, kPrep),
+    bare(Upscale, "upscale", K::UPSCALE, G::Esrgan, none, kPlain, K::LOAD_ESRGAN),
+    bare(Tag, "tag", K::TAG, G::Tag, none),
+    bare(BgRemove, "bgremove", K::BGREMOVE, G::BgRemove, none, kPlain, K::LOAD_BGREMOVE),
+    bare(BgRemoveFinalize, "bgremove_finalize", K::FINALIZE, G::None, at(98), kPrep),
+    bare(Embed, "embed", K::EMBED, G::Embed, none, kPlain, K::LOAD_EMBED),
+}};
 }  // namespace stage_rows
 
-inline constexpr std::array<StageStepRow, kStageStepCount> kStageSteps = [] {
-    using namespace stage_rows;
-    return std::array<StageStepRow, kStageStepCount>{{
-        fam(TextEncode, "text_encode", K::TEXT_ENCODE, G::ClipLEncode, at(8)),
-        fam(InitLatent, "init_latent", K::INIT_LATENT, G::None, at(10)),
-        fam(DenoiseBase, "denoise_base", K::DENOISE_BASE, G::UnetSample, span(25, 60), kSampling),
-        fam(DenoiseHires, "denoise_hires", K::DENOISE_HIRES, G::UnetSample, span(88, 98), kSampling),
-        fam(DitSample, "dit_sample", K::DIT_SAMPLE, G::UnetSample, span(20, 60), kSampling),
-        // (the hires DiT pass reports as DENOISE_HIRES, so the stage log tells the two passes apart)
-        fam(DitSampleHires, "dit_sample_hires", K::DENOISE_HIRES, G::UnetSample, span(88, 98), kSampling),
-        fam(VaeDecode, "vae_decode", K::VAE_DECODE, G::VaeDecode, at(60)),
-        fam(VaeDecodeFinal, "vae_decode_final", K::VAE_DECODE, G::VaeDecode, at(60)),
-        fam(VaeEncode, "vae_encode", K::VAE_ENCODE, G::VaeEncode, at(80)),
-        fam(VaeEncodeHires, "vae_encode_hires", K::VAE_ENCODE, G::VaeEncode, at(80)),
-        // (the latent-space hires upscale: bilinear on the base latent, then re-noised)
-        fam(HiresLatent, "hires_latent", K::UPSCALE, G::None, none),
-        fam(HiresEncode, "hires_encode", K::VAE_ENCODE, G::VaeEncode, at(80)),
-        fam(EnhanceSource, "enhance_source", K::ENHANCE_SOURCE, G::None, none),
-        fam(EnhanceEncode, "enhance_encode", K::VAE_ENCODE, G::VaeEncode, none),
-        fam(InpaintEncode, "inpaint_encode", K::VAE_ENCODE, G::VaeEncode, none),
-        fam(RefEncode, "ref_encode", K::VAE_ENCODE, G::VaeEncode, none),
-        fam(ImageEncode, "image_encode", K::VAE_ENCODE, G::VaeEncode, at(12)),
-        fam(Connect, "connect", K::CONNECT, G::None, none),
-        // (a video's NVENC stage IS its finalize: it publishes the result; FINALIZE keeps the bot's ENUM)
-        fam(EncodeVideo, "encode_video", K::FINALIZE, G::VideoEncode, at(96)),
-        // (H3's audio VAE: a VAE decode, which keeps the bot's ENUM)
-        fam(AudioDecode, "audio_decode", K::VAE_DECODE, G::VaeDecode, none),
-        fam(Esrgan, "esrgan", K::ESRGAN, G::Esrgan, at(70)),
-        fam(Finalize, "finalize", K::FINALIZE, G::None, at(98)),
-        fam(Bake, "bake", K::BAKE_LORA, G::None, none, kPrep),
-        fam(GpuBake, "gpu_bake", K::BAKE_LORA, G::None, none),
-        fam(Load, "load", K::LOAD_CHECKPOINT, G::None, none, kPrep),
-        train(TrainPrep, "prep", K::TRAIN_PREP, kPrep),
-        train(TrainCacheText, "cache_text", K::TEXT_ENCODE),
-        train(TrainCacheContext, "cache_context", K::TEXT_ENCODE),
-        train(TrainCacheLatents, "cache_latents", K::VAE_ENCODE),
-        train(TrainEncodeLatents, "encode_latents", K::VAE_ENCODE),
-        train(TrainSegment, "segment", K::TRAIN),
-        train(TrainPreview, "preview", K::DENOISE_BASE),
-        train(TrainPreviewDecode, "preview_decode", K::VAE_DECODE),
-        train(TrainValidate, "validate", K::DENOISE_BASE),
-        train(TrainExport, "export", K::FINALIZE, kPrep),
-        bare(Upscale, "upscale", K::UPSCALE, G::Esrgan, none, kPlain, K::LOAD_ESRGAN),
-        bare(Tag, "tag", K::TAG, G::Tag, none),
-        bare(BgRemove, "bgremove", K::BGREMOVE, G::BgRemove, none, kPlain, K::LOAD_BGREMOVE),
-        bare(BgRemoveFinalize, "bgremove_finalize", K::FINALIZE, G::None, at(98), kPrep),
-        bare(Embed, "embed", K::EMBED, G::Embed, none, kPlain, K::LOAD_EMBED),
-    }};
-}();
+inline constexpr const std::array<StageStepRow, kStageStepCount>& kStageSteps = stage_rows::kRows;
 
 consteval bool stage_steps_in_order() {
     for (std::size_t i = 0; i < kStageSteps.size(); ++i) {
@@ -238,6 +238,13 @@ struct StageOp {
 };
 
 // The storage prep ahead of an operation: the same operation under the Load modifier.
+// The bare job steps' ops, named once: each is the one op of its job kind's stage (and of the capability the
+// configuration derives from it).
+inline constexpr StageOp kTagOp{.step = StageStep::Tag};
+inline constexpr StageOp kBgRemoveOp{.step = StageStep::BgRemove};
+inline constexpr StageOp kEmbedOp{.step = StageStep::Embed};
+inline constexpr StageOp kUpscaleOp{.step = StageStep::Upscale};
+
 constexpr StageOp storage_prep_of(StageOp op) {
     op.modifier = StageModifier::Load;
     return op;

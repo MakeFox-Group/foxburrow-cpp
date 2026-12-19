@@ -47,7 +47,7 @@ bool gpu_op_allowed(int gpu_index, const StageOp& op) {
 namespace { std::function<bool(int, const std::string&)> g_gpu_model_allowed; }
 namespace { std::function<int(int, const StageOp&, const ModelRef&)> g_gpu_preference; }
 void install_gpu_placement_preference(
-    std::function<int(int, const std::string&, const ModelRef&)> fn) {
+    std::function<int(int, const StageOp&, const ModelRef&)> fn) {
     g_gpu_preference = std::move(fn);
 }
 void install_gpu_model_allowed(std::function<bool(int, const std::string&)> fn) {

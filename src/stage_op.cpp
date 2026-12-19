@@ -1,5 +1,8 @@
 #include "foxburrow/stage_op.hpp"
 
+#include <stdexcept>
+#include <string>
+
 namespace foxburrow {
 
 namespace {
@@ -21,7 +24,7 @@ std::optional<StageOp> step_of(std::string_view suffix, StepScope scope) {
 // "<family>_<suffix>" in a scope: the family whose word and '_' begin the text, then the suffix's step. (A
 // family's word may hold '_' itself, "hunyuan_video", so every family is tried.)
 std::optional<StageOp> family_step_of(std::string_view text, StepScope scope) {
-    for (auto f = static_cast<int>(ModelFamily::Unknown) + 1; f <= static_cast<int>(ModelFamily::Mochi); ++f) {
+    for (auto f = static_cast<int>(ModelFamily::Unknown) + 1; f <= static_cast<int>(kLastModelFamily); ++f) {
         const auto family = static_cast<ModelFamily>(f);
         const auto word = family_to_string(family);
         if (text.size() <= word.size() + 1 || !text.starts_with(word) || text[word.size()] != '_') continue;
@@ -50,7 +53,12 @@ std::string op_tag(const StageOp& op) {
         tag += '_';
     }
     tag += row.suffix;
-    if (op.step == StageStep::RefEncode) tag += static_cast<char>('0' + op.reference);
+    if (op.step == StageStep::RefEncode) {
+        // (one digit: MossPipeline's kMaxReferences is held to 10 beside reference_op)
+        if (op.reference > 9)
+            throw std::logic_error("op_tag: reference " + std::to_string(op.reference) + " is not a digit");
+        tag += static_cast<char>('0' + op.reference);
+    }
     if (op.load()) tag += kLoadSuffix;
     return tag;
 }

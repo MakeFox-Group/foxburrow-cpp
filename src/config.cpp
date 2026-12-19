@@ -269,16 +269,16 @@ void compute_derived_caps(GpuConfig& g) {
     //     }
     // }
     // (the standalone jobs, by their own stage: its gate and the fence of a denied capability)
-    if (gpu_allows_op(g, StageOp{.step = StageStep::Upscale}))  g.capabilities_derived.insert(kCapUpscale);
-    if (gpu_allows_op(g, StageOp{.step = StageStep::Tag})) {
+    if (gpu_allows_op(g, kUpscaleOp))  g.capabilities_derived.insert(kCapUpscale);
+    if (gpu_allows_op(g, kTagOp)) {
         g.capabilities_derived.insert(kCapTag);
         g.capabilities_derived.insert(kCapTags);   // legacy plural
     }
-    if (gpu_allows_op(g, StageOp{.step = StageStep::BgRemove})) g.capabilities_derived.insert(kCapBgRemove);
-    if (gpu_allows_op(g, StageOp{.step = StageStep::Embed}))    g.capabilities_derived.insert(kCapEmbed);
+    if (gpu_allows_op(g, kBgRemoveOp)) g.capabilities_derived.insert(kCapBgRemove);
+    if (gpu_allows_op(g, kEmbedOp))    g.capabilities_derived.insert(kCapEmbed);
     // Opt-in capabilities exist only where the operator listed them.
     for (const Capability& capability : opt_in_capabilities())
-        if (g.allow_capabilities.count(capability) && gpu_allows_op(g, "train_step"))
+        if (g.allow_capabilities.count(capability) && gpu_allows_gate(g, GateOp::TrainStep))
             g.capabilities_derived.insert(capability);
     // A card that trains can train a masked job (mask.source alpha: the masks
     // come with the pictures, in their alpha channel; the burrow makes none).

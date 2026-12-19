@@ -1650,7 +1650,7 @@ void Gpu::release_stage_claim(const std::string& stage) {
             // growth is never recorded as a first run's).
             try {
                 // (a tag claim the tagger never ran loaded nothing)
-                if (tag.mapped().started) account_native_code(cuda_index_, StageOp{.step = StageStep::Tag}, false);
+                if (tag.mapped().started) account_native_code(cuda_index_, kTagOp, false);
             } catch (const std::exception& error) {
                 spdlog::warn("[native-code] cuda:{} accounting after a tag stage failed: {}", cuda_index_, error.what());
             }

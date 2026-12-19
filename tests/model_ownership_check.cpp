@@ -151,7 +151,8 @@ void stream_pins(int device) {
 
 class InputStage final : public foxburrow::Stage {
 public:
-    InputStage() : Stage("transfer-check", "transfer-consumer", foxburrow::SchedulingClass::Tag, {}) {
+    InputStage() : Stage("transfer-check", foxburrow::kTagOp,
+                           foxburrow::SchedulingClass::Tag, {}) {
         declare_input({0, 0, "transfer-producer"});
     }
     using Stage::take_or_cached;

@@ -787,7 +787,7 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
         int cuda;
         ~Account() {
             try {
-                account_native_code(cuda, StageOp{.step = StageStep::Tag}, false);
+                account_native_code(cuda, kTagOp, false);
             } catch (const std::exception& error) {
                 try { spdlog::warn("[native-code] cuda:{} accounting after the tagger's load failed: {}", cuda, error.what()); }
                 catch (...) {}

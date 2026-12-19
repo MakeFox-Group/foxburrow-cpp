@@ -774,7 +774,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
                 const int index = static_cast<int>(lane);
                 auto& card = gpus.lane(index).card();
                 if (card.power_status() == foxburrow::Gpu::Power::Online &&
-                    foxburrow::gpu_op_allowed(index, foxburrow::StageOp{.step = foxburrow::StageStep::Embed}) &&
+                    foxburrow::gpu_op_allowed(index, foxburrow::kEmbedOp) &&
                     std::any_of(text_embedders.begin(), text_embedders.end(), [index](const std::string& name) {
                         return foxburrow::gpu_model_allowed(index, name);
                     }))

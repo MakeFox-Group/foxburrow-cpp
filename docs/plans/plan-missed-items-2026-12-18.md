@@ -8668,6 +8668,15 @@ Steps (status):
    documents both forms of GetWorkerStatus, loras.md the availability rule.
 3. [ ] audit; glucose build test: a real LoRA's header to /loras/classify answers no structure_error; the same
    header with one factor's shape changed answers the reason; no LoRA row is re-read at boot for revision 17.
+   - [x] **Build test PASSED (13:00, build 7a84e873):**
+     - the 6.1 LoRA's real header (`77be895c...`) answers `{"arch":"sdxl","kind":"lora","classifier_revision":17}`
+       with no `structure_error`;
+     - the same header with `lora_te1_..._mlp_fc1.lora_down.weight` [32,768] → [33,768] answers
+       `"structure_error": "Incompatible LoRA rank in lora_te1_text_model_encoder_layers_0_mlp_fc1."`;
+     - boot: `registry: discovered 4169 files ... 4169 ready from the cache, 0 to hash, 0 hashed but to be classified
+       again`.
+   - [ ] Audit: audit 92's result was lost with an earlier context, so a fresh audit of cc727415 + 43feaa17 is
+     running (13:02).
 
 ### Design: the unified loader (action plan 9.1, list A.1), 2026-12-18
 

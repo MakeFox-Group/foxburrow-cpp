@@ -173,7 +173,7 @@ MossStageSizes moss_sizes(const std::vector<plan::Dim>& flat, const ImageSizeLay
     return sizes;
 }
 ImageTemplate moss_template(const std::string& op, const GenerateParams& request,
-                            const std::vector<torch::Tensor>& real, int width, int height) {
+                            const std::vector<torch::Tensor>& real) {
     const auto sizes = MossPipeline::request_sizes(request);
     const auto base = [](const MossStageSizes& s) { return plan::Shape{1, 128, s.latent_h, s.latent_w}; };
     const auto high = [](const MossStageSizes& s) { return plan::Shape{1, 128, s.hires_h, s.hires_w}; };
@@ -267,7 +267,7 @@ AnimaStageSizes anima_sizes(const std::vector<plan::Dim>& flat, const ImageSizeL
     return sizes;
 }
 ImageTemplate anima_template(const std::string& op, const GenerateParams& request,
-                             const std::vector<torch::Tensor>& real, int width, int height) {
+                             const std::vector<torch::Tensor>& real) {
     const auto sizes = AnimaPipeline::request_sizes(request);
     const auto base = [](const AnimaStageSizes& s) { return plan::Shape{1, 16, s.grid_h * 2, s.grid_w * 2}; };
     const auto high = [](const AnimaStageSizes& s) {
@@ -724,8 +724,8 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         auto own = owner->params();
         own.prepared_host = prepared;
         if (storage) own.prepared_anima_image = storage->anima_image;
-        image_template = prepared->family == ModelFamily::Moss ? moss_template(op, own, inputs, width, height)
-                                                               : anima_template(op, own, inputs, width, height);
+        image_template = prepared->family == ModelFamily::Moss ? moss_template(op, own, inputs)
+                                                               : anima_template(op, own, inputs);
         if (image_template.templated) {
             std::vector<plan::Dim> values(image_template.values.begin(), image_template.values.end());
             const auto shapes = image_template.inputs(values);

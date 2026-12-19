@@ -8482,6 +8482,29 @@ This design includes searching every bit of code for duplication and correcting 
     the helper opens without `O_CREAT` first (Kees Cook's patch, https://lore.kernel.org/lkml/20180416175918.GA13494@beast/;
     `Documentation/admin-guide/sysctl/fs.rst`). `/run/lock` is root:root 0755 on both hosts, so `/dev/shm`
     (tmpfs, cleared at boot) holds the card locks. A pid file was rejected because it goes stale on SIGKILL.
+  - **Audit of a1efeae0 (two MEDIUM, four LOW, five NIT), fixed in b594e7fa:**
+    - MEDIUM: "every tool that carves takes it" was false. `vmm_check` carves through VmmSpace directly, and
+      five check tools made a context (`CUDAGuard`, `Gpu`, pinned memory) before `carve_all` reached the lock.
+      `cuda_device_uuid`/`hold_card` moved to `card_lock.hpp/.cpp` (so `vmm_check` links them without the core
+      library), and every carving tool now takes its cards in `main` before its first CUDA call.
+    - MEDIUM: a lock file created under umask 077 refused every other user. `FileLock` now does `fchmod 0644`
+      after its `O_EXCL` create, and an unlockable file is named with its type, owner and mode.
+    - LOW: card locks now do lock-then-verify; a held card whose file was removed is said and re-taken on the
+      next `hold_card`.
+    - LOW: the destructor-time report can no longer throw.
+    - LOW: retired `[type-*]` sections are no longer reported again key by key.
+    - LOW `holder()` (misses on btrfs/overlay `st_dev` or across pid namespaces) is ACCEPTED: it degrades only
+      the message to "another process", never the refusal, and both lock directories (tmpfs, ZFS) match.
+    - NITs fixed: `dirfd` closed on the legacy-rename throw, NFS `EBADF` retried writable, tests added (in
+      `config_check`: unread-key line numbers, preamble, no false reports; `FileLock` exclusion, mode, move,
+      `current()`).
+    - NIT `build_lock.emplace` with `configure` run twice is not applicable: the loop resets before every
+      retake, and `configure` runs once.
+    - Found while testing: `config_check`'s two retired `[defaults]` double fixtures had been stale since
+      eeb23dc6 (12-17). The check failed on them; fixed.
+    - First real report: glucose's `[defaults] fb_planner` (read nowhere since 3a3bdf6e, 09-13) was removed from
+      glucose's local INI. **Owner:** the prod burrows' INIs likely carry it, plus other dead keys; each restart on
+      the new build will now say them by line.
   - Rerun owed after the build: a non-log key error (for example `[server] port = x`) in a scratchpad INI whose
     `log_dir` is under `[server]`. Expected: exit 2, the error in a new segment there. A second hand run with the
     live INI must exit 2 at the log lock, and with its own `log_dir` at the card lock, without touching a card

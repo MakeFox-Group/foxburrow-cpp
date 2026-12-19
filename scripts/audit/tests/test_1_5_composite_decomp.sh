@@ -15,7 +15,7 @@ code=${r%% *}; [ "$code" = "200" ] || flunk "SDXL: http=$code"
 r=$(post_sync generate "gpu=1&model=z_image_turbo_bf16&width=1024&height=1024&steps=4&cfg=1.0&seed=3&prompt=fox")
 code=${r%% *}; [ "$code" = "200" ] || flunk "Z-Image: http=$code"
 
-new=$(log_since "$mark") || flunk "the daemon log\'s window is not whole"
+new=$(log_since "$mark") || flunk "the daemon log's window is not whole"
 
 # For each family we should see ≥3 distinct stage tags executed.
 for fam in sdxl zimage; do

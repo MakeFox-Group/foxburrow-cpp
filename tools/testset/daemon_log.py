@@ -12,6 +12,7 @@ run, does it here.
     advance(mark) -> (str, Mark)  the same, and the mark of where it ended (for a reader that polls)
     iter_current_run(path)      every segment of the newest run, in order, as chunks of bytes; WindowLost if the
                                 run's first segments were removed
+    grep_current_run(re, path)  the current run's lines that match, streamed
 
 A plain file (an acceptance-*.log, or the single log of an engine older than the segments) reads as one file. A
 mark on the plain foxburrowd.log also follows into the runs that started after the mark (the first start of a
@@ -20,7 +21,8 @@ through its kept descriptor; a token mark of that file at an offset past 0 canno
 WindowLost, while one at offset 0 (taken with --absent-ok before any log existed) loses nothing and follows.
 
 A segment is read past only once it is closed: its own last engine line names its successor ("[log] segment
-continues in <name>", log_sink.cpp rotate_locked_), or a later run exists (its writer is gone). Until then a
+continues in <name>", written by log_sink.cpp rotate_locked_ after fds 1 and 2 moved, and owed until written),
+or a later run exists (its writer is gone). Until then a
 window ends in it, however many segments are listed after it.
 
 CLI (for shell scripts):
@@ -28,6 +30,7 @@ CLI (for shell scripts):
     daemon_log.py since TOKEN [path]      prints what was written since the token
     daemon_log.py advance TOKEN [path]    prints the next token on the first line, then what was written since
     daemon_log.py run [path]              prints the current run
+    daemon_log.py run --grep REGEX [path] prints the current run's lines that match (streamed, never held whole)
 Exit status 3 (and the reason on stderr) when the window or the run is not whole. The default path is
 <repo>/logs/foxburrowd.log, found from this file's place in the tree (never from the environment).
 """
@@ -45,6 +48,9 @@ from typing import BinaryIO, Iterator, Optional
 SEGMENT = re.compile(r"foxburrowd-([0-9]{8}T[0-9]{6}Z)-([0-9]{4,})\.log", re.ASCII)
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "logs" / "foxburrowd.log"
 CHUNK = 1 << 20
+# How far from a closed segment's end its footer is looked for: the engine writes the footer after fds 1 and 2
+# moved, so only a raw write to fd 2 already under way at the move can land after it.
+CLOSED_TAIL = 64 << 10
 
 
 class WindowLost(RuntimeError):
@@ -89,12 +95,21 @@ def _segments(directory: Path) -> list[tuple[tuple[str, int], str]]:
     return found
 
 
+# The stamp of a mark that follows every run (no run's stamp is earlier): one taken where no segment existed yet.
+EVERY_RUN = "00000000T000000Z"
+
+
 def mark(path: Path | str | None = None, absent_ok: bool = False) -> Mark:
-    """absent_ok: a log not there yet is marked at its start (offset 0 of the plain name, now): everything that
-    appears from now on is in the window."""
+    """absent_ok: a log not there yet is marked at its start: everything that appears from now on is in the
+    window. Where no segment exists either, the mark follows every run that appears (never judged by this host's
+    clock, which may be behind the last run's stamp); where segments exist without the link, at the newest one's
+    end."""
     target = resolve(path)
     if absent_ok and not target.exists() and not target.is_symlink():
-        return Mark(target.parent, target.name, 0, _utc_stamp())
+        listed = _segments(target.parent) if target.parent.is_dir() else []
+        if not listed:
+            return Mark(target.parent, target.name, 0, EVERY_RUN)
+        target = target.parent / listed[-1][1]
     stream = open(target, "rb")
     offset = os.fstat(stream.fileno()).st_size
     return Mark(target.parent, target.name, offset, _utc_stamp(), stream)
@@ -147,7 +162,7 @@ def _closed(directory: Path, name: str, listed: list[tuple[tuple[str, int], str]
     successor = f"[log] segment continues in foxburrowd-{k[0]}-{k[1] + 1:04d}.log"
     try:
         with open(directory / name, "rb") as f:
-            f.seek(max(0, os.fstat(f.fileno()).st_size - 4096))
+            f.seek(max(0, os.fstat(f.fileno()).st_size - CLOSED_TAIL))
             return successor.encode() in f.read()
     except FileNotFoundError:
         return True   # (removed: closed long since; the gap rules judge the window)
@@ -182,8 +197,8 @@ def advance(m: Mark) -> tuple[str, Mark]:
     parts = [first]
     end = Mark(m.directory, m.segment, m.offset + len(first), m.stamp, m.stream)
     if later:
-        # (a raw write to fd 2 racing the engine's move of its descriptors lands just after the closing line:
-        # read once more before the next segment's lines)
+        # (a raw write to fd 2 already under way at the engine's move of its descriptors can land after the closing
+        # line: read once more before the next segment's lines. One still in flight after this read is not seen.)
         parts.append(_read_from(end))
     for _, name in later:
         try:
@@ -220,6 +235,24 @@ def iter_current_run(path: Path | str | None = None) -> Iterator[bytes]:
                 yield chunk
 
 
+def grep_current_run(pattern: str, path: Path | str | None = None) -> Iterator[str]:
+    """The current run's lines that match a regular expression (Python's; the audit tests' patterns read the same
+    as grep -E), streamed: the run is never held whole."""
+    regex = re.compile(pattern)
+    rest = b""
+    for chunk in iter_current_run(path):
+        lines = (rest + chunk).split(b"\n")
+        rest = lines.pop()
+        for raw in lines:
+            line = raw.decode("utf-8", errors="replace")
+            if regex.search(line):
+                yield line
+    if rest:
+        line = rest.decode("utf-8", errors="replace")
+        if regex.search(line):
+            yield line
+
+
 def _main(argv: list[str]) -> int:
     if not argv or argv[0] not in ("mark", "since", "advance", "run"):
         print(__doc__, file=sys.stderr)
@@ -237,13 +270,19 @@ def _main(argv: list[str]) -> int:
             if argv[0] == "advance":
                 sys.stdout.write(end.token + "\n")
             sys.stdout.write(text)
+        elif len(argv) > 1 and argv[1] == "--grep":
+            if len(argv) < 3:
+                print("run --grep needs a pattern", file=sys.stderr)
+                return 2
+            for line in grep_current_run(argv[2], argv[3] if len(argv) > 3 else None):
+                sys.stdout.write(line + "\n")
         else:
             for chunk in iter_current_run(argv[1] if len(argv) > 1 else None):
                 sys.stdout.buffer.write(chunk)
     except WindowLost as e:
         print(f"daemon_log: WINDOW LOST: {e}", file=sys.stderr)
         return 3
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, re.error) as e:
         print(f"daemon_log: {e}", file=sys.stderr)
         return 2
     return 0

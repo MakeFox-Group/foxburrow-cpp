@@ -9,8 +9,7 @@ grep -qE 'set_reserved_overhead' "$REPO_ROOT/src/main.cpp" "$REPO_ROOT/src/dispa
 
 # Live: daemon log must record the per-GPU reserved overhead.
 LOG=$(daemon_log)
-run=$(log_run) || flunk "the daemon's current run is not whole"
-require_grep "reserved overhead: cuDNN=" <(printf '%s\n' "$run")
-require_grep "CUDA ctx=" <(printf '%s\n' "$run")
+require_run_grep 'reserved overhead: cuDNN='
+require_run_grep 'CUDA ctx='
 
 pass "Gpu::set_reserved_overhead wired; cuDNN + CUDA-ctx logged at init"

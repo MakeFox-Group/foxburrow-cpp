@@ -18,9 +18,8 @@ curl -s --max-time 90 -o /dev/null -X POST \
     "${BASE}/jobs/generate?wait_timeout=60000&gpu=0&model=xavier_v10&width=1024&height=1024&steps=8&cfg=3.5&seed=$$&prompt=fox&hires_upscale=2&hires_steps=8&hires_denoise=0.45&hires_upscaler=RealESRGAN_x2plus" 2>/dev/null || true
 
 LOG=$(daemon_log)
-run=$(log_run) || flunk "the daemon's current run is not whole"
-probe_started=$(count_grep 'recovery probe: started' <(printf '%s\n' "$run"))
-oom=$(count_grep 'OOM phase-3' <(printf '%s\n' "$run"))
+probe_started=$(log_run_count 'recovery probe: started') || flunk "the daemon's current run is not whole"
+oom=$(log_run_count 'OOM phase-3') || flunk "the daemon's current run is not whole"
 if [ "$oom" -gt 0 ] && [ "$probe_started" -eq 0 ]; then
     flunk "OOM fired ${oom}× but no recovery probe — autonomous recovery not engaged"
 fi

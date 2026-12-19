@@ -56,7 +56,7 @@ mark=$(log_mark) || flunk "cannot mark the daemon log"
 curl -s --max-time 90 -o /dev/null -X POST \
     "${BASE}/jobs/generate?wait_timeout=60000&model=xavier_v10&width=1024&height=1024&steps=8&cfg=3.5&seed=$$&prompt=fox" 2>/dev/null || true
 
-new=$(log_since "$mark") || flunk "the daemon log\'s window is not whole"
+new=$(log_since "$mark") || flunk "the daemon log's window is not whole"
 g0=$(echo "$new" | grep -cE '\[gpu-0\] stage sdxl_denoise_base' || true)
 g1=$(echo "$new" | grep -cE '\[gpu-1\] stage sdxl_denoise_base' || true)
 g0=${g0:-0}; g1=${g1:-0}

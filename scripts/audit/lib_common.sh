@@ -94,8 +94,22 @@ daemon_log(){ echo "$REPO_ROOT/logs/foxburrowd.log"; }
 # (tools/testset/daemon_log.py, the one reader; a segment removed inside the window fails the read).
 log_mark(){ python3 "$REPO_ROOT/tools/testset/daemon_log.py" mark "$(daemon_log)"; }
 log_since(){ python3 "$REPO_ROOT/tools/testset/daemon_log.py" since "$1" "$(daemon_log)"; }
-# log_run — the daemon's current run whole (its boot lines are in its first segment, not the live one).
-log_run(){ python3 "$REPO_ROOT/tools/testset/daemon_log.py" run "$(daemon_log)"; }
+# log_run_grep REGEX — the lines of the daemon's current run that match (its boot lines are in its first segment,
+# not the live one), streamed by the reader: a run of many segments is never held in a shell variable. Fails
+# (status 3) when the run is not whole; no match is an empty answer, not a failure.
+log_run_grep(){ python3 "$REPO_ROOT/tools/testset/daemon_log.py" run --grep "$1" "$(daemon_log)"; }
+# log_run_count REGEX — how many lines of the current run match (fails as log_run_grep does).
+log_run_count(){
+    local found
+    found=$(log_run_grep "$1") || return
+    if [ -z "$found" ]; then echo 0; else printf '%s\n' "$found" | wc -l; fi
+}
+# require_run_grep REGEX — flunks unless the current run is whole and has a matching line.
+require_run_grep(){
+    local found
+    found=$(log_run_grep "$1") || flunk "the daemon's current run is not whole"
+    [ -n "$found" ] || flunk "pattern '$1' not in the daemon's current run"
+}
 
 # count_grep <regex> <file>      — safe int (0 if no match, no spurious newlines).
 # Use this everywhere instead of `grep -cE ... || echo 0` which appends "0\n0"

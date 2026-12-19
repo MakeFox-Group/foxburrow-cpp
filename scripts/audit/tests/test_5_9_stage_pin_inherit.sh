@@ -11,7 +11,7 @@ LOG=$(daemon_log)
 mark=$(log_mark) || flunk "cannot mark the daemon log"
 r=$(post_sync generate "gpu=0&model=xavier_v10&width=512&height=512&steps=8&cfg=3.5&seed=59&prompt=fox")
 code=${r%% *}; [ "$code" = "200" ] || flunk "submit http=$code"
-new=$(log_since "$mark") || flunk "the daemon log\'s window is not whole"
+new=$(log_since "$mark") || flunk "the daemon log's window is not whole"
 # Every "stage X done in Yms" line for this run should be tagged [gpu-0].
 bad=$(echo "$new" | grep -E 'stage sdxl_[a-z_]+ done' | grep -v 'gpu-0' | head -3)
 [ -z "$bad" ] || flunk "stage(s) ran on a non-pinned GPU: $bad"

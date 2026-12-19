@@ -64,7 +64,7 @@ curl -s -o /dev/null --max-time 240 -X POST \
     2>/dev/null || flunk "unpinned hires submit failed"
 
 # Capture esrgan placement.
-new=$(log_since "$mark") || flunk "the daemon log\'s window is not whole"
+new=$(log_since "$mark") || flunk "the daemon log's window is not whole"
 esrgan_gpu=$(echo "$new" | grep -oE '\[gpu-[0-9]+\] stage sdxl_esrgan' | head -1 | grep -oE '[0-9]+')
 denoise_gpu=$(echo "$new" | grep -oE '\[gpu-[0-9]+\] stage sdxl_denoise_base' | head -1 | grep -oE '[0-9]+')
 
@@ -92,7 +92,7 @@ mark=$(log_mark) || flunk "cannot mark the daemon log"
 curl -s -o /dev/null --max-time 240 -X POST \
     "${BASE}/jobs/generate?wait_timeout=180000&model=${MODEL}&width=640&height=768&steps=20&cfg=3.5&seed=$(($$+2))&sampler=dpmpp_2m_sde&scheduler=karras&prompt=fox&hires_upscale=2&hires_steps=12&hires_denoise=0.45&hires_upscaler=${UPSC}" \
     2>/dev/null || flunk "repeat hires submit failed"
-new=$(log_since "$mark") || flunk "the daemon log\'s window is not whole"
+new=$(log_since "$mark") || flunk "the daemon log's window is not whole"
 loaded_upsc=$(echo "$new" | grep -cE "UpscalerCache: loaded $UPSC" || true)
 loaded_unet=$(echo "$new" | grep -cE "loaded UNet \($MODEL\)" || true)
 loaded_upsc=${loaded_upsc:-0}; loaded_unet=${loaded_unet:-0}

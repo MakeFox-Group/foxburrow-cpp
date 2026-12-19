@@ -10,7 +10,6 @@ grep -qE 'on_evict|PinnedSlotReturned' "$POOL_H" \
 
 # Live: log must show "pinned_pool[*]: warm complete" → pool initialised.
 LOG=$(daemon_log)
-run=$(log_run) || flunk "the daemon's current run is not whole"
-require_grep "pinned_pool\\[" <(printf '%s\n' "$run")
+require_run_grep 'pinned_pool\['
 
 pass "pinned_slot_pool exists with on_evict hook; live pool initialised per log"

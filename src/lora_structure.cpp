@@ -4,9 +4,12 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace foxburrow {
@@ -206,6 +209,8 @@ public:
             ++types;
         }
         if (types != 1 || !output) throw Refused("Unrecognized, ambiguous or incomplete adapter module: " + stem_ + ".");
+        // (a scalar diff, weight or norm has no output dimension to fit anything to)
+        if (output->empty()) throw Refused("Invalid adapter dimensions in " + stem_ + ".");
 
         for (const std::string_view scalar : {".alpha", ".on_input"})
             if (has(scalar) && product(shape(scalar)) != 1)

@@ -28,7 +28,9 @@ struct SafetensorsMetadata {
 };
 
 // The header's JSON text, parsed and checked: the limits above, an object, and
-// every tensor entry with a shape array within the rank limit. THE parser of a
+// every tensor entry with a shape array within the rank limit whose elements
+// are integers from 0 to INT64_MAX (a float or a larger number is no dimension:
+// a reader's get<int64_t> would truncate or wrap it). THE parser of a
 // safetensors header: a file's header (read_safetensors_metadata) and a header
 // handed over without its file (the classify call) both go through it.
 inline nlohmann::json parse_safetensors_metadata(std::string_view text) {
@@ -88,6 +90,11 @@ inline nlohmann::json parse_safetensors_metadata(std::string_view text) {
             throw std::runtime_error("safetensors entry has no shape array: " + it.key());
         if (entry["shape"].size() > SafetensorsMetadataLimits::rank)
             throw std::runtime_error("safetensors tensor rank limit exceeded: " + it.key());
+        for (const auto& d : entry["shape"])
+            if (!d.is_number_integer() ||
+                (d.is_number_unsigned() ? d.get<std::uint64_t>() > static_cast<std::uint64_t>(INT64_MAX)
+                                        : d.get<std::int64_t>() < 0))
+                throw std::runtime_error("safetensors shape element is not a dimension: " + it.key());
     }
     return header;
 }

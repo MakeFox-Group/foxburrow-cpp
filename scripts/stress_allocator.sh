@@ -53,8 +53,12 @@ declare -A MARKS
 # A mark is a daemon_log.py token (segment:offset); since() reads across the log's segments and fails when a
 # segment inside the window was removed.
 DLOG="$(cd "$(dirname "$0")/.." && pwd)/tools/testset/daemon_log.py"
-MARK() { MARKS[$1]=$(python3 "$DLOG" mark "$LOG"); }
+# (a mark or a window that cannot be had ends the run: a measurement over a window the reader could not give
+# whole is the plausible-looking wrong number this script's comment above warns of)
+MARK() { MARKS[$1]=$(python3 "$DLOG" mark "$LOG") || { echo "cannot mark the daemon log ($1)" >&2; exit 1; }; }
 since() { python3 "$DLOG" since "${MARKS[$1]}" "$LOG"; }
+# window <phase> — the phase's lines into $WINDOW, or the run ends
+window() { WINDOW=$(since "$1") || { echo "the daemon log's window since $1 is not whole" >&2; exit 1; }; }
 
 # gen <tag> <model> <w> <h> <steps> <seed> -> prints "code ms"
 gen() {
@@ -132,13 +136,15 @@ for k in $(seq 0 $((N-1))); do
     read -r code ms < <(gen "p3a_$k" "${MODELS[$k]}" 768 768 6 7)
     note "pass A ${MODELS[$k]:0:28}" "$code ${ms}ms"
 done
-loads_a=$(since P3A | grep -c "loaded UNet")
+window P3A
+loads_a=$(grep -c "loaded UNet" <<<"$WINDOW" || true)
 MARK P3B
 for k in $(seq 0 $((N-1))); do
     read -r code ms < <(gen "p3b_$k" "${MODELS[$k]}" 768 768 6 7)
     note "pass B ${MODELS[$k]:0:28}" "$code ${ms}ms"
 done
-loads_b=$(since P3B | grep -c "loaded UNet")
+window P3B
+loads_b=$(grep -c "loaded UNet" <<<"$WINDOW" || true)
 note "UNet cold loads: pass A=$loads_a pass B=$loads_b (N=$N models)" ""
 # The right bar is the THEORETICAL MINIMUM, not "no worse than pass A".
 #
@@ -324,7 +330,7 @@ fi
 # ---------------------------------------------------------------- allocator health
 echo
 echo "-- allocator health over the whole run --"
-since P1 > "$OUT/run.log"
+since P1 > "$OUT/run.log" || { echo "the daemon log's window since P1 is not whole" >&2; exit 1; }
 ooms=$(grep -c "ALLOCATOR OOM" "$OUT/run.log")
 dirty=$(grep -c "did NOT drain" "$OUT/run.log")
 teardowns=$(grep -c "defrag teardown" "$OUT/run.log")

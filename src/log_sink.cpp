@@ -175,6 +175,8 @@ public:
         out["lost_bytes"] = lost_bytes_.load(std::memory_order_relaxed);
         out["rotation_failures"] = rotation_failures_.load(std::memory_order_relaxed);
         out["symlink_failures"] = symlink_failures_.load(std::memory_order_relaxed);
+        out["footer_failures"] = footer_failures_.load(std::memory_order_relaxed);
+        out["footers_owed"] = footers_owed_.load(std::memory_order_relaxed);
         return out;
     }
 
@@ -212,7 +214,40 @@ private:
     // a full disk costs one openat a cap's worth of lines, not one a line.
     std::uint64_t next_rotation_at_() const { return segment_cap_ * (1 + failed_attempts_); }
 
+    // A closed segment's footer that could not be written in full (a full disk, an I/O error) is owed: tried again
+    // before every later line until it is, so a closed segment is never left looking live to the reader. Counted
+    // and said in the live segment when first owed, and in status while owed.
+    struct OwedFooter {
+        int fd;
+        std::string segment;
+        std::string text;
+        std::size_t written;
+        bool said = false;
+    };
+    void settle_footers_() {
+        for (auto it = owed_footers_.begin(); it != owed_footers_.end();) {
+            std::size_t more = 0;
+            const int err = write_all(it->fd, it->text.data() + it->written, it->text.size() - it->written, &more);
+            it->written += more;
+            if (err == 0) {
+                ::close(it->fd);
+                it = owed_footers_.erase(it);
+                continue;
+            }
+            if (!it->said) {
+                it->said = true;
+                footer_failures_.fetch_add(1, std::memory_order_relaxed);
+                segment_bytes_ += write_raw_line_(STDOUT_FILENO, spdlog::level::warn,
+                    "[log] cannot close segment " + it->segment + " (its footer): " + std::strerror(err) +
+                    "; tried again before each line");
+            }
+            ++it;
+        }
+        footers_owed_.store(owed_footers_.size(), std::memory_order_relaxed);
+    }
+
     void write_line_locked_(const char* data, std::size_t size) {
+        if (!owed_footers_.empty()) settle_footers_();
         if (unreported_lines_ > 0) {
             // After a loss, the first write that works is the report of it, then the line (cumulative counts are
             // in status). A report that cannot be written is tried again before the next line.
@@ -263,19 +298,20 @@ private:
             return;
         }
         const auto previous = segment_;
+        // (the old segment, kept open for its footer: written once fds 1 and 2 have moved)
+        const int old_fd = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 0);
         ++seq_;
         failed_attempts_ = 0;
         const auto header = write_header_(fd, previous);
-        // The old segment's last line names its successor; then fds 1 and 2 move (a concurrent raw write to fd 2
-        // lands wholly in one file or the other).
-        (void)write_raw_line_(STDOUT_FILENO, spdlog::level::info, "[log] segment continues in " + name);
-        const bool moved = ::dup2(fd, STDOUT_FILENO) >= 0 && ::dup2(fd, STDERR_FILENO) >= 0;
+        // fds 1 and 2 move first (a concurrent raw write to fd 2 lands wholly in one file or the other); only then
+        // does the old segment get its last line naming its successor, the reader's proof that it takes no more
+        // lines (daemon_log.py _closed). A move that fails therefore leaves no footer behind it.
+        const bool moved = old_fd >= 0 && ::dup2(fd, STDOUT_FILENO) >= 0 && ::dup2(fd, STDERR_FILENO) >= 0;
         const int dup_errno = errno;
         ::close(fd);
         if (!moved) {
             // fds 1 and 2 still name the old segment (a half-done move is undone): it stays the live one and says
             // so; the new file goes, so the next attempt can create it again (no gap in SEQ for the reader).
-            const int old_fd = ::openat(dirfd_, previous.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
             if (old_fd >= 0) {
                 (void)::dup2(old_fd, STDOUT_FILENO);
                 (void)::dup2(old_fd, STDERR_FILENO);
@@ -291,8 +327,15 @@ private:
                 previous);
             return;
         }
+        {
+            spdlog::memory_buf_t footer;
+            formatter_->format(
+                spdlog::details::log_msg("", spdlog::level::info, "[log] segment continues in " + name), footer);
+            owed_footers_.push_back({old_fd, previous, std::string(footer.data(), footer.size()), 0, false});
+        }
         segment_ = name;
         segment_bytes_ = header;
+        settle_footers_();
         if (!point_link_(name)) {
             symlink_failures_.fetch_add(1, std::memory_order_relaxed);
             segment_bytes_ += write_raw_line_(STDOUT_FILENO, spdlog::level::warn,
@@ -383,6 +426,7 @@ private:
     unsigned failed_attempts_ = 0;
     std::uint64_t unreported_lines_ = 0, unreported_bytes_ = 0;
     int last_errno_ = 0;
+    std::vector<OwedFooter> owed_footers_;
 
     mutable std::mutex scan_mu_;            // one reap at a time; oldest_
     std::string oldest_;
@@ -390,6 +434,7 @@ private:
     std::atomic<bool> reap_due_{false};
     std::atomic<std::uint64_t> segment_bytes_atomic_{0}, kept_bytes_{0}, segments_{0};
     std::atomic<std::uint64_t> lost_lines_{0}, lost_bytes_{0}, rotation_failures_{0}, symlink_failures_{0};
+    std::atomic<std::uint64_t> footer_failures_{0}, footers_owed_{0};
 };
 
 std::shared_ptr<SegmentSink>& the_sink() {

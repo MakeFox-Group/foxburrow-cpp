@@ -128,18 +128,54 @@ done
 # A poll the reader cannot answer keeps the mark and says so in the journal; a
 # window the reader reports lost (exit 3: segments removed unread) is said and
 # marked again. Never a reboot on a reader's failure, never on an old line.
-# Without the reader installed the burrow check is OFF, said at start and in
-# --check-once; every other check still runs.
+# Without python3 or the reader installed the burrow check is OFF, said at start
+# and in --check-once, and looked at again each poll: installed later, the check
+# comes ON (said), marked from then. Every other check runs throughout. A mark
+# the reader cannot make is said once (with the reason) and tried each poll.
 BURROW_MARK=""
 BURROW_CHECK_OFF=""
-if [ -n "$BURROW_LOG" ] && [ ! -r "$LOG_READER" ]; then
-    BURROW_CHECK_OFF="burrow log check OFF: no log reader at $LOG_READER (install tools/testset/daemon_log.py there)"
-    logger -t gpu-bus-watchdog -p user.crit "$BURROW_CHECK_OFF"
-    echo "$BURROW_CHECK_OFF" >&2
-fi
+BURROW_MARK_FAILING=""
+burrow_unready() {
+    if ! command -v python3 >/dev/null 2>&1; then echo "no python3"
+    elif [ ! -r "$LOG_READER" ]; then echo "no log reader at $LOG_READER (install tools/testset/daemon_log.py there)"
+    fi
+}
 burrow_read() { timeout "$LOG_READ_TIMEOUT_SECONDS" python3 -I "$LOG_READER" "$@"; }
-burrow_mark() { BURROW_MARK=$(burrow_read mark --absent-ok "$BURROW_LOG" 2>/dev/null) || BURROW_MARK=""; }
-[ -n "$BURROW_LOG" ] && [ -z "$BURROW_CHECK_OFF" ] && burrow_mark
+burrow_mark() {
+    local out
+    if out=$(burrow_read mark --absent-ok "$BURROW_LOG" 2>&1); then
+        BURROW_MARK=$out
+        if [ -n "$BURROW_MARK_FAILING" ]; then
+            BURROW_MARK_FAILING=""
+            logger -t gpu-bus-watchdog -p user.notice "burrow log marked again; lines written while it could not be are not read"
+        fi
+    else
+        BURROW_MARK=""
+        if [ -z "$BURROW_MARK_FAILING" ]; then
+            BURROW_MARK_FAILING=1
+            logger -t gpu-bus-watchdog -p user.warning "burrow log cannot be marked (${out:0:300}); tried again each poll, the burrow check is blind meanwhile"
+        fi
+    fi
+}
+# Sets BURROW_CHECK_OFF from burrow_unready; says each change.
+burrow_ready_check() {
+    local why
+    why=$(burrow_unready)
+    if [ -n "$why" ] && [ -z "$BURROW_CHECK_OFF" ]; then
+        BURROW_CHECK_OFF="burrow log check OFF: $why"
+        BURROW_MARK=""
+        logger -t gpu-bus-watchdog -p user.crit "$BURROW_CHECK_OFF"
+        echo "$BURROW_CHECK_OFF" >&2
+    elif [ -z "$why" ] && [ -n "$BURROW_CHECK_OFF" ]; then
+        BURROW_CHECK_OFF=""
+        logger -t gpu-bus-watchdog -p user.notice "burrow log check ON: the reader is installed; read from now"
+        burrow_mark
+    fi
+}
+if [ -n "$BURROW_LOG" ]; then
+    burrow_ready_check
+    [ -z "$BURROW_CHECK_OFF" ] && burrow_mark
+fi
 
 # Sets SIGNAL to the first bad signal found, or to "". Runs in this shell (not
 # a $(...) subshell) so the burrow-log offset advances between polls.
@@ -188,6 +224,7 @@ check_signals() {
     fi
     hit=$(journalctl -k -b 0 SYSLOG_FACILITY=0 --no-pager -q -o cat 2>/dev/null | kernel_match)
     if [ -n "$hit" ]; then SIGNAL="kernel: '$hit'"; return; fi
+    [ -n "$BURROW_LOG" ] && burrow_ready_check
     if [ -n "$BURROW_LOG" ] && [ -z "$BURROW_CHECK_OFF" ]; then
         if [ -z "$BURROW_MARK" ]; then
             burrow_mark

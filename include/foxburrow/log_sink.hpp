@@ -35,7 +35,7 @@ void open(const std::filesystem::path& config_path);
 
 // The log's state for GET /api/v1/status: dir, run, segment, segment_bytes,
 // kept_bytes, keep_bytes, segments, lost_lines, lost_bytes, rotation_failures,
-// symlink_failures. Null before open().
+// symlink_failures, footer_failures, footers_owed. Null before open().
 nlohmann::json status_json();
 
 }  // namespace foxburrow::log

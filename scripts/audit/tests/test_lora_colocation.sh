@@ -77,7 +77,7 @@ curl -s -o /dev/null --max-time 90 -X POST \
     2>/dev/null || flunk "LoRA-bearing submit failed"
 
 # Read which GPU the denoise stage ran on.
-new=$(log_since "$mark") || flunk "the daemon log\'s window is not whole"
+new=$(log_since "$mark") || flunk "the daemon log's window is not whole"
 g0=$(echo "$new" | grep -cE '\[gpu-0\] stage sdxl_denoise_base' || true)
 g1=$(echo "$new" | grep -cE '\[gpu-1\] stage sdxl_denoise_base' || true)
 g0=${g0:-0}; g1=${g1:-0}

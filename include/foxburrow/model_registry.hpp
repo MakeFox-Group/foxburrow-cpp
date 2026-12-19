@@ -499,9 +499,6 @@ inline std::string model_kind_word(ModelKind k) {
 // offsets against the file's size cannot be checked from a header alone.
 // `unknown_reason` is set for a file of the Unknown kind.
 Classification classify_safetensors_header(const nlohmann::json& header, std::string& unknown_reason);
-// The same for the header's JSON text, parsed and checked under the limits a
-// file's header is (parse_safetensors_metadata). Throws std::runtime_error for
-// text that is not a safetensors header within those limits.
 // A safetensors header's JSON text, parsed as a file's header is (parse_safetensors_metadata); throws when it is
 // no header (not an object, or empty).
 nlohmann::json parse_safetensors_header_text(std::string_view header_json);

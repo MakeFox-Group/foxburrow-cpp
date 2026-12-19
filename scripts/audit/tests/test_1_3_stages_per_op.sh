@@ -23,7 +23,7 @@ code=${r%% *}
 [ "$code" = "200" ] || flunk "Z-Image t2i submit failed: http=$code"
 
 # Slice the log to only lines added during this test.
-new=$(log_since "$mark") || flunk "the daemon log\'s window is not whole"
+new=$(log_since "$mark") || flunk "the daemon log's window is not whole"
 
 missing=()
 for tag in sdxl_text_encode sdxl_init_latent sdxl_denoise_base sdxl_vae_decode_final sdxl_finalize \

@@ -119,7 +119,7 @@ file /tmp/hires_parallel.png 2>/dev/null | grep -q 'PNG image data' \
 
 # The esrgan stage MUST have run on cuda:1 (the not-busy card). Running
 # on cuda:0 would mean we serialized behind the upscale loop.
-new=$(log_since "$mark_hires") || flunk "the daemon log\'s window is not whole"
+new=$(log_since "$mark_hires") || flunk "the daemon log's window is not whole"
 esrgan_gpu=$(echo "$new" | grep -oE '\[gpu-[0-9]+\] stage sdxl_esrgan' | head -1 | grep -oE '[0-9]+')
 [ "$esrgan_gpu" = "1" ] \
     || flunk "esrgan ran on cuda:${esrgan_gpu} (busy with upscale loop) instead of cuda:1 (idle) — scheduler serialized behind the slow card"

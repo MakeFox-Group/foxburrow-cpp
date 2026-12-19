@@ -40,7 +40,8 @@ green "Wall clock: ${wall}s for $N jobs"
 # Per-worker distribution since MARK
 echo
 blue "Worker assignments (since this run started):"
-python3 "$ROOT/tools/testset/daemon_log.py" since "$MARK" | awk '
+WINDOW=$(python3 "$ROOT/tools/testset/daemon_log.py" since "$MARK") || { red "the daemon log's window is not whole"; exit 1; }
+printf '%s\n' "$WINDOW" | awk '
     /scheduler: job/ && /generate/ {
         if (printed[$0] == 0) { print; printed[$0]=1 }
     }

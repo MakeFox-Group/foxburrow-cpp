@@ -29,7 +29,7 @@ code=${r%% *}; [ "$code" = "200" ] || flunk "upscale http=$code"
 r=$(post_sync bgremove "model=RMBG-2.0&format=rgba" "$INP")
 code=${r%% *}; [ "$code" = "200" ] || flunk "bgremove http=$code"
 
-new=$(log_since "$mark") || flunk "the daemon log\'s window is not whole"
+new=$(log_since "$mark") || flunk "the daemon log's window is not whole"
 
 # Atomic jobs must NOT produce composite stage events (no foo_text_encode +
 # foo_denoise + foo_finalize chain for these kinds).

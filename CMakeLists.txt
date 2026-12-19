@@ -830,7 +830,7 @@ target_link_libraries(foxburrowd PRIVATE
 )
 
 # Host-only configuration regression checks use the same parser as the daemon.
-add_executable(config_check tests/config_check.cpp src/config.cpp src/file_publish.cpp)
+add_executable(config_check tests/config_check.cpp src/config.cpp src/file_publish.cpp src/stage_op.cpp)
 target_include_directories(config_check PRIVATE include)
 target_link_libraries(config_check PRIVATE spdlog::spdlog_header_only nlohmann_json::nlohmann_json)
 

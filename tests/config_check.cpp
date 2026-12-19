@@ -8,10 +8,12 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -103,6 +105,66 @@ int main(int argc, char** argv) {
         // max_parallel's words are parsed once (plan DESIGN 9.2 §3): a word naming nothing is refused, "tags" is
         // the tag key, a family and a group are their keys.
         fixture.rejects("[defaults]\nmax_parallel=sdxll:1", "[defaults] max_parallel 'sdxll'");
+        // (a LoRA architecture's name is a family word with no pipeline: it caps nothing, so it is refused)
+        fixture.rejects("[defaults]\nmax_parallel=wan:1", "[defaults] max_parallel 'wan'");
+        // The gates and stage lists are typed at load (plan DESIGN 9.2 §4): a word naming no op or stage is refused.
+        fixture.rejects("[GPU-fixture]\nallow_ops=unet_sampel", "[GPU-fixture] allow_ops", "unet_sampel");
+        fixture.rejects("[GPU-fixture]\ndeny_stages=ltx_dit_sampel", "[GPU-fixture] deny_stages", "ltx_dit_sampel");
+        fixture.rejects("[GPU-fixture]\nstream_when_best=h3_dit_sample", "[GPU-fixture] stream_when_best",
+                        "h3_dit_sample");
+        {
+            using foxburrow::GateOp;
+            using foxburrow::ModelFamily;
+            using foxburrow::StageOp;
+            using foxburrow::StageStep;
+            const auto config = fixture.parse("[GPU-fixture]\nallow_ops=tag, video\ndeny_stages=ltx_dit_sample, "
+                                              "wan_text_encode, tag_load, train_sdxl_segment, moss_ref_encode2");
+            require(config.per_gpu.size() == 1, "GPU section not parsed");
+            const auto& gpu = config.per_gpu.front();
+            require(gpu.allow_ops == std::set<GateOp>{GateOp::Tag, GateOp::ClipLEncode, GateOp::UnetSample,
+                                                      GateOp::VaeEncode, GateOp::VaeDecode, GateOp::VideoEncode},
+                    "allow_ops group not expanded to its ops");
+            const std::set<StageOp> denied{
+                StageOp{ModelFamily::LTX, StageStep::DitSample}, StageOp{ModelFamily::Wan, StageStep::TextEncode},
+                StageOp{.step = StageStep::Tag, .modifier = foxburrow::StageModifier::Load},
+                StageOp{ModelFamily::SDXL, StageStep::TrainSegment},
+                StageOp{ModelFamily::Moss, StageStep::RefEncode, foxburrow::StageModifier::None, 2}};
+            require(gpu.deny_stages == denied, "deny_stages not parsed to their ops");
+            require(!foxburrow::gpu_allows_op(gpu, StageOp{ModelFamily::LTX, StageStep::DitSample}),
+                    "a denied stage was allowed");
+            require(foxburrow::gpu_allows_op(gpu, StageOp{ModelFamily::LTX, StageStep::VaeDecode}),
+                    "an allowed stage was refused");
+            require(!foxburrow::gpu_allows_op(gpu, StageOp{.step = StageStep::Upscale}),
+                    "the upscale stage passed without its esrgan op");
+        }
+        {
+            // Every op's word reads back as the op: the configuration's stage lists match the stages made.
+            using foxburrow::StageOp;
+            for (const auto& row : foxburrow::kStageSteps) {
+                std::vector<foxburrow::ModelFamily> families{foxburrow::ModelFamily::Unknown};
+                if (row.scope != foxburrow::StepScope::Bare) {
+                    families.assign(foxburrow::kImageFamilies.begin(), foxburrow::kImageFamilies.end());
+                    families.insert(families.end(), foxburrow::kVideoFamilies.begin(), foxburrow::kVideoFamilies.end());
+                }
+                for (const auto family : families)
+                    for (const auto modifier : {foxburrow::StageModifier::None, foxburrow::StageModifier::Load}) {
+                        const StageOp op{family, row.step, modifier,
+                                         static_cast<std::uint8_t>(row.step == foxburrow::StageStep::RefEncode ? 3 : 0)};
+                        const auto back = foxburrow::stage_op_from_tag(foxburrow::op_tag(op));
+                        require(back && *back == op, "op tag '" + foxburrow::op_tag(op) + "' does not read back");
+                    }
+            }
+            require(foxburrow::op_tag({foxburrow::ModelFamily::SDXL, foxburrow::StageStep::DenoiseHires}) ==
+                        "sdxl_denoise_hires" &&
+                    foxburrow::op_tag({foxburrow::ModelFamily::Anima, foxburrow::StageStep::TrainEncodeLatents}) ==
+                        "train_anima_encode_latents" &&
+                    foxburrow::op_tag({.step = foxburrow::StageStep::BgRemove,
+                                       .modifier = foxburrow::StageModifier::Load}) == "bgremove_load",
+                    "op tags are not the words the engine has always written");
+            require(!foxburrow::stage_op_from_tag("sdxl_tag") && !foxburrow::stage_op_from_tag("tag_tag")
+                        && !foxburrow::stage_op_from_tag("train_sdxl_dit_sample"),
+                    "a word naming no op was read as one");
+        }
         {
             const auto limits = fixture.parse("[defaults]\nmax_parallel=tags:0, sdxl:3, video:1, image_families:1")
                                     .defaults.max_parallel;

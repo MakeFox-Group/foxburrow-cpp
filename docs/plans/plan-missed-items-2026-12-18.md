@@ -798,6 +798,15 @@ Work is engine-first within a tier so one build and one test round cover as much
   difference). To do: read the refusing guards on the next build's window, count variants per key against
   the limit of 8, and confirm no key approaches it; if one does, it is E20's class (a count or a pad
   splitting variants) and is fixed the same way.
+  - **2.7 DONE 12-18 21:27 (read on glucose, build 97314714, window from 20:00).** `denoise_base`: 68
+    keys, 136 variants (2.00 a key), 68 "no variant applies" traces, 0 discards, none at the variant
+    limit. The refusing guards, from the log's reasons: a convolution making a different number of
+    workspaces at the new geometry than at the trace (55 of 68: cuDNN's own choice per geometry, a real
+    allocation difference, so a new variant is the right answer), the step loop's pass class (11), an
+    attention operator's workspace count (2). No reason lists more than two refusing variants: no key
+    holds more than three of the limit's eight. `denoise_hires` 22 keys, 34 variants; `moss_dit_sample`
+    31 / 62; `ltx_vae_decode` the highest at 2.9 a key (40 / 116), still under half the limit. Not E20's
+    class: nothing to fix. Coverage probes (item 2.4) now trace these geometries off the job's path.
 
 ### Tier 3: the readiness system (engine and bot together)
 - 3.1 One found-hashed-read-ready path for every file a job can use; nothing advertised before it is ready;

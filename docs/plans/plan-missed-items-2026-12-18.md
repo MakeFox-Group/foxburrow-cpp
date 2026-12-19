@@ -10830,7 +10830,7 @@ built, because it rewrites the same functions.
   **DONE 12-19** (records above).
 - E7. `StageOp`, `StageStep` table, `GateOp`, the 108 comparisons, progress bands; delete `classify_stage`,
   `canonical_gate_op`, `known_op_tags`, `stage_kind_from_op_tag`'s substring code.
-  **WRITTEN 12-19** (record below; audit pending).
+  **DONE 12-19** (written; audited; the audit's findings fixed in 36cdbba7 and confirmed by the E8 audit; built in E9).
   - **S1 INVENTORY, READ 12-19** (every `Stage(...)` constructor in stage_decomposers.cpp, train_stages.cpp and
     job.cpp, and every `make_shared<…Stage>` whose op is passed in).
     - **Every op tag the engine makes.** These words stay the same on the wire, in logs and in `deny_stages`.
@@ -10984,7 +10984,8 @@ built, because it rewrites the same functions.
       same gate as the main stage, so nothing schedules differently.
     - Equivalence was confirmed by the audit for bands, kinds, gates, prep, sampling, gate order, round-trip and
       the INI words.
-- E8. `Sampler`/`SigmaScheduler`/video enums in `GenerateParams`; `DiscardReason`.
+- E8. `Sampler`/`SigmaScheduler`/video enums in `GenerateParams`; `DiscardReason`. **DONE 12-19** (written; audited;
+  fixed in a3b9de9f; the fixes' audit runs; built in E9).
   - **S1 SAMPLER INVENTORY, READ 12-19.**
     - **The request keeps two strings.** `GenerateParams::sampler` defaults to "euler_a" and `scheduler`
       defaults to "karras". `scheduler_requested` marks an explicit scheduler. Every family re-reads them:
@@ -11091,6 +11092,39 @@ built, because it rewrites the same functions.
       - `r3_missing` and `r3_symbol_missing` return an `R3Gap` that carries its kind.
       - The exact tier's three reasons are values too.
       - The words are unchanged, so the P3 readings keep their meaning.
+  - **THE E8 AUDIT, 12-19** (on f4be0e20..36cdbba7 and E8). 36 translation units passed `-fsyntax-only`. SDXL,
+    SD15, H3, MOSS, LTX, Z-Image and Flux2 keep their acceptance; the E7 fixes were confirmed. Findings and what
+    was done (commit a3b9de9f):
+    - **Anima/MOSS spellings widened (kept, recorded).** "euler_ancestral" and "Euler Ancestral" now parse to
+      Euler a, which Anima's and MOSS's menus hold; before, the menu compared folded keys and refused them. One
+      vocabulary read the same by every family is the design; SDXL already took these spellings. Nothing that
+      was accepted is refused.
+    - **The A1111 "sampler + schedule" split widened (kept, recorded).** It now splits any sampler and any
+      schedule word, so "Euler beta57" runs on Anima (Euler, Beta57, both in its menu) where it was refused
+      whole. On SDXL the refusal text names the schedule ("invalid scheduler 'simple'"), not the joined word.
+    - **LTX eta (recorded).** A NAMED `euler_a` now takes `[ltx] eta` (an ancestral sampler). Before it ran
+      eta 0, because the old test was a substring "ancestral" that `euler_a` does not contain: the old intent,
+      read wrongly. `euler_ancestral_cfg_pp` names no sampler here, so it keeps
+      `sampler_word` and runs eta 0. No wire path sends it (the bot sends "" for LTX); `[ltx] eta` is 0 on every
+      burrow, so no output changes today.
+    - **Plan keys (FIXED).** The generic key had become presence + enum, so an unnamed request and the named
+      default were two keys (duplicate traces and variants). `key_word` now keys each concept as one text: its
+      canonical word, else the unparsed word, else the default an unnamed request was always keyed by
+      (`euler_a`, `karras`). A new field class `ParamPlan::Word` marks the four fields. The persisted keys
+      written under the old field list (`scheduler_requested` is gone) retrace once.
+    - **Fit-record setup text (recorded).** A named word is written canonically ("DPM++ 2M" as `dpmpp_2m`); a
+      record under a non-canonical spelling misses once.
+    - **H3 "beta" prefix (recorded before).** Only Beta and Beta57 run the beta ladder.
+    - **Tabs (FIXED).** The folding drops tabs as it drops spaces, as MOSS's old trim did at the ends.
+    - **Reason texts (FIXED).** `PlanTrace::kExactByDesign` is deleted (exact-by-design is typed); a reason with
+      no detail has no ": "; `VariantReplaced` has no repeated detail. `R3Gap`'s presence is now its
+      `optional<TraceReason>` kind, so an empty detail is still a gap.
+    - **Nits (FIXED).** The storage-prep comment is back above `storage_prep_of`; the menu rows are aligned.
+  - **Found beside it (FIXED, a3b9de9f):** `ws_frames.hpp` (241 lines: credit grant, revoke, priority credit,
+    claim frames) had no user but `kWireProtocolVersion`. Its frames are never sent. The version moved to
+    `wire_words.hpp` and the header is deleted. Its `Epoch` JSON glue moved beside `Epoch` (`epochs.hpp`), and
+    the four sites that wrote `{"gen", ...}, {"seq", ...}` by hand assign the epoch. The bot's three ignored
+    credit cases go with B4.
 - E9. Code audit (the owner's rule: audit at stopping points), fixes, then the one build.
 
 **Bot**

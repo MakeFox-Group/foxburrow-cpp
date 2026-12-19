@@ -301,7 +301,7 @@ message(STATUS "fdk-aac: ${FDK_AAC_LIBRARY}")
 find_package(Boost REQUIRED COMPONENTS system)
 # spdlog is VENDORED, not taken from the distro. libtorch 2.13 bundles fmt v12
 # and its -isystem include ordering makes those headers win over the system
-# fmt (see FMT_HEADER_ONLY below), so spdlog gets compiled against fmt v12 —
+# fmt (see FMT_HEADER_ONLY in foxburrow_torch above), so spdlog gets compiled against fmt v12 —
 # and spdlog < 1.15 cannot: 1.14's common.h calls fmt::basic_format_string,
 # which v12 moved, so it resolves to std::basic_format_string and the build
 # dies in every TU. That is a property of the DISTRO, and our fleet spans

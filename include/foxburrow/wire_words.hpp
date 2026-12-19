@@ -101,8 +101,10 @@ static_assert([] {
     return static_cast<std::size_t>(ErrorClass::WontFitForever) + 1 == kErrorClassWords.size();
 }(), "kErrorClassWords: one row per ErrorClass, in enum order");
 
+// (a value outside the enum, from a cast or a corrupted field, reads as "unknown", never out of bounds)
 constexpr std::string_view to_wire(ErrorClass error_class) {
-    return kErrorClassWords[static_cast<std::size_t>(error_class)].word;
+    const auto index = static_cast<std::size_t>(error_class);
+    return kErrorClassWords[index < kErrorClassWords.size() ? index : 0].word;
 }
 
 // ── Advertised job kinds ────────────────────────────────────────────────────

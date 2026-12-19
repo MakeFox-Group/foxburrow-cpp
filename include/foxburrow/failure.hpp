@@ -30,7 +30,7 @@ enum class ErrorReason : std::uint8_t {
     Invariant,               // std::logic_error family, or a plain c10::Error (a TORCH_CHECK): an engine defect
     RequestInvalid,          // the request's own values cannot be run
     ModelUnknown,            // a name this burrow has never seen
-    ModelAbsent,             // known, but a file the job needs is not here or not readable now
+    ModelFileUnreadable,     // a ready model file the run could not open or read (model_file_unreadable.hpp)
     ModelUnusable,           // the file's content cannot be used (missing tensor, wrong layout)
     LoraFamilyMismatch,      // a ready LoRA of another family
     BakeNonFinite,           // a LoRA bake overflowed the model dtype
@@ -98,49 +98,56 @@ struct ErrorReasonRow {
 
 // wire_class is what the bot has been sent for the same failure until now (measured: plan DESIGN 9.2 E1), except
 // the changes the design lists.
-inline constexpr std::array<ErrorReasonRow, kErrorReasonCount> kErrorReasons{{
-    {ErrorReason::Unclassified,            "unclassified",               ErrorClass::Retryable,      CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::Invariant,               "invariant",                  ErrorClass::Retryable,      CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::RequestInvalid,          "request_invalid",            ErrorClass::ParamInvalid,   CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::ModelUnknown,            "model_unknown",              ErrorClass::ModelNotFound,  CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::ModelAbsent,             "model_absent",               ErrorClass::ModelNotFound,  CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::ModelUnusable,           "model_unusable",             ErrorClass::ModelNotFound,  CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::LoraFamilyMismatch,      "lora_family_mismatch",       ErrorClass::ParamInvalid,   CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::BakeNonFinite,           "bake_non_finite",            ErrorClass::ParamInvalid,   CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::ConditioningNonFinite,   "conditioning_non_finite",    ErrorClass::Retryable,      CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::OutputNonFinite,         "output_non_finite",          ErrorClass::Retryable,      CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::VideoEncoderRefused,     "video_encoder_refused",      ErrorClass::ParamInvalid,   CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::AcceptRefused,           "accept_refused",             ErrorClass::Capacity,       CardEffect::None,                  RunnerAction::Bounce},
-    {ErrorReason::CardFull,                "card_full",                  ErrorClass::Capacity,       CardEffect::None,                  RunnerAction::Bounce},
-    {ErrorReason::HostFull,                "host_full",                  ErrorClass::Capacity,       CardEffect::None,                  RunnerAction::Bounce},
-    {ErrorReason::PlanOverdraft,           "plan_overdraft",             ErrorClass::Capacity,       CardEffect::None,                  RunnerAction::Bounce},
-    {ErrorReason::StreamRingUnfunded,      "stream_ring_unfunded",       ErrorClass::Capacity,       CardEffect::None,                  RunnerAction::Bounce},
-    {ErrorReason::CardContextDead,         "card_context_dead",          ErrorClass::Capacity,       CardEffect::None,                  RunnerAction::Bounce},
-    {ErrorReason::CardUnavailable,         "card_unavailable",           ErrorClass::Capacity,       CardEffect::None,                  RunnerAction::Bounce},
-    {ErrorReason::Torched,                 "torched",                    ErrorClass::OutOfMemoryHard, CardEffect::None,                 RunnerAction::Bounce},
-    {ErrorReason::TooLargeHere,            "too_large_here",             ErrorClass::OutOfMemoryHard, CardEffect::None,                 RunnerAction::Bounce},
-    {ErrorReason::WontFitForever,          "wont_fit_forever",           ErrorClass::WontFitForever, CardEffect::None,                  RunnerAction::Bounce},
-    {ErrorReason::VideoTooLargeForEncoder, "video_too_large_for_encoder", ErrorClass::WontFitForever, CardEffect::None,                 RunnerAction::Bounce},
-    {ErrorReason::OpDenied,                "op_denied",                  ErrorClass::Capacity,       CardEffect::None,                  RunnerAction::Bounce},
-    {ErrorReason::ScheduleStall,           "schedule_stall",             ErrorClass::Capacity,       CardEffect::None,                  RunnerAction::Bounce},
-    {ErrorReason::RunStall,                "run_stall",                  ErrorClass::Retryable,      CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::Displaced,               "displaced",                  ErrorClass::Retryable,      CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::DeviceOom,               "device_oom",                 ErrorClass::OutOfMemoryHard, CardEffect::None,                 RunnerAction::EvictAndRetry},
-    {ErrorReason::ArenaRefusalCapacity,    "arena_refusal_capacity",     ErrorClass::OutOfMemoryHard, CardEffect::None,                 RunnerAction::EvictAndRetry},
-    {ErrorReason::ArenaRefusalByteGate,    "arena_refusal_byte_gate",    ErrorClass::OutOfMemoryHard, CardEffect::None,                 RunnerAction::EvictAndRetry},
-    {ErrorReason::CudaTransient,           "cuda_transient",             ErrorClass::Capacity,       CardEffect::CountExecutionFailure, RunnerAction::Bounce},
-    {ErrorReason::CudaStickyFault,         "cuda_sticky_fault",          ErrorClass::ParamInvalid,   CardEffect::OfflineSticky,         RunnerAction::FailNow},
-    {ErrorReason::CudaContextInvalid,      "cuda_context_invalid",       ErrorClass::ParamInvalid,   CardEffect::CountExecutionFailure, RunnerAction::FailNow},
-    {ErrorReason::CudaJobFault,            "cuda_job_fault",             ErrorClass::ParamInvalid,   CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::KernelUnavailable,       "kernel_unavailable",         ErrorClass::ModelNotFound,  CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::HardwareFault,           "hardware_fault",             ErrorClass::GpuFault,       CardEffect::OfflineHardware,       RunnerAction::FailNow},
-    {ErrorReason::LibraryInternal,         "library_internal",           ErrorClass::Retryable,      CardEffect::CountExecutionFailure, RunnerAction::FailNow},
-    {ErrorReason::LibraryDriverExec,       "library_driver_exec",        ErrorClass::Capacity,       CardEffect::Quarantine,            RunnerAction::Bounce},
-    {ErrorReason::LibraryRefused,          "library_refused",            ErrorClass::Retryable,      CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::TrainPicturesMissing,    "train_pictures_missing",     ErrorClass::Retryable,      CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::SchedulerDown,           "scheduler_down",             ErrorClass::Retryable,      CardEffect::None,                  RunnerAction::FailNow},
-    {ErrorReason::Cancelled,               "cancelled",                  ErrorClass::Cancelled,      CardEffect::None,                  RunnerAction::Cancel},
-}};
+inline constexpr std::array<ErrorReasonRow, kErrorReasonCount> kErrorReasons = [] {
+    using R = ErrorReason;
+    using C = ErrorClass;
+    using E = CardEffect;
+    constexpr auto Count = CardEffect::CountExecutionFailure;   // (the table's one long name, so rows fit)
+    using A = RunnerAction;
+    return std::array<ErrorReasonRow, kErrorReasonCount>{{
+        {R::Unclassified,            "unclassified",                C::Retryable, E::None, A::FailNow},
+        {R::Invariant,               "invariant",                   C::Retryable, E::None, A::FailNow},
+        {R::RequestInvalid,          "request_invalid",             C::ParamInvalid, E::None, A::FailNow},
+        {R::ModelUnknown,            "model_unknown",               C::ModelNotFound, E::None, A::FailNow},
+        {R::ModelFileUnreadable,     "model_file_unreadable",       C::ModelNotFound, E::None, A::FailNow},
+        {R::ModelUnusable,           "model_unusable",              C::ModelNotFound, E::None, A::FailNow},
+        {R::LoraFamilyMismatch,      "lora_family_mismatch",        C::ParamInvalid, E::None, A::FailNow},
+        {R::BakeNonFinite,           "bake_non_finite",             C::ParamInvalid, E::None, A::FailNow},
+        {R::ConditioningNonFinite,   "conditioning_non_finite",     C::Retryable, E::None, A::FailNow},
+        {R::OutputNonFinite,         "output_non_finite",           C::Retryable, E::None, A::FailNow},
+        {R::VideoEncoderRefused,     "video_encoder_refused",       C::ParamInvalid, E::None, A::FailNow},
+        {R::AcceptRefused,           "accept_refused",              C::Capacity, E::None, A::Bounce},
+        {R::CardFull,                "card_full",                   C::Capacity, E::None, A::Bounce},
+        {R::HostFull,                "host_full",                   C::Capacity, E::None, A::Bounce},
+        {R::PlanOverdraft,           "plan_overdraft",              C::Capacity, E::None, A::Bounce},
+        {R::StreamRingUnfunded,      "stream_ring_unfunded",        C::Capacity, E::None, A::Bounce},
+        {R::CardContextDead,         "card_context_dead",           C::Capacity, E::None, A::Bounce},
+        {R::CardUnavailable,         "card_unavailable",            C::Capacity, E::None, A::Bounce},
+        {R::Torched,                 "torched",                     C::OutOfMemoryHard, E::None, A::Bounce},
+        {R::TooLargeHere,            "too_large_here",              C::OutOfMemoryHard, E::None, A::Bounce},
+        {R::WontFitForever,          "wont_fit_forever",            C::WontFitForever, E::None, A::Bounce},
+        {R::VideoTooLargeForEncoder, "video_too_large_for_encoder", C::WontFitForever, E::None, A::Bounce},
+        {R::OpDenied,                "op_denied",                   C::Capacity, E::None, A::Bounce},
+        {R::ScheduleStall,           "schedule_stall",              C::Capacity, E::None, A::Bounce},
+        {R::RunStall,                "run_stall",                   C::Retryable, E::None, A::FailNow},
+        {R::Displaced,               "displaced",                   C::Retryable, E::None, A::FailNow},
+        {R::DeviceOom,               "device_oom",                  C::OutOfMemoryHard, E::None, A::EvictAndRetry},
+        {R::ArenaRefusalCapacity,    "arena_refusal_capacity",      C::OutOfMemoryHard, E::None, A::EvictAndRetry},
+        {R::ArenaRefusalByteGate,    "arena_refusal_byte_gate",     C::OutOfMemoryHard, E::None, A::EvictAndRetry},
+        {R::CudaTransient,           "cuda_transient",              C::Capacity, Count, A::Bounce},
+        {R::CudaStickyFault,         "cuda_sticky_fault",           C::ParamInvalid, E::OfflineSticky, A::FailNow},
+        {R::CudaContextInvalid,      "cuda_context_invalid",        C::ParamInvalid, Count, A::FailNow},
+        {R::CudaJobFault,            "cuda_job_fault",              C::ParamInvalid, E::None, A::FailNow},
+        {R::KernelUnavailable,       "kernel_unavailable",          C::ModelNotFound, E::None, A::FailNow},
+        {R::HardwareFault,           "hardware_fault",              C::GpuFault, E::OfflineHardware, A::FailNow},
+        {R::LibraryInternal,         "library_internal",            C::Retryable, Count, A::FailNow},
+        {R::LibraryDriverExec,       "library_driver_exec",         C::Capacity, E::Quarantine, A::Bounce},
+        {R::LibraryRefused,          "library_refused",             C::Retryable, E::None, A::FailNow},
+        {R::TrainPicturesMissing,    "train_pictures_missing",      C::Retryable, E::None, A::FailNow},
+        {R::SchedulerDown,           "scheduler_down",              C::Retryable, E::None, A::FailNow},
+        {R::Cancelled,               "cancelled",                   C::Cancelled, E::None, A::Cancel},
+    }};
+}();
 
 // Each enumerator has exactly one row, at its own index.
 consteval bool every_reason_once(const std::array<ErrorReasonRow, kErrorReasonCount>& rows) {
@@ -150,8 +157,10 @@ consteval bool every_reason_once(const std::array<ErrorReasonRow, kErrorReasonCo
 }
 static_assert(every_reason_once(kErrorReasons), "kErrorReasons: one row per ErrorReason, in enum order");
 
+// (a value outside the enum, from a cast or a corrupted field, reads as unclassified, never out of bounds)
 constexpr const ErrorReasonRow& error_reason_row(ErrorReason reason) {
-    return kErrorReasons[static_cast<std::size_t>(reason)];
+    const auto index = static_cast<std::size_t>(reason);
+    return kErrorReasons[index < kErrorReasons.size() ? index : 0];
 }
 constexpr std::string_view to_wire(ErrorReason reason) { return error_reason_row(reason).word; }
 constexpr ErrorClass wire_class(ErrorReason reason) { return error_reason_row(reason).wire_class; }

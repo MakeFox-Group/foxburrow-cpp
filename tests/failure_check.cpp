@@ -14,13 +14,17 @@
 
 #include "foxburrow/arena_oom.hpp"
 #include "foxburrow/failure.hpp"
+#include "foxburrow/model_file_unreadable.hpp"
+#include "foxburrow/vmm_driver.hpp"
 
 #include <c10/cuda/CUDAException.h>
 #include <c10/util/Exception.h>
 #include <ATen/cuda/Exceptions.h>
+#include <cuda_runtime_api.h>
 
 #include "nvEncodeAPI.h"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
@@ -77,7 +81,7 @@ int main() {
         {ErrorReason::Invariant, ErrorClass::Retryable},   // (changed: was param_invalid when its text said so)
         {ErrorReason::RequestInvalid, ErrorClass::ParamInvalid},
         {ErrorReason::ModelUnknown, ErrorClass::ModelNotFound},
-        {ErrorReason::ModelAbsent, ErrorClass::ModelNotFound},
+        {ErrorReason::ModelFileUnreadable, ErrorClass::ModelNotFound},
         {ErrorReason::ModelUnusable, ErrorClass::ModelNotFound},   // (changed: was by text)
         {ErrorReason::LoraFamilyMismatch, ErrorClass::ParamInvalid},
         {ErrorReason::BakeNonFinite, ErrorClass::ParamInvalid},
@@ -128,6 +132,8 @@ int main() {
     classed("a cancel-named LoRA", ErrorReason::ModelUnknown,
             [] { throw foxburrow::JobFailure(ErrorReason::ModelUnknown, "cancel_style.safetensors: unknown lora"); });
     classed("RequestInvalid", ErrorReason::RequestInvalid, [] { throw foxburrow::RequestInvalid("width must be"); });
+    classed("ModelFileUnreadable", ErrorReason::ModelFileUnreadable,
+            [] { throw foxburrow::ModelFileUnreadable(EACCES, "/m/x.safetensors", "open(/m/x.safetensors)"); });
 
     using R = fb::VmmSpace::Reason;
     classed("arena budget", ErrorReason::ArenaRefusalCapacity,
@@ -201,6 +207,42 @@ int main() {
     for (const auto& [text, reason] : cudnn)
         classed(std::string("CuDNNError \"") + text + "\"", reason,
                 [text = text] { throw c10::CuDNNError(kHere, text); });
+    // Every string the runtime and the driver name classifies as its own code does (the adapter's tables are
+    // scanned, not listed: one code the scan or the match misses is a sticky or hardware fault read as a job's).
+    {
+        const std::string unnamed = cudaGetErrorString(static_cast<cudaError_t>(0x7fffffff));
+        int runtime_named = 0, driver_named = 0;
+        for (int code = 1; code < 2000; ++code) {
+            const std::string text = cudaGetErrorString(static_cast<cudaError_t>(code));
+            if (text != unnamed) {
+                ++runtime_named;
+                const auto got = foxburrow::failure_of(c10::Error(kHere, "CUDA error: " + text)).reason;
+                // ("device kernel image is invalid" is both 200 and 300; each is a job fault)
+                expect(got == foxburrow::cuda_error_reason(code),
+                       "T2: runtime " + std::to_string(code) + " \"" + text + "\" is " + word(got));
+            }
+            const std::string driver = fb::vmm::error_string(static_cast<CUresult>(code));
+            if (!driver.starts_with("CUresult ")) {
+                ++driver_named;
+                const auto got = foxburrow::failure_of(c10::Error(kHere, "CUDA driver error: " + driver)).reason;
+                expect(got == foxburrow::cuda_error_reason(code),
+                       "T2: driver " + std::to_string(code) + " \"" + driver + "\" is " + word(got));
+            }
+        }
+        expect(runtime_named >= 130, "T2: the runtime names " + std::to_string(runtime_named) + " codes");
+        expect(driver_named >= 100, "T2: the driver names " + std::to_string(driver_named) + " codes");
+    }
+    // The longest string at a word's end: "unspecified launch failure" (719) and the same text at a boundary; a
+    // text that only begins with a CUDA string, mid-word, is none of them.
+    const std::pair<const char*, ErrorReason> bounds[] = {
+        {"CUDA error: unspecified launch failure", ErrorReason::CudaStickyFault},
+        {"CUDA error: unspecified launch failure\nCUDA kernel errors might be", ErrorReason::CudaStickyFault},
+        {"CUDA error: out of memory (while allocating)", ErrorReason::DeviceOom},
+        {"CUDA error: out of memory.", ErrorReason::DeviceOom},
+        {"CUDA error: out of memoryless", ErrorReason::CudaJobFault},
+    };
+    for (const auto& [text, reason] : bounds)
+        classed(std::string("boundary \"") + text + "\"", reason, [text = text] { throw c10::Error(kHere, text); });
     classed("TORCH_CHECK", ErrorReason::Invariant, [] { TORCH_CHECK(false, "x"); });
     classed("bad_alloc", ErrorReason::HostFull, [] { throw std::bad_alloc(); });
     classed("invalid_argument", ErrorReason::Invariant, [] { throw std::invalid_argument("x"); });

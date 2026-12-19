@@ -1,6 +1,7 @@
 #include "foxburrow/failure.hpp"
 
 #include "foxburrow/arena_oom.hpp"
+#include "foxburrow/model_file_unreadable.hpp"
 #include "foxburrow/vmm_driver.hpp"   // fb::vmm::error_string: the driver's own text for a CUresult
 
 #include <c10/cuda/CUDAException.h>
@@ -164,7 +165,8 @@ struct CudnnName {
 };
 constexpr CudnnName kCudnnNames[] = {
     {"CUDNN_STATUS_SUCCESS", ErrorReason::Invariant},
-    {"CUDNN_STATUS_NOT_INITIALIZED", ErrorReason::LibraryRefused},
+    // (cudnnCreate's failure: its handle's device allocations, as cuBLAS's NOT_INITIALIZED is cublasCreate's)
+    {"CUDNN_STATUS_NOT_INITIALIZED", ErrorReason::DeviceOom},
     {"CUDNN_STATUS_SUBLIBRARY_VERSION_MISMATCH", ErrorReason::LibraryRefused},
     {"CUDNN_STATUS_SERIALIZATION_VERSION_MISMATCH", ErrorReason::LibraryRefused},
     {"CUDNN_STATUS_DEPRECATED", ErrorReason::LibraryRefused},
@@ -250,104 +252,30 @@ ErrorStrings<Code> sorted(std::vector<std::pair<std::string, Code>> strings) {
     return {std::move(strings)};
 }
 
-// Every runtime enumerator's cudaGetErrorString (no context needed), and every driver enumerator's
-// cuGetErrorString through the driver table the engine binds (fb::vmm::error_string).
-constexpr cudaError_t kRuntimeErrors[] = {
-    cudaSuccess, cudaErrorInvalidValue, cudaErrorMemoryAllocation, cudaErrorInitializationError,
-    cudaErrorCudartUnloading, cudaErrorProfilerDisabled, cudaErrorProfilerNotInitialized,
-    cudaErrorProfilerAlreadyStarted, cudaErrorProfilerAlreadyStopped, cudaErrorInvalidConfiguration,
-    cudaErrorVersionTranslation, cudaErrorInvalidPitchValue, cudaErrorInvalidSymbol, cudaErrorInvalidHostPointer,
-    cudaErrorInvalidDevicePointer, cudaErrorInvalidTexture, cudaErrorInvalidTextureBinding,
-    cudaErrorInvalidChannelDescriptor, cudaErrorInvalidMemcpyDirection, cudaErrorAddressOfConstant,
-    cudaErrorTextureFetchFailed, cudaErrorTextureNotBound, cudaErrorSynchronizationError,
-    cudaErrorInvalidFilterSetting, cudaErrorInvalidNormSetting, cudaErrorMixedDeviceExecution,
-    cudaErrorNotYetImplemented, cudaErrorMemoryValueTooLarge, cudaErrorStubLibrary, cudaErrorInsufficientDriver,
-    cudaErrorCallRequiresNewerDriver, cudaErrorInvalidSurface, cudaErrorDuplicateVariableName,
-    cudaErrorDuplicateTextureName, cudaErrorDuplicateSurfaceName, cudaErrorDevicesUnavailable,
-    cudaErrorIncompatibleDriverContext, cudaErrorMissingConfiguration, cudaErrorPriorLaunchFailure,
-    cudaErrorLaunchMaxDepthExceeded, cudaErrorLaunchFileScopedTex, cudaErrorLaunchFileScopedSurf,
-    cudaErrorSyncDepthExceeded, cudaErrorLaunchPendingCountExceeded, cudaErrorInvalidDeviceFunction,
-    cudaErrorNoDevice, cudaErrorInvalidDevice, cudaErrorDeviceNotLicensed, cudaErrorSoftwareValidityNotEstablished,
-    cudaErrorStartupFailure, cudaErrorInvalidKernelImage, cudaErrorDeviceUninitialized,
-    cudaErrorMapBufferObjectFailed, cudaErrorUnmapBufferObjectFailed, cudaErrorArrayIsMapped, cudaErrorAlreadyMapped,
-    cudaErrorNoKernelImageForDevice, cudaErrorAlreadyAcquired, cudaErrorNotMapped, cudaErrorNotMappedAsArray,
-    cudaErrorNotMappedAsPointer, cudaErrorECCUncorrectable, cudaErrorUnsupportedLimit, cudaErrorDeviceAlreadyInUse,
-    cudaErrorPeerAccessUnsupported, cudaErrorInvalidPtx, cudaErrorInvalidGraphicsContext,
-    cudaErrorNvlinkUncorrectable, cudaErrorJitCompilerNotFound, cudaErrorUnsupportedPtxVersion,
-    cudaErrorJitCompilationDisabled, cudaErrorUnsupportedExecAffinity, cudaErrorUnsupportedDevSideSync,
-    cudaErrorContained, cudaErrorInvalidSource, cudaErrorFileNotFound, cudaErrorSharedObjectSymbolNotFound,
-    cudaErrorSharedObjectInitFailed, cudaErrorOperatingSystem, cudaErrorInvalidResourceHandle, cudaErrorIllegalState,
-    cudaErrorLossyQuery, cudaErrorSymbolNotFound, cudaErrorNotReady, cudaErrorIllegalAddress,
-    cudaErrorLaunchOutOfResources, cudaErrorLaunchTimeout, cudaErrorLaunchIncompatibleTexturing,
-    cudaErrorPeerAccessAlreadyEnabled, cudaErrorPeerAccessNotEnabled, cudaErrorSetOnActiveProcess,
-    cudaErrorContextIsDestroyed, cudaErrorAssert, cudaErrorTooManyPeers, cudaErrorHostMemoryAlreadyRegistered,
-    cudaErrorHostMemoryNotRegistered, cudaErrorHardwareStackError, cudaErrorIllegalInstruction,
-    cudaErrorMisalignedAddress, cudaErrorInvalidAddressSpace, cudaErrorInvalidPc, cudaErrorLaunchFailure,
-    cudaErrorCooperativeLaunchTooLarge, cudaErrorTensorMemoryLeak, cudaErrorNotPermitted, cudaErrorNotSupported,
-    cudaErrorSystemNotReady, cudaErrorSystemDriverMismatch, cudaErrorCompatNotSupportedOnDevice,
-    cudaErrorMpsConnectionFailed, cudaErrorMpsRpcFailure, cudaErrorMpsServerNotReady, cudaErrorMpsMaxClientsReached,
-    cudaErrorMpsMaxConnectionsReached, cudaErrorMpsClientTerminated, cudaErrorCdpNotSupported,
-    cudaErrorCdpVersionMismatch, cudaErrorStreamCaptureUnsupported, cudaErrorStreamCaptureInvalidated,
-    cudaErrorStreamCaptureMerge, cudaErrorStreamCaptureUnmatched, cudaErrorStreamCaptureUnjoined,
-    cudaErrorStreamCaptureIsolation, cudaErrorStreamCaptureImplicit, cudaErrorCapturedEvent,
-    cudaErrorStreamCaptureWrongThread, cudaErrorTimeout, cudaErrorGraphExecUpdateFailure, cudaErrorExternalDevice,
-    cudaErrorInvalidClusterSize, cudaErrorFunctionNotLoaded, cudaErrorInvalidResourceType,
-    cudaErrorInvalidResourceConfiguration, cudaErrorStreamDetached, cudaErrorGraphRecaptureFailure, cudaErrorUnknown,
-    cudaErrorApiFailureBase
-};
-constexpr CUresult kDriverErrors[] = {
-    CUDA_SUCCESS, CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_OUT_OF_MEMORY, CUDA_ERROR_NOT_INITIALIZED,
-    CUDA_ERROR_DEINITIALIZED, CUDA_ERROR_PROFILER_DISABLED, CUDA_ERROR_PROFILER_NOT_INITIALIZED,
-    CUDA_ERROR_PROFILER_ALREADY_STARTED, CUDA_ERROR_PROFILER_ALREADY_STOPPED, CUDA_ERROR_STUB_LIBRARY,
-    CUDA_ERROR_CALL_REQUIRES_NEWER_DRIVER, CUDA_ERROR_DEVICE_UNAVAILABLE, CUDA_ERROR_NO_DEVICE,
-    CUDA_ERROR_INVALID_DEVICE, CUDA_ERROR_DEVICE_NOT_LICENSED, CUDA_ERROR_INVALID_IMAGE, CUDA_ERROR_INVALID_CONTEXT,
-    CUDA_ERROR_CONTEXT_ALREADY_CURRENT, CUDA_ERROR_MAP_FAILED, CUDA_ERROR_UNMAP_FAILED, CUDA_ERROR_ARRAY_IS_MAPPED,
-    CUDA_ERROR_ALREADY_MAPPED, CUDA_ERROR_NO_BINARY_FOR_GPU, CUDA_ERROR_ALREADY_ACQUIRED, CUDA_ERROR_NOT_MAPPED,
-    CUDA_ERROR_NOT_MAPPED_AS_ARRAY, CUDA_ERROR_NOT_MAPPED_AS_POINTER, CUDA_ERROR_ECC_UNCORRECTABLE,
-    CUDA_ERROR_UNSUPPORTED_LIMIT, CUDA_ERROR_CONTEXT_ALREADY_IN_USE, CUDA_ERROR_PEER_ACCESS_UNSUPPORTED,
-    CUDA_ERROR_INVALID_PTX, CUDA_ERROR_INVALID_GRAPHICS_CONTEXT, CUDA_ERROR_NVLINK_UNCORRECTABLE,
-    CUDA_ERROR_JIT_COMPILER_NOT_FOUND, CUDA_ERROR_UNSUPPORTED_PTX_VERSION, CUDA_ERROR_JIT_COMPILATION_DISABLED,
-    CUDA_ERROR_UNSUPPORTED_EXEC_AFFINITY, CUDA_ERROR_UNSUPPORTED_DEVSIDE_SYNC, CUDA_ERROR_CONTAINED,
-    CUDA_ERROR_INVALID_SOURCE, CUDA_ERROR_FILE_NOT_FOUND, CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND,
-    CUDA_ERROR_SHARED_OBJECT_INIT_FAILED, CUDA_ERROR_OPERATING_SYSTEM, CUDA_ERROR_INVALID_HANDLE,
-    CUDA_ERROR_ILLEGAL_STATE, CUDA_ERROR_LOSSY_QUERY, CUDA_ERROR_NOT_FOUND, CUDA_ERROR_NOT_READY,
-    CUDA_ERROR_ILLEGAL_ADDRESS, CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES, CUDA_ERROR_LAUNCH_TIMEOUT,
-    CUDA_ERROR_LAUNCH_INCOMPATIBLE_TEXTURING, CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED,
-    CUDA_ERROR_PEER_ACCESS_NOT_ENABLED, CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE, CUDA_ERROR_CONTEXT_IS_DESTROYED,
-    CUDA_ERROR_ASSERT, CUDA_ERROR_TOO_MANY_PEERS, CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED,
-    CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED, CUDA_ERROR_HARDWARE_STACK_ERROR, CUDA_ERROR_ILLEGAL_INSTRUCTION,
-    CUDA_ERROR_MISALIGNED_ADDRESS, CUDA_ERROR_INVALID_ADDRESS_SPACE, CUDA_ERROR_INVALID_PC, CUDA_ERROR_LAUNCH_FAILED,
-    CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE, CUDA_ERROR_TENSOR_MEMORY_LEAK, CUDA_ERROR_NOT_PERMITTED,
-    CUDA_ERROR_NOT_SUPPORTED, CUDA_ERROR_SYSTEM_NOT_READY, CUDA_ERROR_SYSTEM_DRIVER_MISMATCH,
-    CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE, CUDA_ERROR_MPS_CONNECTION_FAILED, CUDA_ERROR_MPS_RPC_FAILURE,
-    CUDA_ERROR_MPS_SERVER_NOT_READY, CUDA_ERROR_MPS_MAX_CLIENTS_REACHED, CUDA_ERROR_MPS_MAX_CONNECTIONS_REACHED,
-    CUDA_ERROR_MPS_CLIENT_TERMINATED, CUDA_ERROR_CDP_NOT_SUPPORTED, CUDA_ERROR_CDP_VERSION_MISMATCH,
-    CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, CUDA_ERROR_STREAM_CAPTURE_INVALIDATED, CUDA_ERROR_STREAM_CAPTURE_MERGE,
-    CUDA_ERROR_STREAM_CAPTURE_UNMATCHED, CUDA_ERROR_STREAM_CAPTURE_UNJOINED, CUDA_ERROR_STREAM_CAPTURE_ISOLATION,
-    CUDA_ERROR_STREAM_CAPTURE_IMPLICIT, CUDA_ERROR_CAPTURED_EVENT, CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD,
-    CUDA_ERROR_TIMEOUT, CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE, CUDA_ERROR_EXTERNAL_DEVICE,
-    CUDA_ERROR_INVALID_CLUSTER_SIZE, CUDA_ERROR_FUNCTION_NOT_LOADED, CUDA_ERROR_INVALID_RESOURCE_TYPE,
-    CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION, CUDA_ERROR_KEY_ROTATION, CUDA_ERROR_STREAM_DETACHED,
-    CUDA_ERROR_GRAPH_RECAPTURE_FAILURE, CUDA_ERROR_UNKNOWN
-};
+// The CUDA runtime's and driver's own strings, by scanning the code range (no second hand-kept list of
+// enumerators beside the switches: a code CUDA adds is in the table the day the runtime names it). Codes run
+// 0-999 today; 2000 leaves room. A code the runtime does not name reads its "unrecognized" text, and one the
+// driver does not name reads error_string's "CUresult <n>"; both are left out.
+constexpr int kScannedCodes = 2000;
 
-const ErrorStrings<cudaError_t>& runtime_strings() {
+const ErrorStrings<int>& runtime_strings() {
     static const auto strings = [] {
-        std::vector<std::pair<std::string, cudaError_t>> out;
-        for (const auto code : kRuntimeErrors)
-            if (const char* text = cudaGetErrorString(code); text != nullptr && *text != '\0')
-                out.emplace_back(text, code);
+        const std::string unnamed = cudaGetErrorString(static_cast<cudaError_t>(0x7fffffff));
+        std::vector<std::pair<std::string, int>> out;
+        for (int code = 1; code < kScannedCodes; ++code) {
+            const char* text = cudaGetErrorString(static_cast<cudaError_t>(code));
+            if (text != nullptr && *text != '\0' && unnamed != text) out.emplace_back(text, code);
+        }
         return sorted(std::move(out));
     }();
     return strings;
 }
 
-const ErrorStrings<CUresult>& driver_strings() {
+const ErrorStrings<int>& driver_strings() {
     static const auto strings = [] {
-        std::vector<std::pair<std::string, CUresult>> out;
-        for (const auto code : kDriverErrors)
-            // (error_string says "CUresult <n>" for a code the driver has no text for, or with no driver bound)
-            if (auto text = fb::vmm::error_string(code); !text.starts_with("CUresult "))
+        std::vector<std::pair<std::string, int>> out;
+        for (int code = 1; code < kScannedCodes; ++code)
+            if (auto text = fb::vmm::error_string(static_cast<CUresult>(code)); !text.starts_with("CUresult "))
                 out.emplace_back(std::move(text), code);
         return sorted(std::move(out));
     }();
@@ -366,7 +294,8 @@ ErrorReason foreign_library_reason(std::string_view head) {
         return ErrorReason::Invariant;
     }
     if (head.starts_with(driver)) {
-        if (const auto code = driver_strings().match(head.substr(driver.size()))) return cu_result_reason(*code);
+        if (const auto code = driver_strings().match(head.substr(driver.size())))
+            return cu_result_reason(static_cast<CUresult>(*code));
         return ErrorReason::CudaJobFault;
     }
     if (head.starts_with(cuda)) {
@@ -388,7 +317,7 @@ std::string first_line(std::string_view text) {
 }
 
 // One WARN per distinct first line of an unclassified failure (up to 256), so its throw site is found.
-void say_unclassified(const std::string& what) noexcept {
+void say_unclassified(std::string_view what) noexcept {
     try {
         static std::mutex mu;
         static std::unordered_set<std::string> said;
@@ -482,47 +411,66 @@ ErrorReason cuda_error_reason(int cuda_error) noexcept {
     return ErrorReason::CudaJobFault;   // (a number this CUDA does not name)
 }
 
+namespace {
+
+// The reason of a caught exception, by its type. Nothing here allocates but the foreign-text adapter, which
+// failure_of guards on its own.
+ErrorReason reason_by_type(const std::exception& error, bool& foreign) noexcept {
+    foreign = false;
+    if (const auto* job = dynamic_cast<const JobFailure*>(&error)) return job->reason();
+    if (dynamic_cast<const ModelFileUnreadable*>(&error) != nullptr)
+        return ErrorReason::ModelFileUnreadable;   // (a std::system_error, for its errno)
+    if (const auto* arena = dynamic_cast<const ArenaOutOfMemory*>(&error))
+        return arena->capacity() ? ErrorReason::ArenaRefusalCapacity : ErrorReason::ArenaRefusalByteGate;
+    if (dynamic_cast<const c10::OutOfMemoryError*>(&error) != nullptr) return ErrorReason::DeviceOom;
+    if (const auto* accelerator = dynamic_cast<const c10::AcceleratorError*>(&error))
+        return cuda_error_reason(accelerator->get_error_code());
+    if (dynamic_cast<const c10::Error*>(&error) != nullptr) {
+        foreign = true;
+        return ErrorReason::Invariant;   // (until the adapter reads the library's words)
+    }
+    if (dynamic_cast<const std::bad_alloc*>(&error) != nullptr) return ErrorReason::HostFull;
+    if (dynamic_cast<const std::logic_error*>(&error) != nullptr) return ErrorReason::Invariant;
+    return ErrorReason::Unclassified;
+}
+
+}  // namespace
+
 Failure failure_of(const std::exception& error) noexcept {
     Failure out;
+    bool foreign = false;
+    out.reason = reason_by_type(error, foreign);
+    if (foreign) {
+        try {
+            const auto& torch = static_cast<const c10::Error&>(error);
+            out.reason = foreign_library_reason(first_line(torch.what_without_backtrace()));
+        } catch (...) {
+            // (out of memory while reading the text: a TORCH_CHECK's Invariant stands)
+        }
+    }
     try {
         out.message = error.what();
-        if (const auto* job = dynamic_cast<const JobFailure*>(&error)) {
-            out.reason = job->reason();
-        } else if (const auto* arena = dynamic_cast<const ArenaOutOfMemory*>(&error)) {
-            out.reason = arena->capacity() ? ErrorReason::ArenaRefusalCapacity : ErrorReason::ArenaRefusalByteGate;
-        } else if (dynamic_cast<const c10::OutOfMemoryError*>(&error) != nullptr) {
-            out.reason = ErrorReason::DeviceOom;
-        } else if (const auto* accelerator = dynamic_cast<const c10::AcceleratorError*>(&error)) {
-            out.reason = cuda_error_reason(accelerator->get_error_code());
-        } else if (const auto* torch = dynamic_cast<const c10::Error*>(&error)) {
-            out.reason = foreign_library_reason(first_line(torch->what_without_backtrace()));
-        } else if (dynamic_cast<const std::bad_alloc*>(&error) != nullptr) {
-            out.reason = ErrorReason::HostFull;
-        } else if (dynamic_cast<const std::logic_error*>(&error) != nullptr) {
-            out.reason = ErrorReason::Invariant;
-        } else {
-            out.reason = ErrorReason::Unclassified;
-            say_unclassified(out.message);
-        }
     } catch (...) {
-        // (only the message's copy can throw: the reason stands without it)
+        // (out of memory while copying the text: the reason stands without it)
     }
+    if (out.reason == ErrorReason::Unclassified) say_unclassified(error.what());
     return out;
 }
 
 Failure classify_failure(std::exception_ptr error) noexcept {
+    Failure out;
+    if (!error) {
+        try { out.message = "no exception"; } catch (...) {}   // (a caller's defect, not a throw site)
+        return out;
+    }
     try {
-        if (error) std::rethrow_exception(error);
+        std::rethrow_exception(error);
     } catch (const std::exception& e) {
         return failure_of(e);
     } catch (...) {
     }
-    Failure out;
-    try {
-        out.message = "unknown";
-        say_unclassified("a thrown value that is not a std::exception");
-    } catch (...) {
-    }
+    try { out.message = "unknown"; } catch (...) {}
+    say_unclassified("a thrown value that is not a std::exception");
     return out;
 }
 

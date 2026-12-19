@@ -23,7 +23,6 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-#include <cstdio>
 #include <array>
 #include <bit>
 #include <cerrno>

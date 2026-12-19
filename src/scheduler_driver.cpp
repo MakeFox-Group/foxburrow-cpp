@@ -1435,7 +1435,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     // built in the ordinary way from its real inputs, a memo hit when the forecast was right, and the trace
     // it would always have been when not (StageBus::publish checks each forecast: plan::check_forecast).
     // And down the job's chain (plan 2.5c): a producer that is not placed yet but was itself planned here
-    // says what it will publish by the plans that build left in its book (planned_output_of), so the stage
+    // says what it will publish by the plan that build recorded (planned_output_of), so the stage
     // after it is planned in the next pass, and the one after that in the pass after: by the time a job's
     // first sampling stage ends, every stage after it whose planner needs no product of the bus is planned.
     // A cohort needs this: one level ahead, the hires denoises of test 2 were seen coming only while their
@@ -1904,12 +1904,16 @@ std::optional<std::pair<PlannedOutput, int>> SchedulerDriver::planned_output_of(
     if (build == plan_builds_.end() || build->second.planned_outputs.empty()) return std::nullopt;
     why = "producer_outputs_undeclared";
     const auto& by_card = build->second.planned_outputs;
-    auto card = by_card.find(first_cuda);
-    if (card == by_card.end())
-        card = std::ranges::min_element(by_card, {}, [](const auto& entry) { return entry.first; });
-    const auto declared = std::ranges::find(card->second, slot, &PlannedOutput::slot);
-    if (declared == card->second.end()) return std::nullopt;
-    return std::pair{*declared, card->first};
+    // (on the job's card if a build of it there declares the slot, else on the lowest card whose build does)
+    std::optional<std::pair<PlannedOutput, int>> found;
+    for (const auto& [cuda, outputs] : by_card) {
+        if (cuda != first_cuda && found && found->second < cuda) continue;
+        const auto declared = std::ranges::find(outputs, slot, &PlannedOutput::slot);
+        if (declared == outputs.end()) continue;
+        found = std::pair{*declared, cuda};
+        if (cuda == first_cuda) break;
+    }
+    return found;
 }
 
 void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>>& stages, int lane,
@@ -2448,7 +2452,8 @@ void SchedulerDriver::plan_worker() {
         const int cuda = Gpus::instance().lane(task.lane).card().cuda_index();
         const auto started = std::chrono::steady_clock::now();
         std::string failure;
-        std::vector<PlannedOutput> preferred_outputs;   // (of the plan this build made first)
+        std::vector<PlannedOutput> preferred_outputs;   // (of the plan placement takes with room)
+        bool planned = false;
         // (what the traces this build makes look like: [plan-structure] below)
         PlanStructureScope structure;
         // (a stage that was placed, cancelled or withdrawn while its replay
@@ -2486,10 +2491,10 @@ void SchedulerDriver::plan_worker() {
                 //  holds when the stage is placed is not known here; a forecast of another alternative is a
                 //  miss, counted.)
                 if (!plans.empty()) {
-                    const auto simplest = std::ranges::find_if(plans, [](const StageResourcePlan& plan) {
-                        return !plan.streamed && !plan.tiled();
-                    });
-                    preferred_outputs = (simplest == plans.end() ? plans.front() : *simplest).outputs;
+                    preferred_outputs = std::ranges::min_element(plans, {}, [](const StageResourcePlan& plan) {
+                        return std::pair{plan.streamed, plan.tiled()};
+                    })->outputs;
+                    planned = true;
                 }
                 // (A replay made ahead that comes back with no plan was made
                 // before the stage could be planned. It is not "built": left
@@ -2583,7 +2588,7 @@ void SchedulerDriver::plan_worker() {
             check_inputs = std::move(task.inputs);
         }
         task = {};   // the stage and its inputs are let go outside the lock
-        bool wake_tick = false;
+        bool wake_tick = false, wake_again = false;
         // (an ordinary build of a stage planned ahead from phantoms on this card: "hit" when it traced
         // nothing, the forecast having planned the very sizes; "retraced" when it did)
         const bool build_traced = !structure.empty();
@@ -2613,7 +2618,9 @@ void SchedulerDriver::plan_worker() {
             auto& build = found->second;
             build.task_of.erase(mine);
             // (what the stage after it is planned from while this one waits: planned_output_of)
-            if (wanted && failure.empty()) build.planned_outputs.insert_or_assign(cuda, std::move(preferred_outputs));
+            // (only of a build that made plans: one that made none leaves what an earlier one recorded)
+            if (wanted && failure.empty() && planned)
+                build.planned_outputs.insert_or_assign(cuda, std::move(preferred_outputs));
             if (task_forecast) {
                 if (wanted && failure.empty()) build.forecast_built.insert(cuda);
             } else if (!task_ahead && wanted && failure.empty() && build.forecast_built.erase(cuda)) {
@@ -2638,6 +2645,7 @@ void SchedulerDriver::plan_worker() {
                     // (ahead of the job's preparation: asked ahead again, 100 ms on, then 200, 400, 800)
                     build.ahead_again_at[cuda] = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(50) * (1 << build.ahead_unprepared[cuda]);
+                    wake_again = true;   // (the pass that tells the loop when: ahead_again_wake_)
                 } else if (task_ahead && card_online) {
                     // A replay made ahead of the stage's turn is a saving, not
                     // the stage's fate: not counted, and not made ahead again.
@@ -2662,6 +2670,7 @@ void SchedulerDriver::plan_worker() {
                 wake_tick = std::exchange(build.wake_on_done, false) || !failure.empty();
                 plan_done_cv_.notify_all();
             }
+            if (wake_again) wake_tick = true;
             // (a background replay is never waited for, so nothing else brings about the pass that reads it:
             // the one that can tell "won't fit anywhere")
             if (task_background) {
@@ -3849,7 +3858,8 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     // (nor one a member's own build was given up on: its planner threw there)
                     if (std::ranges::all_of(members, [&](const StageId& id) {
                             const auto asked = plan_asked_.find(id);
-                            return asked != plan_asked_.end() && asked->second.count(cuda) > 0 && !plan_given_up(id, cuda);
+                            return asked != plan_asked_.end() && asked->second.count(cuda) > 0 &&
+                                   !plan_given_up(id, cuda);
                         }))
                         asked_of_all.insert(cuda);
                 }

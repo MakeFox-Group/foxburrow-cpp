@@ -7527,6 +7527,34 @@ it on Windows and connects it to the test bot's websocket.
 - Fork generator packages: upstream-pinned.
 - Out of scope, noticed: the fork is at layer 229 while upstream is at 233 (a fork sync, its own item).
 
+#### Step 0 read, 12-19 07:20 (DISCOVERY: prod runs a self-contained single-file publish; its runtime is not Fedora's)
+
+Read-only on carbohydrate (`dotnet --list-sdks/--list-runtimes`, the process, the binary's bundle strings):
+- Prod runs `~/bot/bin/makefoxsrv` (128 MB, published 12-14 23:46 from `c0c3105d`), cwd `~/bot/bin`: the csproj's
+  `PublishSingleFile` + `SelfContained` publish. Its bundle names `runtimepack.Microsoft.NETCore.App.Runtime.linux-x64/9.0.19`:
+  the runtime inside the binary is Microsoft's linux-x64 runtime pack, restored from nuget.org into
+  `~/.nuget/packages/microsoft.netcore.app.runtime.linux-x64/` (present there: 9.0.11, 9.0.16, 9.0.19, 10.0.11), NOT the
+  Fedora `dotnet-runtime` RPM. The installed shared runtimes (8.0.30, 9.0.19, 10.0.11) are not what prod runs.
+- Carbohydrate is Fedora **43** (packs `fedora.43-x64`), SDKs 8.0.130, 9.0.120, **10.0.111** (so prod already has SDK 10;
+  the "prod without SDK 10" risk is void). No `global.json`, so SDK 10.0.111 publishes.
+- A self-contained publish takes the newest runtime patch the publishing SDK knows (its
+  `Microsoft.NETCoreSdk.BundledVersions.props` `LatestRuntimeFrameworkVersion`: 10.0.10 in glucose's SDK 10.0.110), unless
+  `RuntimeFrameworkVersion` names one (https://learn.microsoft.com/dotnet/core/deploying/runtime-patch-selection : "To
+  control the version yourself, set RuntimeFrameworkVersion"; the choice is made at restore).
+Consequences for the design (replacing what the Summary, Risks and Owner decision 2 said about RPM upgrades):
+1. The runtime prod runs is decided by the csproj and the publishing SDK, not by host RPMs. The Fedora gap (Risks) does not
+   apply to prod: pinning the runtime pack in the csproj gives prod Microsoft's 10.0.16 (2026-12-08) the moment the owner
+   publishes, whatever Fedora ships. Today, without a pin, prod runs 9.0.19 (advisories fixed in 9.0.20-9.0.23 open).
+2. Batch C pins the self-contained runtime: `RuntimeFrameworkVersion` 10.0.16 for Microsoft.NETCore.App and the same
+   for Microsoft.AspNetCore.App's runtime pack, conditioned on `SelfContained` so the test bot's framework-dependent
+   build (`--no-self-contained`, glucose's shared runtime 10.0.10) still starts. Being proven in a scratch project
+   (restore of both shapes, the runtime packs resolved read from project.assets.json) before it is written.
+3. The pin is a version line like a package's: bumped with each monthly .NET patch, as part of this item's package
+   discipline.
+4. The test bot runs framework-dependent on Fedora's runtime; prod runs the self-contained publish. Test C5 is therefore
+   no longer conditional: every batch that changes the runtime or a native package is checked once on a self-contained
+   single-file publish run as the test bot (into the scratchpad, never `~/dev/bot/bin`).
+
 #### Step-by-step implementation plan
 
 Each batch: edit, commit and push the moment the code is written (owner rule); build with the exact test-bot

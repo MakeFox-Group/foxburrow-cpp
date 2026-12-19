@@ -351,9 +351,52 @@ struct RegistryRoot {
     RootRole role;
 };
 
+// NAMESPACES (plan Tier 3 C3). Under a LoRA directory or the embeddings directory, `<dir>/ns/<name>/...`
+// is namespace <name>; everything else is the default namespace (empty), which every client sees. A
+// client declares its namespace (X-Foxburrow-Namespace) and sees the default and its own, its own first
+// for a name both have. An administrative separation (the test bot's files never reach the prod bot's
+// lists), not a security boundary.
+inline constexpr const char* kNamespaceDirName = "ns";
+// A namespace's name: [a-z0-9_-]{1,32}.
+bool valid_namespace(std::string_view ns);
+// THE key of every name and hash index: the key alone in the default namespace, "<ns>/<key>" in
+// another ('/' is in no file stem and no digest), so two namespaces never compete for one.
+std::string index_key(std::string_view ns, std::string_view key);
+// Where a namespace's files go under one of the directories: the directory itself for the default.
+std::filesystem::path namespace_dir(const std::filesystem::path& dir, std::string_view ns);
+// Where a namespace's private LoRAs go under a LoRA directory: <namespace_dir>/private.
+std::filesystem::path private_lora_dir_of(const std::filesystem::path& lora_dir, std::string_view ns);
+
+// WHO ASKS: a client of namespace `ns` sees the default namespace and its own; `every` sees every
+// namespace (the card gates, which govern every file); `own_only` its own alone (a delete never
+// reaches another namespace's files, the default's included, from a namespaced client).
+struct Viewer {
+    std::string ns;
+    bool every = false;
+    bool own_only = false;
+    bool sees(std::string_view file_ns) const {
+        return every || file_ns == ns || (!own_only && file_ns.empty());
+    }
+    static Viewer of(std::string ns) { Viewer v; v.ns = std::move(ns); return v; }
+    static Viewer all() { Viewer v; v.every = true; return v; }
+    static Viewer own(std::string ns) { Viewer v; v.ns = std::move(ns); v.own_only = true; return v; }
+};
+
+// Where a path is visible: its namespace, whether it is a private LoRA, and whether its place is one
+// a file may have at all (a directory under ns/ that is no valid name, or a file directly in ns/, is
+// refused: not registered).
+struct Visibility {
+    std::string ns;
+    bool is_private = false;
+    bool valid = true;
+};
+
 struct ModelEntry : Classification {
     std::filesystem::path path;
     std::string name;                       // basename without .safetensors
+    // The namespace the file is visible in (ModelRegistry::visibility_of): empty for the default, which
+    // every client sees; a name for a file under <LoRA or embeddings dir>/ns/<name>/.
+    std::string ns;
     std::uintmax_t size_bytes = 0;
     std::int64_t mtime_ns = 0;
     std::optional<FileVersion> file_version;  // invalidates cached full hashes
@@ -547,11 +590,12 @@ public:
     // classifier owns no name, so a hit needs no status test and a miss is
     // "unknown" whether the file is absent or only not ready yet.
     std::optional<ModelEntry> find_checkpoint(std::string_view name) const;
-    std::optional<ModelEntry> find_lora(std::string_view name) const;
+    // (`ns`: the asking client's namespace; its own file first, then the default's)
+    std::optional<ModelEntry> find_lora(std::string_view name, std::string_view ns = {}) const;
     // A LoRA by its full-file sha256 (64 hex, any case), whatever its file is
     // called. The bot addresses LoRAs this way so a rename, or a burrow that
     // missed one while offline, never changes what a job resolves to.
-    std::optional<ModelEntry> find_lora_by_sha256(std::string_view sha256) const;
+    std::optional<ModelEntry> find_lora_by_sha256(std::string_view sha256, std::string_view ns = {}) const;
 
     // Has the background walk finished every tier?
     //
@@ -571,13 +615,11 @@ public:
     // those listings are what a bot catalogues and shows — and their hashes
     // are advertised on their own instead (private_lora_hashes).
     static constexpr const char* kPrivateLoraDirName = "private";
-    // Where a new private LoRA goes: under the primary LoRA directory. Empty
-    // when none is configured.
-    std::filesystem::path private_lora_dir() const;
-    // Cheap enough to ask of every entry in a listing: a prefix test against
-    // strings made once (the registry builds every entry's path from the
-    // configured directory, so the spelling matches).
-    bool is_private_lora(const std::filesystem::path& file) const;
+    // ONE rule for where a path is visible (namespaces, above, and the private directories): cheap
+    // enough to ask of every entry in a listing, a prefix test against strings made once (the registry
+    // builds every entry's path from the configured directory, so the spelling matches).
+    Visibility visibility_of(const std::filesystem::path& file) const;
+    bool is_private_lora(const std::filesystem::path& file) const { return visibility_of(file).is_private; }
     // The private LoRAs that are Ready: their hashes (sorted, each once), which
     // is what is advertised, and their names, which only the per-card model
     // gates may use (`loras` in allow_models / deny_models covers them too).
@@ -585,10 +627,10 @@ public:
         std::vector<std::string> hashes;
         std::vector<std::string> names;
     };
-    PrivateLoras private_loras() const;
-    // The private LoRA file(s) with this full sha256 (lower-case hex): what a
-    // request to delete that LoRA removes.
-    std::vector<std::filesystem::path> private_lora_files(std::string_view sha256) const;
+    PrivateLoras private_loras(const Viewer& viewer = {}) const;
+    // The private LoRA file(s) with this full sha256 (lower-case hex) the viewer sees: what a job goes
+    // on from, and (Viewer::own) what a request to delete that LoRA removes.
+    std::vector<std::filesystem::path> private_lora_files(std::string_view sha256, const Viewer& viewer = {}) const;
 
     // Rename a LoRA by stem (filename-only, same directory). Keeps the SAME
     // ModelEntry owner and classification hints. A changed file version clears
@@ -618,16 +660,17 @@ public:
     bool relocate_path(const std::filesystem::path& old_full,
                        const std::filesystem::path& new_full);
 
+    // (`ns`: the namespace the stems are of, the asking client's)
     RenameResult rename_lora_by_stem(std::string_view old_stem,
                                      std::string_view new_stem,
-                                     bool do_disk_rename);
+                                     bool do_disk_rename, std::string_view ns = {});
 
     // Lookup by content fingerprint. Matches, in order: exact full-file
     // `sha256`, exact data-section `sha256_data`, then a >=10-char `sha256`
     // short-hash prefix (A1111 UI hash). Only Ready entries are indexed (the
     // hashes are empty until then), so a hit is always a hashed model. Used by
     // the on-demand metadata detail endpoint.
-    std::optional<ModelEntry> find_by_hash(std::string_view hash) const;
+    std::optional<ModelEntry> find_by_hash(std::string_view hash, std::string_view ns = {}) const;
 
     // The file's kohya `__metadata__` object as JSON text, read from its
     // header now; empty when it has none or cannot be read. For the detail
@@ -686,15 +729,16 @@ public:
     // The Ready catalogue LoRAs as whole entries, by name (no architecture given: of every one). For
     // the REST lists' ?full=1 view alone: every other list is the inventory's (ready_inventory.hpp),
     // which carries identities.
-    std::vector<ModelEntry> list_loras_of_arch(std::optional<ModelFamily> arch) const;
+    std::vector<ModelEntry> list_loras_of_arch(std::optional<ModelFamily> arch, const Viewer& viewer = {}) const;
     // ON DISK, WHATEVER ITS STATE, for the places that ask exactly that (an install, a sync or a copy
     // checking what is there: REST ?include_unhashed=1). Never for routing: a file that is not Ready
     // cannot be used. list_known: the catalogue's files of one kind, by name. find_known: those the
     // keys name, in one pass over the files: by file name (stem, any case) or, once hashed, by full
     // SHA-256, data SHA-256 or an A1111 short hash (10+ leading hex); a name several files share gives
     // each of them.
-    std::vector<ModelEntry> list_known(ModelKind kind, std::optional<ModelFamily> lora_arch = std::nullopt) const;
-    std::vector<ModelEntry> find_known(const std::vector<std::string>& keys) const;
+    std::vector<ModelEntry> list_known(ModelKind kind, std::optional<ModelFamily> lora_arch = std::nullopt,
+                                       const Viewer& viewer = {}) const;
+    std::vector<ModelEntry> find_known(const std::vector<std::string>& keys, const Viewer& viewer = {}) const;
 
     // A Ready side unit by its name (exact, as its file or directory is spelled), and the Ready names of
     // a side kind, sorted. Two roots of one role holding the same name: the first Ready one by path.
@@ -722,17 +766,17 @@ public:
     // hasher already, or its bytes are no LoRA; the inventory says when it is ready).
     bool adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes);
     // The registry's state at one moment (ReadySnapshot).
-    ReadySnapshot ready_snapshot() const;
+    ReadySnapshot ready_snapshot(const Viewer& viewer = {}) const;
 
     // The standalone prompt embeddings ([dirs] embeddings), which are known by content: the Ready one
     // of a sha256 (lower case; the first by path when two files are the same bytes), and the set of
     // them, sorted, with a stamp that differs when the set does.
-    std::optional<ModelEntry> find_embedding(std::string_view sha256) const;
+    std::optional<ModelEntry> find_embedding(std::string_view sha256, std::string_view ns = {}) const;
     struct EmbeddingSet {
         std::uint64_t stamp = 0;
         std::vector<std::string> hashes;
     };
-    EmbeddingSet embeddings() const;
+    EmbeddingSet embeddings(const Viewer& viewer = {}) const;
 
     // A Ready file of a kind, for the family parts a burrow holds one of (a VAE, a text encoder).
     using ReadyPick = foxburrow::ReadyPick;
@@ -858,7 +902,17 @@ private:
     std::set<std::string> missing_roots_;
     // "<lora dir>/private/" for each LoRA directory, as configured and
     // normalised. Made in the constructor, never changed.
-    std::vector<std::string> private_lora_prefixes_;
+    // visibility_of's roots: each LoRA directory and embeddings directory, in both spellings, with '/'.
+    struct VisibilityRoot {
+        std::string prefix;
+        bool lora = false;
+    };
+    std::vector<VisibilityRoot> visibility_roots_;
+    // The directories under ns/ refused as no namespace, each said once.
+    mutable std::mutex refused_ns_mu_;
+    std::set<std::string> refused_ns_dirs_;
+    // A LoRA name the viewer does not see because its own namespace has a file of that name (mu_ held).
+    bool shadowed_locked(const ModelEntry& e, const Viewer& viewer) const;
     std::mutex caches_mu_;                              // guards caches_ + dir_to_cache_
     std::vector<std::unique_ptr<FpCache>> caches_;      // owned; one per actual containing dir
     std::unordered_map<std::string, FpCache*> dir_to_cache_;

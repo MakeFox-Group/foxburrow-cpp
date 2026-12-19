@@ -45,6 +45,7 @@ struct ReadyInventory {
 
 // `ask`: what a request that chooses nothing asks of its family (Dispatcher::default_bundle_ask: the
 // burrow's default VAE among it), so a family is listed only when such a job would be taken.
-ReadyInventory ready_inventory(const ModelRegistry& registry, const BundleAsk& ask);
+// (`viewer`: what one client sees, model_registry.hpp "NAMESPACES"; Viewer::all() for the card gates)
+ReadyInventory ready_inventory(const ModelRegistry& registry, const BundleAsk& ask, const Viewer& viewer = {});
 
 }  // namespace foxburrow

@@ -11815,8 +11815,8 @@ STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.
       always has its bundle).
 - [ ] 2.5 (a, b, c WRITTEN 12-19, in build 80; T6 the snapshot's cost is to be measured) `ready_inventory()`: one snapshot for the ops advertisement, the card gates, `ws_push_inventory`,
       REST lists, welcome and status; delta dependants (E5).
-- [ ] 2.6 (WRITTEN 12-19, not built) Job-path hashing removed (C1/C2): `ModelSource` from an entry; `content_digest` cache deleted.
-- [ ] 2.7 (WRITTEN 12-19, not built) E8: `find_known`, `/loras/detail?include_unhashed=1`; `list_all` folded in.
+- [ ] 2.6 (WRITTEN 12-19, built 83; TEST 8 passed) Job-path hashing removed (C1/C2): `ModelSource` from an entry; `content_digest` cache deleted.
+- [ ] 2.7 (WRITTEN 12-19, built 83; TEST 8 passed) E8: `find_known`, `/loras/detail?include_unhashed=1`; `list_all` folded in.
 Each step: written whole, committed, then ONE build per two or three steps, audit, targeted test on glucose.
 
 ### Tier 3 stage 2, TEST 1 (build 72 = steps 2.1-2.3; glucose restarted 12-19 00:20:39)
@@ -12205,3 +12205,35 @@ through the one rule and the one key below.
   namespace and renders each frame once per namespace that has a session
   (`WSManager::broadcast_namespace`); the checkpoint and MOSS-variant state is shared (never namespaced).
 - Prod is unchanged until its bot sends a header: it sends none and sees default only.
+
+### C3 as written (12-19, not built)
+- Registry: `Visibility visibility_of(path)` is the one rule (`is_private_lora` is its `is_private`);
+  `visibility_roots_` (each LoRA and embeddings directory, both spellings) replaced `private_lora_prefixes_`
+  and `ready_snapshot`'s own prefix list. `ModelEntry::ns`, set at `scan_file` (a refused place is logged
+  once per directory and not registered) and at `relocate_path` (a move into another namespace re-keys its
+  hashes; a move into a refused place is not followed). Every name and hash index key is
+  `index_key(ns, key)` (`name_key(entry)`, `hash_key(entry, hash)` at all ~30 sites). Lookups take the
+  asking namespace (own first, then default): `find_lora`, `find_lora_by_sha256`, `find_by_hash`,
+  `find_embedding`, `rename_lora_by_stem` (the watcher passes the old path's namespace). Listings take a
+  `Viewer` (`of(ns)`, `all()` for the card gates, `own(ns)` for deletes): `private_loras`,
+  `private_lora_files`, `embeddings`, `ready_snapshot`, `list_loras_of_arch`, `list_known`, `find_known`;
+  a default LoRA whose name the viewer's own namespace also has is shadowed (`shadowed_locked`).
+  Free helpers: `valid_namespace`, `index_key`, `namespace_dir`, `private_lora_dir_of`. Deleted:
+  `ModelRegistry::private_lora_dir()` (unused).
+- HTTP: `request_namespace(fields)` read once per request after auth (400 `bad_namespace`) and for the
+  upgrade (refused with the same reason); `WSSession::ns()` fixed at construction; `ws hello` logs it.
+  Intake sets `GenerateParams::ns` (WS submit, claim, REST submit) and `TrainParams::ns` (claim); the
+  dispatcher's LoRA lookups use `req.ns`; training's base request carries it. REST lists, detail,
+  download and the private PUT/DELETE answer in the request's namespace (DELETE: own only). The public
+  LoRA PUT writes into `namespace_dir(primary, ns)` and, like the private one, hashes the written bytes
+  once and adopts them (answers `"stored"`/201 when Ready, else `"hashing"`/202 as before).
+- Deltas: one frame per namespace with a session (`WSManager::status_namespaces`,
+  `broadcast_namespace`); the checkpoint, dependants and MOSS-variant parts are computed once per
+  frame and shared; private names/hashes and embeddings are kept per namespace (`NamespaceState`; a
+  namespace's first frame carries its embedding set). `send_embeddings_if_changed` and
+  `ws_push_inventory` use the session's viewer. The card gates use `Viewer::all()`.
+- C2 completed by C3: `installed_private_lora` and its four fallbacks (claim init check, training start,
+  saved-epoch filter, private download) deleted: a save is Ready when announced. `install_private_lora`
+  copies, hashes the copy once (both digests) and names it by its own bytes (was: hash the source, copy,
+  hash the copy). `set_private_lora_dir` became `set_private_lora_root(lora dir)`; the namespace's
+  private directory is `private_lora_dir_of(root, ns)`, created on first use.

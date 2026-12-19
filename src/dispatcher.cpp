@@ -1166,7 +1166,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             next->vae_commitment = unit->sha256;
         }
         for (const auto& request : req.loras) {
-            auto lora = registry_->find_lora(request.name);
+            auto lora = registry_->find_lora(request.name, req.ns);
             if (!lora) {
                 if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
                 throw std::runtime_error("unknown lora: " + request.name);
@@ -1606,7 +1606,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         std::vector<LoraRequest> loras_kept;
         std::vector<FileContentIdentity> lora_sources;   // (each LoRA's registered identity)
         for (const auto& lreq : req.loras) {
-            auto le = registry_->find_lora(lreq.name);
+            auto le = registry_->find_lora(lreq.name, req.ns);
             // (Ready, or absent: a file removed or replaced since intake accepted the job)
             if (!le) throw std::runtime_error("unknown lora: " + lreq.name);
             if (const auto why = lora_family_refusal(*le, lreq.name, family)) throw std::runtime_error(*why);
@@ -2210,7 +2210,8 @@ void Dispatcher::finalize_model_gates(bool warn) {
     // times on maltose (37k files) and held placement off for ~3.5 s on every
     // hash drain -- a burst of on-demand LoRA deliveries chained those into
     // 10-20 s stalls with every card idle.
-    const auto inventory = ready_inventory(*registry_, default_bundle_ask());
+    // (over every namespace: a card's gates govern every file, whoever's it is)
+    const auto inventory = ready_inventory(*registry_, default_bundle_ask(), Viewer::all());
     for (auto& w : workers_) {
         if (!w) continue;
         // EXCLUSIVE: this no longer runs only at startup. It is re-run whenever
@@ -2241,7 +2242,7 @@ void Dispatcher::reload_gpu_policy(const foxburrow::Config& config) {
             throw std::runtime_error("duplicate enabled GPU section during policy reload: " + gpu.uuid);
     }
 
-    const auto inventory = ready_inventory(*registry_, default_bundle_ask());
+    const auto inventory = ready_inventory(*registry_, default_bundle_ask(), Viewer::all());
     for (auto& [uuid, gpu] : by_uuid)
         apply_gpu_model_gates(gpu, *registry_, inventory, true);
 

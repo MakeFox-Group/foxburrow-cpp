@@ -76,6 +76,9 @@ struct PreparedInpaint {
 // tile/cache defaults — see Dispatcher::prepare_pipeline_for_generate).
 // Every pipeline phase method consumes it by const reference.
 struct GenerateParams {
+    // The namespace of the client that sent it (model_registry.hpp "NAMESPACES"): its LoRAs and
+    // embeddings are looked up as that client sees them. Empty: the default.
+    std::string ns;
     std::string positive_prompt;
     std::string negative_prompt;
 

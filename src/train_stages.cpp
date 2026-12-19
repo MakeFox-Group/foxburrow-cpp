@@ -79,6 +79,7 @@ std::vector<std::string> train_caption_variants(const TrainParams& params, const
 
 GenerateParams train_base_request(const TrainParams& params) {
     GenerateParams request;
+    request.ns = params.ns;
     request.model = params.model;
     request.width = params.resolution;
     request.height = params.resolution;
@@ -304,9 +305,9 @@ void load_starting_point(const TrainParams& params, TrainState& state) {
     if (params.init_lora.empty()) return;
     const auto* dispatcher = dispatcher_for_generate();
     if (!dispatcher) throw std::logic_error("training preparation has no dispatcher");
-    const auto files = dispatcher->registry().private_lora_files(params.init_lora);
-    // (one sent a moment ago is in the directory before the registry has read it)
-    const auto file = !files.empty() ? files.front() : installed_private_lora(params.init_lora);
+    // (one sent a moment ago is Ready when its upload was answered: adopt_written)
+    const auto files = dispatcher->registry().private_lora_files(params.init_lora, Viewer::of(params.ns));
+    const auto file = !files.empty() ? files.front() : std::filesystem::path{};
     if (file.empty())
         throw std::runtime_error("invalid training request: the LoRA to continue from (sha256 "
             + params.init_lora + ") is not among this burrow's private LoRAs");
@@ -5439,7 +5440,7 @@ void save_checkpoint(const TrainJob& job, const TrainState& state, const std::st
         std::string sha256;
         {
             TrainFileWork timed(job.id(), StageKind::TRAIN_SAVE, "private/" + tag);
-            sha256 = install_private_lora(path);
+            sha256 = install_private_lora(path, job.train().ns);
         }
         if (sha256.empty()) return;   // no private LoRA directory here: nothing to offer
         TrainCheckpoint checkpoint;
@@ -5529,7 +5530,7 @@ public:
         // on. Not being able to install it does not lose the training: the
         // file still goes back to whoever asked for it.
         try {
-            const auto sha256 = install_private_lora(path);
+            const auto sha256 = install_private_lora(path, job->train().ns);
             if (!sha256.empty())
                 spdlog::info("[train] job={} installed as private lora sha256={}", job->id(), sha256);
         } catch (const std::exception& error) {

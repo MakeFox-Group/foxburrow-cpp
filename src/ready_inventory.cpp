@@ -38,10 +38,10 @@ std::vector<ModelEntry> ReadyInventory::checkpoints_of(ModelKind kind) const {
     return out;
 }
 
-ReadyInventory ready_inventory(const ModelRegistry& registry, const BundleAsk& ask) {
-    ReadySnapshot snapshot = registry.ready_snapshot();
+ReadyInventory ready_inventory(const ModelRegistry& registry, const BundleAsk& ask, const Viewer& viewer) {
+    ReadySnapshot snapshot = registry.ready_snapshot(viewer);
     ReadyInventory out;
-    out.embeddings = registry.embeddings();
+    out.embeddings = registry.embeddings(viewer);
     out.private_lora_hashes = snapshot.private_lora_hashes;
     for (const auto& e : snapshot.unready) {
         // (a file whose read failed is tried again at the next sweep: not being read now. One read

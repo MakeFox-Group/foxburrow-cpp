@@ -25,7 +25,7 @@ namespace foxburrow {
 namespace {
 
 std::filesystem::path g_train_root;
-std::filesystem::path g_private_lora_dir;   // guarded by g_train_root_mu
+std::filesystem::path g_private_lora_root;   // the LoRA directory private LoRAs go under; guarded by g_train_root_mu
 std::mutex g_train_root_mu;
 
 std::uint64_t mix(std::uint64_t value) {
@@ -177,73 +177,62 @@ std::filesystem::path train_data_root() {
     return g_train_root;
 }
 
-void set_private_lora_dir(std::filesystem::path dir) {
+void set_private_lora_root(std::filesystem::path lora_dir) {
     std::lock_guard lock(g_train_root_mu);
-    g_private_lora_dir = std::move(dir);
+    g_private_lora_root = std::move(lora_dir);
 }
 
-std::string install_private_lora(const std::filesystem::path& source) {
-    std::filesystem::path dir;
-    {
-        std::lock_guard lock(g_train_root_mu);
-        dir = g_private_lora_dir;
-    }
-    if (dir.empty()) return {};
-    const auto sha256 = sha256_file(source);
-    if (sha256.empty()) throw std::runtime_error("cannot hash " + source.string());
-    const auto destination = dir / (sha256 + ".safetensors");
-    const auto size = std::filesystem::file_size(source);
-    std::error_code ec;
-    // Already there with the same bytes (the name is their hash; a file of
-    // another size under it is not what it says, and is replaced).
-    if (std::filesystem::file_size(destination, ec) == size && !ec) return sha256;
-    // Under a name the registry ignores until the copy is whole: the rename is
-    // what it sees, so it never hashes a partial file. The name is this
-    // call's own, so two jobs that end with the same bytes each copy their
-    // own file and the second rename replaces the first with its equal.
+namespace {
+std::filesystem::path private_lora_root() {
+    std::lock_guard lock(g_train_root_mu);
+    return g_private_lora_root;
+}
+}  // namespace
+
+std::string install_private_lora(const std::filesystem::path& source, const std::string& ns) {
+    const auto root = private_lora_root();
+    if (root.empty()) return {};
+    const auto dir = private_lora_dir_of(root, ns);
+    std::filesystem::create_directories(dir);   // (a namespace's on its first; throws when it cannot)
+    // Under a name the registry ignores until the copy is whole (a dot-name): the rename is what it
+    // sees. The copy is hashed, both digests in one read, and named by its own bytes; the registry
+    // takes those hashes (adopt_written), so nothing reads the file for its hash again. The name is
+    // this call's own, so two jobs that end with the same bytes each copy their own file.
     static std::atomic<std::uint64_t> sequence{0};
-    const auto partial = dir / ("." + sha256 + "." + std::to_string(::getpid()) + "."
+    const auto partial = dir / (".install." + std::to_string(::getpid()) + "."
                                 + std::to_string(sequence.fetch_add(1)) + ".partial");
+    std::error_code ec;
     std::optional<SafetensorsHashes> hashes;
+    std::filesystem::path destination;
     try {
         std::filesystem::copy_file(source, partial, std::filesystem::copy_options::overwrite_existing);
-        // (the copy's own bytes, both digests in one read: what the registry takes for it)
         hashes = compute_safetensors_hashes(partial);
-        if (!hashes || hashes->sha256_full != sha256)
-            throw std::runtime_error("the copy of " + source.string() + " is not the bytes that were hashed");
+        if (!hashes) throw std::runtime_error("cannot hash the copy of " + source.string());
+        destination = dir / (hashes->sha256_full + ".safetensors");
+        // Already there with the same bytes (the name is their hash; a file of
+        // another size under it is not what it says, and is replaced).
+        if (std::filesystem::file_size(destination, ec) == hashes->file_version.size && !ec) {
+            std::filesystem::remove(partial, ec);
+            return hashes->sha256_full;
+        }
         std::filesystem::rename(partial, destination);
     } catch (...) {
         std::filesystem::remove(partial, ec);
         throw;
     }
     // Ready when this returns (the training's result names it at once); said when it is not.
-    if (!adopt_written(destination, *hashes) && !ready_file(destination))
-        spdlog::warn("[train] private lora {} saved but not ready yet (the inventory says when it is)", sha256);
-    return sha256;
+    if (!adopt_written(destination, *hashes))
+        spdlog::warn("[train] private lora {} saved but not ready yet (the inventory says when it is)",
+                     hashes->sha256_full);
+    return hashes->sha256_full;
 }
 
-std::filesystem::path private_lora_destination(const std::string& sha256) {
-    std::filesystem::path dir;
-    {
-        std::lock_guard lock(g_train_root_mu);
-        dir = g_private_lora_dir;
-    }
-    if (dir.empty()) throw std::runtime_error("this burrow has no private LoRA directory");
+std::filesystem::path private_lora_destination(const std::string& sha256, const std::string& ns) {
+    const auto root = private_lora_root();
+    if (root.empty()) throw std::runtime_error("this burrow has no private LoRA directory");
     if (!is_sha256_digest(sha256))
         throw std::runtime_error("invalid LoRA sha256 (expected 64 lowercase hex characters)");
-    return dir / (sha256 + ".safetensors");
-}
-
-std::filesystem::path installed_private_lora(const std::string& sha256) {
-    std::filesystem::path dir;
-    {
-        std::lock_guard lock(g_train_root_mu);
-        dir = g_private_lora_dir;
-    }
-    if (dir.empty() || !is_sha256_digest(sha256)) return {};
-    const auto path = dir / (sha256 + ".safetensors");
-    std::error_code error;
-    return std::filesystem::is_regular_file(path, error) ? path : std::filesystem::path{};
+    return private_lora_dir_of(root, ns) / (sha256 + ".safetensors");
 }
 
 std::filesystem::path train_job_directory(const std::string& job_id) {

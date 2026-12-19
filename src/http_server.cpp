@@ -704,14 +704,28 @@ nlohmann::json build_taggers_json(const foxburrow::Dispatcher& dispatcher) {
 // session's I/O or starves the io threads, while FIFO order on the work strand
 // preserves the submit text->binary pairing.
 // ===========================================================================
+// THE ASKING NAMESPACE (plan Tier 3 C3; model_registry.hpp "NAMESPACES"): a request's
+// X-Foxburrow-Namespace, empty when it sends none. One that is no valid name is refused (nullopt),
+// never taken as the default: read here for the WebSocket upgrade and every REST request alike.
+std::optional<std::string> request_namespace(const http::fields& fields) {
+    const auto it = fields.find("X-Foxburrow-Namespace");
+    if (it == fields.end()) return std::string{};
+    std::string ns(it->value());
+    if (!foxburrow::valid_namespace(ns)) return std::nullopt;
+    return ns;
+}
+constexpr const char* kBadNamespaceText =
+    "X-Foxburrow-Namespace is not a namespace (a namespace is [a-z0-9_-]{1,32}; send none for the default)";
+
 class WSSession : public std::enable_shared_from_this<WSSession> {
 public:
     using Stream = websocket::stream<tcp::socket>;
 
     WSSession(Stream stream, std::uint64_t session_id,
               Dispatcher& dispatcher, EventBus& events,
-              asio::any_io_executor work_exec)
+              asio::any_io_executor work_exec, std::string ns)
         : ws_(std::move(stream)),
+          ns_(std::move(ns)),
           session_id_(session_id),
           dispatcher_(dispatcher),
           events_(events),
@@ -720,6 +734,9 @@ public:
           write_timer_(io_strand_) {}
 
     std::uint64_t session_id() const { return session_id_; }
+    // The namespace the client declared at the upgrade (empty: the default), for the session's life.
+    const std::string& ns() const { return ns_; }
+    foxburrow::Viewer viewer() const { return foxburrow::Viewer::of(ns_); }
     void set_result_rest_support(bool supported) {
         std::lock_guard lock(mu_);
         result_rest_supported_ = supported;
@@ -986,6 +1003,7 @@ private:
     void finish_close();   // defined out-of-line (needs the complete WSManager)
 
     Stream ws_;
+    const std::string ns_;   // (before session_id_: the constructor's order)
     std::uint64_t session_id_;
     Dispatcher& dispatcher_;
     EventBus&   events_;
@@ -1064,6 +1082,29 @@ public:
             }
         }
         for (auto& s : sinks) s->push_text(frame);
+    }
+
+    // The namespaces the status subscribers are of, the default always among them (its state is kept
+    // from the start, as the welcome's).
+    std::set<std::string> status_namespaces() {
+        std::set<std::string> spaces{std::string{}};
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& w : sessions_)
+            if (const auto sp = w.lock(); sp && sp->subscribed_to("status")) spaces.insert(sp->ns());
+        return spaces;
+    }
+
+    // A frame for the status subscribers of one namespace (what each namespace sees differs: its own
+    // LoRAs, private LoRAs and embeddings).
+    void broadcast_namespace(const std::string& ns, const nlohmann::json& j) {
+        const std::string frame = json_dump(j);
+        std::vector<std::shared_ptr<WSSession>> sinks;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& w : sessions_)
+                if (const auto sp = w.lock(); sp && sp->ns() == ns && sp->subscribed_to("status")) sinks.push_back(sp);
+        }
+        for (auto& sink : sinks) sink->push_text(frame);
     }
 
     // Re-send the FULL inventory snapshot (inventory + inventory_loras pages +
@@ -1603,7 +1644,8 @@ public:
             dispatcher_ = d;
             running_ = true;
             stop_ = false;
-            embeddings_sent_ = d->registry().embeddings().hashes;
+            spaces_.clear();
+            spaces_[std::string{}].embeddings_sent = d->registry().embeddings().hashes;
             // (as the inventory a session is sent lists them: the frames say what changes from here)
             auto start = listing_now(*d);
             families_listed_ = std::move(start.family_listed);
@@ -1667,7 +1709,7 @@ public:
             dispatcher = dispatcher_;
         }
         if (!dispatcher) return;
-        auto now = dispatcher->registry().embeddings();
+        auto now = dispatcher->registry().embeddings(session.viewer());
         if (now.stamp == sent) return;
         nlohmann::json f;
         f["type"]    = "inventory_delta";
@@ -1763,6 +1805,54 @@ private:
             try {
             auto& reg = dispatcher_->registry();
 
+            // SHARED BY EVERY NAMESPACE (checkpoints are never namespaced): the listing, the families
+            // whose parts moved, the MOSS run-time variants. A CHECKPOINT IS LISTED ONLY WITH ITS
+            // FAMILY'S PARTS, here as in the full inventory (ready_inventory.hpp), by the resolver the
+            // job uses (listing_now).
+            auto now_listing = listing_now(*dispatcher_);
+            const auto& checkpoints_now = now_listing.checkpoints;
+            const auto& family_listed = now_listing.family_listed;
+            const auto listed = [&](const ModelEntry& e) {
+                const auto known = family_listed.find(foxburrow::family_of(e.kind));
+                return known != family_listed.end() && known->second;
+            };
+            std::map<std::string, std::optional<ModelEntry>> checkpoint_of;
+            for (const auto& name : changed) checkpoint_of.emplace(name, reg.find_checkpoint(name));
+            // DEPENDANTS. A family whose parts became ready, or stopped being, since this loop last
+            // looked: its checkpoints join or leave in THIS frame, so no frame lists a model whose
+            // part is gone and none waits for a full inventory to list one whose part arrived. (The
+            // names this frame already decides by name are not said twice. A family seen for the
+            // first time is as the full inventory listed it.)
+            std::vector<const ModelEntry*> dependants_added, dependants_gone;
+            for (const auto& [family, now] : family_listed) {
+                const auto before = families_listed_.find(family);
+                if (before == families_listed_.end() || before->second == now) continue;
+                for (const auto& e : checkpoints_now) {
+                    if (foxburrow::family_of(e.kind) != family || checkpoint_of.count(name_key(e.name))) continue;
+                    (now ? dependants_added : dependants_gone).push_back(&e);
+                }
+            }
+            // MOSS RUN-TIME VARIANTS, by what was sent: one is listed beside every listed plain MOSS DiT
+            // while the distillation's files are ready, so a variant joins or leaves with its DiT, its
+            // family's parts and the distillation alike, whichever moved. (A variant whose DiT was
+            // replaced under its name is said again, with the new file.)
+            std::vector<const ModelEntry*> variants_added;
+            for (const auto& [variant, entry] : now_listing.variants) {
+                const auto sent = variants_sent_.find(variant);
+                if (sent == variants_sent_.end() || sent->second != entry.sha256) variants_added.push_back(&entry);
+            }
+            std::vector<std::string> variants_gone;
+            for (const auto& [variant, sha256] : variants_sent_)
+                if (!now_listing.variants.count(variant) && !reg.find_checkpoint(variant)) variants_gone.push_back(variant);
+
+            // ONE FRAME PER NAMESPACE that has a session: what it sees (model_registry.hpp "NAMESPACES").
+            const auto spaces = WSManager::get().status_namespaces();
+            for (auto it = spaces_.begin(); it != spaces_.end(); )
+                it = spaces.count(it->first) ? std::next(it) : spaces_.erase(it);
+            for (const auto& ns : spaces) {
+            NamespaceState& space = spaces_[ns];
+            const auto viewer = foxburrow::Viewer::of(ns);
+
             // Events invalidate names; current registry ownership determines
             // the delta. A late removal must never hide a promoted Ready owner.
             struct Owners {
@@ -1771,7 +1861,7 @@ private:
             };
             std::map<std::string, Owners> current;
             for (const auto& name : changed) {
-                current.emplace(name, Owners{reg.find_checkpoint(name), reg.find_lora(name)});
+                current.emplace(name, Owners{checkpoint_of.at(name), reg.find_lora(name, ns)});
             }
 
             // PRIVATE LoRAs travel as hashes only (private_loras below): a name
@@ -1780,7 +1870,7 @@ private:
             // touched: a public file moved into the private directory has to
             // be reported gone, so those go through the ordinary path, where a
             // private owner counts as no owner.
-            const auto private_now = reg.private_loras();
+            const auto private_now = reg.private_loras(viewer);
             std::set<std::string> private_keys;
             for (const auto& name : private_now.names) private_keys.insert(name_key(name));
             std::set<std::string> rename_touched;
@@ -1790,7 +1880,7 @@ private:
             }
             const auto private_only = [&](const std::string& key) {
                 return !rename_touched.count(key)
-                    && (private_keys.count(key) || private_names_.count(key));
+                    && (private_keys.count(key) || space.private_names.count(key));
             };
 
             nlohmann::json renamed_arr = nlohmann::json::array();
@@ -1800,7 +1890,7 @@ private:
                 const auto& new_owner = current.at(new_name).lora;
                 // Into, out of or within the private directory: not a rename
                 // of anything a bot knows by name.
-                if (private_keys.count(new_name) || private_names_.count(info.first)) continue;
+                if (private_keys.count(new_name) || space.private_names.count(info.first)) continue;
                 if (old_owner.checkpoint || old_owner.lora
                     || !new_owner || info.second.empty()
                     || new_owner->sha256 != info.second)
@@ -1814,16 +1904,6 @@ private:
                 rekeyed_from.insert(info.first);
                 rekeyed_to.insert(new_name);
             }
-
-            // A CHECKPOINT IS LISTED ONLY WITH ITS FAMILY'S PARTS, here as in the full inventory
-            // (ready_inventory.hpp), by the resolver the job uses (listing_now).
-            auto now_listing = listing_now(*dispatcher_);
-            const auto& checkpoints_now = now_listing.checkpoints;
-            const auto& family_listed = now_listing.family_listed;
-            const auto listed = [&](const ModelEntry& e) {
-                const auto known = family_listed.find(foxburrow::family_of(e.kind));
-                return known != family_listed.end() && known->second;
-            };
 
             nlohmann::json add_arr = nlohmann::json::array();
             nlohmann::json rm_arr = nlohmann::json::array();
@@ -1843,43 +1923,18 @@ private:
                 if (!checkpoint_ready && !lora_ready && !rekeyed_from.count(name))
                     rm_arr.push_back(name);  // Pending owners announce again at Ready.
             }
+            for (const auto* e : dependants_added) add_arr.push_back(entry_to_slim_json(*e));
+            // (removal is untyped on the wire: never the name of a LoRA this namespace sees)
+            for (const auto* e : dependants_gone)
+                if (!reg.find_lora(e->name, ns)) rm_arr.push_back(e->name);
+            for (const auto* e : variants_added) add_arr.push_back(entry_to_slim_json(*e));
+            for (const auto& variant : variants_gone)
+                if (!reg.find_lora(variant, ns)) rm_arr.push_back(variant);   // (nor a real file's)
 
-            // DEPENDANTS. A family whose parts became ready, or stopped being, since this loop last
-            // looked: its checkpoints join or leave in THIS frame, so no frame lists a model whose
-            // part is gone and none waits for a full inventory to list one whose part arrived. (The
-            // names this frame already decided above are not said twice. A family seen for the first
-            // time is as the full inventory listed it.)
-            for (const auto& [family, now] : family_listed) {
-                const auto before = families_listed_.find(family);
-                if (before == families_listed_.end() || before->second == now) continue;
-                for (const auto& e : checkpoints_now) {
-                    if (foxburrow::family_of(e.kind) != family || current.count(name_key(e.name))) continue;
-                    if (now) add_arr.push_back(entry_to_slim_json(e));
-                    // (removal is untyped on the wire: never the name of a live LoRA)
-                    else if (!reg.find_lora(e.name)) rm_arr.push_back(e.name);
-                }
-            }
-            // MOSS RUN-TIME VARIANTS, by what was sent: one is listed beside every listed plain MOSS DiT
-            // while the distillation's files are ready, so a variant joins or leaves with its DiT, its
-            // family's parts and the distillation alike, whichever moved.
-            for (const auto& [variant, entry] : now_listing.variants)
-            {
-                // (a variant whose DiT was replaced under its name is said again, with the new file)
-                const auto sent = variants_sent_.find(variant);
-                if (sent == variants_sent_.end() || sent->second != entry.sha256)
-                    add_arr.push_back(entry_to_slim_json(entry));
-            }
-            for (const auto& [variant, sha256] : variants_sent_)
-                if (!now_listing.variants.count(variant) && !reg.find_lora(variant) && !reg.find_checkpoint(variant))
-                    rm_arr.push_back(variant);   // (never a live LoRA's name or a real file's)
-            variants_sent_.clear();
-            for (const auto& [variant, entry] : now_listing.variants) variants_sent_[variant] = entry.sha256;
-            families_listed_ = std::move(now_listing.family_listed);
-
-            const bool private_changed = private_now.hashes != private_hashes_sent_;
-            private_names_ = std::move(private_keys);
-            auto embeddings_now = reg.embeddings().hashes;
-            const bool embeddings_changed = embeddings_now != embeddings_sent_;
+            const bool private_changed = private_now.hashes != space.private_hashes_sent;
+            space.private_names = std::move(private_keys);
+            auto embeddings_now = reg.embeddings(viewer).hashes;
+            const bool embeddings_changed = embeddings_now != space.embeddings_sent;
             if (add_arr.empty() && rm_arr.empty() && renamed_arr.empty() && !private_changed &&
                 !embeddings_changed) continue;
             nlohmann::json f;
@@ -1891,13 +1946,17 @@ private:
             // arrived or left is one of the changes this frame reports (the
             // only one, when the name lists are empty).
             f["private_loras"] = private_now.hashes;
-            private_hashes_sent_ = private_now.hashes;
+            space.private_hashes_sent = private_now.hashes;
             // The whole embedding set, only when it changed (absent = as before).
             if (embeddings_changed) {
                 f["embeddings"] = embeddings_now;
-                embeddings_sent_ = std::move(embeddings_now);
+                space.embeddings_sent = std::move(embeddings_now);
             }
-            WSManager::get().broadcast({"status"}, f);
+            WSManager::get().broadcast_namespace(ns, f);
+            }
+            variants_sent_.clear();
+            for (const auto& [variant, entry] : now_listing.variants) variants_sent_[variant] = entry.sha256;
+            families_listed_ = std::move(now_listing.family_listed);
             } catch (const std::exception& e) {
                 spdlog::error("inventory delta broadcaster: frame failed (skipped, "
                               "loop continues): {}", e.what());
@@ -1918,17 +1977,19 @@ private:
     std::set<std::string> changed_;
     // new_name → {old_name, sha256}
     std::map<std::string, std::pair<std::string, std::string>> renamed_;
-    // The loop thread's own: the private LoRA names (lower case) as it last
-    // saw them, and the hashes the last frame carried.
-    std::set<std::string> private_names_;
+    // The loop thread's own, per namespace with a session: the private LoRA names (lower case) as it
+    // last saw them, the private hashes the last frame carried, and the embedding hashes as its
+    // sessions last learnt them (welcome or the last frame that carried them; the default's set at
+    // install from the same registry the welcome reads; a namespace's first frame carries its set).
+    struct NamespaceState {
+        std::set<std::string> private_names;
+        std::vector<std::string> private_hashes_sent;
+        std::optional<std::vector<std::string>> embeddings_sent;
+    };
+    std::map<std::string, NamespaceState> spaces_;
     // Which families' parts resolved when the loop last looked (the dependants' rule above).
     std::map<foxburrow::ModelFamily, bool> families_listed_;
     std::map<std::string, std::string> variants_sent_;   // (the MOSS run-time variants listed: name -> its file's sha256)
-    std::vector<std::string> private_hashes_sent_;
-    // The embedding hashes as every session last learnt them (welcome or the
-    // last frame that carried them). Set at install, from the same registry the
-    // welcome reads.
-    std::vector<std::string> embeddings_sent_;
     // Held while a frame is built and sent, by the loop and by
     // send_embeddings_if_changed: the two read the registry and send in one order.
     std::mutex send_mu_;
@@ -2049,7 +2110,8 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     // Checkpoints — typically tens, not thousands. Inline. Slim contract:
     // identity + checksum only (see entry_to_slim_json). The inventory lists
     // Ready files only, so unhashed models never appear here.
-    const auto inventory = foxburrow::ready_inventory(reg, dispatcher.default_bundle_ask());
+    // (what the session's namespace sees: model_registry.hpp "NAMESPACES")
+    const auto inventory = foxburrow::ready_inventory(reg, dispatcher.default_bundle_ask(), session.viewer());
     nlohmann::json ckpts = nlohmann::json::array();
     for (const auto& e : inventory.checkpoints) {
         // (The image families and LTX, as this frame has always carried: the bot names its H3 model
@@ -2460,8 +2522,10 @@ void ws_handle_submit(WSSession& session,
             // Enhance + latent/empty upscaler is unrunnable — reject here, now
             // that init_image/init_mask are populated (they are not inside
             // parse_generate_query).
-            // (Intake checks them: validate_models_ready, with the family of the model the job runs.)
+            // (Intake checks them: validate_models_ready, with the family of the model the job runs, in
+            // the session's namespace.)
             // Reject work for unhashed/unknown models before queuing.
+            p.ns = session.ns();
             if (auto why = validate_models_ready(dispatcher, p)) {
                 return err(why->code, why->text);
             }
@@ -2606,6 +2670,7 @@ void announce_saved_loras(const std::string& id) {
     const auto job_state = live->state();
     if (job_state == foxburrow::JobState::Failed || job_state == foxburrow::JobState::Cancelled) return;
     std::vector<foxburrow::TrainRun::Saved> before;
+    const auto* dispatcher = foxburrow::dispatcher_for_generate();
     // (Only when the job really goes on from that state. One that starts
     // from a LoRA at a later step has `resume_step` too, and the list beside
     // an older state here is then of another line of the run: its epochs are
@@ -2614,8 +2679,8 @@ void announce_saved_loras(const std::string& id) {
         // (the list beside the state that is gone on from: the job that state
         // is of, which a claim may name apart from its own id)
         for (auto& entry : foxburrow::read_train_saved(live->train().resume_job)) {
-            if (entry.step <= live->resume_step() && entry.tag != "paused"
-                && !foxburrow::installed_private_lora(entry.sha256).empty())
+            if (entry.step <= live->resume_step() && entry.tag != "paused" && dispatcher
+                && !dispatcher->registry().private_lora_files(entry.sha256, foxburrow::Viewer::of(live->train().ns)).empty())
                 before.push_back(std::move(entry));
         }
     }
@@ -2900,7 +2965,8 @@ void ws_handle_claim(WSSession& session,
             // populated here, not inside parse_generate_query. Family is
             // resolved BEFORE the enhance check — that rule is SDXL-specific.
             // (Intake first: it writes the default model into a request that named none, and the
-            // family is that model's.)
+            // family is that model's. In the session's namespace.)
+            p.ns = session.ns();
             if (auto why = validate_models_ready(dispatcher, p))
                 return err(why->code, why->text);
             foxburrow::ModelFamily family = foxburrow::ModelFamily::SDXL;
@@ -3039,6 +3105,7 @@ void ws_handle_claim(WSSession& session,
             // before anything is decoded.
             foxburrow::TrainRequestKeys request_keys(params);
             auto train = foxburrow::parse_train_params(params);
+            train.ns = session.ns();   // (its init LoRA and its saves are its namespace's)
             // SDXL trains against the UNet generation keeps resident, fp8
             // where [sdxl] fp8 promotes it. Anima's base is never fp8 here.
             if (!train.allow_fp8_base && train.family == foxburrow::ModelFamily::SDXL
@@ -3151,11 +3218,9 @@ void ws_handle_claim(WSSession& session,
             }
             // A LoRA to continue must be here now: found missing only at
             // preparation, the job would fail after loading the base model.
-            // (One the bot has just sent is in the directory before the
-            // registry has read it.)
+            // (One the bot has just sent is Ready when its upload is answered: adopt_written.)
             if (!train.init_lora.empty() && train.resume_job.empty()
-                && dispatcher.registry().private_lora_files(train.init_lora).empty()
-                && foxburrow::installed_private_lora(train.init_lora).empty())
+                && dispatcher.registry().private_lora_files(train.init_lora, foxburrow::Viewer::of(train.ns)).empty())
                 return err("no_init_lora", "the LoRA to continue from (sha256 " + train.init_lora
                     + ") is not among this burrow's private LoRAs");
             job = std::make_shared<foxburrow::TrainJob>(job_id, std::move(train), std::move(dataset),
@@ -5028,11 +5093,11 @@ std::optional<IntakeRefusal> validate_models_ready(
             std::equal(kLoraShaPrefix.begin(), kLoraShaPrefix.end(), l.name.begin(),
                        [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); })) {
             const std::string hex(std::string_view(l.name).substr(kLoraShaPrefix.size()));
-            lora = reg.find_lora_by_sha256(hex);
+            lora = reg.find_lora_by_sha256(hex, p.ns);
             if (!lora) return unknown(hex, "lora 'sha256=" + hex + "' is not available on this burrow");
             l.name = lora->name;
         } else {
-            lora = reg.find_lora(l.name);
+            lora = reg.find_lora(l.name, p.ns);
             if (!lora)
                 return unknown(l.name, "lora '" + l.name +
                                        "' is not available (unknown or not finished hashing)");
@@ -5102,7 +5167,7 @@ std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, Generat
             }
             std::string hash = text.substr(hex_at, 64);
             for (auto& c : hash) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (!refusal && !reg.find_embedding(hash))
+            if (!refusal && !reg.find_embedding(hash, p.ns))
                 refusal = "embedding 'sha256=" + hash + "' is not available on this burrow";
             if (std::find(p.embeddings.begin(), p.embeddings.end(), hash) == p.embeddings.end())
                 p.embeddings.push_back(hash);
@@ -5134,7 +5199,7 @@ std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, Generat
     auto vectors = std::make_shared<std::vector<foxburrow::SdxlPromptEmbedding>>();
     for (const auto& hash : p.embeddings) {
         try {
-            const auto file = reg.find_embedding(hash);
+            const auto file = reg.find_embedding(hash, p.ns);
             if (!file) return "embedding 'sha256=" + hash + "' is not available on this burrow";
             vectors->push_back(foxburrow::load_prompt_embedding(file->path, hash));
         } catch (const std::exception& error) {
@@ -5188,6 +5253,7 @@ bool handle_lora_upload(Dispatcher& dispatcher,
                         beast::flat_buffer& buf,
                         http::request_parser<http::empty_body>&& hparser_in,
                         const std::string& name,
+                        const std::string& ns,
                         std::uint64_t conn_id)
 {
     const unsigned version  = hparser_in.get().version();
@@ -5222,7 +5288,8 @@ bool handle_lora_upload(Dispatcher& dispatcher,
              err_json("no loras dir configured", "no_dir"));
         return false;
     }
-    const std::filesystem::path dir  = dirs.front();
+    // (a namespaced client's LoRAs go in its namespace: model_registry.hpp "NAMESPACES")
+    const std::filesystem::path dir  = foxburrow::namespace_dir(dirs.front(), ns);
     const std::filesystem::path dest = dir / (name + ".safetensors");
 
     std::error_code fec;
@@ -5273,11 +5340,18 @@ bool handle_lora_upload(Dispatcher& dispatcher,
         return false;   // socket / disk desynced → close
     }
 
+    // Both digests in one read of the bytes just written: the registry takes them (adopt_written).
+    const auto hashes = foxburrow::compute_safetensors_hashes(tmp);
+    if (!hashes) {
+        std::filesystem::remove(tmp, fec);
+        send(http::status::unprocessable_entity, keep_alive,
+             err_json("the upload is not a safetensors file", "bad_file"));
+        return keep_alive;
+    }
     // Atomic publish WITHOUT clobber: link temp → <name>.safetensors, which
     // fails with EEXIST if another upload of the same name landed first (the
     // exists() check above is a race between two concurrent PUTs; rename()
-    // would have silently replaced the winner's bytes). inotify sees the
-    // CREATE → settle → hash → advertise. Then the temp name is dropped.
+    // would have silently replaced the winner's bytes). Then the temp name is dropped.
     if (::link(tmp.c_str(), dest.c_str()) != 0) {
         const int e = errno;
         std::filesystem::remove(tmp, fec);
@@ -5291,11 +5365,16 @@ bool handle_lora_upload(Dispatcher& dispatcher,
         return keep_alive;
     }
     std::filesystem::remove(tmp, fec);
-    spdlog::info("http[{}] lora upload '{}' ({:.1f} MiB) -> {} (hashing async)",
-                 conn_id, name, total / 1048576.0, dest.string());
+    // READY WHEN SAID TO BE STORED: registered with the hashes just computed and read at once. Not
+    // ready (its bytes are no LoRA, or a hasher took it first): "hashing", as before, and the
+    // inventory says when it is.
+    const bool ready = foxburrow::adopt_written(dest, *hashes);
+    spdlog::info("http[{}] lora upload '{}' ({:.1f} MiB) -> {} ({})",
+                 conn_id, name, total / 1048576.0, dest.string(), ready ? "ready" : "not ready yet");
     nlohmann::json ok;
-    ok["ok"] = true; ok["name"] = name; ok["bytes"] = total; ok["status"] = "hashing";
-    send(http::status::accepted, keep_alive, ok);
+    ok["ok"] = true; ok["name"] = name; ok["bytes"] = total; ok["status"] = ready ? "stored" : "hashing";
+    ok["ready"] = ready;
+    send(ready ? http::status::created : http::status::accepted, keep_alive, ok);
     return keep_alive;
 }
 
@@ -5309,6 +5388,7 @@ bool handle_private_lora_upload(tcp::socket& socket,
                                 beast::flat_buffer& buf,
                                 http::request_parser<http::empty_body>&& hparser_in,
                                 const std::string& sha256,
+                                const std::string& ns,
                                 std::uint64_t conn_id)
 {
     const unsigned version  = hparser_in.get().version();
@@ -5328,7 +5408,7 @@ bool handle_private_lora_upload(tcp::socket& socket,
 
     std::filesystem::path dest;
     try {
-        dest = foxburrow::private_lora_destination(sha256);
+        dest = foxburrow::private_lora_destination(sha256, ns);
     }
     catch (const std::exception& e) {
         send(http::status::bad_request, false, err_json(e.what(), "bad_args"));
@@ -5541,8 +5621,8 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         // connected on this WS session.
         const std::string cl  = j.value("client",      "");
         const std::string bv  = j.value("bot_version", "");
-        spdlog::info("ws hello: client='{}' bot_version='{}' session_id={}",
-                     cl, bv, session->session_id());
+        spdlog::info("ws hello: client='{}' bot_version='{}' session_id={} namespace='{}'",
+                     cl, bv, session->session_id(), session->ns());
         // ws_frames.hpp doctrine: protocol_version rides hello and a mismatch is
         // refused, never silently downgraded. The field is OPTIONAL on the wire —
         // the live makefoxsrv client (bot_version 1.3.0.0) does not send it, so an
@@ -5686,7 +5766,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             result = "bad_args";
         } else {
             switch (dispatcher.registry().rename_lora_by_stem(
-                        old_name, new_name, /*do_disk_rename=*/true)) {
+                        old_name, new_name, /*do_disk_rename=*/true, session->ns())) {
                 case RenameResult::Ok:            ok = true; result = "ok"; break;
                 case RenameResult::SourceMissing: result = "source_missing"; break;
                 case RenameResult::NotReady:      result = "not_ready"; break;
@@ -6204,6 +6284,17 @@ void handle_one_request(
                 write_http(socket, r, ec);
                 break; // An unread body cannot be reused as the next request.
             }
+            // THE ASKING NAMESPACE (request_namespace): every route below answers in it. One that is
+            // no name is refused here, before a body is read (the WebSocket upgrade's refusal is its
+            // own, below, with the same reason).
+            const auto request_ns = request_namespace(hparser.get());
+            if (!request_ns && !websocket::is_upgrade(hparser.get())) {
+                auto r = make_error_response(hparser.get().version(), false, http::status::bad_request,
+                                             kBadNamespaceText, "bad_namespace");
+                write_http(socket, r, ec);
+                break;
+            }
+            const auto request_viewer = foxburrow::Viewer::of(request_ns.value_or(std::string{}));
 
             // LoRA upload (PUT /api/v1/loras/<name>): stream the body straight
             // to disk in chunks instead of buffering it in RAM. This is the ONLY
@@ -6222,12 +6313,12 @@ void handle_one_request(
                     static const std::string kPrivate = "private/";
                     if (name.rfind(kPrivate, 0) == 0) {
                         if (!handle_private_lora_upload(socket, buf, std::move(hparser),
-                                                        name.substr(kPrivate.size()), conn_id))
+                                                        name.substr(kPrivate.size()), *request_ns, conn_id))
                             break;
                         continue;
                     }
                     if (!handle_lora_upload(dispatcher, socket, buf,
-                                            std::move(hparser), name, conn_id))
+                                            std::move(hparser), name, *request_ns, conn_id))
                         break;
                     continue;
                 }
@@ -6303,6 +6394,13 @@ void handle_one_request(
             {
                 const std::string path_only_ws = target.substr(0, target.find('?'));
                 if (websocket::is_upgrade(req) && path_only_ws == "/ws") {
+                    // (a namespace that is no name refuses the upgrade, with the reason: never the default)
+                    if (!request_ns) {
+                        auto r = make_error_response(req.version(), false, http::status::bad_request,
+                                                     kBadNamespaceText, "bad_namespace");
+                        write_http(socket, r, ec);
+                        return;
+                    }
                     websocket::stream<tcp::socket> ws(std::move(socket));
                     ws.set_option(websocket::stream_base::decorator(
                         [](websocket::response_type& res) {
@@ -6322,7 +6420,7 @@ void handle_one_request(
                         return;
                     }
                     const std::uint64_t sid = WSManager::get().next_session_id();
-                    auto session = std::make_shared<WSSession>(std::move(ws), sid, dispatcher, events, asio::make_strand(ws_handler_pool().get_executor()));
+                    auto session = std::make_shared<WSSession>(std::move(ws), sid, dispatcher, events, asio::make_strand(ws_handler_pool().get_executor()), *request_ns);
 
                     // Welcome frame — instance metadata + capability union
                     // + per-kind concurrency ceiling so the bot can route
@@ -6617,16 +6715,16 @@ void handle_one_request(
                 // MOSS with its run-time variants; built once for the request, when first asked)
                 std::optional<foxburrow::ReadyInventory> listed;
                 const auto inventory = [&]() -> const foxburrow::ReadyInventory& {
-                    if (!listed) listed = foxburrow::ready_inventory(reg, dispatcher.default_bundle_ask());
+                    if (!listed) listed = foxburrow::ready_inventory(reg, dispatcher.default_bundle_ask(), request_viewer);
                     return *listed;
                 };
                 auto ckpts_of = [&](ModelKind k) -> std::vector<ModelEntry> {
                     if (!want_unhashed || k == ModelKind::MossDiT) return inventory().checkpoints_of(k);
-                    return reg.list_known(k);
+                    return reg.list_known(k, std::nullopt, request_viewer);
                 };
                 auto loras_of = [&](std::optional<foxburrow::ModelFamily> arch) -> std::vector<ModelEntry> {
-                    if (!want_unhashed) return reg.list_loras_of_arch(arch);
-                    return reg.list_known(ModelKind::LoRA, arch);
+                    if (!want_unhashed) return reg.list_loras_of_arch(arch, request_viewer);
+                    return reg.list_known(ModelKind::LoRA, arch, request_viewer);
                 };
                 // Serialized LoRA list. The default view (slim + Ready-only,
                 // i.e. !want_full — which subsumes !want_unhashed) reads
@@ -6666,9 +6764,9 @@ void handle_one_request(
                             key = key.substr(b, e - b + 1);
                             ++requested;
                             if (want_unhashed) { unhashed_keys.push_back(std::move(key)); continue; }
-                            std::optional<ModelEntry> m = reg.find_by_hash(key);
+                            std::optional<ModelEntry> m = reg.find_by_hash(key, request_viewer.ns);
                             if (!m) m = reg.find_checkpoint(key);
-                            if (!m) m = reg.find_lora(key);
+                            if (!m) m = reg.find_lora(key, request_viewer.ns);
                             if (!m) continue;
                             // A private LoRA answers to jobs only: no detail, no download.
                             if (m->kind == ModelKind::LoRA && reg.is_private_lora(m->path)) continue;
@@ -6676,7 +6774,7 @@ void handle_one_request(
                             arr.push_back(entry_to_detail_json(*m));
                         }
                     }
-                    for (const auto& known : reg.find_known(unhashed_keys))
+                    for (const auto& known : reg.find_known(unhashed_keys, request_viewer))
                         if (seen.insert(known.path.string()).second) arr.push_back(entry_to_detail_json(known));
                     nlohmann::json body;
                     body["requested"] = requested;
@@ -6800,7 +6898,9 @@ void handle_one_request(
                     } else {
                         std::size_t removed = 0;
                         std::string failure;
-                        for (const auto& path : dispatcher.registry().private_lora_files(sha256)) {
+                        // (its own namespace's files alone: never another's, the default's included)
+                        for (const auto& path : dispatcher.registry().private_lora_files(
+                                 sha256, foxburrow::Viewer::own(request_viewer.ns))) {
                             std::error_code remove_error;
                             if (std::filesystem::remove(path, remove_error)) {
                                 ++removed;
@@ -6845,24 +6945,16 @@ void handle_one_request(
                         // names its full hash (the bot fetches a chosen epoch so).
                         const auto sha256 = name.substr(kPrivate.size());
                         if (foxburrow::is_sha256_digest(sha256)) {
-                            const auto files = dispatcher.registry().private_lora_files(sha256);
+                            // (a training's save is Ready when it is announced: adopt_written)
+                            const auto files = dispatcher.registry().private_lora_files(sha256, request_viewer);
                             if (!files.empty()) {
                                 entry.emplace();
                                 entry->path = files.front();
-                            } else if (const auto fresh = foxburrow::installed_private_lora(sha256);
-                                       !fresh.empty()) {
-                                // One a training job has just put there, which
-                                // the registry has not read yet: the bot takes
-                                // each LoRA a run saves the moment it is
-                                // announced, and the file is whole by then
-                                // (it is renamed into place under its hash).
-                                entry.emplace();
-                                entry->path = fresh;
                             }
                         }
                     } else {
                         // by name: the catalogue only
-                        if (!name.empty()) entry = dispatcher.registry().find_lora(name);
+                        if (!name.empty()) entry = dispatcher.registry().find_lora(name, request_viewer.ns);
                         if (entry && dispatcher.registry().is_private_lora(entry->path)) entry.reset();
                     }
                     if (!entry) {
@@ -7257,7 +7349,9 @@ void handle_one_request(
                             // and rendered as a 400 naming the parameter. Family
                             // first: the rule is SDXL-specific.
                             // (checked by intake, below, with the family of the model the job runs)
-                            // Reject work for unhashed/unknown models before queuing.
+                            // Reject work for unhashed/unknown models before queuing (in the
+                            // request's namespace).
+                            p.ns = request_viewer.ns;
                             if (auto why = validate_models_ready(
                                     dispatcher, p)) {
                                 http::response<http::string_body> r{

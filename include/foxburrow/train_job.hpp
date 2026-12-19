@@ -157,6 +157,9 @@ struct TrainSample {
 };
 
 struct TrainParams {
+    // The namespace of the client that sent it (model_registry.hpp "NAMESPACES"): its init LoRA is
+    // that client's to see, and its saves go in that namespace's private LoRAs.
+    std::string ns;
     ModelFamily family = ModelFamily::SDXL;
     std::string model;                     // base checkpoint short name
     std::string model_sha256;              // the base file the client chose (empty: any)
@@ -389,18 +392,16 @@ void set_train_data_root(std::filesystem::path root);
 // be a plain name (letters, digits, '-', '_') before it becomes a path.
 std::filesystem::path train_job_directory(const std::string& job_id);
 
-// A finished LoRA joins the burrow's private LoRAs (ModelRegistry: under
-// <loras>/private, usable as <lora:sha256=HEX:w>, listed nowhere) as
-// <sha256>.safetensors, the name installed LoRAs carry. Returns the hash, or
-// an empty string when this burrow has no private LoRA directory.
-void set_private_lora_dir(std::filesystem::path dir);
-std::string install_private_lora(const std::filesystem::path& source);
-// Where install_private_lora put the LoRA of this hash, when it is there
-// (whether or not the registry has read it yet); empty otherwise.
-std::filesystem::path installed_private_lora(const std::string& sha256);
-// Where a private LoRA of this hash belongs, there or not (throws when this
+// A finished LoRA joins the burrow's private LoRAs of a namespace (ModelRegistry: under
+// <loras>[/ns/<ns>]/private, usable as <lora:sha256=HEX:w>, listed nowhere) as
+// <sha256>.safetensors, the name installed LoRAs carry, Ready when this returns (adopt_written).
+// Returns the hash, or an empty string when this burrow has no private LoRA directory.
+// set_private_lora_root: the LoRA directory private LoRAs go under (the primary one).
+void set_private_lora_root(std::filesystem::path lora_dir);
+std::string install_private_lora(const std::filesystem::path& source, const std::string& ns);
+// Where a private LoRA of this hash belongs in a namespace, there or not (throws when this
 // burrow has no private LoRA directory, or the hash is not one).
-std::filesystem::path private_lora_destination(const std::string& sha256);
+std::filesystem::path private_lora_destination(const std::string& sha256, const std::string& ns);
 
 // Release of a job's files (owner decision 7). Each removes exact paths: the
 // files the job recorded as it wrote them, then its two directories if empty.

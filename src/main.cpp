@@ -1332,7 +1332,7 @@ int main(int argc, char** argv) {
             spdlog::error("cannot create the private LoRA directory {}: {} — trained LoRAs "
                           "will not be installed on this burrow", private_dir.string(), ec.message());
         else
-            foxburrow::set_private_lora_dir(private_dir);
+            foxburrow::set_private_lora_root(loras_dirs.front());
     }
     if (zimage_dirs.empty()) {
         // Default: only auto-discover if the directory actually exists, so

@@ -4,7 +4,6 @@
 // per-switch bandwidth ledgers + the fleet keeper-lease + retention heat + the
 // per-model speculation governors + the ACCEPT/CLAIM gate, and exposes the
 // scheduler decision surface built from the spec modules:
-//   • admit()    — feasibility lattice (§7.8) + AOC three-caps (§7.7)
 //   • place()    — value() argmax over feasible candidates (§7.10.3)
 //   • prewarm()  — ε-floor speculation governor (§7.10)
 //   • keeper     — at-most-one warm-copy custody (§7.9)
@@ -12,7 +11,6 @@
 // topology are read by the integration layer in scheduler/http_server and fed
 // in), so the decision logic stays decoupled + unit-testable.
 
-#include "foxburrow/aoc.hpp"
 #include "foxburrow/bandwidth_ledger.hpp"
 #include "foxburrow/feasibility.hpp"
 #include "foxburrow/keeper_lease.hpp"
@@ -46,29 +44,9 @@ struct BrokerConfig {
                              // bridges the next-hottest not-resident models on idle).
 };
 
-// The result of an admission decision: feasible+admissible or the reason it failed.
-struct AdmitDecision {
-    bool admit = false;
-    FeasLevel feas = FeasLevel::Feasible;
-    AocVerdict aoc{};
-    bool spill = false;
-};
-
 class Broker {
 public:
     explicit Broker(BrokerConfig cfg = {}) : cfg_(cfg) {}
-
-    // §7.8 + §7.7: the full admission gate — feasibility lattice THEN AOC caps.
-    AdmitDecision admit(const FeasInputs& feas, const AocInputs& aoc) {
-        std::lock_guard<std::mutex> lk(mu_);
-        AdmitDecision d;
-        d.feas = feasibility_lattice(feas);
-        if (d.feas != FeasLevel::Feasible) { d.admit = false; return d; }
-        d.aoc = aoc_admit(aoc);
-        d.spill = d.aoc.spill;
-        d.admit = d.aoc.admissible;
-        return d;
-    }
 
     // §7.10.3: value() argmax over the feasible candidate GPUs.
     ValuePick place(const std::vector<ValueCandidate>& candidates, bool forced) {

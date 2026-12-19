@@ -646,8 +646,10 @@ public:
     [[nodiscard]] bool capability_enabled_anywhere(Capability cap) const;
     // Whether any live lane of this burrow may run work of a capability at all: it holds the
     // capability and its card's op rules allow the family's defining stage. Asked at intake: a job
-    // no lane may run is refused there, never accepted and failed at its first stage.
-    [[nodiscard]] bool capability_runnable(Capability cap) const;
+    // no lane may run is refused there, never accepted and failed at its first stage. `pin`: only
+    // that lane is asked (a job pinned to it runs nowhere else). A tag job asks the tagger, and,
+    // pinned, whether the lane's card allows op "tag".
+    [[nodiscard]] bool capability_runnable(Capability cap, std::optional<int> pin = std::nullopt) const;
 
     // (unet_resident_anywhere was removed with the push-model admission gate that
     // was its only caller — see the note in dispatcher.cpp.)

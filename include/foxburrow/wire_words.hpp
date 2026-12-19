@@ -167,6 +167,39 @@ constexpr bool capacity_refusal(RefusalCode code) {
     return code == RefusalCode::WontFit || code == RefusalCode::WontFitForever;
 }
 
+// ── Claim kinds ─────────────────────────────────────────────────────────────
+// The work a claim, a submit_<kind> frame or a REST /jobs/<kind> asks for (plan DESIGN 9.2 §3): the bot's
+// ClaimKind, and Tag, which a submit_tag or a REST tag asks for.
+enum class ClaimKind : std::uint8_t { Generate, Img2Img, Upscale, BgRemove, Embed, Train, Tag };
+struct ClaimKindWord {
+    ClaimKind        kind;
+    std::string_view word;
+};
+inline constexpr std::array<ClaimKindWord, 7> kClaimKindWords{{
+    {ClaimKind::Generate, "generate"},
+    {ClaimKind::Img2Img,  "img2img"},
+    {ClaimKind::Upscale,  "upscale"},
+    {ClaimKind::BgRemove, "bgremove"},
+    {ClaimKind::Embed,    "embed"},
+    {ClaimKind::Train,    "train"},
+    {ClaimKind::Tag,      "tag"},
+}};
+static_assert([] {
+    for (std::size_t i = 0; i < kClaimKindWords.size(); ++i)
+        if (static_cast<std::size_t>(kClaimKindWords[i].kind) != i) return false;
+    return static_cast<std::size_t>(ClaimKind::Tag) + 1 == kClaimKindWords.size();
+}(), "kClaimKindWords: one row per ClaimKind, in enum order");
+// (a value outside the enum reads as generate, never out of bounds)
+constexpr std::string_view to_wire(ClaimKind kind) {
+    const auto index = static_cast<std::size_t>(kind);
+    return kClaimKindWords[index < kClaimKindWords.size() ? index : 0].word;
+}
+constexpr std::optional<ClaimKind> claim_kind_from_wire(std::string_view word) {
+    for (const auto& row : kClaimKindWords)
+        if (row.word == word) return row.kind;
+    return std::nullopt;
+}
+
 // ── Advertised job kinds ────────────────────────────────────────────────────
 // The kinds of work a burrow says it runs (its `job_kinds`). Not JobKind
 // (job.hpp: what a claim's `kind` is parsed into), SchedulingClass or

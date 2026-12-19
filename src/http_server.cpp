@@ -98,6 +98,7 @@
 #include "foxburrow/bundle_resolve.hpp"
 #include "foxburrow/ready_inventory.hpp"
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 namespace foxburrow {
@@ -1030,18 +1031,18 @@ public:
     std::size_t topic_count() const { std::lock_guard<std::mutex> lk(mu_); return subs_.size(); }
 
     // ----- Pending submit handshake (text frame followed by a binary frame). -----
+    // What the binary frame that follows is for: a pushed submit's payload, a claim's (upscale, bgremove,
+    // img2img, tag), a picture of a training dataset (`train_picture`: kept under its sha256, it starts no
+    // job), or the payload of a frame already refused (read and dropped, so it is not answered a second
+    // time as an unexpected binary frame).
+    enum class Awaiting : std::uint8_t { Submit, Claim, Picture, Discard };
     struct PendingSubmit {
+        Awaiting     awaiting = Awaiting::Submit;
         std::string  req_id;
-        std::string  kind_str;
+        ClaimKind    kind = ClaimKind::Generate;
         nlohmann::json params;
+        std::string  picture_sha256;   // (a picture's)
         std::size_t  expected_bytes = 0;
-        // pull/credit redesign: a binary-bearing CLAIM (upscale/bgremove/
-        // img2img) stashes here too; is_claim routes the binary frame to
-        // ws_handle_claim instead of ws_handle_submit.
-        bool             is_claim = false;
-        // A picture of a training dataset (`train_picture`): the binary frame
-        // is kept under params["sha256"], and starts no job.
-        bool             is_picture = false;
         std::string      job_id;
         foxburrow::Epoch attempt_epoch{};
         std::optional<std::chrono::milliseconds> reply_within;   // (a claim's: ClaimClock)
@@ -2667,12 +2668,17 @@ JobCapability job_capability(const foxburrow::Job& job) {
 }
 
 // NO LANE OF THIS BURROW MAY RUN IT: its cards' rules deny the family (deny_capabilities, the op
-// rules) or none holds it. Structural: refused at intake as work this burrow never takes, so the bot
-// sends it elsewhere. (Accepted, it failed at its first stage: "lane N denies op ...".)
+// rules) or none holds it; for a job pinned to a lane (?gpu=N), that lane's card. Structural: refused at
+// intake as work this burrow never takes, so the bot sends it elsewhere. (Accepted, it failed at its
+// first stage: "lane N denies op ...".) A tag job asks the tagger and, pinned, the card's op "tag".
 std::string refused_no_lane(const Dispatcher& dispatcher, const foxburrow::Job& job) {
-    const auto needs = job_capability(job);
-    if (!needs.capability || dispatcher.capability_runnable(*needs.capability)) return {};
-    return "no card on this burrow is allowed '" + foxburrow::wire_key(*needs.capability) + "'";
+    auto capability = job_capability(job).capability;
+    if (!capability && job.sched_class() == foxburrow::SchedulingClass::Tag) capability = foxburrow::kCapTag;
+    const auto pin = job.pinned_gpu();
+    if (!capability || dispatcher.capability_runnable(*capability, pin)) return {};
+    if (pin)
+        return "the card of lane " + std::to_string(*pin) + " is not allowed '" + foxburrow::wire_key(*capability) + "'";
+    return "no card on this burrow is allowed '" + foxburrow::wire_key(*capability) + "'";
 }
 
 std::string refused_for_training(const Dispatcher& dispatcher, const foxburrow::Job& job) {
@@ -2682,14 +2688,505 @@ std::string refused_for_training(const Dispatcher& dispatcher, const foxburrow::
     return "every card of this burrow that can run '" + foxburrow::wire_key(*capability) + "' is training a LoRA";
 }
 
-// Centralised submit path. Builds a Job from (kind, params, image_bytes),
-// inserts into JobStore, registers the WS session as the submitter so the
-// eventual result_ready lands point-to-point for every job type. Errors return
-// early with a `submit_error` frame; success emits `submitted`.
+// ---- One builder for every intake (plan DESIGN 9.2 §3) ---------------------------------------------------
+// A pushed submit, a claim and a REST /jobs/<kind> build their job here, in one place: the payload checks, the
+// tag refusal, the models' readiness, the unread keys, the `gpu` pin, the scheduling fields and the structural
+// refusals (the pixel ceiling, no lane, held by training) are written once. The intake path selects the only
+// parts that differ: the claim's host-cache gate and the training kind (both a claim's alone) and the id.
+enum class IntakePath : std::uint8_t { Submit, Claim, Rest };
+
+// Why a frame's work was not taken. A claim also says when to offer it again and, refused cold, the state of
+// the read it registered.
+struct Refusal {
+    RefusalCode code;
+    std::string message;
+    int         retry_after_ms = 0;
+    std::string state;
+};
+
+struct BuildContext {
+    Dispatcher&           dispatcher;
+    std::string           id;          // the job's id: the bot's for a claim, made here otherwise (local_job_id)
+    IntakePath            path;
+    std::string           ns;          // the requester's namespace
+    const nlohmann::json& params;      // the frame's params (a training request reads its nested ones itself)
+    bool hint_registered = false;      // out: the claim's host-cache gate registered a hint under the id
+};
+
+using JobBuild = std::variant<std::shared_ptr<foxburrow::Job>, Refusal>;
+
+// The params of an intake that has no JSON params of its own (REST: its keys are the query's).
+const nlohmann::json& no_params() {
+    static const nlohmann::json empty = nlohmann::json::object();
+    return empty;
+}
+
+// The id of a job this burrow names itself (a pushed submit, a REST request, an id-less claim).
+std::string local_job_id(IntakePath path, ClaimKind kind) {
+    const std::string word = kind == ClaimKind::Generate || kind == ClaimKind::Img2Img
+        ? std::string("gen") : std::string(to_wire(kind));
+    const std::string stamp = std::to_string(::getpid()) + "-"
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    return path == IntakePath::Rest ? "rest-" + word + "-" + stamp : "ws-" + stamp + "-" + word;
+}
+
+// A REST refusal's failure reason: the body says the refusal's word and, as every failure does, its reason.
+constexpr foxburrow::ErrorReason refusal_reason(RefusalCode code) {
+    using foxburrow::ErrorReason;
+    switch (code) {   // (every enumerator: -Wswitch says where a new one belongs)
+        case RefusalCode::BadParams:
+        case RefusalCode::MissingPayload:
+        case RefusalCode::UnknownKind:
+        case RefusalCode::UnexpectedBinary:
+        case RefusalCode::PayloadSizeMismatch:
+        case RefusalCode::BadJson:
+        case RefusalCode::BadFrame:
+        case RefusalCode::SubmitInflight:
+        case RefusalCode::UnknownCommand:
+            return ErrorReason::RequestInvalid;
+        case RefusalCode::MissingPictures:
+            return ErrorReason::TrainPicturesMissing;
+        case RefusalCode::ModelNotReady:
+        case RefusalCode::NoInitLora:
+            return ErrorReason::ModelUnknown;
+        case RefusalCode::WontFit:
+        case RefusalCode::ColdModel:
+        case RefusalCode::Superseded:
+        case RefusalCode::Expired:
+            return ErrorReason::AcceptRefused;
+        case RefusalCode::WontFitForever:
+            return ErrorReason::WontFitForever;
+    }
+    return ErrorReason::RequestInvalid;   // (a value outside the enum)
+}
+
+// A refusal, as a REST answer: 503 for a capacity refusal (X-Foxburrow-Reject says which), 400 otherwise.
+http::response<http::string_body> rest_refusal_response(unsigned version, const Refusal& refusal) {
+    const bool capacity = capacity_refusal(refusal.code) || refusal.code == RefusalCode::ColdModel;
+    http::response<http::string_body> r{capacity ? http::status::service_unavailable : http::status::bad_request,
+                                        version};
+    r.set(http::field::content_type, "application/json");
+    r.set(http::field::server, "foxburrow-cpp");
+    if (capacity) r.set("X-Foxburrow-Reject", refusal.code == RefusalCode::WontFitForever ? "wont-fit-forever"
+                                                                                          : "wont-fit");
+    nlohmann::json body{{"status", "rejected"}, {"code", std::string(to_wire(refusal.code))}};
+    put_failure(body, {refusal_reason(refusal.code), refusal.message});
+    r.body() = json_dump(body);
+    r.prepare_payload();
+    return r;
+}
+
+// THE PIXEL CEILING: a generate whose output exceeds what the largest capable card here can hold, on the honest,
+// pin-aware per-card pixel limit the bot routes on (never expected_vram_cost, the pessimistic activation seed the
+// runtime clamps). STRUCTURAL: no waiting or eviction moves a pixel ceiling, so it is wont_fit_forever, and a
+// B5-aware bot excludes this burrow for the job's lifetime.
+std::optional<Refusal> pixel_ceiling_refusal(const RequestParams& q, const Dispatcher& dispatcher) {
+    const auto pl = dispatcher.pixel_limits();
+    double up = 1.0;
+    long w = 0, h = 0;
+    try {   // (a malformed number is the client's bad_params)
+        up = std::max(1.0, static_cast<double>(get_or<float>(q, "hires_upscale", 1.0f)));
+        std::tie(w, h) = priced_generate_size(q, dispatcher);
+    } catch (const std::exception& e) {
+        return Refusal{RefusalCode::BadParams, e.what()};
+    }
+    const std::size_t want_px = (w > 0 && h > 0) ? static_cast<std::size_t>(w) * static_cast<std::size_t>(h) : 0;
+    const std::size_t limit = up > 1.0 ? pl.generate_hires_pixels : pl.generate_pixels;
+    if (limit == 0 || want_px <= limit) return std::nullopt;
+    return Refusal{RefusalCode::WontFitForever,
+                   "requested " + std::to_string(want_px) + " px exceeds the largest GPU's " + std::to_string(limit)
+                       + " px generate limit — route to a burrow with a bigger GPU"};
+}
+
+// The claim's host-cache gate, for a generate of `family` (SDXL only): the refusal, or nothing. A warm master is
+// handed back in `held_master`, which the job holds from here to its terminal.
+std::optional<Refusal> claim_host_cache_gate(BuildContext& ctx, const RequestParams& q,
+                                             const foxburrow::GenerateParams& p, foxburrow::ModelFamily family,
+                                             std::shared_ptr<foxburrow::ModelBase>& held_master) {
+    auto& dispatcher = ctx.dispatcher;
+    // CLAIM-TIME HOST-CACHE GATE (owner directive 3: a job must NEVER
+    // occupy a GPU — or a slot, an accept pin, a fence — waiting on a
+    // checkpoint disk read). SDXL only: it is the one family whose bag
+    // is a host-only master with a probe that costs two stats.
+    //
+    //   Warm            -> accept; the job HOLDS the bag from here to terminal.
+    //   Cold / Loading  -> if the bot said cold_ok=false: refuse with the
+    //                      ETA measured on THIS host and register the read
+    //                      as a HINT under the job id (a job-origin read on
+    //                      the cpu_load lane: prep-class permit, cancellable
+    //                      by the bot, refreshed by its re-hints, counted as
+    //                      drain demand). The bot holds the job in its queue
+    //                      and re-offers when warm_models flips — or finishes
+    //                      it on a burrow that is already warm first.
+    //                      cold_ok absent/true (an older bot, or the bot's
+    //                      force backstop): accept and prep as before.
+    //   HostFull        -> ACCEPT (owner ruling 2026-09-03: a burrow never
+    //                      refuses a claim it is structurally capable of).
+    //                      The prep's own read drives evict_to_fit_, which
+    //                      takes victims in the bot's cache-map order
+    //                      (unwanted first, then least-wanted) and
+    //                      over-budgets by at most this job's own bag when
+    //                      everything left is held. Logged, so the pressure
+    //                      stays visible — the bot relieves it with its map
+    //                      and its dispatch, never by being refused.
+    //   FailedRecently  -> accept: the prep fails with the REAL error and
+    //                      the bot terminalizes through the class map,
+    //                      instead of an ETA loop hiding a broken file.
+    //
+    // All refusals precede the fence commit and the accept gate by
+    // construction, so nothing is poisoned and nothing is held.
+        if (family == foxburrow::ModelFamily::SDXL) {
+        if (auto entry = dispatcher.registry().find_checkpoint(p.model)) {
+            const bool cold_ok = get_or<bool>(q, "cold_ok", true);
+            // A single-permit loader gate runs no hint reads at all
+            // (SchedulerDriver::try_begin_warm: never the gate's last
+            // permit), so refusing cold there would hold the job for a
+            // read that never starts; such a burrow does not advertise
+            // cold_model/hint either (welcome.features below).
+            const bool refuse_cold = !cold_ok && dispatcher.cold_claim_refuse()
+                && foxburrow::model_loader_gate().permits() >= 2;
+            auto& warmer = dispatcher.host_warmer();
+            auto pr = warmer.probe_sdxl(*entry, /*kick=*/false);
+            using PK = foxburrow::HostWarmer::ProbeKind;
+            // The hint registered for this job on this burrow (the
+            // bot's, or one a refused claim below registered) is
+            // dropped at the ACCEPT point — after every gate below has
+            // passed — not here: a claim that probes Warm can still be
+            // refused by feasibility, the capacity backstop or the
+            // per-family ceiling, and a hint cancelled ahead of such a
+            // refusal left the bot believing it live (no drain demand
+            // here until its lease/3 refresh re-registered it).
+            ctx.hint_registered = true;
+            auto note_host_full = [&]() {      // never refuses — logs only
+                spdlog::warn("[claim] job {} host_full: pool cannot admit '{}' ({} MiB) "
+                             "beside the masters live jobs hold — ACCEPTING; the prep's "
+                             "read evicts in the bot's cache-map order and the insert "
+                             "over-budgets by this job's own bag",
+                             ctx.id, p.model, entry->size_bytes >> 20);
+            };
+            switch (pr.kind) {
+                case PK::Warm:
+                    held_master = std::move(pr.master);
+                    break;
+                case PK::Cold:
+                case PK::Loading:
+                    if (refuse_cold) {
+                        // A HINT under the job id, not a bare kick: a bare kick
+                        // was uncancellable (cancel_hint matches hints by id),
+                        // so across passes one job could leave several burrows
+                        // reading a file it never ran on. As a hint the bot's
+                        // cancel reaches the queued read, its re-hints refresh
+                        // the lease, and it counts as drain demand exactly like
+                        // a bot-sent hint.
+                        const auto hk = warmer.set_hint(
+                            ctx.id, entry->name, foxburrow::HostWarmer::kClaimHintTtlMs);
+                        if (hk.state == "warm") {
+                            // Landed between the probe and the hint: take it.
+                            auto pr2 = warmer.probe_sdxl(*entry, /*kick=*/false);
+                            if (pr2.kind == PK::Warm) { held_master = std::move(pr2.master); break; }
+                        }
+                        // The hint's own probe can answer what the first one
+                        // did not (a peer's reservation landed in between): a
+                        // read that CANNOT start here. A cold_model refusal
+                        // would tell the bot to wait on it and cool the pair
+                        // for an ETA nothing will meet — the WARMER's read
+                        // cannot begin, and no eviction order changes that.
+                        // So host_full is ACCEPTED: the accepted job's own
+                        // prep reads it and the pool makes room for that bag
+                        // (evict_to_fit_, bot's map order). A recent failure
+                        // is accepted too, so the prep fails with the real
+                        // error class.
+                        if (hk.state == "host_full") { note_host_full(); break; }
+                        if (hk.state == "failed") break;
+                        const int eta = hk.eta_ms > 0 ? hk.eta_ms : pr.eta_ms;
+                        spdlog::info("[claim] job {} refused cold_model: '{}' not in host RAM "
+                                     "(hint {}, eta {} ms)", ctx.id, p.model, hk.state, eta);
+                        // The registered hint's read is now loading/pending:
+                        // advertise it in the next frame, as the WS hint
+                        // handler does, instead of at the heartbeat — the
+                        // bot skips a burrow whose frame shows the read.
+                        dispatcher.fire_status_dirty();
+                        return Refusal{RefusalCode::ColdModel,
+                            "checkpoint '" + p.model + "' is not in host RAM on this burrow ("
+                            + (pr.kind == PK::Loading ? "read in flight" : "read " + hk.state)
+                            + "); re-offer when warm",
+                            eta, hk.state};
+                    }
+                    break;
+                case PK::HostFull:
+                    note_host_full();
+                    break;
+                case PK::FailedRecently:
+                case PK::Unsupported:
+                    break;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// A claim's LoRA training job, or its refusal.
+JobBuild build_train_job(BuildContext& ctx) {
+    auto& dispatcher = ctx.dispatcher;
+    // LoRA training. The claim lists its pictures (dataset.images),
+    // which were sent beforehand over this connection, each by its
+    // hash; the list fixes the buckets and the whole step schedule
+    // here, so the job's stage graph and every plan know their shapes
+    // before anything is decoded.
+    foxburrow::TrainRequestKeys request_keys(ctx.params);
+    auto train = foxburrow::parse_train_params(ctx.params);
+    train.ns = ctx.ns;   // (its init LoRA and its saves are its namespace's)
+    // SDXL trains against the UNet generation keeps resident, fp8
+    // where [sdxl] fp8 promotes it. Anima's base is never fp8 here.
+    if (!train.allow_fp8_base && train.family == foxburrow::ModelFamily::SDXL
+        && foxburrow::runtime_tuning().sdxl.fp8_enabled)
+        throw JobFailure(ErrorReason::RequestInvalid,
+            "invalid training request: this burrow keeps the SDXL base in fp8 "
+                                 "and the request does not allow an fp8 base");
+    // The job id names a directory; refuse one that is not a plain name.
+    (void)foxburrow::train_job_directory(ctx.id);
+    // (Each picture this claim lists is marked as in use as the list
+    // is read, before the sweep below.)
+    std::shared_ptr<foxburrow::TrainDataset> dataset;
+    try {
+        dataset = std::make_shared<foxburrow::TrainDataset>(
+            foxburrow::train_dataset_from_pictures(ctx.params["dataset"]["images"], train));
+    } catch (const foxburrow::TrainPicturesMissing& e) {
+        // Pictures that are not here (the claim came before they
+        // did, or the sweep took them since the bot asked): the
+        // bot sends them and claims again. Anything else the list
+        // has wrong is the request's (bad_params, below).
+        return Refusal{RefusalCode::MissingPictures, e.what()};
+    }
+    // (the keys this handler reads from the claim itself, for a job of any kind)
+    request_keys.refuse_unread({"gpu", "priority", "tier", "queued_ms_ago", "urgency_budget_ms"});
+    {
+        const auto live = live_training();
+        auto pictures = live.pictures;
+        for (const auto& image : dataset->images) pictures.insert(image.sha256);
+        const auto swept = foxburrow::sweep_train_data(
+            std::chrono::hours(foxburrow::training_tuning().retention_hours), live.jobs, pictures);
+        if (swept) spdlog::info("[train] retention sweep removed {} file(s)", swept);
+    }
+    auto entry = dispatcher.registry().find_checkpoint(train.model);
+    if (!entry) {
+        dispatcher.registry().prioritize_known(train.model);
+        return Refusal{RefusalCode::ModelNotReady, "checkpoint '" + train.model
+            + "' is not available (unknown or not finished hashing)"};
+    }
+    if (!foxburrow::sha256_is_requested(train.model_sha256, entry->sha256))
+        return Refusal{RefusalCode::ModelNotReady, "checkpoint '" + train.model + "' on this burrow is file "
+            + entry->sha256 + ", not the requested " + train.model_sha256};
+    if (family_of(entry->kind) != train.family)
+        return Refusal{RefusalCode::BadParams, "checkpoint '" + train.model
+            + "' does not belong to the requested training family"};
+    const auto capability = foxburrow::Capability::train_of(train.family);
+    const auto trainers = dispatcher.total_for_capability(capability, /*subtract_running=*/false);
+    if (trainers == 0)
+        // (named by the family's word and "_train", as the configuration
+        // file's allow_capabilities would have it, whether or not the
+        // family is one that can be trained on)
+        return Refusal{RefusalCode::WontFitForever, "no card on this burrow is allowed '"
+            + std::string(foxburrow::family_to_string(train.family)) + "_train'"};
+    std::size_t training = 0;
+    for (const auto& other : foxburrow::WorkQueue::instance().list_jobs()) {
+        const auto state = other->state();
+        // (Not this job itself: a claim for a job that is still
+        // running here is its bot finding it again, after a restart
+        // or a lost connection. WorkQueue::submit keeps the running
+        // job and the claim only points its reports at this session.)
+        if (other->id() == ctx.id) continue;
+        if (other->kind() == foxburrow::JobKind::Train && state != foxburrow::JobState::Done
+            && state != foxburrow::JobState::Failed && state != foxburrow::JobState::Cancelled)
+            ++training;
+    }
+    if (training >= trainers)
+        return Refusal{RefusalCode::WontFit, "every training card on this burrow already has a training job",
+                   /*retry_after_ms=*/60000};
+    // `resume`: the run's own committed state on this burrow is gone
+    // on from when there is one, and the run starts from its
+    // beginning (or from the LoRA the claim names) when there is not.
+    // The bot does not know whether this burrow still has the state,
+    // and is not to find out by being refused. The state is the
+    // claimed job's own: a run is one queue id for its whole life.
+    if (!train.resume_job.empty() && train.resume_job != ctx.id)
+        return Refusal{RefusalCode::BadParams, "invalid training request: resume.job is the claimed job's own id"};
+    std::int64_t resume_step = 0;
+    if (!train.resume_job.empty()) {
+        try { resume_step = foxburrow::train::read_train_state_step(train); }
+        catch (const std::exception& e) {
+            spdlog::info("[train] job={} has nothing to continue ({}): starting from its beginning",
+                         ctx.id, e.what());
+            // (the list is the state's: of the job the state is of)
+            foxburrow::forget_train_saved(train.resume_job);
+            train.resume_job.clear();
+        }
+    }
+    // Where the run begins. A committed state of it here comes first
+    // (found above); without one, a request that says where it had
+    // got to elsewhere (`start`) goes on from that step, from the
+    // LoRA it names.
+    //
+    // (A state here that is OLDER than where the request says the run
+    // had got to is not gone on from: the run went elsewhere after
+    // this burrow last had it, and going back to that state would do
+    // again, under the same names, the epochs done since.)
+    if (!train.resume_job.empty() && !train.init_lora.empty() && train.start_step > resume_step) {
+        spdlog::info("[train] job={} has a committed state at step {}, and the run had got to step {} "
+                     "elsewhere: going on from the LoRA of that step", ctx.id, resume_step, train.start_step);
+        foxburrow::forget_train_saved(train.resume_job);
+        train.resume_job.clear();
+        resume_step = 0;
+    }
+    if (!train.resume_job.empty()) {
+        train.start_step = 0;
+    } else if (train.start_step > 0) {
+        if (train.init_lora.empty())
+            return Refusal{RefusalCode::BadParams, "invalid training request: start.step needs the init_lora it goes on from"};
+        if (train.start_step >= static_cast<std::int64_t>(dataset->steps.size()))
+            return Refusal{RefusalCode::BadParams, "invalid training request: start.step is at or beyond the run's last step"};
+        resume_step = train.start_step;
+    }
+    // A LoRA to continue must be here now: found missing only at
+    // preparation, the job would fail after loading the base model.
+    // (One the bot has just sent is Ready when its upload is answered: adopt_written.)
+    if (!train.init_lora.empty() && train.resume_job.empty()
+        && dispatcher.registry().private_lora_files(train.init_lora, foxburrow::Viewer::of(train.ns)).empty())
+        return Refusal{RefusalCode::NoInitLora, "the LoRA to continue from (sha256 " + train.init_lora
+            + ") is not among this burrow's private LoRAs"};
+    return std::make_shared<foxburrow::TrainJob>(ctx.id, std::move(train), std::move(dataset), resume_step);
+}
+
+JobBuild build_job(ClaimKind kind, const RequestParams& q, foxburrow::EncodedImageBytes image, BuildContext& ctx) {
+    auto& dispatcher = ctx.dispatcher;
+    const std::string word(to_wire(kind));
+    if (image.empty()
+        && (kind == ClaimKind::Tag || kind == ClaimKind::Upscale || kind == ClaimKind::BgRemove
+            || kind == ClaimKind::Img2Img))
+        return Refusal{RefusalCode::MissingPayload,
+                       word + ": expected binary attachment" + (kind == ClaimKind::Img2Img ? " with init image" : "")};
+    std::shared_ptr<foxburrow::Job> job;
+    try {
+        switch (kind) {
+            case ClaimKind::Tag:
+                // No tagger to run it here right now (its card's training job has taken it): refused at once as
+                // a capacity miss, so the bot asks the next burrow in the time of a round trip.
+                if (!dispatcher.tagging_available())
+                    return Refusal{RefusalCode::WontFit, "tag: no tagger is available on this burrow right now"};
+                job = std::make_shared<foxburrow::TagJob>(
+                    ctx.id,
+                    foxburrow::ModelRef{foxburrow::ModelFamily::Unknown, foxburrow::ModelSubkind::Tagger,
+                                        dispatcher.resolve_tagger_name(get_or<std::string>(q, "model", ""))},
+                    std::move(image), get_or<float>(q, "threshold", 0.2f), std::max(1, get_or<int>(q, "top_k", 250)));
+                break;
+            case ClaimKind::Upscale: {
+                std::string upscaler = get_or<std::string>(q, "upscaler", "");
+                if (auto why = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::Upscaler, "upscaler",
+                                                 upscaler))
+                    return Refusal{why->code, why->text};
+                job = std::make_shared<foxburrow::UpscaleJob>(
+                    ctx.id,
+                    foxburrow::ModelRef{foxburrow::ModelFamily::Unknown, foxburrow::ModelSubkind::Upscaler, upscaler},
+                    std::move(image), parse_tile_size(q), std::max(0, get_or<int>(q, "tile_pad", 10)),
+                    std::max(0, get_or<int>(q, "tile_batch", 0)));
+                break;
+            }
+            case ClaimKind::BgRemove: {
+                std::string remover = get_or<std::string>(q, "model", "");
+                if (auto why = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::BgRemover,
+                                                 "background remover", remover))
+                    return Refusal{why->code, why->text};
+                job = std::make_shared<foxburrow::BgremoveJob>(
+                    ctx.id,
+                    foxburrow::ModelRef{foxburrow::ModelFamily::Unknown, foxburrow::ModelSubkind::Bgremover, remover},
+                    std::move(image), get_or<std::string>(q, "format", "rgba"));
+                break;
+            }
+            case ClaimKind::Embed: {
+                RefusalCode code{};
+                std::string message;
+                job = make_embed_job(dispatcher.registry(), ctx.id, q, std::move(image), code, message);
+                if (!job) return Refusal{code, std::move(message)};
+                break;
+            }
+            case ClaimKind::Generate:
+            case ClaimKind::Img2Img: {
+                // parse_generate_query fills the full canonical GenerateParams; init_image/init_mask are
+                // populated here, not inside it.
+                auto p = parse_generate_query(q);
+                q.accept("cold_ok");   // a claim's: consulted only where a cold checkpoint may be refused
+                // The bot writes denoising_strength on every video request, and one without an input image is a
+                // `generate`: there it has nothing to act on.
+                q.accept("denoising_strength");
+                if (kind == ClaimKind::Img2Img) {
+                    p.init_image = std::move(image);
+                    p.denoising_strength = get_or<float>(q, "denoising_strength", 0.75f);
+                }
+                // Every key a generate takes has been read by here: refused now, before the claim's gate below
+                // can answer cold_model and start a read for a request that will be refused anyway.
+                if (const auto refusal = unread_params_refusal(q, word); !refusal.empty())
+                    return Refusal{RefusalCode::BadParams, refusal};
+                // Intake first: it writes the default model into a request that named none, and the family is
+                // that model's. In the requester's namespace.
+                p.ns = ctx.ns;
+                if (auto why = validate_models_ready(dispatcher, p)) return Refusal{why->code, why->text};
+                foxburrow::ModelFamily family = foxburrow::ModelFamily::SDXL;
+                if (auto entry = dispatcher.registry().find_checkpoint(p.model)) family = family_of(entry->kind);
+                std::shared_ptr<foxburrow::ModelBase> held_master;
+                if (ctx.path == IntakePath::Claim)
+                    if (auto refusal = claim_host_cache_gate(ctx, q, p, family, held_master)) return *refusal;
+                // (Retention heat is recorded by the claim just before its accept, past EVERY refusal.)
+                job = std::make_shared<foxburrow::GenerateJob>(ctx.id, family, std::move(p));
+                if (held_master) job->add_hold(std::move(held_master));
+                break;
+            }
+            case ClaimKind::Train: {
+                if (ctx.path != IntakePath::Claim)   // (a training job is claimed, never pushed or posted)
+                    return Refusal{RefusalCode::UnknownKind, "a 'train' job is only claimed"};
+                auto built = build_train_job(ctx);
+                if (auto* refusal = std::get_if<Refusal>(&built)) return std::move(*refusal);
+                job = std::get<std::shared_ptr<foxburrow::Job>>(std::move(built));
+                break;
+            }
+        }
+        if (!job) return Refusal{RefusalCode::UnknownKind, "unsupported kind '" + word + "'"};
+        // ?gpu=N: the lane the job runs on, and only that one (benchmarking and forced placement).
+        if (q.find("gpu") != q.end()) {
+            const int lane = get_or<int>(q, "gpu", -1);
+            const auto lanes = static_cast<int>(foxburrow::Gpus::instance().lane_count());
+            if (lane < 0 || lane >= lanes)
+                return Refusal{RefusalCode::BadParams, "gpu lane " + std::to_string(lane) + " is out of range (0.."
+                                                           + std::to_string(std::max(0, lanes - 1)) + ")"};
+            job->set_pinned_gpu(lane);
+        }
+        // (a training request's params are nested objects, read as JSON: train_dataset.cpp checks its own)
+        if (kind != ClaimKind::Train)
+            if (const auto refusal = unread_params_refusal(q, word); !refusal.empty())
+                return Refusal{RefusalCode::BadParams, refusal};
+        // (Job::priority: first at the next stage boundary; a training job defaults to Free: it never forces
+        // placement ahead of interactive work unless the bot says so)
+        job->set_priority(is_priority_request(q));
+        read_scheduling_fields(q, *job, kind == ClaimKind::Train ? foxburrow::ServiceTier::Free
+                                                                 : foxburrow::ServiceTier::Premium);
+        if (kind == ClaimKind::Generate || kind == ClaimKind::Img2Img)
+            if (auto refusal = pixel_ceiling_refusal(q, dispatcher)) return *refusal;
+        if (const auto never = refused_no_lane(dispatcher, *job); !never.empty())
+            return Refusal{RefusalCode::WontFitForever, never};
+        if (const auto held = refused_for_training(dispatcher, *job); !held.empty())
+            return Refusal{RefusalCode::WontFit, held, /*retry_after_ms=*/30000};
+    } catch (const std::exception& e) {
+        return Refusal{RefusalCode::BadParams, e.what()};
+    }
+    return job;
+}
+
+// The pushed submit (`submit_<kind>`). Builds its job (build_job), inserts it into the WorkQueue and registers
+// the WS session as the submitter, so the eventual result_ready lands point-to-point for every job type. A
+// refusal answers with a `submit_error` frame; success with `submitted`.
 void ws_handle_submit(WSSession& session,
                       Dispatcher& dispatcher,
                       const std::string& req_id,
-                      const std::string& kind_str,
+                      ClaimKind kind,
                       const nlohmann::json& params,
                       foxburrow::EncodedImageBytes image_bytes)
 {
@@ -2714,165 +3211,10 @@ void ws_handle_submit(WSSession& session,
     };
 
     const auto q = json_object_to_query_map(params);
-    const std::string id_stem =
-        "ws-" + std::to_string(::getpid()) + "-" +
-        std::to_string(std::chrono::steady_clock::now()
-                       .time_since_epoch().count());
-
-    std::shared_ptr<foxburrow::Job> job;
-    try {
-        if (kind_str == "tag") {
-            if (image_bytes.empty()) return err(RefusalCode::MissingPayload, "tag: expected binary attachment");
-            // No tagger to run it here right now (its card's training job has
-            // taken it): refused at once as a capacity miss, so the bot asks
-            // the next burrow in the time of a round trip. Never accepted and
-            // left waiting.
-            if (!dispatcher.tagging_available())
-                return err(RefusalCode::WontFit, "tag: no tagger is available on this burrow right now");
-            const auto model = dispatcher.resolve_tagger_name(get_or<std::string>(q, "model", ""));
-            job = std::make_shared<foxburrow::TagJob>(
-                id_stem + "-tag",
-                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown, foxburrow::ModelSubkind::Tagger, model},
-                std::move(image_bytes), get_or<float>(q, "threshold", 0.2f),
-                std::max(1, get_or<int>(q, "top_k", 250)));
-        } else if (kind_str == "upscale") {
-            if (image_bytes.empty())
-                return err(RefusalCode::MissingPayload, "upscale: expected binary attachment");
-            std::string upscaler = get_or<std::string>(q, "upscaler", "");
-            if (auto why = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::Upscaler, "upscaler", upscaler))
-                return err(why->code, why->text);
-            job = std::make_shared<foxburrow::UpscaleJob>(
-                id_stem + "-upscale",
-                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
-                    foxburrow::ModelSubkind::Upscaler,
-                    upscaler},
-                std::move(image_bytes),
-                parse_tile_size(q),
-                std::max(0, get_or<int>(q, "tile_pad", 10)),
-                std::max(0, get_or<int>(q, "tile_batch", 0)));
-        } else if (kind_str == "bgremove") {
-            if (image_bytes.empty())
-                return err(RefusalCode::MissingPayload, "bgremove: expected binary attachment");
-            std::string remover = get_or<std::string>(q, "model", "");
-            if (auto why = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::BgRemover,
-                                             "background remover", remover))
-                return err(why->code, why->text);
-            job = std::make_shared<foxburrow::BgremoveJob>(
-                id_stem + "-bgremove",
-                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
-                    foxburrow::ModelSubkind::Bgremover,
-                    remover},
-                std::move(image_bytes),
-                get_or<std::string>(q, "format", "rgba"));
-        } else if (kind_str == "embed") {
-            RefusalCode code{};
-            std::string message;
-            job = make_embed_job(dispatcher.registry(), id_stem + "-embed", q, std::move(image_bytes), code, message);
-            if (!job) return err(code, message);
-        } else if (kind_str == "generate" || kind_str == "img2img") {
-            // parse_generate_query fills the full canonical GenerateParams;
-            // submit it directly (no lossy field-by-field copy).
-            auto p = parse_generate_query(q);
-            q.accept("cold_ok");   // a claim's: consulted only where a cold checkpoint may be refused
-            // The bot writes denoising_strength on every video request, and one
-            // without an input image is a `generate`: there it has nothing to act on.
-            q.accept("denoising_strength");
-            if (kind_str == "img2img") {
-                if (image_bytes.empty())
-                    return err(RefusalCode::MissingPayload,
-                               "img2img: expected binary attachment with init image");
-                p.init_image = std::move(image_bytes);
-                p.denoising_strength =
-                    get_or<float>(q, "denoising_strength", 0.75f);
-            }
-            // Enhance + latent/empty upscaler is unrunnable — reject here, now
-            // that init_image/init_mask are populated (they are not inside
-            // parse_generate_query).
-            // (Intake checks them: validate_models_ready, with the family of the model the job runs, in
-            // the session's namespace.)
-            // Reject work for unhashed/unknown models before queuing.
-            p.ns = session.ns();
-            if (auto why = validate_models_ready(dispatcher, p)) {
-                return err(why->code, why->text);
-            }
-            foxburrow::ModelFamily family =
-                foxburrow::ModelFamily::SDXL;
-            if (auto entry = dispatcher.registry()
-                .find_checkpoint(p.model)) {
-                family = family_of(entry->kind);
-            }
-            // Z-Image hires = single-pass generate at the upscaled target
-            // resolution (hires_upscale scales the dims in the Z-Image
-            // decomposer). No separate hires denoise pass exists, so the
-            // pass-only params hires_steps / hires_upscaler are ignored.
-            job = std::make_shared<foxburrow::GenerateJob>(
-                id_stem + "-gen",
-                family, std::move(p));
-        }
-    } catch (const std::exception& e) {
-        return err(RefusalCode::BadParams, e.what());
-    }
-    if (auto it = q.find("gpu"); job && it != q.end()) {
-        const int lane = get_or<int>(q, "gpu", -1);
-        if (lane < 0 || lane >= static_cast<int>(foxburrow::Gpus::instance().lane_count()))
-            return err(RefusalCode::BadParams, "gpu lane is out of range");
-        job->set_pinned_gpu(lane);
-    }
-    // (a training request's params are nested objects, read as JSON: train_dataset.cpp checks its own)
-    if (job && kind_str != "train")
-        if (const auto refusal = unread_params_refusal(q, kind_str); !refusal.empty())
-            return err(RefusalCode::BadParams, refusal);
-    if (!job) {
-        return err(RefusalCode::UnknownKind, "unrecognized submit kind: " + kind_str);
-    }
-
-    const std::string admit_kind =
-        (kind_str == "img2img") ? "generate" : kind_str;
-
-    // Capacity hard reject — never ACCEPT a generate whose output resolution
-    // exceeds what the biggest capable GPU here can host. Gate on PIXELS vs the
-    // honest, pinned-aware per-card pixel limit (the SAME metric the bot routes
-    // on) — NOT expected_vram_cost, which is the pessimistic activation seed the
-    // runtime clamps and would falsely reject jobs that actually fit. Reject
-    // "wont_fit" so the bot re-routes to a burrow with a bigger GPU.
-    if (admit_kind == "generate") {
-        const auto pl = dispatcher.pixel_limits();
-        double up = 1.0; long w = 0, h = 0;
-        try {   // a malformed numeric here was swallowed by the frame catch-all: no reply at all
-            up = std::max(1.0, static_cast<double>(get_or<float>(q, "hires_upscale", 1.0f)));
-            std::tie(w, h) = priced_generate_size(q, dispatcher);
-        } catch (const std::exception& e) {
-            return err(RefusalCode::BadParams, e.what());
-        }
-        const std::size_t want_px = (w > 0 && h > 0)
-            ? static_cast<std::size_t>(w) * static_cast<std::size_t>(h) : 0;
-        const std::size_t limit = (up > 1.0) ? pl.generate_hires_pixels
-                                             : pl.generate_pixels;
-        if (limit > 0 && want_px > limit) {
-            // STRUCTURAL: no waiting or eviction changes a pixel ceiling. A
-            // B5-aware bot excludes this burrow for the job's lifetime and
-            // terminalizes honestly if every burrow says it; an older bot
-            // never offers such a job here at all (it pre-filters on the same
-            // advertised limit), so the new code is dormant against it.
-            err(RefusalCode::WontFitForever,
-                "requested " + std::to_string(want_px) + " px exceeds the "
-                "largest GPU's " + std::to_string(limit) + " px generate limit "
-                "— route to a burrow with a bigger GPU");
-            return;
-        }
-    }
-
-    // The per-lane budget admission gate that used to run here (idle + resident/cold
-    // overprovision, hard-reject on a full lane) was DELETED with the pull/claim
-    // redesign — the burrow drives placement now, so this path just enqueues and the
-    // lane keys it minted became dead computation. Removed.
-    read_scheduling_fields(q, *job, foxburrow::ServiceTier::Premium);
-    // (Job::priority: first at the next stage boundary)
-    job->set_priority(is_priority_request(q));
-    if (const auto never = refused_no_lane(dispatcher, *job); !never.empty())
-        return err(RefusalCode::WontFitForever, never);
-    if (const auto held = refused_for_training(dispatcher, *job); !held.empty())
-        return err(RefusalCode::WontFit, held);
+    BuildContext ctx{dispatcher, local_job_id(IntakePath::Submit, kind), IntakePath::Submit, session.ns(), params};
+    auto built = build_job(kind, q, std::move(image_bytes), ctx);
+    if (const auto* refusal = std::get_if<Refusal>(&built)) return err(refusal->code, refusal->message);
+    auto job = std::get<std::shared_ptr<foxburrow::Job>>(std::move(built));
     const std::string id = job->id();
     std::unique_lock<std::mutex> admission;
     try {
@@ -2899,7 +3241,7 @@ void ws_handle_submit(WSSession& session,
     ok["type"]          = "submitted";
     ok["req_id"]        = req_id;
     ok["job_id"]        = id;
-    ok["kind"]          = kind_str;
+    ok["kind"]          = std::string(to_wire(kind));
     ok["submitted_at"]  = nlohmann::json(nullptr);
     session.push_json(ok);
 }
@@ -2975,7 +3317,7 @@ void ws_handle_claim(WSSession& session,
                      Dispatcher& dispatcher,
                      const std::string& req_id,
                      const std::string& bot_job_id,
-                     const std::string& kind_str,
+                     ClaimKind kind,
                      const nlohmann::json& params,
                      foxburrow::Epoch attempt_epoch,
                      foxburrow::EncodedImageBytes image_bytes,
@@ -3052,15 +3394,10 @@ void ws_handle_claim(WSSession& session,
     };
 
     const auto q = json_object_to_query_map(params);
-    const std::string id_stem =
-        "ws-" + std::to_string(::getpid()) + "-" +
-        std::to_string(std::chrono::steady_clock::now()
-                       .time_since_epoch().count());
-
     // Resolve the daemon job id to the bot's STABLE job_id when provided, so
     // result delivery, cancel, and the epoch fence all correlate across a
     // reclaim; fall back to a fresh local id for an id-less claim.
-    const std::string job_id = bot_job_id.empty() ? (id_stem + "-gen") : bot_job_id;
+    const std::string job_id = bot_job_id.empty() ? local_job_id(IntakePath::Claim, kind) : bot_job_id;
 
     // PAST ITS DEADLINE: the client has stopped waiting and cancels the attempt, so nothing is started or
     // committed for it (asked at the start, before a job already here is taken up, and at the commit). Only
@@ -3134,7 +3471,7 @@ void ws_handle_claim(WSSession& session,
         if (past_deadline()) { refuse_expired(); return true; }
         // What a training run saved is said before its result is: a bot that
         // was away for the run's end takes the epochs first, then the result.
-        if (kind_str == "train") announce_saved_loras(job_id);
+        if (kind == ClaimKind::Train) announce_saved_loras(job_id);
         auto taken = foxburrow::WorkQueue::Reclaimed::Nothing;
         try {
             taken = foxburrow::WorkQueue::instance().reclaim(job_id);
@@ -3156,7 +3493,7 @@ void ws_handle_claim(WSSession& session,
         ok["type"]          = "claim_ok";
         ok["req_id"]        = req_id;
         ok["job_id"]        = job_id;
-        ok["kind"]          = kind_str;
+        ok["kind"]          = std::string(to_wire(kind));
         ok["phase"]         = "accepted";
         ok["attempt_epoch"] = nlohmann::json{{"gen", attempt_epoch.gen},
                                              {"seq", attempt_epoch.seq}};
@@ -3173,419 +3510,15 @@ void ws_handle_claim(WSSession& session,
         if (take_up_existing()) return;
     }
 
-    std::shared_ptr<foxburrow::Job> job;
-    // Set by the SDXL claim-time host-cache gate: a readiness hint may be
-    // registered under this job id here, and it is withdrawn at the ACCEPT
-    // point (past every refusal), never at the probe.
-    bool hint_burrow_taking_job = false;
-    try {
-        if (kind_str == "tag") {
-            if (image_bytes.empty())
-                return err(RefusalCode::MissingPayload, "tag: expected binary attachment");
-            // (as on submit: no tagger here right now is a capacity miss,
-            // answered at once)
-            if (!dispatcher.tagging_available())
-                return err(RefusalCode::WontFit, "tag: no tagger is available on this burrow right now");
-            job = std::make_shared<foxburrow::TagJob>(
-                job_id,
-                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
-                    foxburrow::ModelSubkind::Tagger,
-                    dispatcher.resolve_tagger_name(get_or<std::string>(q, "model", ""))},
-                std::move(image_bytes), get_or<float>(q, "threshold", 0.2f),
-                std::max(1, get_or<int>(q, "top_k", 250)));
-        } else if (kind_str == "upscale") {
-            if (image_bytes.empty())
-                return err(RefusalCode::MissingPayload, "upscale: expected binary attachment");
-            std::string upscaler = get_or<std::string>(q, "upscaler", "");
-            if (auto why = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::Upscaler, "upscaler", upscaler))
-                return err(why->code, why->text);
-            job = std::make_shared<foxburrow::UpscaleJob>(
-                job_id,
-                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
-                    foxburrow::ModelSubkind::Upscaler,
-                    upscaler},
-                std::move(image_bytes),
-                parse_tile_size(q),
-                std::max(0, get_or<int>(q, "tile_pad", 10)),
-                std::max(0, get_or<int>(q, "tile_batch", 0)));
-        } else if (kind_str == "bgremove") {
-            if (image_bytes.empty())
-                return err(RefusalCode::MissingPayload, "bgremove: expected binary attachment");
-            std::string remover = get_or<std::string>(q, "model", "");
-            if (auto why = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::BgRemover,
-                                             "background remover", remover))
-                return err(why->code, why->text);
-            job = std::make_shared<foxburrow::BgremoveJob>(
-                job_id,
-                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
-                    foxburrow::ModelSubkind::Bgremover,
-                    remover},
-                std::move(image_bytes),
-                get_or<std::string>(q, "format", "rgba"));
-        } else if (kind_str == "embed") {
-            RefusalCode code{};
-            std::string message;
-            job = make_embed_job(dispatcher.registry(), job_id, q, std::move(image_bytes), code, message);
-            if (!job) return err(code, message);
-        } else if (kind_str == "generate" || kind_str == "img2img") {
-            auto p = parse_generate_query(q);
-            q.accept("cold_ok");   // a claim's: consulted only where a cold checkpoint may be refused
-            // The bot writes denoising_strength on every video request, and one
-            // without an input image is a `generate`: there it has nothing to act on.
-            q.accept("denoising_strength");
-            if (kind_str == "img2img") {
-                if (image_bytes.empty())
-                    return err(RefusalCode::MissingPayload,
-                               "img2img: expected binary attachment with init image");
-                p.init_image = std::move(image_bytes);
-                p.denoising_strength =
-                    get_or<float>(q, "denoising_strength", 0.75f);
-            }
-            // Every key a generate takes has been read by here: refused now,
-            // before the gates below can answer cold_model and start a read for
-            // a request that will be refused anyway.
-            if (const auto refusal = unread_params_refusal(q, kind_str); !refusal.empty())
-                return err(RefusalCode::BadParams, refusal);
-            // See the sibling WS submitter: init_image/init_mask are only
-            // populated here, not inside parse_generate_query. Family is
-            // resolved BEFORE the enhance check — that rule is SDXL-specific.
-            // (Intake first: it writes the default model into a request that named none, and the
-            // family is that model's. In the session's namespace.)
-            p.ns = session.ns();
-            if (auto why = validate_models_ready(dispatcher, p))
-                return err(why->code, why->text);
-            foxburrow::ModelFamily family = foxburrow::ModelFamily::SDXL;
-            if (auto entry = dispatcher.registry().find_checkpoint(p.model))
-                family = family_of(entry->kind);
-            // CLAIM-TIME HOST-CACHE GATE (owner directive 3: a job must NEVER
-            // occupy a GPU — or a slot, an accept pin, a fence — waiting on a
-            // checkpoint disk read). SDXL only: it is the one family whose bag
-            // is a host-only master with a probe that costs two stats.
-            //
-            //   Warm            -> accept; the job HOLDS the bag from here to terminal.
-            //   Cold / Loading  -> if the bot said cold_ok=false: refuse with the
-            //                      ETA measured on THIS host and register the read
-            //                      as a HINT under the job id (a job-origin read on
-            //                      the cpu_load lane: prep-class permit, cancellable
-            //                      by the bot, refreshed by its re-hints, counted as
-            //                      drain demand). The bot holds the job in its queue
-            //                      and re-offers when warm_models flips — or finishes
-            //                      it on a burrow that is already warm first.
-            //                      cold_ok absent/true (an older bot, or the bot's
-            //                      force backstop): accept and prep as before.
-            //   HostFull        -> ACCEPT (owner ruling 2026-09-03: a burrow never
-            //                      refuses a claim it is structurally capable of).
-            //                      The prep's own read drives evict_to_fit_, which
-            //                      takes victims in the bot's cache-map order
-            //                      (unwanted first, then least-wanted) and
-            //                      over-budgets by at most this job's own bag when
-            //                      everything left is held. Logged, so the pressure
-            //                      stays visible — the bot relieves it with its map
-            //                      and its dispatch, never by being refused.
-            //   FailedRecently  -> accept: the prep fails with the REAL error and
-            //                      the bot terminalizes through the class map,
-            //                      instead of an ETA loop hiding a broken file.
-            //
-            // All refusals precede the fence commit and the accept gate by
-            // construction, so nothing is poisoned and nothing is held.
-            std::shared_ptr<foxburrow::ModelBase> held_master;
-            if (family == foxburrow::ModelFamily::SDXL) {
-                if (auto entry = dispatcher.registry().find_checkpoint(p.model)) {
-                    const bool cold_ok = get_or<bool>(q, "cold_ok", true);
-                    // A single-permit loader gate runs no hint reads at all
-                    // (SchedulerDriver::try_begin_warm: never the gate's last
-                    // permit), so refusing cold there would hold the job for a
-                    // read that never starts; such a burrow does not advertise
-                    // cold_model/hint either (welcome.features below).
-                    const bool refuse_cold = !cold_ok && dispatcher.cold_claim_refuse()
-                        && foxburrow::model_loader_gate().permits() >= 2;
-                    auto& warmer = dispatcher.host_warmer();
-                    auto pr = warmer.probe_sdxl(*entry, /*kick=*/false);
-                    using PK = foxburrow::HostWarmer::ProbeKind;
-                    // The hint registered for this job on this burrow (the
-                    // bot's, or one a refused claim below registered) is
-                    // dropped at the ACCEPT point — after every gate below has
-                    // passed — not here: a claim that probes Warm can still be
-                    // refused by feasibility, the capacity backstop or the
-                    // per-family ceiling, and a hint cancelled ahead of such a
-                    // refusal left the bot believing it live (no drain demand
-                    // here until its lease/3 refresh re-registered it).
-                    hint_burrow_taking_job = true;
-                    auto note_host_full = [&]() {      // never refuses — logs only
-                        spdlog::warn("[claim] job {} host_full: pool cannot admit '{}' ({} MiB) "
-                                     "beside the masters live jobs hold — ACCEPTING; the prep's "
-                                     "read evicts in the bot's cache-map order and the insert "
-                                     "over-budgets by this job's own bag",
-                                     job_id, p.model, entry->size_bytes >> 20);
-                    };
-                    switch (pr.kind) {
-                        case PK::Warm:
-                            held_master = std::move(pr.master);
-                            break;
-                        case PK::Cold:
-                        case PK::Loading:
-                            if (refuse_cold) {
-                                // A HINT under the job id, not a bare kick: a bare kick
-                                // was uncancellable (cancel_hint matches hints by id),
-                                // so across passes one job could leave several burrows
-                                // reading a file it never ran on. As a hint the bot's
-                                // cancel reaches the queued read, its re-hints refresh
-                                // the lease, and it counts as drain demand exactly like
-                                // a bot-sent hint.
-                                const auto hk = warmer.set_hint(
-                                    job_id, entry->name, foxburrow::HostWarmer::kClaimHintTtlMs);
-                                if (hk.state == "warm") {
-                                    // Landed between the probe and the hint: take it.
-                                    auto pr2 = warmer.probe_sdxl(*entry, /*kick=*/false);
-                                    if (pr2.kind == PK::Warm) { held_master = std::move(pr2.master); break; }
-                                }
-                                // The hint's own probe can answer what the first one
-                                // did not (a peer's reservation landed in between): a
-                                // read that CANNOT start here. A cold_model refusal
-                                // would tell the bot to wait on it and cool the pair
-                                // for an ETA nothing will meet — the WARMER's read
-                                // cannot begin, and no eviction order changes that.
-                                // So host_full is ACCEPTED: the accepted job's own
-                                // prep reads it and the pool makes room for that bag
-                                // (evict_to_fit_, bot's map order). A recent failure
-                                // is accepted too, so the prep fails with the real
-                                // error class.
-                                if (hk.state == "host_full") { note_host_full(); break; }
-                                if (hk.state == "failed") break;
-                                const int eta = hk.eta_ms > 0 ? hk.eta_ms : pr.eta_ms;
-                                spdlog::info("[claim] job {} refused cold_model: '{}' not in host RAM "
-                                             "(hint {}, eta {} ms)", job_id, p.model, hk.state, eta);
-                                // The registered hint's read is now loading/pending:
-                                // advertise it in the next frame, as the WS hint
-                                // handler does, instead of at the heartbeat — the
-                                // bot skips a burrow whose frame shows the read.
-                                dispatcher.fire_status_dirty();
-                                return err(RefusalCode::ColdModel,
-                                    "checkpoint '" + p.model + "' is not in host RAM on this burrow ("
-                                    + (pr.kind == PK::Loading ? "read in flight" : "read " + hk.state)
-                                    + "); re-offer when warm",
-                                    eta, hk.state);
-                            }
-                            break;
-                        case PK::HostFull:
-                            note_host_full();
-                            break;
-                        case PK::FailedRecently:
-                        case PK::Unsupported:
-                            break;
-                    }
-                }
-            }
-            // (Retention heat is recorded just before accept_gate().accept()
-            // below — past EVERY refusal, not only the cold-model gate here;
-            // round-6 audit.)
-            job = std::make_shared<foxburrow::GenerateJob>(
-                job_id, family, std::move(p));
-            if (held_master) job->add_hold(std::move(held_master));
-        } else if (kind_str == "train") {
-            // LoRA training. The claim lists its pictures (dataset.images),
-            // which were sent beforehand over this connection, each by its
-            // hash; the list fixes the buckets and the whole step schedule
-            // here, so the job's stage graph and every plan know their shapes
-            // before anything is decoded.
-            foxburrow::TrainRequestKeys request_keys(params);
-            auto train = foxburrow::parse_train_params(params);
-            train.ns = session.ns();   // (its init LoRA and its saves are its namespace's)
-            // SDXL trains against the UNet generation keeps resident, fp8
-            // where [sdxl] fp8 promotes it. Anima's base is never fp8 here.
-            if (!train.allow_fp8_base && train.family == foxburrow::ModelFamily::SDXL
-                && foxburrow::runtime_tuning().sdxl.fp8_enabled)
-                throw JobFailure(ErrorReason::RequestInvalid,
-                    "invalid training request: this burrow keeps the SDXL base in fp8 "
-                                         "and the request does not allow an fp8 base");
-            // The job id names a directory; refuse one that is not a plain name.
-            (void)foxburrow::train_job_directory(job_id);
-            // (Each picture this claim lists is marked as in use as the list
-            // is read, before the sweep below.)
-            std::shared_ptr<foxburrow::TrainDataset> dataset;
-            try {
-                dataset = std::make_shared<foxburrow::TrainDataset>(
-                    foxburrow::train_dataset_from_pictures(params["dataset"]["images"], train));
-            } catch (const foxburrow::TrainPicturesMissing& e) {
-                // Pictures that are not here (the claim came before they
-                // did, or the sweep took them since the bot asked): the
-                // bot sends them and claims again. Anything else the list
-                // has wrong is the request's (bad_params, below).
-                return err(RefusalCode::MissingPictures, e.what());
-            }
-            // (the keys this handler reads from the claim itself, for a job of any kind)
-            request_keys.refuse_unread({"gpu", "priority", "tier", "queued_ms_ago", "urgency_budget_ms"});
-            {
-                const auto live = live_training();
-                auto pictures = live.pictures;
-                for (const auto& image : dataset->images) pictures.insert(image.sha256);
-                const auto swept = foxburrow::sweep_train_data(
-                    std::chrono::hours(foxburrow::training_tuning().retention_hours), live.jobs, pictures);
-                if (swept) spdlog::info("[train] retention sweep removed {} file(s)", swept);
-            }
-            auto entry = dispatcher.registry().find_checkpoint(train.model);
-            if (!entry) {
-                dispatcher.registry().prioritize_known(train.model);
-                return err(RefusalCode::ModelNotReady, "checkpoint '" + train.model
-                    + "' is not available (unknown or not finished hashing)");
-            }
-            if (!foxburrow::sha256_is_requested(train.model_sha256, entry->sha256))
-                return err(RefusalCode::ModelNotReady, "checkpoint '" + train.model + "' on this burrow is file "
-                    + entry->sha256 + ", not the requested " + train.model_sha256);
-            if (family_of(entry->kind) != train.family)
-                return err(RefusalCode::BadParams, "checkpoint '" + train.model
-                    + "' does not belong to the requested training family");
-            const auto capability = foxburrow::Capability::train_of(train.family);
-            const auto trainers = dispatcher.total_for_capability(capability, /*subtract_running=*/false);
-            if (trainers == 0)
-                // (named by the family's word and "_train", as the configuration
-                // file's allow_capabilities would have it, whether or not the
-                // family is one that can be trained on)
-                return err(RefusalCode::WontFitForever, "no card on this burrow is allowed '"
-                    + std::string(foxburrow::family_to_string(train.family)) + "_train'");
-            std::size_t training = 0;
-            for (const auto& other : foxburrow::WorkQueue::instance().list_jobs()) {
-                const auto state = other->state();
-                // (Not this job itself: a claim for a job that is still
-                // running here is its bot finding it again, after a restart
-                // or a lost connection. WorkQueue::submit keeps the running
-                // job and the claim only points its reports at this session.)
-                if (other->id() == job_id) continue;
-                if (other->kind() == foxburrow::JobKind::Train && state != foxburrow::JobState::Done
-                    && state != foxburrow::JobState::Failed && state != foxburrow::JobState::Cancelled)
-                    ++training;
-            }
-            if (training >= trainers)
-                return err(RefusalCode::WontFit, "every training card on this burrow already has a training job",
-                           /*retry_after_ms=*/60000);
-            // `resume`: the run's own committed state on this burrow is gone
-            // on from when there is one, and the run starts from its
-            // beginning (or from the LoRA the claim names) when there is not.
-            // The bot does not know whether this burrow still has the state,
-            // and is not to find out by being refused. The state is the
-            // claimed job's own: a run is one queue id for its whole life.
-            if (!train.resume_job.empty() && train.resume_job != job_id)
-                return err(RefusalCode::BadParams, "invalid training request: resume.job is the claimed job's own id");
-            std::int64_t resume_step = 0;
-            if (!train.resume_job.empty()) {
-                try { resume_step = foxburrow::train::read_train_state_step(train); }
-                catch (const std::exception& e) {
-                    spdlog::info("[train] job={} has nothing to continue ({}): starting from its beginning",
-                                 job_id, e.what());
-                    // (the list is the state's: of the job the state is of)
-                    foxburrow::forget_train_saved(train.resume_job);
-                    train.resume_job.clear();
-                }
-            }
-            // Where the run begins. A committed state of it here comes first
-            // (found above); without one, a request that says where it had
-            // got to elsewhere (`start`) goes on from that step, from the
-            // LoRA it names.
-            //
-            // (A state here that is OLDER than where the request says the run
-            // had got to is not gone on from: the run went elsewhere after
-            // this burrow last had it, and going back to that state would do
-            // again, under the same names, the epochs done since.)
-            if (!train.resume_job.empty() && !train.init_lora.empty() && train.start_step > resume_step) {
-                spdlog::info("[train] job={} has a committed state at step {}, and the run had got to step {} "
-                             "elsewhere: going on from the LoRA of that step", job_id, resume_step, train.start_step);
-                foxburrow::forget_train_saved(train.resume_job);
-                train.resume_job.clear();
-                resume_step = 0;
-            }
-            if (!train.resume_job.empty()) {
-                train.start_step = 0;
-            } else if (train.start_step > 0) {
-                if (train.init_lora.empty())
-                    return err(RefusalCode::BadParams, "invalid training request: start.step needs the init_lora it goes on from");
-                if (train.start_step >= static_cast<std::int64_t>(dataset->steps.size()))
-                    return err(RefusalCode::BadParams, "invalid training request: start.step is at or beyond the run's last step");
-                resume_step = train.start_step;
-            }
-            // A LoRA to continue must be here now: found missing only at
-            // preparation, the job would fail after loading the base model.
-            // (One the bot has just sent is Ready when its upload is answered: adopt_written.)
-            if (!train.init_lora.empty() && train.resume_job.empty()
-                && dispatcher.registry().private_lora_files(train.init_lora, foxburrow::Viewer::of(train.ns)).empty())
-                return err(RefusalCode::NoInitLora, "the LoRA to continue from (sha256 " + train.init_lora
-                    + ") is not among this burrow's private LoRAs");
-            job = std::make_shared<foxburrow::TrainJob>(job_id, std::move(train), std::move(dataset),
-                                                        resume_step);
-        }
-    } catch (const std::exception& e) {
-        return err(RefusalCode::BadParams, e.what());
-    }
-    if (auto it = q.find("gpu"); job && it != q.end()) {
-        const int lane = get_or<int>(q, "gpu", -1);
-        if (lane < 0 || lane >= static_cast<int>(foxburrow::Gpus::instance().lane_count()))
-            return err(RefusalCode::BadParams, "gpu lane is out of range");
-        job->set_pinned_gpu(lane);
-    }
-    // (a training request's params are nested objects, read as JSON: train_dataset.cpp checks its own)
-    if (job && kind_str != "train")
-        if (const auto refusal = unread_params_refusal(q, kind_str); !refusal.empty())
-            return err(RefusalCode::BadParams, refusal);
-    if (!job)
-        return err(RefusalCode::UnknownKind, "claim: unsupported kind '" + kind_str + "'");
-
-    // FEASIBILITY (§7.8 lattice) + AOC (§7.7 three-caps): admission routed through
-    // the spec modules. The lattice's fleet_max check (peak > largest GPU)
-    // reproduces the honest pixel gate; AOC is fed lenient (resident-bypass cap3,
-    // wide deadlines) so a fresh claim — already coarse-routed by the bot — never
-    // false-rejects, while the feasibility predicate stays authoritative.
-    if (kind_str == "generate" || kind_str == "img2img") {
-        const auto pl = dispatcher.pixel_limits();
-        double up = 1.0; long w = 0, h = 0;
-        try {   // a malformed numeric here was swallowed by the frame catch-all: no reply at all
-            up = std::max(1.0, static_cast<double>(get_or<float>(q, "hires_upscale", 1.0f)));
-            std::tie(w, h) = priced_generate_size(q, dispatcher);
-        } catch (const std::exception& e) {
-            return err(RefusalCode::BadParams, e.what());
-        }
-        const double want_px = (w > 0 && h > 0)
-            ? static_cast<double>(w) * static_cast<double>(h) : 0.0;
-        const double limit = (up > 1.0) ? static_cast<double>(pl.generate_hires_pixels)
-                                        : static_cast<double>(pl.generate_pixels);
-
-        foxburrow::FeasInputs fi;
-        fi.peak_resident_bytes = want_px;                                  // consistent "pixel" basis
-        fi.largest_gpu_capacity_bytes = limit > 0 ? limit : 1e18;
-        foxburrow::GpuFitView fit; fit.free_bytes = fi.largest_gpu_capacity_bytes;
-        fi.fleet_fit = {{fit}};
-        foxburrow::GpuHorizonView hv; hv.evict_deadline_abs_ms = 1e18;     // fresh claim: ample horizon
-        fi.fleet_horizon = {{hv}};
-
-        // EVERY AoC cap is hardwired to pass here, and always has been: cap3 is
-        // bypassed outright and cap1/cap2 get 1e18 sentinels. So the only thing
-        // this call can decide is the FEASIBILITY level — whether the request
-        // exceeds the largest GPU — and the "(feasibility lattice)" branch below
-        // is unreachable by construction.
-        //
-        // Left calling Broker::admit rather than gutted: the Broker is the live
-        // composition point for these modules (place / urgency / on_model_use
-        // are all called for real), and removing its admission surface to make
-        // one call site honest is the wrong trade. What is fixed is the LIE — a
-        // rejection message that named a mechanism this call cannot exercise.
-        foxburrow::AocInputs ai;
-        ai.model_already_resident = true;          // cap3 bypass (coarse-routed already)
-        ai.demand_weighted_share_bpms = 1e18; ai.bytes_needed_by_ms = 1e18;  // cap1 lenient
-        ai.evict_deadline_abs_ms = 1e18;                                      // cap2 lenient
-
-        const auto dec = foxburrow::broker_instance().admit(fi, ai);
-        if (!dec.admit) {
-            // ExceedsLargestGpu is STRUCTURAL — the card ceiling does not move.
-            // Anything else is transient pressure: evictable in principle, so
-            // refuse with an ETA rather than forever.
-            if (dec.feas == foxburrow::FeasLevel::ExceedsLargestGpu)
-                return err(RefusalCode::WontFitForever,
-                    "requested " + std::to_string((long)want_px) + " px exceeds this "
-                    "burrow's " + std::to_string((long)limit) + " px limit");
-            return err(RefusalCode::WontFit,
-                "requested " + std::to_string((long)want_px) + " px does not fit "
-                "any GPU on this burrow right now",
-                /*retry_after_ms=*/5000);
-        }
-    }
+    // The job (build_job): every refusal that needs no admission lease is answered there. A readiness hint the
+    // SDXL host-cache gate registered under this job id is withdrawn at the ACCEPT point (past every refusal),
+    // never at the probe.
+    BuildContext ctx{dispatcher, job_id, IntakePath::Claim, session.ns(), params};
+    auto built = build_job(kind, q, std::move(image_bytes), ctx);
+    if (const auto* refusal = std::get_if<Refusal>(&built))
+        return err(refusal->code, refusal->message, refusal->retry_after_ms, refusal->state);
+    auto job = std::get<std::shared_ptr<foxburrow::Job>>(std::move(built));
+    const bool hint_burrow_taking_job = ctx.hint_registered;
 
     // Capacity inspection and the eventual queue insertion are one admission
     // transaction. Without this lease, concurrent WS handlers can all observe
@@ -3620,12 +3553,7 @@ void ws_handle_claim(WSSession& session,
     // (A job this burrow already has never gets here: it is taken up at the
     // top of this function. A text embed holds no slot either:
     // Job::counts_toward_main_lane.)
-    // (Job::priority: first at the next stage boundary, admitted past the caps below)
-    job->set_priority(is_priority_request(q));
-    if (const auto never = refused_no_lane(dispatcher, *job); !never.empty())
-        return err(RefusalCode::WontFitForever, never);
-    if (const auto held = refused_for_training(dispatcher, *job); !held.empty())
-        return err(RefusalCode::WontFit, held, /*retry_after_ms=*/30000);
+    // (Job::priority, set by build_job: first at the next stage boundary, admitted past the caps below)
     if (job->counts_toward_main_lane()) {
         const int ovp = dispatcher.config().overprovision_slots;
         const std::size_t cap = dispatcher.total_main_lane()
@@ -3746,10 +3674,6 @@ void ws_handle_claim(WSSession& session,
         }
     }
 
-    // (a training job defaults to Free: it never forces placement ahead of interactive work unless the
-    // bot says so)
-    read_scheduling_fields(q, *job, kind_str == "train" ? foxburrow::ServiceTier::Free
-                                                         : foxburrow::ServiceTier::Premium);
     const std::string id = job->id();
 
     std::lock_guard delivery_lock(job_delivery_mutex(id));
@@ -3821,7 +3745,7 @@ void ws_handle_claim(WSSession& session,
     ok["type"]          = "claim_ok";
     ok["req_id"]        = req_id;
     ok["job_id"]        = id;
-    ok["kind"]          = kind_str;
+    ok["kind"]          = std::string(to_wire(kind));
     ok["phase"]         = "accepted";   // §7.2.2: claim_ok carries phase=ACCEPTED
     ok["attempt_epoch"] = nlohmann::json{{"gen", attempt_epoch.gen},
                                          {"seq", attempt_epoch.seq}};
@@ -3830,7 +3754,7 @@ void ws_handle_claim(WSSession& session,
     // A training run that is continued from the state it saved before this
     // burrow was restarted: what it had saved by then is said again (see
     // announce_saved_loras).
-    if (kind_str == "train") announce_saved_loras(id);
+    if (kind == ClaimKind::Train) announce_saved_loras(id);
 }
 
 // WHAT THIS BURROW CAN DO, as a status frame and a welcome both say it: the ops, the models by group,
@@ -5848,6 +5772,28 @@ bool handle_private_lora_upload(tcp::socket& socket,
 // (OFF the io strand). Binary frames retain the completed Beast allocation;
 // text frames alone are materialized as strings for JSON parsing.
 // ---------------------------------------------------------------------------
+// A claim or submit of a kind this burrow does not know: answered at once with unknown_kind. Its binary part,
+// when it announced one, is read and dropped (Awaiting::Discard), so it is not answered a second time as an
+// unexpected binary frame. (Nothing waits for it when another frame's payload is still awaited: that one's
+// own submit_inflight rules apply to the next binary frame.)
+static void refuse_unknown_kind(WSSession& session, const char* frame_type, const std::string& req_id,
+                                const std::string& job_id, std::size_t payload_bytes, const std::string& message) {
+    if (payload_bytes > 0 && !session.has_pending_submit()) {
+        WSSession::PendingSubmit p;
+        p.awaiting       = WSSession::Awaiting::Discard;
+        p.req_id         = req_id;
+        p.expected_bytes = payload_bytes;
+        session.set_pending_submit(std::move(p));
+    }
+    nlohmann::json e;
+    e["type"]    = frame_type;
+    e["req_id"]  = req_id;
+    e["code"]    = std::string(to_wire(RefusalCode::UnknownKind));
+    if (!job_id.empty()) e["job_id"] = job_id;
+    e["message"] = message;
+    session.push_json(e);
+}
+
 static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                               EventBus& events, bool binary, std::string data,
                               foxburrow::EncodedImageBytes payload,
@@ -5877,33 +5823,36 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             session->push_json(err);
             return;
         }
-        if (pending->is_picture) {
-            nlohmann::json a;
-            a["type"]   = "train_picture_stored";
-            a["req_id"] = pending->req_id;
-            a["sha256"] = pending->params.value("sha256", std::string{});
-            try {
-                foxburrow::store_train_picture(a["sha256"].get<std::string>(), payload.data(), payload.size());
-                a["ok"] = true;
-            } catch (const std::exception& e) {
-                a["ok"] = false;
-                a["error"] = e.what();
+        switch (pending->awaiting) {
+            case WSSession::Awaiting::Picture: {
+                nlohmann::json a;
+                a["type"]   = "train_picture_stored";
+                a["req_id"] = pending->req_id;
+                a["sha256"] = pending->picture_sha256;
+                try {
+                    foxburrow::store_train_picture(pending->picture_sha256, payload.data(), payload.size());
+                    a["ok"] = true;
+                } catch (const std::exception& e) {
+                    a["ok"] = false;
+                    a["error"] = e.what();
+                }
+                session->push_json(a);
+                return;
             }
-            session->push_json(a);
-            return;
-        }
-        if (pending->is_claim) {
-            session->run_detached([clock = ClaimClock{arrived, pending->reply_within}, p = std::move(*pending),
-                                   self = session->shared_from_this(), &dispatcher, payload = std::move(payload)] {
-                ws_handle_claim(*self, dispatcher, p.req_id, p.job_id, p.kind_str, p.params, p.attempt_epoch,
-                                payload, clock);
-            });
-        } else {
-            ws_handle_submit(*session, dispatcher,
-                             pending->req_id,
-                             pending->kind_str,
-                             pending->params,
-                             std::move(payload));
+            case WSSession::Awaiting::Claim:
+                session->run_detached([clock = ClaimClock{arrived, pending->reply_within}, p = std::move(*pending),
+                                       self = session->shared_from_this(), &dispatcher,
+                                       payload = std::move(payload)] {
+                    ws_handle_claim(*self, dispatcher, p.req_id, p.job_id, p.kind, p.params, p.attempt_epoch,
+                                    payload, clock);
+                });
+                return;
+            case WSSession::Awaiting::Submit:
+                ws_handle_submit(*session, dispatcher, pending->req_id, pending->kind, pending->params,
+                                 std::move(payload));
+                return;
+            case WSSession::Awaiting::Discard:   // (its frame was answered when it was refused)
+                return;
         }
         return;
     }
@@ -6383,11 +6332,10 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         if (!bytes) return refuse("train_picture: payload_bytes is missing");
         if (session->has_pending_submit()) return refuse("a previous frame is still awaiting its binary frame");
         WSSession::PendingSubmit p;
+        p.awaiting       = WSSession::Awaiting::Picture;
         p.req_id         = req_id;
-        p.kind_str       = "train_picture";
-        p.params         = nlohmann::json{{"sha256", sha256}};
+        p.picture_sha256 = sha256;
         p.expected_bytes = bytes;
-        p.is_picture     = true;
         session->set_pending_submit(std::move(p));
     } else if (type == "claim") {
         // PULL/CREDIT redesign: bot -> burrow claim.
@@ -6420,8 +6368,9 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                 return;
             }
         }
-        std::string kind_str = jstr(j, "kind");
-        if (kind_str.empty()) kind_str = "generate";
+        std::string kind_word = jstr(j, "kind");
+        if (kind_word.empty()) kind_word = "generate";
+        const auto kind = claim_kind_from_wire(kind_word);
         nlohmann::json params = nlohmann::json::object();
         if (auto it = j.find("params"); it != j.end() && it->is_object()) params = *it;
         // job_id is the bot's stable id (string or number).
@@ -6451,6 +6400,11 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         }
         const std::size_t cbytes =
             static_cast<std::size_t>(std::max(0LL, jnum(j, "payload_bytes", 0)));
+        if (!kind) {
+            refuse_unknown_kind(*session, "claim_error", req_id, job_id, cbytes,
+                                "claim: unsupported kind '" + kind_word.substr(0, 64) + "'");
+            return;
+        }
         if (cbytes > 0) {
             // Binary-bearing claim (upscale/bgremove/
             // img2img): stash and wait for the binary frame.
@@ -6464,25 +6418,25 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                 return;
             }
             WSSession::PendingSubmit p;
+            p.awaiting       = WSSession::Awaiting::Claim;
             p.req_id         = req_id;
-            p.kind_str       = kind_str;
+            p.kind           = *kind;
             p.params         = std::move(params);
             p.expected_bytes = cbytes;
-            p.is_claim       = true;
             p.job_id         = job_id;
             p.attempt_epoch  = attempt;
             p.reply_within   = reply_within;
             session->set_pending_submit(std::move(p));
         } else {
             session->run_detached([clock = ClaimClock{arrived, reply_within}, self = session->shared_from_this(),
-                                   &dispatcher, req_id, job_id, kind_str, params = std::move(params), attempt] {
-                ws_handle_claim(*self, dispatcher, req_id, job_id, kind_str, params, attempt, {}, clock);
+                                   &dispatcher, req_id, job_id, kind = *kind, params = std::move(params), attempt] {
+                ws_handle_claim(*self, dispatcher, req_id, job_id, kind, params, attempt, {}, clock);
             });
         }
     } else if (type.rfind("submit_", 0) == 0) {
-        // submit_generate / submit_img2img /
-        // submit_upscale / submit_tag / submit_bgremove.
-        const std::string kind_str = type.substr(7);
+        // submit_generate / submit_img2img / submit_upscale / submit_tag / submit_bgremove / submit_embed.
+        const std::string kind_word = type.substr(7);
+        const auto kind = claim_kind_from_wire(kind_word);
         const std::string req_id   = jstr(j, "req_id");
         {
             // Typed reads (round-6), same reason as the claim frame.
@@ -6502,6 +6456,11 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         }
         const std::size_t bytes =
             static_cast<std::size_t>(std::max(0LL, jnum(j, "payload_bytes", 0)));
+        if (!kind) {
+            refuse_unknown_kind(*session, "submit_error", req_id, {}, bytes,
+                                "unrecognized submit kind: " + kind_word.substr(0, 64));
+            return;
+        }
         nlohmann::json params = nlohmann::json::object();
         if (auto it = j.find("params"); it != j.end() && it->is_object()) params = *it;
         if (bytes > 0) {
@@ -6518,14 +6477,14 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                 return;
             }
             WSSession::PendingSubmit p;
+            p.awaiting       = WSSession::Awaiting::Submit;
             p.req_id         = req_id;
-            p.kind_str       = kind_str;
+            p.kind           = *kind;
             p.params         = std::move(params);
             p.expected_bytes = bytes;
             session->set_pending_submit(std::move(p));
         } else {
-            ws_handle_submit(*session, dispatcher,
-                             req_id, kind_str, params, {});
+            ws_handle_submit(*session, dispatcher, req_id, *kind, params, {});
         }
     } else {
         nlohmann::json err;
@@ -7384,14 +7343,15 @@ void handle_one_request(
                 return p;
             };
             const std::string job_kind = kind_of(path_only);
-            const bool is_sync_kind =
-                (job_kind == "generate" || job_kind == "img2img"
-                 || job_kind == "upscale" || job_kind == "bgremove");
+            const auto path_kind = claim_kind_from_wire(job_kind);
+            const bool is_sync_kind = path_kind
+                && (*path_kind == ClaimKind::Generate || *path_kind == ClaimKind::Img2Img
+                    || *path_kind == ClaimKind::Upscale || *path_kind == ClaimKind::BgRemove);
             // A bare "/<kind>" path (NOT under /jobs/): POST for all; GET for
             // generate (mirrors GET /jobs/generate — the no-body sync case).
             const bool is_bare_sync = is_sync_kind && (path_only == "/" + job_kind)
                 && (req.method() == http::verb::post
-                    || (req.method() == http::verb::get && job_kind == "generate"));
+                    || (req.method() == http::verb::get && *path_kind == ClaimKind::Generate));
             const bool is_jobs_post = ((req.method() == http::verb::post) &&
                                         path_only.rfind("/jobs/", 0) == 0)
                                     || ((req.method() == http::verb::get) &&
@@ -7402,8 +7362,6 @@ void handle_one_request(
             const bool is_jobs_del  = (req.method() == http::verb::delete_) &&
                                        (path_only.rfind("/jobs/", 0) == 0);
             if (is_jobs_post) {
-                const std::string kind_str = job_kind;
-
                 // All POST /jobs go through the foxburrow-cpp architecture
                 // (WorkQueue + SchedulerDriver + per-Gpu GpuRunner). Each
                 // kind builds a typed Job subclass and submits to the
@@ -7415,79 +7373,8 @@ void handle_one_request(
                         const auto write_result = [&](
                             std::shared_ptr<foxburrow::Job> j)
                         {
-                            // Honest-capacity hard reject. Per direction "Job
-                            // comes in, job gets a GPU. PERIOD. If it cannot get
-                            // a GPU IMMEDIATELY, it MUST BE HARD REJECTED." We
-                            // do NOT enqueue work that can't run right now —
-                            // the bot's `error_class` retry path re-submits
-                            // when a slot frees up (and the daemon's max_
-                            // concurrent push signals exactly when that is).
-                            // kind="generate" / "img2img" share the generate
-                            // pool; others are kind-specific.
-                            const std::string admit_kind =
-                                (kind_str == "img2img") ? "generate" : kind_str;
-                            // Capacity hard reject (mirror of the WS submit path):
-                            // reject "wont_fit" only if the generate's output
-                            // resolution exceeds the biggest GPU's honest pixel
-                            // limit — i.e. it cannot fit even after FULL eviction
-                            // (minus pinned). Pixels vs the gate-coefficient limit,
-                            // never the pessimistic activation seed.
-                            if (admit_kind == "generate") {
-                                const auto pl = dispatcher.pixel_limits();
-                                const double up = std::max(1.0, static_cast<double>(
-                                    get_or<float>(q, "hires_upscale", 1.0f)));
-                                // kDefaultGenWidth/Height, NOT bare 1024 — this
-                                // was the last pixel pre-check still using the
-                                // literals those constants were introduced to
-                                // retire. parse_generate_query defaults to
-                                // 640x768 (491,520 px) while this rejected
-                                // against 1,048,576, so a dimension-less REST
-                                // generate on a burrow whose limit falls between
-                                // the two got a 503 wont_fit while the
-                                // byte-identical WS submit was accepted.
-                                // (the size the job renders, as the WS paths price it; a
-                                // malformed number is the client's bad_params)
-                                long w = 0, h = 0;
-                                try {
-                                    std::tie(w, h) = priced_generate_size(q, dispatcher);
-                                } catch (const std::exception& e) {
-                                    http::response<http::string_body> r{http::status::bad_request, req.version()};
-                                    r.set(http::field::content_type, "application/json");
-                                    r.set(http::field::server, "foxburrow-cpp");
-                                    nlohmann::json body;
-                                    body["status"] = "rejected";
-                                    put_failure(body, {foxburrow::ErrorReason::RequestInvalid, e.what()});
-                                    r.body() = body.dump();
-                                    r.prepare_payload();
-                                    write_http(socket, r, ec);
-                                    return;
-                                }
-                                const std::size_t want_px = (w > 0 && h > 0)
-                                    ? static_cast<std::size_t>(w) * static_cast<std::size_t>(h) : 0;
-                                const std::size_t limit = (up > 1.0) ? pl.generate_hires_pixels
-                                                                     : pl.generate_pixels;
-                                if (limit > 0 && want_px > limit) {
-                                    http::response<http::string_body> r{
-                                        http::status::service_unavailable, req.version()};
-                                    r.set(http::field::content_type, "application/json");
-                                    r.set(http::field::server, "foxburrow-cpp");
-                                    r.set("X-Foxburrow-Reject", "wont-fit");
-                                    nlohmann::json e;
-                                    e["status"] = "rejected";
-                                    put_failure(e, {foxburrow::ErrorReason::TooLargeHere,
-                                                    "image too large for any GPU on this burrow"});
-                                    r.body() = e.dump();
-                                    r.prepare_payload();
-                                    write_http(socket, r, ec);
-                                    return;
-                                }
-                            }
-                            // The "Y MODEL" GPU-truth admission gate that used to live here
-                            // (per-lane idle/overprovision check, resident-vs-cold lane budget)
-                            // was DELETED with the pull/claim redesign — the burrow now drives
-                            // placement (credit, claim CAS), so this path just enqueues. Its
-                            // leftovers (lane_keys + a `resident` scan) survived as pure dead
-                            // computation on every submit and are now removed.
+                            // (Every refusal, the pixel ceiling and the lanes included, was answered by
+                            // build_job, as a claim's and a pushed submit's are.)
                             // Clamp BOTH ends: a caller-supplied wait_timeout with no
                             // upper bound pins this (blocking) io thread — which also
                             // pumps WebSocket sessions — for as long as the client asks.
@@ -7495,28 +7382,6 @@ void handle_one_request(
                                 std::chrono::steady_clock::now()
                                 + std::chrono::milliseconds(
                                     std::clamp(get_or<int>(q, "wait_timeout", 60000), 1, 120000));
-                            read_scheduling_fields(q, *j, foxburrow::ServiceTier::Premium);
-                            // (the same refusal as a claim or a pushed submit gets)
-                            const auto never = refused_no_lane(dispatcher, *j);
-                            if (const auto held = never.empty() ? refused_for_training(dispatcher, *j) : never;
-                                !held.empty()) {
-                                http::response<http::string_body> r{
-                                    http::status::service_unavailable, req.version()};
-                                r.set(http::field::content_type, "application/json");
-                                r.set(http::field::server, "foxburrow-cpp");
-                                r.set("X-Foxburrow-Reject", never.empty() ? "wont-fit" : "wont-fit-forever");
-                                nlohmann::json e;
-                                e["status"] = "rejected";
-                                // (no lane for the job at all: no card here ever runs it; a training request
-                                // no card here may train now: the same accept refusal a claim gets)
-                                put_failure(e, {never.empty() ? foxburrow::ErrorReason::AcceptRefused
-                                                              : foxburrow::ErrorReason::WontFitForever,
-                                                held});
-                                r.body() = e.dump();
-                                r.prepare_payload();
-                                write_http(socket, r, ec);
-                                return;
-                            }
                             {
                                 auto admission = foxburrow::WorkQueue::instance().acquire_admission();
                                 std::lock_guard delivery_lock(job_delivery_mutex(j->id()));
@@ -7571,208 +7436,19 @@ void handle_one_request(
                             write_http(socket, r, ec);
                         };
 
-                        auto body_bytes = foxburrow::EncodedImageBytes::take_string(
-                            std::move(req.body()));
-                        std::shared_ptr<foxburrow::Job> rest_job;
-                        // (an upscale or bgremove names its unit, or is given the default; refused at
-                        // once when that unit is not ready, as on the websocket)
-                        std::string side_unit;
-                        std::optional<IntakeRefusal> side_refusal;
-                        if (kind_str == "upscale") {
-                            side_unit = get_or<std::string>(q, "upscaler", "");
-                            side_refusal = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::Upscaler,
-                                                             "upscaler", side_unit);
-                        } else if (kind_str == "bgremove") {
-                            side_unit = get_or<std::string>(q, "model", "");
-                            side_refusal = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::BgRemover,
-                                                             "background remover", side_unit);
-                        }
-                        if (side_refusal) {
-                            http::response<http::string_body> r{http::status::bad_request, req.version()};
-                            r.set(http::field::content_type, "application/json");
-                            r.body() = json_dump(nlohmann::json{{"error", side_refusal->text},
-                                                                {"code", std::string(to_wire(side_refusal->code))}});
-                            r.prepare_payload();
-                            write_http(socket, r, ec);
-                            if (ec || !req.keep_alive()) break;
-                            continue;
-                        }
-                        if (kind_str == "tag" && !dispatcher.tagging_available()) {
-                            // (as on the websocket: no tagger here right now is
-                            // a capacity miss, answered at once and in words)
-                            http::response<http::string_body> r{
-                                http::status::service_unavailable, req.version()};
-                            r.set(http::field::content_type, "application/json");
-                            r.set(http::field::server, "foxburrow-cpp");
-                            r.set("X-Foxburrow-Reject", "wont-fit");
-                            nlohmann::json e;
-                            e["status"] = "rejected";
-                            put_failure(e, {foxburrow::ErrorReason::AcceptRefused,
-                                            "tag: no tagger is available on this burrow right now"});
-                            r.body() = e.dump();
-                            r.prepare_payload();
-                            write_http(socket, r, ec);
-                            return;
-                        }
-                        if (kind_str == "tag") {
-                            rest_job = std::make_shared<foxburrow::TagJob>(
-                                "rest-tag-" + std::to_string(::getpid()) + "-"
-                                + std::to_string(std::chrono::steady_clock::now()
-                                    .time_since_epoch().count()),
-                                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
-                                    foxburrow::ModelSubkind::Tagger,
-                                    dispatcher.resolve_tagger_name(get_or<std::string>(q, "model", ""))},
-                                std::move(body_bytes),
-                                get_or<float>(q, "threshold", 0.2f),
-                                std::max(1, get_or<int>(q, "top_k", 250)));
-                        } else if (kind_str == "upscale") {
-                            rest_job = std::make_shared<foxburrow::UpscaleJob>(
-                                "rest-upscale-" + std::to_string(::getpid()) + "-"
-                                + std::to_string(std::chrono::steady_clock::now()
-                                    .time_since_epoch().count()),
-                                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
-                                    foxburrow::ModelSubkind::Upscaler,
-                                    side_unit},
-                                std::move(body_bytes),
-                                parse_tile_size(q),
-                                std::max(0, get_or<int>(q, "tile_pad", 10)),
-                                std::max(0, get_or<int>(q, "tile_batch", 0)));
-                        } else if (kind_str == "generate" || kind_str == "img2img") {
-                            // parse_generate_query fills the full canonical
-                            // GenerateParams; submit it directly.
-                            auto p = parse_generate_query(q);
-                            if (kind_str == "img2img") {
-                                if (body_bytes.empty()) {
-                                    http::response<http::string_body> r{
-                                        http::status::bad_request, req.version()};
-                                    r.set(http::field::content_type, "application/json");
-                                    r.body() = R"({"error":"img2img requires binary attachment"})";
-                                    r.prepare_payload();
-                                    write_http(socket, r, ec);
-                                    if (ec || !req.keep_alive()) break;
-                                    continue;
-                                }
-                                p.init_image = std::move(body_bytes);
-                                p.denoising_strength =
-                                    get_or<float>(q, "denoising_strength", 0.75f);
-                            }
-                            // Enhance + latent/empty upscaler — checked here, where
-                            // init_image/init_mask are finally populated. Throws
-                            // BadParamError, caught by this handler's own wrapper
-                            // and rendered as a 400 naming the parameter. Family
-                            // first: the rule is SDXL-specific.
-                            // (checked by intake, below, with the family of the model the job runs)
-                            // Reject work for unhashed/unknown models before queuing (in the
-                            // request's namespace).
-                            p.ns = request_viewer.ns;
-                            if (auto why = validate_models_ready(
-                                    dispatcher, p)) {
-                                http::response<http::string_body> r{
-                                    http::status::bad_request, req.version()};
-                                r.set(http::field::content_type, "application/json");
-                                r.body() = json_dump(nlohmann::json{
-                                    {"error", why->text},
-                                    {"code", std::string(to_wire(why->code))}});   // (the text embeds the model/LoRA name)
-                                r.prepare_payload();
+                        if (path_kind) {
+                            q.accept("wait_timeout");   // (read by write_result, once the job is built)
+                            BuildContext ctx{dispatcher, local_job_id(IntakePath::Rest, *path_kind), IntakePath::Rest,
+                                             request_viewer.ns, no_params()};
+                            auto built = build_job(*path_kind, q,
+                                foxburrow::EncodedImageBytes::take_string(std::move(req.body())), ctx);
+                            if (const auto* refusal = std::get_if<Refusal>(&built)) {
+                                auto r = rest_refusal_response(req.version(), *refusal);
                                 write_http(socket, r, ec);
                                 if (ec || !req.keep_alive()) break;
                                 continue;
                             }
-                            // Family from model registry. Default SDXL if
-                            // unknown — the legacy dispatcher does the
-                            // same fallback.
-                            foxburrow::ModelFamily family =
-                                foxburrow::ModelFamily::SDXL;
-                            if (auto entry = dispatcher.registry()
-                                .find_checkpoint(p.model)) {
-                                family = family_of(entry->kind);
-                            }
-                            // Z-Image hires = single-pass generate at the
-                            // upscaled target resolution (hires_upscale scales
-                            // the dims in the Z-Image decomposer). No separate
-                            // hires denoise pass exists, so the pass-only params
-                            // hires_steps / hires_upscaler are ignored.
-                            rest_job = std::make_shared<foxburrow::GenerateJob>(
-                                "rest-gen-" + std::to_string(::getpid()) + "-"
-                                + std::to_string(std::chrono::steady_clock::now()
-                                    .time_since_epoch().count()),
-                                family, std::move(p));
-                        } else if (kind_str == "bgremove") {
-                            rest_job = std::make_shared<foxburrow::BgremoveJob>(
-                                "rest-bgremove-" + std::to_string(::getpid()) + "-"
-                                + std::to_string(std::chrono::steady_clock::now()
-                                    .time_since_epoch().count()),
-                                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
-                                    foxburrow::ModelSubkind::Bgremover,
-                                    side_unit},
-                                std::move(body_bytes),
-                                get_or<std::string>(q, "format", "rgba"));
-                        }
-                        if (rest_job) {
-                            // ?gpu=N hard-pins the job to a specific GPU
-                            // index inside this daemon. Bypasses scoring;
-                            // used for benchmarking and forced placement.
-                            // (Per PLAN.md Q12, the legacy `?worker=N` alias
-                            // was retired in favour of the single name.)
-                            int gpu_pin = -1;
-                            if (auto it = q.find("gpu"); it != q.end()) {
-                                gpu_pin = guarded_stoi("gpu", it->second);
-                            }
-                            // Finding D: bound ?gpu=N to the enabled-GPU count.
-                            // An out-of-range pin previously made gpu_config()
-                            // throw inside the deny-op check, which was swallowed
-                            // to op_denied=false — silently bypassing the gate and
-                            // then pinning to a nonexistent worker. Reject up front.
-                            if (gpu_pin >= 0 &&
-                                gpu_pin >= static_cast<int>(dispatcher.worker_count())) {
-                                auto r = make_error_response(req.version(), req.keep_alive(),
-                                    http::status::bad_request,
-                                    "gpu index " + std::to_string(gpu_pin) +
-                                    " out of range (0.." +
-                                    std::to_string(dispatcher.worker_count() == 0
-                                        ? 0 : dispatcher.worker_count() - 1) + ")",
-                                    "bad_param");
-                                write_http(socket, r, ec);
-                                if (ec || !req.keep_alive()) break;
-                                continue;
-                            }
-                            if (gpu_pin >= 0) {
-                                // Finding 3: a ?gpu=N pin must NOT override the
-                                // card's deny_ops — e.g. tag pinned to a card with
-                                // deny_ops=tag must REJECT (and never load JTP-3
-                                // there), not silently run the denied op.
-                                static const std::unordered_map<std::string, std::string> kKindOp = {
-                                    {"tag", "tag"},
-                                    {"upscale", "esrgan"}, {"bgremove", "bgremove"},
-                                    {"generate", "unet_sample"}, {"img2img", "unet_sample"}};
-                                bool op_denied = false;
-                                if (auto oit = kKindOp.find(kind_str); oit != kKindOp.end()) {
-                                    // Index is now validated above, so a throw here
-                                    // is a genuine internal error: surface it (treat
-                                    // as denied / fail closed) rather than swallowing
-                                    // it into op_denied=false (fail open).
-                                    try {
-                                        op_denied = !foxburrow::gpu_allows_op(
-                                            dispatcher.gpu_config(gpu_pin), oit->second);
-                                    } catch (const std::exception&) { op_denied = true; }
-                                }
-                                if (op_denied) {
-                                    http::response<http::string_body> r{
-                                        http::status::service_unavailable, req.version()};
-                                    r.set(http::field::content_type, "application/json");
-                                    nlohmann::json denied{{"status", "rejected"}};
-                                    put_failure(denied, {foxburrow::ErrorReason::OpDenied,
-                                                         "pinned GPU denies this op (deny_ops)"});
-                                    r.body() = denied.dump();
-                                    r.prepare_payload();
-                                    write_http(socket, r, ec);
-                                    if (ec || !req.keep_alive()) break;
-                                    continue;
-                                }
-                                rest_job->set_pinned_gpu(gpu_pin);
-                            }
-                            read_scheduling_fields(q, *rest_job, foxburrow::ServiceTier::Premium);
-                            write_result(rest_job);
+                            write_result(std::get<std::shared_ptr<foxburrow::Job>>(std::move(built)));
                             if (ec || !req.keep_alive()) break;
                             continue;
                         }
@@ -7784,7 +7460,7 @@ void handle_one_request(
                     http::response<http::string_body> r{
                         http::status::not_found, req.version()};
                     r.set(http::field::content_type, "text/plain");
-                    r.body() = "unknown job kind: " + kind_str + "\n";
+                    r.body() = "unknown job kind: " + job_kind + "\n";
                     r.prepare_payload();
                     write_http(socket, r, ec);
                     if (ec || !req.keep_alive()) break;

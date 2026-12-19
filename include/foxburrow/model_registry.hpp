@@ -472,9 +472,10 @@ struct ReadyParts {
     virtual bool reading_files(ModelKind kind) const = 0;
 };
 
-// ONE MOMENT OF THE REGISTRY, taken in one pass under its lock: every Ready file that is no LoRA and
-// no embedding (whole entries: a few hundred at most), the catalogue LoRAs by identity, the private
-// LoRAs, and what is known but not ready. Every list a burrow sends is built from one of these
+// ONE MOMENT OF THE REGISTRY, taken in one pass under its lock: every Ready file that is no embedding
+// and no LoRA of the LoRA directories (whole entries: a few hundred at most; a LoRA-kind file outside
+// those directories, or one the configuration names as a part, IS among them: an adapter is asked for
+// by its path), the catalogue LoRAs by identity, the private LoRAs, and what is known but not ready. Every list a burrow sends is built from one of these
 // (ready_inventory.hpp).
 struct ReadySnapshot final : ReadyParts {
     struct Unready {
@@ -484,7 +485,7 @@ struct ReadySnapshot final : ReadyParts {
         bool defect = false;   // (Failed for its own bytes: not a file of this burrow's until it changes)
     };
     std::vector<ModelEntry> files;        // by path
-    std::vector<Unready> unready;         // by path; LoRAs and embeddings are in neither list
+    std::vector<Unready> unready;         // by path; the LoRA directories' files and embeddings are in neither list
     std::vector<ModelIdentity> loras;     // the catalogue's, by name
     std::vector<std::string> private_lora_hashes, private_lora_names;
     std::vector<std::string> moss_roots;  // (under_root_prefixes)
@@ -502,6 +503,10 @@ public:
         // Every directory files are found under, IN THE ORDER THEY ARE WALKED: checkpoints, the other
         // families, the side kinds, LoRAs last. One list for the walk, the watches and the sweep.
         std::vector<RegistryRoot> roots;
+        // Every file the configuration names by its path as a family's part, wherever it lies (one in
+        // a directory walked whole has no root of its own): a part is asked for by its path whatever
+        // it classifies as, a LoRA in the LoRA directory included.
+        std::vector<std::filesystem::path> named_files;
         // Which kind an embedder unit's directory is (VisionEmbedder, TextEmbedder, or Unknown for
         // neither): the embedders' own test of the directory, given by whoever owns them.
         std::function<ModelKind(const std::filesystem::path& unit_dir)> embedder_kind;
@@ -807,7 +812,10 @@ private:
     // (from cfg_.roots, once)
     std::vector<std::filesystem::path> lora_dirs_;
     std::vector<std::filesystem::path> moss_dirs_;
-    std::vector<std::string> moss_root_prefixes_;   // (under_root_prefixes; fixed at construction)
+    // The MOSS directories as under_root_prefixes takes them: as spelled, and where they are NOW (a
+    // link may be made or turned after the start).
+    std::vector<std::string> moss_root_prefixes() const;
+    std::set<std::string> named_paths_;             // (Config::named_files; fixed at construction)
     std::vector<std::string> side_root_prefixes_;   // each with a trailing '/'
     // The side units of by_path_, in path order (guarded by mu_; changed wherever by_path_ gains or
     // loses one). What find_ready, ready_names and unit_names read: a handful of entries, not the tree.

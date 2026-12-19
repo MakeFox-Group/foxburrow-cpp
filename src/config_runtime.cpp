@@ -60,12 +60,13 @@ void apply_gpu_model_gates(
     // reads capabilities from welcome, so the verdict outlived the scan. Until
     // the walk is whole the op-derived set stands; the settle that follows
     // the walk re-runs this with a registry that knows.
-    // (And only when nothing is still being read: an H3 file being hashed is this burrow's, and a
-    // job that comes before it is ready is refused at intake like any unready file's. "Installed" is
-    // the inventory's word: a DiT whose text encoder or VAEs are not there is not listed.)
+    // (And only when no file that may be H3's is still being read: an H3 file being hashed is this
+    // burrow's, and a job that comes before it is ready is refused at intake like any unready file's.
+    // A LoRA or a checkpoint being hashed is no such file. "Installed" is the inventory's word: a
+    // DiT whose text encoder or VAEs are not there is not listed.)
     if (g.capabilities_derived.count(Capability::of(ModelFamily::MinimaxH3))
         && registry.discovery_complete()
-        && !inventory.reading
+        && !inventory.reading(ModelFamily::MinimaxH3)
         && !inventory.lists(ModelFamily::MinimaxH3)) {
         g.capabilities_derived.erase(Capability::of(ModelFamily::MinimaxH3));
         if (warn) {

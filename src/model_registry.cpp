@@ -1023,25 +1023,14 @@ Classification classify_safetensors_file(const std::filesystem::path& path, std:
 ModelRegistry::ModelRegistry(Config cfg) : cfg_(std::move(cfg)) {
     for (const auto& root : cfg_.roots) {
         if (root.role == RootRole::Loras) lora_dirs_.push_back(root.path);
-        if (root.role == RootRole::Moss) {
-            moss_dirs_.push_back(root.path);
-            // (as it is spelled, and where it is: a MOSS directory reached through a link is one still)
-            std::error_code mec;
-            for (std::string prefix : {root.path.lexically_normal().string(),
-                                       std::filesystem::weakly_canonical(root.path, mec).string()}) {
-                if (prefix.empty()) continue;
-                if (prefix.back() != '/') prefix.push_back('/');
-                if (std::find(moss_root_prefixes_.begin(), moss_root_prefixes_.end(), prefix) ==
-                    moss_root_prefixes_.end())
-                    moss_root_prefixes_.push_back(std::move(prefix));
-            }
-        }
+        if (root.role == RootRole::Moss) moss_dirs_.push_back(root.path);
         if (side_role(root.role)) {
             std::string prefix = root.path.lexically_normal().string();
             if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
             if (!prefix.empty()) side_root_prefixes_.push_back(std::move(prefix));
         }
     }
+    for (const auto& file : cfg_.named_files) named_paths_.insert(file.string());
     for (const auto& root : cfg_.roots)
         if (!side_role(root.role) && under_side_root(root.path))
             spdlog::error("registry: {} lies inside a directory of side units and is NOT walked as a model "
@@ -3755,14 +3744,34 @@ bool under_root_prefixes(const std::vector<std::string>& prefixes, const std::fi
     return !ec && under(real.string());
 }
 
+std::vector<std::string> ModelRegistry::moss_root_prefixes() const {
+    // (moss_dirs_ is the configuration's, fixed at construction: no lock)
+    std::vector<std::string> out;
+    for (const auto& dir : moss_dirs_) {
+        std::error_code ec;
+        for (std::string prefix : {dir.lexically_normal().string(), std::filesystem::weakly_canonical(dir, ec).string()}) {
+            if (prefix.empty()) continue;
+            if (prefix.back() != '/') prefix.push_back('/');
+            if (std::find(out.begin(), out.end(), prefix) == out.end()) out.push_back(std::move(prefix));
+        }
+    }
+    return out;
+}
+
 bool ModelRegistry::under_moss_root(const std::filesystem::path& file) const {
-    // (the prefixes are the configuration's, fixed at construction: no lock)
-    return under_root_prefixes(moss_root_prefixes_, file);
+    return under_root_prefixes(moss_root_prefixes(), file);
 }
 
 ReadySnapshot ModelRegistry::ready_snapshot() const {
     ReadySnapshot out;
-    out.moss_roots = moss_root_prefixes_;
+    out.moss_roots = moss_root_prefixes();
+    std::vector<std::string> lora_prefixes;
+    for (const auto& dir : lora_dirs_) {
+        std::string prefix = dir.lexically_normal().string();
+        if (prefix.empty()) continue;
+        if (prefix.back() != '/') prefix.push_back('/');
+        lora_prefixes.push_back(std::move(prefix));
+    }
     std::set<std::string> private_hashes, private_names;
     {
         std::shared_lock lock(mu_);
@@ -3774,7 +3783,11 @@ ReadySnapshot ModelRegistry::ready_snapshot() const {
                     private_hashes.insert(e->sha256);
                     private_names.insert(e->name);
                 }
-                continue;
+                // A LoRA-kind file that is a family's PART (an adapter under a family's directory,
+                // or any file the configuration names) is asked for by its path like any part.
+                const bool library = std::any_of(lora_prefixes.begin(), lora_prefixes.end(),
+                    [&](const std::string& prefix) { return path.compare(0, prefix.size(), prefix) == 0; });
+                if (library && !named_paths_.count(path)) continue;
             }
             if (e->status == HashStatus::Ready) out.files.push_back(*e);
             else out.unready.push_back({path, e->kind, e->status, e->defect_version.has_value()});
@@ -3847,8 +3860,9 @@ bool ReadySnapshot::reading_files(ModelKind kind) const {
 std::optional<ModelEntry> ModelRegistry::first_ready(ModelKind kind, ReadyPick pick) const {
     std::shared_lock lock(mu_);
     const ModelEntry* best = nullptr;
+    const auto moss_roots = moss_root_prefixes();
     for (const auto& [path, e] : by_path_) {
-        if (e->kind != kind || e->status != HashStatus::Ready || under_moss_root(e->path)) continue;
+        if (e->kind != kind || e->status != HashStatus::Ready || under_root_prefixes(moss_roots, e->path)) continue;
         if (!best || ready_pick_prefers(*e, *best, pick)) best = e.get();   // (by_path_ has no order of its own)
     }
     return best ? std::optional<ModelEntry>{*best} : std::nullopt;

@@ -12069,3 +12069,27 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   units (stage 2.2); nothing to change. One `advertisement_json` and T6: still open.
 - 2.5c WRITTEN 12-19, not built: `write_advertisement_json` is the one writer of ops / models / job
   kinds / pixel limits / samplers for the status frame and the welcome (two copies deleted).
+
+### TEST 7 (build 80 = audit 27 fixes + the no-lane refusal + 2.5a/b/c; glucose restarted 12-19 01:45:53)
+- Families 4 ok + 3 refused as written (the Z-Image job refused at intake: no lane may run it);
+  refusals 3 + 1; cohort 6/6; video 2/2 (H3, LTX); 0 error lines since the start.
+- The advertisement no longer lists Z-Image or FLUX.2 files (glucose denies both on every card); MOSS
+  lists kromoss, kromoss8step, mossImage_sft, mossImage_sft8step; every job kind true.
+
+### AUDIT 28 (2.5a/b/c + the audit 27 fixes): 2 medium, 5 low, nits; fixed, in the next build
+- F1 MEDIUM `inventory.reading` was true for ANY file being hashed (a hot-dropped LoRA), which kept
+  "h3" advertised on a burrow with no H3 weights for as long as anything hashed. Now per family:
+  `reading(family)` = a file read again that was of the family, or a not-yet-read file of no kind (those
+  lie under a family's directory; a checkpoint's or a LoRA's carries its directory's kind).
+- F2 MEDIUM the snapshot held no LoRA-kind file, and a part may be one (the H3 VDN adapter, MOSS's edit
+  adapter and full-precision LoRAs): the snapshot would call it absent where the live registry finds it.
+  Now a LoRA-kind file outside the LoRA directories, or one the configuration names
+  (`Config::named_files`), is among the snapshot's files; it is in no group.
+- F3 SAID: SD15 is listed nowhere in the advertisement (no card derives its capability: it cannot run).
+- F4 a dependants removal never names a live LoRA; a variant's removal never a real file.
+- F5 the distillation's files becoming ready or leaving adds or removes every listed plain MOSS DiT's
+  variant in that frame (`distill_listed_`).
+- F6 cost: the LoRA identities are moved, not copied, and the name set is filled in order. T6 stays
+  open (one inventory per status frame; a registry change stamp to reuse it is the fix if measured).
+- F7 the MOSS root prefixes are read when asked (a link made or turned after the start counts), once
+  per pass, not once per file.

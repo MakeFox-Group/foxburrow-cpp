@@ -1793,7 +1793,8 @@ private:
                 return known != family_listed.end() && known->second;
             };
             const bool distill_now = foxburrow::moss_distill_available();
-            const std::string distill_suffix = distill_now ? foxburrow::moss_settings().distill_suffix : std::string();
+            // (the suffix whichever way the distillation went: a variant that left is named by it)
+            const std::string distill_suffix = foxburrow::moss_settings().distill_suffix;
 
             nlohmann::json add_arr = nlohmann::json::array();
             nlohmann::json rm_arr = nlohmann::json::array();
@@ -1861,11 +1862,39 @@ private:
                             add_arr.push_back(entry_to_slim_json(distilled));
                         }
                     } else {
-                        rm_arr.push_back(e.name);
-                        if (variant && !reg.find_lora(e.name + distill_suffix)) rm_arr.push_back(e.name + distill_suffix);
+                        // (removal is untyped on the wire: never the name of a live LoRA, nor a
+                        // variant's name that is a real file's)
+                        if (!reg.find_lora(e.name)) rm_arr.push_back(e.name);
+                        const auto variant_name = e.name + distill_suffix;
+                        if (variant && !reg.find_lora(variant_name) && !reg.find_checkpoint(variant_name))
+                            rm_arr.push_back(variant_name);
                     }
                 }
             }
+            // THE DISTILLATION'S FILES became ready or left (no family's parts changed with them):
+            // every listed plain MOSS DiT gains or loses its run-time variant in this frame.
+            if (distill_listed_ && *distill_listed_ != distill_now && !distill_suffix.empty()) {
+                const auto moss = family_listed.find(foxburrow::ModelFamily::Moss);
+                const auto before = families_listed_.find(foxburrow::ModelFamily::Moss);
+                // (a family that flipped in this frame was said above, variants and all)
+                const bool said = before != families_listed_.end() && moss != family_listed.end() &&
+                                  before->second != moss->second;
+                if (moss != family_listed.end() && moss->second && !said) {
+                    for (const auto& e : checkpoints_now) {
+                        if (e.kind != ModelKind::MossDiT || e.moss_steps != 0 || current.count(name_key(e.name))) continue;
+                        const auto variant_name = e.name + distill_suffix;
+                        if (distill_now) {
+                            ModelEntry distilled = e;
+                            distilled.name = variant_name;
+                            distilled.moss_steps = foxburrow::kMossDistillSteps;
+                            add_arr.push_back(entry_to_slim_json(distilled));
+                        } else if (!reg.find_lora(variant_name) && !reg.find_checkpoint(variant_name)) {
+                            rm_arr.push_back(variant_name);
+                        }
+                    }
+                }
+            }
+            distill_listed_ = distill_now;
             families_listed_ = std::move(family_listed);
 
             const bool private_changed = private_now.hashes != private_hashes_sent_;
@@ -1915,6 +1944,7 @@ private:
     std::set<std::string> private_names_;
     // Which families' parts resolved when the loop last looked (the dependants' rule above).
     std::map<foxburrow::ModelFamily, bool> families_listed_;
+    std::optional<bool> distill_listed_;   // (and whether MOSS's distillation files were ready)
     std::vector<std::string> private_hashes_sent_;
     // The embedding hashes as every session last learnt them (welcome or the
     // last frame that carried them). Set at install, from the same registry the
@@ -2038,8 +2068,8 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     head["max_concurrent"] = std::move(mc);
 
     // Checkpoints — typically tens, not thousands. Inline. Slim contract:
-    // identity + checksum only (see entry_to_slim_json). list_*_of_kind is
-    // Ready-filtered at the registry, so unhashed models never appear here.
+    // identity + checksum only (see entry_to_slim_json). The inventory lists
+    // Ready files only, so unhashed models never appear here.
     const auto inventory = foxburrow::ready_inventory(reg);
     nlohmann::json ckpts = nlohmann::json::array();
     for (const auto& e : inventory.checkpoints) {

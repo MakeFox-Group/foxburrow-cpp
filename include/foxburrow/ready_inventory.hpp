@@ -14,6 +14,7 @@
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/wire_words.hpp"
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -30,8 +31,12 @@ struct ReadyInventory {
     // and component files by family, the side units by kind, `loras` (the catalogue's names and the
     // private ones': a card's gate covers both).
     ModelGroups groups;
-    // A model file is still to be hashed or read again: what is absent may only be not read yet.
-    bool reading = false;
+    // The families a file still to be hashed or read again may be of: one read again is of the family
+    // it was; one not yet read under a family's directory is of none yet (reading_unclassified: it
+    // may be of any). What such a family does not list may only be not read yet.
+    std::set<ModelFamily> reading_families;
+    bool reading_unclassified = false;
+    bool reading(ModelFamily family) const { return reading_unclassified || reading_families.count(family) > 0; }
 
     bool lists(ModelFamily family) const;
     std::vector<ModelEntry> checkpoints_of(ModelKind kind) const;

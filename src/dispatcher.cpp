@@ -162,7 +162,8 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // its own, so that it is found, hashed and kept as every file is. Walked whole are the family
     // directories and the LoRA directories, for their .safetensors files; a directory of side units
     // registers its own units only, so lying under one is not being walked.
-    for (const auto& file : moss_named_files()) {
+    rcfg.named_files = moss_named_files();
+    for (const auto& file : rcfg.named_files) {
         // (as the walk would key it: the directory as it is spelled, then a plain path below it. A
         // file spelled any other way is asked for by that spelling, and is a root of its own by it.)
         const std::string spelled = file.string();

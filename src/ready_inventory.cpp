@@ -38,13 +38,17 @@ std::vector<ModelEntry> ReadyInventory::checkpoints_of(ModelKind kind) const {
 }
 
 ReadyInventory ready_inventory(const ModelRegistry& registry) {
-    const ReadySnapshot snapshot = registry.ready_snapshot();
+    ReadySnapshot snapshot = registry.ready_snapshot();
     ReadyInventory out;
     out.embeddings = registry.embeddings();
-    out.loras = snapshot.loras;
     out.private_lora_hashes = snapshot.private_lora_hashes;
-    for (const auto& e : snapshot.unready)
-        out.reading = out.reading || (e.status != HashStatus::Failed && !side_kind(e.kind));
+    for (const auto& e : snapshot.unready) {
+        // (a file whose read failed is tried again at the next sweep: not being read now. A file not
+        // yet read carries the kind its directory gives it, a checkpoint's or a LoRA's, or none.)
+        if (e.status == HashStatus::Failed || side_kind(e.kind)) continue;
+        if (e.kind == ModelKind::Unknown) out.reading_unclassified = true;
+        else out.reading_families.insert(family_of(e.kind));
+    }
 
     // A plain MOSS DiT is also offered as its 8-step run-time variant, "<stem><distill_suffix>", when
     // the distillation's files are ready.
@@ -98,6 +102,7 @@ ReadyInventory ready_inventory(const ModelRegistry& registry) {
             case ModelKind::TextEmbedder:   out.groups[kGroupTextEmbedders].insert(e.name); continue;
             // (the stems `?vae=<stem>` and the [vae] family defaults resolve in)
             case ModelKind::StandaloneVAE:  out.groups[kGroupStandaloneVaes].insert(e.name); continue;
+            case ModelKind::LoRA:           continue;   // (a part named by its path: in no group)
             default: break;
         }
         // A family's other component files (its VAE, its text encoder). Not MOSS's, which has no
@@ -113,8 +118,9 @@ ReadyInventory ready_inventory(const ModelRegistry& registry) {
     });
 
     auto& loras = out.groups[kGroupLoras];
-    for (const auto& lora : snapshot.loras) loras.insert(lora.name);
+    for (const auto& lora : snapshot.loras) loras.insert(loras.end(), lora.name);   // (sorted by name)
     loras.insert(snapshot.private_lora_names.begin(), snapshot.private_lora_names.end());
+    out.loras = std::move(snapshot.loras);
     return out;
 }
 

@@ -8555,11 +8555,8 @@ This design includes searching every bit of code for duplication and correcting 
       image verdicts stand, and its stage timings against 12-19 07:19's canonical run are T7).
     - The first Phase A attempt errored all 10 jobs: my boot wait matched `registry: discovered`, which comes before
       `http: listening`. That was a script fault, fixed in both restart scripts.
-  - Rerun owed after the build: a non-log key error (for example `[server] port = x`) in a scratchpad INI whose
-    `log_dir` is under `[server]`. Expected: exit 2, the error in a new segment there. A second hand run with the
-    live INI must exit 2 at the log lock, and with its own `log_dir` at the card lock, without touching a card
-    (`nvidia-smi` shows no new process). A `log_keep_gib` error can only reach stdout, because the log is not open
-    yet; that is by design.
+  - [x] The owed reruns were done in T6 above (runs 1-3); a `log_keep_gib` error reaches only stdout, because the log is
+    not open yet (seen 12:22: `[critical] log: config: ...`).
 
 #### Risks
 - **Legacy rename on a prod host fails** (different ownership or sticky directory): the daemon refuses to start, with

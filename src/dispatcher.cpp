@@ -2479,6 +2479,17 @@ const char* family_defining_stage(Capability cap) {
 }
 }  // namespace
 
+bool Dispatcher::capability_runnable(Capability cap) const {
+    if (cap == kCapTag || cap == kCapTags) return tagging_available();
+    const char* defining = family_defining_stage(cap);
+    for (const auto& w : workers_) {
+        if (!w || w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
+        std::shared_lock lk(w->gpu_mu);
+        if (w->gpu.capabilities_derived.count(cap) && (!defining || gpu_allows_op(w->gpu, defining))) return true;
+    }
+    return false;
+}
+
 bool Dispatcher::capability_enabled_anywhere(Capability cap) const {
     if (cap == kCapTag || cap == kCapTags) return tagging_available();
     for (const auto& w : workers_) {

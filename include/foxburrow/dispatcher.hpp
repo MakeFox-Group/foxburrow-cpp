@@ -686,6 +686,10 @@ public:
     // card is busy would read to the bot as a burrow that cannot run H3, and
     // every queued H3 job would be re-classified as structurally unplaceable.
     [[nodiscard]] bool capability_enabled_anywhere(Capability cap) const;
+    // Whether any live lane of this burrow may run work of a capability at all: it holds the
+    // capability and its card's op rules allow the family's defining stage. Asked at intake: a job
+    // no lane may run is refused there, never accepted and failed at its first stage.
+    [[nodiscard]] bool capability_runnable(Capability cap) const;
 
     // (unet_resident_anywhere was removed with the push-model admission gate that
     // was its only caller — see the note in dispatcher.cpp.)

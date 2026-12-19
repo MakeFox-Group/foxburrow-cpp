@@ -11999,3 +11999,15 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
 - Family set 4 ok + 2 expected refusals; refusal set 3 + 1; cohort round 6/6, 0 tripwires.
 - New set `tier3_video.ini` (one H3 and one LTX job, the pipelines whose file fallbacks are gone): both
   ok (H3 44 s first load, LTX 22 s). 0 error lines. AUDIT 27 (2.4b + the fixes) running.
+
+### FIXED 12-19 (in the next build): a job no lane may run was accepted, then failed at its first stage
+- Found by TEST 3: a Z-Image job on glucose (every card: `deny_capabilities = zimage`) was accepted and
+  failed with "lane 4 (cuda:1) denies op zimage_init_latent". Intake never asked whether any lane may
+  run the job's capability.
+- Fix: `Dispatcher::capability_runnable(cap)` (a live lane holds the capability and its op rules allow
+  the family's defining stage); `job_capability(job)` is the one answer for a job's capability and
+  model (the training hold read its own copy of it); `refused_no_lane` at the three intakes (pushed
+  submit, claim, REST) refuses with `wont_fit_forever`, "no card on this burrow is allowed '<cap>'":
+  the code the bot already reads as "never this burrow, send it elsewhere".
+- Test: `tier3_families.ini` has the Z-Image case again, now an expected refusal (4 ok + 3 errors).
+- Still for 2.5: such a model is not LISTED where no lane runs its family.

@@ -2285,7 +2285,14 @@ static asio::thread_pool& ws_handler_pool() {
 // The capability is the one THIS job needs: a family names its lane more than
 // one way ("sdxl", "sdxl_hires") and not every card holds both, so asking for
 // all of them refused plain work that a free card could run.
-std::string refused_for_training(const Dispatcher& dispatcher, const foxburrow::Job& job) {
+// The capability a job's work is counted under and the model it names: THE one answer, for the
+// training hold and for the test that any lane may run it. None for work of no capability here
+// (a tag job, which runs on the card's tagger; a training job, which has its own tests).
+struct JobCapability {
+    std::optional<foxburrow::Capability> capability;
+    std::string model;
+};
+JobCapability job_capability(const foxburrow::Job& job) {
     if (job.kind() == foxburrow::JobKind::Train || job.sched_class() == foxburrow::SchedulingClass::Tag)
         return {};
     std::optional<foxburrow::Capability> capability;
@@ -2309,6 +2316,20 @@ std::string refused_for_training(const Dispatcher& dispatcher, const foxburrow::
         capability = foxburrow::kCapEmbed;
         model = job.primary_model().label;
     }
+    return {capability, std::move(model)};
+}
+
+// NO LANE OF THIS BURROW MAY RUN IT: its cards' rules deny the family (deny_capabilities, the op
+// rules) or none holds it. Structural: refused at intake as work this burrow never takes, so the bot
+// sends it elsewhere. (Accepted, it failed at its first stage: "lane N denies op ...".)
+std::string refused_no_lane(const Dispatcher& dispatcher, const foxburrow::Job& job) {
+    const auto needs = job_capability(job);
+    if (!needs.capability || dispatcher.capability_runnable(*needs.capability)) return {};
+    return "no card on this burrow is allowed '" + foxburrow::wire_key(*needs.capability) + "'";
+}
+
+std::string refused_for_training(const Dispatcher& dispatcher, const foxburrow::Job& job) {
+    const auto [capability, model] = job_capability(job);
     // (work of no capability, a kind none of the above, is held by no training)
     if (!capability || !dispatcher.held_by_training(*capability, model, job.pinned_gpu())) return {};
     return "every card of this burrow that can run '" + foxburrow::wire_key(*capability) + "' is training a LoRA";
@@ -2498,6 +2519,8 @@ void ws_handle_submit(WSSession& session,
     read_scheduling_fields(q, *job, foxburrow::ServiceTier::Premium);
     // (Job::priority: first at the next stage boundary)
     job->set_priority(is_priority_request(q));
+    if (const auto never = refused_no_lane(dispatcher, *job); !never.empty())
+        return err("wont_fit_forever", never);
     if (const auto held = refused_for_training(dispatcher, *job); !held.empty())
         return err("wont_fit", held);
     const std::string id = job->id();
@@ -3228,6 +3251,8 @@ void ws_handle_claim(WSSession& session,
     // Job::counts_toward_main_lane.)
     // (Job::priority: first at the next stage boundary, admitted past the caps below)
     job->set_priority(is_priority_request(q));
+    if (const auto never = refused_no_lane(dispatcher, *job); !never.empty())
+        return err("wont_fit_forever", never);
     if (const auto held = refused_for_training(dispatcher, *job); !held.empty())
         return err("wont_fit", held, /*retry_after_ms=*/30000);
     if (job->counts_toward_main_lane()) {
@@ -7061,16 +7086,18 @@ void handle_one_request(
                                     std::clamp(get_or<int>(q, "wait_timeout", 60000), 1, 120000));
                             read_scheduling_fields(q, *j, foxburrow::ServiceTier::Premium);
                             // (the same refusal as a claim or a pushed submit gets)
-                            if (const auto held = refused_for_training(dispatcher, *j); !held.empty()) {
+                            const auto never = refused_no_lane(dispatcher, *j);
+                            if (const auto held = never.empty() ? refused_for_training(dispatcher, *j) : never;
+                                !held.empty()) {
                                 http::response<http::string_body> r{
                                     http::status::service_unavailable, req.version()};
                                 r.set(http::field::content_type, "application/json");
                                 r.set(http::field::server, "foxburrow-cpp");
-                                r.set("X-Foxburrow-Reject", "wont-fit");
+                                r.set("X-Foxburrow-Reject", never.empty() ? "wont-fit" : "wont-fit-forever");
                                 nlohmann::json e;
                                 e["status"]      = "rejected";
                                 e["error"]       = held;
-                                e["error_class"] = "wont_fit";
+                                e["error_class"] = never.empty() ? "wont_fit" : "wont_fit_forever";
                                 r.body() = e.dump();
                                 r.prepare_payload();
                                 write_http(socket, r, ec);

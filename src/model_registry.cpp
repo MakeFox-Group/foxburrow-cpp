@@ -3900,7 +3900,7 @@ std::vector<std::filesystem::path> ModelRegistry::readable_again() {
             // (no entry: gone from its path, or between its tracking again and the settle that registers it;
             // only the file's absence lets it go)
             const int err = read_again_errno(it->first, /*read_failed=*/false);
-            if (err == ENOENT || err == ENOTDIR) { it = withdrawn_.erase(it); continue; }
+            if (err == ENOENT || err == ENOTDIR || err == EISDIR || err == ELOOP) { it = withdrawn_.erase(it); continue; }
             later();
             continue;
         }

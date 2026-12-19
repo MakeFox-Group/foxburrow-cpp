@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <functional>
 #include <optional>
 #include <iterator>
 #include <map>
@@ -147,7 +148,21 @@ enum class ModelKind {
     // names it from [moss], so it needs no kind of its own.
     MossDiT,           // 5B single-stream DiT (shared_block_modulation + layers.N.proj.*)
     MossTextEncoder,   // Qwen3.5 (model.language_model.* with Gated DeltaNet layers)
+    // SIDE KINDS: files a job uses that are no family's checkpoint or part. Their kind is the ROLE of
+    // the root they were found under (RootRole), not a header's finding; each is one UNIT: a weight
+    // file, named by the unit, with the sidecar files its loader reads beside it (ModelEntry::sidecars).
+    Upscaler,          // <root>/<name>.pth|.pt|.safetensors
+    Tagger,            // <root>/<name>/model.safetensors + tags.json (PILOT2), <root>/<name>/<one>.safetensors
+                       // (JTP-3), or <root>/<name>.safetensors + <root>/tags.json
+    BgRemover,         // <root>/<name>/model.safetensors
+    VisionEmbedder,    // <root>/<name>/model.safetensors, not a Qwen3's directory
+    TextEmbedder,      // <root>/<name>/model.safetensors + tokenizer.json, a text embedder's directory
+    StandaloneVAE,     // <root>/<name>.safetensors
 };
+inline bool side_kind(ModelKind k) {
+    return k == ModelKind::Upscaler || k == ModelKind::Tagger || k == ModelKind::BgRemover ||
+           k == ModelKind::VisionEmbedder || k == ModelKind::TextEmbedder || k == ModelKind::StandaloneVAE;
+}
 
 // Map a ModelKind to its top-level family.
 inline ModelFamily family_of(ModelKind k) {
@@ -278,6 +293,30 @@ struct Classification {
 // One file in the model registry. Lookup by `name` (file basename without
 // .safetensors extension) or by `path`. Status transitions: Pending → Hashing
 // → Ready (or Failed). State is mutable behind the registry mutex.
+// A file a unit's loader reads beside its weight file (a tagger's tags.json, a text embedder's tokenizer):
+// part of what the unit IS, so hashed with it, and a change to it makes the unit another one.
+struct Sidecar {
+    std::filesystem::path path;
+    std::optional<FileVersion> version;
+    std::string sha256;
+};
+
+// What a configured directory holds. The role is where a file's kind comes from when no header can say
+// (the side kinds), and which family's a part is (a FLUX.2 autoencoder under a MOSS root is MOSS's).
+enum class RootRole {
+    Checkpoints, ZImage, Flux2, Anima, Ltx, H3, Moss,           // walked whole; each .safetensors classified
+    Upscalers, Taggers, BgRemovers, Embedders, Vaes,            // units of a side kind
+    Loras,                                                      // walked whole, last: the bulk of the tree
+};
+inline bool side_role(RootRole r) {
+    return r == RootRole::Upscalers || r == RootRole::Taggers || r == RootRole::BgRemovers ||
+           r == RootRole::Embedders || r == RootRole::Vaes;
+}
+struct RegistryRoot {
+    std::filesystem::path path;
+    RootRole role;
+};
+
 struct ModelEntry : Classification {
     std::filesystem::path path;
     std::string name;                       // basename without .safetensors
@@ -290,6 +329,8 @@ struct ModelEntry : Classification {
     // The UTC day number a job last used the file (the cache row's `lu`; 0: never seen used). It orders
     // the files read again after a classifier change: the ones in use come back first.
     std::int32_t last_use_day = 0;
+    // A side unit's sidecar files (empty for every other entry).
+    std::vector<Sidecar> sidecars;
     // The classifier revision the classification above was made under (the
     // classification cache's `cv`): this build's, or an older one's for an
     // entry that is Rereading.
@@ -374,24 +415,12 @@ std::optional<std::string> lora_family_refusal(const ModelEntry& lora, std::stri
 class ModelRegistry {
 public:
     struct Config {
-        std::vector<std::filesystem::path> checkpoint_dirs;
-        std::vector<std::filesystem::path> lora_dirs;
-        // Z-Image bundle directories. Each holds a DiT, VAE, and Qwen3
-        // text-encoder safetensors file. All three get classified by header
-        // inspection and grouped by directory.
-        std::vector<std::filesystem::path> zimage_dirs;
-        // Flux2 bundle directories. Each holds a DiT, BFL AE, and Qwen3-8B
-        // text-encoder safetensors file. All three are auto-classified by
-        // header inspection (see classify_safetensors).
-        std::vector<std::filesystem::path> flux2_dirs;
-        // Anima bundle directories. Each holds a Cosmos-Predict2 DiT, Qwen-Image
-        // VAE, and Qwen3-0.6B TE — auto-classified by header inspection.
-        std::vector<std::filesystem::path> anima_dirs;
-        std::vector<std::filesystem::path> ltx_dirs;
-        // MiniMax-H3. Scanned RECURSIVELY like the others, which matters here:
-        // the four files live in text_encoders/ and vae/ subdirectories.
-        std::vector<std::filesystem::path> h3_dirs;
-        std::vector<std::filesystem::path> moss_dirs;
+        // Every directory files are found under, IN THE ORDER THEY ARE WALKED: checkpoints, the other
+        // families, the side kinds, LoRAs last. One list for the walk, the watches and the sweep.
+        std::vector<RegistryRoot> roots;
+        // Which kind an embedder unit's directory is (VisionEmbedder, TextEmbedder, or Unknown for
+        // neither): the embedders' own test of the directory, given by whoever owns them.
+        std::function<ModelKind(const std::filesystem::path& unit_dir)> embedder_kind;
         // Number of background hasher threads. CPU-bound (~500 MB/s per core).
         int hasher_threads = 4;
         // [dirs] reconcile_minutes — how often to walk the tree and pick up
@@ -435,7 +464,7 @@ public:
 
     // Configured LoRA directories (scanned + watched). The REST upload handler
     // writes new files into the first (primary) dir. Empty if none configured.
-    const std::vector<std::filesystem::path>& lora_dirs() const { return cfg_.lora_dirs; }
+    const std::vector<std::filesystem::path>& lora_dirs() const { return lora_dirs_; }
 
     // PRIVATE LoRAs: the files under <lora dir>/private (trained LoRAs are
     // installed there). They are hashed and resolved like every other LoRA, so
@@ -571,6 +600,11 @@ public:
 
     // A Ready file of a kind, for the family parts a burrow holds one of (a VAE, a text encoder): the
     // first by path, or the smallest or largest where a family ships two precisions of one part.
+    // A Ready side unit by its name (exact, as its file or directory is spelled), and the Ready names of
+    // a side kind, sorted. Two roots of one role holding the same name: the first by path.
+    std::optional<ModelEntry> find_ready(ModelKind kind, std::string_view name) const;
+    std::vector<std::string> ready_names(ModelKind kind) const;
+
     enum class ReadyPick { First, Smallest, Largest };
     std::optional<ModelEntry> first_ready(ModelKind kind, ReadyPick pick = ReadyPick::First) const;
 
@@ -580,8 +614,17 @@ private:
     // with a fresh Pending one, which would drop a Ready model back into the
     // hash queue and un-advertise it for as long as the re-hash takes. In-place
     // content changes are inotify's job (IN_CLOSE_WRITE), not the sweep's.
+    // One root, by its role: a whole-tree walk of .safetensors files, or the units of a side kind.
+    void scan_root(const RegistryRoot& root, bool only_new = false);
     void scan_directory(const std::filesystem::path& dir, ModelKind hint,
                         bool only_new = false);
+    void scan_units(const RegistryRoot& root, bool only_new);
+    // One file of a walk (or one unit's weight file): its cache row read, the entry registered and,
+    // unless the row makes it Ready, queued. `known_changed`: a side unit already registered whose
+    // files changed, to be retired and registered again.
+    void scan_file(const std::filesystem::path& root_dir, bool root_is_moss, ModelKind hint, bool only_new,
+                   const std::filesystem::path& file, std::string name, std::vector<Sidecar> sidecars);
+    bool under_side_root(const std::filesystem::path& file) const;
 
     // Walk every configured directory and register anything the registry does
     // not already know about. The safety net under inotify, which can and does
@@ -650,6 +693,10 @@ private:
     FpCache* cache_for_dir(const std::filesystem::path& dir);
 
     Config cfg_;
+    // (from cfg_.roots, once)
+    std::vector<std::filesystem::path> lora_dirs_;
+    std::vector<std::filesystem::path> moss_dirs_;
+    std::vector<std::string> side_root_prefixes_;   // each with a trailing '/'
     // "<lora dir>/private/" for each LoRA directory, as configured and
     // normalised. Made in the constructor, never changed.
     std::vector<std::string> private_lora_prefixes_;

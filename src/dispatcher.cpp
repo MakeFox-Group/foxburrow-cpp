@@ -138,14 +138,30 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // one registration instead of two.
 
     ModelRegistry::Config rcfg;
-    rcfg.checkpoint_dirs = config_.checkpoint_dirs;
-    rcfg.lora_dirs       = config_.lora_dirs;
-    rcfg.zimage_dirs     = config_.zimage_dirs;
-    rcfg.flux2_dirs      = config_.flux2_dirs;
-    rcfg.anima_dirs      = config_.anima_dirs;
-    rcfg.ltx_dirs        = config_.ltx_dirs;
-    rcfg.h3_dirs         = config_.h3_dirs;
-    rcfg.moss_dirs       = config_.moss_dirs;
+    // Every directory the registry finds files under, in the order it walks them.
+    const auto add_roots = [&](const std::vector<std::filesystem::path>& dirs, RootRole role) {
+        for (const auto& dir : dirs) rcfg.roots.push_back({dir, role});
+    };
+    add_roots(config_.checkpoint_dirs, RootRole::Checkpoints);
+    add_roots(config_.zimage_dirs, RootRole::ZImage);
+    add_roots(config_.flux2_dirs, RootRole::Flux2);
+    add_roots(config_.anima_dirs, RootRole::Anima);
+    add_roots(config_.ltx_dirs, RootRole::Ltx);
+    add_roots(config_.h3_dirs, RootRole::H3);
+    add_roots(config_.moss_dirs, RootRole::Moss);
+    add_roots(config_.upscaler_dirs, RootRole::Upscalers);
+    add_roots(config_.tagger_dirs, RootRole::Taggers);
+    add_roots(config_.bgremover_dirs, RootRole::BgRemovers);
+    add_roots(config_.embedder_dirs, RootRole::Embedders);
+    if (!config_.vaes_dir.empty()) rcfg.roots.push_back({config_.vaes_dir, RootRole::Vaes});
+    add_roots(config_.lora_dirs, RootRole::Loras);
+    rcfg.embedder_kind = [](const std::filesystem::path& unit_dir) {
+        std::error_code ec;
+        if (std::filesystem::exists(unit_dir / "tokenizer.json", ec) && is_text_embedder_dir(unit_dir))
+            return ModelKind::TextEmbedder;
+        // (a Qwen3's directory, a text embedder's or not, is never a vision tower)
+        return is_qwen3_dir(unit_dir) ? ModelKind::Unknown : ModelKind::VisionEmbedder;
+    };
     rcfg.hasher_threads  = config_.hasher_threads;
     rcfg.reconcile_minutes = config_.reconcile_minutes;
     registry_ = std::make_unique<ModelRegistry>(std::move(rcfg));

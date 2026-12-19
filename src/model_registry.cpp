@@ -16,6 +16,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <map>
 #include <utility>
 #include <cctype>
 #include <cmath>
@@ -229,7 +230,10 @@ static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::LtxTextProjection, "lt_proj"}, {ModelKind::H3DiT, "h3_dit"},
     {ModelKind::H3TextEncoder, "h3_te"}, {ModelKind::H3VideoVAE, "h3_vvae"},
     {ModelKind::H3AudioVAE, "h3_avae"}, {ModelKind::MossDiT, "ms_dit"},
-    {ModelKind::MossTextEncoder, "ms_te"}
+    {ModelKind::MossTextEncoder, "ms_te"}, {ModelKind::Upscaler, "upscaler"},
+    {ModelKind::Tagger, "tagger"}, {ModelKind::BgRemover, "bgremover"},
+    {ModelKind::VisionEmbedder, "embed_vision"}, {ModelKind::TextEmbedder, "embed_text"},
+    {ModelKind::StandaloneVAE, "vae"}
 };
 
 std::optional<ModelKind> cached_kind(std::string_view token) {
@@ -250,6 +254,59 @@ std::string_view stamp_without_device(std::string_view token) {
     return colon == std::string_view::npos ? token : token.substr(colon + 1);
 }
 
+// A unit's sidecars in its cache row (`sc`): "<file name>|<version stamp, no device>|<sha256>" joined by
+// ';'. Read back as file name -> (stamp, sha256).
+std::string sidecars_to_cache(const std::vector<Sidecar>& sidecars) {
+    std::string out;
+    for (const auto& sidecar : sidecars) {
+        if (!sidecar.version || sidecar.sha256.empty()) continue;
+        if (!out.empty()) out.push_back(';');
+        out += sidecar.path.filename().string();
+        out.push_back('|');
+        out += stamp_without_device(sidecar.version->token());
+        out.push_back('|');
+        out += sidecar.sha256;
+    }
+    return out;
+}
+
+std::map<std::string, std::pair<std::string, std::string>> sidecars_from_cache(std::string_view text) {
+    std::map<std::string, std::pair<std::string, std::string>> out;
+    while (!text.empty()) {
+        const auto end = text.find(';');
+        const auto one = text.substr(0, end);
+        const auto a = one.find('|');
+        const auto b = a == std::string_view::npos ? a : one.find('|', a + 1);
+        if (b != std::string_view::npos)
+            out.emplace(std::string(one.substr(0, a)),
+                        std::pair{std::string(one.substr(a + 1, b - a - 1)), std::string(one.substr(b + 1))});
+        if (end == std::string_view::npos) break;
+        text.remove_prefix(end + 1);
+    }
+    return out;
+}
+
+// Whether a registered side unit is no longer the files on disk: its weight file's version, or the set
+// or version of its sidecars. (False for every other kind: the watcher sees those change.)
+bool unit_changed(const ModelEntry& known, const std::vector<Sidecar>& now) {
+    if (!side_kind(known.kind)) return false;
+    if (FileVersion::read(known.path) != known.file_version) return true;
+    if (known.sidecars.size() != now.size()) return true;
+    for (std::size_t i = 0; i < now.size(); ++i)
+        if (known.sidecars[i].path != now[i].path ||
+            FileVersion::read(now[i].path) != known.sidecars[i].version)
+            return true;
+    return false;
+}
+
+// (a directory named "moss", any case)
+bool is_moss_dir_name(const std::filesystem::path& part) {
+    std::string name = part.string();
+    std::transform(name.begin(), name.end(), name.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name == "moss";
+}
+
 FpRow fingerprint_row(const ModelEntry& e) {
     FpRow row;
     row.file = e.path.filename().string();
@@ -266,6 +323,7 @@ FpRow fingerprint_row(const ModelEntry& e) {
         if (kind == e.kind) { row.extras["kind"] = std::string(name); break; }
     if (e.file_version) row.extras["file_version"] = e.file_version->token();
     if (e.last_use_day) row.extras["lu"] = std::to_string(e.last_use_day);
+    if (!e.sidecars.empty()) row.extras["sc"] = sidecars_to_cache(e.sidecars);
     return row;
 }
 
@@ -947,7 +1005,16 @@ Classification classify_safetensors_file(const std::filesystem::path& path, std:
 }
 
 ModelRegistry::ModelRegistry(Config cfg) : cfg_(std::move(cfg)) {
-    for (const auto& dir : cfg_.lora_dirs) {
+    for (const auto& root : cfg_.roots) {
+        if (root.role == RootRole::Loras) lora_dirs_.push_back(root.path);
+        if (root.role == RootRole::Moss) moss_dirs_.push_back(root.path);
+        if (side_role(root.role)) {
+            std::string prefix = root.path.lexically_normal().string();
+            if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+            if (!prefix.empty()) side_root_prefixes_.push_back(std::move(prefix));
+        }
+    }
+    for (const auto& dir : lora_dirs_) {
         const auto private_dir = dir / kPrivateLoraDirName;
         for (const auto& spelling : {private_dir, private_dir.lexically_normal()}) {
             std::string prefix = spelling.string();
@@ -1190,16 +1257,16 @@ void ModelRegistry::start() {
         // ALONGSIDE live GPU work, so one flaky directory anywhere in the tree
         // would take down every in-flight job on the box. One poisonous
         // directory must cost us that directory, never the process.
-        const auto walk = [this](const std::filesystem::path& d, ModelKind k) {
+        const auto walk = [this](const RegistryRoot& root) {
             if (stopping_.load(std::memory_order_acquire)) return;
             try {
-                scan_directory(d, k);
+                scan_root(root);
             } catch (const std::exception& ex) {
                 spdlog::error("registry: scan of {} aborted: {} — models under it "
                               "will be MISSING from the catalog until rescanned",
-                              d.string(), ex.what());
+                              root.path.string(), ex.what());
             } catch (...) {
-                spdlog::error("registry: scan of {} aborted on a non-std exception", d.string());
+                spdlog::error("registry: scan of {} aborted on a non-std exception", root.path.string());
             }
         };
 
@@ -1208,26 +1275,18 @@ void ModelRegistry::start() {
         // from either is still a throw out of a thread entry function, which
         // is std::terminate with live GPU work on the box.
         try {
-        // TIER 1 — checkpoints. What a generate actually needs.
-        for (const auto& d : cfg_.checkpoint_dirs) walk(d, ModelKind::SDXLCheckpoint);
-        publish_new();
-        const auto t_ckpt = std::chrono::steady_clock::now();
-        spdlog::info("registry: checkpoints walked in {} ms — serving can begin",
-                     std::chrono::duration_cast<std::chrono::milliseconds>(t_ckpt - t0).count());
-
-        // TIER 2 — the other families' own checkpoints. Same argument.
-        for (const auto& d : cfg_.zimage_dirs) walk(d, ModelKind::Unknown);
-        for (const auto& d : cfg_.flux2_dirs)  walk(d, ModelKind::Unknown);
-        for (const auto& d : cfg_.anima_dirs)  walk(d, ModelKind::Unknown);
-        for (const auto& d : cfg_.ltx_dirs)    walk(d, ModelKind::Unknown);
-        for (const auto& d : cfg_.h3_dirs)     walk(d, ModelKind::Unknown);
-        for (const auto& d : cfg_.moss_dirs)   walk(d, ModelKind::Unknown);
-        publish_new();
-
-        // TIER 3 — LoRAs, ALWAYS LAST. The bulk of the tree, and unusable
-        // without a checkpoint, so nothing is gained by finding them early.
-        for (const auto& d : cfg_.lora_dirs) walk(d, ModelKind::LoRA);
-        publish_new();
+        // THE ROOTS IN THEIR ORDER (Config::roots): checkpoints, which a generate needs; the other
+        // families' files; the side kinds; LoRAs ALWAYS LAST, the bulk of the tree and unusable without
+        // a checkpoint. Each role's files are published when that role has been walked.
+        for (std::size_t i = 0; i < cfg_.roots.size(); ++i) {
+            walk(cfg_.roots[i]);
+            if (i + 1 < cfg_.roots.size() && cfg_.roots[i + 1].role == cfg_.roots[i].role) continue;
+            publish_new();
+            if (cfg_.roots[i].role == RootRole::Checkpoints)
+                spdlog::info("registry: checkpoints walked in {} ms — serving can begin",
+                             std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t0).count());
+        }
 
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
@@ -1296,26 +1355,16 @@ void ModelRegistry::start() {
         // Seed watches: each configured dir and every dir under it that
         // the initial scan walked.
         std::lock_guard wlk(wd_mu_);
-        auto seed = [&](const std::vector<std::filesystem::path>& roots) {
-            for (const auto& d : roots) {
-                std::error_code ec;
-                if (!std::filesystem::is_directory(d, ec)) continue;
-                add_watch_locked(d);
-                for (auto& sub : std::filesystem::recursive_directory_iterator(
-                                     d, ec)) {
-                    if (ec) break;
-                    if (sub.is_directory(ec)) add_watch_locked(sub.path());
-                }
+        for (const auto& root : cfg_.roots) {
+            const auto& d = root.path;
+            std::error_code ec;
+            if (!std::filesystem::is_directory(d, ec)) continue;
+            add_watch_locked(d);
+            for (auto& sub : std::filesystem::recursive_directory_iterator(d, ec)) {
+                if (ec) break;
+                if (sub.is_directory(ec)) add_watch_locked(sub.path());
             }
-        };
-        seed(cfg_.checkpoint_dirs);
-        seed(cfg_.lora_dirs);
-        seed(cfg_.zimage_dirs);
-        seed(cfg_.flux2_dirs);
-        seed(cfg_.anima_dirs);
-        seed(cfg_.ltx_dirs);
-        seed(cfg_.h3_dirs);
-        seed(cfg_.moss_dirs);
+        }
         watch_thread_ = std::thread(&ModelRegistry::watch_loop, this);
     } else {
         spdlog::warn("registry: inotify_init1 failed; live model discovery disabled");
@@ -1608,6 +1657,12 @@ void ModelRegistry::watch_loop() {
                 request_reconcile(std::chrono::milliseconds(1500));   // let in-flight MOVED_FROM/MOVED_TO pairs settle first
                 continue;
             }
+            // A side root's units are several files each and are found by the sweep, which also sees
+            // one changed or gone: any event under such a root asks for it.
+            if (under_side_root(full)) {
+                request_reconcile(std::chrono::milliseconds(1500));
+                continue;
+            }
             if (!is_dir && full.extension() != ".safetensors") continue;
 
             // --- Paired-rename handling. MOVED_FROM/MOVED_TO carry a shared
@@ -1731,27 +1786,16 @@ std::size_t ModelRegistry::reconcile(const char* why) {
     std::size_t before = 0;
     { std::shared_lock lock(mu_); before = by_path_.size(); }
 
-    const auto sweep = [this](const std::vector<std::filesystem::path>& dirs, ModelKind k) {
-        for (const auto& d : dirs) {
-            if (stopping_.load(std::memory_order_acquire)) return;
-            try {
-                scan_directory(d, k, /*only_new=*/true);
-            } catch (const std::exception& ex) {
-                spdlog::error("registry: reconcile of {} aborted: {}", d.string(), ex.what());
-            } catch (...) {
-                spdlog::error("registry: reconcile of {} aborted on a non-std exception",
-                              d.string());
-            }
+    for (const auto& root : cfg_.roots) {
+        if (stopping_.load(std::memory_order_acquire)) break;
+        try {
+            scan_root(root, /*only_new=*/true);
+        } catch (const std::exception& ex) {
+            spdlog::error("registry: reconcile of {} aborted: {}", root.path.string(), ex.what());
+        } catch (...) {
+            spdlog::error("registry: reconcile of {} aborted on a non-std exception", root.path.string());
         }
-    };
-    sweep(cfg_.checkpoint_dirs, ModelKind::SDXLCheckpoint);
-    sweep(cfg_.zimage_dirs, ModelKind::Unknown);
-    sweep(cfg_.flux2_dirs,  ModelKind::Unknown);
-    sweep(cfg_.anima_dirs,  ModelKind::Unknown);
-    sweep(cfg_.ltx_dirs,    ModelKind::Unknown);
-    sweep(cfg_.h3_dirs,     ModelKind::Unknown);
-    sweep(cfg_.moss_dirs,   ModelKind::Unknown);
-    sweep(cfg_.lora_dirs,   ModelKind::LoRA);
+    }
 
     std::size_t after = 0;
     { std::shared_lock lock(mu_); after = by_path_.size(); }
@@ -1765,13 +1809,149 @@ std::size_t ModelRegistry::reconcile(const char* why) {
         // of the models it is supposed to have is exactly the failure this
         // exists to surface, so it must be greppable and must not read as
         // routine bookkeeping.
-        spdlog::warn("registry: reconcile ({}) RECOVERED {} file(s) inotify missed "
-                     "— now {} known, swept in {} ms", why, found, after, ms);
+        // (Also the road by which a side root's new units arrive: those are found here by design.)
+        spdlog::warn("registry: reconcile ({}) RECOVERED {} file(s) not known before (lost inotify events, "
+                     "or new units of a side root) — now {} known, swept in {} ms", why, found, after, ms);
     } else {
         spdlog::info("registry: reconcile ({}) — {} known, nothing missing, {} ms",
                      why, after, ms);
     }
     return found;
+}
+
+bool ModelRegistry::under_side_root(const std::filesystem::path& file) const {
+    // (the root itself counts: its own removal or return is an event on it)
+    const std::string path = file.lexically_normal().string() + "/";
+    for (const auto& prefix : side_root_prefixes_)
+        if (path.compare(0, prefix.size(), prefix) == 0) return true;
+    return false;
+}
+
+void ModelRegistry::scan_root(const RegistryRoot& root, bool only_new) {
+    if (side_role(root.role)) { scan_units(root, only_new); return; }
+    ModelKind hint = ModelKind::Unknown;   // (a family root: each file is what its header says)
+    if (root.role == RootRole::Checkpoints) hint = ModelKind::SDXLCheckpoint;
+    if (root.role == RootRole::Loras) hint = ModelKind::LoRA;
+    scan_directory(root.path, hint, only_new);
+}
+
+// The units of a side root. THE layout rules of each side kind, once: what the five caches each walked
+// and resolved for themselves.
+void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(root.path, ec)) {
+        spdlog::error("registry: configured directory does not exist, SKIPPING it — everything under it "
+                      "will be missing: {}", root.path.string());
+        return;
+    }
+    struct Unit {
+        fs::path weight;
+        ModelKind kind;
+        std::vector<Sidecar> sidecars;
+    };
+    std::map<std::string, Unit> units;   // by name
+    const auto exists = [](const fs::path& p) { std::error_code e; return fs::is_regular_file(p, e); };
+    const auto sidecar = [](const fs::path& p) { return Sidecar{p, std::nullopt, {}}; };
+    // (the first .safetensors of a directory by name: a directory's own order is not one)
+    const auto first_safetensors = [](const fs::path& dir) {
+        fs::path best;
+        std::error_code e;
+        for (fs::directory_iterator it(dir, e), end; !e && it != end; it.increment(e)) {
+            std::error_code fe;
+            if (it->is_regular_file(fe) && it->path().extension() == ".safetensors" &&
+                (best.empty() || it->path() < best))
+                best = it->path();
+        }
+        return best;
+    };
+    for (fs::directory_iterator it(root.path, ec), end; !ec && it != end; it.increment(ec)) {
+        if (stopping_.load(std::memory_order_acquire)) return;
+        const auto& p = it->path();
+        std::error_code fe;
+        const bool is_dir = it->is_directory(fe);
+        const bool is_file = !is_dir && it->is_regular_file(fe);
+        const std::string ext = p.extension().string();
+        switch (root.role) {
+            case RootRole::Upscalers: {
+                if (!is_file || (ext != ".pth" && ext != ".pt" && ext != ".safetensors")) break;
+                // (one name in two formats: .pth, then .pt, then .safetensors, as a job resolved it)
+                const auto rank = [](const std::string& e) { return e == ".pth" ? 0 : e == ".pt" ? 1 : 2; };
+                const auto held = units.find(p.stem().string());
+                if (held == units.end() || rank(ext) < rank(held->second.weight.extension().string()))
+                    units[p.stem().string()] = Unit{p, ModelKind::Upscaler, {}};
+                break;
+            }
+            case RootRole::Vaes:
+                if (is_file && ext == ".safetensors") units[p.stem().string()] = Unit{p, ModelKind::StandaloneVAE, {}};
+                break;
+            case RootRole::Taggers:
+                if (is_dir) {
+                    // PILOT2: model.safetensors + tags.json. JTP-3: one .safetensors with its own metadata.
+                    if (exists(p / "model.safetensors") && exists(p / "tags.json"))
+                        units[p.filename().string()] = Unit{p / "model.safetensors", ModelKind::Tagger,
+                                                            {sidecar(p / "tags.json")}};
+                    else if (const auto one = first_safetensors(p); !one.empty())
+                        units[p.filename().string()] = Unit{one, ModelKind::Tagger, {}};
+                } else if (is_file && ext == ".safetensors" && exists(root.path / "tags.json") &&
+                           !units.contains(p.stem().string())) {
+                    // (the old single-tagger layout: <root>/<name>.safetensors beside <root>/tags.json)
+                    units[p.stem().string()] = Unit{p, ModelKind::Tagger, {sidecar(root.path / "tags.json")}};
+                }
+                break;
+            case RootRole::BgRemovers:
+                if (is_dir && exists(p / "model.safetensors"))
+                    units[p.filename().string()] = Unit{p / "model.safetensors", ModelKind::BgRemover, {}};
+                break;
+            case RootRole::Embedders: {
+                if (!is_dir || !exists(p / "model.safetensors") || !cfg_.embedder_kind) break;
+                const ModelKind kind = cfg_.embedder_kind(p);
+                if (kind != ModelKind::VisionEmbedder && kind != ModelKind::TextEmbedder) break;
+                Unit unit{p / "model.safetensors", kind, {}};
+                // (what the loaders read beside the weights: the shape, and a text embedder's tokenizer)
+                for (const char* name : {"config.json", "tokenizer.json"})
+                    if (exists(p / name)) unit.sidecars.push_back(sidecar(p / name));
+                units[p.filename().string()] = std::move(unit);
+                break;
+            }
+            default: break;
+        }
+    }
+    if (ec) spdlog::error("registry: walk of {} stopped early: {}", root.path.string(), ec.message());
+
+    std::set<std::string> present;
+    for (auto& [name, unit] : units) {
+        present.insert(unit.weight.string());
+        scan_file(root.path, false, unit.kind, only_new, unit.weight, name, std::move(unit.sidecars));
+    }
+    // A unit that is gone from the disk (or no longer a whole unit) is gone from the registry. Not when
+    // the walk itself failed: an unreadable directory proves nothing absent.
+    if (ec) return;
+    std::string prefix = root.path.lexically_normal().string();
+    if (prefix.empty()) return;
+    if (prefix.back() != '/') prefix.push_back('/');
+    std::vector<std::shared_ptr<ModelEntry>> gone;
+    {
+        std::unique_lock lock(mu_);
+        for (auto it = by_path_.begin(); it != by_path_.end();) {
+            const auto& e = it->second;
+            if (side_kind(e->kind) && it->first.compare(0, prefix.size(), prefix) == 0 && !present.contains(it->first)) {
+                erase_index_if(by_sha256_, e->sha256, e);
+                erase_index_if(by_sha256_data_, e->sha256_data, e);
+                gone.push_back(e);
+                it = by_path_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto& e : gone) {
+        std::string_view word = "unit";
+        for (const auto& [kind, token] : kKindTokens)
+            if (kind == e->kind) word = token;
+        spdlog::info("registry: {} '{}' is gone from {}", word, e->name, root.path.string());
+        if (auto* cache = cache_for_dir(e->path.parent_path())) cache->erase_entry(e->path.filename().string());
+    }
 }
 
 void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind hint,
@@ -1805,18 +1985,12 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
     // Classifier "10": is this scan root a MOSS directory (configured as [dirs]
     // moss, or named "moss" in any case)? Worked out once per walk; files below
     // it are checked by their own path (see the reuse rule).
-    const auto is_moss_name = [](const std::filesystem::path& part) {
-        std::string name = part.string();
-        std::transform(name.begin(), name.end(), name.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return name == "moss";
-    };
     const bool root_is_moss = [&] {
         const auto root = dir.lexically_normal();
-        for (const auto& m : cfg_.moss_dirs)
+        for (const auto& m : moss_dirs_)
             if (std::filesystem::path(m).lexically_normal() == root) return true;
         // (a configured "/x/moss/" has an empty filename(): its last component)
-        return is_moss_name(root.has_filename() ? root.filename() : root.parent_path().filename());
+        return is_moss_dir_name(root.has_filename() ? root.filename() : root.parent_path().filename());
     }();
     for (; it != end; it.increment(ec)) {
         if (ec) {                                 // ITERATOR error only
@@ -1835,303 +2009,341 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         if (!de.is_regular_file(fec)) continue;   // break, or one unreadable file silently truncates
                                                   // the entire model walk (every later file skipped).
         if (de.path().extension() != ".safetensors") continue;
+        scan_file(dir, root_is_moss, hint, only_new, de.path(), de.path().stem().string(), {});
+    }
+}
 
-        if (only_new) {
-            // Leave anything already known exactly as it is. Cheap enough to
-            // run over 35,796 files -- one hash-map probe per path, no stat
-            // and no fpcache read, so a sweep that finds nothing costs the
-            // directory walk and nothing else.
-            //
-            // A FAILED entry is the exception: it is retried. Hashing can fail
-            // because the file really is corrupt, or because it was caught
-            // mid-copy, and a sweep that skipped Failed would make the second
-            // case permanent -- the entry sits in by_path_ forever, so nothing
-            // ever looks at the file again.
-            //
-            // Except a file whose own bytes proved it corrupt (truncated or
-            // bad offsets) and which has not changed since: it fails
-            // identically forever. Maltose re-hashed two truncated LoRAs (on
-            // disk since 2025-07) every 30 minutes, and each failure drained
-            // the hash queue into a full registry settle. An I/O or resource
-            // failure records no defect and is still retried every sweep.
-            // FileVersion carries size, mtime and ctime, so any write moves it.
-            std::optional<FileVersion> parked;
-            {
-                std::shared_lock lock(mu_);
-                auto it2 = by_path_.find(de.path().string());
-                if (it2 != by_path_.end()) {
-                    if (it2->second->status != HashStatus::Failed) continue;
+void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_is_moss, ModelKind hint,
+                              bool only_new, const std::filesystem::path& file, std::string name,
+                              std::vector<Sidecar> sidecars) {
+    std::error_code fec;
+    bool known_changed = false;
+
+    if (only_new) {
+        // Leave anything already known exactly as it is. Cheap enough to
+        // run over 35,796 files -- one hash-map probe per path, no stat
+        // and no fpcache read, so a sweep that finds nothing costs the
+        // directory walk and nothing else.
+        //
+        // A FAILED entry is the exception: it is retried. Hashing can fail
+        // because the file really is corrupt, or because it was caught
+        // mid-copy, and a sweep that skipped Failed would make the second
+        // case permanent -- the entry sits in by_path_ forever, so nothing
+        // ever looks at the file again.
+        //
+        // Except a file whose own bytes proved it corrupt (truncated or
+        // bad offsets) and which has not changed since: it fails
+        // identically forever. Maltose re-hashed two truncated LoRAs (on
+        // disk since 2025-07) every 30 minutes, and each failure drained
+        // the hash queue into a full registry settle. An I/O or resource
+        // failure records no defect and is still retried every sweep.
+        // FileVersion carries size, mtime and ctime, so any write moves it.
+        std::optional<FileVersion> parked;
+        {
+            std::shared_lock lock(mu_);
+            auto it2 = by_path_.find(file.string());
+            if (it2 != by_path_.end()) {
+                if (it2->second->status != HashStatus::Failed) {
+                    // A side unit whose files changed is registered again (its sweep is how a change
+                    // to it is seen at all); every other known file is left as it is.
+                    if (!unit_changed(*it2->second, sidecars)) return;
+                    known_changed = true;
+                } else {
                     parked = it2->second->defect_version;
                 }
             }
-            if (parked && FileVersion::read(de.path()) == parked) {
-                spdlog::debug("registry: '{}' is corrupt and unchanged since it failed — not re-hashing",
-                              de.path().string());
-                continue;
-            }
-
-            // SETTLE GATE. The inotify path holds a newly-seen file until its
-            // size has been stable for 2 s, because hashing a file that is
-            // still being written produces a hash of a PARTIAL file -- and
-            // that entry then goes Ready and is never revisited, so the wrong
-            // content hash is served for the life of the process. The sweep
-            // reached the same files by a different road and had no such
-            // guard; worse, the overflow trigger fires DURING a bulk copy, so
-            // it is the path most likely to meet a half-written file.
-            //
-            // mtime age is the test: a file being written has its mtime
-            // bumped continuously, so it stays inside the window for as long
-            // as the copy runs and only ages out once the writer stops. A
-            // file skipped here is not lost -- the next sweep takes it.
-            const auto mt = static_cast<std::uint64_t>(
-                std::max<std::int64_t>(0, file_mtime_ns(de.path())));
-            const auto now_ns = static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count());
-            constexpr std::uint64_t kSettleNs = 5ull * 1000 * 1000 * 1000;
-            if (mt != 0 && now_ns > mt && now_ns - mt < kSettleNs) {
-                spdlog::debug("registry: '{}' modified {:.1f}s ago — still settling, "
-                              "leaving it for the next sweep",
-                              de.path().string(), (now_ns - mt) / 1e9);
-                continue;
-            }
+        }
+        if (parked && FileVersion::read(file) == parked) {
+            spdlog::debug("registry: '{}' is corrupt and unchanged since it failed — not re-hashing",
+                          file.string());
+            return;
         }
 
-        // ONE LINE PER FILE, NEVER AGGREGATED.
+        // SETTLE GATE. The inotify path holds a newly-seen file until its
+        // size has been stable for 2 s, because hashing a file that is
+        // still being written produces a hash of a PARTIAL file -- and
+        // that entry then goes Ready and is never revisited, so the wrong
+        // content hash is served for the life of the process. The sweep
+        // reached the same files by a different road and had no such
+        // guard; worse, the overflow trigger fires DURING a bulk copy, so
+        // it is the path most likely to meet a half-written file.
         //
-        // The walk itself was completely dark: maltose spent 970 SECONDS here
-        // across 6,066 files and emitted a single summary at the end, so there
-        // was no way to see which files or which directory cost the time. On a
-        // 16M-recordsize dataset with primarycache=metadata every stat and
-        // every .fpcache read pulls a full record off the pool, which is how
-        // ~200 MiB of useful data cost 300 GiB of block reads. A per-file line
-        // is the only thing that makes that attributable.
-        const auto t_file0 = std::chrono::steady_clock::now();
+        // mtime age is the test: a file being written has its mtime
+        // bumped continuously, so it stays inside the window for as long
+        // as the copy runs and only ages out once the writer stops. A
+        // file skipped here is not lost -- the next sweep takes it.
+        const auto mt = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(0, file_mtime_ns(file)));
+        const auto now_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+        constexpr std::uint64_t kSettleNs = 5ull * 1000 * 1000 * 1000;
+        if (mt != 0 && now_ns > mt && now_ns - mt < kSettleNs) {
+            spdlog::debug("registry: '{}' modified {:.1f}s ago — still settling, "
+                          "leaving it for the next sweep",
+                          file.string(), (now_ns - mt) / 1e9);
+            return;
+        }
+    }
 
-        // Per-subdirectory fpcache: each containing directory gets its own
-        // .fpcache file so categories stay independent at 200k+ entries.
-        auto* cache = cache_for_dir(de.path().parent_path());
+    // ONE LINE PER FILE, NEVER AGGREGATED.
+    //
+    // The walk itself was completely dark: maltose spent 970 SECONDS here
+    // across 6,066 files and emitted a single summary at the end, so there
+    // was no way to see which files or which directory cost the time. On a
+    // 16M-recordsize dataset with primarycache=metadata every stat and
+    // every .fpcache read pulls a full record off the pool, which is how
+    // ~200 MiB of useful data cost 300 GiB of block reads. A per-file line
+    // is the only thing that makes that attributable.
+    const auto t_file0 = std::chrono::steady_clock::now();
 
-        auto e = std::make_shared<ModelEntry>();
-        e->path = de.path();
-        e->name = de.path().stem().string();
-        e->size_bytes = std::filesystem::file_size(de.path(), fec);
-        if (fec) continue;   // vanished / unstat-able mid-scan: skip, don't record size (uintmax_t)-1
-        e->mtime_ns = file_mtime_ns(de.path());
-        e->file_version = FileVersion::read(de.path());
-        if (!e->file_version) continue;
-        e->kind = hint;  // refined after header inspection
+    // Per-subdirectory fpcache: each containing directory gets its own
+    // .fpcache file so categories stay independent at 200k+ entries.
+    auto* cache = cache_for_dir(file.parent_path());
 
-        // Schema v3 binds cached full hashes to a replacement/write-aware
-        // version. Legacy size/mtime-only rows need one full verification.
-        bool cached_ready = false;
-        if (cache) {
-            const std::string fname = de.path().filename().string();
-            auto row = cache->get(fname);
-            const bool size_mtime_match =
-                row && row->size == e->size_bytes && row->mtime_ns == e->mtime_ns;
-            auto vit = row ? row->extras.find("v") : decltype(row->extras.find("v")){};
-            const auto fvit = row ? row->extras.find("file_version") : decltype(row->extras.find("file_version")){};
-            const bool stamp_match = row && fvit != row->extras.end() &&
-                stamp_without_device(fvit->second) == stamp_without_device(e->file_version->token());
-            const bool schema_ok = row && vit != row->extras.end() && vit->second == "3" && stamp_match;
+    auto e = std::make_shared<ModelEntry>();
+    e->path = file;
+    e->name = std::move(name);
+    e->size_bytes = std::filesystem::file_size(file, fec);
+    if (fec) return;   // vanished / unstat-able mid-scan: skip, don't record size (uintmax_t)-1
+    e->mtime_ns = file_mtime_ns(file);
+    e->file_version = FileVersion::read(file);
+    if (!e->file_version) return;
+    e->kind = hint;  // refined after header inspection (a side unit's stays: it is its root's role)
+    e->sidecars = std::move(sidecars);
+    for (auto& sidecar : e->sidecars) sidecar.version = FileVersion::read(sidecar.path);
 
-            // MIGRATE v2 ROWS, DO NOT DISCARD THEM.
-            //
-            // v3 binds a cached digest to the file version (inode, size, mtime
-            // AND ctime; the device is stored but not compared, see
-            // stamp_without_device), which is a genuine strengthening: it
-            // closes inode reuse, where a different file lands at the same path
-            // with a coincidentally identical size and mtime. But rejecting
-            // every v2 row costs a full re-hash of the entire library on the
-            // next start of every burrow -- 35,890 files and about two hours on
-            // maltose alone -- to re-derive digests the daemon already has.
-            //
-            // A v2 row that still matches size and mtime is exactly as
-            // trustworthy as it was yesterday: size+mtime IS the test this
-            // daemon shipped with for its whole history, and nothing about the
-            // bytes changed when the schema did. So accept it once, stamp the
-            // current file_version onto it, and every read after this one gets
-            // the stronger v3 guarantee. The upgrade is a single appended line
-            // per file, written below only on a genuine hit.
-            const bool legacy_v2 = row && vit != row->extras.end() && vit->second == "2" &&
-                                   !row->extras.contains("file_version");
-            const bool migrate = legacy_v2 && size_mtime_match && !row->sha256.empty();
+    // Schema v3 binds cached full hashes to a replacement/write-aware
+    // version. Legacy size/mtime-only rows need one full verification.
+    bool cached_ready = false;
+    if (cache) {
+        const std::string fname = file.filename().string();
+        auto row = cache->get(fname);
+        const bool size_mtime_match =
+            row && row->size == e->size_bytes && row->mtime_ns == e->mtime_ns;
+        auto vit = row ? row->extras.find("v") : decltype(row->extras.find("v")){};
+        const auto fvit = row ? row->extras.find("file_version") : decltype(row->extras.find("file_version")){};
+        const bool stamp_match = row && fvit != row->extras.end() &&
+            stamp_without_device(fvit->second) == stamp_without_device(e->file_version->token());
+        const bool schema_ok = row && vit != row->extras.end() && vit->second == "3" && stamp_match;
 
-            if (size_mtime_match && (schema_ok || migrate) && !row->sha256.empty()) {
-                // A complete digest at this exact file version is reusable.
-                e->sha256 = row->sha256;
-                remember_file_content_identity(e->path, *e->file_version, e->sha256);
-                auto sd = row->extras.find("sha256_data");
-                if (sd != row->extras.end()) e->sha256_data = sd->second;
+        // MIGRATE v2 ROWS, DO NOT DISCARD THEM.
+        //
+        // v3 binds a cached digest to the file version (inode, size, mtime
+        // AND ctime; the device is stored but not compared, see
+        // stamp_without_device), which is a genuine strengthening: it
+        // closes inode reuse, where a different file lands at the same path
+        // with a coincidentally identical size and mtime. But rejecting
+        // every v2 row costs a full re-hash of the entire library on the
+        // next start of every burrow -- 35,890 files and about two hours on
+        // maltose alone -- to re-derive digests the daemon already has.
+        //
+        // A v2 row that still matches size and mtime is exactly as
+        // trustworthy as it was yesterday: size+mtime IS the test this
+        // daemon shipped with for its whole history, and nothing about the
+        // bytes changed when the schema did. So accept it once, stamp the
+        // current file_version onto it, and every read after this one gets
+        // the stronger v3 guarantee. The upgrade is a single appended line
+        // per file, written below only on a genuine hit.
+        const bool legacy_v2 = row && vit != row->extras.end() && vit->second == "2" &&
+                               !row->extras.contains("file_version");
+        const bool migrate = legacy_v2 && size_mtime_match && !row->sha256.empty();
 
-                // Classification (kind + lora_arch), on the other hand, is only reused if it was
-                // produced by the CURRENT classifier. A stale "cv" means the classify() logic has
-                // changed since this entry was cached; leave cached_ready false so the entry falls
-                // through to process_entry, which -- seeing e->sha256 already set -- re-reads just
-                // the header and re-classifies WITHOUT re-hashing the file.
-                auto cvit = row->extras.find("cv");
-                const auto kind = row->extras.find("kind");
-                const auto parsed_kind = kind == row->extras.end()
-                    ? std::optional<ModelKind>{} : cached_kind(kind->second);
-                // Whether the row stands, its header unread, is the revision table's answer
-                // (kClassifierRevisionChanges): on a library host a change that touches a few
-                // hundred files must not read 37,000 headers.
-                CachedRowFacts facts;
-                if (cvit != row->extras.end())
-                    std::from_chars(cvit->second.data(), cvit->second.data() + cvit->second.size(), facts.revision);
-                const auto cached_arch = row->extras.find("lora_arch");
-                const auto arch_is = [&](ModelFamily family) {
-                    return cached_arch != row->extras.end() && cached_arch->second == family_to_string(family);
+        if (size_mtime_match && (schema_ok || migrate) && !row->sha256.empty()) {
+            // A complete digest at this exact file version is reusable.
+            e->sha256 = row->sha256;
+            remember_file_content_identity(e->path, *e->file_version, e->sha256);
+            auto sd = row->extras.find("sha256_data");
+            if (sd != row->extras.end()) e->sha256_data = sd->second;
+
+            // Classification (kind + lora_arch), on the other hand, is only reused if it was
+            // produced by the CURRENT classifier. A stale "cv" means the classify() logic has
+            // changed since this entry was cached; leave cached_ready false so the entry falls
+            // through to process_entry, which -- seeing e->sha256 already set -- re-reads just
+            // the header and re-classifies WITHOUT re-hashing the file.
+            auto cvit = row->extras.find("cv");
+            const auto kind = row->extras.find("kind");
+            const auto parsed_kind = kind == row->extras.end()
+                ? std::optional<ModelKind>{} : cached_kind(kind->second);
+            // Whether the row stands, its header unread, is the revision table's answer
+            // (kClassifierRevisionChanges): on a library host a change that touches a few
+            // hundred files must not read 37,000 headers.
+            CachedRowFacts facts;
+            if (cvit != row->extras.end())
+                std::from_chars(cvit->second.data(), cvit->second.data() + cvit->second.size(), facts.revision);
+            const auto cached_arch = row->extras.find("lora_arch");
+            const auto arch_is = [&](ModelFamily family) {
+                return cached_arch != row->extras.end() && cached_arch->second == family_to_string(family);
+            };
+            facts.unknown = parsed_kind && *parsed_kind == ModelKind::Unknown;
+            facts.lora = parsed_kind && *parsed_kind == ModelKind::LoRA;
+            facts.lora_anima = facts.lora && arch_is(ModelFamily::Anima);
+            facts.lora_zimage = facts.lora && arch_is(ModelFamily::ZImage);
+            facts.moss_dit = parsed_kind && *parsed_kind == ModelKind::MossDiT;
+            // (a directory named "moss", any case, at or below the scan root, never above it)
+            facts.under_moss_dir = root_is_moss;
+            if (!facts.under_moss_dir)
+                for (const auto& part : file.lexically_relative(root_dir).parent_path())
+                    if (is_moss_dir_name(part)) { facts.under_moss_dir = true; break; }
+            const int row_revision = facts.revision;
+            const bool classifier_current = classification_stands(facts);
+            if (const auto lu = row->extras.find("lu"); lu != row->extras.end())
+                std::from_chars(lu->second.data(), lu->second.data() + lu->second.size(), e->last_use_day);
+
+            // A v3 row is complete by construction: the new writer stores
+            // every flag explicitly, so a missing one means a damaged row.
+            // A MIGRATED v2 row was written by the old writer, which only
+            // stored v_pred/ztsnr when true and metadata when non-empty --
+            // on maltose not one of 35,858 rows carries v_pred or ztsnr,
+            // and 250 lack metadata. Demanding them sent every migrated
+            // file back through a header read: no full hash, but on a
+            // 16 MiB-recordsize dataset with primarycache=metadata each
+            // header read pulls a full record, which is the 970-second
+            // startup class this whole effort exists to prevent. Absent
+            // means false/empty for a legacy row, exactly as the old
+            // reader took it.
+            const bool flags_complete = migrate ||
+                (row->extras.contains("v_pred") && row->extras.contains("ztsnr"));
+            // An Unknown row must carry the reason its warning prints; one
+            // without it is re-classified from the header, once.
+            const bool reason_complete = !parsed_kind || *parsed_kind != ModelKind::Unknown ||
+                                         row->extras.contains("why");
+            // A complete row is restored: Ready and advertised when this
+            // classifier's rules let it stand, else Rereading, its hash kept
+            // and its header queued to be read by this classifier. A
+            // Rereading file is NOT on any list and owns no name until it is
+            // read (owner 12-18: a file that is not hashed and ready does not
+            // exist; the burrow serves what it has meanwhile, and the files
+            // rejoin one by one).
+            if (cvit != row->extras.end() && parsed_kind && reason_complete &&
+                row->extras.contains("lora_arch") && flags_complete) {
+                const auto flag = [&](const char* k) {
+                    const auto it2 = row->extras.find(k);
+                    return it2 != row->extras.end() && it2->second == "1";
                 };
-                facts.unknown = parsed_kind && *parsed_kind == ModelKind::Unknown;
-                facts.lora = parsed_kind && *parsed_kind == ModelKind::LoRA;
-                facts.lora_anima = facts.lora && arch_is(ModelFamily::Anima);
-                facts.lora_zimage = facts.lora && arch_is(ModelFamily::ZImage);
-                facts.moss_dit = parsed_kind && *parsed_kind == ModelKind::MossDiT;
-                // (a directory named "moss", any case, at or below the scan root, never above it)
-                facts.under_moss_dir = root_is_moss;
-                if (!facts.under_moss_dir)
-                    for (const auto& part : de.path().lexically_relative(dir).parent_path())
-                        if (is_moss_name(part)) { facts.under_moss_dir = true; break; }
-                const int row_revision = facts.revision;
-                const bool classifier_current = classification_stands(facts);
-                if (const auto lu = row->extras.find("lu"); lu != row->extras.end())
-                    std::from_chars(lu->second.data(), lu->second.data() + lu->second.size(), e->last_use_day);
-
-                // A v3 row is complete by construction: the new writer stores
-                // every flag explicitly, so a missing one means a damaged row.
-                // A MIGRATED v2 row was written by the old writer, which only
-                // stored v_pred/ztsnr when true and metadata when non-empty --
-                // on maltose not one of 35,858 rows carries v_pred or ztsnr,
-                // and 250 lack metadata. Demanding them sent every migrated
-                // file back through a header read: no full hash, but on a
-                // 16 MiB-recordsize dataset with primarycache=metadata each
-                // header read pulls a full record, which is the 970-second
-                // startup class this whole effort exists to prevent. Absent
-                // means false/empty for a legacy row, exactly as the old
-                // reader took it.
-                const bool flags_complete = migrate ||
-                    (row->extras.contains("v_pred") && row->extras.contains("ztsnr"));
-                // An Unknown row must carry the reason its warning prints; one
-                // without it is re-classified from the header, once.
-                const bool reason_complete = !parsed_kind || *parsed_kind != ModelKind::Unknown ||
-                                             row->extras.contains("why");
-                // A complete row is restored: Ready and advertised when this
-                // classifier's rules let it stand, else Rereading, its hash kept
-                // and its header queued to be read by this classifier. A
-                // Rereading file is NOT on any list and owns no name until it is
-                // read (owner 12-18: a file that is not hashed and ready does not
-                // exist; the burrow serves what it has meanwhile, and the files
-                // rejoin one by one).
-                if (cvit != row->extras.end() && parsed_kind && reason_complete &&
-                    row->extras.contains("lora_arch") && flags_complete) {
-                    const auto flag = [&](const char* k) {
-                        const auto it2 = row->extras.find(k);
-                        return it2 != row->extras.end() && it2->second == "1";
-                    };
-                    e->kind = *parsed_kind;
-                    e->sdxl_v_pred = flag("v_pred");
-                    e->sdxl_ztsnr = flag("ztsnr");
-                    e->lora_arch = arch_from_cache(row->extras.at("lora_arch"));
-                    // (a row that stands unread is, by the rule that lets it stand,
-                    // what this build would make of it)
-                    e->classification_revision = classifier_current ? kClassifierRevision : row_revision;
-                    e->status = classifier_current ? HashStatus::Ready : HashStatus::Rereading;
-                    cached_ready = true;
-                    // Same silent drop as a fresh Unknown, replayed from cache on
-                    // every warm start -- so it is said on every warm start too,
-                    // with the reason process_entry stored in the row.
-                    if (e->kind == ModelKind::Unknown) {
-                        const auto why = row->extras.find("why");
-                        spdlog::warn("registry: {} is cached as unknown and will NOT be advertised: {}",
-                                     de.path().string(), why != row->extras.end() ? why->second
-                                         : std::string("reason not recorded"));
-                    }
-                    // Stamp the v2 upgrade. ONLY on this branch: when the entry
-                    // is not fully cached it goes on to process_entry, which
-                    // writes a complete v3 row itself, and writing here too
-                    // would append a second line for the same file.
-                    // superseding_row keeps the row's payload digests and an
-                    // Unknown's reason, which a bare fingerprint_row dropped.
-                    if (migrate)
-                        cache->put_keeping(superseding_row(*e, row), kContentExtraPrefix);
-                    // ANNOUNCE IT NOW. A cache hit is Ready the instant it is
-                    // scanned, but only process_entry ever published
-                    // ModelReady, so a connected bot learned nothing about a
-                    // 35,000-file tier until the whole walk finished. The WS
-                    // coalescer turns these into large inventory_delta
-                    // blocks as the walk proceeds (owner: "start sending the
-                    // inventory as it finds it, in large blocks").
-                    // (a row waiting to be read again is not ready: said when it has been)
-                    if (EventBus* bus = bus_.load(std::memory_order_acquire); bus && e->status == HashStatus::Ready)
-                        bus->publish(ModelReady{e->name, de.path().string()});
+                e->kind = *parsed_kind;
+                e->sdxl_v_pred = flag("v_pred");
+                e->sdxl_ztsnr = flag("ztsnr");
+                e->lora_arch = arch_from_cache(row->extras.at("lora_arch"));
+                // (a row that stands unread is, by the rule that lets it stand,
+                // what this build would make of it)
+                e->classification_revision = classifier_current ? kClassifierRevision : row_revision;
+                e->status = classifier_current ? HashStatus::Ready : HashStatus::Rereading;
+                cached_ready = true;
+                // Same silent drop as a fresh Unknown, replayed from cache on
+                // every warm start -- so it is said on every warm start too,
+                // with the reason process_entry stored in the row.
+                if (e->kind == ModelKind::Unknown) {
+                    const auto why = row->extras.find("why");
+                    spdlog::warn("registry: {} is cached as unknown and will NOT be advertised: {}",
+                                 file.string(), why != row->extras.end() ? why->second
+                                     : std::string("reason not recorded"));
                 }
-                // else: e->sha256 is set (re-hash skipped) but cached_ready stays false → the entry
-                // is queued for process_entry, which re-classifies from the header only.
+                // Stamp the v2 upgrade. ONLY on this branch: when the entry
+                // is not fully cached it goes on to process_entry, which
+                // writes a complete v3 row itself, and writing here too
+                // would append a second line for the same file.
+                // superseding_row keeps the row's payload digests and an
+                // Unknown's reason, which a bare fingerprint_row dropped.
+                if (migrate)
+                    cache->put_keeping(superseding_row(*e, row), kContentExtraPrefix);
+                // ANNOUNCE IT NOW. A cache hit is Ready the instant it is
+                // scanned, but only process_entry ever published
+                // ModelReady, so a connected bot learned nothing about a
+                // 35,000-file tier until the whole walk finished. The WS
+                // coalescer turns these into large inventory_delta
+                // blocks as the walk proceeds (owner: "start sending the
+                // inventory as it finds it, in large blocks").
+                // (a row waiting to be read again is not ready: said when it has been)
+                // (nor a side unit: no list a client is sent holds one by this event)
+                if (EventBus* bus = bus_.load(std::memory_order_acquire);
+                    bus && e->status == HashStatus::Ready && !side_kind(hint))
+                    bus->publish(ModelReady{e->name, file.string()});
             }
+            // else: e->sha256 is set (re-hash skipped) but cached_ready stays false → the entry
+            // is queued for process_entry, which re-classifies from the header only.
         }
+    }
 
-        {
-            const double file_ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - t_file0).count();
-            spdlog::info("[scan] {} {:.2f} MiB in {:.1f} ms ({})",
-                         de.path().string(),
-                         e->size_bytes / (1024.0 * 1024.0), file_ms,
-                         cached_ready ? "fpcache hit" : "queued for hash");
-        }
-
-        // Register in maps.
-        bool name_taken = false;
-        bool queue_it = false;   // (decided under the lock: the entry is another thread's too once registered)
-        std::vector<ModelReady> promoted;
-        {
-            std::unique_lock lock(mu_);
-            // Another discovery path may have published while this scan read
-            // its cache row. Preserve that live owner; retire only a Failed
-            // entry being retried by this scan.
-            if (const auto prior = by_path_.find(de.path().string()); prior != by_path_.end()) {
-                const auto retired = prior->second;
-                if (retired->status != HashStatus::Failed) continue;
-                withdraw_name_locked(true, to_lower(retired->name), retired, promoted);
-                withdraw_name_locked(false, to_lower(retired->name), retired, promoted);
-                erase_index_if(by_sha256_, retired->sha256, retired);
-                erase_index_if(by_sha256_data_, retired->sha256_data, retired);
-            }
-            if (FileVersion::read(de.path()) != e->file_version) {
+    if (side_kind(hint)) {
+        // The kind is the root's role, whatever a row says; and the row's sidecars must be THESE files
+        // as they are now, or the unit goes to a hasher (which hashes only what has no hash).
+        e->kind = hint;
+        const auto row = cache ? cache->get(file.filename().string()) : std::optional<FpRow>{};
+        const auto sc = row ? row->extras.find("sc") : decltype(row->extras.find("sc")){};
+        const auto cached = row && sc != row->extras.end() ? sidecars_from_cache(sc->second)
+                                                          : std::map<std::string, std::pair<std::string, std::string>>{};
+        for (auto& sidecar : e->sidecars) {
+            const auto hit = cached.find(sidecar.path.filename().string());
+            if (hit != cached.end() && sidecar.version &&
+                hit->second.first == stamp_without_device(sidecar.version->token())) {
+                sidecar.sha256 = hit->second.second;
+            } else if (cached_ready) {
                 cached_ready = false;
-                e->sha256.clear();
-                e->sha256_data.clear();
                 e->status = HashStatus::Pending;
             }
-            by_path_[de.path().string()] = e;
-            // A cache-restored Ready entry never passes through process_entry,
-            // which is where the hash maps were filled -- so after a warm
-            // restart find_by_hash() missed every model. Fill them here too.
-            if (cached_ready && e->status == HashStatus::Ready) {
-                if (!e->sha256.empty())      by_sha256_[e->sha256] = e;
-                if (!e->sha256_data.empty()) by_sha256_data_[e->sha256_data] = e;
-            }
-            name_taken = !publish_name_locked(e, promoted);
-            queue_it = !cached_ready || e->status == HashStatus::Rereading;
-            // Unknown / ZImageVAE / ZImageTextEncoder kinds wait for the hasher
-            // to classify; they go into by_path_ but aren't user-selectable by
-            // short-name. The pipeline pulls them via first_ready(kind).
         }
-        publish_name_promotions(promoted);
-        if (name_taken)
-            spdlog::warn("registry: {} registered by path; another model owns its name",
-                         de.path().string());
+    }
 
-        if (queue_it) {
-            {
-                std::shared_lock rl(mu_);
-                std::lock_guard ql(q_mu_);
-                enqueue_locked(e, /*reread=*/e->status == HashStatus::Rereading);
-            }
-            q_cv_.notify_one();
-            note_hash_enqueued();
+    {
+        const double file_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_file0).count();
+        spdlog::info("[scan] {} {:.2f} MiB in {:.1f} ms ({})",
+                     file.string(),
+                     e->size_bytes / (1024.0 * 1024.0), file_ms,
+                     cached_ready ? "fpcache hit" : "queued for hash");
+    }
+
+    // Register in maps.
+    bool name_taken = false;
+    bool queue_it = false;   // (decided under the lock: the entry is another thread's too once registered)
+    std::vector<ModelReady> promoted;
+    {
+        std::unique_lock lock(mu_);
+        // Another discovery path may have published while this scan read
+        // its cache row. Preserve that live owner; retire only a Failed
+        // entry being retried by this scan.
+        if (const auto prior = by_path_.find(file.string()); prior != by_path_.end()) {
+            const auto retired = prior->second;
+            if (retired->status != HashStatus::Failed && !known_changed) return;
+            withdraw_name_locked(true, to_lower(retired->name), retired, promoted);
+            withdraw_name_locked(false, to_lower(retired->name), retired, promoted);
+            erase_index_if(by_sha256_, retired->sha256, retired);
+            erase_index_if(by_sha256_data_, retired->sha256_data, retired);
         }
+        if (FileVersion::read(file) != e->file_version) {
+            cached_ready = false;
+            e->sha256.clear();
+            e->sha256_data.clear();
+            e->status = HashStatus::Pending;
+        }
+        by_path_[file.string()] = e;
+        // A cache-restored Ready entry never passes through process_entry,
+        // which is where the hash maps were filled -- so after a warm
+        // restart find_by_hash() missed every model. Fill them here too.
+        if (cached_ready && e->status == HashStatus::Ready) {
+            if (!e->sha256.empty())      by_sha256_[e->sha256] = e;
+            if (!e->sha256_data.empty()) by_sha256_data_[e->sha256_data] = e;
+        }
+        name_taken = !publish_name_locked(e, promoted);
+        queue_it = !cached_ready || e->status == HashStatus::Rereading;
+        // Unknown / ZImageVAE / ZImageTextEncoder kinds wait for the hasher
+        // to classify; they go into by_path_ but aren't user-selectable by
+        // short-name. The pipeline pulls them via first_ready(kind).
+    }
+    publish_name_promotions(promoted);
+    if (name_taken)
+        spdlog::warn("registry: {} registered by path; another model owns its name",
+                     file.string());
+
+    if (queue_it) {
+        {
+            std::shared_lock rl(mu_);
+            std::lock_guard ql(q_mu_);
+            enqueue_locked(e, /*reread=*/e->status == HashStatus::Rereading);
+        }
+        q_cv_.notify_one();
+        note_hash_enqueued();
     }
 }
 
@@ -2518,9 +2730,14 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         work.size_bytes = static_cast<std::uintmax_t>(before->size);
         work.mtime_ns = file_mtime_ns(work.path);
 
+        // A side unit's kind is its root's role and is not asked of a header; a .pth or .pt weight file
+        // has no header at all. A .safetensors one has its header checked like any file's.
+        const bool side = side_kind(work.kind);
+        const bool headerless = side && work.path.extension() != ".safetensors";
         std::uint64_t header_bytes = 0;
-        const auto header = read_safetensors_header(work.path, header_bytes, *before);
-        if (header.empty()) throw std::runtime_error("invalid safetensors metadata");
+        const auto header = headerless ? nlohmann::json::object()
+                                       : read_safetensors_header(work.path, header_bytes, *before);
+        if (header.empty() && !headerless) throw std::runtime_error("invalid safetensors metadata");
         if (header_bytes > work.size_bytes)
             throw std::runtime_error("source changed while reading metadata");
         const auto data_bytes = work.size_bytes - header_bytes;
@@ -2540,13 +2757,15 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             }
         }
 
-        work.kind = ModelKind::Unknown;
-        work.sdxl_v_pred = false;
-        work.sdxl_ztsnr = false;
-        work.lora_arch.reset();
         work.classification_revision = kClassifierRevision;
         std::string unknown_reason;
-        classify(header, work, unknown_reason);
+        if (!side) {
+            work.kind = ModelKind::Unknown;
+            work.sdxl_v_pred = false;
+            work.sdxl_ztsnr = false;
+            work.lora_arch.reset();
+            classify(header, work, unknown_reason);
+        }
         // An Unknown file is withdrawn from the catalog without an error, so
         // from the log alone a dropped file looked exactly like a good import.
         // Say which file, and why.
@@ -2579,6 +2798,20 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                 throw std::runtime_error("full content hashing failed");
             work.sha256 = hashes->sha256_full;
             work.sha256_data = hashes->sha256_data;
+        }
+        // A unit's sidecars: each hashed unless the cache row already held it at this version. One that
+        // is missing leaves the unit unready (a copy still under way: retried by the sweep).
+        for (auto& sidecar : work.sidecars) {
+            const auto version = FileVersion::read(sidecar.path);
+            if (!version)
+                throw std::runtime_error("the unit is incomplete: " + sidecar.path.string() + " is missing");
+            if (!sidecar.sha256.empty() && sidecar.version == version) continue;
+            const auto hashes = compute_safetensors_hashes(sidecar.path, 8 * 1024 * 1024,
+                                                           [](std::uintmax_t, std::uintmax_t) { return true; });
+            if (!hashes || hashes->sha256_full.empty() || hashes->file_version != *version)
+                throw std::runtime_error("hashing " + sidecar.path.string() + " failed");
+            sidecar.version = version;
+            sidecar.sha256 = hashes->sha256_full;
         }
         if (FileVersion::read(work.path) != before)
             throw std::runtime_error("source changed while reading");
@@ -2625,7 +2858,8 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         }
         // A file read again is said like a new one: it joins the lists only now. (The frames are the
         // inventory's coalesced deltas, a block of names per half second, not one a file.)
-        if (EventBus* bus = bus_.load(std::memory_order_acquire))
+        // (Not a side unit: no list a client is sent holds one by this event.)
+        if (EventBus* bus = bus_.load(std::memory_order_acquire); bus && !side)
             bus->publish(ModelReady{work.name, work.path.string()});
         publish_name_promotions(promoted);
         if (reread) {
@@ -3069,8 +3303,8 @@ std::optional<ModelEntry> ModelRegistry::default_checkpoint() const {
 }
 
 std::filesystem::path ModelRegistry::private_lora_dir() const {
-    if (cfg_.lora_dirs.empty()) return {};
-    return cfg_.lora_dirs.front() / kPrivateLoraDirName;
+    if (lora_dirs_.empty()) return {};
+    return lora_dirs_.front() / kPrivateLoraDirName;
 }
 
 bool ModelRegistry::is_private_lora(const std::filesystem::path& file) const {
@@ -3171,6 +3405,23 @@ std::vector<ModelEntry> ModelRegistry::list_all() const {
     std::sort(out.begin(), out.end(),
               [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
     return out;
+}
+
+std::optional<ModelEntry> ModelRegistry::find_ready(ModelKind kind, std::string_view name) const {
+    std::shared_lock lock(mu_);
+    for (const auto& [path, e] : by_path_)
+        if (e->kind == kind && e->status == HashStatus::Ready && e->name == name) return *e;
+    return std::nullopt;
+}
+
+std::vector<std::string> ModelRegistry::ready_names(ModelKind kind) const {
+    std::set<std::string> names;
+    {
+        std::shared_lock lock(mu_);
+        for (const auto& [path, e] : by_path_)
+            if (e->kind == kind && e->status == HashStatus::Ready) names.insert(e->name);
+    }
+    return {names.begin(), names.end()};
 }
 
 std::optional<ModelEntry> ModelRegistry::first_ready(ModelKind kind, ReadyPick pick) const {

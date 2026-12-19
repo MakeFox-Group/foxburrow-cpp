@@ -1219,6 +1219,10 @@ Work is engine-first within a tier so one build and one test round cover as much
   client's job id for claim and cancel (wire_job_id: a string or an integer, so a cancel naming the job by
   number is read as the claim's is), a bad id on REST is its own `bad_job_id`, and the REST path's id is
   percent-decoded.
+  Audit 63 (12-19, of c4c0f727; no HIGH or MEDIUM). Fixed: tools/train/gen_images.py folds its free-form
+  name into the id shape; the REST path id is NOT decoded after all (url_decode is a query decoder: '+'
+  became a space and a bad escape a NUL; no id a claim can carry has an escape, so the raw path is right);
+  a refused id is not echoed back whole in bad_frame; the cancel's "missing job_id" says what it accepts.
   Bot steps 8-11 next.
 - 5.6 NuGet packages updated where safe.
 

@@ -6018,7 +6018,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         const auto epoch = epoch_it == j.end() ? std::nullopt : parse_wire_epoch(*epoch_it);
         const auto scope = jstr(j, "scope");
         if (jid.empty()) {
-            refusal = "missing job_id";
+            refusal = "missing job_id (a string, or an integer)";
         } else if (epoch && !claimable_job_id(jid)) {
             refusal = "job_id is not one a claim could carry (letters, digits and -_.: up to 64)";
         } else if (jbad_str(j, "scope") || (scope == "current" && epoch_it != j.end())
@@ -6389,7 +6389,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                 e["type"]    = "claim_error";
                 e["req_id"]  = req_id;
                 e["code"]    = "bad_frame";
-                if (const auto jid = wire_job_id(j); !jid.empty()) e["job_id"] = jid;
+                if (const auto jid = wire_job_id(j); claimable_job_id(jid)) e["job_id"] = jid;
                 e["message"] = "claim: a field has the wrong JSON type "
                                "(req_id/kind string, payload_bytes/reply_within_ms/gen/seq "
                                "number, params object)";
@@ -6410,7 +6410,8 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             e["type"] = "claim_error";
             e["req_id"] = req_id;
             e["code"] = "bad_frame";
-            if (!job_id.empty()) e["job_id"] = job_id;
+            // (echoed when it is one: a refused id is said by the message, not sent back whole)
+            if (claimable_job_id(job_id)) e["job_id"] = job_id;
             e["message"] = "claim requires a stable job_id (letters, digits and -_.: up to 64) and a valid real "
                            "attempt_epoch (integers, at or above the genesis epoch)";
             session->push_json(e);
@@ -7843,10 +7844,10 @@ void handle_one_request(
                 std::string id;
                 bool want_result = false;
                 if (auto slash = rest.find('/'); slash != std::string::npos) {
-                    id = url_decode(rest.substr(0, slash));
+                    id = rest.substr(0, slash);
                     want_result = (rest.substr(slash + 1) == "result");
                 } else {
-                    id = url_decode(rest);
+                    id = rest;
                 }
 
                 // /jobs/<kind> with the wrong method (e.g. GET in a browser).

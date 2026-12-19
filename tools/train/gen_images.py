@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import json
 import sys
+import re
 import time
 from pathlib import Path
 
@@ -20,7 +21,8 @@ async def generate(url: str, job: dict, out: Path, deadline_s: float) -> bool:
     import websockets
     name = job["name"]
     params = {k: v for k, v in job.items() if k not in ("name", "caption")}
-    job_id = f"gen-{name}-{int(time.time() * 1000)}"
+    # (a claim's job id is letters, digits and -_.: up to 64: the name is folded into that)
+    job_id = f"gen-{re.sub(r'[^A-Za-z0-9._:-]', '_', name)[:40]}-{int(time.time() * 1000)}"
     req_id = "req-" + job_id
     started = time.monotonic()
     metadata = None

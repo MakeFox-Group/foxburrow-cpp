@@ -11096,6 +11096,14 @@ built, because it rewrites the same functions.
 **Bot**
 - B0. Read each burrow's welcome (test DB / logs, read-only) to confirm every live engine sends `of` on
   `unknown_command` and has 1718f9d (both facts the deletions rest on).
+  **DONE 12-19 (read-only).** Every burrow runs 4787983c (2026-12-14):
+  - sucrose and carbohydrate: `~/foxburrow-cpp/build/foxburrowd`, built 12-14 22:03 and 22:09;
+  - maltose: `/usr/foxburrow/bin/foxburrowd`, 22:05;
+  - the LLM VM: `~/dev/foxburrow-cpp/build/foxburrowd`, 22:31;
+  - glucose: the test build.
+  At 4787983c the `unknown_command` error frame writes `err["of"] = type` (http_server.cpp:5954), and 1718f9d
+  is an ancestor (`git merge-base --is-ancestor` on each host's checkout). Both facts the deletions rest on hold
+  on the whole fleet.
 - B1. `FoxBurrowWords.cs`: `ErrorClass`, `ErrorReason`, `RefusalCode`, `JobEventState`, `HintState`,
   `GpuHealth`, `BurrowFeature`, `FrameType`, `StageKind`, `ClaimKind.Tag`; `NoteUnknown`; `CheckVocabularies`;
   delete `ErrorClass.cs`; `.editorconfig` per owner decision 1.

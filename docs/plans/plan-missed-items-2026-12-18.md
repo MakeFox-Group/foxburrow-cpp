@@ -9259,6 +9259,13 @@ the bgremover holder declared `const` (a `ModuleHolder`'s `forward` is non-const
 - Proven by a scratch check of `advance` (seconds): orphan, refused, quoted footer, real gap (WindowLost), normal
   rotation, header-only newest: each as intended.
 
+**Fourth audit (Sonnet, 12-19) of 320e4415: nothing above LOW.** Fixed (c16687a0): the footer search's tail window
+may begin mid-line, where `(?m)^` would match a quoted copy cut at its `[`; the partial first line is dropped.
+Accepted: an orphan's header line is no longer in the window (no log line is lost); a footer missing only its final
+`\n` counts as closed (spdlog writes the line in one write). The scratch check passes all six cases. Every reader
+question the audit asked was answered from log_sink.cpp: a header-only non-newest segment can never take a line
+again (its descriptors moved first), the footer is always the formatter's `[info]` line (nothing re-patterns).
+
 **Second build (12-19): links failed: `model_loader.cpp` was never in the core source list** (fixed 27d468d3;
 every `src/*.cpp`/`.cu` checked listed). Third build running.
 

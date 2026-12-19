@@ -243,6 +243,15 @@ def validate_binary_result(job, job_id, frame, content_type, deadline):
     return artifact
 
 
+def run_job_prefix(run_id):
+    """Every job id of the run starts with this (and no other run's does)."""
+    return f"testset-{run_id}-"
+
+
+def run_job_id(run_id, i):
+    return run_job_prefix(run_id) + str(i)
+
+
 def validate_inline_result(job, job_id, result):
     if job["kind"] == "tag":
         validate_tag_result(result, job)
@@ -411,7 +420,7 @@ async def run(jobs, cfg, output, run_id, status_records=None, host_records=None)
         nonlocal error_count
         while not queue.empty() and not stopped.is_set():
             i, job = queue.get_nowait()
-            job_id = f"testset-{run_id}-{i}"
+            job_id = run_job_id(run_id, i)
             model = job.get("model")
             cancelled = False
             failed = model_failures.get(model, []) if model else []
@@ -531,7 +540,7 @@ async def run(jobs, cfg, output, run_id, status_records=None, host_records=None)
         if result is not None:
             continue
         result = {"status": "not_run", "index": i,
-                  "job_id": f"testset-{run_id}-{i}", "kind": jobs[i]["kind"],
+                  "job_id": run_job_id(run_id, i), "kind": jobs[i]["kind"],
                   "model": jobs[i].get("model"),
                   "error": "whole-run deadline or stop request before submission"}
         results[i] = result
@@ -778,6 +787,7 @@ def main():
         r"\[job-reservation\] action=(acquire|release|weights-done) job=(\S+) attempt=(\d+) family=(\S+) "
         r"cuda=(\d+)")
     if cfg.getboolean("assert_reservations", fallback=False):
+        own_prefix = run_job_prefix(run_id)
         active = collections.defaultdict(dict)
         acquisitions = collections.Counter()
         releases = collections.Counter()
@@ -793,7 +803,7 @@ def main():
             # here only by its later lines, which judge nothing, and is not held, so a run job beside it in the
             # window's first moments is not judged against it -- the log holds no acquire to judge by; the run's
             # own jobs are judged in full, a real job's own lines judge nothing of the run)
-            own = job_id.startswith("testset-")
+            own = job_id.startswith(own_prefix)
             if (action != "acquire" and key not in active[cuda] and not own):
                 continue
             if action == "weights-done":
@@ -801,19 +811,24 @@ def main():
                     if own:
                         assertion_failures.append(
                             f"weights-done without a held {family} reservation for {job_id}@{attempt_id} on cuda:{cuda}")
+                    elif key in active[cuda] and not active[cuda][key].startswith("encode:"):
+                        # (a real job's weighted work is over whatever family its line names: it leaves the exclusion)
+                        active[cuda][key] = "encode:" + active[cuda][key]
                 else:
                     active[cuda][key] = "encode:" + family
                 continue
             if action == "acquire":
                 # (the run's own telemetry: a real job beside the run must not stand in for it)
-                if job_id.startswith("testset-"):
+                if own:
                     seen += 1
                 acquisitions[job_id] += 1
                 held = active[cuda]
                 # (the run is judged, not the burrow's other traffic: an overlap counts when the run's own job is
-                #  on either side of it; two real jobs beside each other are not this run's finding)
+                #  on either side of it -- a real job acquired beside a run job, or a run job beside a real job
+                #  still held, is the burrow breaking the exclusion and fails the run whichever came first; two
+                #  real jobs beside each other are not this run's finding)
                 judged = {held_key: value for held_key, value in held.items()
-                          if own or held_key[0].startswith("testset-")}
+                          if own or held_key[0].startswith(own_prefix)}
                 if key in held and own:
                     assertion_failures.append(
                         f"duplicate reservation acquire for {job_id}@{attempt_id} "
@@ -835,7 +850,7 @@ def main():
                 held[key] = family
                 # (the run's own concurrency: a real SDXL job beside it must not meet the floor for it)
                 peak_sdxl[cuda] = max(peak_sdxl[cuda],
-                                      sum(value == "sdxl" and held_job.startswith("testset-")
+                                      sum(value == "sdxl" and held_job.startswith(own_prefix)
                                           for (held_job, _), value in held.items()))
             else:
                 releases[job_id] += 1
@@ -861,7 +876,7 @@ def main():
             (job, attempt, family, cuda)
             for cuda, held in active.items()
             for (job, attempt), family in held.items()
-            if job.startswith("testset-")
+            if job.startswith(own_prefix)
         ]
         if leaked_rows:
             leaked = ", ".join(

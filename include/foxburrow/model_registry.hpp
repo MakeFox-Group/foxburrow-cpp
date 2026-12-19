@@ -550,8 +550,9 @@ public:
     };
     Stats stats() const;
 
-    // List names (alphabetical). Useful for /status or a /models endpoint.
-    std::vector<std::string> checkpoint_names() const;
+    // The checkpoint a request that names none is given: the first Ready one by name. Chosen ONCE, at
+    // intake, and written into the request, so what runs is the file intake checked.
+    std::optional<ModelEntry> default_checkpoint() const;
 
     // Filtered listings (alphabetical) for the typed endpoints.
     std::vector<ModelEntry> list_checkpoints_of_kind(ModelKind kind) const;
@@ -568,18 +569,10 @@ public:
         std::optional<ModelFamily> arch) const;
     std::vector<ModelEntry> list_all() const;
 
-    // Z-Image components (multi-file family). The "name" is the DiT short name;
-    // VAE and TextEncoder are auto-discovered in the same directory.
-    enum class ZImageTEPref { Smallest, Largest, Auto };
-    std::optional<ModelEntry> first_zimage_vae() const;
-    std::optional<ModelEntry> first_zimage_text_encoder(
-        ZImageTEPref pref = ZImageTEPref::Smallest) const;
-
-    std::optional<ModelEntry> first_flux2_vae() const;
-    std::optional<ModelEntry> first_flux2_text_encoder() const;
-
-    std::optional<ModelEntry> first_anima_vae() const;
-    std::optional<ModelEntry> first_anima_text_encoder() const;
+    // A Ready file of a kind, for the family parts a burrow holds one of (a VAE, a text encoder): the
+    // first by path, or the smallest or largest where a family ships two precisions of one part.
+    enum class ReadyPick { First, Smallest, Largest };
+    std::optional<ModelEntry> first_ready(ModelKind kind, ReadyPick pick = ReadyPick::First) const;
 
 private:
     // only_new: skip any path already in by_path_ instead of re-registering it.

@@ -4897,8 +4897,8 @@ GenerateParams parse_generate_query(
 // find_checkpoint/find_lora resolve Ready entries only, so a file on disk that is still to be hashed (or
 // read again by this classifier) misses exactly as a name never seen does, and is refused with the same
 // code and text. The one difference is silent: such a file is moved to the front of the hash queue
-// (prioritize_known), so the next ask finds it. An empty model is allowed: the dispatcher resolves it to
-// the first Ready checkpoint.
+// (prioritize_known), so the next ask finds it. An empty model is given the burrow's default checkpoint
+// here (default_checkpoint), written into the request.
 //
 // Also rewrites each <lora:sha256=HEX> reference to that file's current name,
 // which is why `p` is not const: every submit path calls this before queuing.
@@ -4911,6 +4911,7 @@ std::optional<IntakeRefusal> validate_models_ready(
     };
     // (the job's family, for its LoRAs: the named checkpoint's, else the default one's)
     std::optional<foxburrow::ModelFamily> family;
+    std::optional<ModelEntry> default_model;
     std::vector<std::filesystem::path> used;   // (noted as used today once every file of the job is found ready)
     if (!p.model.empty()) {
         auto c = reg.find_checkpoint(p.model);
@@ -4925,8 +4926,13 @@ std::optional<IntakeRefusal> validate_models_ready(
         }
         family = family_of(c->kind);
         used.push_back(c->path);
-    } else if (const auto names = reg.checkpoint_names(); !names.empty()) {
-        if (const auto c = reg.find_checkpoint(names.front())) family = family_of(c->kind);
+    } else {
+        // No model named: the burrow's default, chosen here and nowhere later (written into the request
+        // below, once the embedding rules, which ask for a named model, have had the request as sent).
+        default_model = reg.default_checkpoint();
+        if (!default_model) return IntakeRefusal{"model_not_ready", "no checkpoints in registry"};
+        family = family_of(default_model->kind);
+        used.push_back(default_model->path);
     }
     for (auto& l : p.loras) {
         if (l.name.empty()) continue;
@@ -4956,6 +4962,7 @@ std::optional<IntakeRefusal> validate_models_ready(
         used.push_back(lora->path);
     }
     if (auto why = resolve_prompt_embeddings(reg, p)) return IntakeRefusal{"model_not_ready", std::move(*why)};
+    if (default_model) p.model = default_model->name;
     reg.note_used(used);
     return std::nullopt;
 }

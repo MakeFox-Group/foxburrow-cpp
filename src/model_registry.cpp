@@ -2116,7 +2116,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             queue_it = !cached_ready || e->status == HashStatus::Rereading;
             // Unknown / ZImageVAE / ZImageTextEncoder kinds wait for the hasher
             // to classify; they go into by_path_ but aren't user-selectable by
-            // short-name. The pipeline pulls them via first_zimage_vae() etc.
+            // short-name. The pipeline pulls them via first_ready(kind).
         }
         publish_name_promotions(promoted);
         if (name_taken)
@@ -3060,14 +3060,12 @@ ModelRegistry::Stats ModelRegistry::stats() const {
 // sha256 and must not be listed, advertised, or routed work until hashing
 // completes. The unfiltered view (with per-entry status) is list_all(), used by
 // stats() and the admin `?include_unhashed=1` debug path.
-std::vector<std::string> ModelRegistry::checkpoint_names() const {
-    std::vector<std::string> out;
+std::optional<ModelEntry> ModelRegistry::default_checkpoint() const {
     std::shared_lock lock(mu_);
-    out.reserve(ckpt_by_lname_.size());
-    for (auto& [_, e] : ckpt_by_lname_)
-        if (e->status == HashStatus::Ready) out.push_back(e->name);
-    std::sort(out.begin(), out.end());
-    return out;
+    const ModelEntry* first = nullptr;
+    for (const auto& [lname, e] : ckpt_by_lname_)   // (every owner of a name is Ready)
+        if (!first || e->name < first->name) first = e.get();
+    return first ? std::optional<ModelEntry>{*first} : std::nullopt;
 }
 
 std::filesystem::path ModelRegistry::private_lora_dir() const {
@@ -3175,79 +3173,16 @@ std::vector<ModelEntry> ModelRegistry::list_all() const {
     return out;
 }
 
-// ---- Z-Image helpers ----
-
-
-std::optional<ModelEntry> ModelRegistry::first_zimage_vae() const {
+std::optional<ModelEntry> ModelRegistry::first_ready(ModelKind kind, ReadyPick pick) const {
     std::shared_lock lock(mu_);
-    for (const auto& [_, e] : by_path_) {
-        if (e->kind == ModelKind::ZImageVAE && e->status == HashStatus::Ready) {
-            return *e;
-        }
+    const ModelEntry* best = nullptr;
+    for (const auto& [path, e] : by_path_) {
+        if (e->kind != kind || e->status != HashStatus::Ready) continue;
+        if (!best) { best = e.get(); if (pick == ReadyPick::First) break; continue; }
+        if (pick == ReadyPick::Largest ? e->size_bytes > best->size_bytes : e->size_bytes < best->size_bytes)
+            best = e.get();
     }
-    return std::nullopt;
-}
-
-std::optional<ModelEntry> ModelRegistry::first_zimage_text_encoder(
-    ZImageTEPref pref) const
-{
-    // When multiple Qwen3 variants are available (bf16 + fp8_mixed):
-    //   Smallest — fp8 fits on the 8 GB card; bf16 doesn't.
-    //   Largest  — full bf16 for highest-quality runs on big GPUs.
-    //   Auto     — same as Smallest for now (callers should pick explicitly).
-    std::shared_lock lock(mu_);
-    std::optional<ModelEntry> best;
-    const bool want_larger = (pref == ZImageTEPref::Largest);
-    for (const auto& [_, e] : by_path_) {
-        if (e->kind != ModelKind::ZImageTextEncoder) continue;
-        if (e->status != HashStatus::Ready) continue;
-        if (!best ||
-            (want_larger  ? e->size_bytes > best->size_bytes
-                          : e->size_bytes < best->size_bytes))
-        {
-            best = *e;
-        }
-    }
-    return best;
-}
-
-
-std::optional<ModelEntry> ModelRegistry::first_flux2_vae() const {
-    std::shared_lock lock(mu_);
-    for (const auto& [_, e] : by_path_) {
-        if (e->kind == ModelKind::Flux2VAE && e->status == HashStatus::Ready) {
-            return *e;
-        }
-    }
-    return std::nullopt;
-}
-std::optional<ModelEntry> ModelRegistry::first_flux2_text_encoder() const {
-    std::shared_lock lock(mu_);
-    for (const auto& [_, e] : by_path_) {
-        if (e->kind == ModelKind::Flux2TextEncoder && e->status == HashStatus::Ready) {
-            return *e;
-        }
-    }
-    return std::nullopt;
-}
-
-std::optional<ModelEntry> ModelRegistry::first_anima_vae() const {
-    std::shared_lock lock(mu_);
-    for (const auto& [_, e] : by_path_) {
-        if (e->kind == ModelKind::AnimaVAE && e->status == HashStatus::Ready) {
-            return *e;
-        }
-    }
-    return std::nullopt;
-}
-std::optional<ModelEntry> ModelRegistry::first_anima_text_encoder() const {
-    std::shared_lock lock(mu_);
-    for (const auto& [_, e] : by_path_) {
-        if (e->kind == ModelKind::AnimaTextEncoder && e->status == HashStatus::Ready) {
-            return *e;
-        }
-    }
-    return std::nullopt;
+    return best ? std::optional<ModelEntry>{*best} : std::nullopt;
 }
 
 }  // namespace foxburrow

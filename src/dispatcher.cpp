@@ -1088,12 +1088,8 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
     std::vector<SdxlRecipeLora> resolved_loras;
     const auto resolve_seed = [&]() -> std::shared_ptr<PreparedSdxlWeights> {
         auto next = std::make_shared<PreparedSdxlWeights>();
-        std::string name = req.model;
-        if (name.empty()) {
-            const auto names = registry_->checkpoint_names();
-            if (names.empty()) return std::shared_ptr<PreparedSdxlWeights>{};
-            name = names.front();
-        }
+        // (intake gave a request that named no model its checkpoint: validate_models_ready)
+        const std::string& name = req.model;
         auto entry = registry_->find_checkpoint(name);
         if (!entry) {
             if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
@@ -1541,12 +1537,8 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
 
     // Prepared SDXL execution uses its frozen source and label. Other callers
     // ask the registry, which knows Ready checkpoints only.
-    std::string model_name = prepared ? prepared->label : req.model;
-    if (model_name.empty()) {
-        auto names = registry_->checkpoint_names();
-        if (names.empty()) throw std::runtime_error("no checkpoints in registry");
-        model_name = names.front();
-    }
+    // (a request that named no model was given its checkpoint at intake: validate_models_ready)
+    const std::string model_name = prepared ? prepared->label : req.model;
     std::optional<ModelEntry> entry;
     if (prepared) {
         entry.emplace();
@@ -1681,34 +1673,36 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         }
     } else if (family == ModelFamily::ZImage) {
         bundle.primary = ModelSource(entry->path);
-        auto vae_e = registry_->first_zimage_vae();
-        auto te_pref = ModelRegistry::ZImageTEPref::Smallest;
+        auto vae_e = registry_->first_ready(ModelKind::ZImageVAE);
+        // (two precisions of the Qwen3 encoder may be held: the smaller fits the 8 GB card, and a DiT
+        // named for full precision takes the larger)
+        auto te_pref = ModelRegistry::ReadyPick::Smallest;
         {
             std::string lname = entry->name;
             std::transform(lname.begin(), lname.end(), lname.begin(),
                            [](unsigned char c){ return std::tolower(c); });
             if (lname.find("bf16") != std::string::npos ||
                 lname.find("fp16") != std::string::npos) {
-                te_pref = ModelRegistry::ZImageTEPref::Largest;
+                te_pref = ModelRegistry::ReadyPick::Largest;
             }
         }
-        auto te_e = registry_->first_zimage_text_encoder(te_pref);
+        auto te_e = registry_->first_ready(ModelKind::ZImageTextEncoder, te_pref);
         if (!vae_e) throw std::runtime_error("Z-Image: no VAE file in registry");
         if (!te_e)  throw std::runtime_error("Z-Image: no text encoder in registry");
         bundle.vae          = ModelSource(vae_e->path);
         bundle.text_encoder = ModelSource(te_e->path);
     } else if (family == ModelFamily::Flux2) {
         bundle.primary = ModelSource(entry->path);
-        auto vae_e = registry_->first_flux2_vae();
-        auto te_e  = registry_->first_flux2_text_encoder();
+        auto vae_e = registry_->first_ready(ModelKind::Flux2VAE);
+        auto te_e  = registry_->first_ready(ModelKind::Flux2TextEncoder);
         if (!vae_e) throw std::runtime_error("Flux2: no VAE file in registry");
         if (!te_e)  throw std::runtime_error("Flux2: no text encoder in registry");
         bundle.vae          = ModelSource(vae_e->path);
         bundle.text_encoder = ModelSource(te_e->path);
     } else if (family == ModelFamily::Anima) {
         bundle.primary = ModelSource(entry->path);
-        auto vae_e = registry_->first_anima_vae();
-        auto te_e  = registry_->first_anima_text_encoder();
+        auto vae_e = registry_->first_ready(ModelKind::AnimaVAE);
+        auto te_e  = registry_->first_ready(ModelKind::AnimaTextEncoder);
         if (!vae_e) throw std::runtime_error("Anima: no Qwen-Image VAE file in registry");
         if (!te_e)  throw std::runtime_error("Anima: no Qwen3-0.6B text encoder in registry");
         bundle.vae          = ModelSource(vae_e->path);

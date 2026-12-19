@@ -716,7 +716,43 @@ Work is engine-first within a tier so one build and one test round cover as much
         `explain()` saw the allocation made for), returned when it equals the storage's bytes.
       Not changed, with the reason: probes run under `PlanAheadScope` (a planner that allocates on the
       device cannot be probed: the same limit as a stage planned ahead).
-    - OWED: audit 6 (the fixes above, running), the fifth build (compiling), T2 to T8, step 9's proof.
+    - AUDIT 6 (Sonnet, 04bba972 and 59684919): nothing critical or high; 2 MEDIUM, 3 LOW, 3 NIT. FIXED
+      (bc8e89e4): a failed flight is erased before its waiters hear of it (a waiter asking again could
+      turn on the cache's lock); every waiter asks again after a leader's not-prepared or
+      allocation-refused (the leader's own state, never a waiter's); a shaped probe that plans the
+      job's own sizes again is refused (`PlanProbe::own`: a planner the shape does not move); stale
+      comments; MOSS's measurement resets its DiT config. Not changed, with the reason: the probe
+      path's second copy of the request (only jobs without a source picture are probed: small).
+    - FIFTH BUILD (bc8e89e4, glucose restarted 19:35), tests 19:35 to 19:37 beside prod:
+      `round43_fanout.ini` twice (7 of 7, 7 of 7), `round43_probes.ini` 6 of 6, `round43_steady.ini`
+      20 of 20. No `[error]`, no `[plan]` warning, no failed plan build, 0 discards, settle 106 / 0 / 0
+      / 0, 0 forecast misses (the `h3_dit_sample` view is right).
+      - T2 (alternatives at once): fan-out tasks on plan workers `sdxl vae_decode` 529 (2076 inline),
+        `upscale rrdb` 34, `sdxl vae_encode` 29, `anima_vae_decode` 20, `moss_vae_decode` 11,
+        `ltx_vae_decode` 6. Cold builds on a job's path over 250 ms: `anima_vae_decode` 363 ms,
+        `moss_vae_decode` 328 ms (23 and 15 candidates), `sdxl_vae_decode_final` 509 ms,
+        `h3_vae_decode` 1.1 s, `ltx_dit_sample` 0.7 s, `sdxl_denoise_base` mean 1.6 s (max 4.0 s, a
+        new size: native then tiled).
+      - T3 (flights): 0 failures; no waiter failed by another's build.
+      - T4 (ahead): `sdxl_vae_decode_final` 27 of 27 hit, `sdxl_finalize` 14 of 14,
+        `sdxl_denoise_hires` 1 of 1 and `sdxl_vae_encode_hires` 1 of 1 (2.4-a: the encode's declared
+        latent), `anima_vae_decode` 2 built (1 hit), `h3_vae_decode` 1 of 1 hit, `ltx_vae_decode` 2 of
+        2 hit, `ltx_encode_video` 1 of 1 hit, `ltx_connect` 2 built, `ltx_dit_sample` 1 built,
+        `moss_finalize` 3, `anima_finalize` 2, `h3_audio_decode`, `h3_encode_video`,
+        `moss_vae_decode` built. `not_prepared` (the stated limit): `anima_dit_sample` 1 (typed now),
+        `moss_dit_sample` 1, LTX 5. Not asked: `h3_dit_sample` 1 `producer_outputs_undeclared` (H3's
+        cached text publishes no planned output: the documented exclusion).
+      - T5 (probes): `moss_dit_sample` 12 traced of 12, `moss_init_latent` 12 of 12,
+        `moss_text_encode` 12 of 12, `moss_vae_decode` 1 traced, 11 dropped (the job ended first);
+        `sdxl_denoise_base` queued 46, traced 17, covered 2, dropped 27. No probe refused or failed.
+      - T6 (steady): 20 of 20 while probes ran; no job failed or waited on a probe (one probe at a
+        time, lowest class).
+      - T7 (typed refusals): every ahead miss is a named outcome (`not_prepared`,
+        `producer_outputs_undeclared`, `producer_not_placed`); none `failed`.
+      - STEP 9 PROOF: the same set a second time made 0 new keys and 0 new traces on every image,
+        H3 and LTX op (`moss_vae_decode` 15 -> 15, `anima_vae_decode` 23 -> 23, `ltx_vae_decode` 8 ->
+        8; `anima_dit_sample` 1 -> 2: the other card). Keys are candidates x cards, never a job's.
+    - OWED: T8 (the full test set once, running).
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

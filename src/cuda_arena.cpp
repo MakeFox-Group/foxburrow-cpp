@@ -3121,13 +3121,6 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 return out;
             }
             pool.cached_by_size.erase(it);
-            // (the pool trace's other half: a smaller request taking a block of the traced size is invisible to
-            //  the growth record, and it is what makes the NEXT request of that size grow the pool)
-            if (pool.execution_workspace && block.span.bytes > bytes)
-                if (const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
-                    threshold && block.span.bytes >= threshold)
-                    spdlog::info("[pool-reuse] side=stage asked={} block={} stack:\n{}", bytes, block.span.bytes,
-                                 c10::get_backtrace(1, 40));
             if (auto live = lane_live_.find(block.span.base); live != lane_live_.end())
                 live->second.published = false;
             block.live = true;
@@ -3137,13 +3130,25 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             ++pool.live_blocks;
             out.fail = VmmSpace::Fail::ok;
             out.span = block.span;
+            // (the pool trace's other half: a smaller request taking a block of the traced size is invisible to
+            //  the growth record, and it is what makes the NEXT request of that size grow the pool. Logged once
+            //  the reuse is complete; a record that fails is lost, never the allocation.)
+            if (pool.execution_workspace && block.span.bytes > bytes)
+                if (const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
+                    threshold && block.span.bytes >= threshold) {
+                    try {
+                        spdlog::info("[pool-reuse] side=stage asked={} block={} stack:\n{}", bytes, block.span.bytes,
+                                     c10::get_backtrace(1, 40));
+                    } catch (...) {}
+                }
             return out;
         }
         if (pool.execution_workspace)
             if (const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
-                threshold && bytes >= threshold) {
+                threshold && bytes >= threshold) try {
                 // Every block of the pool that would have held the request, and why it could not: a growth the
                 // plan's simulation (best fit over freed slots, pool_simulation.hpp) did not make is one of these.
+                // (allocate is noexcept: a record that fails is lost, never the allocation)
                 std::string held;
                 for (const auto base : pool.blocks) {
                     const auto found = pool_blocks_.find(base);
@@ -3159,7 +3164,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 }
                 spdlog::info("[pool-growth] side=stage bytes={} fitting:{} stack:\n{}", bytes,
                              held.empty() ? std::string(" none") : held, c10::get_backtrace(1, 40));
-            }
+            } catch (...) {}
         if (!pool.execution_workspace) lt = Lifetime::Pool;
     }
 

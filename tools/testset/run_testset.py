@@ -801,7 +801,9 @@ def main():
                     active[cuda][key] = "encode:" + family
                 continue
             if action == "acquire":
-                seen += 1
+                # (the run's own telemetry: a real job beside the run must not stand in for it)
+                if job_id.startswith("testset-"):
+                    seen += 1
                 acquisitions[job_id] += 1
                 held = active[cuda]
                 if key in held:
@@ -823,8 +825,10 @@ def main():
                     assertion_failures.append(
                         f"cuda:{cuda}: overlapping image families at {job_id}")
                 held[key] = family
+                # (the run's own concurrency: a real SDXL job beside it must not meet the floor for it)
                 peak_sdxl[cuda] = max(peak_sdxl[cuda],
-                                      sum(value == "sdxl" for value in held.values()))
+                                      sum(value == "sdxl" and job.startswith("testset-")
+                                          for (job, _), value in held.items()))
             else:
                 releases[job_id] += 1
                 prior = active[cuda].get(key)

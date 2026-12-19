@@ -1240,9 +1240,9 @@ void ModelRegistry::start() {
                 if (e->status == HashStatus::Rereading) ++stale;
             }
         }
-        spdlog::info("registry: discovered {} files in {} ms ({} cached, {} to hash; {} of the cached "
-                     "classified by an older classifier: listed, and their headers read again)",
-                     total, ms, ready, total - ready, stale);
+        spdlog::info("registry: discovered {} files in {} ms ({} ready from the cache, {} to hash, {} hashed but "
+                     "classified by an older classifier: NOT listed until their headers are read again)",
+                     total, ms, ready, total - ready - stale, stale);
 
         } catch (const std::exception& ex) {
             // Deliberately does not say "the walk failed": this net also

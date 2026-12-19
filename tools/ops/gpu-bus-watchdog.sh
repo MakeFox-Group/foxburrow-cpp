@@ -142,19 +142,19 @@ burrow_unready() {
 }
 # The reader's stdout is the answer (a token, a window); its stderr is only ever the reason for a failure, kept
 # apart so a warning on a success can never become part of a token or a window.
-# Made on the burrow check's first read, never at start: a full /tmp costs the reasons of its failures (said
-# once), never the GPU checks.
+# Made by reader_err_ready, in THIS shell before each read (burrow_read itself runs in a $(...) subshell, where an
+# assignment dies with it), on the burrow check's first read and never at start: a full /tmp costs the reasons of
+# the reader's failures (said once), never the GPU checks.
 READER_ERR=""
 trap '[ -n "$READER_ERR" ] && [ "$READER_ERR" != /dev/null ] && rm -f "$READER_ERR"' EXIT
-burrow_read() {
-    if [ -z "$READER_ERR" ]; then
-        if ! READER_ERR=$(mktemp -t gpu-bus-watchdog.XXXXXX); then
-            READER_ERR=/dev/null
-            logger -t gpu-bus-watchdog -p user.warning "no temporary file for the log reader's messages: its failures are still said, without their reasons"
-        fi
+reader_err_ready() {
+    [ -n "$READER_ERR" ] && return
+    if ! READER_ERR=$(mktemp -t gpu-bus-watchdog.XXXXXX); then
+        READER_ERR=/dev/null
+        logger -t gpu-bus-watchdog -p user.warning "no temporary file for the log reader's messages: its failures are still said, without their reasons"
     fi
-    timeout "$LOG_READ_TIMEOUT_SECONDS" python3 -I "$LOG_READER" "$@" 2>"$READER_ERR"
 }
+burrow_read() { timeout "$LOG_READ_TIMEOUT_SECONDS" python3 -I "$LOG_READER" "$@" 2>"$READER_ERR"; }
 reader_reason() {
     local e=""
     [ "$READER_ERR" != /dev/null ] && e=$(head -c 300 "$READER_ERR")
@@ -162,6 +162,7 @@ reader_reason() {
 }
 burrow_mark() {
     local out
+    reader_err_ready
     if out=$(burrow_read mark --absent-ok "$BURROW_LOG"); then
         BURROW_MARK=$out
         if [ -n "$BURROW_MARK_FAILING" ]; then
@@ -249,6 +250,7 @@ check_signals() {
             burrow_mark
         else
             local out rc
+            reader_err_ready
             out=$(burrow_read advance "$BURROW_MARK" "$BURROW_LOG"); rc=$?
             if [ "$rc" = 0 ]; then
                 BURROW_MARK=${out%%$'\n'*}

@@ -125,7 +125,12 @@ public:
         }
         seq_ = 1;
         segment_ = name;
-        segment_bytes_ = write_header_(fd, "none");
+        if (const int err = write_header_(fd, "none", segment_bytes_); err != 0) {
+            ::close(fd);
+            ::unlinkat(dirfd_, name.c_str(), 0);
+            throw std::runtime_error("cannot write the header of log segment " + (dir_ / name).string() + ": " +
+                                     std::strerror(err));
+        }
         // The symlink first, fds 1 and 2 last: a failure before the move is said on the inherited output.
         if (!point_link_(name)) {
             const int err = errno;
@@ -204,7 +209,9 @@ private:
         return line.size();
     }
 
-    std::size_t write_header_(int fd, const std::string& previous) {
+    // The segment's first line, which a reader proves the segment's run and boot by (daemon_log.py _run_boot): 0,
+    // or the errno of a write that did not complete (the segment is then not used). `size`: the line's bytes.
+    int write_header_(int fd, const std::string& previous, std::size_t& size) {
         char host[256] = {};
         (void)::gethostname(host, sizeof host - 1);
         std::error_code ec;
@@ -213,12 +220,15 @@ private:
         const bool stat_ok = !ec && ::stat(exe.c_str(), &st) == 0;
         // boot_id: which boot of this host wrote the run (the kernel's, clock-free): a reader that must not
         // take another boot's lines for this one's (the GPU bus watchdog reboots on them) tells by it.
-        return write_raw_line_(fd, spdlog::level::info,
+        spdlog::memory_buf_t line;
+        formatter_->format(spdlog::details::log_msg("", spdlog::level::info,
             "[log] segment " + std::to_string(seq_) + " of run " + run_ + " pid=" + std::to_string(::getpid()) +
             " boot_id=" + boot_id_ + " host=" + host + " exe=" + (ec ? std::string("?") : exe.string()) +
             " exe_mtime=" + (stat_ok ? utc_stamp(st.st_mtime) : std::string("?")) + " utc_offset=" + utc_offset() +
             " previous=" + previous + " log_keep_gib=" + std::to_string(keep_bytes_ >> 30) +
-            " segment_cap_mib=" + std::to_string(segment_cap_ >> 20));
+            " segment_cap_mib=" + std::to_string(segment_cap_ >> 20)), line);
+        size = line.size();
+        return write_all(fd, line.data(), line.size());
     }
 
     // Where the live segment is next closed: at the cap, or (after a failed attempt) another cap's worth later, so
@@ -318,7 +328,19 @@ private:
         const int old_fd_errno = errno;
         ++seq_;
         failed_attempts_ = 0;
-        const auto header = write_header_(fd, previous);
+        std::size_t header = 0;
+        if (const int err = write_header_(fd, previous, header); err != 0) {
+            // A segment without its whole header cannot be proved by a reader: it goes, the live one stays.
+            ::close(fd);
+            if (old_fd >= 0) ::close(old_fd);
+            ::unlinkat(dirfd_, name.c_str(), 0);
+            rotation_failures_.fetch_add(1, std::memory_order_relaxed);
+            ++failed_attempts_;
+            --seq_;
+            segment_bytes_ += write_raw_line_(STDOUT_FILENO, spdlog::level::warn,
+                "[log] cannot write the header of " + name + ": " + std::strerror(err) + "; writing on in " + previous);
+            return;
+        }
         // fds 1 and 2 move first (a concurrent raw write to fd 2 lands wholly in one file or the other); only then
         // does the old segment get its last line naming its successor, the reader's proof that it takes no more
         // lines (daemon_log.py _closed). A move that fails therefore leaves no footer behind it.

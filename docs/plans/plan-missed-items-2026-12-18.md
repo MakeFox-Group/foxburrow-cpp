@@ -9211,6 +9211,31 @@ in `sdxl_checkpoint_loader.cpp:249-260`, which names Weights bags, not slots (as
 and left: `cosmos_dit.cpp`'s RAM calibration map is the L1 in front of the shared on-disk fp8 calibration cache
 (fp8_calib_cache.hpp), a layered cache by design, not a second loader.
 
+**First build (12-19): 21 compile errors, all fixed (33970a2c).** 19 were `-Wmissing-field-initializers`
+on designated initialisers that leave out `LoadSpec::variant`/`load_name` and `FileMasterRule::name`: those members
+now carry `{}` initialisers (the rule is that a designated initialiser may name only what differs). Two were mine:
+the bgremover holder declared `const` (a `ModuleHolder`'s `forward` is non-const), and the UNet owner still calling
+`model->copy_on(card, …)` on a removed local (now `device_copy`, which also trims and touches, as every other copy).
+
+**Audit of the 9.1 commits (Sonnet code-audit, 12-19): no critical or high; fixed in 4e29fd5f:**
+- [x] MEDIUM, policy pin read before registration: `materialise` read `policy_pinned` before `register_model`, so a
+  `pin_policy` landing between them (the `warm_pinned_models` path) found no row and the row registered unpinned.
+  Fix: the loader re-checks after registering, and a policy pin is ONE PER ROW (`CardResidency::pin_policy_once`,
+  keyed on the row's `pinned_by_policy`; `unpin(t,0,true)` releases only a held one), so whichever of the two lands
+  it, it lands once and one unpin balances it. `Gpu::pin_model(…, policy=true)` goes through it.
+- [x] MEDIUM, a refused segment left on disk (header write failed and its unlink failed): the reader called the
+  gap a lost window. `daemon_log.py` now passes over a non-newest segment whose header is unterminated (`_refused`):
+  it holds no line of the log and no successor names it; `_check_runs` skips its number.
+- [x] LOW, `build_ctx` bound a null temporary to `LoadContext::master` (a const reference): now a named null.
+- [x] LOW, `text_embedder_is_warm` read the file's header per scheduling pass: now asks both forms' keys.
+- [x] LOW, `slot_of` comment named `streamed()`; it is `needs_private_copy()`.
+- Checked, no change: the upscaler key's hash is composed by `unit_key` now, so it differs from the old cache's;
+  nothing persists content hashes (plan_store and the model cache are process-local), so it changes once at the
+  restart. The VAE dtypes: main.cpp copies the INI's `[vae]` values over `DispatcherConfig`'s defaults (1471-1472).
+  "Stage preparation will retry" (dispatcher.cpp:360) is on the `prepare_*` path, which preparation does call
+  again; `prepared_from_plan` is not on it.
+- Follow-up audit of the build fixes and 4e29fd5f: running.
+
 
 #### Tests (glucose; each proves one point; minutes)
 

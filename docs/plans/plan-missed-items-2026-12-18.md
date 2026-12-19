@@ -10957,7 +10957,33 @@ built, because it rewrites the same functions.
       - every step of every family under both modifiers round-tripping through `op_tag` and
         `stage_op_from_tag`;
       - three words that name no op refused.
-    - The audit of the E7 commits runs in the background (record below when it returns).
+  - **THE E7 AUDIT, FIXED 12-19 (commits for ready_pool.hpp and 36cdbba7).** The auditor compiled four translation units
+    and preprocessed all 285. It found seven build breakers, all fixed:
+    - **`kStageSteps`'s `train` helper and its `TrainPreview` enumerator** (`using namespace stage_rows` inside the
+      table's lambda) were ambiguous with `namespace foxburrow::train` and `struct foxburrow::TrainPreview` in about
+      13 translation units. The table is now written inside `stage_rows` and never brought out by a
+      using-directive; `kStageSteps` refers to it.
+    - `compute_derived_caps` still passed `"train_step"`. It now asks `gpu_allows_gate(g, GateOp::TrainStep)`, the
+      leaf test the old call meant.
+    - `install_gpu_placement_preference`'s definition still took a string.
+    - `ready_pool.hpp` included the deleted `stage_role.hpp`.
+    - **`component_group` had two callers** (scheduler_driver.cpp), so the S1 claim "no caller" was wrong. It
+      returned its label, and the callers now pass the label.
+    - `src/stage_op.cpp` was missing from `foxburrow_core` and `log_sink_check`.
+    - Three EXCLUDE_FROM_ALL test stages still passed a string.
+    - **Also fixed:**
+      - A family added after Mochi would not have parsed. `kLastModelFamily` is now checked at compile time to be
+        the last named family; `kFamilyCount` and the parser read it.
+      - The reference digit is checked in `op_tag`, and `kMaxReferences <= 10` is asserted.
+      - `StageOp{.step = Tag/Embed/BgRemove/Upscale}` was rebuilt at 18 sites. They now read `kTagOp`,
+        `kEmbedOp`, `kBgRemoveOp` and `kUpscaleOp`.
+      - A stale comment, a broken comment wrap and stray blank lines.
+    - **A behaviour change for the restart notes, missing from the list above:** the bare storage preps
+      (`tag_load`, `bgremove_load`, `embed_load`, `upscale_load`) are now gated as their step, with the aux
+      fence. They had no gate. Placement does not ask a prep stage's gate, and the torch-scarcity count reads the
+      same gate as the main stage, so nothing schedules differently.
+    - Equivalence was confirmed by the audit for bands, kinds, gates, prep, sampling, gate order, round-trip and
+      the INI words.
 - E8. `Sampler`/`SigmaScheduler`/video enums in `GenerateParams`; `DiscardReason`.
   - **S1 SAMPLER INVENTORY, READ 12-19.**
     - **The request keeps two strings.** `GenerateParams::sampler` defaults to "euler_a" and `scheduler`
@@ -11037,6 +11063,34 @@ built, because it rewrites the same functions.
       - `dit_fit_record`'s "sampler=a/b" writes the effective words (`euler_a`/`karras` when not named; the
         word as sent when unknown).
       - The plan keys choose by `to_string`.
+  - **E8 WRITTEN 12-19** (commits abe9ca69, 0353a4c7, and the reflow). Not yet built.
+    - **Sampler and schedule.**
+      - `include/foxburrow/sampler_words.hpp` holds both enums, with no torch dependency.
+      - `GenerateParams` holds `optional<Sampler>`, `sampler_word`, `optional<SigmaScheduler>` and
+        `scheduler_word`. `scheduler_requested` is gone.
+      - The intake parses each word once.
+      - `request_sampler` / `family_sampler` (menu-checked, refusing or none) and `sdxl_scheduler` /
+        `sdxl_scheduler_of` are the SDXL/Anima/MOSS rules. `h3_sampler` and `h3_beta_schedule` are H3's.
+        `ltx_eta_for` and `req.scheduler == Ltxv` are LTX's (`ltx_scheduler_is_ltxv` is deleted).
+      - `sample()` refuses a flow integrator as a logic error, and `build_sigmas` refuses a non-DDPM schedule.
+        Neither is reachable through a family rule.
+      - `normalize_sampler_key` is internal to sampler.cpp, the parsers' one folding.
+      - The plan key's GenerateParams fields key the optionals by presence and value.
+    - **"The video enums"** of the design's step text are the same two enums. LTX's ltxv/manual and H3's
+      simple/beta schedules, and H3's res_multistep/lcm integrators, are values in them. A second vocabulary
+      would duplicate the first.
+    - **DiscardReason.**
+      - Set where each discard is made: settle check, periodic check, verification, no template, exact by
+        design, self-check, variant limit.
+      - `GET /plan`'s `discards` count by its word. The variant-limit word is now "variant limit"; it was
+        "variant N".
+      - Exact-by-design is a typed trace failure (`PlanTrace::fail(why, by_design)`, `failed_by_design`,
+        `TemplateUnsupported::by_design`), not a substring of the reason.
+    - **TraceReason** (the same text classification, found beside it and fixed with it):
+      - The full-trace counts' kinds are set where the reason is made.
+      - `r3_missing` and `r3_symbol_missing` return an `R3Gap` that carries its kind.
+      - The exact tier's three reasons are values too.
+      - The words are unchanged, so the P3 readings keep their meaning.
 - E9. Code audit (the owner's rule: audit at stopping points), fixes, then the one build.
 
 **Bot**

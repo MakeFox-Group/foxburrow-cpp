@@ -12324,3 +12324,37 @@ through the one rule and the one key below.
 - LOW a namespace's own rename lost to the default's to the same new name in one frame: its own wins.
 - NITs: orphaned comments and blank lines from the helper sweep; `ascii_lower(std::string(sv))` copies.
 - AUDIT 33 (of 44f7170f) launched with build 87.
+- TEST (build 87, glucose pid 386112): ns_test 16/16 (namespaces, refused directory, private PUT ready, 100-continue).
+
+### AUDIT 33 (of 44f7170f): 2 medium, 4 low, 3 nits; ALL fixed in 33e07df1
+- MEDIUM `Failed` always meant Refused, also for a read that failed with no defect (EIO, EMFILE), which the
+  sweep retries: a good upload was removed and answered 422. Now only a defect OF THESE BYTES refuses.
+- MEDIUM a stale entry (the file the name had before, its removal not yet seen) was judged instead of the
+  bytes just written. Every verdict now requires the entry's version to be these bytes
+  (`same_written_bytes`); another version is Reading and the watcher replaces it.
+- LOW the private duplicate upload said "stored" for a file the first upload then removed: a file
+  another upload linked is Reading, and the answer is 201 "stored" only when ready, else 202 "hashing"
+  (as the public upload).
+- LOW a refused file was visible as another kind until the watcher saw its removal: `adopt_written` removes
+  it and drops its entry itself (`forget_path`, the watcher's removal body made a member; the callers only
+  answer).
+- LOW (kept, recorded) an adapter the classifier does not know (`Unknown`) is refused: by the readiness rule
+  only a classified file exists, and an unclassified one would never be usable; a training result so is
+  an install error, logged, and the job result is still returned (train_stages catch sites verified).
+- LOW (no change) a literal LoRA token's unknown-name warning is not redone on a LoRA adoption.
+- NITs comments; an unregistered file is refused only when its place is no valid namespace (a failed stat
+  is Reading).
+
+### AUDIT 34 (of 33e07df1): 1 medium, 4 low, 1 nit; ALL fixed in 40cea59e (build 89)
+- MEDIUM the EEXIST private-upload branch said ready for ANY Ready entry: now only a Ready LoRA of the URL's
+  hash.
+- LOW a refused file that cannot be removed was forgotten while it stayed on disk: it stays registered as
+  what it is, with an error line.
+- LOW a late IN_DELETE could drop the entry of a file written at the path again: the watcher's removal is
+  skipped when the path exists again (its own events answer for the new file).
+- LOW `forget_path` fired the gates during the startup walk and told no one of a removed embedding: gated
+  on `discovery_complete()`, and EmbeddingsChanged for an embedding.
+- LOW (covered by the MEDIUM) the duplicate's 202 for a file then refused needs two concurrent non-LoRA
+  uploads; the bot then never counts it ready.
+- NIT a path outside every LoRA directory is no longer removed (not this registry's to remove).
+- AUDIT 35 (of 40cea59e) launched with build 89.

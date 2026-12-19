@@ -138,7 +138,12 @@ TenantId CardResidency::adopt(ComponentTenancy e) {
         // than it is, never emptier.
         for (auto& [t, r] : s.rows) {
             if (r.live && !r.retiring && r.e.tenant == e.tenant) {
+                // The row's pins are already counted, its policy pin with them: the flag stays the row's (the
+                // new registration's value would claim a pin the row does not hold, or drop one it does).
+                // A policy pin still owed is landed by the loader's re-check (pin_policy_once).
+                const bool policy_held = r.e.pinned_by_policy;
                 r.e    = std::move(e);
+                r.e.pinned_by_policy = policy_held;
                 r.allocations = std::move(allocations);
                 r.used = Clock::now();
                 return t;   // already counted; re-pinning here would leak a pin

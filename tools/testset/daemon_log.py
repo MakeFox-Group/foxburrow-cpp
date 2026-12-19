@@ -151,9 +151,14 @@ def _refused(directory: Path, later: list[tuple[tuple[str, int], str]],
         try:
             with open(directory / name, "rb") as f:
                 header = f.readline(HEADER_MAX)
+                size = os.fstat(f.fileno()).st_size
         except FileNotFoundError:
             continue   # (removed: the gap rules judge it)
-        if not header.endswith(b"\n"):
+        except OSError as e:
+            raise WindowLost(f"{name} could not be read: {e}")
+        # (only a partial header and nothing after it: a first line that fills HEADER_MAX, or bytes after an
+        # unterminated line, is not what a refusal leaves; _run_boot and the reads judge those)
+        if not header.endswith(b"\n") and len(header) < HEADER_MAX and size == len(header):
             out.add(k)
     return out
 
@@ -246,11 +251,14 @@ def _closed(directory: Path, name: str, listed: list[tuple[tuple[str, int], str]
         return True
     if any(key[0] > k[0] for key, _ in listed):
         return True
-    successor = f"[log] segment continues in foxburrowd-{k[0]}-{k[1] + 1:04d}.log"
+    # (the successor named is any later segment of the run, not only seq + 1: a refused segment the engine could
+    # not remove, or an orphan left by a failed descriptor move, keeps its number and the next one is named)
+    successor = re.compile(rb"\[log\] segment continues in foxburrowd-" + re.escape(k[0].encode()) +
+                           rb"-([0-9]{4,})\.log")
     try:
         with open(directory / name, "rb") as f:
             f.seek(max(0, os.fstat(f.fileno()).st_size - CLOSED_TAIL))
-            return successor.encode() in f.read()
+            return any(int(m.group(1)) > k[1] for m in successor.finditer(f.read()))
     except FileNotFoundError:
         return True   # (removed: closed long since; the gap rules judge the window)
 
@@ -280,7 +288,10 @@ def advance(m: Mark) -> tuple[str, Mark]:
         # Removal is oldest first: while the marked segment is listed nothing after it can be gone unnoticed;
         # once it was removed too (read through the kept fd), its run's later segments may be gone as well, and
         # a following run's 0001 does not prove they never existed.
-        if later and not any(name == m.segment for _, name in listed) and later[0][0] != (start[0], start[1] + 1):
+        next_seq = start[1] + 1
+        while (start[0], next_seq) in refused:
+            next_seq += 1
+        if later and not any(name == m.segment for _, name in listed) and later[0][0] != (start[0], next_seq):
             raise WindowLost(f"the marked segment {m.segment} and what followed it in its run were removed before "
                              "they were read")
         _check_runs(later, start, refused)
@@ -327,7 +338,9 @@ def _current_run_files(path: Path | str | None) -> list[Path]:
         if run[0][0][1] != 1:
             raise WindowLost(f"run {newest}'s first segment(s) were removed (its history is longer than the "
                              "log's kept budget)")
-        _check_runs(run, None)
+        refused = frozenset(_refused(target.parent, run, segments[-1][1]))
+        run = [(k, name) for k, name in run if k not in refused]
+        _check_runs(run, None, refused)
         files = [target.parent / name for _, name in run]
     return files
 

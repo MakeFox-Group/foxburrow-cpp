@@ -18,7 +18,7 @@ LOG=$(daemon_log)
 mark=$(log_mark) || flunk "cannot mark the daemon log"
 
 # Atomic Job path: tag.
-r=$(post_sync tag "tagger=JTP-3&threshold=0.4&top_k=10" "$INP")
+r=$(post_sync tag "model=JTP-3&threshold=0.4&top_k=10" "$INP")
 code=${r%% *}; [ "$code" = "200" ] || flunk "tag http=$code"
 
 # Atomic Job path: upscale.

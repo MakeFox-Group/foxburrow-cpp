@@ -321,7 +321,7 @@ PY
     # img2img exercises the VAE ENCODE, which no other phase touches.
     curl -s -o "$OUT/p7_img2img.png" -X POST --data-binary "@$OUT/p7_hires.png" \
         -H "Content-Type: image/png" \
-        "$BASE/jobs/generate?wait_timeout=900000&gpu=$GPU&model=${MODELS[0]}&prompt=stress&width=1024&height=1024&steps=8&seed=7&denoise=0.6" >/dev/null
+        "$BASE/jobs/generate?wait_timeout=900000&gpu=$GPU&model=${MODELS[0]}&prompt=stress&width=1024&height=1024&steps=8&seed=7&denoising_strength=0.6" >/dev/null
     alive "img2img (VAE encode) renders" "$OUT/p7_img2img.png" 1024
 else
     note "upscale / bgremove / img2img" "SKIP (no source frame from 7a)"

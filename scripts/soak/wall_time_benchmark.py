@@ -105,7 +105,7 @@ def main():
         times = []
         for i in range(args.n):
             r = post(base, "/api/v1/jobs/upscale", fox_png,
-                     model=args.upscaler, wait_timeout=180000)
+                     upscaler=args.upscaler, wait_timeout=180000)
             times.append(r["wall_ms"])
             print(f"  upscale  [{i+1}/{args.n}]  {r['wall_ms']:7.0f} ms")
         results["upscale"] = times

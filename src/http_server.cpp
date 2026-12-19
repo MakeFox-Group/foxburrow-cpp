@@ -29,7 +29,7 @@
 #include "foxburrow/job.hpp"
 #include "foxburrow/epochs.hpp"   // pull/credit redesign: claim attempt-epoch fence
 #include "foxburrow/ws_frames.hpp"   // kWireProtocolVersion — WS hello handshake validation
-#include "foxburrow/broker.hpp"   // spec perf subsystems: feasibility/AOC/value/keeper/heat/speculation
+#include "foxburrow/broker.hpp"   // the broker: value, keeper, heat, speculation
 #include "foxburrow/pcie_topology.hpp"   // §7.6.1 switch_of() for the bandwidth ledger key
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/moss_pipeline.hpp"
@@ -2704,7 +2704,7 @@ struct Refusal {
     RefusalCode code;
     std::string message;
     int         retry_after_ms = 0;
-    std::optional<foxburrow::HintState> state;   // cold_model only: the state of the read it registered
+    std::optional<foxburrow::HintState> state = std::nullopt;   // cold_model only: the state of the read it registered
 };
 
 struct BuildContext {
@@ -2764,7 +2764,7 @@ constexpr foxburrow::ErrorReason refusal_reason(RefusalCode code) {
 }
 
 // A refusal, as a REST answer: 503 for a capacity refusal (X-Foxburrow-Reject says which), 400 otherwise.
-http::response<http::string_body> rest_refusal_response(unsigned version, const Refusal& refusal) {
+http::response<http::string_body> rest_refusal_response(unsigned version, bool keep_alive, const Refusal& refusal) {
     const bool capacity = capacity_refusal(refusal.code) || refusal.code == RefusalCode::ColdModel;
     http::response<http::string_body> r{capacity ? http::status::service_unavailable : http::status::bad_request,
                                         version};
@@ -2775,6 +2775,7 @@ http::response<http::string_body> rest_refusal_response(unsigned version, const 
     nlohmann::json body{{"status", "rejected"}, {"code", std::string(to_wire(refusal.code))}};
     put_failure(body, {refusal_reason(refusal.code), refusal.message});
     r.body() = json_dump(body);
+    r.keep_alive(keep_alive);
     r.prepare_payload();
     return r;
 }
@@ -5822,7 +5823,8 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             session->push_json(err);
             return;
         }
-        if (payload.size() != pending->expected_bytes) {
+        // (a refused frame's part, read to be dropped, is not answered a second time whatever its size)
+        if (payload.size() != pending->expected_bytes && pending->awaiting != WSSession::Awaiting::Discard) {
             nlohmann::json err;
             err["type"]    = "error";
             err["code"]    = std::string(to_wire(RefusalCode::PayloadSizeMismatch));
@@ -7496,12 +7498,13 @@ void handle_one_request(
 
                         if (path_kind) {
                             q.accept("wait_timeout");   // (read by write_result, once the job is built)
+                            q.accept("apikey");         // (the auth fallback, read by extract_api_token)
                             BuildContext ctx{dispatcher, local_job_id(IntakePath::Rest, *path_kind), IntakePath::Rest,
                                              request_viewer.ns, no_params()};
                             auto built = build_job(*path_kind, q,
                                 foxburrow::EncodedImageBytes::take_string(std::move(req.body())), ctx);
                             if (const auto* refusal = std::get_if<Refusal>(&built)) {
-                                auto r = rest_refusal_response(req.version(), *refusal);
+                                auto r = rest_refusal_response(req.version(), req.keep_alive(), *refusal);
                                 write_http(socket, r, ec);
                                 if (ec || !req.keep_alive()) break;
                                 continue;

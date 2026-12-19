@@ -263,8 +263,8 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
         }
     }
 
-    // One worker per CUDA device. Each worker has its own job queue so
-    // `submit(req, worker_index)` is binding — the targeted GPU runs the job.
+    // One worker per scheduler LANE (config_.devices: main.cpp expands each
+    // card into its parallel_stages lanes), so a worker's index is its lane's.
     // Pipelines are lazily created when a request of a given family arrives.
     workers_.reserve(config_.devices.size());
     int idx = 0;
@@ -2199,12 +2199,22 @@ const char* family_defining_stage(Capability cap) {
 }  // namespace
 
 bool Dispatcher::capability_runnable(Capability cap, std::optional<int> pin) const {
+    // THE CONFIGURATION'S ANSWER, NOT THE MOMENT'S: a card quarantined or offline is a state that passes, and a
+    // job refused for it would be refused as never runnable here (wont_fit_forever). Health is not read.
     const bool tag = cap == kCapTag || cap == kCapTags;
     if (tag && (!tagging_available() || !pin)) return tagging_available();
+    if (tag) {
+        // (a pinned tag job: its lane's card must be a tagging card, and allow the op)
+        if (*pin < 0 || static_cast<std::size_t>(*pin) >= Gpus::instance().lane_count()) return false;
+        const int cuda = Gpus::instance().lane(*pin).card().cuda_index();
+        const auto all = taggers();
+        if (std::none_of(all.begin(), all.end(), [&](const TaggerStatus& t) { return t.cuda == cuda; }))
+            return false;
+    }
     const char* defining = tag ? "tag" : family_defining_stage(cap);
     for (const auto& w : workers_) {
-        if (!w || w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
-        if (pin && *pin != w->index) continue;
+        // (workers are one per scheduler lane: main.cpp expands a card's parallel_stages into as many)
+        if (!w || (pin && *pin != w->index)) continue;
         std::shared_lock lk(w->gpu_mu);
         if ((tag || w->gpu.capabilities_derived.count(cap)) && (!defining || gpu_allows_op(w->gpu, defining)))
             return true;

@@ -8,7 +8,6 @@
 
 namespace foxburrow {
 
-// Local replacement for the old job.hpp helper.
 namespace {
 
 // Conservative fallback predictions used when we have no history yet.

@@ -122,7 +122,7 @@ def main():
 
         # Upscale + tag on the fox we made (cheap, exercises medium pool)
         if fox_png:
-            r = post(base, "/api/v1/jobs/upscale", fox_png, model=args.upscaler)
+            r = post(base, "/api/v1/jobs/upscale", fox_png, upscaler=args.upscaler)
             if r["http"] == 200: renders["upscale"] += 1
             r = post(base, "/api/v1/jobs/tag", fox_png, model=args.tagger)
             if r["http"] == 200: renders["tag"] += 1

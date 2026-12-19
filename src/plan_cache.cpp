@@ -22,6 +22,7 @@
 #include <ATen/Context.h>
 #include <spdlog/spdlog.h>
 
+#include <cstdio>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -1054,8 +1055,19 @@ std::vector<StageResourcePlan> unbuilt(const PlanRequest& request, const std::st
             return finished(request, found->second.plans);
         }
     }
+    // (which key, and what the book it was read from held of it: a build reads its own line against this)
+    std::string held = "no book read";
+    if (const auto* book = PlanBookReading::current()) {
+        const auto found = book->answers.find(memo_key);
+        held = found == book->answers.end()
+            ? "not among its book's " + std::to_string(book->answers.size()) + " answers"
+            : "its book's answer is of generation " + std::to_string(found->second.generation) +
+              (found->second.traced ? ", traced" : "") + (found->second.unshared ? ", unshared" : "") +
+              ", asked for " + (generation ? "generation " + std::to_string(*generation) : std::string("the exact tier"));
+    }
     throw PlanNotBuilt("plan: " + request.key.op() + " is not built for these sizes on cuda " +
-                       std::to_string(request.key.cuda_index()) + (unshared ? " (an unshared key)" : ""), unshared);
+                       std::to_string(request.key.cuda_index()) + (unshared ? " (an unshared key)" : "") +
+                       " (key " + key_tag(memo_key) + ": " + held + ")", unshared);
 }
 
 }  // namespace
@@ -1266,6 +1278,12 @@ std::vector<PlanBindingRecord> binding_history(const std::string& family, const 
 }
 
 std::string request_identity(const PlanRequest& request) { return memo_key_of(request); }
+
+std::string key_tag(const std::string& memo_key) {
+    char tag[17];
+    std::snprintf(tag, sizeof tag, "%016llx", static_cast<unsigned long long>(std::hash<std::string>{}(memo_key)));
+    return tag;
+}
 
 PlanCacheStats plan_cache_stats() { return Cache::instance().stats(); }
 

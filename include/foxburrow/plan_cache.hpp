@@ -385,6 +385,9 @@ struct PlanCacheStats {
 // members were gone when a worker took it) or "superseded" (the cohort formed first and its own build took the
 // queued one's place), and "hit" when the formed cohort read the answers the build made ahead.
 void count_ahead(const std::string& stage_op, std::string_view what);
+// A memo key as 16 hex digits, for a log line: a plan not built names the key it asked, and a build the keys
+// it answered, so the two can be read against each other.
+std::string key_tag(const std::string& memo_key);
 // A stage's published output against what its running plan planned for that slot (StageResourcePlan::outputs):
 // called by StageBus::publish on the stage's thread. A difference is logged and counted (GET /plan,
 // forecasts); it never changes the job: the published tensor is what it is, and the consumer planned ahead

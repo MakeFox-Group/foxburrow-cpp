@@ -37,6 +37,7 @@
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/plan_access.hpp"
 
+#include <atomic>
 #include <limits>
 #include <spdlog/spdlog.h>
 
@@ -1204,7 +1205,7 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
     const auto req = params_copy_for(*job, &stage);
     const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
     if (!prepared || !prepared->metadata_ready)
-        throw std::logic_error("VAE resource planning preceded prepared component metadata");
+        throw PlannedBeforePreparation("VAE resource planning preceded prepared component metadata");
     const int max_batch = vae_tile_batch_limit(req, card, encode);
     if (!encode && (inputs.size() != 1 || !inputs.front().defined()))
         throw std::logic_error("VAE decode planning requires one retained latent");
@@ -1314,13 +1315,23 @@ public:
     StageRole role() const override { return StageRole::Atomic; }   // single-shot CPU decode, home-stapled
     std::optional<PlannedOutput> declared_output(int slot) const override {
         if (slot != kSlotImageBytes) return std::nullopt;
-        try {
-            const auto req = params_copy_for(*generate_job_for(*this), this);
-            return image_output(slot, req.width, req.height);
-        } catch (const std::exception&) {
-            return std::nullopt;   // (a job no longer queued declares nothing)
+        // (the request is read once: its grid does not change, and the pass that plans ahead asks every pass)
+        int width = declared_width_.load(), height = declared_height_.load();
+        if (width <= 0 || height <= 0) {
+            try {
+                const auto req = params_copy_for(*generate_job_for(*this), this);
+                width = req.width;
+                height = req.height;
+            } catch (const std::exception&) {
+                return std::nullopt;   // (a job not prepared yet, or no longer queued, declares nothing)
+            }
+            if (width <= 0 || height <= 0) return std::nullopt;
+            declared_width_.store(width);
+            declared_height_.store(height);
         }
+        return image_output(slot, width, height);
     }
+    mutable std::atomic<int> declared_width_{0}, declared_height_{0};
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override {
         std::vector<StageResourcePlan> plans(1);

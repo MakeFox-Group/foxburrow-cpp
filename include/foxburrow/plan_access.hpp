@@ -316,6 +316,9 @@ at::Tensor phantom_input(const foxburrow::PlannedOutput& output, at::Device devi
 // A phantom of `sizes` with `like`'s element type and device, contiguous: a coverage probe's input, where the
 // stage's real input has the job's sizes and the probe plans another's.
 at::Tensor phantom_like(const at::Tensor& like, const std::vector<std::int64_t>& sizes);
+// `tensor` as a phantom: its sizes, strides, offset, storage size, element type and device, and no data. A
+// phantom already (phantom_input's) is itself. What a build queued for later keeps of a job's tensor.
+at::Tensor likeness(const at::Tensor& tensor);
 // The bus slots of the outputs this thread's trace finishes with (plan_cache's traces set it around a
 // request's trace; set and read on the tracing thread only). Null or empty: none are recorded.
 class TraceOutputSlots {

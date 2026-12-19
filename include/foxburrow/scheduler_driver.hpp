@@ -266,6 +266,12 @@ private:
         // succeed: not made ahead again, and asked for in the ordinary way
         // once the stage is ready.
         std::unordered_set<int> ahead_failed;
+        // Cards whose build from likenesses ended ahead of the job's preparation (PlannedBeforePreparation: a
+        // job's prepared metadata is published a moment after its first stage starts): asked ahead again at
+        // the time given, each time after twice as long, kAheadUnpreparedAsks times in all; then as any
+        // replay made ahead that did not succeed. cuda index -> when, and how often it has been so.
+        std::unordered_map<int, std::chrono::steady_clock::time_point> ahead_again_at;
+        std::unordered_map<int, int> ahead_unprepared;
         // Cards whose replay was a BACKGROUND one (asked while the card refused the job: D2, so that placement
         // can tell "won't fit anywhere" from "not plannable yet") and threw. Never given up for that, never
         // waited for: asked again once the card takes the job, as an ordinary replay.
@@ -393,9 +399,10 @@ private:
     // all: no tensor kept) and whether it may fuse into a cohort: a stage asked once is not worked out again
     // at every pass, only kept (and, a cohort candidate, offered to the cohort pass) until it is ready.
     struct AskedAhead {
-        std::vector<torch::Tensor> inputs;
+        std::vector<torch::Tensor> inputs;   // (kept for what asks again: every likeness exact, fb::likeness)
         bool cohort = false;
     };
+    static constexpr int kAheadUnpreparedAsks = 5;
     std::unordered_map<StageId, AskedAhead> asked_ahead_;
     // What a stage not placed yet will publish in `slot`, as its own builds planned it: the output every
     // plan of every answer in its book declares alike, on the first card (`first_cuda` before the others)

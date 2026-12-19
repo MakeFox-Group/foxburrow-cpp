@@ -883,6 +883,27 @@ Work is engine-first within a tier so one build and one test round cover as much
     that publishes a picture says so without a plan (`Stage::declared_output`: the SDXL final decode
     and the upscaler, from the same `image_output` their plans declare), and `planned_output_of`
     reads that first: the encode after the upscaler is planned in the base denoise's first pass.
+  - **TEST 4 (build 957caf6c, glucose 22:23) 6/6, settle 0 differences, forecasts 37 checks 0 misses;
+    sdxl_cohort asked 4 built 4 hit 0.** The second round's hires cohort was built ahead at widths 3
+    and 2 (626/730 ms) 50 and 160 ms BEFORE it formed, and still was not read: width 3 "no complete
+    plan yet", width 2 "cohort_hires is not built for these sizes". So the key a build made ahead
+    answers is not the key the formed cohort asks. Not known which part differs: FIX WRITTEN to say
+    it (a plan not built names its key and what its book held of it, a composite's build the keys it
+    answered: `plan::key_tag`), and the one difference found by reading closed: a likeness was made
+    contiguous with a storage of exactly its elements (`fb::phantom_like`), not the tensor's own
+    strides, offset and storage (`fb::likeness`, new, used for every member and for what the pass
+    remembers). Also found: the hires encode, now asked in the job's first pass, threw an untyped
+    "VAE resource planning preceded prepared component metadata" (10 `failed`): typed
+    (`PlannedBeforePreparation`), and a build that ends ahead of the job's preparation is asked ahead
+    again (100, 200, 400, 800 ms; 5 asks), since the metadata is published a moment after the job's
+    first stage starts; before, it was never asked ahead again.
+  - **AUDIT 15 (91354290, 957caf6c) 12-18: 0 CRITICAL, 0 HIGH; 1 MEDIUM, 3 LOW, 2 NIT.** Confirmed: the
+    three declared pictures equal what their stages publish. Fixed: a stage remembered as asked ahead
+    still has its cards asked every pass (a card that refused then, or was offline, was never asked);
+    likenesses are exact (`is_meta()` was false for a phantom, so each was remade contiguous); pairs
+    apart are dropped when due; the source-picture stage reads its request once. Left: likenesses are
+    kept for every remembered stage (the ask needs them now); `check_forecast` compares a published
+    tensor with the plan's output, which the declared one equals by construction (one helper).
   - **AUDIT 14 (25fd2075) 12-18: 0 CRITICAL, 0 HIGH; 3 MEDIUM, 5 LOW, 2 NIT.** Confirmed safe: a plan
     built from a chained likeness is never run on other sizes (a forecast marks no card built; the ready
     stage is built from its real inputs; placement answers an exact key only). Fixed: F1 a host picture

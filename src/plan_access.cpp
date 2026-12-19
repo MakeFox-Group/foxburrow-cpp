@@ -1008,6 +1008,19 @@ at::Tensor phantom_like(const at::Tensor& like, const std::vector<std::int64_t>&
     return phantom_input(planned, like.device());
 }
 
+at::Tensor likeness(const at::Tensor& tensor) {
+    if (!tensor.defined()) throw std::logic_error("plan: a likeness of no tensor");
+    if (tensor.key_set().has(c10::DispatchKey::Meta)) return tensor;
+    foxburrow::PlannedOutput planned;
+    planned.sizes = tensor.sizes().vec();
+    planned.strides = tensor.strides().vec();
+    planned.storage_offset = tensor.storage_offset();
+    planned.storage_bytes = static_cast<std::int64_t>(tensor.storage().nbytes());
+    planned.dtype = static_cast<int>(tensor.scalar_type());
+    planned.host = tensor.is_cpu();
+    return phantom_input(planned, tensor.device());
+}
+
 TraceOutputSlots::TraceOutputSlots(const std::vector<int>* slots) : outer_(trace_output_slots) {
     trace_output_slots = slots;
 }

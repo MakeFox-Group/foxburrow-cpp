@@ -1197,6 +1197,16 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             if (const auto asked = plan_asked_.find(id); asked != plan_asked_.end())
                 for (const int cuda : build.again) asked->second.erase(cuda);
             build.again.clear();
+            // (a build made ahead of the job's preparation, due again: forgotten as asked, so this pass asks)
+            if (!build.ahead_again_at.empty()) {
+                const auto now = std::chrono::steady_clock::now();
+                const auto asked = plan_asked_.find(id);
+                std::erase_if(build.ahead_again_at, [&](const auto& due) {
+                    if (due.second > now) return false;
+                    if (asked != plan_asked_.end()) asked->second.erase(due.first);
+                    return true;
+                });
+            }
             if (!build.ahead_failed.empty()) ahead_failed.emplace(id, build.ahead_failed);
             if (!build.background_failed.empty()) background_failed.emplace(id, build.background_failed);
         }
@@ -1442,8 +1452,12 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 if (stage->sched_class() == SchedulingClass::Train || stage->sched_class() == SchedulingClass::Tag)
                     continue;
                 // (asked ahead before: nothing of it is worked out again; a cohort's candidate is offered)
+                // (its cards are still asked: one that refused the job then, was offline, or whose build ended
+                //  ahead of the job's preparation is asked now; a card asked already costs a lookup)
                 if (const auto asked = asked_ahead_.find(stage->id()); asked != asked_ahead_.end()) {
                     if (asked->second.cohort) cohort_forecasts.push_back({stage, asked->second.inputs, job->pinned_gpu()});
+                    for (auto queued = ask(stage, job, PlanTaskClass::Ahead, &asked->second.inputs, true); queued; --queued)
+                        plan::count_ahead(stage->op_tag(), "asked");
                     continue;
                 }
                 // Every producer running or done, each input the retained tensor when it is published and
@@ -1507,8 +1521,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 try {
                     AskedAhead remembered;
                     remembered.cohort = cohort;
-                    for (const auto& input : inputs)
-                        remembered.inputs.push_back(input.is_meta() ? input : fb::phantom_like(input, input.sizes().vec()));
+                    for (const auto& input : inputs) remembered.inputs.push_back(fb::likeness(input));
                     asked_ahead_.insert_or_assign(stage->id(), std::move(remembered));
                 } catch (const std::exception&) {}
                 pooled.insert(stage->id());
@@ -1547,6 +1560,9 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 try { result = sdxl_denoise_fusion_compatible(left.stage, right.stage); } catch (const std::exception&) {}
                 if (result) { cohort_pairs_fusing_.insert(pair); cohort_pairs_apart_.erase(pair); }
                 else {
+                    // (grown: the pairs due again are dropped, compared afresh if they are still here)
+                    if (cohort_pairs_apart_.size() >= 4096)
+                        std::erase_if(cohort_pairs_apart_, [&](const auto& entry) { return entry.second <= now; });
                     if (cohort_pairs_apart_.size() >= 4096) cohort_pairs_apart_.clear();
                     cohort_pairs_apart_[pair] = now + std::chrono::milliseconds(100);
                 }
@@ -1912,10 +1928,9 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
             //  stage on; it changes none of them)
             const auto composite = make_sdxl_denoise_composite(members, std::vector<std::uint64_t>(width, 0));
             // Each member's inputs as likenesses, so a queued build keeps no latent alive: of its own where it
-            // is ready, else of the first member's (the fusion rules give every member the first's sizes). A
-            // likeness is contiguous; a ready member's input that is not stands in itself, its layout being
-            // part of the key. A layout that turns out otherwise is another key, and the cohort is planned
-            // when it forms, as before.
+            // is ready, else of the first member's (the fusion rules give every member the first's sizes).
+            // Exact ones (fb::likeness: sizes, strides, offset, storage, element type, device), so the key is
+            // the one the formed cohort asks.
             std::vector<torch::Tensor> inputs;
             for (const auto& member : members) {
                 auto own = member->state() == StageState::Ready ? member->retained_inputs(bus_)
@@ -1924,9 +1939,7 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
                     std::ranges::all_of(own, [](const torch::Tensor& input) { return input.defined(); });
                 for (std::size_t i = 0; i < first_inputs.size(); ++i) {
                     if (!first_inputs[i].defined()) throw SdxlCohortUnavailable("the first member's input is not published");
-                    const auto& like = whole ? own[i] : first_inputs[i];
-                    inputs.push_back(whole && !like.is_contiguous() ? like
-                                                                    : fb::phantom_like(like, like.sizes().vec()));
+                    inputs.push_back(fb::likeness(whole ? own[i] : first_inputs[i]));
                 }
             }
             // (its key being built for another cohort: asked again shortly. Refused, the key given up until a
@@ -2295,8 +2308,14 @@ void SchedulerDriver::plan_worker() {
                         spdlog::debug("[plan-build] composite {} ahead: {} elapsed_ms={:.0f}", task.detached,
                                       ahead_outcome, elapsed_ms);
                     else
-                        spdlog::info("[plan-build] composite {}{} elapsed_ms={:.0f}", task.detached,
-                                     cohort_ahead ? " ahead" : "", elapsed_ms);
+                    {
+                        // (the keys it answered, as a missing plan names its own: plan::key_tag)
+                        std::string keys;
+                        if (book)
+                            for (const auto& [memo_key, answer] : book->answers) keys += " " + plan::key_tag(memo_key);
+                        spdlog::info("[plan-build] composite {}{} elapsed_ms={:.0f} keys:{}", task.detached,
+                                     cohort_ahead ? " ahead" : "", elapsed_ms, keys.empty() ? " none shared" : keys);
+                    }
                 } catch (const PlannedBeforePreparation& early) {
                     ahead_outcome = "not_prepared";
                     if (!cohort_ahead) spdlog::warn("[plan-build] composite {} failed: {}", task.detached, early.what());
@@ -2565,7 +2584,12 @@ void SchedulerDriver::plan_worker() {
                 // (a replay made ahead that was only skipped, its card being
                 // offline, did not fail: it is asked again, ahead, if the
                 // card comes back)
-                if (task_ahead && card_online) {
+                if (task_forecast && card_online && forecast_outcome == "not_prepared" &&
+                    ++build.ahead_unprepared[cuda] < kAheadUnpreparedAsks) {
+                    // (ahead of the job's preparation: asked ahead again, 100 ms on, then 200, 400, 800)
+                    build.ahead_again_at[cuda] = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(50) * (1 << build.ahead_unprepared[cuda]);
+                } else if (task_ahead && card_online) {
                     // A replay made ahead of the stage's turn is a saving, not
                     // the stage's fate: not counted, and not made ahead again.
                     // Once the stage is ready the card is asked for in the

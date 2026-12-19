@@ -11774,13 +11774,20 @@ STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.
 ## Tier 3 stage 2: order of work and state (kept current)
 
 - [x] 2.1 `first_ready(kind, pick)` replaces six `first_*`; `default_checkpoint()` at intake, written into the
-      request; the dispatcher's two defaults removed (commit after 8f841bd8; NOT BUILT yet).
-- [ ] 2.2 Roots: `RegistryRoot{path, hint, single_file}` replaces the eight `*_dirs` (walk tiers, watch seed,
-      sweep) and adds the side roots. Side kinds `Upscaler`, `Tagger`, `BgRemover`, `VisionEmbedder`,
-      `TextEmbedder`, `StandaloneVAE`, `Embedding`: hashed by the registry (a `.pth/.pt` has no header: its
-      role is its root's), units with sidecars, `find_ready(kind, name)`, `default_ready(kind)`.
-- [ ] 2.3 The five side caches and EmbeddingStore take their files from the registry (listing, resolve,
-      default deleted from each); intake tests for upscale, bgremove, tag, embed and `<emb:>`.
+      request; the dispatcher's two defaults removed. WRITTEN, in build 72.
+- [x] 2.2 Roots: `Config::roots` of `RegistryRoot{path, RootRole}` (walk, watch seed, sweep). Side kinds
+      `Upscaler`, `Tagger`, `BgRemover`, `VisionEmbedder`, `TextEmbedder`, `StandaloneVAE` found as units by
+      `scan_units` (the ONE copy of each layout rule), hashed with their sidecars (row extra `sc`),
+      `find_ready` / `ready_names` / `unit_names`; changed units re-registered, gone units dropped by the
+      sweep; watcher events under a side root ask for the sweep. WRITTEN, in build 72.
+      NOT in 2.2 (moved): `Embedding` (EmbeddingStore) and the `[moss-full-precision]` single files: 2.3b.
+- [x] 2.3 The five side caches ask `ready_unit` / `ready_unit_names` / `default_unit_name` and walk nothing;
+      side roots walked before `start()` returns (pins, tagging cards from `unit_names`); upscale and
+      bgremove refused at intake when their unit is not ready. WRITTEN, in build 72. AUDIT 22 running.
+      Known consequence: the FIRST start after this build hashes every side unit once (no cache row yet);
+      until each is hashed its kind is refused there (seconds to a minute; the tagger seat retries itself).
+- [ ] 2.3b EmbeddingStore's walker, index and hasher folded into the registry (`Embedding` kind);
+      `[moss-full-precision]` files as single-file roots (F6).
 - [ ] 2.4 `resolve_bundle` (new `src/bundle_resolve.cpp`) from `dispatcher.cpp` resolve_generate_host_; H3,
       LTX, MOSS parts found as Ready entries; MOSS steps in classification (revision 16); intake asks it.
 - [ ] 2.5 `ready_inventory()`: one snapshot for the ops advertisement, the card gates, `ws_push_inventory`,

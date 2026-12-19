@@ -1331,6 +1331,13 @@ Work is engine-first within a tier so one build and one test round cover as much
   - runs 3-4: the first claim went to sucrose (an older engine, whose attempts are not listed), then R3
     adopted the orphan before the replacement was placed: test injections added (FOX_DEBUG; the first claim
     goes to a burrow that lists attempts, R3 leaves an INJ_LOSTACK_ORPHAN job for R2).
+  Known limit of pre-5.5 engines (audits 77-79): a terminal frame naming no attempt cannot be told apart from
+  another attempt's on the same burrow. The rule kept: while a claim of the job is being sent or promoted on
+  that burrow, an unnamed FAILED frame waits for the claim and the job's state decides (a failure can follow a
+  claim_ok at once); an unnamed CANCELLED frame is taken as the earlier attempt's (its settlement's cancel) and
+  dropped, and neither is noted against the job's liveness or served time. The residue, a pre-5.5 engine that
+  cancels a claim it has just won, leaves the job to the stuck-processing reaper. It ends when the fleet runs the
+  5.5 engine, whose frames name their attempt (the owner's rollout).
   T8 PASSED 12-19 07:04 (run 5, job 990011747): glucose's claim at attempt .2 unanswered and left there;
   the job placed on sucrose at .3; within 30 ms glucose's status listed .2 and R2 logged `replaced by
   attempt 1797685403.3 on burrow 43; cancelled there`; glucose `[cancel] ... outcome=cancelled`; its failed

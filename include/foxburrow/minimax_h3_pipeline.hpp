@@ -66,7 +66,6 @@ namespace foxburrow {
 // [dirs].h3 — the directory holding all four weight files plus the tokenizer.
 void set_h3_dir(const std::filesystem::path& p);
 std::filesystem::path h3_dir();
-std::filesystem::path h3_dit_path();
 std::filesystem::path h3_adaln_curve_grid_path();
 std::filesystem::path h3_text_dir();
 std::filesystem::path h3_text_path();

@@ -546,10 +546,8 @@ LtxTextEncoder& LtxPipeline::load_text() {
     // Sources are PATHS + headers (ModelSource); nothing is opened here. The
     // cold load reads the files transiently inside the loader; every later
     // re-materialise reads the HOST MASTER and never touches the disk.
-    const ModelSource gs = bundle_.text_encoder ? bundle_.text_encoder
-                                                : ModelSource(ltx_gemma_path());
-    const ModelSource ps = bundle_.text_projection ? bundle_.text_projection
-                                                   : ModelSource(ltx_proj_path());
+    const ModelSource& gs = Bundle::part(bundle_.text_encoder, "LTX text encoder");
+    const ModelSource& ps = Bundle::part(bundle_.text_projection, "LTX text projection");
     const auto payload = ltx_text_payload(gs, ps);
     // Store, not handle — see load_conn().
     if (const auto warm = ltx_text_cache().resident_copy(payload, device_, dtype_, lane_slot());
@@ -723,7 +721,7 @@ void LtxPipeline::unload_dit() {
 bool LtxPipeline::dit_loaded() const { return static_cast<bool>(dit_); }
 
 LtxVideoVAE& LtxPipeline::load_tae() {
-    const ModelSource source = bundle_.vae ? bundle_.vae : ModelSource(ltx_vae_path());
+    const ModelSource& source = Bundle::part(bundle_.vae, "LTX video VAE");
     const auto payload = payload_hash_of(source.content_tag() + ":ltx_vae");
     const auto loaded = ltx_vae_cache().get(payload, device_, dtype_, "ltx_tae", "LTX-VAE", 0.5,
         source.path(),
@@ -911,7 +909,7 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams&, const Geome
     if (image.device() != device_ || image.scalar_type() != dtype_ ||
         plan::traced_values(fb::shape(image)) != std::vector<std::int64_t>{1, 1, 3, geo.lh * 32, geo.lw * 32})
         throw std::logic_error("LTX image encode requires its prepared stage input");
-    set_stage_model(ltx_vae_path().filename().string());
+    set_stage_model(Bundle::part(bundle_.vae, "LTX video VAE").path().filename().string());
     struct Release { LtxPipeline& pipeline; ~Release() { pipeline.unload_tae(); } } release{*this};
     auto vae = load_tae();
     const auto pin = Gpus::instance().card(device_.index()).pin(ltx_active({tae_token_}));
@@ -1259,7 +1257,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     // stage only: they are its activation, counted by its plan's trace.
     std::optional<Refine> refine;
     if (geo.two_stage())
-        refine = load_refine(bundle_.vae ? bundle_.vae : ModelSource(ltx_vae_path()), device_, dtype_);
+        refine = load_refine(Bundle::part(bundle_.vae, "LTX video VAE"), device_, dtype_);
     auto latent = sample_dit(req, geo, LatentDims::of(geo), ctx, cond, dit, device_, dtype_, refine ? &*refine : nullptr);
     dit->publish_graph_residency();
     fingerprint("dit_sample/latent", latent, dit_token_);
@@ -1271,7 +1269,7 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     const auto plan = StageResourcePlanScope::current();
     if (!plan || !plan->complete || latent.device() != device_)
         throw std::logic_error("LTX decode requires its committed plan and placed latent");
-    set_stage_model(ltx_vae_path().filename().string());
+    set_stage_model(Bundle::part(bundle_.vae, "LTX video VAE").path().filename().string());
     struct Release { LtxPipeline& pipe; ~Release() { pipe.unload_tae(); } } release{*this};
     auto vae = load_tae();
     const auto hold = Gpus::instance().card(device_.index()).pin(ltx_active({tae_token_}));

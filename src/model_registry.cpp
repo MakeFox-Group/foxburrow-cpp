@@ -334,6 +334,7 @@ FpRow fingerprint_row(const ModelEntry& e) {
                   {"ztsnr", e.sdxl_ztsnr ? "1" : "0"}, {"lora_arch", arch_to_cache(e.lora_arch)}};
     for (const auto& [kind, name] : kKindTokens)
         if (kind == e.kind) { row.extras["kind"] = std::string(name); break; }
+    if (e.kind == ModelKind::MossDiT) row.extras["moss_steps"] = std::to_string(e.moss_steps);
     if (e.file_version) row.extras["file_version"] = e.file_version->token();
     if (e.last_use_day) row.extras["lu"] = std::to_string(e.last_use_day);
     if (!e.sidecars.empty()) row.extras["sc"] = sidecars_to_cache(e.sidecars);
@@ -2382,10 +2383,19 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
                 e->sdxl_v_pred = flag("v_pred");
                 e->sdxl_ztsnr = flag("ztsnr");
                 e->lora_arch = arch_from_cache(row->extras.at("lora_arch"));
+                // (a MOSS DiT's row carries its baked step count; one without it is read again)
+                bool steps_known = e->kind != ModelKind::MossDiT;
+                e->moss_steps = 0;
+                if (const auto ms = row->extras.find("moss_steps"); !steps_known && ms != row->extras.end()) {
+                    const auto* end = ms->second.data() + ms->second.size();
+                    steps_known = std::from_chars(ms->second.data(), end, e->moss_steps).ptr == end &&
+                                  e->moss_steps >= 0 && e->moss_steps <= 64;
+                }
+                const bool stands = classifier_current && steps_known;
                 // (a row that stands unread is, by the rule that lets it stand,
                 // what this build would make of it)
-                e->classification_revision = classifier_current ? kClassifierRevision : row_revision;
-                e->status = classifier_current ? HashStatus::Ready : HashStatus::Rereading;
+                e->classification_revision = stands ? kClassifierRevision : row_revision;
+                e->status = stands ? HashStatus::Ready : HashStatus::Rereading;
                 cached_ready = true;
                 // Same silent drop as a fresh Unknown, replayed from cache on
                 // every warm start -- so it is said on every warm start too,
@@ -2943,7 +2953,23 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             work.sdxl_v_pred = false;
             work.sdxl_ztsnr = false;
             work.lora_arch.reset();
+            work.moss_steps = 0;
             classify(header, work, unknown_reason);
+            // A MOSS DiT with its distillation baked in names its step count: part of what the file is.
+            // One that names a count no job can run is no model (its own bytes say so).
+            if (work.kind == ModelKind::MossDiT) {
+                const auto meta = header.find("__metadata__");
+                if (meta != header.end() && meta->is_object() && meta->contains("foxburrow_moss_steps")) {
+                    const auto& named = (*meta)["foxburrow_moss_steps"];
+                    const std::string text = named.is_string() ? named.get<std::string>() : named.dump();
+                    const auto* end = text.data() + text.size();
+                    if (std::from_chars(text.data(), end, work.moss_steps).ptr != end || work.moss_steps < 1 ||
+                        work.moss_steps > 64) {
+                        content_defect = before;
+                        throw std::runtime_error("names an invalid foxburrow_moss_steps '" + text + "'");
+                    }
+                }
+            }
         }
         // An Unknown file is withdrawn from the catalog without an error, so
         // from the log alone a dropped file looked exactly like a good import.
@@ -3091,16 +3117,15 @@ std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) 
                 return held != by_path_.end() && held->second->status == HashStatus::Ready;
             });
         auto found = ckpt_by_lname_.find(to_lower(base));
-        if (distill_ready && found != ckpt_by_lname_.end() && found->second->kind == ModelKind::MossDiT) {
+        // (never of a baked file, which is distilled already: the run-time distillation would stack on it)
+        if (distill_ready && found != ckpt_by_lname_.end() && found->second->kind == ModelKind::MossDiT &&
+            found->second->moss_steps == 0) {
             variant = *found->second;
             variant->name = std::string(name);
         }
     }
-    // Only where it is offered (moss_variant_offered: never for a baked file,
-    // which would stack the run-time distillation on its own). The header is
-    // read outside the registry lock.
-    if (variant && moss_variant_offered(variant->path)) return variant;
-    return std::nullopt;
+    return variant;
+}    return std::nullopt;
 }
 
 std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name) const {
@@ -3702,11 +3727,23 @@ std::string default_unit_name(ModelKind kind) {
     return std::find(names.begin(), names.end(), usual) != names.end() ? std::string(usual) : names.front();
 }
 
+bool ModelRegistry::under_moss_root(const std::filesystem::path& file) const {
+    // (moss_dirs_ is the configuration's, fixed at construction: no lock)
+    const std::string path = file.lexically_normal().string();
+    for (const auto& dir : moss_dirs_) {
+        std::string prefix = dir.lexically_normal().string();
+        if (prefix.empty()) continue;
+        if (prefix.back() != '/') prefix.push_back('/');
+        if (path.compare(0, prefix.size(), prefix) == 0) return true;
+    }
+    return false;
+}
+
 std::optional<ModelEntry> ModelRegistry::first_ready(ModelKind kind, ReadyPick pick) const {
     std::shared_lock lock(mu_);
     const ModelEntry* best = nullptr;
     for (const auto& [path, e] : by_path_) {
-        if (e->kind != kind || e->status != HashStatus::Ready) continue;
+        if (e->kind != kind || e->status != HashStatus::Ready || under_moss_root(e->path)) continue;
         if (!best) { best = e.get(); continue; }
         // (by_path_ has no order of its own: a tie in size, like First, goes to the lower path)
         const bool better = pick == ReadyPick::First ? false

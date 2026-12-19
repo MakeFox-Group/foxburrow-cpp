@@ -283,9 +283,6 @@ torch::Tensor h3_randn(at::IntArrayRef shape, std::int64_t seed, torch::Device d
 // ---------------------------------------------------------------------------
 void set_h3_dir(const std::filesystem::path& p) { if (!p.empty()) g_h3_dir = p; }
 std::filesystem::path h3_dir() { return g_h3_dir; }
-std::filesystem::path h3_dit_path() {
-    return g_h3_dir / runtime_tuning().h3_dit;
-}
 std::filesystem::path h3_text_dir() { return g_h3_dir / "text_encoders"; }
 std::filesystem::path h3_text_path() {
     // [minimax_h3] text_encoder, defaulting to the Comfy-Org build. Was hardcoded,
@@ -605,7 +602,7 @@ void MinimaxH3Pipeline::unload_dit() {
     dit_sig_.reset();
     // Bundle-derived payload, not only this lane's memory — see unload_text.
     {
-        const ModelSource ds = bundle_.primary ? bundle_.primary : ModelSource(h3_dit_path());
+        const ModelSource& ds = Bundle::part(bundle_.primary, "H3 DiT");
         const auto tag = ds.known_content_tag();
         const auto want = tag ? payload_hash_of(*tag + ":h3_dit" + bundle_.h3_auxiliary_identity) : ComponentPayloadHash{};
         if (want.valid()) h3_dit_cache().drop(want, device_, dtype_);
@@ -628,7 +625,7 @@ void MinimaxH3Pipeline::release_dit() {
 }
 
 MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
-    const ModelSource vs = bundle_.vae ? bundle_.vae : ModelSource(h3_video_vae_path());
+    const ModelSource& vs = Bundle::part(bundle_.vae, "H3 video VAE");
     const auto payload = payload_hash_of(vs.content_tag() + ":h3_vvae");
     if (const auto warm = h3_vvae_cache().resident_copy(payload, device_, dtype_, lane_slot());
         vvae_ && warm.valid()) {
@@ -704,7 +701,7 @@ void MinimaxH3Pipeline::unload_vvae() {
     vvae_ = MinimaxH3VideoVAE{nullptr};
     // Bundle-derived payload, not only this lane's memory — see unload_text.
     {
-        const ModelSource vs = bundle_.vae ? bundle_.vae : ModelSource(h3_video_vae_path());
+        const ModelSource& vs = Bundle::part(bundle_.vae, "H3 video VAE");
         const auto tag = vs.known_content_tag();
         const auto want = tag ? payload_hash_of(*tag + ":h3_vvae") : ComponentPayloadHash{};
         if (want.valid()) h3_vvae_cache().drop(want, device_, dtype_);
@@ -715,8 +712,7 @@ void MinimaxH3Pipeline::unload_vvae() {
 }
 
 MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
-    const ModelSource as = bundle_.audio_vae ? bundle_.audio_vae
-                                             : ModelSource(h3_audio_vae_path());
+    const ModelSource& as = Bundle::part(bundle_.audio_vae, "H3 audio VAE");
     const auto payload = payload_hash_of(as.content_tag() + ":h3_avae");
     if (const auto warm = h3_avae_cache().resident_copy(payload, device_, dtype_, lane_slot());
         avae_ && warm.valid()) {
@@ -766,8 +762,7 @@ void MinimaxH3Pipeline::unload_avae() {
     avae_ = MinimaxH3AudioVAE{nullptr};
     // Bundle-derived payload, not only this lane's memory — see unload_text.
     {
-        const ModelSource as = bundle_.audio_vae ? bundle_.audio_vae
-                                                 : ModelSource(h3_audio_vae_path());
+        const ModelSource& as = Bundle::part(bundle_.audio_vae, "H3 audio VAE");
         const auto tag = as.known_content_tag();
         const auto want = tag ? payload_hash_of(*tag + ":h3_avae") : ComponentPayloadHash{};
         if (want.valid()) h3_avae_cache().drop(want, device_, dtype_);
@@ -940,7 +935,7 @@ MinimaxH3Pack h3_build_pack(const MinimaxH3Config& config, const GenerateParams&
 std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     const GenerateParams& req, const Pipeline::Bundle& bundle) {
     auto result = std::make_shared<PreparedH3Inputs>();
-    const auto source = bundle.text_encoder ? bundle.text_encoder : ModelSource(h3_text_path());
+    const auto& source = Pipeline::Bundle::part(bundle.text_encoder, "H3 text encoder");
     if (const auto hit = h3_text_embedding_lookup(h3_text_embedding_key(req, source)))
         result->cached_text = H3TextEmbeddingSnapshot{hit->states, hit->tags};
     const auto config = MinimaxH3DiTImpl::config_from_source(bundle.primary);
@@ -1038,14 +1033,12 @@ MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
     // Name the encoder that ACTUALLY runs -- the bundle's, which may be a
     // per-request override -- so the queue_stages row says which TE this job
     // used, not the INI default.
-    set_stage_model((bundle_.text_encoder ? bundle_.text_encoder.path() : h3_text_path())
-                        .filename().string());
+    set_stage_model(Bundle::part(bundle_.text_encoder, "H3 text encoder").path().filename().string());
 
     if (!req.prepared_host || !req.prepared_host->h3_inputs || !req.prepared_host->h3_inputs->text)
         throw std::logic_error("H3 text stage requires CPU prepared input");
 
-    const ModelSource source = bundle_.text_encoder ? bundle_.text_encoder
-                                                    : ModelSource(h3_text_path());
+    const ModelSource& source = bundle_.text_encoder;
     const auto cache_key = h3_text_embedding_key(req, source);
     if (const auto& hit = req.prepared_host->h3_inputs->cached_text) {
         spdlog::info("[h3-text] embedding cache HIT — skipped encoder load + encode");
@@ -1076,7 +1069,7 @@ torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
                                                     const Geometry&) {
     torch::NoGradGuard ng;
     const auto release = c10::make_scope_exit([this] { release_vvae(); });
-    set_stage_model(h3_video_vae_path().filename().string());
+    set_stage_model(Bundle::part(bundle_.vae, "H3 video VAE").path().filename().string());
     if (req.init_image.empty() && req.end_image.empty() && req.ref_images.empty()) return {};
 
     auto& vae = load_vvae();
@@ -1178,12 +1171,9 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     torch::NoGradGuard ng;
     const auto release = c10::make_scope_exit([this] { release_dit(); });
     // Name the DiT this job ACTUALLY samples with: the bundle's primary is the
-    // registry entry the request named (w4a8_mixed, nvfp4, ...). This used to
-    // report h3_dit_path() -- the hard-coded nvfp4 default -- so every
-    // queue_stages DIT_SAMPLE row said "nvfp4" while the job ran w4a8_mixed
-    // (verified against the load path: load_dit reads bundle_.primary).
-    set_stage_model((bundle_.primary ? bundle_.primary.path() : h3_dit_path())
-                        .filename().string());
+    // registry entry the request named (w4a8_mixed, nvfp4, ...), which is what
+    // load_dit reads.
+    set_stage_model(Bundle::part(bundle_.primary, "H3 DiT").path().filename().string());
     // Pre-sample releases + settle. Normally already ran in the decomposer
     // BEFORE the stage reserve (see release_for_dit_sample's header comment
     // — running it only here handed the reserve a card still carrying the
@@ -1513,7 +1503,7 @@ torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
     if (plan->tile_width != plan->tile_height || plan->tile_width < 0)
         throw std::logic_error("H3 video decode received an invalid spatial tile plan");
     const auto release = c10::make_scope_exit([this] { release_vvae(); });
-    set_stage_model(h3_video_vae_path().filename().string());
+    set_stage_model(Bundle::part(bundle_.vae, "H3 video VAE").path().filename().string());
     const std::size_t act = static_cast<std::size_t>(geo.width) *
                             static_cast<std::size_t>(geo.height) *
                             static_cast<std::size_t>(geo.frames) * 12ull;
@@ -1542,7 +1532,7 @@ torch::Tensor MinimaxH3Pipeline::stage_audio_decode(const GenerateParams&,
                                                     const torch::Tensor& latent) {
     torch::NoGradGuard ng;
     const auto release = c10::make_scope_exit([this] { release_avae(); });
-    set_stage_model(h3_audio_vae_path().filename().string());
+    set_stage_model(Bundle::part(bundle_.audio_vae, "H3 audio VAE").path().filename().string());
     auto& vae = load_avae();
     const auto _pin = Gpus::instance().card(device_.index()).pin(
         h3_active({avae_token_}));

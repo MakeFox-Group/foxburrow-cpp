@@ -1667,7 +1667,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         // as it was distilled, whatever the request asked (owner, 2026-11-24:
         // enforced, never refused): its own steps for the base and any hires
         // or enhance pass, CFG 1, Euler on the release schedule.
-        if (const int fixed = moss_baked_steps(bundle.primary); fixed > 0) {
+        if (const int fixed = entry->moss_steps; fixed > 0) {
             // (This copy feeds preparation only; every stage reads the step
             // count from the prepared text: PreparedMossText::fixed_steps.)
             req.steps = fixed;
@@ -1782,7 +1782,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     if (family == ModelFamily::Moss) {
         result.moss_text = prepare_moss_text(req, *moss_tokenizer(),
                                              static_cast<bool>(result.bundle.moss_distill_time),
-                                             moss_baked_steps(result.bundle.primary));
+                                             entry->moss_steps);
         result.moss_dit_weights = std::make_shared<PreparedMossPublication>();
         result.moss_text_weights = std::make_shared<PreparedMossPublication>();
         result.dit_lora_factors = std::make_shared<PreparedLoraPublication>();
@@ -2202,7 +2202,7 @@ ModelGroups Dispatcher::non_registry_model_groups() const {
     // name comes from the [moss] settings, which that function does not read.
     if (registry_) {
         for (const auto& e : registry_->list_checkpoints_of_kind(ModelKind::MossDiT))
-            fill(ModelGroup::checkpoints_of(ModelFamily::Moss), moss_offered_names(e.name, e.path));
+            fill(ModelGroup::checkpoints_of(ModelFamily::Moss), moss_offered_names(e));
     }
 
     // Standalone override VAEs: the stems `?vae=<stem>` and the [vae] family defaults resolve in.
@@ -3494,18 +3494,9 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
             add_if_allowed(ModelGroup::components_of(ModelFamily::Flux2), e.name);
         }
         // The MOSS VAE lives in a moss dir; it is MOSS's, not a FLUX.2 component.
-        std::vector<std::filesystem::path> moss_dirs;
-        for (const auto& dir : config_.moss_dirs) {
-            std::error_code dir_ec;
-            auto canonical = std::filesystem::weakly_canonical(dir, dir_ec);
-            if (!dir_ec && !canonical.empty()) moss_dirs.push_back(std::move(canonical));
-        }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::Flux2VAE)) {
-            std::error_code ec;
-            const auto parent = std::filesystem::weakly_canonical(e.path.parent_path(), ec);
-            const bool moss_file = !ec && !parent.empty() &&
-                std::find(moss_dirs.begin(), moss_dirs.end(), parent) != moss_dirs.end();
+            const bool moss_file = registry_->under_moss_root(e.path);
             if (!moss_file) add_if_allowed(ModelGroup::components_of(ModelFamily::Flux2), e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
@@ -3527,10 +3518,10 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         // MOSS-Image: its DiTs, and each one's 8-step distilled variant when
         // the distillation files are present. (Its FLUX.2 VAE classifies as a
         // Flux2VAE; the files of [dirs] moss are not offered as FLUX.2.)
-        // The same decision as the inventory (moss_offered_steps): an unreadable
-        // file is not offered, and a baked file has no run-time variant.
+        // The same decision as the inventory (moss_offered_names): a baked file
+        // has no run-time variant.
         for (const auto& e : registry_->list_checkpoints_of_kind(ModelKind::MossDiT)) {
-            for (const auto& name : moss_offered_names(e.name, e.path))
+            for (const auto& name : moss_offered_names(e))
                 add_if_allowed(ModelGroup::checkpoints_of(ModelFamily::Moss), name);
         }
         // LTX-2.3. ltx_checkpoints holds ONLY the DiTs, because the bot names

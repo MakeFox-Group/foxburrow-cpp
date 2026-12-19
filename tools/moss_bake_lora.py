@@ -138,7 +138,7 @@ def main():
     parser.add_argument("--steps", type=int, default=0)
     parser.add_argument("--compare")
     args = parser.parse_args()
-    # The engine reads 1..64 (moss_baked_steps); anything else would only fail
+    # The engine reads 1..64 (the classifier; ModelEntry::moss_steps); anything else would only fail
     # once jobs ran on the file.
     if args.steps and not 1 <= args.steps <= 64:
         parser.error("--steps must be 1..64")

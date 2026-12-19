@@ -51,6 +51,8 @@
 
 namespace foxburrow {
 
+struct ModelEntry;
+
 struct Qwen3Tokenizer;
 class Stage;
 class Gpu;
@@ -156,25 +158,10 @@ bool moss_distill_available();
 // distilled variant's.
 bool moss_edit_available();
 std::filesystem::path moss_edit_adapter();
-// A DiT file with a distillation baked in (tools/moss_bake_lora.py) names its
-// step count in its __metadata__ (foxburrow_moss_steps); 0 for any other file.
-// It then runs that many steps at CFG 1 with Euler in every pass (base,
-// img2img, hires, enhance), whatever the request asks. Reads the header only.
-int moss_baked_steps(const ModelSource& dit);
-// What every listing and lookup offers a DiT file as (one decision for the
-// inventory, the ops advertisement and find_checkpoint): its baked step count
-// (0: a plain DiT), or nullopt when its header cannot be read, and then it is
-// not offered at all.
-std::optional<int> moss_offered_steps(const std::filesystem::path& dit);
-// The names a MOSS DiT file is offered under: its own and, when its 8-step
-// run-time variant is offered, that variant's; none for a file whose header
-// cannot be read. One definition for the advertisement (models_available) and
-// the configuration's `moss_checkpoints` group.
-std::vector<std::string> moss_offered_names(const std::string& name, const std::filesystem::path& dit);
-// Whether "<stem><distill_suffix>" (the run-time 8-step variant) is offered
-// for this file: the distillation files are present and the file is a plain,
-// readable DiT (a baked file is already distilled).
-bool moss_variant_offered(const std::filesystem::path& dit);
+// The names a MOSS DiT is offered under: its own and, for a plain file (ModelEntry::moss_steps 0) when
+// the distillation's files are ready, its 8-step run-time variant's. One definition for the
+// advertisement (models_available) and the configuration's `moss_checkpoints` group.
+std::vector<std::string> moss_offered_names(const ModelEntry& dit);
 std::shared_ptr<const Qwen3Tokenizer> moss_tokenizer();
 
 // ---- CPU preparation ----------------------------------------------------------
@@ -198,7 +185,7 @@ struct PreparedMossText {
     PreparedMossSchedule base, hires;
     bool composable = false;
     std::vector<std::pair<float, std::size_t>> composable_prompts;
-    // A baked distilled DiT (moss_baked_steps): every stage runs it at these
+    // A baked distilled DiT (ModelEntry::moss_steps): every stage runs it at these
     // steps, CFG 1 and Euler, whatever its own copy of the request says.
     int fixed_steps = 0;
 };

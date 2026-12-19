@@ -11809,7 +11809,7 @@ STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.
       `hash_full_precision_identity` and the detached hashing thread are DELETED;
       `check_moss_full_precision` keeps the configuration check (a named file that is not there).
       Unused `ltx_dit_path` and its constants removed. WRITTEN, NOT built.
-- [ ] 2.4b MOSS steps in classification (revision 16: `ModelEntry::moss_steps`, no header read at
+- [x] 2.4b (WRITTEN 12-19, in build 78) MOSS steps in classification (revision 16: `ModelEntry::moss_steps`, no header read at
       advertisement); a Flux2 VAE under a MOSS root is MOSS's and not Flux2's `first_ready` (F9); the
       pipelines' own `bundle_.x ? bundle_.x : ModelSource(path())` fallbacks removed (a daemon pipeline
       always has its bundle).
@@ -11960,3 +11960,18 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
 - Start: 4150 files, all 4150 ready from the cache, 0 hashed; JTP-3 seated at once; `edit` offered.
 - Family set 4 ok (Anima, MOSS, MOSS + reference picture, SDXL + embedding) + the 2 expected refusals;
   refusal set 3 + 1; cohort round 6/6, 0 tripwires; 0 error lines. AUDIT 26 (of the fixes) running.
+
+### Tier 3 stage 2.4b as written (12-19, build 78)
+- Classifier revision 16: a MOSS DiT's baked step count is read when the file is classified and kept
+  in its cache row (`moss_steps`), `ModelEntry::moss_steps`. Rows of MOSS DiTs are read again once
+  (header only). A file naming a count outside 1..64 is Failed with its reason and parked until it
+  changes (it was "not offered", warned per listing). `moss_baked_steps`, `moss_offered_steps` (its
+  per-version cache and its header read on every status frame and inventory) and
+  `moss_variant_offered` are deleted; `moss_offered_names(entry)`; the dispatcher takes the fixed
+  steps from the entry.
+- F9: `first_ready(kind)` never answers a file under a [dirs] moss root (`under_moss_root`, the one
+  test: the dispatcher's own canonical-path comparison is replaced by it, and config_runtime's Flux2
+  component list, which had no such test, uses it).
+- The LTX and H3 pipelines' `bundle_.x ? bundle_.x : ModelSource(path())` fallbacks are gone
+  (`Pipeline::Bundle::part` throws for a bundle without the part; stage rows name the bundle's file);
+  `h3_dit_path()` deleted.

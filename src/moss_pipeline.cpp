@@ -12,7 +12,6 @@
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_operator.hpp"
 #include "foxburrow/content_digest.hpp"
-#include "foxburrow/versioned_file_cache.hpp"
 
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/component_id.hpp"
@@ -212,68 +211,11 @@ bool moss_edit_available() {
     return found;
 }
 
-int moss_baked_steps(const ModelSource& dit) {
-    const auto& meta = dit.metadata();
-    const auto it = meta.find("foxburrow_moss_steps");
-    if (it == meta.end()) return 0;
-    int steps = 0;
-    const auto* end = it->second.data() + it->second.size();
-    if (std::from_chars(it->second.data(), end, steps).ptr != end || steps < 1 || steps > 64)
-        throw std::runtime_error("MOSS: " + dit.path().filename().string() + " names an invalid foxburrow_moss_steps '" +
-                                 it->second + "'");
-    return steps;
-}
-
-std::optional<int> moss_offered_steps(const std::filesystem::path& dit) {
-    // Asked on every status frame (the ops advertisement) and inventory: a
-    // successful read is kept per version of the file (VersionedFileCache). A
-    // failed read is never kept (it may be passing: an I/O error, a file being
-    // copied in) and is read again next time, but reported once per version of
-    // the file, not per frame.
-    static VersionedFileCache<int> known;
-    static std::mutex mu;
-    static std::unordered_map<std::string, std::optional<FileVersion>> reported;
-    const auto key = dit.string();
-    std::string failure;
-    try {
-        std::error_code error;
-        const auto steps = known.get(dit, [](const std::filesystem::path& file) {
-            return VersionedFileCache<int>::Loaded{std::make_shared<const int>(moss_baked_steps(ModelSource(file))), 0};
-        }, &error);
-        if (steps) {
-            std::lock_guard lock(mu);
-            reported.erase(key);
-            return *steps;
-        }
-        failure = "cannot be read (" + error.message() + ")";
-    } catch (const std::exception& error) {
-        failure = error.what();
-    }
-    const auto version = FileVersion::read(dit);
-    bool report = false;
-    {
-        std::lock_guard lock(mu);
-        const auto it = reported.find(key);
-        report = it == reported.end() || it->second != version;
-        reported[key] = version;
-    }
-    if (report) spdlog::warn("moss: {} is not offered: {}", dit.filename().string(), failure);
-    return std::nullopt;
-}
-
-std::vector<std::string> moss_offered_names(const std::string& name, const std::filesystem::path& dit) {
-    const auto steps = moss_offered_steps(dit);
-    if (!steps) return {};
-    std::vector<std::string> names{name};
+std::vector<std::string> moss_offered_names(const ModelEntry& dit) {
+    std::vector<std::string> names{dit.name};
     // A baked file is already distilled: no run-time variant of it.
-    if (*steps == 0 && moss_distill_available()) names.push_back(name + moss_settings().distill_suffix);
+    if (dit.moss_steps == 0 && moss_distill_available()) names.push_back(dit.name + moss_settings().distill_suffix);
     return names;
-}
-
-bool moss_variant_offered(const std::filesystem::path& dit) {
-    if (!moss_distill_available()) return false;
-    const auto steps = moss_offered_steps(dit);
-    return steps && *steps == 0;
 }
 
 std::string moss_distilled_base(const std::string& name) {

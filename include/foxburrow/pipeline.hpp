@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <atomic>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <unordered_set>
@@ -456,6 +457,12 @@ public:
     // (Z-Image) the dispatcher resolves and passes all relevant SafetensorsFile
     // handles; the pipeline picks what it needs from the bundle.
     struct Bundle {
+        // A part a pipeline cannot run without. The dispatcher builds every bundle whole from the
+        // registry's Ready files (resolve_bundle): there is no other file to fall back to.
+        static const ModelSource& part(const ModelSource& source, const char* what) {
+            if (!source) throw std::logic_error(std::string("pipeline bundle has no ") + what);
+            return source;
+        }
         // ZImage / Flux2: { "primary"=DiT-file, "vae"=VAE-file, "text_encoder"=TE-file }
         // SDXL          : { "sdxl_ckpt"=parsed checkpoint, "vae"=optional override file }
         // IDENTITY + HEADER, never bytes. These used to be shared_ptr<

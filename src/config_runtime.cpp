@@ -41,6 +41,7 @@ model_groups_for(const ModelRegistry& registry) {
         out[ModelGroup::components_of(ModelFamily::Flux2)].insert(e.name);
     }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2VAE)) {
+        if (registry.under_moss_root(e.path)) continue;   // (MOSS's own VAE is no FLUX.2 component)
         out[ModelGroup::components_of(ModelFamily::Flux2)].insert(e.name);
     }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2TextEncoder)) {

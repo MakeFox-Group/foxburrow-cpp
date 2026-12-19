@@ -197,7 +197,7 @@ struct RuntimeTuning {
     // [minimax_h3] dit — filename inside <models>/minimax_h3/.
     //
     // The path used to be a hardcoded "minimax_h3_fl2va_pruned_nvfp4.safetensors"
-    // in h3_dit_path(), which prod stopped selecting some time ago (its
+    // in the pipeline, which prod stopped selecting some time ago (its
     // VideoModelH3 row names the w4a8 build) -- so the SIZE MEASUREMENT that the
     // ledger evicts against was reading a file no job loads. Configurable for the
     // same reason the encoder is: which checkpoint runs is a per-burrow choice,

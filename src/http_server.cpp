@@ -123,16 +123,10 @@ namespace {
 std::vector<ModelEntry> moss_offered_checkpoints(const ModelRegistry& reg) {
     std::vector<ModelEntry> out;
     for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::MossDiT)) {
-        // A baked distilled file says its own step count in its header. A file
-        // whose header cannot be read is not offered: every job on it would fail
-        // at preparation, and offering it without its step count would tell the
-        // bot it is a plain model.
-        const auto baked_steps = foxburrow::moss_offered_steps(e.path);
-        if (!baked_steps) continue;
+        // (a baked distilled file's step count is the entry's own: moss_steps)
         out.push_back(e);
-        out.back().moss_steps = *baked_steps;
         // A baked file is already distilled: no run-time variant of it.
-        if (*baked_steps == 0 && foxburrow::moss_distill_available()) {
+        if (e.moss_steps == 0 && foxburrow::moss_distill_available()) {
             ModelEntry variant = e;
             variant.name += foxburrow::moss_settings().distill_suffix;
             variant.moss_steps = foxburrow::kMossDistillSteps;
@@ -1814,15 +1808,10 @@ private:
                 // header cannot be read.
                 std::optional<ModelEntry> moss_variant;
                 if (checkpoint_ready && checkpoint->kind == ModelKind::MossDiT) {
-                    if (const auto steps = foxburrow::moss_offered_steps(checkpoint->path)) {
-                        checkpoint->moss_steps = *steps;
-                        if (*steps == 0 && foxburrow::moss_distill_available()) {
-                            moss_variant = *checkpoint;
-                            moss_variant->name += foxburrow::moss_settings().distill_suffix;
-                            moss_variant->moss_steps = foxburrow::kMossDistillSteps;
-                        }
-                    } else {
-                        checkpoint_ready = false;
+                    if (checkpoint->moss_steps == 0 && foxburrow::moss_distill_available()) {
+                        moss_variant = *checkpoint;
+                        moss_variant->name += foxburrow::moss_settings().distill_suffix;
+                        moss_variant->moss_steps = foxburrow::kMossDistillSteps;
                     }
                 }
                 if (private_only(name) && !checkpoint_ready) continue;

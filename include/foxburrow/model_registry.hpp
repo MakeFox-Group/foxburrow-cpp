@@ -235,6 +235,9 @@ enum class RenameResult {
 //      counts (it was Flux.1, and its joint blocks alone Qwen).
 //   15 more than forty single blocks is Flux.2 (Dev's 48), whose LoKr has no
 //      width to be told by (it was Hunyuan Video, by the count rule of 14).
+//   16 a MOSS DiT's baked step count (its header's foxburrow_moss_steps) is
+//      part of what it is classified as (ModelEntry::moss_steps, the row's
+//      `moss_steps`): no listing reads a header for it.
 //
 // THE TABLE is the one place a revision is written. Each row says which cached rows that revision's change
 // reads again; a cached row stands, its header unread, when no later change reads it again. Raising the
@@ -263,6 +266,8 @@ inline constexpr ClassifierRevisionChange kClassifierRevisionChanges[] = {
     // 14, 15: only what a LoRA is found to be changed.
     {14, [](const CachedRowFacts& f) { return f.unknown || f.lora; }},
     {15, [](const CachedRowFacts& f) { return f.unknown || f.lora; }},
+    // 16: a MOSS DiT's row carries its baked step count.
+    {16, [](const CachedRowFacts& f) { return f.moss_dit; }},
 };
 inline constexpr int kClassifierRevision = std::end(kClassifierRevisionChanges)[-1].revision;
 // (rows older than this are read again whatever they hold)
@@ -371,9 +376,11 @@ struct ModelEntry : Classification {
     std::string sha256;
     std::string sha256_data;
 
-    // A MOSS DiT distilled to a fixed step count (a baked file's
-    // foxburrow_moss_steps, or the virtual distilled variant): advertised as
-    // the checkpoint's "steps". Set where MOSS checkpoints are offered.
+    // A MOSS DiT's fixed step count: of a file with its distillation baked in (tools/moss_bake_lora.py)
+    // the count its header names (foxburrow_moss_steps, 1..64), read when the file is classified and
+    // kept in its cache row; 0 for a plain DiT. Such a file runs that many steps at CFG 1 with Euler in
+    // every pass, whatever the request asks. (The run-time distilled variant offered beside a plain
+    // file is a copy of its entry with the variant's count.) Advertised as the checkpoint's "steps".
     int moss_steps = 0;
 
     // Set on a Failed entry whose own bytes proved it corrupt, at the file
@@ -653,7 +660,11 @@ public:
     // A Ready file of a kind, for the family parts a burrow holds one of (a VAE, a text encoder): the
     // first by path, or the smallest or largest where a family ships two precisions of one part.
     enum class ReadyPick { First, Smallest, Largest };
+    // (Never a file under a [dirs] moss root: MOSS's own parts, its FLUX.2 VAE among them, are taken by
+    // their paths and are no other family's.)
     std::optional<ModelEntry> first_ready(ModelKind kind, ReadyPick pick = ReadyPick::First) const;
+    // Whether a file lies under a configured [dirs] moss root.
+    bool under_moss_root(const std::filesystem::path& file) const;
 
 private:
     // only_new: skip any path already in by_path_ instead of re-registering it.

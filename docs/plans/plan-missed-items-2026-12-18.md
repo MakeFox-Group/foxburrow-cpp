@@ -11760,3 +11760,13 @@ listed, is refused, then listed after its reread, and the second ask runs; T-c a
 - F11: a moved file that is no longer Ready is announced removed, never renamed with an empty hash.
 - F12: comments, the scan summary, the move log line, the gate warning's text.
 - Equivalence of the revision table with the old chain: confirmed by the audit for every `cv` class.
+
+### Tier 3 stage 1, TEST 2 (build 71 = audit 21 fixes; glucose restarted 12-19 00:06:38)
+- T-b PASS: `papercut_sdxl`'s cache row was patched to `cv` 14 before the restart. At the start it was
+  restored from the cache, read again by this classifier and listed (`/api/v1/loras` holds it, arch sdxl);
+  its row was rewritten at `cv` 15 with its `lu` (last-use day, 20806, written by test 1's job) kept. The
+  whole reread fell inside the 273 ms walk, so the window in which it was unlisted could not be asked into
+  on a prod-serving burrow (no fault injection); that refusal is the unknown-name path T-a proved.
+- Start clean: 3065 ready from the cache, 0 to hash, 0 waiting; no error line.
+- The refusal set re-run on build 71: see below when it reports.
+STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.

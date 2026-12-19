@@ -1868,62 +1868,21 @@ std::optional<std::pair<PlannedOutput, int>> SchedulerDriver::planned_output_of(
     // (a picture in host memory is the stage's to say, with no plan)
     if (auto declared = producer.declared_output(slot)) return std::pair{std::move(*declared), first_cuda};
     why = "producer_not_planned";
-    std::vector<int> cards;
-    {
-        std::lock_guard lock(plan_mu_);
-        const auto build = plan_builds_.find(producer.id());
-        if (build == plan_builds_.end()) return std::nullopt;
-        for (const auto& [cuda, finished] : build->second.cards)
-            if (finished) cards.push_back(cuda);
-        for (const auto cuda : build->second.forecast_built) cards.push_back(cuda);
-    }
-    std::ranges::sort(cards);
-    cards.erase(std::unique(cards.begin(), cards.end()), cards.end());
-    std::ranges::stable_partition(cards, [first_cuda](int cuda) { return cuda == first_cuda; });
-    const auto laid_alike = [](const PlannedOutput& a, const PlannedOutput& b) {
-        return a.sizes == b.sizes && a.strides == b.strides && a.storage_offset == b.storage_offset &&
-               a.dtype == b.dtype && a.host == b.host;
-    };
-    for (const auto cuda : cards) {
-        const auto book = producer.plan_book(cuda);
-        if (!book) continue;
-        const PlannedOutput* output = nullptr;
-        bool alike = true;
-        for (const auto& [memo_key, answer] : book->answers) {
-            // (an answer's alternatives in the order placement prefers them: the first that declares the slot
-            //  is the answer's. The SDXL encode's untiled plan publishes its latent row-major and its tiled
-            //  one channels-last: the one placement takes when the card has room is the first.)
-            for (const auto& plan : answer.plans) {
-                const auto declared = std::ranges::find(plan.outputs, slot, &PlannedOutput::slot);
-                if (declared == plan.outputs.end()) continue;
-                if (!output) output = &*declared;
-                else if (!laid_alike(*output, *declared)) {
-                    alike = false;
-                    // (said once a producer: which two layouts)
-                    if (ahead_chain_noted_.insert("differ|" + producer.id()).second) {
-                        const auto text = [](const PlannedOutput& o) {
-                            const auto list = [](const std::vector<std::int64_t>& values) {
-                                std::string out;
-                                for (const auto value : values) out += (out.empty() ? "" : ",") + std::to_string(value);
-                                return out;
-                            };
-                            return "sizes=[" + list(o.sizes) + "] strides=[" + list(o.strides) + "] offset=" +
-                                   std::to_string(o.storage_offset) + " dtype=" + std::to_string(o.dtype) +
-                                   (o.host ? " host" : "") + " storage=" + std::to_string(o.storage_bytes);
-                        };
-                        spdlog::info("[plan-build] stage={} op={} cuda={}: two of its requests lay slot {} out "
-                                     "differently ({} against {}), so the stage after it is not planned ahead of it",
-                                     producer.id(), producer.op_tag(), cuda, slot, text(*output), text(*declared));
-                    }
-                }
-                break;
-            }
-            if (!alike) break;
-        }
-        if (alike && output) return std::pair{*output, cuda};
-        why = alike ? "producer_outputs_undeclared" : "producer_plans_differ";
-    }
-    return std::nullopt;
+    // (what the build of it that ended last on a card planned first: StageResourcePlans come in the order
+    //  placement prefers them, and the SDXL encode's untiled plan publishes its latent row-major where its
+    //  tiled one publishes it channels-last, so "what all its plans agree on" is nothing. A forecast that
+    //  turns out another alternative is a miss, counted, never a plan run on other sizes.)
+    std::lock_guard lock(plan_mu_);
+    const auto build = plan_builds_.find(producer.id());
+    if (build == plan_builds_.end() || build->second.planned_outputs.empty()) return std::nullopt;
+    why = "producer_outputs_undeclared";
+    const auto& by_card = build->second.planned_outputs;
+    auto card = by_card.find(first_cuda);
+    if (card == by_card.end())
+        card = std::ranges::min_element(by_card, {}, [](const auto& entry) { return entry.first; });
+    const auto declared = std::ranges::find(card->second, slot, &PlannedOutput::slot);
+    if (declared == card->second.end()) return std::nullopt;
+    return std::pair{*declared, card->first};
 }
 
 void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>>& stages, int lane,
@@ -2462,6 +2421,7 @@ void SchedulerDriver::plan_worker() {
         const int cuda = Gpus::instance().lane(task.lane).card().cuda_index();
         const auto started = std::chrono::steady_clock::now();
         std::string failure;
+        std::vector<PlannedOutput> preferred_outputs;   // (of the plan this build made first)
         // (what the traces this build makes look like: [plan-structure] below)
         PlanStructureScope structure;
         // (a stage that was placed, cancelled or withdrawn while its replay
@@ -2494,6 +2454,7 @@ void SchedulerDriver::plan_worker() {
             try {
                 const auto plans = task.stage->resource_plans_for_inputs(
                     Gpus::instance().lane(task.lane).card(), task.inputs);
+                if (!plans.empty()) preferred_outputs = plans.front().outputs;
                 // (A replay made ahead that comes back with no plan was made
                 // before the stage could be planned. It is not "built": left
                 // so, nothing would ask again at the stage's turn, and the
@@ -2615,6 +2576,8 @@ void SchedulerDriver::plan_worker() {
         } else {
             auto& build = found->second;
             build.task_of.erase(mine);
+            // (what the stage after it is planned from while this one waits: planned_output_of)
+            if (wanted && failure.empty()) build.planned_outputs.insert_or_assign(cuda, std::move(preferred_outputs));
             if (task_forecast) {
                 if (wanted && failure.empty()) build.forecast_built.insert(cuda);
             } else if (!task_ahead && wanted && failure.empty() && build.forecast_built.erase(cuda)) {

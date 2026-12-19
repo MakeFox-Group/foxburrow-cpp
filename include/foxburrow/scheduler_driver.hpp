@@ -248,6 +248,10 @@ private:
         // cards whose build from phantoms ended with plans: the ordinary build that follows says whether the
         // forecast planned the sizes the stage really got (GET /plan ahead: hit, retraced)
         std::unordered_set<int> forecast_built;
+        // cuda index -> the outputs of the plan a build that ended with plans made first (the alternative
+        // placement prefers), from likenesses or real inputs: what a stage after this one is planned from
+        // while this one is not placed (planned_output_of)
+        std::unordered_map<int, std::vector<PlannedOutput>> planned_outputs;
         std::size_t outstanding = 0;           // replays queued or running
         bool wake_on_done = false;             // a tick passed over the stage: its last replay wakes the next
         // Cards whose replay threw (or was skipped): asked again by the next
@@ -405,13 +409,10 @@ private:
     static constexpr int kAheadUnpreparedAsks = 5;
     std::unordered_map<StageId, AskedAhead> asked_ahead_;
     // What a stage not placed yet will publish in `slot`: the output the stage itself declares
-    // (Stage::declared_output), else as its own builds planned it: the output of the first alternative that
-    // declares the slot (the one placement prefers; a forecast that turns out the other is a miss, counted,
-    // never a plan run on other sizes), which every answer in its book that declares it must lay out alike
-    // (sizes, strides, offset, element type, host or card; a stage's book also holds the answers of requests
-    // that publish nothing), on the first card (`first_cuda` before the others) whose build of it has
-    // ended. None otherwise, and `why` says which: "producer_not_planned" (no build of it has ended),
-    // "producer_outputs_undeclared" (no plan declares the slot), "producer_plans_differ". (tick thread.)
+    // (Stage::declared_output), else what the plan its last build made first declares (PlanBuild::
+    // planned_outputs), on `first_cuda` if a build ended there, else on its lowest card. None otherwise, and
+    // `why` says which: "producer_not_planned" (no build of it has ended with plans),
+    // "producer_outputs_undeclared" (that plan declares no such slot). (tick thread.)
     std::optional<std::pair<PlannedOutput, int>> planned_output_of(const Stage& producer, int slot, int first_cuda,
                                                                    std::string_view& why);
     // (tick thread only) The pending stages whose chain stopped at a producer, said once each with the reason.

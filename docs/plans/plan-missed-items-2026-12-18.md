@@ -921,6 +921,11 @@ Work is engine-first within a tier so one build and one test round cover as much
     tiled channels-last `[122880,1,640,4]`). FIX WRITTEN: an answer's output is its first
     alternative's that declares the slot, the one placement prefers; only two REQUESTS that differ
     stop the chain. A forecast that turns out the other alternative is a miss, counted, as any.
+  - **TEST 8 (build 0fc874d3, 22:51) 6/6, settle 0 differences, forecasts 0 misses; cohort hit 0.** The
+    chain still stopped at the encode: its two layouts are two ANSWERS of its book (one request per
+    alternative), not two plans of one answer, and a book has no order. FIX WRITTEN: each build records
+    the outputs of the plan it made first (`PlanBuild::planned_outputs`, per card; plans come in the
+    order placement prefers), and a pending producer's output is read from that, not from its book.
   - **AUDIT 15 (91354290, 957caf6c) 12-18: 0 CRITICAL, 0 HIGH; 1 MEDIUM, 3 LOW, 2 NIT.** Confirmed: the
     three declared pictures equal what their stages publish. Fixed: a stage remembered as asked ahead
     still has its cards asked every pass (a card that refused then, or was offline, was never asked);

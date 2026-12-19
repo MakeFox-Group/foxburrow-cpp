@@ -11699,6 +11699,20 @@ Queue-row and token checks are read by the main session from the test DB.
 | T11 | Trainer: a short test training run on glucose | the page's `LoraBurrows` fills only when glucose's delta lists the hash (or at the save, with C2) |
 | T12 | Build gate | `dotnet build` with warnings as errors; `grep -rn "AvailableLoras\|LastKnownLoras\|RunnableLoraNames\|HasOnlineWorker\|CheckWorkerAvailability\|LoraRescueGraceSec" cs/` shows only FoxBurrowWorker's own state and the presence readers |
 
+RESULTS (12-19, test bot through Arden; test DB user 125 set ADMIN for the tests):
+- [x] T1, T2, T3, T4 PASSED (12-19 03:5x). [x] T5 by code: every list reads FoxPlacement.AvailableLoraNames /
+  GetAvailableModels (one source). [x] T10 PASSED (live reload; an invalid value fails closed). [x] T12 PASSED.
+- [x] T6 step A (04:12): a LoRA only in glucose's test namespace ran there (job 990011717).
+- [x] T7 (04:14) FOUND A DEFECT (an unreadable file classed retryable; fixed 758cd557 and on, audits 45-47);
+  re-run (04:22) ended at once, refunded; T7b (04:2x, 590477c2): "❌ The following LORAs are not available:
+  zz_t7b_probe." PASSED. The file comes back once readable (zz_t7_probe listed again after chmod 644).
+- [x] T9 PASSED (04:25-04:36): `/request` of CivitAI 238419 and the manager's download: 5 files under
+  `ns/test/` (sdxl/other, sdxl/pony, sdxl/illustrious, other x2), each listed by glucose to the test namespace
+  and not without the header; prod's lora_info has no row of any of the 5 hashes (read-only, narrow);
+  `/generate <lora:cartoon_style:0.8> ...` made a picture on glucose (8.6 s). Found on the way: the manager
+  counted uploads awaiting approval as pending downloads (14 shown, 5 taken): fixed 5a3a6dbd.
+- [ ] T6 claim race (mv out while queued), T8 embedding drop, T11 trainer: owed.
+
 
 ## Tier 3 decisions (mine, 12-19 00:25; the owner may overrule any; none stops the work)
 

@@ -2066,6 +2066,10 @@ Each is answered with a recommendation where there is one; none holds any work t
   (`planned_clean`: a missing row throws `logic_error`, never dereferenced). `layer_after` capped against
   overflow. Kept: the old `clip_l` digest rows stay in the registry unread (harmless; dropped with the next
   re-hash of each file).
+  AUDIT 88 (Sonnet on 062e92e3): one HIGH, fixed: the component owner's own `starts_with` lost its last caller
+  (an unused function in an anonymous namespace fails the `-Werror` build): removed, with its `<cstring>`; one LOW,
+  fixed: the GPU bake's largest-row scan still looked a row up unguarded, now through `planned_clean`. Checked: the
+  WeightPreparation domain is process-local (`weights.hpp`), so no 12-layer bag can be reused across the change.
 - 6.3 DONE (engine bf5882f1, built into glucose's 12-19 binary): the Z-Image / Flux2 hires size goes through
   `hires_ratio_size(…, 16)` (nearest 16, as Anima and MOSS; it was floor-16), held inside the 8192 edge.
 - `[training] pool_trace` / `pool_trace_mib` (the TEMPORARY 10-13 diagnostic) removed from glucose's INI 12-18.

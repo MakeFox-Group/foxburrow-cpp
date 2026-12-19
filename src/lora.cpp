@@ -2677,7 +2677,7 @@ static Weights bake_host_component(const Weights& clean, const std::string& pref
         const auto stream = c10::cuda::getCurrentCUDAStream(device->index());
         std::size_t largest = 0;
         for (const auto& row : plan.rows)
-            if (row.touched) largest = std::max(largest, static_cast<std::size_t>(clean.get(row.key)->nbytes()));
+            if (row.touched) largest = std::max(largest, static_cast<std::size_t>(planned_clean(clean, row.key).nbytes()));
         auto& bounce = bake_bounce_for(largest);
         // Pre-fault the destination while the card works; joined before the
         // bag is finalized.

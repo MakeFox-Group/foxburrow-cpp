@@ -30,7 +30,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstring>
 #include <thread>   // await_retire polls out an in-flight retirement
 #include <unordered_set>
 
@@ -65,11 +64,6 @@ const char* prefix_for(ComponentKind k) {
         case ComponentKind::VAE:    return "vae";
     }
     return "?";
-}
-
-bool starts_with(const std::string& s, const char* prefix) {
-    const auto n = std::strlen(prefix);
-    return s.size() >= n && std::memcmp(s.data(), prefix, n) == 0;
 }
 
 // free_vram_on() is GONE with SDXLPipeline::free_vram(), its only caller, which

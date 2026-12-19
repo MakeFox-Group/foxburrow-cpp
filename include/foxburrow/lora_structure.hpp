@@ -21,7 +21,10 @@
 
 namespace foxburrow {
 
-// Empty when every module fits; else the first reason a module does not, naming it.
+// Empty when every module fits; else the first reason (modules in key order) a module does not, naming it
+// (names longer than 200 bytes cut). `header` must come from parse_safetensors_metadata /
+// parse_safetensors_header_text, which take only integer dimensions 0..INT64_MAX: a raw JSON header's float or
+// out-of-range dimension would be read here truncated or wrapped.
 std::optional<std::string> adapter_structure_error(const nlohmann::json& header);
 
 }  // namespace foxburrow

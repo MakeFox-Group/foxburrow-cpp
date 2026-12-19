@@ -840,6 +840,15 @@ add_executable(config_check tests/config_check.cpp src/config.cpp src/file_publi
 target_include_directories(config_check PRIVATE include)
 target_link_libraries(config_check PRIVATE spdlog::spdlog_header_only)
 
+# lora_structure_check — the uploaded-LoRA structure check (adapter_structure_error) against the verdicts of the
+# bot validator it was ported from (plan 8.5 R2). Host-only, seconds; in the default target so it cannot rot.
+add_executable(lora_structure_check tests/lora_structure_check.cpp)
+target_link_libraries(lora_structure_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 # layout_check — step-1 acceptance for the weight-slot layout table. READ-ONLY:
 # walks module skeletons, opens no file, creates no CUDA context, runs no
 # generation. Built as part of the default target ON PURPOSE, so it cannot rot

@@ -80,16 +80,22 @@ names a stale LoRA has it read first (`prioritize`) and waits for it. When the q
 inventory tells the bots what every LoRA turned out to be.
 
 A build older than a revision treats that revision's rows as stale too, and takes them off its
-lists until it has read them (its own, older path).
+lists until it has read them (its own, older path). That holds for a revision that rereads nothing
+(17, which only marks that the classify answer carries `structure_error`): after a rollback, the
+files read under 17 are read again once.
 
 ## Asking about a header
 
 `POST /api/v1/loras/classify`, body = the header's JSON text (what is in the file after its 8-byte
-length). Nothing is stored. Answer: `{ "kind", "arch"?, "reason"?, "classifier_revision" }`. It is
+length). Nothing is stored. Answer: `{ "kind", "arch"?, "reason"?, "structure_error"?, "classifier_revision" }`. It is
 parsed by the parser and under the limits a file's header is (`parse_safetensors_metadata`).
+`structure_error` appears only for a LoRA whose modules do not fit together
+(`adapter_structure_error`, `src/lora_structure.cpp`: THE structure check of an uploaded LoRA,
+the bot's former rules); it names the first module that does not, and the bot refuses the upload
+with it. Files already listed are not judged by it.
 
-`tools/lora_classify` gives the same answers offline: for files, or for a stream of
-`{"name", "header"}` lines (`--headers`).
+`tools/lora_classify` gives the same answers offline, `structure_error` included: for files, or
+for a stream of `{"name", "header"}` lines (`--headers`).
 
 The evidence the table was written from (sample headers from the fleet's library, CivitAI and
 Hugging Face, and a prototype of the rules run over all of them) is not in this repository; it is

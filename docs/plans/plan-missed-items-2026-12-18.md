@@ -8675,8 +8675,35 @@ Steps (status):
        `"structure_error": "Incompatible LoRA rank in lora_te1_text_model_encoder_layers_0_mlp_fc1."`;
      - boot: `registry: discovered 4169 files ... 4169 ready from the cache, 0 to hash, 0 hashed but to be classified
        again`.
-   - [ ] Audit: audit 92's result was lost with an earlier context, so a fresh audit of cc727415 + 43feaa17 is
-     running (13:02).
+   - [x] Audit (fresh, of cc727415 + 43feaa17, 13:02-13:20): no crash or UB on hostile headers, and rule parity
+     with the bot validator (bot git 78bdf4fa) line by line. Findings, all fixed (commit below):
+     - MEDIUM no test of the 45-rule port. FIXED with `tests/lora_structure_check` (default target, host-only).
+       It holds 79 headers: every adapter type's valid form, and each rule's refusal. Each case's expected
+       answer is the OLD C# validator's own: the file at 78bdf4fa was built as a .NET 9 console program in
+       scratch, and each header was run through `InspectAsync` as a complete safetensors file. Every `_ok`
+       case was accepted and every `_bad` case refused. Three messages differ: the port names the module where
+       the old "Invalid GLoRA factor." and "Standalone model weights are not a LoRA adapter." did not. For a
+       scalar diff with a DoRA magnitude, the old code threw `IndexOutOfRangeException` where the port refuses.
+       The check adds three cases of its own: a cut long key, a UTF-8 cut, and a bare-suffix key.
+     - LOW `docs/LORA_CLASSIFIER.md` did not list `structure_error`. FIXED: the answer now lists it, with what
+       it means. The revision-17 rollback effect is documented (a build older than 17 rereads files read under
+       17 once).
+     - LOW `tools/lora_classify` printed no `structure_error`. FIXED: a fifth column, from the same function
+       and only for a LoRA, as the handler does. `classify_safetensors_file`, whose only caller was the tool,
+       became `safetensors_file_header` (the registry's reader), so the tool classifies the header itself.
+     - LOW the blanket refusal of a scalar output (audit 91's fix) was stricter than the old rules. FIXED to
+       parity: refused only when a DoRA magnitude must fit it. The case run above proves the old rules
+       accepted a scalar `.diff`/`.weight`/`.w_norm`.
+     - LOW refusals quoted keys and stems at any length (a key is bounded only by the 64 MiB body). FIXED:
+       `clip` cuts a quoted name at 200 bytes, before the character the first unshown byte belongs to (valid
+       UTF-8 kept), with "..." after it. My first version dropped a complete trailing character, and the new
+       check's UTF-8 case caught it.
+     - LOW a key that is only a suffix (".diff") is no module. KEPT, deliberately: the old rules formed a module
+       with an empty name, which the burrow's loader (`lora_adapter_suffix` needs a stem) can never apply.
+       Refusing at upload is the better answer. The check holds it.
+     - NIT the stricter dimension parse also applies to model loads. Accepted (no real file carries such
+       shapes; a cached row keeps its classification). NIT the function trusts a parsed header: the
+       precondition is now in `lora_structure.hpp`. NIT revision 17 as a mark: documented above.
 
 ### Design: the unified loader (action plan 9.1, list A.1), 2026-12-18
 

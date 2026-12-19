@@ -504,7 +504,7 @@ Classification classify_safetensors_header(const nlohmann::json& header, std::st
 nlohmann::json parse_safetensors_header_text(std::string_view header_json);
 // The same for a file on disk, read by the registry's own header reader. Throws
 // std::runtime_error for a file that cannot be read as a safetensors file.
-Classification classify_safetensors_file(const std::filesystem::path& path, std::string& unknown_reason);
+nlohmann::json safetensors_file_header(const std::filesystem::path& path);
 
 
 // The family a LoRA must be for to go on a job of `job_family`: the job's own, and SDXL's for a family that

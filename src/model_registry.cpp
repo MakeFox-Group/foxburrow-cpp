@@ -1034,13 +1034,13 @@ nlohmann::json parse_safetensors_header_text(std::string_view header_json) {
     return header;
 }
 
-Classification classify_safetensors_file(const std::filesystem::path& path, std::string& unknown_reason) {
+nlohmann::json safetensors_file_header(const std::filesystem::path& path) {
     const auto version = FileVersion::read(path);
     if (!version) throw std::runtime_error("cannot be read");
     std::uint64_t header_bytes = 0;
-    const auto header = read_safetensors_header(path, header_bytes, *version);
+    auto header = read_safetensors_header(path, header_bytes, *version);
     if (header.empty()) throw std::runtime_error("not a safetensors file with a readable header");
-    return classify_safetensors_header(header, unknown_reason);
+    return header;
 }
 
 ModelRegistry::ModelRegistry(Config cfg) : cfg_(std::move(cfg)) {

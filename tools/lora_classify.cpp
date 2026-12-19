@@ -16,13 +16,15 @@
 //       that is how a library on another host is checked without copying it.)
 //
 // Output, one line per input, tab-separated:
-//   name  kind  arch  reason
+//   name  kind  arch  reason  structure_error
 // kind is what a burrow says of the file (model_kind_word): "lora", a family's
 // word (its checkpoint or DiT) or "unknown"; arch is "-" when no test knows
-// the file.
+// the file; structure_error, for a LoRA only, is why its modules do not fit
+// together (adapter_structure_error, the burrow's classify answer), else "-".
 //
 // HOST-ONLY.
 
+#include "foxburrow/lora_structure.hpp"
 #include "foxburrow/model_registry.hpp"
 
 #include <nlohmann/json.hpp>
@@ -34,12 +36,20 @@
 
 namespace {
 
-void print_row(const std::string& name, const foxburrow::Classification& c, const std::string& reason) {
+// (a field with no tab or line break in it, so the row stays one row)
+std::string field(std::string text) {
+    for (char& ch : text) if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
+    return text;
+}
+
+void print_row(const std::string& name, const foxburrow::Classification& c, const std::string& reason,
+               const nlohmann::json& header) {
     const std::string arch = c.lora_arch ? std::string(foxburrow::family_to_string(*c.lora_arch)) : "-";
-    std::string label = name;
-    for (char& ch : label) if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
-    std::printf("%s\t%s\t%s\t%s\n", label.c_str(), foxburrow::model_kind_word(c.kind).c_str(), arch.c_str(),
-                reason.c_str());
+    std::string structure = "-";
+    if (c.kind == foxburrow::ModelKind::LoRA)
+        if (auto error = foxburrow::adapter_structure_error(header)) structure = *error;
+    std::printf("%s\t%s\t%s\t%s\t%s\n", field(name).c_str(), foxburrow::model_kind_word(c.kind).c_str(),
+                arch.c_str(), field(reason).c_str(), field(structure).c_str());
 }
 
 void print_failure(const std::string& name, const std::string& why) {
@@ -66,9 +76,9 @@ int main(int argc, char** argv) {
                 // (through the checked parse a burrow's classify call uses, so
                 // the answer is a burrow's answer)
                 std::string reason;
-                const auto result = foxburrow::classify_safetensors_header(
-                    foxburrow::parse_safetensors_header_text(record.at("header").dump()), reason);
-                print_row(name, result, reason);
+                const auto header = foxburrow::parse_safetensors_header_text(record.at("header").dump());
+                const auto result = foxburrow::classify_safetensors_header(header, reason);
+                print_row(name, result, reason, header);
             } catch (const std::exception& error) {
                 print_failure(name, error.what());
                 ++failures;
@@ -80,8 +90,8 @@ int main(int argc, char** argv) {
         const std::string path = argv[i];
         try {
             std::string reason;
-            const auto result = foxburrow::classify_safetensors_file(path, reason);
-            print_row(path, result, reason);
+            const auto header = foxburrow::safetensors_file_header(path);
+            print_row(path, foxburrow::classify_safetensors_header(header, reason), reason, header);
         } catch (const std::exception& error) {
             print_failure(path, error.what());
             ++failures;

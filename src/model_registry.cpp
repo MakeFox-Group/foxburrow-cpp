@@ -3850,12 +3850,16 @@ int read_again_errno(const std::string& path, bool read_failed) {
             const auto size = static_cast<std::uint64_t>(st.st_size);
             const auto first = std::min<std::uint64_t>(size, sizeof block);
             const auto last_at = size > sizeof block ? size - sizeof block : 0;
+            // (the first block, and the last when it is another; a short read is a failure too: the file is
+            // not what its size says)
             for (const auto at : {std::uint64_t{0}, last_at}) {
                 const auto want = static_cast<std::size_t>(at == 0 ? first : size - at);
                 if (want == 0) continue;
                 ssize_t got;
                 do { got = ::pread(fd, block, want, static_cast<off_t>(at)); } while (got < 0 && errno == EINTR);
                 if (got < 0) { err = errno; break; }
+                if (static_cast<std::size_t>(got) != want) { err = EIO; break; }
+                if (last_at == 0) break;
             }
         }
     }
@@ -3866,6 +3870,7 @@ int read_again_errno(const std::string& path, bool read_failed) {
 
 std::vector<std::filesystem::path> ModelRegistry::readable_again() {
     std::vector<std::filesystem::path> again;
+    bool sweep = false;   // (one sweep for every side unit that reads again in this pass)
     const auto now = std::chrono::steady_clock::now();
     for (auto it = withdrawn_.begin(); it != withdrawn_.end();) {
         if (now < it->second.next) { ++it; continue; }
@@ -3912,13 +3917,14 @@ std::vector<std::filesystem::path> ModelRegistry::readable_again() {
         if (side_unit || std::filesystem::path(it->first).extension() != ".safetensors" ||
             under_side_root(it->first)) {
             spdlog::info("registry: {} reads again: the sweep reads it", it->first);
-            request_reconcile(std::chrono::milliseconds(0), /*full=*/false);
+            sweep = true;
         } else {
             spdlog::info("registry: {} reads again: read again once it settles", it->first);
             again.emplace_back(it->first);
         }
         later();
     }
+    if (sweep) request_reconcile(std::chrono::milliseconds(0), /*full=*/false);
     return again;
 }
 

@@ -8522,6 +8522,39 @@ This design includes searching every bit of code for duplication and correcting 
     - NIT, fixed: "remove it" is said only for EACCES/EPERM/ELOOP/EINVAL.
     - LOW "0644 lets any local user hold the card lock": ACCEPTED. On these single-owner hosts other local users
       are the owner's own accounts, and check tools run as root must be able to take the lock too.
+  - **Tests on build 7a84e873's parent (dec5363e + 92251550), 12:52-12:57:**
+    - [x] **T1 PASSED (boot 12:55:36):**
+      - `logs/foxburrowd.log` points at `foxburrowd-20261219T185536Z-0001.log`;
+      - the header names the run, pid, boot_id, host and exe;
+      - `/proc/<pid>/fd/1` and `fd/2` are that segment;
+      - `/api/v1/status` `log` shows `lost_lines 0`, `lost_bytes 0`, `rotation_failures 0`, kept 711 MiB of 8 GiB;
+      - the legacy file is set aside (the 12-19 15:58Z boot).
+    - [x] **Locks PASSED:** `/proc/locks` lists the daemon's pid on both card locks (tmpfs `00:1a`, mode 644) and on
+      `logs/foxburrowd.lock`.
+    - [x] **T6 PASSED (12:56-12:57), three hand runs:**
+      1. `[server] port = notaport` in a scratchpad INI with its own `log_dir`: exit 2, and
+         `[error] config: ... port expects an integer, got 'notaport'` is in a new segment there; stdout is empty
+         (the journal gets nothing after the sink).
+      2. A second daemon on the live INI from the repository directory: exit 2, and on stdout:
+         `[critical] log: the log directory .../logs is in use by pid 1761142: another foxburrowd runs here`. The live
+         symlink and segments are unchanged.
+      3. A second daemon with its own `log_dir`: exit 2, and in its segment:
+         `[critical] cuda:0 (GPU-c741...) is held by pid 1761142 (.../foxburrowd): one process per card, so no context
+         and no carve here`. There are 0 `cuda-driver`/`context up`/`fb-carve` lines, and the
+         `nvidia-smi --query-compute-apps` list is unchanged.
+      - Note: the live INI sets no `log_dir`; the default `logs` resolves against the working directory, which is
+        the repository under the unit. A hand run elsewhere gets its own log directory, and the card lock is then
+        what stops it (run 3 seen first by accident, from `~/claude-fable`).
+      - Found: the error read `config: config: ...`, because 16 of the loader's messages carry the prefix and 14 do
+        not. FIXED 7a84e873: `say_config_error` prefixes once.
+    - [x] **T3 PASSED at boot, twice:** five 256 MiB seeded copies (mtime 12-01) in an isolated `log_dir` with
+      `log_keep_gib = 1`. Each boot reaped the oldest (`[log] reaped foxburrowd-20261201T000002Z-0001.log (255 MiB,
+      least recently used)`, `cache 769 MiB after reaping 1 entry (cap 1023 MiB)`). Total ≤ budget + one segment.
+    - [ ] **T2/T4/T5 OWED:** 10 upscale jobs at debug wrote 330 KB, far short of a 32 MiB segment. They are moved into
+      the T9 canonical run under the same isolated settings (debug changes no numerics, so T9's NaN, tripwire and
+      image verdicts stand, and its stage timings against 12-19 07:19's canonical run are T7).
+    - The first Phase A attempt errored all 10 jobs: my boot wait matched `registry: discovered`, which comes before
+      `http: listening`. That was a script fault, fixed in both restart scripts.
   - Rerun owed after the build: a non-log key error (for example `[server] port = x`) in a scratchpad INI whose
     `log_dir` is under `[server]`. Expected: exit 2, the error in a new segment there. A second hand run with the
     live INI must exit 2 at the log lock, and with its own `log_dir` at the card lock, without touching a card

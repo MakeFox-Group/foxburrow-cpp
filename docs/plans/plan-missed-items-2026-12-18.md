@@ -8555,8 +8555,9 @@ This design includes searching every bit of code for duplication and correcting 
       image verdicts stand, and its stage timings against 12-19 07:19's canonical run are T7).
     - The first Phase A attempt errored all 10 jobs: my boot wait matched `registry: discovered`, which comes before
       `http: listening`. That was a script fault, fixed in both restart scripts.
-  - [x] The owed reruns were done in T6 above (runs 1-3); a `log_keep_gib` error reaches only stdout, because the log is
-    not open yet (seen 12:22: `[critical] log: config: ...`).
+  - [x] The owed reruns were done in T6 above (runs 1-3). An error in the log keys themselves reaches only stdout, because
+    the log is not open yet; the same path was seen at 12:22 with a missing INI (`[critical] log: config: cannot open
+    /nonexistent.ini`, exit 2).
 
 #### Risks
 - **Legacy rename on a prod host fails** (different ownership or sticky directory): the daemon refuses to start, with

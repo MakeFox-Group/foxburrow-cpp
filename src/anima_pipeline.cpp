@@ -1,5 +1,4 @@
 #include "foxburrow/plan_access.hpp"
-#include "foxburrow/model_registry.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -1549,9 +1548,8 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
     // [-1,1] → [0,1] for the RRDBNet.
     auto img01 = ((base_pm1.to(dev, torch::kFloat32).clamp(-1.0f, 1.0f) + 1.0f) * 0.5f).contiguous();
 
-    const std::string up_name = (req.hires_upscaler.empty() || req.hires_upscaler == "latent")
-        ? default_unit_name(ModelKind::Upscaler) : req.hires_upscaler;
-    auto slot = global_upscaler_cache().get_slot(up_name, dev);
+    // (this stage is built only for a job that names its upscaler)
+    auto slot = global_upscaler_cache().get_slot(req.hires_upscaler, dev);
     auto& net = slot.net;
 
     auto up_res = esrgan_tiled_upscale(

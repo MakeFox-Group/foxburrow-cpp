@@ -11803,3 +11803,28 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
 - Refusal set: 3 refused with the same texts, the ready-LoRA job ok. Cohort round (hires, uses the
   upscaler through the registry): 6/6, 0 tripwires, 0 error lines after the seat.
 - Prod monitor 00:26: no problem; the two jobs the restart cut were re-queued.
+
+### AUDIT 22 (steps 2.1-2.3): 12 findings, all fixed, in build 73
+- F1 a side unit copied in was skipped by the 5 s settle gate and not looked at again until the periodic
+  sweep: the gate now asks for the next sweep itself (remaining settle time + 0.5 s).
+- F2 a side root nested in a whole-tree root was re-registered by that walk as a checkpoint: the whole-tree
+  walk skips every side root's subtree; `unit_changed` is asked for side scans only.
+- F3 the claim path took the job's family before intake wrote the default model: intake first.
+- F4 an embedder on disk and still hashing was answered `wont_fit_forever`: that code only when the burrow
+  does not have it on disk; otherwise the unready-unit refusal (`resolve_side_unit`).
+- F5 `embed` was erased from a card's capabilities before the scan was whole: guarded by
+  `discovery_complete()` as H3 is.
+- F6 a side root's prune could drop another role's units: only its role's kinds (`role_makes`), nothing
+  under another side root nested in it.
+- F7 side units are no longer indexed by content hash (the same bytes can be a family part).
+- F8 `side_units_`, the side entries in path order: `find_ready` / `ready_names` / `unit_names` read it,
+  not the whole tree; `first_ready` ties go to the lower path.
+- F9 a unit's files are stat'ed outside the registry lock.
+- F10 the hires upscaler is checked once, at intake (SDXL, Anima, MOSS with a named pixel upscaler); the
+  three later defaults were dead code (an upscaler stage exists only for a named one) and are removed.
+- F11 a sweep that drops a unit or lists a file from its cache row delivers the settle (`sweep_changed_`).
+- F12 the start-time side walk catches non-std exceptions. Stale comments corrected.
+- Left as it was (same as before the change): a PILOT2 directory caught before its tags.json arrives is
+  listed as a single-file tagger until the next sweep sees the sidecar.
+- For 2.5: the side-unit groups are still filled by the Dispatcher (`non_registry_model_groups`); they
+  move into the one readiness snapshot there.

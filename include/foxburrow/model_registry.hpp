@@ -301,8 +301,8 @@ struct Sidecar {
     std::string sha256;
 };
 
-// What a configured directory holds. The role is where a file's kind comes from when no header can say
-// (the side kinds), and which family's a part is (a FLUX.2 autoencoder under a MOSS root is MOSS's).
+// What a configured directory holds: how it is walked, and the kind of a file no header can name (the
+// side kinds).
 enum class RootRole {
     Checkpoints, ZImage, Flux2, Anima, Ltx, H3, Moss,           // walked whole; each .safetensors classified
     Upscalers, Taggers, BgRemovers, Embedders, Vaes,            // units of a side kind
@@ -311,6 +311,17 @@ enum class RootRole {
 inline bool side_role(RootRole r) {
     return r == RootRole::Upscalers || r == RootRole::Taggers || r == RootRole::BgRemovers ||
            r == RootRole::Embedders || r == RootRole::Vaes;
+}
+// Whether a side root of this role is what registers units of this kind (and so what may drop them).
+inline bool role_makes(RootRole r, ModelKind k) {
+    switch (r) {
+        case RootRole::Upscalers: return k == ModelKind::Upscaler;
+        case RootRole::Taggers: return k == ModelKind::Tagger;
+        case RootRole::BgRemovers: return k == ModelKind::BgRemover;
+        case RootRole::Embedders: return k == ModelKind::VisionEmbedder || k == ModelKind::TextEmbedder;
+        case RootRole::Vaes: return k == ModelKind::StandaloneVAE;
+        default: return false;
+    }
 }
 struct RegistryRoot {
     std::filesystem::path path;
@@ -598,10 +609,8 @@ public:
         std::optional<ModelFamily> arch) const;
     std::vector<ModelEntry> list_all() const;
 
-    // A Ready file of a kind, for the family parts a burrow holds one of (a VAE, a text encoder): the
-    // first by path, or the smallest or largest where a family ships two precisions of one part.
     // A Ready side unit by its name (exact, as its file or directory is spelled), and the Ready names of
-    // a side kind, sorted. Two roots of one role holding the same name: the first by path.
+    // a side kind, sorted. Two roots of one role holding the same name: the first Ready one by path.
     std::optional<ModelEntry> find_ready(ModelKind kind, std::string_view name) const;
     std::vector<std::string> ready_names(ModelKind kind) const;
     // Every unit of a side kind that is ON DISK, ready or still to be hashed (not one that failed), sorted.
@@ -609,6 +618,8 @@ public:
     // name belongs to, which card is a tagging card. Nothing that USES a file may ask it.
     std::vector<std::string> unit_names(ModelKind kind) const;
 
+    // A Ready file of a kind, for the family parts a burrow holds one of (a VAE, a text encoder): the
+    // first by path, or the smallest or largest where a family ships two precisions of one part.
     enum class ReadyPick { First, Smallest, Largest };
     std::optional<ModelEntry> first_ready(ModelKind kind, ReadyPick pick = ReadyPick::First) const;
 
@@ -701,6 +712,12 @@ private:
     std::vector<std::filesystem::path> lora_dirs_;
     std::vector<std::filesystem::path> moss_dirs_;
     std::vector<std::string> side_root_prefixes_;   // each with a trailing '/'
+    // The side units of by_path_, in path order (guarded by mu_; changed wherever by_path_ gains or
+    // loses one). What find_ready, ready_names and unit_names read: a handful of entries, not the tree.
+    std::map<std::string, std::shared_ptr<ModelEntry>> side_units_;
+    // A sweep changed what is listed without a hash (a unit gone, a file ready from its cache row):
+    // the reconcile that ran it delivers the settle no hash drain will.
+    std::atomic<bool> sweep_changed_{false};
     // "<lora dir>/private/" for each LoRA directory, as configured and
     // normalised. Made in the constructor, never changed.
     std::vector<std::string> private_lora_prefixes_;

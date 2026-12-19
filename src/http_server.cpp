@@ -1504,10 +1504,27 @@ std::string unread_params_refusal(const RequestParams& q, const std::string& kin
 
 constexpr std::size_t kMaxPriorityInFlight = 4;
 
-std::shared_ptr<foxburrow::Job> make_embed_job(const std::string& id,
+std::shared_ptr<foxburrow::Job> make_embed_job(ModelRegistry& reg, const std::string& id,
                                                const RequestParams& q,
                                                foxburrow::EncodedImageBytes image, std::string& code,
                                                std::string& message) {
+    // The embedder the job runs on, written into `model`. One this burrow does not HAVE (none of the kind
+    // on disk, or none of that name) is a permanent miss; one on disk whose hash is not finished is the
+    // refusal every unready unit gets.
+    const auto embed_unit = [&](foxburrow::ModelKind kind, std::string_view word, std::string& model) {
+        const auto on_disk = reg.unit_names(kind);
+        if (model.empty() ? on_disk.empty() : std::find(on_disk.begin(), on_disk.end(), model) == on_disk.end()) {
+            code = "wont_fit_forever";
+            message = "embed: this burrow has no " + std::string(word) + (model.empty() ? std::string() : " '" + model + "'");
+            return false;
+        }
+        if (auto why = resolve_side_unit(reg, kind, word, model)) {
+            code = why->code;
+            message = "embed: " + why->text;
+            return false;
+        }
+        return true;
+    };
     // A text EMBED: `text` (the text itself, UTF-8) or `texts` (an array of
     // them: one vector each, in one result), and `model` (a text embedder of
     // this burrow; absent: the first). No binary attachment.
@@ -1553,14 +1570,8 @@ std::shared_ptr<foxburrow::Job> make_embed_job(const std::string& id,
             message = text != q.end() ? "embed: text is empty" : "embed: a text of texts is empty";
             return nullptr;
         }
-        const auto embedders = foxburrow::global_text_embedder_cache().available_names();
         auto model = get_or<std::string>(q, "model", "");
-        if (model.empty() && !embedders.empty()) model = embedders.front();
-        if (model.empty() || std::find(embedders.begin(), embedders.end(), model) == embedders.end()) {
-            code = "wont_fit_forever";
-            message = "embed: this burrow has no text embedder" + (model.empty() ? std::string() : " '" + model + "'");
-            return nullptr;
-        }
+        if (!embed_unit(foxburrow::ModelKind::TextEmbedder, "text embedder", model)) return nullptr;
         // (max_soft_tokens, an image's, means nothing to a text and is not read.
         // The funded copy is the job's; the parsed param it is copied from goes
         // with the request it came in, as an image's frame does.)
@@ -1579,14 +1590,8 @@ std::shared_ptr<foxburrow::Job> make_embed_job(const std::string& id,
         message = "embed: max_soft_tokens must be one of 70, 140, 280, 560, 1120";
         return nullptr;
     }
-    const auto towers = foxburrow::global_embedder_cache().available_names();
     auto model = get_or<std::string>(q, "model", "");
-    if (model.empty() && !towers.empty()) model = towers.front();
-    if (model.empty() || std::find(towers.begin(), towers.end(), model) == towers.end()) {
-        code = "wont_fit_forever";
-        message = "embed: this burrow has no vision encoder" + (model.empty() ? std::string() : " '" + model + "'");
-        return nullptr;
-    }
+    if (!embed_unit(foxburrow::ModelKind::VisionEmbedder, "vision encoder", model)) return nullptr;
     return std::make_shared<foxburrow::EmbedJob>(
         id, foxburrow::ModelRef{foxburrow::ModelFamily::Unknown, foxburrow::ModelSubkind::Gemma4Vision, model},
         std::move(image), tokens, false);
@@ -2402,7 +2407,7 @@ void ws_handle_submit(WSSession& session,
                 get_or<std::string>(q, "format", "rgba"));
         } else if (kind_str == "embed") {
             std::string code, message;
-            job = make_embed_job(id_stem + "-embed", q, std::move(image_bytes), code, message);
+            job = make_embed_job(dispatcher.registry(), id_stem + "-embed", q, std::move(image_bytes), code, message);
             if (!job) return err(code, message);
         } else if (kind_str == "generate" || kind_str == "img2img") {
             // parse_generate_query fills the full canonical GenerateParams;
@@ -2843,7 +2848,7 @@ void ws_handle_claim(WSSession& session,
                 get_or<std::string>(q, "format", "rgba"));
         } else if (kind_str == "embed") {
             std::string code, message;
-            job = make_embed_job(job_id, q, std::move(image_bytes), code, message);
+            job = make_embed_job(dispatcher.registry(), job_id, q, std::move(image_bytes), code, message);
             if (!job) return err(code, message);
         } else if (kind_str == "generate" || kind_str == "img2img") {
             auto p = parse_generate_query(q);
@@ -2867,13 +2872,15 @@ void ws_handle_claim(WSSession& session,
             // See the sibling WS submitter: init_image/init_mask are only
             // populated here, not inside parse_generate_query. Family is
             // resolved BEFORE the enhance check — that rule is SDXL-specific.
+            // (Intake first: it writes the default model into a request that named none, and the
+            // family is that model's.)
+            if (auto why = validate_models_ready(dispatcher.registry(), p))
+                return err(why->code, why->text);
             foxburrow::ModelFamily family = foxburrow::ModelFamily::SDXL;
             if (auto entry = dispatcher.registry().find_checkpoint(p.model))
                 family = family_of(entry->kind);
             validate_init_image_support(p, family);
             validate_enhance_upscaler(p, family);
-            if (auto why = validate_models_ready(dispatcher.registry(), p))
-                return err(why->code, why->text);
             // CLAIM-TIME HOST-CACHE GATE (owner directive 3: a job must NEVER
             // occupy a GPU — or a slot, an accept pin, a fence — waiting on a
             // checkpoint disk read). SDXL only: it is the one family whose bag
@@ -4952,6 +4959,16 @@ std::optional<IntakeRefusal> validate_models_ready(
         if (!default_model) return IntakeRefusal{"model_not_ready", "no checkpoints in registry"};
         family = family_of(default_model->kind);
         used.push_back(default_model->path);
+    }
+    // The pixel upscaler of a hires pass, in the families whose hires pass runs one: a unit like the
+    // rest, named by the request ("latent" and no name are the latent pass, which uses none).
+    const bool upscaler_stage = (*family == foxburrow::ModelFamily::SDXL || *family == foxburrow::ModelFamily::Anima ||
+                                 *family == foxburrow::ModelFamily::Moss) &&
+                                p.hires_upscale > 1.001f && !p.hires_upscaler.empty() &&
+                                p.hires_upscaler != "latent";
+    if (upscaler_stage) {
+        if (auto why = resolve_side_unit(reg, foxburrow::ModelKind::Upscaler, "upscaler", p.hires_upscaler))
+            return why;
     }
     for (auto& l : p.loras) {
         if (l.name.empty()) continue;

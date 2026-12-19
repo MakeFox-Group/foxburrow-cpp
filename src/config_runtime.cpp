@@ -106,14 +106,9 @@ model_groups_for(const ModelRegistry& registry) {
     for (auto& name : registry.private_loras().names) {
         out[kGroupLoras].insert(std::move(name));
     }
-    // Cache-discovered models (upscalers/taggers/bgremovers/
-    // standalone_vaes) live in their own caches and directories, not in the
-    // ModelRegistry, so this function cannot see them. They arrive through
-    // finalize_gpu_model_gates()'s `extra_groups` argument, which
-    // Dispatcher::finalize_model_gates() fills from the global caches and the
-    // configured vaes dir. Do NOT reach for the global caches here: this
-    // function takes only a registry precisely so it stays testable and
-    // side-effect-free.
+    // The side units (upscalers, taggers, bgremovers, embedders, standalone VAEs) and MOSS's offered
+    // names arrive through finalize_gpu_model_gates()'s `extra_groups` argument, which
+    // Dispatcher::finalize_model_gates() fills (non_registry_model_groups).
     return out;
 }
 
@@ -217,10 +212,11 @@ void apply_gpu_model_gates(
         }
     }
     // EMBED likewise: no vision tower and no text embedder ([dirs] embedders),
-    // nothing to encode. The roster is a directory listing, complete when this
-    // runs. (Which of the two a burrow has is the bot's to read: job kinds
-    // embed and text_embed, groups "embedders" and "text_embedders".)
-    if (g.capabilities_derived.count(kCapEmbed)) {
+    // nothing to encode. The roster is the registry's ready units, so, as for H3
+    // above, it is a verdict only once the scan is whole. (Which of the two a
+    // burrow has is the bot's to read: job kinds embed and text_embed, groups
+    // "embedders" and "text_embedders".)
+    if (g.capabilities_derived.count(kCapEmbed) && registry.discovery_complete()) {
         const auto towers = groups.find(kGroupEmbedders);
         const auto texts = groups.find(kGroupTextEmbedders);
         const bool any_tower = towers != groups.end() && !towers->second.empty();

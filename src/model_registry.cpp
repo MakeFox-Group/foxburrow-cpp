@@ -287,9 +287,8 @@ std::map<std::string, std::pair<std::string, std::string>> sidecars_from_cache(s
 }
 
 // Whether a registered side unit is no longer the files on disk: its weight file's version, or the set
-// or version of its sidecars. (False for every other kind: the watcher sees those change.)
+// or version of its sidecars. (Asked of side units only: the watcher sees every other kind change.)
 bool unit_changed(const ModelEntry& known, const std::vector<Sidecar>& now) {
-    if (!side_kind(known.kind)) return false;
     if (FileVersion::read(known.path) != known.file_version) return true;
     if (known.sidecars.size() != now.size()) return true;
     for (std::size_t i = 0; i < now.size(); ++i)
@@ -1213,6 +1212,9 @@ void ModelRegistry::start() {
         } catch (const std::exception& ex) {
             spdlog::error("registry: scan of {} aborted: {} — everything under it is MISSING until rescanned",
                           root.path.string(), ex.what());
+        } catch (...) {
+            spdlog::error("registry: scan of {} aborted on a non-std exception — everything under it is "
+                          "MISSING until rescanned", root.path.string());
         }
     }
 
@@ -1799,6 +1801,7 @@ std::size_t ModelRegistry::reconcile(const char* why) {
     const auto t0 = std::chrono::steady_clock::now();
     std::size_t before = 0;
     { std::shared_lock lock(mu_); before = by_path_.size(); }
+    sweep_changed_.store(false, std::memory_order_release);
 
     for (const auto& root : cfg_.roots) {
         if (stopping_.load(std::memory_order_acquire)) break;
@@ -1810,6 +1813,10 @@ std::size_t ModelRegistry::reconcile(const char* why) {
             spdlog::error("registry: reconcile of {} aborted on a non-std exception", root.path.string());
         }
     }
+
+    // What this sweep listed or dropped without hashing anything reaches no hash drain: the gates and
+    // the advertisement are refreshed here.
+    if (sweep_changed_.exchange(false, std::memory_order_acq_rel)) fire_inventory_settled();
 
     std::size_t after = 0;
     { std::shared_lock lock(mu_); after = by_path_.size(); }
@@ -1944,21 +1951,28 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
     std::string prefix = root.path.lexically_normal().string();
     if (prefix.empty()) return;
     if (prefix.back() != '/') prefix.push_back('/');
+    // Only what THIS root registers: its role's kinds, and nothing under another side root nested in it.
+    const auto in_nested_root = [&](const std::string& path) {
+        for (const auto& other : side_root_prefixes_)
+            if (other.size() > prefix.size() && path.compare(0, other.size(), other) == 0) return true;
+        return false;
+    };
     std::vector<std::shared_ptr<ModelEntry>> gone;
     {
         std::unique_lock lock(mu_);
-        for (auto it = by_path_.begin(); it != by_path_.end();) {
-            const auto& e = it->second;
-            if (side_kind(e->kind) && it->first.compare(0, prefix.size(), prefix) == 0 && !present.contains(it->first)) {
-                erase_index_if(by_sha256_, e->sha256, e);
-                erase_index_if(by_sha256_data_, e->sha256_data, e);
+        for (auto it = side_units_.lower_bound(prefix);
+             it != side_units_.end() && it->first.compare(0, prefix.size(), prefix) == 0;) {
+            const auto e = it->second;
+            if (role_makes(root.role, e->kind) && !present.contains(it->first) && !in_nested_root(it->first)) {
+                by_path_.erase(it->first);
                 gone.push_back(e);
-                it = by_path_.erase(it);
+                it = side_units_.erase(it);
             } else {
                 ++it;
             }
         }
     }
+    if (!gone.empty()) sweep_changed_.store(true, std::memory_order_release);
     for (const auto& e : gone) {
         std::string_view word = "unit";
         for (const auto& [kind, token] : kKindTokens)
@@ -2006,6 +2020,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         // (a configured "/x/moss/" has an empty filename(): its last component)
         return is_moss_dir_name(root.has_filename() ? root.filename() : root.parent_path().filename());
     }();
+    const bool nests_side_root = !side_root_prefixes_.empty() && !under_side_root(dir);
     for (; it != end; it.increment(ec)) {
         if (ec) {                                 // ITERATOR error only
             spdlog::error("registry: walk of {} stopped early: {} — models past "
@@ -2020,6 +2035,11 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         if (stopping_.load(std::memory_order_acquire)) return;
         const auto& de = *it;
         std::error_code fec;                      // per-file stat ec: MUST NOT pollute the loop-top
+        // A side root nested in this tree is its own root's: its units are not this walk's files.
+        if (nests_side_root && under_side_root(de.path())) {
+            if (de.is_directory(fec)) it.disable_recursion_pending();
+            continue;
+        }
         if (!de.is_regular_file(fec)) continue;   // break, or one unreadable file silently truncates
                                                   // the entire model walk (every later file skipped).
         if (de.path().extension() != ".safetensors") continue;
@@ -2053,6 +2073,7 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
         // failure records no defect and is still retried every sweep.
         // FileVersion carries size, mtime and ctime, so any write moves it.
         std::optional<FileVersion> parked;
+        std::optional<ModelEntry> known_unit;
         {
             std::shared_lock lock(mu_);
             auto it2 = by_path_.find(file.string());
@@ -2060,12 +2081,16 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
                 if (it2->second->status != HashStatus::Failed) {
                     // A side unit whose files changed is registered again (its sweep is how a change
                     // to it is seen at all); every other known file is left as it is.
-                    if (!unit_changed(*it2->second, sidecars)) return;
-                    known_changed = true;
+                    if (!side_kind(hint) || !side_kind(it2->second->kind)) return;
+                    known_unit = *it2->second;   // (its files are stat'ed below, outside the lock)
                 } else {
                     parked = it2->second->defect_version;
                 }
             }
+        }
+        if (known_unit) {
+            if (!unit_changed(*known_unit, sidecars)) return;
+            known_changed = true;
         }
         if (parked && FileVersion::read(file) == parked) {
             spdlog::debug("registry: '{}' is corrupt and unchanged since it failed — not re-hashing",
@@ -2096,6 +2121,9 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
             spdlog::debug("registry: '{}' modified {:.1f}s ago — still settling, "
                           "leaving it for the next sweep",
                           file.string(), (now_ns - mt) / 1e9);
+            // (a side unit has no watcher holding it until it settles: its next sweep is asked for here)
+            if (side_kind(hint))
+                request_reconcile(std::chrono::milliseconds((kSettleNs - (now_ns - mt)) / 1000000 + 500));
             return;
         }
     }
@@ -2332,10 +2360,13 @@ void ModelRegistry::scan_file(const std::filesystem::path& root_dir, bool root_i
             e->status = HashStatus::Pending;
         }
         by_path_[file.string()] = e;
+        if (side_kind(e->kind)) side_units_[file.string()] = e;
+        if (cached_ready && e->status == HashStatus::Ready) sweep_changed_.store(true, std::memory_order_release);
         // A cache-restored Ready entry never passes through process_entry,
         // which is where the hash maps were filled -- so after a warm
         // restart find_by_hash() missed every model. Fill them here too.
-        if (cached_ready && e->status == HashStatus::Ready) {
+        // (Not a side unit: it is asked for by name, and its bytes may be a family part's too.)
+        if (cached_ready && e->status == HashStatus::Ready && !side_kind(e->kind)) {
             if (!e->sha256.empty())      by_sha256_[e->sha256] = e;
             if (!e->sha256_data.empty()) by_sha256_data_[e->sha256_data] = e;
         }
@@ -2845,8 +2876,10 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                 // belong to one transaction. No stale second lock acquisition.
                 *e = std::move(committed);
                 name_taken = !publish_name_locked(e, promoted);
-                by_sha256_[work.sha256] = e;
-                if (!work.sha256_data.empty()) by_sha256_data_[work.sha256_data] = e;
+                if (!side_kind(e->kind)) {
+                    by_sha256_[work.sha256] = e;
+                    if (!work.sha256_data.empty()) by_sha256_data_[work.sha256_data] = e;
+                }
                 published = true;
             }
         }
@@ -3423,7 +3456,7 @@ std::vector<ModelEntry> ModelRegistry::list_all() const {
 
 std::optional<ModelEntry> ModelRegistry::find_ready(ModelKind kind, std::string_view name) const {
     std::shared_lock lock(mu_);
-    for (const auto& [path, e] : by_path_)
+    for (const auto& [path, e] : side_units_)
         if (e->kind == kind && e->status == HashStatus::Ready && e->name == name) return *e;
     return std::nullopt;
 }
@@ -3432,7 +3465,7 @@ std::vector<std::string> ModelRegistry::ready_names(ModelKind kind) const {
     std::set<std::string> names;
     {
         std::shared_lock lock(mu_);
-        for (const auto& [path, e] : by_path_)
+        for (const auto& [path, e] : side_units_)
             if (e->kind == kind && e->status == HashStatus::Ready) names.insert(e->name);
     }
     return {names.begin(), names.end()};
@@ -3442,7 +3475,7 @@ std::vector<std::string> ModelRegistry::unit_names(ModelKind kind) const {
     std::set<std::string> names;
     {
         std::shared_lock lock(mu_);
-        for (const auto& [path, e] : by_path_)
+        for (const auto& [path, e] : side_units_)
             if (e->kind == kind && e->status != HashStatus::Failed) names.insert(e->name);
     }
     return {names.begin(), names.end()};
@@ -3478,9 +3511,13 @@ std::optional<ModelEntry> ModelRegistry::first_ready(ModelKind kind, ReadyPick p
     const ModelEntry* best = nullptr;
     for (const auto& [path, e] : by_path_) {
         if (e->kind != kind || e->status != HashStatus::Ready) continue;
-        if (!best) { best = e.get(); if (pick == ReadyPick::First) break; continue; }
-        if (pick == ReadyPick::Largest ? e->size_bytes > best->size_bytes : e->size_bytes < best->size_bytes)
-            best = e.get();
+        if (!best) { best = e.get(); continue; }
+        // (by_path_ has no order of its own: a tie in size, like First, goes to the lower path)
+        const bool better = pick == ReadyPick::First ? false
+                          : pick == ReadyPick::Largest ? e->size_bytes > best->size_bytes
+                                                       : e->size_bytes < best->size_bytes;
+        const bool same = pick == ReadyPick::First || e->size_bytes == best->size_bytes;
+        if (better || (same && e->path < best->path)) best = e.get();
     }
     return best ? std::optional<ModelEntry>{*best} : std::nullopt;
 }

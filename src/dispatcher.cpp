@@ -2185,9 +2185,8 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     return pipe;
 }
 
-// The four model groups the ModelRegistry does not index. Each is discovered
-// from its own cache or directory, which is why model_groups_for() cannot
-// build them and why they expanded to nothing until this existed.
+// The model groups model_groups_for() does not build: the side units by kind (the registry's ready
+// ones) and MOSS under the names it is offered by, which come from the [moss] settings.
 ModelGroups Dispatcher::non_registry_model_groups() const {
     ModelGroups out;
     auto fill = [&](ModelGroup group, const std::vector<std::string>& names) {

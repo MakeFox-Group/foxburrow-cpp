@@ -1,5 +1,4 @@
 #include "foxburrow/plan_cache.hpp"
-#include "foxburrow/model_registry.hpp"
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/h3_resource_plan.hpp"
 #include "foxburrow/stage_decomposers.hpp"
@@ -331,10 +330,8 @@ public:
             bus.publish(id(), 0, prepared_image->pixels, torch::Device(torch::kCPU));
         try {
             if (target->op_tag().find("esrgan") != std::string::npos) {
-                const auto& requested = job->params().hires_upscaler;
-                const auto name = requested.empty() || requested == "latent"
-                    ? default_unit_name(ModelKind::Upscaler) : requested;
-                storage->owners.push_back(global_upscaler_cache().prepare(name));
+                // (an upscaler stage is built only for a job that names its upscaler, found ready at intake)
+                storage->owners.push_back(global_upscaler_cache().prepare(job->params().hires_upscaler));
             }
         } catch (const HostCapacityUnavailable& blocked) {
             if (!storage->can_admit_additional) throw;

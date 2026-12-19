@@ -1110,7 +1110,31 @@ Work is engine-first within a tier so one build and one test round cover as much
   e71b1dee, 488839a9, cacefac2 (list B.7-9). Every finding fixed.
 - 4.2 Tests never run: encode overlap under load; the too-small-video refusal through Arden; the canonical
   testset at the milestone (list A.2); non-owner Animate refusal and the two 12-14 bot rounds (F.49).
-- 4.3 The offline config comparison promised 12-14 (A.5).
+- [x] 4.3 The offline config comparison promised 12-14 (A.5; model-types-2026-12-14.md 9.6: "old binary
+  and new, each card's derived capabilities, the known-capability list, the error text for a bad word").
+  DONE 2026-12-19, with no old build (the one-workspace rule forbids a scratch copy to build in): the OLD
+  side is what the three burrows still on the pre-types engine (cfcdb487) advertise per card for their own
+  running INIs (`/api/v1/status` gpus[].caps, read-only); the NEW side is this build's parse of the same INIs
+  (`config_check --capabilities`, 3a1ad61f: per card, the known list, a bad word's error). Result, by card:
+  - sucrose 5090-1: new adds `embed`; sucrose's own log: "not advertising 'embed' — no vision tower or text
+    embedder is installed" (the runtime gate, apply_gpu_model_gates, the same in the new engine).
+  - maltose: Chewy, Crispy, Francis, Bob, 5070-3, 5070-4 SAME; Flaky: new adds `tag tags` (a card says it
+    tags only while its tagger is loaded there: http_server's status gate, the same in both); 5070-1, 5070-2
+    and the 3090 Ti are in its INI but on its wire no longer (passed to the LLM VM); Creamy disabled.
+  - carbohydrate 4070: SAME.
+  - calibration on the NEW engine: glucose Creamy and 5090-1 SAME; the LLM VM's 5070 shows the same runtime
+    gates (`h3` without H3 weights, `tag` without a loaded tagger).
+  So: no derivation difference between the old and the new code on any running configuration; every
+  difference is a runtime gate both engines apply. Known list: anima anima_hires anima_train bgremove embed
+  flux2 flux2_hires h3 ltx moss moss_hires sd15 sd15_hires sdxl sdxl_hires sdxl_train tag tags train_mask
+  upscale zimage zimage_hires. A bad word: "[GPU-fixture]: allow_capabilities contains 'no_such_capability',
+  which is not an opt-in capability. Opt-in capabilities: anima_train, sdxl_train". `conf/foxburrow.ini.example`
+  parses with every family on both its cards.
+  - Found by the parse, fixed on glucose (its INI, not in git; read at the build-98 restart; derived
+    capabilities unchanged, checked): the removed VLM captioner's `[dirs] vlm`, its `types`/`deny_capabilities`
+    words and comments, and the retired `video_mode_dwell_ms` / `video_oom_reclaim_ms` (each a start-up
+    warning). FOR THE OWNER: sucrose, maltose and carbohydrate INIs carry the same `vlm` words (warned at
+    each start, no effect); not touched without an order.
 
 - 4.x AUDITED 12-18 (Sonnet): engine af530eb5 and bot 4c6f021a, the two commits that had none. No HIGH or
   MEDIUM. Fixed: "a emb, BREAK b" left a comma before the BREAK (bot cd64fa7c); a redundant null test in

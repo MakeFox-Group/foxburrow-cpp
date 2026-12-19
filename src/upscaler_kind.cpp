@@ -52,6 +52,9 @@ std::shared_ptr<ModelBase> produce_upscaler(ModelPool::Preparation& preparation,
     // (the constructor arguments a device copy rebuilds the shape from: the master holds weights, not structure)
     const int scale = shape->scale_, num_feat = shape->num_feat_, num_grow_ch = shape->num_grow_ch_;
     const int num_block = static_cast<int>(shape->body->size());
+    // (once a master: the builder runs twice here, on the geometry and on the read weights)
+    spdlog::info("RRDBNet: loading {} (scale={}, num_feat={}, num_block={}, params={})", label, scale, num_feat,
+                 num_block, plan.tensors.size());
     std::size_t destination_bytes = 0;
     const auto measure = [&](const auto& named) {
         for (const auto& kv : named) {

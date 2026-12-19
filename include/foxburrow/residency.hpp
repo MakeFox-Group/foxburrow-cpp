@@ -80,7 +80,6 @@ struct ComponentTenancy {
     // Physical-card split slot; -1 identifies a copy shared across lanes.
     int                  copy_lane = -1;
     std::size_t           bytes = 0;
-    double                evict_priority = 1.0;
     // Adopt already pinned, for components pinned by POLICY (configuration's
     // `pinned =`) rather than by a running stage. At most one policy pin per
     // row (CardResidency::pin_policy_once); released only by unpin(t, 0, true)

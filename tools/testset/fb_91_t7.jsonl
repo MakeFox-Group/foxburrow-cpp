@@ -1,0 +1,3 @@
+{"cfg": 4.0, "height": 1216, "kind": "generate", "model": "willysNoobRealism_vPredV20", "prompt": "forest at dawn, mist, sunbeams, highly detailed", "sampler": "Euler A", "seed": 9171, "steps": 8, "width": 832, "_case": "t7-cold-a", "_required_gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"}
+{"cfg": 4.0, "height": 1216, "kind": "generate", "model": "tenErosMaxCompact_v10", "prompt": "forest at dawn, mist, sunbeams, highly detailed", "sampler": "Euler A", "seed": 9172, "steps": 8, "width": 832, "_case": "t7-cold-b", "_required_gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"}
+{"kind": "upscale", "upscaler": "RealESRGAN_x4plus", "_case": "t7-warm-upscale"}

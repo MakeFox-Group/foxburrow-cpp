@@ -302,20 +302,13 @@ public:
     std::size_t cudnn_workspace_bytes() const { return cudnn_workspace_bytes_; }
 
     // Per-component GpuLedger tokens — exposed so callers can build the
-    // "active" set for OOM-recovery / ensure_vram_for_stage. 0 means
+    // "active" set for ensure_vram_for_stage. 0 means
     // "component not loaded / not registered".
     TenantId token_clip_l() const { return tok_clip_l_; }
     TenantId token_clip_g() const { return tok_clip_g_; }
     TenantId token_unet()   const { return tok_unet_; }
     std::shared_ptr<HostBlockSource> prepared_unet_source() const;
     TenantId token_vae()    const { return tok_vae_; }
-    // The at-output LoRA factor entry. Include this in the `active` set of any
-    // with_oom_recovery around a forward that depends on the factors: OOM
-    // recovery skips only pinned+active entries, and this entry's low
-    // evict_priority (0.10) makes it the first victim otherwise. Evicting it
-    // strips the factors from the live modules, so the retry would complete
-    // successfully with the LoRA silently absent from the output.
-
     // True if any of this manager's loaded components is currently pinned (an
     // in-flight stage holds it). Lets the dispatcher decide whether an idle
     // pipeline can be shed — dropping it releases the component strong-refs so

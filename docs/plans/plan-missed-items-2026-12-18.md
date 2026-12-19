@@ -9342,6 +9342,31 @@ Run through the real daemon and the testset runner / test bot, read the log and 
     rule now bounds reuse in the arena and the plan's simulation (`plan::pool_block_serves`, a block at most
     four times the request, the ratio measured on 195 real plan traces). On the 4x build every stage's first
     run fitted its plan, 0 overdrafts. The diagnostic itself slowed a prod MOSS job while on (recorded there).
+- [x] **T3 PASSED (12-19 12:01-12:02, `t91_t3.ini`, 5 of 5 ok):** xavier_v10, novaFurryXL_V160, indigo...,
+  yiffymix_v52XL, xavier_v10 one after another on cuda:1. Xavier's second load `restored` from its host master,
+  no disk read: clip_l 29 ms, clip_g 119 ms (11.91 GB/s), unet 4,897 MiB in 423 ms (12.55 GB/s, 91% of the
+  link). (The harness's GPU assertion flagged stages on cuda:0: `_required_gpu_uuid` asserts, it does not pin;
+  the job's `gpu` parameter pins.)
+- [x] **T4 RESOLVED BY CONSTRUCTION, and a dead field removed.** `/vram` never showed an eviction weight (the 9.1
+  design kept it byte-identical), and none is logged at registration, so T4 as written had nothing to read.
+  Reading why: the ledger row's `evict_priority` (`residency.hpp`) was set by the loader
+  (`model_loader.hpp:231`) and read by nothing; a card evicts the occupant of the slot being claimed, by no
+  weight. The one weight that acts is the host pool's, `ModelBase::evict_priority()` ->
+  `ModelCache::evict_priority_for(key)`, read only by `ModelPool` (`model_cache.cpp:336`). Removed: the row's
+  field and its assignment; the comment on `evict_priority()` that said "on a card alike"; an orphaned header
+  comment for a removed LoRA-factor accessor that cited the field and `with_oom_recovery` (gone).
+- [x] **T5 PASSED (12-19 11:59, `t91_t5.ini`, 2 of 2 ok):** two hires jobs at once with the cold
+  RealESRGAN_x4plus: their `sdxl_esrgan` stages placed `-> lane 0 (cuda:0) cold` and `-> lane 1 (cuda:0) cold`
+  8 ms apart; both images correct at full 1280x1536 (inspected), 0 `corrupt` lines. Found: `RRDBNet: loading`
+  and `RRDBNet weight-load` logged twice a master build (the builder runs on the geometry and again on the read
+  weights; one disk read): the line is now logged once, by `produce_upscaler`.
+- [x] **T6 PASSED (12:01:53):** an upscale naming `RealESRGAN_x8_not_on_disk` refused at once, `[claim] REFUSED
+  code=model_not_ready retry_after_ms=0 -- upscaler '...' is not available`; no prep stage, no wait.
+- [x] **T7 PASSED (11:59:39-42, `t91_t7.ini`):** the cpu_load lane full (`waits: cpu_load lane full (2/2 in
+  flight)` for an SDXL load, an H3 load and a prod MOSS load at 11:59:39.4-42.1); the warm x4plus upscale was
+  placed at 11:59:39.96 with no wait line and finished at 11:59:42.5 (rtt 2,930 ms). Its cold case is T5's first
+  job (placed `cold`, master built once). (One fixture line was mine and wrong: tenErosMaxCompact_v10 is an H3
+  model.)
 - **T8 FIRST READING (12-19 12:10): INCONCLUSIVE, rerun owed on a steady window.** Last week's `[load] LOAD_*`
   lines (12-12..12-18, 21,053, extracted once from the legacy log) against the 9.1 binary's (12-19 09:55 on).
   Raw medians mislead: last week's are full of no-transfer hits (`LOAD_DIT 'mossImage_sft' in 18ms`, a copy
@@ -9355,6 +9380,8 @@ Run through the real daemon and the testset runner / test bot, read the log and 
   after each copy, inside the timed scope. The rerun: two hours of prod-only traffic on one boot, its first
   10 minutes dropped, against the same hours of last week, transfer lines only, by rate; if UNet/CLIP stay
   slower, time `trim_to_budget` (a host master freed there releases pinned memory, which synchronises).
+  Seen since in T3 (one load at a time on cuda:1): UNet 10.33-12.83 GB/s, CLIP-G 10.6-12.1, at or above last
+  week's medians; the slow loads are concurrent ones (indigo's UNet on both cards at once, 5.58 and 5.88 GB/s).
 - Incident during the restart's cleanup (mine, repaired): taking them for ns_test's leftovers, I removed three test
   bot LoRAs under `ns/test/` (T9's two CivitAI files, T11's trained result). Restored from the test bot's own
   copies (`~/dev/bot/data/archive/loras`, `data/lora-training`), sha256 verified, glucose re-hashed them at once.

@@ -2,7 +2,6 @@
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/plan_access.hpp"
 
-#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cmath>
@@ -190,9 +189,6 @@ RRDBNet build_rrdbnet_from_state_dict(
         throw std::runtime_error("RRDB source has no growth-channel geometry");
     const auto num_grow_ch = static_cast<int>(growth_sizes[0]);
 
-    spdlog::info("RRDBNet: loading {} (scale={}, num_feat={}, num_block={}, params={})",
-                 label, scale, num_feat, num_block, sd.size());
-
     ShapeModuleConstructionScope shape;
     auto net = RRDBNet(scale, /*num_in_ch=*/3, /*num_out_ch=*/3,
                        num_feat, num_block, num_grow_ch);
@@ -200,7 +196,7 @@ RRDBNet build_rrdbnet_from_state_dict(
     // Copy weights into the freshly-constructed module by name. We didn't go
     // through SdxlComponentOwner — this is a small standalone net.
     torch::NoGradGuard ng;
-    int loaded = 0, missing = 0;
+    int missing = 0;
     for (auto& kv : net->named_parameters(/*recurse=*/true)) {
         auto sit = sd.find(kv.key());
         if (sit == sd.end()) { ++missing; continue; }
@@ -210,12 +206,10 @@ RRDBNet build_rrdbnet_from_state_dict(
             throw std::runtime_error("rrdbnet: shape mismatch on " + kv.key());
         }
         bind_inference_tensor(kv.value(), sit->second);
-        ++loaded;
     }
     if (missing > 0) {
         throw std::runtime_error("RRDB source is missing " + std::to_string(missing) + " parameters: " + label);
     }
-    spdlog::info("  RRDBNet weight-load: {} params loaded", loaded);
     return net;
 }
 

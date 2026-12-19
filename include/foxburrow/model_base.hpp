@@ -311,9 +311,10 @@ public:
     // pageable, and there is no per-model pinned allocation at all.)
     [[nodiscard]] virtual std::size_t host_bytes() const noexcept = 0;
 
-    // This model's eviction weight, on the host and on a card alike (below 1 = evicted first, above 1 =
-    // last): ModelCache::evict_priority_for(key), the one rule (its type's section, a bake's, the standalone
-    // VAE's, a component's code default). Asked of the key, never answered by a subclass.
+    // This model's eviction weight in the host pool (below 1 = evicted first, above 1 = last; ModelPool's
+    // evict_to_fit_): ModelCache::evict_priority_for(key), the one rule (its type's section, a bake's, the
+    // standalone VAE's, a component's code default). Asked of the key, never answered by a subclass. A card
+    // weighs nothing: its victim is the occupant of the slot being claimed (CardResidency).
     [[nodiscard]] double evict_priority() const;
 
     // What the kind derived once from its master and its callers read (an embedder's identity, a tagger's

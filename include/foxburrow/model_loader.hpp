@@ -228,7 +228,6 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
         row.payload = key().hash;
         row.copy_lane = copy_lane;
         row.bytes = measured;
-        row.evict_priority = evict_priority();
         row.pinned_by_policy = g.policy_pinned(spec_.subkind, spec_.label);
         std::weak_ptr<ModelBase> self = this->weak_from_this();
         row.unload = [self, idx = g.cuda_index(), copy_lane]() -> bool {

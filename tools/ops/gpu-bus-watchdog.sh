@@ -140,10 +140,15 @@ burrow_unready() {
     elif [ ! -r "$LOG_READER" ]; then echo "no log reader at $LOG_READER (install tools/testset/daemon_log.py there)"
     fi
 }
-burrow_read() { timeout "$LOG_READ_TIMEOUT_SECONDS" python3 -I "$LOG_READER" "$@"; }
+# The reader's stdout is the answer (a token, a window); its stderr is only ever the reason for a failure, kept
+# apart so a warning on a success can never become part of a token or a window.
+READER_ERR=$(mktemp -t gpu-bus-watchdog.XXXXXX) || { echo "gpu-bus-watchdog: cannot make a temporary file" >&2; exit 1; }
+trap 'rm -f "$READER_ERR"' EXIT
+burrow_read() { timeout "$LOG_READ_TIMEOUT_SECONDS" python3 -I "$LOG_READER" "$@" 2>"$READER_ERR"; }
+reader_reason() { local e; e=$(head -c 300 "$READER_ERR"); printf '%s' "${e:-no reason given}"; }
 burrow_mark() {
     local out
-    if out=$(burrow_read mark --absent-ok "$BURROW_LOG" 2>&1); then
+    if out=$(burrow_read mark --absent-ok "$BURROW_LOG"); then
         BURROW_MARK=$out
         if [ -n "$BURROW_MARK_FAILING" ]; then
             BURROW_MARK_FAILING=""
@@ -153,7 +158,7 @@ burrow_mark() {
         BURROW_MARK=""
         if [ -z "$BURROW_MARK_FAILING" ]; then
             BURROW_MARK_FAILING=1
-            logger -t gpu-bus-watchdog -p user.warning "burrow log cannot be marked (${out:0:300}); tried again each poll, the burrow check is blind meanwhile"
+            logger -t gpu-bus-watchdog -p user.warning "burrow log cannot be marked ($(reader_reason)); tried again each poll, the burrow check is blind meanwhile"
         fi
     fi
 }
@@ -230,16 +235,16 @@ check_signals() {
             burrow_mark
         else
             local out rc
-            out=$(burrow_read advance "$BURROW_MARK" "$BURROW_LOG" 2>&1); rc=$?
+            out=$(burrow_read advance "$BURROW_MARK" "$BURROW_LOG"); rc=$?
             if [ "$rc" = 0 ]; then
                 BURROW_MARK=${out%%$'\n'*}
                 hit=$(printf '%s' "${out#*$'\n'}" | grep -a -m1 -E "$BURROW_PATTERN")
                 if [ -n "$hit" ]; then SIGNAL="burrow: '$hit'"; return; fi
             elif [ "$rc" = 3 ]; then
-                logger -t gpu-bus-watchdog -p user.warning "burrow log window lost (${out:0:300}); marking it again"
+                logger -t gpu-bus-watchdog -p user.warning "burrow log window lost ($(reader_reason)); marking it again"
                 burrow_mark
             else
-                logger -t gpu-bus-watchdog -p user.warning "burrow log not read this poll (exit $rc: ${out:0:300}); the mark is kept"
+                logger -t gpu-bus-watchdog -p user.warning "burrow log not read this poll (exit $rc: $(reader_reason)); the mark is kept"
             fi
         fi
     fi

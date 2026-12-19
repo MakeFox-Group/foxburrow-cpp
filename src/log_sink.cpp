@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -96,12 +97,20 @@ int write_all(int fd, const char* data, std::size_t size, std::size_t* written =
     return err;
 }
 
+// This boot's id (the kernel's random boot_id, one per boot, clock-free), or "?" when it cannot be read.
+std::string read_boot_id() {
+    std::ifstream in("/proc/sys/kernel/random/boot_id");
+    std::string id;
+    if (!(in >> id) || id.empty()) return "?";
+    return id;
+}
+
 class SegmentSink final : public spdlog::sinks::sink {
 public:
     SegmentSink(std::filesystem::path dir, int dirfd, std::string run, std::uint64_t keep_bytes)
         : dir_(std::move(dir)), dirfd_(dirfd), run_(std::move(run)), keep_bytes_(keep_bytes),
           segment_cap_(keep_bytes ? keep_bytes / 32 : kDefaultCap),
-          formatter_(std::make_unique<spdlog::pattern_formatter>(kPattern)) {}
+          boot_id_(read_boot_id()), formatter_(std::make_unique<spdlog::pattern_formatter>(kPattern)) {}
 
     // The run's first segment: opened, headed, made fds 1 and 2, the symlink pointed at it. Throws.
     void start() {
@@ -202,9 +211,11 @@ private:
         const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
         struct stat st{};
         const bool stat_ok = !ec && ::stat(exe.c_str(), &st) == 0;
+        // boot_id: which boot of this host wrote the run (the kernel's, clock-free): a reader that must not
+        // take another boot's lines for this one's (the GPU bus watchdog reboots on them) tells by it.
         return write_raw_line_(fd, spdlog::level::info,
             "[log] segment " + std::to_string(seq_) + " of run " + run_ + " pid=" + std::to_string(::getpid()) +
-            " host=" + host + " exe=" + (ec ? std::string("?") : exe.string()) +
+            " boot_id=" + boot_id_ + " host=" + host + " exe=" + (ec ? std::string("?") : exe.string()) +
             " exe_mtime=" + (stat_ok ? utc_stamp(st.st_mtime) : std::string("?")) + " utc_offset=" + utc_offset() +
             " previous=" + previous + " log_keep_gib=" + std::to_string(keep_bytes_ >> 30) +
             " segment_cap_mib=" + std::to_string(segment_cap_ >> 20));
@@ -229,7 +240,10 @@ private:
             std::size_t more = 0;
             const int err = write_all(it->fd, it->text.data() + it->written, it->text.size() - it->written, &more);
             it->written += more;
-            if (err == 0) {
+            struct stat st{};
+            // (written, or the segment was removed meanwhile: its footer is moot, and a kept descriptor would hold
+            // the removed file's blocks on the disk the reap meant to free)
+            if (err == 0 || (::fstat(it->fd, &st) == 0 && st.st_nlink == 0)) {
                 ::close(it->fd);
                 it = owed_footers_.erase(it);
                 continue;
@@ -299,7 +313,9 @@ private:
         }
         const auto previous = segment_;
         // (the old segment, kept open for its footer: written once fds 1 and 2 have moved)
-        const int old_fd = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 0);
+        // (above fds 0-2: never confused with stdin when a service runs with it closed)
+        const int old_fd = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        const int old_fd_errno = errno;
         ++seq_;
         failed_attempts_ = 0;
         const auto header = write_header_(fd, previous);
@@ -307,7 +323,7 @@ private:
         // does the old segment get its last line naming its successor, the reader's proof that it takes no more
         // lines (daemon_log.py _closed). A move that fails therefore leaves no footer behind it.
         const bool moved = old_fd >= 0 && ::dup2(fd, STDOUT_FILENO) >= 0 && ::dup2(fd, STDERR_FILENO) >= 0;
-        const int dup_errno = errno;
+        const int dup_errno = old_fd < 0 ? old_fd_errno : errno;
         ::close(fd);
         if (!moved) {
             // fds 1 and 2 still name the old segment (a half-done move is undone): it stays the live one and says
@@ -417,6 +433,7 @@ private:
     const std::string run_;
     const std::uint64_t keep_bytes_;
     const std::uint64_t segment_cap_;
+    const std::string boot_id_;
 
     mutable std::mutex mu_;                 // the write path: formatter, segment, counters below
     std::unique_ptr<spdlog::formatter> formatter_;

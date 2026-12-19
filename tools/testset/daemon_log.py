@@ -95,8 +95,48 @@ def _segments(directory: Path) -> list[tuple[tuple[str, int], str]]:
     return found
 
 
-# The stamp of a mark that follows every run (no run's stamp is earlier): one taken where no segment existed yet.
+# The stamp of a mark that follows every run of THIS boot: one taken where no segment existed yet. A run of another
+# boot of this host is older than any mark taken in this one, whatever the clocks say (a log directory mounted, or
+# restored, after the mark lists earlier boots' runs: a reader that reboots the host on a line must never read
+# them), so such a mark follows only runs whose first segment's header names this boot (log_sink.cpp
+# write_header_'s boot_id).
 EVERY_RUN = "00000000T000000Z"
+BOOT_ID = re.compile(rb" boot_id=(\S+) ")
+
+
+def _this_boot() -> str:
+    with open("/proc/sys/kernel/random/boot_id", "rb") as f:
+        boot = f.read().strip().decode("ascii")
+    if not boot:
+        raise OSError("this host's boot_id cannot be read")
+    return boot
+
+
+def _run_boot(directory: Path, run: str) -> str:
+    """The boot that wrote a run, from its first segment's header; WindowLost when that cannot be proved."""
+    name = f"foxburrowd-{run}-0001.log"
+    try:
+        with open(directory / name, "rb") as f:
+            header = f.readline(4096)
+    except FileNotFoundError:
+        raise WindowLost(f"run {run}'s first segment was removed: its boot cannot be proved")
+    found = BOOT_ID.search(header)
+    if not found:
+        raise WindowLost(f"{name}'s header names no boot (an engine older than its boot_id): which boot wrote it "
+                         "cannot be proved")
+    return found.group(1).decode("ascii", errors="replace")
+
+
+def _this_boots_runs(directory: Path, listed: list[tuple[tuple[str, int], str]]) -> list[tuple[tuple[str, int], str]]:
+    boot = _this_boot()
+    boots: dict[str, bool] = {}
+    kept = []
+    for k, name in listed:
+        if k[0] not in boots:
+            boots[k[0]] = _run_boot(directory, k[0]) == boot
+        if boots[k[0]]:
+            kept.append((k, name))
+    return kept
 
 
 def mark(path: Path | str | None = None, absent_ok: bool = False) -> Mark:
@@ -175,6 +215,8 @@ def advance(m: Mark) -> tuple[str, Mark]:
     start = _key(m.segment)
     if start is None:
         later = [(k, name) for k, name in listed if k[0] >= m.stamp] if m.segment == DEFAULT_PATH.name else []
+        if m.stamp == EVERY_RUN:
+            later = _this_boots_runs(m.directory, later)
         _check_runs(later, None)
     else:
         later = [(k, name) for k, name in listed if k > start]
@@ -217,7 +259,7 @@ def read_since(m: Mark) -> str:
     return advance(m)[0]
 
 
-def iter_current_run(path: Path | str | None = None) -> Iterator[bytes]:
+def _current_run_files(path: Path | str | None) -> list[Path]:
     target = resolve(path)
     segments = _segments(target.parent) if _key(target.name) is not None else []
     files = [target]
@@ -229,28 +271,37 @@ def iter_current_run(path: Path | str | None = None) -> Iterator[bytes]:
                              "log's kept budget)")
         _check_runs(run, None)
         files = [target.parent / name for _, name in run]
-    for p in files:
-        with open(p, "rb") as f:
-            while chunk := f.read(CHUNK):
-                yield chunk
+    return files
+
+
+def _chunks(p: Path) -> Iterator[bytes]:
+    with open(p, "rb") as f:
+        while chunk := f.read(CHUNK):
+            yield chunk
+
+
+def iter_current_run(path: Path | str | None = None) -> Iterator[bytes]:
+    for p in _current_run_files(path):
+        yield from _chunks(p)
 
 
 def grep_current_run(pattern: str, path: Path | str | None = None) -> Iterator[str]:
     """The current run's lines that match a regular expression (Python's; the audit tests' patterns read the same
     as grep -E), streamed: the run is never held whole."""
     regex = re.compile(pattern)
-    rest = b""
-    for chunk in iter_current_run(path):
-        lines = (rest + chunk).split(b"\n")
-        rest = lines.pop()
-        for raw in lines:
-            line = raw.decode("utf-8", errors="replace")
+    for p in _current_run_files(path):
+        rest = b""   # per file: a segment's unterminated tail (a crash mid-line) never joins the next one's first line
+        for chunk in _chunks(p):
+            lines = (rest + chunk).split(b"\n")
+            rest = lines.pop()
+            for raw in lines:
+                line = raw.decode("utf-8", errors="replace")
+                if regex.search(line):
+                    yield line
+        if rest:
+            line = rest.decode("utf-8", errors="replace")
             if regex.search(line):
                 yield line
-    if rest:
-        line = rest.decode("utf-8", errors="replace")
-        if regex.search(line):
-            yield line
 
 
 def _main(argv: list[str]) -> int:

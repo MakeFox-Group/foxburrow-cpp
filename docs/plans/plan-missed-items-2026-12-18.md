@@ -11926,3 +11926,12 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
 - Nits: comments, the FNV basis, an unused include.
 - BY DESIGN (said): a burrow that holds the preferred file of a pair (H3 int8 VAE, LTX NVFP4 Gemma)
   refuses that family while the file is being hashed, not silently running its twin.
+
+### Tier 3 stage 2, TEST 4 (build 76 = audit 24 fixes; glucose restarted 12-19 01:04:23)
+- Start: 4150 files, 4149 ready from the cache (every embedding and side unit by its row), 1 to hash:
+  the MOSS edit adapter, now a root of its own, ready 4 s after the start. `job_kinds.edit` true again
+  (it was false on glucose from 00:52 to 01:04, builds 75 only).
+- `tier3_families.ini` (Z-Image case removed: glucose's cards deny it, see the open item; a MOSS job
+  with a reference picture added): Anima, MOSS, MOSS + reference (edit adapter and full-precision
+  files through `resolve_bundle`) and SDXL + embedding all ran; the two refusals as expected.
+- Refusal set 3 + 1; cohort round 6/6, 0 tripwires. AUDIT 25 (of the fixes) running.

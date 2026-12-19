@@ -2,7 +2,6 @@
 
 // Ready GPU stages, ordered by enqueue epoch and claimed once per dispatch.
 
-#include "foxburrow/stage_role.hpp"
 #include "foxburrow/stage.hpp"   // Stage, StageId, JobId
 
 #include <algorithm>

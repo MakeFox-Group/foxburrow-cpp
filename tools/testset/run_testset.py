@@ -790,13 +790,17 @@ def main():
             action, job_id, attempt_id, family, cuda = match.groups()
             key = (job_id, attempt_id)
             # (the burrow serves real jobs beside the run: one whose acquire came before the window opened is seen
-            # here only by its later lines, which judge nothing; the run's own jobs are judged in full)
-            if (action != "acquire" and key not in active[cuda] and not job_id.startswith("testset-")):
+            # here only by its later lines, which judge nothing, and is not held, so a run job beside it in the
+            # window's first moments is not judged against it -- the log holds no acquire to judge by; the run's
+            # own jobs are judged in full, a real job's own lines judge nothing of the run)
+            own = job_id.startswith("testset-")
+            if (action != "acquire" and key not in active[cuda] and not own):
                 continue
             if action == "weights-done":
                 if active[cuda].get(key) != family:
-                    assertion_failures.append(
-                        f"weights-done without a held {family} reservation for {job_id}@{attempt_id} on cuda:{cuda}")
+                    if own:
+                        assertion_failures.append(
+                            f"weights-done without a held {family} reservation for {job_id}@{attempt_id} on cuda:{cuda}")
                 else:
                     active[cuda][key] = "encode:" + family
                 continue
@@ -808,7 +812,6 @@ def main():
                 held = active[cuda]
                 # (the run is judged, not the burrow's other traffic: an overlap counts when the run's own job is
                 #  on either side of it; two real jobs beside each other are not this run's finding)
-                own = job_id.startswith("testset-")
                 judged = {held_key: value for held_key, value in held.items()
                           if own or held_key[0].startswith("testset-")}
                 if key in held and own:
@@ -842,12 +845,13 @@ def main():
                 if prior is None:
                     assertion_failures.append(
                         f"reservation release without acquire for {job_id}@{attempt_id} on cuda:{cuda}")
-                elif prior != family:
+                elif prior != family and own:
                     assertion_failures.append(
                         f"reservation release mismatch for {job_id}@{attempt_id}: "
                         f"held cuda:{cuda}/{prior}, released cuda:{cuda}/{family}")
-                if prior == family:
-                    active[cuda].pop(key, None)
+                # (a release ends the hold whatever it names: a mismatch is recorded above, and a held entry left
+                #  behind would be judged against every later run job on the card)
+                active[cuda].pop(key, None)
         if not seen:
             assertion_failures.append("reservation assertions requested but no telemetry was emitted")
         # (the run's own jobs have all finished, so each owes its release inside the window; a real job served

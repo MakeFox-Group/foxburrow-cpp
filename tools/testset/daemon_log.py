@@ -261,8 +261,12 @@ def _closed(directory: Path, name: str, listed: list[tuple[tuple[str, int], str]
                            re.escape(k[0].encode()) + rb"-([0-9]{4,})\.log\r?$")
     try:
         with open(directory / name, "rb") as f:
-            f.seek(max(0, os.fstat(f.fileno()).st_size - CLOSED_TAIL))
-            return any(int(m.group(1)) > k[1] for m in successor.finditer(f.read()))
+            start = max(0, os.fstat(f.fileno()).st_size - CLOSED_TAIL)
+            f.seek(start)
+            tail = f.read()
+            if start > 0:
+                tail = tail[tail.find(b"\n") + 1:] if b"\n" in tail else b""   # (the window began mid-line)
+            return any(int(m.group(1)) > k[1] for m in successor.finditer(tail))
     except FileNotFoundError:
         return True   # (removed: closed long since; the gap rules judge the window)
 

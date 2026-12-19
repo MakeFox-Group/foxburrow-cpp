@@ -28,7 +28,7 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device, const Prep
     if (!StageResourcePlanScope::current())
         throw std::logic_error("tagging requires a committed stage resource plan");
     const auto& mname = params.tagger_name;
-    const auto tagger = global_tagger_cache().get(mname, device);
+    const auto tagger = tagger_on(device, mname);
     const auto probs = tagger->forward_prepared(input, device);
     if (!transfer_prepared_scalar<bool>(probs.isfinite().all()))
         throw std::runtime_error("tagger returned non-finite scores");

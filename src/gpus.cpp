@@ -178,6 +178,11 @@ const Gpu& Gpus::card(int cuda_index) const {
     return const_cast<Gpus*>(this)->card(cuda_index);
 }
 
+void Gpus::release_tagger_records() noexcept {
+    for (const auto& card : cards_)
+        if (card) card->release_tagger_record();
+}
+
 Gpu* Gpus::by_uuid(std::string_view uuid) {
     for (auto& g : cards_) if (g->uuid() == uuid) return g.get();
     return nullptr;

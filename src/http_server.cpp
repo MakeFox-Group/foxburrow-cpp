@@ -8673,7 +8673,7 @@ void handle_one_request(
             // Returns a stable shape per entry: name, kind, pinned_on (list of
             // GPU indices), loaded_on (currently-resident GPU indices).
             if (req.method() == http::verb::get && path_only == "/taggers") {
-                auto names = global_tagger_cache().available_names();
+                auto names = foxburrow::ready_unit_names(foxburrow::ModelKind::Tagger);
                 std::sort(names.begin(), names.end());
                 nlohmann::json arr = nlohmann::json::array();
                 for (const auto& n : names) {
@@ -8686,7 +8686,7 @@ void handle_one_request(
                             static_cast<int>(i)).card();
                         if (card.resident_bytes_for("tagger", n) > 0)
                             j["loaded_on"].push_back(i);
-                        if (global_tagger_cache().is_pinned(n, card.device()))
+                        if (card.policy_pinned(foxburrow::ModelSubkind::Tagger, n))
                             j["pinned_on"].push_back(i);
                     }
                     arr.push_back(std::move(j));

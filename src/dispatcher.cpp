@@ -337,11 +337,9 @@ void Dispatcher::warm_pinned_models() {
 
         for (const auto& [m, mode] : to_load) {
             if (taggers_avail.count(m)) {
-                if (mode == "pinned") {
-                    // (its card is a tagging card; the tagger is seated there
-                    // by SchedulerDriver::seat_taggers, not loaded here)
-                    global_tagger_cache().pin_model(m, w->device);
-                } else {
+                if (mode != "pinned") {
+                    // (a pinned one: its card is a tagging card, pinned above with the other kinds and seated by
+                    // SchedulerDriver::seat_taggers, never loaded here)
                     // TAGGERS ARE PIN-OR-NOTHING: a card tags when its section
                     // pins the tagger, and only then. One listed to be merely
                     // preloaded is an operator error, said so, not half-served.
@@ -365,7 +363,7 @@ void Dispatcher::warm_pinned_models() {
                 continue;
             }
             spdlog::warn("dispatcher: {} model '{}' on {} did not match any "
-                         "discovered upscaler / tagger / bgremover / vision encoder — IGNORED",
+                         "discovered upscaler / tagger / bgremover / vision encoder / text embedder — IGNORED",
                          mode, m, w->device.str());
         }
     }
@@ -3183,10 +3181,10 @@ std::string Dispatcher::resolve_tagger_name(const std::string& requested) const 
             throw std::invalid_argument("tagger is unavailable or forbidden on all GPUs: " + requested);
         return requested;
     }
-    const auto names = global_tagger_cache().available_names();
-    if (std::find(names.begin(), names.end(), "JTP-3") != names.end() &&
-        tagger_model_available("JTP-3")) return "JTP-3";
-    for (const auto& name : names)
+    // (the kind's one empty-name rule first, then the first ready one some online card may run)
+    if (const auto preferred = default_unit_name(ModelKind::Tagger);
+        !preferred.empty() && tagger_model_available(preferred)) return preferred;
+    for (const auto& name : ready_unit_names(ModelKind::Tagger))
         if (tagger_model_available(name)) return name;
     throw std::invalid_argument("no available tagger is permitted on an online GPU");
 }

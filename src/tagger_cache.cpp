@@ -6,6 +6,7 @@
 #include "foxburrow/dtype.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/tagger_cache.hpp"
+#include "foxburrow/model_loader.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
 #include "foxburrow/gpus.hpp"
 
@@ -39,11 +40,7 @@
 #include <chrono>
 #include <deque>
 #include <optional>
-#include <set>
-#include <map>
-#include <mutex>
 #include <memory>
-#include <thread>
 
 namespace foxburrow {
 
@@ -192,213 +189,128 @@ torch::Tensor Hydra35Tagger::forward_prepared(const PreparedTaggerInput& input, 
     return logits.to(torch::kFloat32).cpu().contiguous().sigmoid_();
 }
 
-// ---------- Cache ----------
+// ---------- The kind ----------
+
+// THE TAGGER KIND (plan 9.1): a tagger from one Ready unit. Its master is the blueprint's own parameters (views of
+// the file's storage, retained), made in preparation with the blueprint as the kind's facts; every device copy is
+// made from the blueprint's structure and restored by the one loader (model_loader.hpp), which gives it the
+// writer fence and the typed row. Seated by the card's tagger seat (below), never placed by a stage.
 
 namespace {
 
-std::string make_key(const std::string& name, torch::Device device) {
-    return name + "|" + device.str();
+struct TaggerFacts { std::shared_ptr<Tagger> blueprint; };
+
+// The unit's files: PILOT2 has its tags.json beside the weights (a sidecar), JTP-3 and Hydra carry their own.
+std::optional<std::filesystem::path> tagger_labels(const ModelEntry& unit) {
+    for (const auto& sidecar : unit.sidecars)
+        if (sidecar.path.filename() == "tags.json") return sidecar.path;
+    return std::nullopt;
 }
 
-// Identify which model is in `dir/<name>` (or the bare file path).
-// Returns one of "pilot2", "jtp3", or "" if not recognized.
-struct ResolvedTaggerFiles {
-    std::string kind;                       // "pilot2" or "jtp3"
-    std::filesystem::path weights;
-    std::filesystem::path tags_json;        // only for pilot2; empty for jtp3
-    ModelEntry unit;                        // the registry's Ready unit: its files' identities
-};
+c10::ScalarType tagger_dtype(const ModelEntry& unit) { return tagger_labels(unit) ? c10::kHalf : c10::kBFloat16; }
 
-// (the registry's unit: PILOT2 has its tags.json beside the weights, JTP-3 carries its own)
-ResolvedTaggerFiles resolve_tagger(const std::string& name) {
-    const auto unit = ready_unit(ModelKind::Tagger, name);
-    if (!unit) return {};
-    for (const auto& sidecar : unit->sidecars)
-        if (sidecar.path.filename() == "tags.json") return {"pilot2", unit->path, sidecar.path, *unit};
-    return {"jtp3", unit->path, {}, *unit};
+ContentKey tagger_key(const ModelEntry& unit) {
+    // (the labels' registered content is in the key: a tagger is its weights and the names it scores)
+    const auto labels = tagger_labels(unit);
+    return unit_key(unit, ModelSubkind::Tagger, tagger_dtype(unit), {},
+                    labels ? content_identity(unit, *labels).sha256 : std::string("embedded-labels"));
+}
+
+std::shared_ptr<ModelBase> produce_tagger(const ModelEntry& unit, const ContentKey& key) {
+    const auto labels_path = tagger_labels(unit);
+    const auto dtype = tagger_dtype(unit);
+    const ModelSource source(content_identity(unit, unit.path));
+    const auto labels = labels_path ? std::optional<FileContentIdentity>{content_identity(unit, *labels_path)}
+                                    : std::optional<FileContentIdentity>{};
+    SafetensorsFile::TensorPreparations transforms;
+    for (const auto& name : source.keys()) {
+        const auto entry = source.get(name);
+        if (entry && c10::isFloatingType(safetensors_dtype_to_torch(entry->dtype))) transforms.emplace_back(name, dtype);
+    }
+    auto source_owner = source.prepare(key.ref, transforms);
+    auto file = source.read();
+    TaggerFacts facts;
+    {
+        ShapeModuleConstructionScope construction;
+        if (labels_path) {
+            facts.blueprint = std::make_shared<PILOT2Tagger>(prepare_jtp_tagger(*file, *labels_path, c10::kHalf));
+        } else {
+            const auto found = file->metadata().find("modelspec.architecture");
+            if (found != file->metadata().end() && found->second == "naflexvit_so400m_patch16_siglip+rr_hydra2")
+                facts.blueprint = std::make_shared<Hydra35Tagger>(prepare_hydra35_tagger(*file, c10::kBFloat16));
+            else
+                facts.blueprint = std::make_shared<JTP3Tagger>(prepare_jtp3_tagger(*file, c10::kBFloat16));
+        }
+    }
+    if (labels && FileVersion::read(*labels_path) != labels->version)
+        throw std::runtime_error("tagger source changed during CPU preparation");
+    // The master: the blueprint's own tensors, retained in the file's storage (no copy).
+    auto& module = facts.blueprint->module();
+    auto master = std::make_shared<Weights>(unit.name, "", module.parameters().front().scalar_type(), -1);
+    const auto retain = [&](const auto& named) {
+        for (const auto& tensor : named) {
+            master->retain_storage(file->storage_for(tensor.value().const_data_ptr()));
+            master->insert(tensor.key(), tensor.value().detach());
+        }
+    };
+    retain(module.named_parameters());
+    retain(module.named_buffers());
+    master->finalize();
+
+    const auto blueprint = facts.blueprint;
+    LoadRecipe<Tagger> recipe;
+    recipe.make = [blueprint](const LoadContext&) {
+        ShapeModuleConstructionScope shape;
+        return blueprint->make_structure();
+    };
+    recipe.pour = [](Tagger& tagger, const LoadContext& ctx) {
+        tagger.restore(*ctx.master, ctx.device);
+        LoadStats stats;
+        stats.bytes_copied = tagger.parameter_bytes();
+        return stats;
+    };
+    recipe.measure = [](Tagger& tagger, torch::Device) { return tagger.parameter_bytes(); };
+    // (the seat loads on the tagger lane, outside any stage run, where a load row is not written; LOAD_CHECKPOINT
+    // is the row a tagger load has always named: a kind of its own would need the bot's queue_stages ENUM first)
+    auto model = std::make_shared<Model<Tagger>>(key,
+        LoadSpec{.subkind = ModelSubkind::Tagger, .label = unit.name,
+                 .variant = blueprint->architecture() == "jtp_pilot2" ? "pilot2" : "jtp3", .dtype = dtype,
+                 .load_stage = StageKind::LOAD_CHECKPOINT},
+        std::move(recipe), std::move(facts));
+    model->set_master(std::move(master));
+    return model;
+}
+
+const std::shared_ptr<Tagger>& blueprint_of(const std::shared_ptr<ModelBase>& prepared) {
+    return facts_of<TaggerFacts>(prepared).blueprint;
 }
 
 }  // namespace
 
-std::vector<std::string> TaggerCache::available_names() const {
-    return ready_unit_names(ModelKind::Tagger);
-}
-
-class TaggerModel final : public Model<Tagger> {
-public:
-    using PinPredicate = std::function<bool(int)>;
-    TaggerModel(ContentKey key, std::shared_ptr<Tagger> blueprint,
-                SafetensorsFile& file, PinPredicate pinned)
-        : Model<Tagger>(std::move(key)), blueprint_(std::move(blueprint)), pinned_(std::move(pinned)) {
-        auto source = std::make_shared<Weights>(this->key().ref.label, "",
-            blueprint_->module().parameters().front().scalar_type(), -1);
-        const auto retain = [&](const auto& named) {
-            for (const auto& parameter : named) {
-                source->retain_storage(file.storage_for(parameter.value().const_data_ptr()));
-                source->insert(parameter.key(), parameter.value().detach());
-            }
-        };
-        retain(blueprint_->module().named_parameters());
-        retain(blueprint_->module().named_buffers());
-        source->finalize();
-        set_master(std::move(source));
-    }
-    const std::shared_ptr<Tagger>& blueprint() const { return blueprint_; }
-protected:
-    DeviceCopy materialise(Gpu& card) override {
-        fb::AllocOwnerScope owner(alloc_owner_ref());
-        fb::LifetimeScope lifetime(fb::Lifetime::Weights);
-        const auto label = key().ref.label;
-        const std::string kind = blueprint_->architecture() == "jtp_pilot2" ? "pilot2" : "jtp3";
-        fb::WeightTenantScope tenant(component_tenant(label, kind));
-        ComponentLoadScope load(StageKind::LOAD_CHECKPOINT, stage_model_or(label));
-        auto tagger = [&] {
-            ShapeModuleConstructionScope shape;
-            return blueprint_->make_structure();
-        }();
-        tagger->restore(*master(), card.device());
-        DeviceCopy copy(tagger, tagger->parameter_bytes());
-        ComponentTenancy entry;
-        entry.family = "tagger";
-        entry.subkind = kind;
-        entry.label = label;
-        entry.payload = key().hash;
-        entry.bytes = tagger->parameter_bytes();
-        entry.pinned_by_policy = pinned_ && pinned_(card.cuda_index());
-        std::weak_ptr<ModelBase> self = weak_from_this();
-        entry.unload = [self, device = card.cuda_index()] {
-            const auto owner = self.lock();
-            return !owner || owner->drop_copy_idx(device);
-        };
-        copy.set_token(card.register_model(std::move(entry)));
-        return copy;
-    }
-private:
-    std::shared_ptr<Tagger> blueprint_;
-    PinPredicate pinned_;
-};
-
 PreparedTaggerInput prepare_tagger_image(const std::shared_ptr<ModelBase>& prepared,
     const torch::Tensor& image) {
-    const auto model = std::dynamic_pointer_cast<TaggerModel>(prepared);
-    if (!model) throw std::logic_error("tagger image preparation requires its source master");
-    return model->blueprint()->prepare_image(image);
+    return blueprint_of(prepared)->prepare_image(image);
 }
 
-std::shared_ptr<ModelBase> TaggerCache::prepare(const std::string& requested) {
-    if (fb::ExecutionScope::current())
-        throw std::logic_error("tagger disk preparation cannot occupy a GPU execution");
-    std::string name = requested;
-    if (name.empty()) {
-        name = default_unit_name(ModelKind::Tagger);
-        if (name.empty()) throw std::runtime_error("no tagger models installed");
-    }
-    const auto resolved = resolve_tagger(name);
-    if (resolved.kind.empty()) throw std::runtime_error("tagger not found: " + name);
-    const ModelSource source(content_identity(resolved.unit, resolved.weights));
-    const auto source_digest = source.content_tag();
-    const auto labels = resolved.tags_json.empty() ? std::optional<FileContentIdentity>{}
-        : std::optional<FileContentIdentity>{content_identity(resolved.unit, resolved.tags_json)};
-    ContentKey key;
-    key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Tagger, name};
-    const auto dtype = resolved.kind == "pilot2" ? c10::kHalf : c10::kBFloat16;
-    key.hash = component_representation_hash(payload_hash_of(source_digest + ":" +
-        (labels ? labels->sha256 : "embedded-labels")), dtype, "tagger");
-    {
-        std::unique_lock lk(meta_mu_);
-        prepared_keys_[name] = key;
-    }
-    return ModelCache::system().pool_for(key.type()).get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
-        SafetensorsFile::TensorPreparations transforms;
-        for (const auto& name : source.keys()) {
-            const auto entry = source.get(name);
-            if (entry && c10::isFloatingType(safetensors_dtype_to_torch(entry->dtype)))
-                transforms.emplace_back(name, dtype);
-        }
-        auto source_owner = source.prepare(key.ref, transforms);
-        auto file = source.read();
-        ShapeModuleConstructionScope construction;
-        std::shared_ptr<Tagger> blueprint;
-        if (resolved.kind == "pilot2") {
-            blueprint = std::make_shared<PILOT2Tagger>(prepare_jtp_tagger(*file, resolved.tags_json, c10::kHalf));
-        } else {
-            const auto found = file->metadata().find("modelspec.architecture");
-            if (found != file->metadata().end() && found->second == "naflexvit_so400m_patch16_siglip+rr_hydra2")
-                blueprint = std::make_shared<Hydra35Tagger>(prepare_hydra35_tagger(*file, c10::kBFloat16));
-            else
-                blueprint = std::make_shared<JTP3Tagger>(prepare_jtp3_tagger(*file, c10::kBFloat16));
-        }
-        if (labels && FileVersion::read(resolved.tags_json) != labels->version)
-            throw std::runtime_error("tagger source changed during CPU preparation");
-        return std::make_shared<TaggerModel>(key, std::move(blueprint), *file,
-            [this, name](int device) { return is_pinned(name, torch::Device(torch::kCUDA, device)); });
-    });
+std::shared_ptr<ModelBase> prepare_tagger(const std::string& name) {
+    require_preparation_thread("tagger disk");
+    const auto unit = ready_unit_named(ModelKind::Tagger, name, "tagger");
+    const auto key = tagger_key(unit);
+    return ModelCache::system().pool_for(key.type()).get_or_produce(
+        key, [&]() -> std::shared_ptr<ModelBase> { return produce_tagger(unit, key); });
 }
 
-bool TaggerCache::is_warm(const std::string& requested) const {
-    std::string name = requested;
-    if (name.empty()) {
-        name = default_unit_name(ModelKind::Tagger);
-        if (name.empty()) return false;
-    }
-    ContentKey key;
-    {
-        std::shared_lock lk(meta_mu_);
-        const auto found = prepared_keys_.find(name);
-        if (found == prepared_keys_.end()) return false;
-        key = found->second;
-    }
-    auto& pool = ModelCache::system().pool_for(key.type());
-    return static_cast<bool>(pool.get(key)) || pool.producing(key);
+bool tagger_is_warm(const std::string& name) {
+    const auto unit = ready_unit_or_default(ModelKind::Tagger, name);
+    return unit && prepared_is_warm(tagger_key(*unit));
 }
 
-std::shared_ptr<Tagger> TaggerCache::get(const std::string& name, torch::Device device,
-                                       c10::ScalarType) {
+std::shared_ptr<Tagger> tagger_on(torch::Device device, const std::string& name) {
     if (!device.is_cuda()) throw std::invalid_argument("tagger execution needs a CUDA device");
-    const auto plan = StageResourcePlanScope::current();
-    if (!plan) throw std::logic_error("tagger GPU execution needs a committed resource plan");
-    std::shared_ptr<ModelBase> owner;
-    {
-        for (const auto& candidate : plan->prepared_models)
-            if (candidate && candidate->key().ref.subkind == ModelSubkind::Tagger &&
-                (name.empty() || candidate->key().ref.label == name)) {
-                owner = candidate;
-                break;
-            }
-        if (!owner) throw std::logic_error("tagger GPU stage has no prepared source owner");
-    }
-    return owner->copy_on(Gpus::instance().card(device.index())).ptr_as<Tagger>();
+    const auto master = model_of<Tagger>(prepared_from_plan(ModelSubkind::Tagger, name));
+    return device_copy(master, Gpus::instance().card(device.index())).ptr_as<Tagger>();
 }
 
-// ---------- Residency + pinning ----------
-
-std::size_t TaggerCache::bytes_on_device(torch::Device device) const {
-    std::size_t bytes = 0;
-    for (const auto& entry : Gpus::instance().card(device.index()).residency_snapshot())
-        if (entry.family == "tagger") bytes += entry.bytes;
-    return bytes;
-}
-
-void TaggerCache::pin_model(const std::string& name, torch::Device device) {
-    {
-        std::unique_lock lock(meta_mu_);
-        pinned_.insert(make_key(name, device));
-    }
-    auto& card = Gpus::instance().card(device.index());
-    for (const auto& entry : card.residency_snapshot())
-        if (entry.family == "tagger" && entry.label == name)
-            card.pin_model(entry.token, true, true);
-}
-
-bool TaggerCache::is_pinned(const std::string& name, torch::Device device) const {
-    std::shared_lock rl(meta_mu_);
-    return pinned_.count(make_key(name, device)) > 0;
-}
-
-TaggerCache& global_tagger_cache() {
-    static TaggerCache inst;
-    return inst;
-}
 
 namespace {
 // A tag job's plan, written by hand against the tagger's own modules (§5.3 "thin uses"): a ResourceLiveness
@@ -524,11 +436,13 @@ namespace {
 // The draft of one tag job whose picture makes the token grid (rows, columns), traced from the tagger's own
 // modules: its plan is `plan` (in shared_model_plans' deque). Its sides are Dims: a template's symbols (only the
 // position embedding's resize reads them).
-plan::PlanDraft plan_tagger_grid(const std::shared_ptr<TaggerModel>& model, const Gpu& card, const plan::Dim& rows,
+plan::PlanDraft plan_tagger_grid(const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const plan::Dim& rows,
                                  const plan::Dim& columns, std::size_t workspace, StageResourcePlan& plan) {
-    const auto source = model->master();
-    auto& module = model->blueprint()->module();
-    plan.representation = model->blueprint()->architecture();
+    const auto source = model_of<Tagger>(prepared)->master();
+    if (!source) throw std::logic_error("tagger planning requires its prepared source");
+    const auto& blueprint = blueprint_of(prepared);
+    auto& module = blueprint->module();
+    plan.representation = blueprint->architecture();
     for (const auto& name : source->keys())
         plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
             aligned_device_tensor_bytes(source->get(name)->nbytes()));
@@ -644,16 +558,15 @@ plan::PlanDraft plan_tagger_grid(const std::shared_ptr<TaggerModel>& model, cons
 // A tag job's plan for the token grid `grid`, from plan_stage: the grid's sides are the template's symbols (a
 // side of 1 a key count, PlanRequest::size). Never remembered: the seat's sweep asks thousands of grids once
 // (PlanRequest::memoize).
-StageResourcePlan tagger_grid_plan(const std::shared_ptr<TaggerModel>& model,
-                                   const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
+StageResourcePlan tagger_grid_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
                                    std::pair<int, int> grid) {
     // (the op names the architecture: the trace walks its module, whose head split and convolutions are the
     // architecture's constants, beyond what the master's layout fixes)
-    auto plans = shared_model_plans("tag", "tagger:" + model->blueprint()->architecture(), prepared, card,
+    auto plans = shared_model_plans("tag", "tagger:" + blueprint_of(prepared)->architecture(), prepared, card,
         {{"grid_high", grid.first, 1}, {"grid_wide", grid.second, 1}},
         [&](std::size_t workspace, std::span<const plan::Dim> sizes, std::deque<StageResourcePlan>& traced) {
             return std::vector<plan::PlanDraft>{
-                plan_tagger_grid(model, card, sizes[0], sizes[1], workspace, traced.emplace_back())};
+                plan_tagger_grid(prepared, card, sizes[0], sizes[1], workspace, traced.emplace_back())};
         }, /*memoize=*/false);
     return std::move(plans.front());
 }
@@ -675,36 +588,6 @@ std::size_t tagger_input_copy_bytes(const Tagger& tagger, c10::ScalarType dtype)
         checked_resource_add(bytes({1, kJTP3MaxSeqLen, 2}, c10::kLong),
                              bytes({1, kJTP3MaxSeqLen}, c10::kBool)));
 }
-// Per card and tagger source, as tagger_seat_budget found them: the token
-// grid (rows, columns) whose plan holds the most working memory (the picture
-// the seat's first forward is run with), and the seat's plan.
-// (one per card: a seat sized again, for another tagger source, replaces it. A card is a tagger card for the
-// life of the process (main.cpp's mark_tagger), so a record is never orphaned; it holds the source it was sized
-// from, through the plan's prepared model, only until the card sizes again, and the seat holds that source
-// loaded meanwhile in any case)
-struct SeatRecord {
-    std::string source;   // the tagger source's payload digest
-    std::pair<int, int> largest{1, 1};
-    std::shared_ptr<const StageResourcePlan> plan;
-    // (a load into the seat succeeded under this plan: only then do tag jobs commit it, so a plan sized for
-    // another source is never committed to the tagger already on the card)
-    bool loaded = false;
-};
-std::mutex seat_mutex;
-// (function-local, made on first use: after CUDA. A record holds its tagger's prepared model through the plan,
-// whose device copy must be freed while the CUDA runtime lives; a namespace-scope map is made before main, so
-// destroyed after the runtime's own teardown, and its model's frees then cannot be fenced: 336 spans
-// quarantined at exit, 12-17. Statics are destroyed in reverse order of construction. main's teardown empties
-// it first in any case: release_tagger_seats.)
-std::map<int, SeatRecord>& seat_records() {
-    static std::map<int, SeatRecord> records;
-    return records;
-}
-// Per card, the tagger source (payload digest) whose sizing found a defect of the trace (a std::logic_error,
-// such as grids planning working memory in different layouts): the same source is not swept again (seconds on
-// the tagger lane, every retry) until it changes; each retry says so instead.
-std::map<int, std::string> failed_sizings;
-
 // Each byte field of `into` raised to `grid`'s (one plan serves every picture, so it holds every grid's
 // largest of each), and any operator plan `grid` holds that `into` has none matching (every grid's are the same
 // geometries: none is expected; matched by geometry, not by pointer, so a re-prepared plan is not doubled).
@@ -741,28 +624,18 @@ void raise_seat_plan(StageResourcePlan& into, const StageResourcePlan& grid, int
 }
 }  // namespace
 
-void release_tagger_seats() noexcept {
-    // (moved out under the lock, destroyed after it: a plan's last reference frees device memory)
-    std::map<int, SeatRecord> dropped;
-    try {
-        std::lock_guard lock(seat_mutex);
-        dropped.swap(seat_records());
-    } catch (...) {}   // (a lock error: the records are left to the static's own destruction)
-}
-
 fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase>& prepared,
-    const Gpu& card) {
-    const auto model = std::dynamic_pointer_cast<TaggerModel>(prepared);
-    if (!model) throw std::logic_error("a tagger seat is sized from the tagger's prepared source");
+    Gpu& card) {
+    const auto& blueprint = blueprint_of(prepared);
+    const auto master = model_of<Tagger>(prepared)->master();
+    if (!master) throw std::logic_error("a tagger seat is sized from the tagger's prepared source");
     const auto source = prepared->key().hash.digest.hex();
-    {
-        std::lock_guard lock(seat_mutex);
-        if (const auto failed = failed_sizings.find(card.cuda_index());
-            failed != failed_sizings.end() && failed->second == source)
-            throw std::logic_error("tagger seat: this source's sizing found a defect before and the source is "
-                                   "unchanged; not swept again until it changes");
-    }
-    const auto copies = tagger_input_copy_bytes(*model->blueprint(), model->master()->dtype());
+    // (the card: a source whose sizing found a defect of the trace is not swept again until it changes; it is
+    // the card's record and the card's alone, but the sweep is the tagger lane's, which writes it)
+    if (card.tagger_sizing_failed(source))
+        throw std::logic_error("tagger seat: this source's sizing found a defect before and the source is "
+                               "unchanged; not swept again until it changes");
+    const auto copies = tagger_input_copy_bytes(*blueprint, master->dtype());
     fb::VmmSpace::ExecutionBudget budget;
     std::pair<int, int> largest{1, 1};   // the grid whose plan holds the most working memory
     std::size_t largest_working = 0;
@@ -773,7 +646,7 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     // (rank: the grid's place in rows-then-columns order, so the grid kept as largest is the same whatever the
     //  order the grids are visited in: the most working memory, then the earliest)
     const auto hold = [&](std::pair<int, int> grid, std::size_t rank) {
-        auto plan = tagger_grid_plan(model, prepared, card, grid);
+        auto plan = tagger_grid_plan(prepared, card, grid);
         plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, copies);
         if (!seat || plan.workspace_bytes() > largest_working ||
             (plan.workspace_bytes() == largest_working && rank < largest_rank)) {
@@ -792,11 +665,10 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
         budget.bytes[0] = seat->durable_bytes();
         budget.bytes[1] = seat->workspace_bytes();
         budget.bytes[2] = seat->external_bytes;
-        std::lock_guard lock(seat_mutex);
-        seat_records()[card.cuda_index()] = SeatRecord{prepared->key().hash.digest.hex(), largest,
-                                              std::make_shared<const StageResourcePlan>(std::move(*seat))};
+        card.set_tagger_record({source, largest,
+                                                  std::make_shared<const StageResourcePlan>(std::move(*seat))});
     };
-    if (model->blueprint()->architecture() == "jtp_pilot2") {
+    if (blueprint->architecture() == "jtp_pilot2") {
         // (one input shape, whatever the picture: one plan)
         hold({1, 1}, 0);
         remember();
@@ -859,15 +731,14 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
         remember();
     } catch (const std::logic_error&) {
         // (a defect of the trace, remembered for this source: above)
-        std::lock_guard lock(seat_mutex);
-        failed_sizings[card.cuda_index()] = source;
+        card.note_tagger_sizing_failed(source);
         throw;
     }
     // (working: the one plan's, which holds each part at its largest over every grid; the largest single
     // picture's beside it, so what serving every picture with one plan costs is in the log)
     spdlog::info("[tagger] seat cuda={} {}: {} grids sized in {:.0f} ms; durable {} MiB, working {} MiB "
                  "(largest picture {} MiB at {}x{}), external {} MiB", card.cuda_index(),
-                 model->blueprint()->architecture(), grids,
+                 blueprint->architecture(), grids,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(),
                  budget.bytes[0] >> 20, budget.bytes[1] >> 20, largest_working >> 20, largest.first, largest.second,
                  budget.bytes[2] >> 20);
@@ -875,15 +746,13 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
 }
 
 std::shared_ptr<const StageResourcePlan> tagger_seat_plan(const Gpu& card) {
-    std::lock_guard lock(seat_mutex);
-    const auto found = seat_records().find(card.cuda_index());
-    return found == seat_records().end() || !found->second.loaded ? nullptr : found->second.plan;
+    const auto record = card.tagger_record();
+    return record && record->loaded ? record->plan : nullptr;
 }
 
 bool tagger_seat_sized_for(const Gpu& card, const ModelBase& prepared) {
-    std::lock_guard lock(seat_mutex);
-    const auto found = seat_records().find(card.cuda_index());
-    return found != seat_records().end() && found->second.source == prepared.key().hash.digest.hex();
+    const auto record = card.tagger_record();
+    return record && record->source == prepared.key().hash.digest.hex();
 }
 
 void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
@@ -891,8 +760,7 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
     const auto execution = card.tagger_execution();
     if (!execution || card.tagger_seat() != Gpu::TaggerSeat::Claimed)
         throw std::logic_error("a tagger is loaded only into the seat its card has claimed");
-    const auto model = std::dynamic_pointer_cast<TaggerModel>(prepared);
-    if (!model) throw std::logic_error("a tagger is loaded from its prepared source");
+    const auto model = model_of<Tagger>(prepared);
     const auto device = card.device();
     c10::cuda::CUDAStreamGuard stream_guard(stream);
     torch::NoGradGuard no_grad;
@@ -927,21 +795,17 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
         }
     } account{card.cuda_index()};
     fb::ExecutionScope execution_scope(execution);
-    const auto tagger = prepared->copy_on(card).ptr_as<Tagger>();
+    const auto tagger = device_copy(model, card).ptr_as<Tagger>();
     if (!tagger) throw std::runtime_error("the tagger's device copy could not be made");
     // ONE FORWARD OF THE LARGEST INPUT: the picture whose token grid makes
     // the plan with the most working memory (tagger_seat_budget found it).
     // The working memory is then on the card, in the seat's workspace pool,
     // in the block sizes the largest tag job asks for; and a tagger that
     // cannot run here is found now, not by the first picture that asks.
-    SeatRecord seat;
-    {
-        std::lock_guard lock(seat_mutex);
-        const auto found = seat_records().find(card.cuda_index());
-        if (found == seat_records().end() || found->second.source != prepared->key().hash.digest.hex())
-            throw std::logic_error("a tagger's seat is sized (tagger_seat_budget) before it is loaded");
-        seat = found->second;
-    }
+    const auto record = card.tagger_record();
+    if (!record || record->source != prepared->key().hash.digest.hex())
+        throw std::logic_error("a tagger's seat is sized (tagger_seat_budget) before it is loaded");
+    const auto& seat = *record;
     // (rows and columns of whole patches: the grid of exactly this picture; jtp_pilot2's one input shape
     // takes any picture)
     const std::int64_t height = static_cast<std::int64_t>(seat.largest.first) * kJTP3PatchSize;
@@ -958,26 +822,16 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
     // (the plan this tagger was loaded and run under is the one its tag jobs commit: tagger_seat_plan. A seat
     // sized again meanwhile is not this load's: the load fails, and the seat's ordinary failure path takes the
     // tagger off and sizes and loads again, never a Ready seat whose jobs are all refused)
-    std::lock_guard lock(seat_mutex);
-    const auto found = seat_records().find(card.cuda_index());
-    if (found == seat_records().end() || found->second.plan != seat.plan)
+    if (!card.mark_tagger_record_loaded(seat.plan))
         throw std::logic_error("the tagger's seat was sized again while the tagger was being loaded into it");
-    found->second.loaded = true;
 }
-
-namespace {
-// When a card's tagger last said that its unload was declined (see
-// unload_seated_tagger): said once when it starts and then once a minute.
-std::mutex decline_said_mutex;
-std::map<int, std::chrono::steady_clock::time_point> decline_said;
-}  // namespace
 
 bool unload_seated_tagger(Gpu& card) {
     const auto name = card.tagger_model();
     const auto execution = card.tagger_execution();
     bool unloaded = true;
     for (const auto& row : card.residency_snapshot()) {
-        if (row.family != "tagger" || row.label != name) continue;
+        if (row.kind != ModelSubkind::Tagger || row.label != name) continue;
         // The policy pin is what configuration put on the row; nothing else
         // releases it. Then the row's own unload drops the module.
         if (row.policy_pinned) card.pin_model(row.token, false, /*policy=*/true);
@@ -991,28 +845,16 @@ bool unload_seated_tagger(Gpu& card) {
         unloaded = false;
         if (row.policy_pinned)
             for (const auto& now : card.residency_snapshot())
-                if (now.token == row.token && now.family == "tagger" && now.label == name)
+                if (now.token == row.token && now.kind == ModelSubkind::Tagger && now.label == name)
                     card.pin_model(now.token, true, /*policy=*/true);
         // (said when it first happens and then once a minute: the caller asks
         // again every couple of seconds for as long as it lasts)
-        bool say = false;
-        {
-            std::lock_guard lock(decline_said_mutex);
-            const auto at = std::chrono::steady_clock::now();
-            auto& last = decline_said[card.cuda_index()];
-            say = last == std::chrono::steady_clock::time_point{} || at - last >= std::chrono::minutes(1);
-            if (say) last = at;
-        }
-        if (say)
+        if (card.tagger_decline_to_say())
             spdlog::error("[tagger] cuda={} tagger '{}' declined its unload: its weights stay on the card, "
                           "and so does its reservation; asked again until it goes", card.cuda_index(), name);
     }
     if (!unloaded) return false;
-    {
-        // (it went: a later decline is a new one, and is said at once)
-        std::lock_guard lock(decline_said_mutex);
-        decline_said.erase(card.cuda_index());
-    }
+    card.tagger_decline_cleared();   // (it went: a later decline is a new one, and is said at once)
     if (auto* arena = card.arena(); arena && execution) {
         arena->retire_execution_pool(*execution);
         // What the unload released sits behind CUDA fences: settle it, so that

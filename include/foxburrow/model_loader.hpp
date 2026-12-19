@@ -47,7 +47,8 @@ concept TorchHolder = requires(Module& m) { { *m } -> std::convertible_to<torch:
 template <class Module>
 std::shared_ptr<Module> empty_module() {
     if constexpr (std::is_constructible_v<Module, std::nullptr_t>) return std::make_shared<Module>(nullptr);
-    else return std::make_shared<Module>();
+    else if constexpr (std::is_default_constructible_v<Module>) return std::make_shared<Module>();
+    else return nullptr;   // (a structure only the recipe's make produces)
 }
 
 // This lane's copies must have landed before the module is used; a peer lane's work is none of its business
@@ -107,11 +108,13 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
 
     // 5. The module: built and poured from the master, or loaded cold.
     std::shared_ptr<Module> module = loader_detail::empty_module<Module>();
-    const bool pours = recipe.build && (master_pin || recipe.pour);
+    const bool pours = (recipe.build || recipe.make) && (master_pin || recipe.pour);
     LoadStats poured{};
     double build_ms = 0.0, xfer_ms = 0.0;
     if (pours) {
-        recipe.build(*module, ctx);
+        if (recipe.make) module = recipe.make(ctx);
+        else recipe.build(*module, ctx);
+        if (!module) throw std::logic_error("loader: " + key().describe() + " made no structure");
         // BUILD IS NOT TRANSFER: the structure's allocation can evict or drain a band, none of it bytes on the
         // link. Timed apart so the rate below means the copy alone.
         const auto t_build = clock::now();
@@ -124,6 +127,7 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
         build_ms = loader_detail::ms_between(t0, t_build);
         xfer_ms = std::max(0.0, loader_detail::ms_between(t_build, t_end) - poured.alloc_ms);
     } else if (recipe.cold_load) {
+        if (!module) throw std::logic_error("loader: " + key().describe() + " has no structure to load cold");
         recipe.cold_load(*module, ctx);
         loader_detail::sync_current_stream(device);
         // Capture what the family's own loader produced (never a second reader that could disagree about

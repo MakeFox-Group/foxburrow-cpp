@@ -3080,6 +3080,59 @@ void Gpu::touch_model(TenantId t) {
     residency_of(device().index()).touch(t);
 }
 
+std::optional<Gpu::TaggerSeatRecord> Gpu::tagger_record() const {
+    std::lock_guard<std::mutex> lk(tagger_record_mu_);
+    return tagger_record_;
+}
+
+void Gpu::set_tagger_record(TaggerSeatRecord record) {
+    // (the replaced record's last reference may free device memory: dropped after the lock)
+    std::optional<TaggerSeatRecord> replaced;
+    std::lock_guard<std::mutex> lk(tagger_record_mu_);
+    replaced.swap(tagger_record_);
+    tagger_record_ = std::move(record);
+}
+
+bool Gpu::mark_tagger_record_loaded(const std::shared_ptr<const StageResourcePlan>& plan) {
+    std::lock_guard<std::mutex> lk(tagger_record_mu_);
+    if (!tagger_record_ || tagger_record_->plan != plan) return false;
+    tagger_record_->loaded = true;
+    return true;
+}
+
+bool Gpu::tagger_sizing_failed(const std::string& source) const {
+    std::lock_guard<std::mutex> lk(tagger_record_mu_);
+    return !tagger_failed_sizing_.empty() && tagger_failed_sizing_ == source;
+}
+
+void Gpu::note_tagger_sizing_failed(std::string source) {
+    std::lock_guard<std::mutex> lk(tagger_record_mu_);
+    tagger_failed_sizing_ = std::move(source);
+}
+
+bool Gpu::tagger_decline_to_say() {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(tagger_record_mu_);
+    if (tagger_decline_said_ != std::chrono::steady_clock::time_point{} &&
+        now - tagger_decline_said_ < std::chrono::minutes(1))
+        return false;
+    tagger_decline_said_ = now;
+    return true;
+}
+
+void Gpu::tagger_decline_cleared() {
+    std::lock_guard<std::mutex> lk(tagger_record_mu_);
+    tagger_decline_said_ = {};
+}
+
+void Gpu::release_tagger_record() noexcept {
+    std::optional<TaggerSeatRecord> dropped;   // (destroyed after the lock)
+    try {
+        std::lock_guard<std::mutex> lk(tagger_record_mu_);
+        dropped.swap(tagger_record_);
+    } catch (...) {}   // (a lock error: left to the card's own destruction)
+}
+
 void Gpu::pin_policy(ModelSubkind kind, const std::string& label) {
     {
         std::lock_guard<std::mutex> lk(policy_pins_mu_);

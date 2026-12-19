@@ -389,13 +389,13 @@ public:
     }
     StageRole role() const override { return StageRole::Prep; }
     // A pooled tagger reads nothing: image decode only, no cpu_load slot.
-    bool prep_is_warm() const override { return global_tagger_cache().is_warm(model_ref().label); }
+    bool prep_is_warm() const override { return tagger_is_warm(model_ref().label); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();
         if (!target) throw std::logic_error("tagger preparation lost its target stage");
         auto storage = std::make_shared<PreparedHostStorage>();
-        const auto owner = global_tagger_cache().prepare(model_ref().label);
+        const auto owner = prepare_tagger(model_ref().label);
         storage->owners.push_back(owner);
         auto image = decode_image_bytes(image_, true);
         auto input = prepare_tagger_image(owner, image);

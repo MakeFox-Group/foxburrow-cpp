@@ -690,6 +690,9 @@ struct LoadContext {
 template <class Module> struct LoadRecipe {
     // The module's structure on the device, no weights (ShapeModuleConstructionScope inside).
     std::function<void(Module&, const LoadContext&)> build;
+    // The same, for a kind whose structure is made whole rather than filled into an empty holder (the tagger's
+    // polymorphic structure, made by its blueprint). A recipe sets one of build and make.
+    std::function<std::shared_ptr<Module>(const LoadContext&)> make;
     // How the master reaches the module. Unset: restore_module_from_host. Kinds that bind a streamed module
     // to meta tensors, fill by prefix or by blocks, or use the pinned ring set it (and then may meet a null
     // master, which they judge themselves: the SDXL UNet's block manifest has none).

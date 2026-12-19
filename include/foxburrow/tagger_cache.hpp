@@ -12,11 +12,7 @@
 
 #include <filesystem>
 #include <memory>
-#include <mutex>
-#include <shared_mutex>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace foxburrow {
@@ -107,46 +103,17 @@ private:
     std::string arch_ = "hydra35";
 };
 
-// Process-wide cache of loaded tagger models, one per (model_name, device).
-// Lazy-loaded on first use. Picks the right architecture by inspecting the
-// directory layout:
+// THE TAGGER KIND (plan 9.1; model_loader.hpp is the loader). The architecture is the unit's:
 //   <dir>/<name>/model.safetensors + tags.json       → PILOT2 (legacy layout)
 //   <dir>/<name>/jtp-3-hydra.safetensors             → JTP-3
-//   <dir>/<name>/*.safetensors with naflex metadata  → JTP-3
-class TaggerCache {
-public:
-    // Total tagger bytes resident on `device` (0 if none). Used as a
-    // residency proxy (TaggerModel::resident_on).
-    std::size_t bytes_on_device(torch::Device device) const;
-
-
-    std::vector<std::string> available_names() const;
-
-    std::shared_ptr<ModelBase> prepare(const std::string& name);
-    // True when prepare(name) will not read the disk: the master is pooled or
-    // a peer is producing it. Answers from the key this cache last prepared
-    // for the name (the content digest needs the files), so a name never
-    // prepared since boot is cold.
-    bool is_warm(const std::string& name) const;
-
-    // Acquire the prepared source's independently placed device copy.
-    // Throws if not found.
-    std::shared_ptr<Tagger> get(const std::string& name, torch::Device device,
-                                c10::ScalarType dtype = c10::kHalf);
-
-    // Per-device pinning — pinned (name, device) pairs are marked
-    // non-evictable in the GpuLedger. Wired from each
-    // GpuConfig::pinned_models at startup.
-    void pin_model(const std::string& name, torch::Device device);
-    bool is_pinned(const std::string& name, torch::Device device) const;
-
-private:
-    mutable std::shared_mutex meta_mu_;
-    std::unordered_set<std::string> pinned_;   // "name|device" keys
-    std::unordered_map<std::string, ContentKey> prepared_keys_;   // name -> last pooled key
-};
-
-TaggerCache& global_tagger_cache();
+//   <dir>/<name>/*.safetensors with naflex metadata  → JTP-3 (Hydra 3.5 by its modelspec)
+// An empty name is the kind's default unit.
+// CPU preparation: the Ready unit's blueprint and its master, pooled by content.
+std::shared_ptr<ModelBase> prepare_tagger(const std::string& name);
+// Whether prepare_tagger(name) would read no disk.
+bool tagger_is_warm(const std::string& name);
+// This stage's prepared tagger on `device` (the seat's copy). Inside a GPU stage whose preparation owned it.
+std::shared_ptr<Tagger> tagger_on(torch::Device device, const std::string& name);
 PreparedTaggerInput prepare_tagger_image(const std::shared_ptr<ModelBase>& prepared,
     const torch::Tensor& image);
 // THE CARD'S TAGGER SEAT (see Gpu, "THE CARD'S TAGGER").
@@ -155,8 +122,9 @@ PreparedTaggerInput prepare_tagger_image(const std::shared_ptr<ModelBase>& prepa
 // and the working memory of one tag job of the largest input the burrow
 // reads. From the tagger's own resource plans at the inputs that make them
 // largest, never a constant.
+// Records the seat's plan on the card (Gpu::set_tagger_record).
 fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase>& prepared,
-    const Gpu& card);
+    Gpu& card);
 // THE SEAT'S PLAN, made by tagger_seat_budget: the plan every tag job on this
 // card commits (Gpu::claim_tag_stage), so a tag job is never planned. Every
 // token grid a picture can make runs the same operators at the same
@@ -167,10 +135,6 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
 // seat once a load under it has succeeded (load_seated_tagger); null before
 // that, and from when the card sizes its seat again until the next load.
 std::shared_ptr<const StageResourcePlan> tagger_seat_plan(const Gpu& card);
-// Every card's seat record dropped (main's teardown, once every stage has stopped and before the deferred
-// releases settle): the prepared tagger a record holds through its plan is freed while CUDA certainly lives,
-// not left to the order statics are destroyed in.
-void release_tagger_seats() noexcept;
 // Whether the card's last seat was sized for this tagger source (its payload
 // digest): a held seat is kept for a source that has not changed, without
 // sizing it again.

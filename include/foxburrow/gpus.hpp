@@ -56,6 +56,9 @@ public:
     Gpu&        card(int cuda_index);
     const Gpu&  card(int cuda_index) const;
 
+    // Teardown, while CUDA lives: every card's tagger seat record released (Gpu::release_tagger_record).
+    void release_tagger_records() noexcept;
+
     // Find by canonical CUDA UUID (e.g. "GPU-521d36e6-..."). Returns the CARD,
     // so a split device resolves to the device rather than to its first lane.
     Gpu*       by_uuid(std::string_view uuid);

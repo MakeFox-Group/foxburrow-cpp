@@ -2826,7 +2826,7 @@ int main(int argc, char** argv) {
         external_cleanup_tasks.join();
         quiesce_tasks.join();
         // (the seat records' prepared taggers, freed now while CUDA lives and before the deferred releases settle)
-        foxburrow::release_tagger_seats();
+        if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().release_tagger_records();
         native_phase("graph-retirement", "begin");
         foxburrow::CudaGraphSession::settle_retirement();
         native_phase("graph-retirement", "end");

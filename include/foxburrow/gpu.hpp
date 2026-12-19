@@ -398,6 +398,32 @@ public:
     // whether or not it is held now: what a plan must leave free to run
     // beside the tagger. 0 before the first seating.
     [[nodiscard]] std::size_t tagger_room_bytes() const;
+
+    // THE SEAT'S RECORD (plan 9.1 D.8): what the tagger seat was sized from and for. Kept by the card (it was a
+    // function static of the tagger kind, beside two more maps keyed by card): written by the seat's sizing and
+    // load on the tagger lane, read by every tag job's plan.
+    struct TaggerSeatRecord {
+        std::string source;                              // the tagger source's payload digest
+        std::pair<int, int> largest{1, 1};               // the token grid whose plan holds the most working memory
+        std::shared_ptr<const StageResourcePlan> plan;   // the seat's plan, every grid's largest of each part
+        // A load into the seat succeeded under this plan: only then do tag jobs commit it, so a plan sized for
+        // another source is never committed to the tagger already on the card.
+        bool loaded = false;
+    };
+    [[nodiscard]] std::optional<TaggerSeatRecord> tagger_record() const;
+    void set_tagger_record(TaggerSeatRecord record);
+    // The record's plan marked loaded; false when the seat was sized again meanwhile (another plan).
+    [[nodiscard]] bool mark_tagger_record_loaded(const std::shared_ptr<const StageResourcePlan>& plan);
+    // The tagger source (payload digest) whose sizing found a defect of the trace: not swept again until it
+    // changes.
+    [[nodiscard]] bool tagger_sizing_failed(const std::string& source) const;
+    void note_tagger_sizing_failed(std::string source);
+    // A declined unload is said when it starts and then once a minute: true when it is to be said now.
+    [[nodiscard]] bool tagger_decline_to_say();
+    void tagger_decline_cleared();
+    // At teardown, while CUDA lives: the record's plan holds the prepared tagger, whose device copy must be freed
+    // with its frees fenced (a record left to static destruction: 336 spans quarantined at exit, 12-17).
+    void release_tagger_record() noexcept;
     // The size to claim the seat with: as last sized, or nothing when it has
     // to be worked out (never sized yet, or the last load failed and the
     // tagger's file may be what changed).
@@ -1214,6 +1240,14 @@ private:
 
     mutable std::mutex  policy_pins_mu_;   // leaf
     std::set<std::pair<std::uint8_t, std::string>> policy_pins_;
+
+    // The tagger seat's record (above). LEAF: never held across a call into the arena, the pool, residency or
+    // another Gpu lock (the sizing and the load write it from the tagger lane while claims run, so
+    // stage_claim_mu_ is not used for it).
+    mutable std::mutex  tagger_record_mu_;
+    std::optional<TaggerSeatRecord> tagger_record_;
+    std::string         tagger_failed_sizing_;
+    std::chrono::steady_clock::time_point tagger_decline_said_{};
 
     mutable std::mutex  state_mu_;
     bool               runner_unavailable_ = false;

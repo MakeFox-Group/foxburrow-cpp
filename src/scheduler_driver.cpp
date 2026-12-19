@@ -2823,7 +2823,7 @@ std::optional<fb::VmmSpace::ExecutionBudget> size_tagger_seat(Gpu& card, std::sh
     const int cuda = card.cuda_index();
     const auto model = card.tagger_model();
     try {
-        if (!prepared) prepared = global_tagger_cache().prepare(model);
+        if (!prepared) prepared = prepare_tagger(model);
         // (planned like a stage's resources: the card held against a
         // teardown, and the device current on this thread)
         auto* arena = card.arena();
@@ -2942,7 +2942,7 @@ bool SchedulerDriver::load_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
             bool loaded = false;
             const auto started = std::chrono::steady_clock::now();
             try {
-                if (!prepared) prepared = global_tagger_cache().prepare(model);
+                if (!prepared) prepared = prepare_tagger(model);
                 load_seated_tagger(card, prepared, lane->stream());
                 card.tagger_seated();
                 loaded = true;
@@ -2998,7 +2998,7 @@ void SchedulerDriver::seat_taggers() {
         const auto model = card.tagger_model();
         std::shared_ptr<ModelBase> prepared;
         try {
-            prepared = global_tagger_cache().prepare(model);
+            prepared = prepare_tagger(model);
         } catch (const std::exception& error) {
             spdlog::error("[tagger] cuda={} tagger '{}' cannot be read ({}); the card runs no tagger until it can",
                           card.cuda_index(), model, error.what());
@@ -3136,7 +3136,7 @@ void SchedulerDriver::reconcile_taggers() {
             auto load_held = lane->hold();
             std::shared_ptr<ModelBase> prepared;
             try {
-                prepared = global_tagger_cache().prepare(card.tagger_model());
+                prepared = prepare_tagger(card.tagger_model());
             } catch (const std::exception& error) {
                 spdlog::error("[tagger] cuda={} tagger '{}' cannot be read ({}); tried again in a while",
                               card.cuda_index(), card.tagger_model(), error.what());

@@ -201,10 +201,10 @@ std::size_t torch_card(int dev, const JobId& own_job,
             // OOM-worded so the bot's capacity route re-queues cap-exempt —
             // the proven reassign path, now actually effective because
             // on_job_failed marks running stages Failed (the kill unwinds).
-            wq.on_job_failed(*j,
+            wq.on_job_failed(*j, {ErrorReason::Torched,
                 "won't fit on cuda:" + std::to_string(dev)
                 + " (torched so accepted work could run; this work "
-                  "re-routes) — reassign");
+                  "re-routes) — reassign"});
         } catch (const std::exception& x) {
             spdlog::error("[torch] dev={} kill of {} threw: {}",
                           dev, j->id(), x.what());

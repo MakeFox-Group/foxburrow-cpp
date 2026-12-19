@@ -168,8 +168,9 @@ public:
     void on_stage_complete(const StageId& id);
 
     // Called by the runner on Stage::run failure. Cascades — every
-    // remaining un-Done stage of the same job becomes Failed.
-    void on_stage_failed(const StageId& id, std::string error);
+    // remaining un-Done stage of the same job becomes Failed. The job fails
+    // with the stage's reason ("stage <id> failed: <text>").
+    void on_stage_failed(const StageId& id, Failure failure);
 
     // Return a stage to the READY pool instead of cascade-failing its job. Called by
     // the runner when in-place OOM retry is exhausted on ONE card: the card is taken
@@ -189,7 +190,7 @@ public:
     // result + state and emits JobDone. Every callback must retain the original
     // Job; reusable public IDs alone cannot authorize an asynchronous write.
     void on_job_complete(const Job& expected_attempt, JobResult result);
-    void on_job_failed(const Job& expected_attempt, std::string error);
+    void on_job_failed(const Job& expected_attempt, Failure failure);
 
     // Bot/REST acknowledges receipt of the result body. The daemon
     // frees `result.bytes` immediately (metadata stays for metadata_ttl

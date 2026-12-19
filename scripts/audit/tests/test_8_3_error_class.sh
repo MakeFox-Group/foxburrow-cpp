@@ -6,7 +6,7 @@
 source "$(dirname "$0")/../lib_common.sh"
 ensure_daemon
 
-require_grep "error_class" "$REPO_ROOT/include/foxburrow/events.hpp"
+require_grep "error_class" "$REPO_ROOT/include/foxburrow/wire_words.hpp"
 grep -qE 'error_class' "$REPO_ROOT/src/http_server.cpp" \
     || flunk "WS/REST does not carry error_class"
 

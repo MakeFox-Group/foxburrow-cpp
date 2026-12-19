@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "foxburrow/failure.hpp"
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/gpu_runner.hpp"
@@ -293,12 +294,12 @@ private:
         // answering never returns, and its stage would wait for it for good),
         // or it belongs to a build of this stage that has since been replaced.
         std::unordered_map<int, std::uint64_t> task_of;
-        std::string error;
+        Failure error;   // the replay's failure that gave the last card up (its reason and text)
     };
     // What a pass does with each pooled stage's plans.
     struct PlanStatus {
         std::unordered_set<StageId> building;                // not placed by this pass
-        std::unordered_map<StageId, std::string> failed;     // fails with this error
+        std::unordered_map<StageId, Failure> failed;         // fails with this error
         std::unordered_map<StageId, std::unordered_set<int>> given_up;   // cards (cuda) it is not placed on
     };
     // What a plan task is for, in the order the workers take them (each class first in, first out):

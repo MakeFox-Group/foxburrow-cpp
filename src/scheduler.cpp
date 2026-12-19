@@ -663,11 +663,11 @@ PlacementDecision Scheduler::place(const Stage& stage,
     // primary member's admitted owner, which is also the scheduling-policy
     // owner for ordinary stages.
     auto job = WorkQueue::instance().get_job(stage.job_id());
-    if (!job) return RejectReason{"stage owner is no longer current"};
+    if (!job) return RejectReason{"stage owner is no longer current", false, false, ErrorReason::Invariant};
     const auto scheduling = job->scheduling_snapshot();
     const auto state = scheduling.state;
     if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled)
-        return RejectReason{"stage owner is terminal"};
+        return RejectReason{"stage owner is terminal", false, false, ErrorReason::Invariant};
     Schedulable s;
     s.quiet        = quiet;
     s.stage_id = stage.id();
@@ -808,11 +808,11 @@ void at_rest_cleared(const std::string& stage) {
 
 PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     if (!Gpus::initialised()) {
-        return RejectReason{"Gpus not initialised"};
+        return RejectReason{"Gpus not initialised", false, false, ErrorReason::CardUnavailable};
     }
     auto& gpus = Gpus::instance();
     if (gpus.lane_count() == 0) {
-        return RejectReason{"no GPUs available"};
+        return RejectReason{"no GPUs available", false, false, ErrorReason::CardUnavailable};
     }
 
     // ---- per-decision VRAM snapshot memo -----------------------------------
@@ -872,12 +872,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     if (sch.pinned_gpu) {
         const int idx = *sch.pinned_gpu;
         if (idx < 0 || idx >= static_cast<int>(gpus.lane_count())) {
-            return RejectReason{"pinned_gpu out of range"};
+            return RejectReason{"pinned_gpu out of range", false, false, ErrorReason::RequestInvalid};
         }
         auto& lane_g = gpus.lane(idx);
         auto& g = lane_g.card();
         if (g.power_status() != Gpu::Power::Online) {
-            return RejectReason{"pinned_gpu offline"};
+            return RejectReason{"pinned_gpu offline", false, false, ErrorReason::CardUnavailable};
         }
         // A pin must NOT override the card's deny_ops (defense-in-depth alongside
         // the HTTP gate): tag pinned to a deny_ops=tag card is rejected, never run.
@@ -887,13 +887,14 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             // is a deterministic config error, so it must not carry that
             // token — the bot should terminalise, not bounce it forever.
             return RejectReason{"pinned_gpu cannot run op " + sch.op_tag
-                                + " (user pin; invalid for this op)"};
+                                + " (user pin; invalid for this op)", false, false, ErrorReason::RequestInvalid};
         }
     }
 
     Placement best;
     best.gpu_index = -1;
     std::string last_reason = "no GPU passed gates";
+    ErrorReason last_why = ErrorReason::CardUnavailable;   // last_reason's reason (op_denied or card_unavailable)
     // §7.10.3 value() argMAX placement. Feasibility (the gates below) is the HARD
     // filter; value() only RANKS the feasible candidates by signed-ms
     // (−switch_cost + heat), ties broken by bridge-spread (least-loaded card). The
@@ -1165,6 +1166,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             if (gpu_op_allowed(static_cast<int>(i), sch.op_tag) && models_allowed(static_cast<int>(i)))
                 offline_candidate = true;
             last_reason = "all candidates offline";
+            last_why = ErrorReason::CardUnavailable;
             continue;
         }
         // Committed to ANOTHER job's pipeline (driver's one-active-job hold). Skipping
@@ -1188,6 +1190,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 ++unplannable_lanes;
                 if (unplannable_lane < 0) unplannable_lane = static_cast<int>(i);
                 last_reason = lane_tag(gpus, static_cast<int>(i)) + " could not build this stage's plans";
+                last_why = ErrorReason::CardUnavailable;
                 lane_notes.push_back(last_reason);
             }
             continue;
@@ -1196,6 +1199,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             && sch.blocked_gpus.count(static_cast<int>(i)) > 0) {
             passed_over.push_back(static_cast<int>(i));
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " committed to another job (transient)";
+            last_why = ErrorReason::CardUnavailable;
             lane_notes.push_back(last_reason);
             continue;
         }
@@ -1208,6 +1212,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             // and its plans are not replayed while it is being rebuilt.
             deferred_busy = true;
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " defragging (transient)";
+            last_why = ErrorReason::CardUnavailable;
             lane_notes.push_back(last_reason);
             continue;
         }
@@ -1219,6 +1224,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // card). This is the auto-route counterpart to the pinned-branch + HTTP gate.
         if (!gpu_op_allowed(static_cast<int>(i), sch.op_tag) || !models_allowed(static_cast<int>(i))) {
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " denies op " + sch.op_tag;
+            last_why = ErrorReason::OpDenied;
             continue;
         }
         // This job's DiT can never fit the card (dit_fit_record.hpp): no stage
@@ -1227,6 +1233,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             ++never_fit_lanes;
             if (never_fit_lane < 0) never_fit_lane = static_cast<int>(i);
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " can never hold this job's DiT";
+            last_why = ErrorReason::CardUnavailable;
             lane_notes.push_back(last_reason);
             continue;
         }
@@ -1235,6 +1242,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                         + (sch.sched_class == SchedulingClass::Train
                             ? " is not this training job's card, or is still draining for it"
                             : " has an incompatible whole-job reservation");
+            last_why = ErrorReason::CardUnavailable;
             lane_notes.push_back(last_reason);
             // (a training stage's own card is the only one it is ever offered:
             // the wait for it is the job's, whatever the card can hold)
@@ -1291,6 +1299,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                            : at_rest_refusal ? " could hold it by size and, at rest, admits no plan of it"
                            : structural ? " has no complete currently admissible execution plan"
                                         : " has no complete execution plan that fits its arena");
+            last_why = ErrorReason::CardUnavailable;
             lane_notes.push_back(last_reason + (allowed_edge ? fit_figures(static_cast<int>(i)) : std::string{}));
             continue;
         }
@@ -1300,6 +1309,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // concurrently under their combined physical memory commitments.
         if (ln.busy_status() == Gpu::Busy::Busy || ln.pending_work() > 0) {
             last_reason = "eligible execution lanes are occupied";
+            last_why = ErrorReason::CardUnavailable;
             deferred_busy = true;
             continue;
         }
@@ -1595,13 +1605,14 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         if (misses > 0 && structural_fits == 0 && !wait && unplannable_lanes > 0)
             return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(unplannable_lane).card().cuda_index())
                                 + " (resolution too large for this GPU, or its plans could not be built): " + account,
-                                /*transient=*/false};
+                                /*transient=*/false, /*at_rest_only=*/false, ErrorReason::TooLargeHere};
         if (misses > 0 && structural_fits == 0 && !wait)
             return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(structural_miss_lane).card().cuda_index())
                                 + (offline_candidate
                                        ? " (resolution too large for this GPU); a card that might hold it is offline"
                                        : " (resolution too large for this GPU): no complete execution plan fits any card's arena on this burrow -- " + account),
-                                /*transient=*/false};
+                                /*transient=*/false, /*at_rest_only=*/false,
+                                offline_candidate ? ErrorReason::TooLargeHere : ErrorReason::WontFitForever};
         // Every card that could hold the stage by size is at rest and admits
         // no plan of it, and no other lane is worth a wait: nothing on this
         // burrow is going to change that answer. The stage is given a
@@ -1649,9 +1660,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                                        ? " (resolution too large for this GPU); a card that might hold it is offline"
                                        : " (resolution too large for this GPU): no complete execution plan fits any card's arena on this burrow"
                                          " as it stands -- " + account),
-                                /*transient=*/false};
+                                /*transient=*/false, /*at_rest_only=*/false,
+                                offline_candidate ? ErrorReason::TooLargeHere : ErrorReason::WontFitForever};
         }
-        return RejectReason{account, /*transient=*/wait};
+        // (what is left: every lane refused for its own state, not the stage's size; one lane that denies the op
+        // says so, a list of lanes is the burrow's cards being unavailable to it now)
+        return RejectReason{account, /*transient=*/wait, /*at_rest_only=*/false,
+                            lane_notes.size() > 1 ? ErrorReason::CardUnavailable : last_why};
     }
     at_rest_cleared(sch.stage_id);
 

@@ -159,8 +159,8 @@ void SchedulerDriver::start() {
             // until their own completion barriers retire them.
             try {
                 for (const auto& job : WorkQueue::instance().list_jobs()) {
-                    try { WorkQueue::instance().on_job_failed(*job,
-                        "scheduler unavailable: execution dispatcher stopped"); } catch (...) {}
+                    try { WorkQueue::instance().on_job_failed(*job, {ErrorReason::SchedulerDown,
+                        "scheduler unavailable: execution dispatcher stopped"}); } catch (...) {}
                 }
             } catch (...) {}
         }
@@ -397,7 +397,7 @@ void SchedulerDriver::loop() {
                 if (wq.admit_stage_dag(*job, std::move(stages)))
                     job->set_state(JobState::Running);
             } catch (const std::exception& e) {
-                wq.on_job_failed(*job, std::string("decompose failed: ") + e.what());
+                wq.on_job_failed(*job, with_prefix(failure_of(e), "decompose failed: "));
             }
         }
         const auto decompose_ms = pass_phase();
@@ -1054,12 +1054,14 @@ void SchedulerDriver::reconcile_train_demand(WorkQueue& wq) {
             // segments). Answered here, not left to the stall watchdog.
             spdlog::warn("[train-card] job={} attempt={} may run on no card of this burrow", job->id(),
                          job->attempt_id());
-            wq.on_job_failed(*base, "accept: no card of this burrow may run this training request");
+            wq.on_job_failed(*base, {ErrorReason::AcceptRefused,
+                                     "accept: no card of this burrow may run this training request"});
         } else if (all_misfit) {
             spdlog::warn("[train-card] job={} attempt={} fits no card of this burrow that may train it",
                          job->id(), job->attempt_id());
-            wq.on_job_failed(*base, "accept: no card of this burrow that may train this request can hold it "
-                                    "(no resource plan of one of its stages fits)");
+            wq.on_job_failed(*base, {ErrorReason::AcceptRefused,
+                                     "accept: no card of this burrow that may train this request can hold it "
+                                     "(no resource plan of one of its stages fits)"});
         }
     }
     for (auto* card : gpus.all()) {
@@ -1860,7 +1862,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                     spdlog::warn("[plan] stage={}: every card that takes it now is given up ({}); it waits for cards "
                                  "whose background replays threw: refusing it now cuda [{}], defragging cuda [{}], "
                                  "taking it again cuda [{}]",
-                                 id, build.error, refusing_cards, defragging_cards, accepting_cards);
+                                 id, build.error.message, refusing_cards, defragging_cards, accepting_cards);
                 }
                 status.given_up.emplace(id, build.given_up);
             }
@@ -2532,6 +2534,7 @@ void SchedulerDriver::plan_worker() {
         const int cuda = Gpus::instance().lane(task.lane).card().cuda_index();
         const auto started = std::chrono::steady_clock::now();
         std::string failure;
+        ErrorReason failure_reason = ErrorReason::Unclassified;   // (the throw's, for build.error)
         std::vector<PlannedOutput> preferred_outputs;   // (of the plan placement takes with room)
         bool planned = false;
         // (what the traces this build makes look like: [plan-structure] below)
@@ -2592,9 +2595,11 @@ void SchedulerDriver::plan_worker() {
                 forecast_outcome = "not_prepared";
             } catch (const std::exception& error) {
                 failure = error.what();
+                failure_reason = failure_of(error).reason;
                 forecast_outcome = "failed";
             } catch (...) {
                 failure = "unknown error";
+                failure_reason = classify_failure(std::current_exception()).reason;
                 forecast_outcome = "failed";
             }
             set_ahead_plan_replay(false);
@@ -2740,7 +2745,7 @@ void SchedulerDriver::plan_worker() {
                     build.background_failed.insert(cuda);
                 } else if (!failure.empty() && ++build.failures[cuda] >= kPlanReplayAttempts) {
                     build.given_up.insert(cuda);   // (stays asked: not queued again)
-                    build.error = failure;
+                    build.error = {failure_reason, failure};
                 } else {
                     build.again.push_back(cuda);
                 }
@@ -3255,7 +3260,7 @@ void SchedulerDriver::place_tag_stage(const std::shared_ptr<Stage>& stage,
         // it. It must not end the scheduler thread or overwrite the terminal
         // result of that attempt.
         if (!terminal_job(owner))
-            wq.on_stage_failed(stage->id(), std::string("stage planning failed: ") + error.what());
+            wq.on_stage_failed(stage->id(), with_prefix(failure_of(error), "stage planning failed: "));
         return;
     }
     // NO TAGGER HERE NOW. Never a wait: a tagger that is busy is a tagger
@@ -3263,7 +3268,8 @@ void SchedulerDriver::place_tag_stage(const std::shared_ptr<Stage>& stage,
     // saying so at once is what lets the bot ask the next one. ("accept:" is
     // a capacity refusal: nothing is blamed on the request.)
     if (!terminal_job(owner))
-        wq.on_stage_failed(stage->id(), "accept: no tagger is available on this burrow right now (" + reason + ")");
+        wq.on_stage_failed(stage->id(), {ErrorReason::AcceptRefused,
+                                         "accept: no tagger is available on this burrow right now (" + reason + ")"});
 }
 
 bool SchedulerDriver::plan_built(const StageId& stage, int cuda_index) {
@@ -3309,10 +3315,12 @@ void SchedulerDriver::rebuild_plan(const StageId& stage, int cuda_index) {
                 build.again.push_back(cuda_index);   // (the gate does not wait for a refusing card's)
             } else if (++build.rebuilds[cuda_index] >= kPlanReplayAttempts) {
                 build.given_up.insert(cuda_index);   // (stays asked: not queued again)
-                build.error = "its built plans could not be read at placement on cuda " + std::to_string(cuda_index)
-                    + " (rebuilt " + std::to_string(build.rebuilds[cuda_index]) + " times)";
+                // (the engine's own defect, never the request's: it read param_invalid by the "cuda" in its text)
+                build.error = {ErrorReason::Invariant,
+                               "its built plans could not be read at placement on cuda " + std::to_string(cuda_index)
+                                   + " (rebuilt " + std::to_string(build.rebuilds[cuda_index]) + " times)"};
                 spdlog::warn("[placement] stage={} cuda={}: {}; the card is given up for it", stage, cuda_index,
-                             build.error);
+                             build.error.message);
             } else {
                 build.again.push_back(cuda_index);
             }
@@ -3377,8 +3385,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             lane_full_logged_.erase(stage->id());
             spdlog::warn("[prep] {} had no host RAM in {} s: fails, for another burrow to take", stage->id(),
                          kHostDeferralLimit.count());
-            wq.on_stage_failed(stage->id(), "accept: host RAM for this job's models was not granted in "
-                + std::to_string(kHostDeferralLimit.count()) + " s on this burrow");
+            wq.on_stage_failed(stage->id(), {ErrorReason::HostFull,
+                "accept: host RAM for this job's models was not granted in "
+                + std::to_string(kHostDeferralLimit.count()) + " s on this burrow"});
             return true;
         };
         if (deferred) {
@@ -3426,9 +3435,12 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                                since = deferred ? std::optional{deferred->since} : std::nullopt] {
                 try { run_prep_on_cpu(stage, ticket, since); }
                 catch (const std::exception& e) {
-                    try { WorkQueue::instance().on_stage_failed(stage->id(), e.what()); } catch (...) {}
+                    try { WorkQueue::instance().on_stage_failed(stage->id(), failure_of(e)); } catch (...) {}
                 } catch (...) {
-                    try { WorkQueue::instance().on_stage_failed(stage->id(), "CPU preparation failed"); } catch (...) {}
+                    try {
+                        WorkQueue::instance().on_stage_failed(stage->id(),
+                            classify_failure(std::current_exception()));
+                    } catch (...) {}
                 }
                 if (counted) (load ? load_in_flight_ : bake_in_flight_).fetch_sub(1, std::memory_order_acq_rel);
                 wake();
@@ -3513,7 +3525,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // Its replays kept throwing: the stage's own failure, in the words
             // placement used when it ran the replay itself.
             ready_pool_.withdraw(stage->id());
-            wq.on_stage_failed(stage->id(), "stage planning failed: " + failed->second);
+            wq.on_stage_failed(stage->id(), with_prefix(failed->second, "stage planning failed: "));
             continue;
         }
         if (plans.building.count(stage->id())) {
@@ -3903,9 +3915,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                             return unplannable.count(lane) > 0;
                         })) {
                         ready_pool_.withdraw(original_stage->id());
-                        wq.on_stage_failed(original_stage->id(),
+                        wq.on_stage_failed(original_stage->id(), {ErrorReason::TooLargeHere,
                             "won't fit on this burrow (resolution too large for this GPU, or its plans "
-                            "could not be built): no card could build this stage's plans");
+                            "could not be built): no card could build this stage's plans"});
                     }
                     break;
                 }
@@ -4019,7 +4031,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 });
                 if (!reason.transient && only_unplannable_kept_back) {
                     ready_pool_.withdraw(original_stage->id());
-                    wq.on_stage_failed(original_stage->id(), reason.text);
+                    wq.on_stage_failed(original_stage->id(), {reason.reason, reason.text});
                 }
                 // A stage that keeps losing placement says why, once per
                 // 20 s of waiting: the stale-pool warning above names the
@@ -4212,8 +4224,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // inspects it. It must not terminate the scheduler thread or
             // overwrite the terminal result of that attempt.
             if (!terminal_job(owner))
-                wq.on_stage_failed(item.stage->id(),
-                    std::string("stage planning failed: ") + error.what());
+                wq.on_stage_failed(item.stage->id(), with_prefix(failure_of(error), "stage planning failed: "));
         }
     }
     const auto stale = ready_pool_.stale_report(std::chrono::seconds(30));
@@ -4272,8 +4283,9 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s,
         if (now - since > kHostDeferralLimit) {
             spdlog::warn("[prep] {} refused host RAM for {} s: fails, for another burrow to take ({})", s->id(),
                          std::chrono::duration_cast<std::chrono::seconds>(now - since).count(), e.what());
-            wq.on_stage_failed(s->id(), std::string("accept: host RAM for this job's models was not granted in ")
-                + std::to_string(kHostDeferralLimit.count()) + " s on this burrow (" + e.what() + ")");
+            wq.on_stage_failed(s->id(), {ErrorReason::HostFull,
+                std::string("accept: host RAM for this job's models was not granted in ")
+                + std::to_string(kHostDeferralLimit.count()) + " s on this burrow (" + e.what() + ")"});
             return;
         }
         {
@@ -4306,7 +4318,7 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s,
             return;
         }
         spdlog::error("bake-prep stage {} ({}, job {}) failed: {}", s->op_tag(), s->id(), s->job_id(), e.what());
-        wq.on_stage_failed(s->id(), std::string("bake-prep: ") + e.what());
+        wq.on_stage_failed(s->id(), with_prefix(failure_of(e), "bake-prep: "));
     }
 }
 

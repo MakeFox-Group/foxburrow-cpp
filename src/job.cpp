@@ -202,14 +202,14 @@ bool Job::transition_locked_(JobState s, std::vector<std::shared_ptr<void>>& rel
     return true;
 }
 
-bool Job::fail(std::string error) {
+bool Job::fail(Failure failure) {
     std::vector<std::shared_ptr<void>> released;
     {
         std::lock_guard lk(mu_);
         const auto cur = state_.load(std::memory_order_relaxed);
         if (cur == JobState::Done || cur == JobState::Failed || cur == JobState::Cancelled)
             return false;
-        error_ = std::move(error);
+        failure_ = std::move(failure);
         transition_locked_(JobState::Failed, released);
         wait_clock_->freeze(std::chrono::steady_clock::now());
     }
@@ -218,13 +218,9 @@ bool Job::fail(std::string error) {
     return true;
 }
 
-void Job::on_execution_failed(std::string error) {
-    WorkQueue::instance().on_job_failed(*this, std::move(error));
-}
-
 Job::TerminalSnapshot Job::terminal_snapshot() const {
     std::lock_guard lk(mu_);
-    return {state_.load(std::memory_order_relaxed), error_, timings_};
+    return {state_.load(std::memory_order_relaxed), failure_.message, failure_.reason, timings_};
 }
 
 Job::SchedulingSnapshot Job::scheduling_snapshot() const {
@@ -246,12 +242,7 @@ void Job::set_progress(double pct) {
 
 std::string Job::error_message() const {
     std::lock_guard lk(mu_);
-    return error_;
-}
-
-void Job::set_error(std::string msg) {
-    std::lock_guard lk(mu_);
-    error_ = std::move(msg);
+    return failure_.message;
 }
 
 void Job::set_pinned_gpu(int gpu_index) {

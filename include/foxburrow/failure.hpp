@@ -173,6 +173,12 @@ struct Failure {
     std::string message;   // the text the user and the logs see: unchanged from today
 };
 
+// The same failure, its text said in a caller's words first ("decompose failed: " + the text): the reason stays.
+inline Failure with_prefix(Failure failure, std::string_view prefix) {
+    failure.message.insert(0, prefix);
+    return failure;
+}
+
 // Thrown where the reason is known.
 class JobFailure : public std::runtime_error {
 public:

@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
         check(!queue.cancel(*old), "old cancellation cannot mutate replacement");
         queue.on_stage_complete(old_stage->id());
         queue.on_job_complete(*old, JobResult{{2}, "image/png", {}, 0, {}});
-        queue.on_job_failed(*old, "late old error");
+        queue.on_job_failed(*old, {foxburrow::ErrorReason::Invariant, "late old error"});
         check(queue.get_job_for_stage(old_stage->id()) == nullptr, "old stage cannot resolve replacement");
         check(replacement->state() == JobState::Queued && replacement->result().bytes.empty(),
               "old completion cannot mutate replacement");
@@ -125,7 +125,8 @@ int main(int argc, char** argv) {
         check(queue.admit_stage_dag(*failed, {failed_stage}), "failure DAG admitted");
         failed_stage->set_state(StageState::Running);
         failed_stage->set_job_result(JobResult{{8}, "image/png", {}, 0, {}});
-        queue.on_stage_failed(failed_stage->id(), "producer completion failed");
+        queue.on_stage_failed(failed_stage->id(),
+                              {foxburrow::ErrorReason::Invariant, "producer completion failed"});
         queue.on_stage_complete(failed_stage->id());
         check(failed->state() == JobState::Failed && failed->result().bytes.empty(),
               "failed completion suppresses prepared result");

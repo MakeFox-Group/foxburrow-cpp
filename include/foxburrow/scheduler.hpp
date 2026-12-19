@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "foxburrow/failure.hpp"
 #include "foxburrow/residency.hpp"
 #include <functional>
 #include <string>
@@ -128,6 +129,10 @@ struct RejectReason {
     // hold the stage by size is at rest and admits no plan of it. It is
     // waited out for a bounded time and then given for good (score_and_pick).
     bool        at_rest_only = false;
+    // What a refusal for good tells the bot (plan DESIGN 9.2): wont_fit_forever (no card here ever holds it),
+    // too_large_here (none holds it now, or a card that might is offline), op_denied, card_unavailable, or a
+    // pin's own error (request_invalid). Read only when !transient.
+    ErrorReason reason = ErrorReason::Unclassified;
 };
 
 using PlacementDecision = std::variant<Placement, RejectReason>;

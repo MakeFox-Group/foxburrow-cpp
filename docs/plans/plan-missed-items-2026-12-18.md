@@ -10377,6 +10377,75 @@ built, because it rewrites the same functions.
 - E2. `Failure` through `WorkQueue` (`on_stage_failed`, `on_job_failed`, 30 callers), `Job`, `JobFailed`,
   `TerminalSnapshot`, `TerminalRecord`, the frames (`error_reason`, `vocabularies`, feature), REST words and
   the test tools.
+  - **E1 AUDIT FIXED 12-19 (f567b9a7)**, every finding:
+    - `failure_of` reads the reason by type first and copies the text after, each guarded on its own, so an
+      allocation failure while copying keeps the reason;
+    - the CUDA string tables are scanned over codes 1-1999 instead of a second hand-kept list of enumerators. A
+      code is dropped when the runtime gives its "unrecognized" text or `error_string` gives "CUresult <n>";
+    - cuDNN NOT_INITIALIZED is `DeviceOom`, as cuBLAS's is (`cudnnCreate`'s handle allocations);
+    - `classify_failure(nullptr)` returns "no exception" without a warning;
+    - `to_wire(ErrorClass)` and `error_reason_row` are bounded;
+    - the table fits 120 columns;
+    - the CMake comment is fixed.
+    - `failure_check` now walks every named runtime and driver string, checking that each classifies as its
+      own code does, plus the boundary rule. **505 checks, 0 failed (12-19 13:36).**
+    - The audit's HIGH finding (`http_server.cpp:7532`, still calling the removed `to_string(ErrorClass)`) was
+      already gone: E2 rewrote that writer.
+    - The audit's note that cuDNN "Frontend error:" texts are all Invariant stands. Torch writes only the
+      frontend's message, never its `error_code_t`, so there is nothing typed to read.
+  - **Q2 applied: `ModelAbsent` is gone.** Unready is unknown (ruling at "Q2 (9.2's ModelUnknown and
+    ModelAbsent): ONE reason"). The slot becomes **`ModelFileUnreadable`** (wire model_not_found, FailNow). It
+    is not an intake state but a READY file the run could not open or read (758cd557's typed
+    `ModelFileUnreadable`, a `std::system_error`, classified by type in `failure_of`). It has its own reason
+    because `release_training_files` must keep a training's files for it (they may read again) and release them
+    for every other model_not_found. That test was a text search for `kModelFileUnreadable`; it is now
+    `reason != ModelFileUnreadable`.
+  - **E2 WRITTEN 12-19.**
+    - `Job::fail(Failure)`; the job keeps a `Failure`; `TerminalSnapshot` gains `reason`.
+    - `JobFailed{job_id, Failure, attempt_id}`.
+    - `TerminalRecord::failure` (optional).
+    - One writer, `put_failure(json&, const Failure&)` in `http_server.cpp`, writes `error`, `error_class` (the
+      reason's) and `error_reason` at all nine places a failure goes on the wire: job_event, result_ready, the
+      outbox terminal, the sync REST failure, and five REST refusals.
+    - The welcome has `vocabularies {error_classes, error_reasons}` and the feature `error_reason_v1`. The
+      other vocabularies are added by the steps that give them tables (E5-E7).
+    - Removed as dead (remove unused functions):
+      - `Job::set_error` and `Job::on_execution_failed` (no callers);
+      - `PreDecodeResult::error`, `deferred_failures_`, `take_execution_member_failures` and the runner's loop
+        over them. `error` was never written, so the fused batch's member-failure publication could never run.
+    - `with_prefix(Failure, prefix)` keeps a caller's "decompose failed: " style prefixes, with the inner
+      reason kept.
+    - The plan builds keep a `Failure` (`PlanBuild::error`, `PlanStatus::failed`) taken from the replay's own
+      throw.
+    - `RejectReason` carries an `ErrorReason`, set where `scheduler.cpp` makes each refusal:
+      - `WontFitForever` for "fits any card's arena on this burrow" with no card offline;
+      - `TooLargeHere` with a card offline, or when plans could not be built;
+      - `OpDenied` (a lane's deny_ops) or `CardUnavailable` (every other lane-state refusal);
+      - `RequestInvalid` for a pin's own error.
+    - The REST refusals: `bad_params` → `request_invalid` (param_invalid); the pixel ceiling →
+      `too_large_here`; a training request no card here may take → `accept_refused`; no lane at all →
+      `wont_fit_forever`; no tagger → `accept_refused`; deny_ops → `op_denied`.
+      - The design's "wont_fit → capacity with too_large_here" contradicted the table, where too_large_here is
+        oom_hard. The class is always the reason's, from the one table, so the pixel ceiling answers oom_hard.
+        Only the test tools read REST classes: `test_8_3_error_class.sh` expects oom_hard for an over-size job,
+        and gets it. No tool read the old REST words (`bad_params`, `wont_fit`, `op_denied`): the tools' "wont_fit"
+        reads are claim refusal `code`s.
+    - The test tools: `run_testset.py` records `error_reason` beside `error_class`;
+      `test_8_3_error_class.sh` greps `wire_words.hpp`, where the class words now live.
+  - **Deliberate class corrections made in E2** (each was a text that fell through to a wrong rule; listed with
+    the design's three):
+    - **Placement refusals of a lane's state:** an incompatible whole-job reservation, "not this training job's
+      card", all candidates offline, Gpus not initialised, no GPUs. All but the last three read param_invalid by
+      the "cuda" catch-all (the lane tag "(cuda:N)" is in the text), which ended the user's job for a card's
+      state. They become `CardUnavailable` (capacity).
+    - **`pinned_gpu offline`:** retryable → `CardUnavailable` (capacity).
+    - **"its built plans could not be read at placement on cuda N":** param_invalid (the "cuda" catch-all) →
+      `Invariant` (retryable). It is the engine's defect.
+    - **A runner that exited before queued work started** ("GPU execution thread exited ..."): retryable →
+      `CardUnavailable`.
+    - **"GPU completion failed; resource ownership retained"** (the card is poisoned and taken offline):
+      retryable → `CardContextDead` (capacity).
+    - **"accept: host RAM ... not granted"** stays capacity, as `HostFull`.
 - E3. Typed throws: the "reason attached" table, Appendix A's 26 converted sites, `HostCapacityUnavailable`/
   `CancelledSignal`/`NonFiniteConditioning`/`TrainPicturesMissing` on `JobFailure`. The script (`grep` of every
   `throw` in execution code whose text matches one of `classify_error`'s generic words) produces the list for
@@ -10410,9 +10479,9 @@ built, because it rewrites the same functions.
 
 Engine tests run on glucose with its daemon on the new build; bot tests on the test bot through Arden.
 
-- **T1, the table** (`tests/failure_check.cpp`, under a second): each `ErrorReason` has one row; `to_wire` and
-  `error_reason_from_wire` round-trip every reason; an unknown word gives `nullopt`; `wire_class` of each reason
-  equals the "Today" column.
+- **T1, the table** (`tests/failure_check.cpp`, under a second): each `ErrorReason` has one row; every word is
+  lower_snake and unique (no parser exists to round-trip: E1 decision); `wire_class` of each reason equals the
+  "Today" column, written out in the check. **PASSED 12-19 13:30** (261 checks, 0 failed, with T2 and T4a).
 - **T2, the classifier** (same tool): one case per branch of `classify_failure`: a `JobFailure` of each reason;
   `ArenaOutOfMemory` with `budget` → capacity and with `map_failed`/`none` → byte-gate; a
   `c10::OutOfMemoryError`; `c10::AcceleratorError` with codes 2, 700, 710, 999, 46, 9 (invalid configuration);

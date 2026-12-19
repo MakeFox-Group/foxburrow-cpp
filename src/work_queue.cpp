@@ -895,7 +895,7 @@ bool WorkQueue::requeue_stage(const StageId& id) {
     return true;
 }
 
-void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
+void WorkQueue::on_stage_failed(const StageId& id, Failure failure) {
     EventBus* bus = nullptr;
     foxburrow::StageBus* sb = nullptr;
     JobId job_id;
@@ -914,7 +914,7 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
     std::vector<std::shared_ptr<Stage>> job_stages;
     bool job_now_failed = false;
     std::uint64_t attempt_id = 0;
-    std::string err_copy;
+    Failure job_failure;
     {
         std::lock_guard lk(mu_);
         auto it = stages_.find(id);
@@ -931,7 +931,7 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
             if (owner_state == JobState::Done || owner_state == JobState::Failed
                 || owner_state == JobState::Cancelled) return;
         }
-        it->second.stage->set_error(error);
+        it->second.stage->set_error(failure.message);
         it->second.stage->set_state(StageState::Failed);
         job_id = it->second.stage->job_id();
 
@@ -987,8 +987,8 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
             const JobState jst = j->second->state();
             if (jst != JobState::Failed && jst != JobState::Done
                                         && jst != JobState::Cancelled) {
-                if (!j->second->fail("stage " + id + " failed: " + error)) return;
-                err_copy = j->second->error_message();
+                job_failure = {failure.reason, "stage " + id + " failed: " + failure.message};
+                if (!j->second->fail(job_failure)) return;
                 job_now_failed = true;
                 attempt_id = j->second->attempt_id();
                 // B2: drop this job's decomposition INDEX (mirroring cancel()/reap_terminal) so a later
@@ -1026,14 +1026,11 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
     // refcounts can run destructors we do not want under the queue lock.
     for (const auto& s : job_stages) if (s) s->clear_input_cache();
     if (bus) {
-        bus->publish(StageFailed{id, job_id, std::move(error)});
+        bus->publish(StageFailed{id, job_id, std::move(failure.message)});
         for (const auto& [sid, jid] : cascaded_failed) {
             bus->publish(StageFailed{sid, jid, "cascade from " + id});
         }
-        if (job_now_failed) {
-            const ErrorClass ec = classify_error(err_copy);
-            bus->publish(JobFailed{job_id, std::move(err_copy), ec, attempt_id});
-        }
+        if (job_now_failed) bus->publish(JobFailed{job_id, std::move(job_failure), attempt_id});
     }
 }
 
@@ -1210,9 +1207,8 @@ void WorkQueue::on_job_complete(const Job& expected_attempt, JobResult result) {
     }
 }
 
-void WorkQueue::on_job_failed(const Job& expected_attempt, std::string error) {
+void WorkQueue::on_job_failed(const Job& expected_attempt, Failure failure) {
     const auto& id = expected_attempt.id();
-    std::string err_copy;
     EventBus* bus = nullptr;
     foxburrow::StageBus* sb = nullptr;
     std::vector<StageId> job_stage_ids;   // captured only when THIS call fails the job
@@ -1230,7 +1226,7 @@ void WorkQueue::on_job_failed(const Job& expected_attempt, std::string error) {
         if (it->second->state() != JobState::Failed
             && it->second->state() != JobState::Done
             && it->second->state() != JobState::Cancelled) {
-            if (!it->second->fail(error)) return;
+            if (!it->second->fail(failure)) return;
             became_failed = true;
             auto sit = stages_by_job_.find(id);
             if (sit != stages_by_job_.end()) {
@@ -1264,7 +1260,6 @@ void WorkQueue::on_job_failed(const Job& expected_attempt, std::string error) {
                 stages_by_job_.erase(sit);
             }
         }
-        err_copy = it->second->error_message();
         bus = bus_;
         sb = stage_bus_;
     }
@@ -1280,10 +1275,7 @@ void WorkQueue::on_job_failed(const Job& expected_attempt, std::string error) {
     // are separate: clear_stages frees the bus, clear_input_cache frees the
     // OOM-retry cache, and only the runner's success path ever called the latter.
     for (const auto& s : job_stages) if (s) s->clear_input_cache();
-    if (bus && became_failed) {
-        const ErrorClass ec = classify_error(err_copy);
-        bus->publish(JobFailed{id, std::move(err_copy), ec, expected_attempt.attempt_id()});
-    }
+    if (bus && became_failed) bus->publish(JobFailed{id, std::move(failure), expected_attempt.attempt_id()});
 }
 
 bool WorkQueue::release_result(const JobId& id, std::uint64_t expected_revision) {
@@ -1392,7 +1384,7 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
     struct Reaped {
         JobId                id;
         std::uint64_t        attempt_id = 0;
-        std::string          error;
+        Failure              failure;    // schedule_stall or run_stall, with the watchdog's text
         std::vector<StageId> stages;     // ids to clear_stages + StageCancel
         // …and the Stage objects, to release their take_or_cached input caches.
         // This was the ONE terminal door left out when the other three
@@ -1542,7 +1534,8 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
             // so reporting "no stage ever started" off that flag alone stamped
             // it on jobs whose stages had plainly run, sending an operator to
             // look for an admission bug that is not there.
-            r.error = "stall watchdog: "
+            r.failure.reason = have_running ? ErrorReason::RunStall : ErrorReason::ScheduleStall;
+            r.failure.message = "stall watchdog: "
                     + (!have_running
                          ? (any_stage_ran
                               ? "no stage started for > " + std::to_string(effective.count())
@@ -1553,7 +1546,7 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
                            + std::to_string(effective.count()) + "s");
             // Atomic runners can finish outside mu_. If their terminal won,
             // do not cascade or publish a watchdog failure for completed work.
-            if (!job->fail(r.error)) continue;
+            if (!job->fail(r.failure)) continue;
             // Cascade-cancel its not-yet-terminal Stages (mirrors cancel()).
             auto sit = stages_by_job_.find(id);
             if (sit != stages_by_job_.end()) {
@@ -1597,8 +1590,7 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
         for (const auto& s : r.stage_ptrs) if (s) s->clear_input_cache();
     if (bus) {
         for (auto& r : reaped) {
-            const ErrorClass ec = classify_error(r.error);
-            bus->publish(JobFailed{r.id, r.error, ec, r.attempt_id});
+            bus->publish(JobFailed{r.id, r.failure, r.attempt_id});
             for (const auto& sid : r.stages) {
                 bus->publish(StageCancelled{sid, r.id});
             }

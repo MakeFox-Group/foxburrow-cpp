@@ -429,7 +429,6 @@ public:
         torch::Tensor x_final;     // CPU, shape [1, 4, H/8, W/8]
         int width  = 0;
         int height = 0;
-        std::string error;         // fused member-local validation failure
     };
 
     struct EncodedPrompt {

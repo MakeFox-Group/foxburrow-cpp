@@ -103,8 +103,7 @@ namespace foxburrow {
 
 namespace {
 
-void fail_execution_members(const std::shared_ptr<Stage>& stage,
-                            const std::string& reason) {
+void fail_execution_members(const std::shared_ptr<Stage>& stage, const Failure& reason) {
     if (!stage) return;
     const auto members = stage->composite_members();
     if (members.empty()) {
@@ -255,7 +254,8 @@ void GpuRunner::fail_pending(const char* reason) noexcept {
         // These items never entered loop's execution scope or submitted CUDA
         // work. Retire their exact attempt after dropping the inbox lock;
         // cancellation alone cannot release a dead runner's physical claims.
-        try { fail_execution_members(stage, reason); } catch (...) {}
+        // (the card's runner is gone: the job goes to a card that has one)
+        try { fail_execution_members(stage, {ErrorReason::CardUnavailable, reason}); } catch (...) {}
         try {
             lane_.card().mark_job_reservation_terminal(stage->job_id(), stage->attempt_id());
             lane_.card().release_stage_claim(stage->id());
@@ -403,7 +403,7 @@ void GpuRunner::loop() {
             std::vector<std::shared_ptr<PreparedHostStorage>> host_preparations{};
             bool success = false;
             bool retry = false;
-            std::string retry_error{};
+            Failure retry_error{};
             double observed_compute_ms = 0.0;
             ~ClaimCompletion() noexcept {
                 try {
@@ -434,8 +434,8 @@ void GpuRunner::loop() {
                     try { lane.card().go_offline("stage claim completion failed", false); } catch (...) {}
                     success = false;
                     retry = false;
-                    try { fail_execution_members(stage,
-                        "GPU completion failed; resource ownership retained"); } catch (...) {}
+                    try { fail_execution_members(stage, {ErrorReason::CardContextDead,
+                        "GPU completion failed; resource ownership retained"}); } catch (...) {}
                 }
                 lane.set_ready();
                 if (retry) {
@@ -450,8 +450,8 @@ void GpuRunner::loop() {
                                     WorkQueue::instance().on_stage_failed(member->id(), retry_error);
                         }
                     } catch (...) {
-                        try { fail_execution_members(stage,
-                            "stage requeue publication failed after completion"); } catch (...) {}
+                        try { fail_execution_members(stage, {ErrorReason::Invariant,
+                            "stage requeue publication failed after completion"}); } catch (...) {}
                     }
                 }
                 if (success) {
@@ -959,22 +959,6 @@ void GpuRunner::loop() {
                                  std::min<std::int64_t>(overlap_ms, wall_ms),
                                  vram_wait_ms, alloc_ms);
                 }
-                // The accounting scope closes after stage-local cleanup on both
-                // paths. A member may already be terminal when that work is recorded.
-                // ClaimCompletion skips failed members and completes finite survivors.
-                for (auto& [member_id, error] : stage.take_execution_member_failures()) {
-                    try {
-                        WorkQueue::instance().on_stage_failed(member_id, std::move(error));
-                    } catch (const std::exception& publication_error) {
-                        try { spdlog::error(
-                            "[gpu-{}] member {} failure publication failed after timing: {}",
-                            lane_.index(), member_id, publication_error.what()); } catch (...) {}
-                    } catch (...) {
-                        try { spdlog::error(
-                            "[gpu-{}] member {} failure publication failed after timing",
-                            lane_.index(), member_id); } catch (...) {}
-                    }
-                }
                 // Publication waits until every stage-local guard is destroyed,
                 // CUDA completion is established, the physical claim is released,
                 // and this lane is eligible for the dependent stage.
@@ -1066,8 +1050,9 @@ void GpuRunner::loop() {
             spdlog::warn("[gpu-{}] host pool full during a GPU stage — bouncing job {} stage {} as "
                          "capacity ({})", lane_.index(), w->job_id(), w->op_tag(), e.what());
             if (auto* sp = &w)
-                fail_execution_members(*sp, std::string("capacity: host pool could not seat this "
-                    "stage now (host RAM full) — reassign to another burrow: ") + e.what());
+                fail_execution_members(*sp, {ErrorReason::HostFull,
+                    std::string("capacity: host pool could not seat this "
+                    "stage now (host RAM full) — reassign to another burrow: ") + e.what()});
         } catch (const std::bad_alloc&) {
             // D45: HOST capacity, not VRAM. bad_alloc's what() is
             // "std::bad_alloc" — it matches none of the is_oom() strings, so
@@ -1103,7 +1088,7 @@ void GpuRunner::loop() {
                           lane_.index(), avail_kb >> 10, rss_kb >> 10);
             const char* reason = "host_capacity: host memory exhausted (std::bad_alloc)";
             if (auto* sp = &w) {
-                fail_execution_members(*sp, reason);
+                fail_execution_members(*sp, {ErrorReason::HostFull, reason});
             }
             // No record_error(): host exhaustion is machine-wide pressure,
             // not evidence against this card's health score.
@@ -1134,6 +1119,7 @@ void GpuRunner::loop() {
             // with an illegal-address fault left the card Online because
             // the offline gate tested the first exception (round-5 audit).
             std::string cls_msg = e.what();
+            foxburrow::Failure cls_failure = foxburrow::failure_of(e);   // (its reason, beside cls_msg)
             // A DEAD-CARD refusal (Arena::allocate's typed abandoned_ guard →
             // "memory is poisoned (dying context)"). Not an OOM by text, so
             // it skipped the OOM recovery and the local re-queue and failed
@@ -1380,6 +1366,7 @@ void GpuRunner::loop() {
                         cls_oom       = is_oom(e2);
                         cls_byte_gate = is_byte_gate(e2);
                         cls_msg       = e2.what();
+                        cls_failure   = foxburrow::failure_of(e2);
                         cls_dead      = dead_card_text(cls_msg);
                         spdlog::warn("[gpu-{}] stage {} retry attempt {} failed: {} — "
                                      "escalating (torch → re-queue → bounce)",
@@ -1491,6 +1478,7 @@ void GpuRunner::loop() {
                         cls_oom       = is_oom(e3);
                         cls_byte_gate = is_byte_gate(e3);
                         cls_msg       = e3.what();
+                        cls_failure   = foxburrow::failure_of(e3);
                         cls_dead      = dead_card_text(cls_msg);
                         // Truthful on denial (gate #5 B3): a cooldown-denied
                         // torch left the card exactly as the ladder found it,
@@ -1633,7 +1621,7 @@ void GpuRunner::loop() {
                                  cls_msg.substr(0, std::min<std::size_t>(cls_msg.size(), 200)));
                     cls_dead = true;
                 }
-                std::string fail_msg = cls_msg;
+                foxburrow::Failure fail_msg = cls_failure;
                 // A stage whose LAST failure was a device fault is in the
                 // same position as a dead-card stage: its cached inputs sit
                 // on a card whose context is poisoned, and migrating them
@@ -1691,12 +1679,14 @@ void GpuRunner::loop() {
                         // other terminal class raised during the retry keeps its
                         // class instead of fifteen capacity re-routes.
                         if (cls_dead)
-                            fail_msg = "capacity: this card's CUDA context died "
-                                       "(arena abandoned) — reassign to another burrow";
+                            fail_msg = {foxburrow::ErrorReason::CardContextDead,
+                                        "capacity: this card's CUDA context died "
+                                        "(arena abandoned) — reassign to another burrow"};
                         else if (cls_oom)
-                            fail_msg = "capacity: card could not seat this stage now "
-                                       "(transient co-residency/fragmentation) — "
-                                       "reassign to another burrow";
+                            fail_msg = {foxburrow::ErrorReason::CardFull,
+                                        "capacity: card could not seat this stage now "
+                                        "(transient co-residency/fragmentation) — "
+                                        "reassign to another burrow"};
                         // else: cls_msg stands (fault / terminal), true class.
                     }
                 }
@@ -1768,7 +1758,7 @@ void GpuRunner::loop() {
             spdlog::error("[gpu-{}] runner: work failed with unknown exception",
                           lane_.index());
             if (auto* sp = &w) {
-                fail_execution_members(*sp, "unknown");
+                fail_execution_members(*sp, foxburrow::classify_failure(std::current_exception()));
             }
             lane_.card().record_error();
         }

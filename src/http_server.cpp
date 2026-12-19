@@ -399,11 +399,18 @@ nlohmann::json attempt_epoch_field(foxburrow::Epoch epoch) {
     if (epoch.gen != 0 || epoch.seq != 0) extra["attempt_epoch"] = {{"gen", epoch.gen}, {"seq", epoch.seq}};
     return extra;
 }
+// A failure on the wire, everywhere one is written (job_event, result_ready, the outbox terminal, the REST
+// answers): its unchanged text, the class the bot has always switched on (the reason's, failure.hpp's table)
+// and the reason itself (plan DESIGN 9.2: additive, an older bot ignores it).
+void put_failure(nlohmann::json& out, const foxburrow::Failure& failure) {
+    out["error"]        = failure.message;
+    out["error_class"]  = std::string(foxburrow::to_wire(foxburrow::wire_class(failure.reason)));
+    out["error_reason"] = std::string(foxburrow::to_wire(failure.reason));
+}
 struct TerminalRecord {
     std::string terminal_token;
     std::string state;         // "done" / "failed" / "cancelled"
-    std::string error;         // failed only
-    std::string error_class;   // failed only
+    std::optional<foxburrow::Failure> failure;   // failed only: its text, class (by the reason) and reason
     // The ACCEPTED CLAIM epoch of the attempt this terminal describes,
     // captured from the fence's accepted claim before it becomes the floor,
     // CRITICAL). The bot compares it against the epoch of the attempt it is
@@ -445,7 +452,7 @@ foxburrow::Epoch fence_epoch(const std::string& job_id) {
 
 void outbox_note_terminal(const std::string& job_id, std::string state,
                           foxburrow::Epoch attempt, std::int64_t waited_ms, std::int64_t served_ms,
-                          std::string error = {}, std::string error_class = {}) {
+                          std::optional<foxburrow::Failure> failure = std::nullopt) {
     // Only bot claims participate in reconnect reconciliation and carry a real
     // epoch. REST and direct WS submissions deliver through their own retained
     // result contract; inserting them here filled the bounded bot outbox with
@@ -476,9 +483,7 @@ void outbox_note_terminal(const std::string& job_id, std::string state,
     }
     g_term_outbox[job_id] = TerminalRecord{
         foxburrow::delivery_token(ws_instance_id() + ":terminal", ++g_terminal_revision),
-        std::move(state), std::move(error),
-                                           std::move(error_class),
-                                           attempt.gen, attempt.seq, waited_ms, served_ms};
+        std::move(state), std::move(failure), attempt.gen, attempt.seq, waited_ms, served_ms};
 }
 
 void outbox_clear(const std::string& job_id) {
@@ -597,8 +602,7 @@ void append_terminal_outbox(nlohmann::json& out) {
             {"epoch_seq", rec.epoch_seq},
             {"terminal_token", rec.terminal_token},
         };
-        if (!rec.error.empty()) terminal["error"] = rec.error;
-        if (!rec.error_class.empty()) terminal["error_class"] = rec.error_class;
+        if (rec.failure) put_failure(terminal, *rec.failure);
         if (rec.waited_ms >= 0) terminal["waited_ms"] = rec.waited_ms;
         if (rec.served_ms >= 0) terminal["served_ms"] = rec.served_ms;
         terms.push_back(std::move(terminal));
@@ -2512,14 +2516,12 @@ void ws_push_result_ready(WSSession& session,
     const auto terminal = j->terminal_snapshot();
     const auto state = terminal.state;
     if (state == foxburrow::JobState::Failed) {
-        const std::string& err = terminal.error;
-        meta["ok"]    = false;
-        meta["error"] = err;
+        meta["ok"] = false;
         // E#32: carry error_class on result_ready too (job_event{failed} already does). The bot's
         // GpuFault branch on the result path was otherwise dead — a result_ready-first failure (no
-        // preceding job_event) would classify as retryable and never trip burrow-down. Derived from the
-        // message the same way on_job_failed classifies it, so both wires agree.
-        meta["error_class"] = std::string(foxburrow::to_wire(foxburrow::classify_error(err)));
+        // preceding job_event) would classify as retryable and never trip burrow-down. The job's own
+        // reason, the one JobFailed carried, so both wires agree.
+        put_failure(meta, {terminal.reason, terminal.error});
         session.push_json(meta);
         return;
     }
@@ -6867,6 +6869,13 @@ void handle_one_request(
                         // mismatch logs a loud warning.
                         nlohmann::json ec_list = nlohmann::json::array();
                         for (const auto& row : foxburrow::kErrorClassWords) ec_list.push_back(std::string(row.word));
+                        // EVERY VOCABULARY THIS DAEMON WRITES, each from its own word table (plan DESIGN 9.2 §7):
+                        // the bot checks each against its own enum once per burrow. `error_classes` stays at the
+                        // top level too, for bots before error_reason_v1.
+                        nlohmann::json reason_list = nlohmann::json::array();
+                        for (const auto& row : foxburrow::kErrorReasons) reason_list.push_back(std::string(row.word));
+                        welcome["vocabularies"] = {{"error_classes", ec_list},
+                                                   {"error_reasons", std::move(reason_list)}};
                         welcome["error_classes"] = std::move(ec_list);
                         // FEATURE ADVERT: the additive frames/fields this
                         // daemon speaks, so a bot gates each new behaviour on
@@ -6899,7 +6908,10 @@ void handle_one_request(
                                  "train_pictures",
                                  // The ownership lists (welcome, status_update) carry kept_results:
                                  // the finished jobs whose result has not been acknowledged.
-                                 "kept_results"});
+                                 "kept_results",
+                                 // Every failure (job_event, result_ready, the outbox terminal, REST) carries
+                                 // `error_reason` beside error/error_class; the welcome carries `vocabularies`.
+                                 "error_reason_v1"});
                             // hint / cold_model only where a hint read can
                             // actually START: a warm never takes the loader
                             // gate's last permit (accepted work never waits
@@ -7431,9 +7443,8 @@ void handle_one_request(
                                     r.set(http::field::content_type, "application/json");
                                     r.set(http::field::server, "foxburrow-cpp");
                                     nlohmann::json body;
-                                    body["status"]      = "rejected";
-                                    body["error"]       = e.what();
-                                    body["error_class"] = "bad_params";
+                                    body["status"] = "rejected";
+                                    put_failure(body, {foxburrow::ErrorReason::RequestInvalid, e.what()});
                                     r.body() = body.dump();
                                     r.prepare_payload();
                                     write_http(socket, r, ec);
@@ -7450,9 +7461,9 @@ void handle_one_request(
                                     r.set(http::field::server, "foxburrow-cpp");
                                     r.set("X-Foxburrow-Reject", "wont-fit");
                                     nlohmann::json e;
-                                    e["status"]      = "rejected";
-                                    e["error"]       = "image too large for any GPU on this burrow";
-                                    e["error_class"] = "wont_fit";
+                                    e["status"] = "rejected";
+                                    put_failure(e, {foxburrow::ErrorReason::TooLargeHere,
+                                                    "image too large for any GPU on this burrow"});
                                     r.body() = e.dump();
                                     r.prepare_payload();
                                     write_http(socket, r, ec);
@@ -7483,9 +7494,12 @@ void handle_one_request(
                                 r.set(http::field::server, "foxburrow-cpp");
                                 r.set("X-Foxburrow-Reject", never.empty() ? "wont-fit" : "wont-fit-forever");
                                 nlohmann::json e;
-                                e["status"]      = "rejected";
-                                e["error"]       = held;
-                                e["error_class"] = never.empty() ? "wont_fit" : "wont_fit_forever";
+                                e["status"] = "rejected";
+                                // (no lane for the job at all: no card here ever runs it; a training request
+                                // no card here may train now: the same accept refusal a claim gets)
+                                put_failure(e, {never.empty() ? foxburrow::ErrorReason::AcceptRefused
+                                                              : foxburrow::ErrorReason::WontFitForever,
+                                                held});
                                 r.body() = e.dump();
                                 r.prepare_payload();
                                 write_http(socket, r, ec);
@@ -7518,21 +7532,12 @@ void handle_one_request(
                                 nlohmann::json e;
                                 e["status"] = (s == foxburrow::JobState::Failed
                                                ? "failed" : "timeout");
-                                e["error"]  = terminal.error;
+                                if (s == foxburrow::JobState::Failed) put_failure(e, {terminal.reason, terminal.error});
+                                else e["error"] = terminal.error;
                                 e["job_id"] = j->id();
                                 e["location"] = "/api/v1/jobs/" + j->id();
                                 r.set(http::field::location, "/api/v1/jobs/" + j->id());
                                 r.set("X-Job-Id", j->id());
-                                // EXPECTATIONS §8: error_class drives the
-                                // caller's retry vs fail-fast decision. WS
-                                // job_event already carries it; REST sync
-                                // callers need it too so they can mirror
-                                // the bot's retry logic.
-                                if (s == foxburrow::JobState::Failed) {
-                                    const auto ec_str = foxburrow::to_string(
-                                        foxburrow::classify_error(terminal.error));
-                                    e["error_class"] = std::string(ec_str);
-                                }
                                 r.body() = json_dump(e);
                                 r.prepare_payload();
                                 write_http(socket, r, ec);
@@ -7589,9 +7594,9 @@ void handle_one_request(
                             r.set(http::field::server, "foxburrow-cpp");
                             r.set("X-Foxburrow-Reject", "wont-fit");
                             nlohmann::json e;
-                            e["status"]      = "rejected";
-                            e["error"]       = "tag: no tagger is available on this burrow right now";
-                            e["error_class"] = "wont_fit";
+                            e["status"] = "rejected";
+                            put_failure(e, {foxburrow::ErrorReason::AcceptRefused,
+                                            "tag: no tagger is available on this burrow right now"});
                             r.body() = e.dump();
                             r.prepare_payload();
                             write_http(socket, r, ec);
@@ -7743,10 +7748,10 @@ void handle_one_request(
                                     http::response<http::string_body> r{
                                         http::status::service_unavailable, req.version()};
                                     r.set(http::field::content_type, "application/json");
-                                    r.body() = nlohmann::json{
-                                        {"error", "pinned GPU denies this op (deny_ops)"},
-                                        {"error_class", "op_denied"},
-                                        {"status", "rejected"}}.dump();
+                                    nlohmann::json denied{{"status", "rejected"}};
+                                    put_failure(denied, {foxburrow::ErrorReason::OpDenied,
+                                                         "pinned GPU denies this op (deny_ops)"});
+                                    r.body() = denied.dump();
                                     r.prepare_payload();
                                     write_http(socket, r, ec);
                                     if (ec || !req.keep_alive()) break;
@@ -9481,8 +9486,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["job_id"]      = ev.job_id;
         f["kind"]        = kind;
         f["new_state"]   = "failed";
-        f["error"]       = ev.error;
-        f["error_class"] = std::string(foxburrow::to_wire(ev.error_class));
+        put_failure(f, ev.failure);
         f["waited_ms"]   = waited_here_ms(*j);
         f["served_ms"]   = served_here_ms(*j);
         if (const auto named = attempt_epoch_field(term_epoch); named.is_object()) f.update(named);
@@ -9501,17 +9505,17 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             }
         }
         // After the live delivery — see the JobDone note (audit HIGH).
-        outbox_note_terminal(ev.job_id, "failed", term_epoch, waited_here_ms(*j), served_here_ms(*j), ev.error,
-                             std::string(foxburrow::to_wire(ev.error_class)));
+        outbox_note_terminal(ev.job_id, "failed", term_epoch, waited_here_ms(*j), served_here_ms(*j), ev.failure);
         // A failure a retry could resume keeps the dataset and the committed
         // state; one that no retry can change releases them now. (A model file
         // this burrow could not READ is no such failure: it may read again, an
         // I/O error or a permission put right, and a resumed training must still
         // find its state: model_file_unreadable.hpp.)
-        if (ev.error_class == foxburrow::ErrorClass::ParamInvalid ||
-            (ev.error_class == foxburrow::ErrorClass::ModelNotFound &&
-             ev.error.find(foxburrow::kModelFileUnreadable) == std::string::npos) ||
-            ev.error_class == foxburrow::ErrorClass::Cancelled)
+        const auto failed_class = foxburrow::wire_class(ev.failure.reason);
+        if (failed_class == foxburrow::ErrorClass::ParamInvalid ||
+            (failed_class == foxburrow::ErrorClass::ModelNotFound &&
+             ev.failure.reason != foxburrow::ErrorReason::ModelFileUnreadable) ||
+            failed_class == foxburrow::ErrorClass::Cancelled)
             release_training_files(j);
         StatusBroadcaster::get().notify_dirty();
     });

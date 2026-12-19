@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "foxburrow/failure.hpp"  // Failure (JobFailed)
 #include "foxburrow/model.hpp"  // ModelRef
 #include "foxburrow/stage_kind.hpp"  // StageKind (stage-timing records)
 #include "foxburrow/wire_words.hpp"  // ErrorClass
@@ -394,8 +395,7 @@ struct JobDone {
 
 struct JobFailed {
     std::string job_id;
-    std::string error;
-    ErrorClass  error_class = ErrorClass::Unknown;
+    Failure failure;                // the reason and the text; the wire class is the reason's (failure.hpp)
     std::uint64_t attempt_id = 0;   // immutable local Job identity, not its reusable public ID
 };
 

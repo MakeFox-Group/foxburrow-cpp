@@ -331,7 +331,8 @@ async def attempt(job, url, job_id, req_id, deadline, payload, on_accepted=None)
                     if event.get("ok") is not True:
                         return {"status": "error", "accepted": True,
                                 "error": event.get("error", event.get("reason", "job failed")),
-                                "error_class": event.get("error_class"), "stages": stages}
+                                "error_class": event.get("error_class"),
+                                "error_reason": event.get("error_reason"), "stages": stages}
                     if event.get("result") is not None:
                         artifact = await asyncio.to_thread(
                             validate_inline_result, job, job_id, event["result"])

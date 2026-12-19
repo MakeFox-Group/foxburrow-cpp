@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "foxburrow/failure.hpp"
 #include "foxburrow/job_params.hpp"   // legacy per-kind Params
 
 #include "foxburrow/gpu.hpp"
@@ -151,22 +152,22 @@ public:
     // is final and can never be overwritten by a live one (D#6). Callers moving a job to a LIVE state
     // (Running/Assigned) check the return and skip the now-moot admit/push when it comes back false.
     bool             set_state(JobState s);
-    // Publish the failure reason and terminal state together, before dropping holds.
-    bool             fail(std::string error);
+    // Publish the failure and terminal state together, before dropping holds.
+    bool             fail(Failure failure);
     // Waits until the job is terminal (Done, Failed or Cancelled) or the
     // deadline passes; returns the state then. For in-process submitters (the
     // LLM endpoint's image encodes), which wait without polling.
     JobState         wait_terminal(std::chrono::steady_clock::time_point deadline) const;
     struct TerminalSnapshot {
         JobState state;
-        std::string error;
+        std::string error;                                 // the failure's message (failed only)
+        ErrorReason reason = ErrorReason::Unclassified;    // the failure's reason (failed only)
         JobTimings timings;
     };
     TerminalSnapshot terminal_snapshot() const;
     double           progress_pct() const { return progress_.load(std::memory_order_acquire); }
     void             set_progress(double pct);
     std::string      error_message() const;
-    void             set_error(std::string msg);
     std::optional<int> pinned_gpu() const { return scheduling_snapshot().pinned_gpu; }
     void             set_pinned_gpu(int gpu_index);
     void             set_service_tier(ServiceTier t) { std::lock_guard lk(mu_); service_tier_ = t; }
@@ -293,9 +294,6 @@ public:
     // Every job declares its complete dependency graph before GPU execution.
     virtual std::vector<std::shared_ptr<Stage>>
         decompose(const StageDecomposerCtx& ctx) = 0;
-    // The runner calls this only after recovery has chosen the final failure
-    // class. Transient execution wrappers fan it out to their public members.
-    virtual void on_execution_failed(std::string error);
 
 private:
     JobId             id_;
@@ -313,7 +311,7 @@ private:
     int                   home_gpu_ = -1;
     JobTimings            timings_{};
     std::shared_ptr<JobWaitClock> wait_clock_;   // (never null; its own lock)
-    std::string           error_;
+    Failure               failure_;   // set once, by fail()
     JobResult             result_;
     std::vector<std::shared_ptr<void>> holds_;   // host-cache holds, see add_hold
     mutable std::mutex    mu_;   // protects transitions, scheduling metadata, timings, error, result, holds

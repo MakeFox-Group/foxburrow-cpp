@@ -1741,10 +1741,10 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
             if (!fresh && entry->second.next > now) continue;   // (once a cohort and card)
             entry->second.next = never;
         }
-        const auto again = [&] {
+        const auto again = [&](std::chrono::milliseconds after) {
             std::lock_guard lock(plan_mu_);
             if (const auto entry = cohort_ahead_asked_.find(asked); entry != cohort_ahead_asked_.end())
-                entry->second.next = now + retry;
+                entry->second.next = now + after;
         };
         try {
             // (a composite reads its members' requests and conditioning, which a peer has from its text
@@ -1769,21 +1769,17 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
                 }
             }
             // (its key being built for another cohort: asked again shortly. Refused, the key given up until a
-            //  cohort reads it: asked again after a second, by when one may have)
+            //  cohort reads it -- this card has a lane and planning runs, or the pass had ended above: asked
+            //  again after a second, by when one may have)
             switch (build_detached(composite, std::move(inputs), cuda, std::move(members), &asked)) {
                 case DetachedAsk::Queued: break;
-                case DetachedAsk::Busy: again(); break;
-                case DetachedAsk::Refused: {
-                    std::lock_guard lock(plan_mu_);
-                    if (const auto entry = cohort_ahead_asked_.find(asked); entry != cohort_ahead_asked_.end())
-                        entry->second.next = now + std::chrono::seconds(1);
-                    break;
-                }
+                case DetachedAsk::Busy: again(retry); break;
+                case DetachedAsk::Refused: again(std::chrono::seconds(1)); break;
             }
         } catch (const SdxlCohortUnavailable& unavailable) {
             // (a peer whose conditioning is not published yet)
             spdlog::debug("[plan-build] cohort ahead not asked: {}", unavailable.what());
-            again();
+            again(retry);
         } catch (const std::exception& error) {
             // (nothing of a build made ahead may end the pass: said once, this cohort is not asked again)
             spdlog::warn("[plan-build] cohort ahead could not be asked: {}", error.what());
@@ -2161,9 +2157,9 @@ void SchedulerDriver::plan_worker() {
             task = {};   // (the stage, its members and inputs let go outside the lock)
             std::shared_ptr<const PlanBook> replaced;   // (let go outside the lock)
             // (the key's other answers kept beside this build's: other cohorts' sizes and layouts. Copied
-            //  outside the lock from the book the key has now; one that has changed by the time this build's
-            //  is put in its place -- a second build of the key, after a card's builds were written off -- is
-            //  read again there)
+            //  outside the lock from the book the key has; should the key have another by then -- a second
+            //  build of it, after a card's builds were written off -- that one is copied too, until the book
+            //  last copied is the one this build's replaces. Only the comparison and the exchange are locked.)
             std::shared_ptr<const PlanBook> kept;
             const auto keep = [&](const PlanBook& other) {
                 try {
@@ -2176,13 +2172,16 @@ void SchedulerDriver::plan_worker() {
                                  error.what());
                 }
             };
-            if (book && !book->answers.empty()) {
+            for (;;) {
                 lock.lock();
-                if (const auto found = composite_books_.find(key); found != composite_books_.end()) kept = found->second;
+                if (!book || book->answers.empty()) break;
+                const auto found = composite_books_.find(key);
+                auto now_kept = found != composite_books_.end() ? found->second : nullptr;
+                if (!now_kept || now_kept == kept) break;
                 lock.unlock();
-                if (kept) keep(*kept);
+                keep(*now_kept);
+                kept = std::move(now_kept);
             }
-            lock.lock();
             // (one that ended with nothing for a reason that may pass -- a peer not prepared, a product not on
             //  the bus, its card not answering -- is asked again, each time after twice as long, and no more
             //  once that is past the longest wait: a reason that stays is not asked about for the whole barrier)
@@ -2214,13 +2213,10 @@ void SchedulerDriver::plan_worker() {
                 else
                     spdlog::debug("[plan-build] composite {}: still not read after a job end's build", key);
             }
-            if (book && !book->answers.empty()) {
-                auto& slot = composite_books_[key];
-                if (slot && slot != kept) keep(*slot);
-                replaced = std::exchange(slot, std::move(book));
-            }
+            if (book && !book->answers.empty()) replaced = std::exchange(composite_books_[key], std::move(book));
             lock.unlock();
             replaced.reset();
+            kept.reset();   // (the same book, most times: its last holder, let go here)
             wake();
             lock.lock();
             continue;

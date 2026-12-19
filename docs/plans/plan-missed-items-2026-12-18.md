@@ -846,6 +846,11 @@ Work is engine-first within a tier so one build and one test round cover as much
     read again where it is replaced; a cohort refused because its key is given up until read is asked
     again after a second; the task's id held in a local; a failed merge said and the build's own
     answers kept.
+  - **AUDIT 11 (ab20be34) 12-18: 1 MEDIUM, 2 LOW, 1 NIT, fixed.** The replaced book's last holder was
+    let go under the lock (now beside `replaced`, unlocked); the second merge ran under the lock (now
+    a loop: copy unlocked, compare and exchange locked); the retry code is one lambda. Not changed:
+    a cohort whose key is given up builds its composite once a second while it waits (the only cause
+    of Refused that reaches there; no lane and a stopped planner return before the composite is made).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the
   head loop so a chunk's `delta_s` stays under a fixed 768 MiB. The plan charges the real bytes, so admission
   is not guessed; but the chunk is a fixed number where the stage's own activation budget exists (rule: no

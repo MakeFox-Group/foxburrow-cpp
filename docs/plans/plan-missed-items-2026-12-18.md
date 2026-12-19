@@ -1035,6 +1035,31 @@ Work is engine-first within a tier so one build and one test round cover as much
   measured for (git history, the H3 10 s stack notes), then either make the chunk one of the stage's planned
   alternatives (as the VAE tile ladder is: the scheduler picks the largest that fits) or show the constant is
   the kernel's own limit and say so in the code. After the current build.
+  - **2.6 DONE 12-18 23:55: the constant is a tile size, named and explained in the code
+    (`kDeltaChunkBytes`); neither of the item's two endings as written.** Read: it was chosen with the
+    10 s fix stack (2026-08-16: delta_s whole was one 3.1 GiB ask at 44,330 tokens, 56 heads; "under
+    ~768 MB, identical math"), not measured against anything. It is not the kernel's limit, and it is
+    not an admission guess: every chunk's bytes are traced from the same formulas. What it trades is
+    launches for transient bytes (a chunk = a bmm, a cast, one mha_fwd; 50 blocks a forward). The
+    three number-free designs, each worked through and rejected:
+    (a) a ladder the scheduler picks from, as the VAE tiles and the SDXL query tile: every
+    alternative is one more trace of the whole sampler per key, 1.2 to 3.6 s each on glucose tonight
+    (`[plan-build] op=h3_dit_sample`), on the job's path at a new size; the SDXL query tile asked
+    beside its native request took prod's cold denoise builds from 1.2 s to 14-127 s (12-18), and the
+    rule that fixed it there ("offered only where it needs less") has no number-free form here: one
+    head always needs less.
+    (b) one head a chunk always (least memory): 55 more chunks a block, 50 blocks a forward, at every
+    size; at a few microseconds a launch (NVIDIA forum figures, 2.5 to 7 us a null launch) and three
+    library calls a chunk that is tenths of a second a forward on clips whose delta_s is kilobytes.
+    (c) the chunk bounded by the attention's own output ([1, H, L, D] bf16, what it must hold
+    anyway): heads = 458752 / L, the same as today at 10 s (10 heads against 12) but growing with the
+    sequence: 3 heads, 2 GiB, at 146k tokens where the tile gives one head, 666 MiB. Wrong way for the
+    20 s target.
+    Sources: SageAttention3, arXiv 2505.11594 (the FP4 attention this glue runs; upstream computes
+    delta_s whole); NVIDIA developer forum on launch overhead (forums.developer.nvidia.com/t/350194);
+    NVIDIA CUDA Graphs introduction. Seen on the way, not changed: the 481-frame trace's reuse pool
+    holds 3 blocks of 592 MiB and 2 of 672, these chunks and their casts. No build needed for the
+    behaviour (a named constant of the same value); compiled with the next build.
 - 2.7 NEW 12-18 (same source): sdxl `denoise_base` had 64 "no variant applies" refusals in the 06:50-09:19
   window, read as cuDNN choosing a different workspace per convolution geometry (a real allocation
   difference). To do: read the refusing guards on the next build's window, count variants per key against

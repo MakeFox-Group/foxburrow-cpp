@@ -84,16 +84,30 @@ std::pair<torch::Tensor, torch::Tensor> quant(const torch::Tensor& x, int mode) 
     return std::make_pair(packed, sf);
 }
 
-// Attention is head-independent, so the kernel runs in head chunks sized to keep each chunk's delta_s
-// ([1, heads, groups, keys] fp32) under ~768 MiB: identical math, a few extra launches; small gens resolve
-// to a single chunk. Chunking relies on B==1 for contiguous narrows (H3 always calls with B==1); any other
-// batch takes the whole tensor.
+// Attention is head-independent, so the kernel runs in head chunks: identical math, a few more launches.
+// What is chunked is delta_s ([1, heads, groups, keys] fp32, and its bf16 product beside it while it is cast),
+// the one allocation here that is quadratic in the sequence: whole, it was a single 3.1 GiB ask at 10 s
+// 768x768 (44,330 tokens, 56 heads), the ask that looped that clip out of memory.
+//
+// kDeltaChunkBytes is a TILE SIZE, as kGroup and the SDXL query tile are: it is not a size anything is
+// admitted by (a plan charges the bytes each chunk really asks, traced from these same formulas), and it is
+// not the kernel's limit. It trades launches for transient bytes: a chunk is a bmm, a cast and one mha_fwd,
+// 50 blocks a forward, so a clip cut into n chunks pays 50 (n - 1) more of each per forward. Small clips
+// resolve to one chunk (no cost); 10 s 768x768 to 5 (12 heads each); from about 146k tokens one head alone is
+// 666 MiB and the chunk is one head whatever the tile says. Read against the alternatives (plan item 2.6,
+// docs/plans/plan-missed-items-2026-12-18.md): one head always costs 55 more chunks a block at every size,
+// seconds on a small clip; a chunk bounded by the attention's own output grows with the sequence and asks
+// three times this at 146k tokens; a ladder the scheduler chooses from is a second multi-second trace of the
+// whole sampler per key.
+// Chunking relies on B==1 for contiguous narrows (H3 always calls with B==1); any other batch takes the
+// whole tensor.
+constexpr std::int64_t kDeltaChunkBytes = std::int64_t{768} << 20;
 foxburrow::plan::Dim head_chunk(const foxburrow::plan::Dim& batch, const foxburrow::plan::Dim& heads,
                                 const foxburrow::plan::Dim& groups, const foxburrow::plan::Dim& keys) {
     using foxburrow::plan::Dim;
     if (batch != 1) return heads;
     const auto per_head = groups * keys * 4;
-    return foxburrow::plan::max(Dim(1), foxburrow::plan::min(foxburrow::plan::floordiv(Dim(std::int64_t{768} << 20), per_head), heads));
+    return foxburrow::plan::max(Dim(1), foxburrow::plan::min(foxburrow::plan::floordiv(Dim(kDeltaChunkBytes), per_head), heads));
 }
 
 // [B, H, L, D] at whole groups of 128 tokens, its rows past L zeros: one new contiguous tensor whatever L

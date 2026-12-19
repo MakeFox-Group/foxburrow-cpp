@@ -5388,8 +5388,7 @@ bool handle_lora_upload(Dispatcher& dispatcher,
     // being read (a hasher took it first): "hashing", as before, and the inventory says when it is
     // ready. Bytes that are no LoRA (a checkpoint, an embedding) are not kept under a LoRA's name.
     const auto adoption = foxburrow::adopt_written(dest, *hashes);
-    if (adoption == foxburrow::Adoption::Refused) {
-        std::filesystem::remove(dest, fec);
+    if (adoption == foxburrow::Adoption::Refused) {   // (removed by adopt_written)
         spdlog::warn("http[{}] lora upload '{}' refused: its bytes are no LoRA", conn_id, name);
         send(http::status::unprocessable_entity, keep_alive, err_json("the upload is not a LoRA", "bad_file"));
         return keep_alive;
@@ -5518,11 +5517,11 @@ bool handle_private_lora_upload(tcp::socket& socket,
     }
     std::filesystem::remove(tmp, fec);
     // READY WHEN SAID TO BE SAVED: registered with the hashes just verified and read at once (a
-    // concurrent upload's file, linked first, is the same bytes and answers by its own entry). Bytes
-    // that are no LoRA are not kept among the private LoRAs (this upload's own file only).
-    const auto adoption = foxburrow::adopt_written(dest, *hashes);
+    // concurrent upload's file, linked first, is the same bytes and answers by its own entry: Reading
+    // until that one's adoption ends). Bytes that are no LoRA are not kept among the private LoRAs
+    // (removed by adopt_written).
+    const auto adoption = linked ? foxburrow::adopt_written(dest, *hashes) : foxburrow::Adoption::Reading;
     if (adoption == foxburrow::Adoption::Refused) {
-        if (linked) std::filesystem::remove(dest, fec);
         spdlog::warn("http[{}] {} upload {} refused: its bytes are no LoRA", conn_id, what, sha256);
         send(http::status::unprocessable_entity, keep_alive, err_json("the upload is not a LoRA", "bad_file"));
         return keep_alive;
@@ -5530,10 +5529,12 @@ bool handle_private_lora_upload(tcp::socket& socket,
     const bool ready = adoption == foxburrow::Adoption::Ready || foxburrow::ready_file(dest).has_value();
     spdlog::info("http[{}] {} upload {} ({:.1f} MiB) -> {} ({})",
                  conn_id, what, sha256, total / 1048576.0, dest.string(), ready ? "ready" : "not ready yet");
+    // (said stored only when ready, as the public upload: a concurrent upload's file still being read may
+    // yet be refused and removed; its inventory says when it is ready)
     nlohmann::json ok;
-    ok["ok"] = true; ok["sha256"] = sha256; ok["bytes"] = total; ok["status"] = "stored";
+    ok["ok"] = true; ok["sha256"] = sha256; ok["bytes"] = total; ok["status"] = ready ? "stored" : "hashing";
     ok["ready"] = ready;
-    send(http::status::created, keep_alive, ok);
+    send(ready ? http::status::created : http::status::accepted, keep_alive, ok);
     return keep_alive;
 }
 

@@ -1554,36 +1554,7 @@ void ModelRegistry::watch_loop() {
     // paired move turns out not to be an in-place LoRA rename.
     auto do_delete_path = [&](const std::filesystem::path& full) {
         settling.erase(full.string());
-        std::shared_ptr<ModelEntry> e;
-        bool owned_name = false;
-        std::vector<ModelReady> promoted;
-        {
-            std::unique_lock lk(mu_);
-            auto it = by_path_.find(full.string());
-            if (it == by_path_.end()) return;
-            e = it->second;
-            const auto& names = e->kind == ModelKind::LoRA ? lora_by_lname_ : ckpt_by_lname_;
-            const auto owner = names.find(name_key(*e));
-            owned_name = owner != names.end() && owner->second == e;
-            by_path_.erase(it);
-            // IDENTITY-CHECKED erases: two files can share a name or a hash
-            // (a copy, a rename mid-scan), and dropping the index row for a
-            // different, still-live entry un-indexed a model that was there.
-            withdraw_name_locked(true, name_key(*e), e, promoted);
-            withdraw_name_locked(false, name_key(*e), e, promoted);
-            if (!e->sha256.empty())      erase_index_if(by_sha256_, hash_key(*e, e->sha256), e);
-            if (!e->sha256_data.empty()) erase_index_if(by_sha256_data_, hash_key(*e, e->sha256_data), e);
-        }
-        if (owned_name) {
-            if (EventBus* bus = bus_.load(std::memory_order_acquire))
-                bus->publish(ModelRemoved{std::string{}, std::string{}, e->name, e->ns});
-        }
-        publish_name_promotions(promoted);
-        spdlog::info("registry: live removal '{}' ({})", e->name, full.string());
-        // A removal never enters the hash queue, so it would not otherwise reach
-        // the drain point that refreshes the per-GPU model gates — a deleted
-        // model would stay in an expanded allow_models set until restart.
-        fire_inventory_settled();
+        forget_path(full.string());
     };
 
     // Start (or refresh) settle-tracking for a newly-appeared .safetensors.
@@ -3859,7 +3830,7 @@ std::optional<ModelEntry> ready_file(const std::filesystem::path& path) {
 
 Adoption adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes) {
     auto* registry = g_unit_registry.load(std::memory_order_acquire);
-    // (a tool with no registry: nothing reads the file, so nothing makes it ready)
+    // (a tool with no registry: nothing reads the file, so nothing makes it ready; kept, as it was)
     return registry ? registry->adopt_written(file, hashes) : Adoption::Reading;
 }
 
@@ -3933,6 +3904,39 @@ bool ModelRegistry::under_moss_root(const std::filesystem::path& file) const {
     return under_root_prefixes(moss_root_prefixes(), file);
 }
 
+void ModelRegistry::forget_path(const std::string& path, const std::shared_ptr<ModelEntry>& only) {
+    std::shared_ptr<ModelEntry> e;
+    bool owned_name = false;
+    std::vector<ModelReady> promoted;
+    {
+        std::unique_lock lk(mu_);
+        auto it = by_path_.find(path);
+        if (it == by_path_.end() || (only && it->second != only)) return;
+        e = it->second;
+        const auto& names = e->kind == ModelKind::LoRA ? lora_by_lname_ : ckpt_by_lname_;
+        const auto owner = names.find(name_key(*e));
+        owned_name = owner != names.end() && owner->second == e;
+        by_path_.erase(it);
+        // IDENTITY-CHECKED erases: two files can share a name or a hash
+        // (a copy, a rename mid-scan), and dropping the index row for a
+        // different, still-live entry un-indexed a model that was there.
+        withdraw_name_locked(true, name_key(*e), e, promoted);
+        withdraw_name_locked(false, name_key(*e), e, promoted);
+        if (!e->sha256.empty())      erase_index_if(by_sha256_, hash_key(*e, e->sha256), e);
+        if (!e->sha256_data.empty()) erase_index_if(by_sha256_data_, hash_key(*e, e->sha256_data), e);
+    }
+    if (owned_name) {
+        if (EventBus* bus = bus_.load(std::memory_order_acquire))
+            bus->publish(ModelRemoved{std::string{}, std::string{}, e->name, e->ns});
+    }
+    publish_name_promotions(promoted);
+    spdlog::info("registry: live removal '{}' ({})", e->name, path);
+    // A removal never enters the hash queue, so it would not otherwise reach
+    // the drain point that refreshes the per-GPU model gates — a deleted
+    // model would stay in an expanded allow_models set until restart.
+    fire_inventory_settled();
+}
+
 Adoption ModelRegistry::adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes) {
     const std::string spelled = file.string();
     // (the root by visibility_of's rule, either spelling, and the file registered under the same one)
@@ -3941,8 +3945,10 @@ Adoption ModelRegistry::adopt_written(const std::filesystem::path& file, const S
             if (!prefix.empty() && spelled.compare(0, prefix.size(), prefix) == 0) return true;
         return false;
     });
+    std::error_code rec;
     if (dir == lora_dirs_.end()) {
-        spdlog::error("registry: {} was written by this burrow outside every LoRA directory: not registered", spelled);
+        spdlog::error("registry: {} was written by this burrow outside every LoRA directory: removed", spelled);
+        std::filesystem::remove(file, rec);
         return Adoption::Refused;
     }
     const auto entry = [&]() -> std::shared_ptr<ModelEntry> {
@@ -3950,27 +3956,49 @@ Adoption ModelRegistry::adopt_written(const std::filesystem::path& file, const S
         const auto it = by_path_.find(spelled);
         return it == by_path_.end() ? nullptr : it->second;
     };
-    // Ready as a LoRA with these bytes' hash: what the burrow may say is saved. Ready as anything else, or
-    // failed: never a LoRA. Anything else: still being read.
+    // A VERDICT OF THESE BYTES ONLY (an entry of another version is of another file: a writer's under
+    // the same name, or the file this name had before, whose removal the watcher has not seen yet).
+    // Ready as a LoRA with these bytes' hash: what the burrow may say is saved. Ready as anything else,
+    // or failed with a defect of these bytes: never a LoRA. A read that failed with no defect is retried
+    // by the sweep. Anything else: still being read.
+    const auto ours = [&](const std::optional<FileVersion>& v) {
+        return v && same_written_bytes(*v, hashes.file_version);
+    };
     const auto outcome = [&](const ModelEntry& e) {
-        if (e.status == HashStatus::Ready)
+        if (e.status == HashStatus::Ready && ours(e.file_version))
             return e.kind == ModelKind::LoRA && e.sha256 == hashes.sha256_full ? Adoption::Ready
-                 : e.kind == ModelKind::LoRA ? Adoption::Reading   // (another writer's bytes, re-read)
+                 : e.kind == ModelKind::LoRA ? Adoption::Reading
                  : Adoption::Refused;
-        return e.status == HashStatus::Failed ? Adoption::Refused : Adoption::Reading;
+        if (e.status == HashStatus::Failed && ours(e.defect_version)) return Adoption::Refused;
+        return Adoption::Reading;
+    };
+    // Refused: removed here, and the entry with it (not left for the watcher: no other kind may be seen at
+    // this place meanwhile). The caller only answers.
+    const auto refuse = [&](const std::shared_ptr<ModelEntry>& e, std::string_view why) {
+        spdlog::warn("registry: {} written by this burrow is refused ({}): removed", spelled, why);
+        std::filesystem::remove(file, rec);
+        if (e) forget_path(spelled, e);
+        return Adoption::Refused;
     };
     auto e = entry();
     if (!e) {
         scan_file(*dir, false, ModelKind::LoRA, /*only_new=*/false, file, file.stem().string(), {}, &hashes);
         e = entry();
-        if (!e) return Adoption::Refused;   // (scan_file refused the place: said there)
+        // (not registered: refused when the place is none a file may have; else a stat that failed, and
+        // the watcher registers it)
+        if (!e) return admitted_namespace(file) ? Adoption::Reading : refuse(nullptr, "no place a LoRA may have");
     }
     {
         // (found by the watcher first, still waiting for a hasher: it takes these hashes too)
         std::unique_lock lock(mu_);
         const auto it = by_path_.find(spelled);
         if (it == by_path_.end() || it->second != e) return Adoption::Reading;   // (replaced meanwhile)
-        if (e->status == HashStatus::Ready || e->status == HashStatus::Failed) return outcome(*e);
+        if (e->status == HashStatus::Ready || e->status == HashStatus::Failed) {
+            const auto adoption = outcome(*e);
+            if (adoption != Adoption::Refused) return adoption;
+            lock.unlock();
+            return refuse(e, "its bytes are no LoRA");
+        }
         // (another writer's file under the same name, as two uploads of one private LoRA: not these
         // bytes, so not this caller's to vouch for; its own adoption or a hasher makes it Ready)
         if (e->status != HashStatus::Pending || !e->file_version ||
@@ -3986,6 +4014,7 @@ Adoption ModelRegistry::adopt_written(const std::filesystem::path& file, const S
         const auto it = by_path_.find(spelled);
         if (it != by_path_.end() && it->second == e) adoption = outcome(*e);
     }
+    if (adoption == Adoption::Refused) return refuse(e, "its bytes are no LoRA");
     // A file read here never reaches a hash queue's drain, where the per-card model gates are made again
     // (an allow list of the loras group names it only then): made again now, as a removal does. Not
     // before discovery is complete: the walk's own settle makes them then.

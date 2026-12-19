@@ -222,8 +222,8 @@ std::string install_private_lora(const std::filesystem::path& source, const std:
             std::filesystem::rename(partial, destination);
             const auto adoption = adopt_written(destination, *hashes);
             if (adoption == Adoption::Refused) {
-                // (a training's own result that is no LoRA: not kept among the LoRAs, and said)
-                std::filesystem::remove(destination, ec);
+                // (a training's own result that is no LoRA: not kept among the LoRAs (removed by
+                // adopt_written), and said)
                 throw std::runtime_error("the trained file " + source.string() + " is not a LoRA");
             }
             ready = adoption == Adoption::Ready;

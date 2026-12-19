@@ -377,9 +377,6 @@ struct Viewer {
     static Viewer own(std::string ns) { Viewer v; v.ns = std::move(ns); v.own_only = true; return v; }
 };
 
-// Where a path is visible: its namespace, whether it is a private LoRA, and whether its place is one
-// a file may have at all (a directory under ns/ that is no valid name, or a file directly in ns/, is
-// refused: not registered).
 // What a settle callback is told moved (ModelRegistry::set_on_inventory_settled).
 enum class InventoryChange {
     Settled,       // the discovery walk, a hash drain, a sweep, a removal
@@ -389,10 +386,15 @@ enum class InventoryChange {
 // What adopt_written made of a file this burrow wrote.
 enum class Adoption {
     Ready,     // a Ready LoRA with these bytes' hash
-    Reading,   // a hasher, or another writer's adoption, is reading it: the inventory says when it is ready
-    Refused,   // its bytes are no LoRA (Ready as another kind), or its header could not be read: never a LoRA
+    Reading,   // being read (a hasher, another writer's file, a read that failed and is retried, an entry of
+               // a file this name had before): the inventory says when it is ready
+    Refused,   // these bytes are no LoRA (classified as another kind or as none, or defective), or the place
+               // is none a LoRA may have: the file is removed and was never this burrow's
 };
 
+// Where a path is visible: its namespace, whether it is a private LoRA, and whether its place is one
+// a file may have at all (a directory under ns/ that is no valid name, or a file directly in ns/, is
+// refused: not registered).
 struct Visibility {
     std::string ns;
     bool is_private = false;
@@ -774,10 +776,11 @@ public:
     // a LoRA directory: registered with the hashes it computed over these bytes and read at once, on
     // the caller's thread, so it is Ready when the burrow says it is saved. Nothing hashes it again.
     // `hashes.file_version` is the version they were computed at; a link or rename since moves only
-    // the change time. Returns whether the file is Ready with that hash (false: it is being read by a
-    // hasher already, another writer's file under the name, or its bytes are no LoRA; the inventory says when it is
-    // ready). An adopted file that is Ready makes the per-card model gates again (fire_inventory_settled,
-    // LoraAdopted) once discovery is complete (before, the walk's own settle does).
+    // the change time. Every verdict is of THESE bytes (an entry of another version, as of a file this
+    // name had before, is Reading: the watcher replaces it). Refused: the file is removed and its entry
+    // dropped here, so the caller only answers. An adopted file that is Ready makes the per-card model
+    // gates again (fire_inventory_settled, LoraAdopted) once discovery is complete (before, the walk's
+    // own settle does).
     Adoption adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes);
     // The registry's state at one moment (ReadySnapshot).
     ReadySnapshot ready_snapshot(const Viewer& viewer = {}) const;
@@ -833,6 +836,10 @@ private:
 
     void hasher_loop();
     void process_entry(std::shared_ptr<ModelEntry> e);
+    // A file that is gone (or was removed by this burrow): its entry, names and hashes dropped, its removal
+    // published, the gates made again. Nothing when no entry has the path, or `only` is given and the
+    // entry is another.
+    void forget_path(const std::string& path, const std::shared_ptr<ModelEntry>& only = nullptr);
 
     // Put an entry on its hash queue: reread_ for a Rereading one, fresh_ for one to hash.
     // (q_mu_ held; for a reread mu_ too, at least shared: the entry's fields are read)

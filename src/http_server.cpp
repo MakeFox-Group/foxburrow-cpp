@@ -8696,7 +8696,7 @@ void handle_one_request(
                 continue;
             }
             if (req.method() == http::verb::get && path_only == "/bgremovers") {
-                auto names = global_bgremover_cache().available_names();
+                auto names = foxburrow::ready_unit_names(foxburrow::ModelKind::BgRemover);
                 std::sort(names.begin(), names.end());
                 nlohmann::json arr = nlohmann::json::array();
                 for (const auto& n : names) {

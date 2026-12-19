@@ -3,7 +3,7 @@
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/gpu.hpp"
-#include "foxburrow/model_base.hpp"
+#include "foxburrow/model_loader.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/shape_module_construction.hpp"
@@ -13,9 +13,8 @@
 
 namespace foxburrow {
 StageResourcePlan bgremover_resource_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card) {
-    const auto model = std::dynamic_pointer_cast<Model<LoadedBiRefNet>>(prepared);
-    if (!model || !model->master()) throw std::logic_error("BiRefNet planning requires its prepared source");
-    const auto source = model->master();
+    const auto source = model_of<BiRefNet>(prepared)->master();
+    if (!source) throw std::logic_error("BiRefNet planning requires its prepared source");
     // (both sides are key counts, never symbols: BiRefNet's forward reads sizes plainly, and its sources are
     // not under the S1 size check; they must be before a side is made a symbol)
     auto plans = shared_model_plans("bgremove", "birefnet", prepared, card, {{"height", 1024}, {"width", 1024}},

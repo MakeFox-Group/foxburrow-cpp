@@ -451,13 +451,13 @@ public:
         declare_output({0, 1}); declare_output({1, 1});
     }
     StageRole role() const override { return StageRole::Prep; }
-    bool prep_is_warm() const override { return global_bgremover_cache().is_warm(model_ref().label); }
+    bool prep_is_warm() const override { return bgremover_is_warm(model_ref().label); }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();
         if (!target) throw std::logic_error("background preparation lost its target stage");
         auto storage = std::make_shared<PreparedHostStorage>();
-        storage->owners.push_back(global_bgremover_cache().prepare(model_ref().label, c10::kHalf));
+        storage->owners.push_back(prepare_bgremover(model_ref().label));
         auto image = decode_image_bytes(image_, false);
         auto normalized = birefnet_preprocess(image, torch::Device(torch::kCPU), c10::kHalf);
         image_.reset();

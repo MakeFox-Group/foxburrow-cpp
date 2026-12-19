@@ -1128,4 +1128,74 @@ const torch::Tensor& SafetensorsFile::materialize_ready(std::string_view key,
     return ready_.try_emplace(cache_key, std::move(ready)).first->second;
 }
 
+// ---- the file master reader ----
+
+std::function<c10::ScalarType(const std::string&, c10::ScalarType)> floating_as(c10::ScalarType dtype) {
+    return [dtype](const std::string&, c10::ScalarType stored) {
+        return c10::isFloatingType(stored) ? dtype : stored;
+    };
+}
+
+namespace {
+void hold(Weights& weights, SafetensorsFile& file, const std::string& name, torch::Tensor tensor) {
+    weights.retain_storage(file.storage_for(tensor.const_data_ptr()));
+    weights.insert(name, std::move(tensor));
+}
+}  // namespace
+
+Weights master_from_file(SafetensorsFile& file, std::string label, std::string_view prefix, c10::ScalarType dtype,
+                         const FileMasterRule& rule) {
+    Weights weights(std::move(label), std::string(prefix), dtype, file.home_node());
+    weights.set_storage_allocator(file.storage_allocator());
+    for (const auto& key : file.keys()) {
+        if (!key.starts_with(prefix)) continue;
+        std::string name = key;
+        if (rule.name) {
+            auto named = rule.name(key);
+            if (!named) continue;
+            name = std::move(*named);
+        }
+        if (!rule.dtype) {
+            hold(weights, file, name, file.materialize(key));
+            continue;
+        }
+        const auto entry = file.get(key);
+        if (!entry) throw std::logic_error("file master: " + key + " left its file's header");
+        hold(weights, file, name, file.materialize_ready(key, rule.dtype(key, safetensors_dtype_to_torch(entry->dtype))));
+    }
+    weights.finalize();
+    return weights;
+}
+
+void take_file_tensor(Weights& weights, SafetensorsFile& file, const std::string& name, const std::string& file_key,
+                      c10::ScalarType dtype, const std::optional<std::vector<int64_t>>& shape) {
+    if (shape) {
+        const auto entry = file.get(file_key);
+        if (!entry || entry->shape != *shape)
+            throw std::runtime_error(file.path().filename().string() + ": tensor " + file_key +
+                                     (entry ? " is of the wrong shape" : " is missing"));
+    }
+    hold(weights, file, name, file.materialize_ready(file_key, dtype));
+}
+
+Weights master_from_module(SafetensorsFile& file, const torch::nn::Module& module, std::string label,
+                           c10::ScalarType dtype,
+                           const std::function<c10::ScalarType(const std::string&, const torch::Tensor&)>& dtype_of,
+                           bool buffers, const std::function<void(Weights&)>& more) {
+    Weights weights(std::move(label), "", dtype, file.home_node());
+    weights.set_storage_allocator(file.storage_allocator());
+    const auto take = [&](const auto& named) {
+        for (const auto& kv : named) {
+            const auto& like = kv.value();
+            if (!like.defined() || like.numel() == 0) continue;
+            take_file_tensor(weights, file, kv.key(), kv.key(), dtype_of(kv.key(), like), like.sizes().vec());
+        }
+    };
+    take(module.named_parameters(true));
+    if (buffers) take(module.named_buffers(true));
+    if (more) more(weights);
+    weights.finalize();
+    return weights;
+}
+
 }  // namespace foxburrow

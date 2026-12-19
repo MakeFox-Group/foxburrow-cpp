@@ -242,4 +242,40 @@ private:
 };
 
 
+// ---------------------------------------------------------------------------
+// THE FILE MASTER READER (plan 9.1, duplication row 6): host Weights made of a file's tensors, each retained in
+// the file's own storage (nothing copied beyond a conversion the source prepared), the master always finalized
+// (its bytes counted: two hand-written readers did not, and the host pool held their masters as empty).
+
+class Weights;
+
+// What a file tensor is to its master.
+struct FileMasterRule {
+    // The name it is held under, or nullopt to leave it out. Unset: every key under the prefix, by its own name.
+    std::function<std::optional<std::string>(const std::string& key)> name;
+    // The dtype it is held as, from its key and its stored dtype (materialize_ready: the conversion must have been
+    // prepared). Unset: the file's own form, packed formats kept (materialize).
+    std::function<c10::ScalarType(const std::string& key, c10::ScalarType stored)> dtype;
+};
+
+// A dtype rule: floating tensors as `dtype`, every other (integers, packed bytes) as stored.
+std::function<c10::ScalarType(const std::string&, c10::ScalarType)> floating_as(c10::ScalarType dtype);
+
+// Every tensor of `file` under `prefix` (the master's prefix too), by `rule`.
+Weights master_from_file(SafetensorsFile& file, std::string label, std::string_view prefix, c10::ScalarType dtype,
+                         const FileMasterRule& rule = {});
+
+// One tensor of `file` (`file_key`) into `weights` under `name`, as `dtype`. With `shape`, a missing tensor or one
+// of another shape is a std::runtime_error naming it.
+void take_file_tensor(Weights& weights, SafetensorsFile& file, const std::string& name, const std::string& file_key,
+                      c10::ScalarType dtype, const std::optional<std::vector<int64_t>>& shape = std::nullopt);
+
+// Every tensor `module` names (its parameters that have elements, and its buffers when `buffers`), each checked
+// against the module's own shape and held as dtype_of(its name, the module's tensor). `more` adds what the
+// module does not name (the text embedder's INT8 pairs) before the master is finalized.
+Weights master_from_module(SafetensorsFile& file, const torch::nn::Module& module, std::string label,
+                           c10::ScalarType dtype,
+                           const std::function<c10::ScalarType(const std::string&, const torch::Tensor&)>& dtype_of,
+                           bool buffers, const std::function<void(Weights&)>& more = {});
+
 }  // namespace foxburrow

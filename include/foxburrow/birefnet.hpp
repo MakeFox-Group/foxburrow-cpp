@@ -154,15 +154,6 @@ struct BiRefNetImpl : torch::nn::Module {
 };
 TORCH_MODULE(BiRefNet);
 
-// ---------- Loader ----------
-
-struct LoadedBiRefNet {
-    BiRefNet model{nullptr};
-    // Total parameter + buffer bytes on the device, recorded at load time.
-    // Used by BgremoverCache for residency accounting (bytes_on_device).
-    std::size_t bytes = 0;
-};
-
 // ---------- Preprocessing / postprocessing ----------
 
 // Preprocess a CPU RGBA/RGB uint8 [H, W, C] tensor for the model:

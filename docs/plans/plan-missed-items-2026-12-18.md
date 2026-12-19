@@ -9248,6 +9248,17 @@ the bgremover holder declared `const` (a `ModuleHolder`'s `forward` is non-const
   registration and the re-check; the configured pin then holds, which is configuration's intent, and the torch
   takes its next victim.
 
+**Third audit (Sonnet, 12-19) of 189713ed; fixed in 320e4415:**
+- [x] MEDIUM, an orphan with a WHOLE header (the descriptor move failed, then the unlink) still stalled the reader:
+  not refused, never closed. `_refused` now passes over any non-newest segment holding at most its header and
+  nothing after it (a real non-newest segment always ends with its footer).
+- [x] LOW, the closing footer is matched only as a whole engine line in log_sink's pattern
+  (`^[time] [info] [log] segment continues in foxburrowd-RUN-NNNN.log$`), never a copy quoted in another line.
+- [x] NIT, `ComponentTenancy::pinned_by_policy`'s contract written (one per row, released by a policy unpin,
+  honoured on a fresh row only, a replacing registration keeps the row's own).
+- Proven by a scratch check of `advance` (seconds): orphan, refused, quoted footer, real gap (WindowLost), normal
+  rotation, header-only newest: each as intended.
+
 **Second build (12-19): links failed: `model_loader.cpp` was never in the core source list** (fixed 27d468d3;
 every `src/*.cpp`/`.cu` checked listed). Third build running.
 

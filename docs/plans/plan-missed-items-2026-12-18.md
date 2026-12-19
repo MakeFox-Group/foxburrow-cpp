@@ -10634,16 +10634,18 @@ built, because it rewrites the same functions.
       - Checked and left: `tiled_vae`'s multiple-of-8 and the samplers' `steps >= 1` are invariants
         (intake bounds and rounds the dims, `parse_generate_query` refuses steps), so Invariant is right.
     - **THE FIX PASS'S AUDIT, FIXED 12-19.** Its eight findings:
-      - **A new reason, `DiskWriteFailed`** (wire retryable, FailNow; after HostFull, 9.2 is unshipped so the
+      - **A new reason, `DiskWriteFailed`** (wire capacity, Bounce since the next audit; after HostFull, 9.2 is
+        unshipped so the
         order is still free). `file_publish`'s refusals (cannot open, short write, cannot sync, rename
         failed) and the safetensors writer's short write throw it. They were Unclassified, and
         `safetensors_write`'s "reason kept" kept only that. **The bot learns the word in B-steps** (its
         reason list, `NoteUnknown` until then).
       - **stb's own out-of-memory is the host's:** `throw_decode_failure` in `image_io` throws HostFull when
-        `stbi_failure_reason()` is "outofmem", RequestInvalid otherwise. `gemma4_vision` turns only the
+        the heap refused the decode's allocation, RequestInvalid otherwise. (Superseded: the "outofmem" text
+        match this first wrote never matched, see the next audit.) `gemma4_vision` turns only the
         picture's RequestInvalid into its `invalid_argument` (it turned every failure into the picture's).
-      - **The weight disk cache misses only on the FILE's faults** (ModelUnusable, ModelFileUnreadable, or a
-        throw not yet given a reason); any other failure goes on as thrown, where a list of three rethrows
+      - **The weight disk cache misses only on the FILE's faults** (ModelUnusable, ModelFileUnreadable,
+        ModelFileChanged since the next audit); any other failure goes on as thrown, where a list of three rethrows
         let a cancel, a displaced load or an arena refusal delete a good entry. Its two own throws are
         ModelUnusable, and every plain throw in `safetensors.cpp` now has its reason: corrupt content is
         ModelUnusable (16), a source that changed or read short ModelFileUnreadable, a refused host
@@ -10716,7 +10718,95 @@ built, because it rewrites the same functions.
     read through them. A word that names nothing is now refused with 400; before, it was ignored and
     every job was listed. embed and train can be filtered. `job_kind_str` is deleted, and
     `to_wire(TrafficKind)` reads `kTrafficKindWords`.
+  - **THE THIRD AUDIT (of the fix pass's fixes, 5e691859), FIXED 12-19 (commit 9e513745).**
+    - **stb's words were never "outofmem".** Under `STBI_FAILURE_USERMSG` the stored reason is the user
+      string ("Out of memory"). stb also says it for a picture's own inflate or size overflow, and keeps it in
+      a process-wide global. So a text match is wrong even once spelled right. The unfunded decode's
+      allocator now sets a thread-local flag when the heap refuses (`unfunded_allocation_failed`), and
+      `throw_decode_failure` is told whether the host failed (the funded decode passes false: its
+      allocator's own failure is rethrown from its scope first). The resize resets and consumes the flag.
+      (stb_image.h:1092, :4281, :970.)
+    - **Two new reasons.** `ModelFileChanged`: a model file replaced or cut short while it was read.
+      Retryable. Its path joins the unreadable list through the one `throw_model_file_changed`, so the
+      watcher re-reads its version. `OwnFileFailed`: one of the burrow's own files (a training's state,
+      checkpoint or export) could not be read or written (renamed from the first `OwnFileUnreadable`).
+    - **`own_file`** (was `read_own_file`) wraps a training's own reads AND writes. It turns model reasons,
+      `DiskWriteFailed` and filesystem errors into `OwnFileFailed`: retried and charged here, where the run's
+      state is. It used to give corrupt state `model_not_found`, which released the dataset and state.
+    - **A machine errno (EMFILE, ENOMEM, EINTR, ...) is HostFull**, so the weight cache keeps a good entry when
+      descriptors run out. Its miss set is ModelUnusable, ModelFileUnreadable and ModelFileChanged.
+    - **"Model source unavailable at preparation" is a logic_error**: only a default-constructed source
+      reaches it.
+    - **Corrupt content is ModelUnusable**: the safetensors overflow throws, the metadata header parser, the
+      dtype table, and a header field of the wrong JSON type.
+    - **`DiskWriteFailed` is Capacity/Bounce**: a full or read-only disk is this burrow's state, not the job's.
+      A training's own writes are `OwnFileFailed` (above).
+  - **THE E5 AUDIT, FIXED 12-19 (commits 2e38f3ca, aaa4ed41).**
+    - Fixed:
+      - `Refusal::state` got its default; `-Wmissing-field-initializers` flagged every two-field `Refusal{}`.
+      - REST accepts `apikey`, the documented auth fallback.
+      - REST refusals keep the request's keep-alive.
+      - A discarded binary part is not answered `payload_size_mismatch`.
+      - An unknown kind's refusal is logged.
+      - The scripts send the keys REST reads (tag `model=`, upscale `upscaler=`, `denoising_strength=`).
+    - **`capability_runnable` answers from the configuration only.** A quarantined or loading card is a
+      passing state: a job refused for it as `wont_fit_forever` would be ended by the bot. A pinned tag
+      job's lane must be a tagging card.
+    - **Not a defect:** "the pin is a lane, workers are per CUDA device". main.cpp expands each card into
+      its `parallel_stages` lanes, one worker per lane, so `Worker::index` IS the lane. The stale comment
+      that said otherwise is corrected.
+    - **The CRITICAL was already gone:** the job.hpp declarations before `JobState` moved with E6's tables.
+  - **E6 WRITTEN 12-19 (commits ae1e255d, c5c00b32, 8e2a8a8a, a20c7b28, a43a8a2d).**
+    - **One word table type (8e2a8a8a).** `WireWord<E>` rows read by `word_of`, `value_of` and `words_of`,
+      checked by the consteval `words_unique` and `words_in_enum_order` beside every table. These tables
+      had seven copies of the same lookup and became WireWord tables: ErrorClass, RefusalCode, ClaimKind,
+      HintState, JobKind, JobState and TrafficKind. kCapabilityWords and kErrorReasons keep their own row
+      types, because their rows carry more than a word. A value no row has reads "unknown". It used to read
+      a per-table fallback (`bad_params`, `generate`, `?`); only a cast or a corrupt value reaches it.
+    - **Job state (ae1e255d)**: `frame_for`, the outbox record and the welcome's
+      `phase` take and write `JobState`.
+    - **`HintState` (c5c00b32).** It covers the warmer's ack, the claim's host-cache gate, the hint frame's
+      ack and `cold_model`'s `state`. **The design's `NotReady` is not written:** nothing answers it, and a
+      file on disk that is not ready is `UnknownModel`.
+    - **`GpuHealth`** (`WorkerStatus::health`) and **`BurrowFeature`**. The welcome writes the feature
+      table, with `hint` and `cold_model` only where a hint read can start, and the hello's `result_rest_v1`
+      is read through it. **The welcome's `vocabularies` adds** `refusal_codes`, `claim_kinds`,
+      `job_states`, `hint_states`, `gpu_health` and `features` (§7 parity).
+    - **`FrameType` (a20c7b28).** `parse_frame_type` reads a frame's type once: `submit_<kind>` gives
+      Submit plus its kind word, and a bare "submit" names nothing. A type naming nothing is answered
+      `unknown_command` before the switch, with its `of` and message cut to 64 characters. The receive chain
+      is a switch, and every ack's `of` is written from the table.
+    - **`WorkClass` and `ParallelKey` (a43a8a2d).**
+      - **`job_kind.hpp`** holds `JobKind` and its words, moved out of job.hpp so gpu.hpp can name them.
+        It also holds `WorkClass {kind, family}`, `parallel_key_of` and `counts_under`.
+        `work_class_of(job, stage)` replaces `stage_policy_family`.
+      - **`ParallelKey {ParallelGroup, ModelFamily}`** with `ParallelLimits`. `parse_max_parallel` reads each
+        INI word once and **refuses a word naming nothing**, which used to cap nothing, silently. Every
+        burrow's live keys parse: glucose `ltx:1, video:1` and `sdxl:3, moss:2, ltx:1, h3:1, anima:1,
+        video:1, image_families:1`, sucrose the latter (read 12-19).
+      - **`Gpu`.** `try_claim_stage(stage, WorkClass)`. Reservations and claims hold their class.
+        `family_active_jobs(string)` became `active_jobs(ParallelKey)`, which counts the video group by its
+        key instead of each caller summing per family. `max_parallel_for(ParallelKey)`. "train" and
+        "embed" are kind compares.
+      - `capability_parallel_key` is one function for the dispatcher's two callers.
+    - **The design's `warm_model_bytes`/`policy_pinned_bytes` "take WorkClass" became:** `warm_model_bytes`
+      deleted, as it had no caller; `policy_pinned_bytes()` takes nothing, as its one caller asked for all.
+      `active_stage_models` and `family_group_key` were deleted for the same reason.
+    - **Residency rows are matched by their typed kind.** The loaders set it on every row (model_loader,
+      ltx_dit). This covers `key_matches_entry` (its prefix-stripping string accommodation is gone),
+      `evict_foreign_video_dits` (takes a `ModelSubkind`) and the heat check (`kind_family`). The row's
+      family and subkind strings stay for /vram display only.
+  - **THE E6 AUDIT, FIXED 12-19 (commit 6dc0efd4).** The audit found no wire word that changed for a real
+    value. Fixed:
+    - The tag branch of `capability_runnable` read tagger readiness, which is the moment's state; it now
+      reads the configuration.
+    - A training's writes bounced on `DiskWriteFailed`; they now go through `own_file`.
+    - A header field of the wrong JSON type, which the cache kept forever, is now ModelUnusable.
+    - The image flag could go stale across the funded path; the funded decode is now told whether the
+      host failed.
+    - The resize's out-of-memory is now HostFull.
 - E6. `WorkClass`, `ParallelKey`, `HintState`, `GpuHealth`, `BurrowFeature`, `FrameType`, `JobState` words.
+  **DONE 12-19** (records above).
 - E7. `StageOp`, `StageStep` table, `GateOp`, the 108 comparisons, progress bands; delete `classify_stage`,
   `canonical_gate_op`, `known_op_tags`, `stage_kind_from_op_tag`'s substring code.
 - E8. `Sampler`/`SigmaScheduler`/video enums in `GenerateParams`; `DiscardReason`.
@@ -13912,7 +14002,7 @@ through the one rule and the one key below.
       every model would have been withdrawn): only an errno of the FILE does (`machine_errno` keeps EMFILE,
       ENFILE, ENOMEM, ENOBUFS, EINTR, EAGAIN a plain error).
     - MEDIUM training's own files (resume state, export read-back) read through the same readers became
-      model_not_found, which releases the dataset and state: `read_own_file` keeps them a fault.
+      model_not_found, which releases the dataset and state: `own_file` keeps them a fault.
     - MEDIUM a private LoRA the burrow could not read answered "present, not ready" for ever, so a job
       waited for ever: verdict `Unreadable`; the upload REPLACES such a file with the bytes sent (rename over
       it), and refuses (422 `unreadable`) when the burrow cannot read the copy it wrote, which ends the wait.

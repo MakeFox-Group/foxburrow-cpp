@@ -240,15 +240,10 @@ void layout_adapters(const TrainModules& modules, const TrainParams& params, Tra
     if (trains_text_encoders(params) && params.family == ModelFamily::SDXL) {
         if (!modules.clip_l || !modules.clip_g)
             throw std::logic_error("text-encoder adapters were requested without the text encoders");
-        const auto* clip_l = dynamic_cast<const CLIPLEncoderImpl*>(modules.clip_l);
-        if (!clip_l) throw std::logic_error("text-encoder adapters were given a CLIP-L of another type");
-        const int last_clip_l_layer = clip_l->num_layers_ - 1;
         for (const auto& item : modules.clip_l->named_modules()) {
             auto* linear = dynamic_cast<nn::LinearImpl*>(item.value().get());
+            // (every layer of the module runs: it holds only the CLIP-L layers SDXL reads, clip_l.hpp)
             if (!linear || item.key().rfind("encoder.layers.", 0) != 0) continue;
-            // SDXL reads CLIP-L's penultimate hidden state: the last layer
-            // never runs, and an adapter on it would never train.
-            if (item.key().rfind("encoder.layers." + std::to_string(last_clip_l_layer) + ".", 0) == 0) continue;
             add_linear(TrainComponent::ClipL, item.key(), "lora_te1_text_model_" + underscored(item.key()),
                        linear->in_features_, linear->out_features_);
         }

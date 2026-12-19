@@ -1,4 +1,5 @@
 #include "foxburrow/sdxl_checkpoint_loader.hpp"
+#include "foxburrow/clip_l.hpp"   // clip_l_reads: the CLIP-L keys SDXL reads
 
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/model_loader_gate.hpp"
@@ -50,8 +51,17 @@ inline bool starts_with(std::string_view s, std::string_view p) {
     return s.size() >= p.size() && std::memcmp(s.data(), p.data(), p.size()) == 0;
 }
 
+// Whether `key` is a tensor of the component under `prefix` that the engine
+// reads: under the prefix, and for CLIP-L one of the layers SDXL runs (its last
+// layer and final norm never run: clip_l.hpp). The sizing pass and the router
+// both ask this, so nothing unread is sized, read, kept or hashed.
+bool reads_key(std::string_view prefix, std::string_view key) {
+    if (!starts_with(key, prefix)) return false;
+    return prefix != std::string_view{kPrefixClipL} || clip_l_reads(key.substr(prefix.size()));
+}
+
 // Returns (Weights* bucket, stripped_key) for the matching component, or
-// (nullptr, "") if the key isn't a component parameter. The `vae`
+// (nullptr, "") if the key isn't a component parameter the engine reads. The `vae`
 // pointer is null when the caller has asked to skip the embedded VAE.
 std::pair<Weights*, std::string_view> route_tensor(
     std::string_view key,
@@ -60,7 +70,9 @@ std::pair<Weights*, std::string_view> route_tensor(
     const std::string_view pu = kPrefixUnet;
     if (starts_with(key, pu)) return {&unet,   key.substr(pu.size())};
     const std::string_view pl = kPrefixClipL;
-    if (starts_with(key, pl)) return {&clip_l, key.substr(pl.size())};
+    if (starts_with(key, pl))
+        return reads_key(pl, key) ? std::pair<Weights*, std::string_view>{&clip_l, key.substr(pl.size())}
+                                  : std::pair<Weights*, std::string_view>{nullptr, {}};
     const std::string_view pg = kPrefixClipG;
     if (starts_with(key, pg)) return {&clip_g, key.substr(pg.size())};
     if (vae) {
@@ -148,7 +160,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
     std::vector<std::string> keys_snapshot;
     for (const auto& key : file->keys()) {
         for (std::size_t i = component_begin; i < component_count; ++i) {
-            if (!preparations[i]->producer() || !starts_with(key, prefixes[i])) continue;
+            if (!preparations[i]->producer() || !reads_key(prefixes[i], key)) continue;
             const auto entry = file->get(key);
             source_order.emplace_back(entry->data_offset, key);
             const auto stored = safetensors_dtype_to_torch(entry->dtype);

@@ -336,13 +336,6 @@ void MinimaxH3Pipeline::invalidate_loaded() {
     unload_text(); unload_dit(); unload_vvae(); unload_avae();
 }
 
-void MinimaxH3Pipeline::release_free_vram() {
-    // Stock-only: under VMM the unloaded components' granules are already
-    // idle-reusable in the arena; decommitting them per call was part of the
-    // fleet-wide sweep<->remap driver-lock thrash (2026-08-27).
-    fb::FbCudaAllocator::instance().emptyStockCache();
-}
-
 // ---- geometry -------------------------------------------------------------
 void MinimaxH3Pipeline::snap_canvas(int& width, int& height, bool two_pass) {
     const int    kMul       = two_pass ? 64 : 32;

@@ -3,6 +3,7 @@
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/pool_simulation.hpp"
 #include "foxburrow/lora.hpp"
+#include "foxburrow/clip_l.hpp"   // clip_l_lora_stem_read: the CLIP-L modules SDXL never runs
 #include "foxburrow/lora_keys.hpp"
 #include "foxburrow/host_parallel.hpp"
 #include "foxburrow/lora_linear_attach.hpp"
@@ -2446,11 +2447,12 @@ void report_unapplied_lora_modules(
             // the prompt preparation reads it (sdxl_bundled_embeddings).
             if (key.rfind("bundle_emb.", 0) == 0) continue;
             auto stem = stem_of(key, scalar);
-            // CLIP-L's text projection only makes its pooled output, which SDXL
-            // never reads (the pooled vector is CLIP-G's): a LoRA on it changes
-            // no picture, applied or not. ComfyUI maps the key for the same reason,
-            // "not necessary but omits warning".
-            if (stem == "lora_te1_text_projection") continue;
+            // A CLIP-L module SDXL never runs changes no picture, applied or not:
+            // its text projection (the pooled vector is CLIP-G's; ComfyUI maps the
+            // key "not necessary but omits warning"), its final norm and its last
+            // layer (SDXL reads the penultimate hidden state; the engine does not
+            // even carry that layer: clip_l.hpp).
+            if (!clip_l_lora_stem_read(stem)) continue;
             if (!scalar) modules.insert(std::move(stem));
         }
         std::vector<std::string> missing;

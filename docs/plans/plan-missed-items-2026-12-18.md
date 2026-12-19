@@ -1987,7 +1987,7 @@ Each is answered with a recommendation where there is one; none holds any work t
   all fixed in bf5882f1 and the commit after: the weight is asked of the model (`ModelBase::evict_priority()`,
   VaeModel answers 1.0 for an embedded VAE), the pool's lookup callback removed, a section without the key
   no longer resets a type, the figure a named constant. Second audit owed with the next batch.
-- 6.5 WRITTEN 12-18 (engine, the commit after b52f6f01, not built): gemma3_encoder's argument check throws
+- 6.5 DONE (built into glucose's 12-19 binary; 6.5b is DESIGN 9.2's): gemma3_encoder's argument check throws
   std::invalid_argument. 6.5b OPEN, the same defect everywhere (fix-all rule): 208 other TORCH_CHECK calls in
   src/ (cuda_allocator 29, nvfp4_native 24, meta_operator_plan 24, video_encoder 18, ltx_pipeline 14,
   qwen3_encoder 10, flux2_dit 10, ltx_text 9, ...), each to be read: one that checks a caller's argument or
@@ -1997,16 +1997,20 @@ Each is answered with a recommendation where there is one; none holds any work t
 - 6.2 CLOSED 12-18, no defect: `/loras/classify` runs on the dedicated synchronous HTTP pool
   (http_server.cpp:9245), as every plain HTTP request does; the io_context threads that carry the bot's
   websocket are not touched by it.
-- 6.7 12-18 (engine a14f72cd, not built): `moss_distill_space()` WRITTEN (the versioned file cache, as the
+- 6.7 DONE (engine a14f72cd, built into glucose's 12-19 binary): `moss_distill_space()` WRITTEN (the versioned file cache, as the
   tokenizer); the CCCL directory WRITTEN (`FB_TORCH_CCCL` to CMake, the old path the default); "LTX
   step-cache settings have no INI" CLOSED, stale: `[ltx] fbcache*` is parsed and applied (config.cpp:1498,
   main.cpp:1191), only a comment said otherwise (fixed); the tagger cache's function static CLOSED as its
   own item: the four other caches are the same singleton, and all six go with the unified loader (9.1);
   `restart_wait()` is replaced by DESIGN 1.2's job clock. 6.4 is replaced by DESIGN 1.1 (A5).
-- 6.6 OPEN: `LtxPipeline::release_free_vram` empties the allocator's stock cache; whether it still costs
-  anything is a measurement (the stock cache's size and refill around an LTX job in glucose's log), to be
-  read with the next LTX run.
-- 6.1 DESIGN 12-19 (IN PROGRESS). Reading (glucose log 12-19): the warning is CLIP-L's last layer and nothing else
+- 6.6 CLOSED 12-19 (engine, with 6.1's commit). Measured: glucose's every `[vram-inventory]` reads `stock
+  alloc=0/resv=0 MiB`, and every `[alloc-outcomes]` of the current runs `stock_falls=+0 stock_bytes=+0MiB`. On a
+  carved card the stock allocator serves nothing (`FbCudaAllocator::allocate` and the `raw_alloc` door refuse
+  rather than fall through), so emptying its cache after an LTX job finds nothing and costs nothing; it does work
+  only on a card the arena did not carve, where stock serves everything. Kept, with its comment made true (it
+  spoke of WSL2 and the caching allocator's freed blocks). `MinimaxH3Pipeline::release_free_vram` had no caller:
+  removed; LTX's one-line member folded into its one caller.
+- 6.1 WRITTEN 12-19 (engine, this commit; not built; audit 87). DESIGN 12-19. Reading (glucose log 12-19): the warning is CLIP-L's last layer and nothing else
   (`encoder.layers.11.mlp.fc1/fc2.weight`, `encoder.layers.11.self_attn.k_proj.weight`; 1,850 / 1,849 / 1,526 lines
   in the current log, every SDXL checkpoint). Many SDXL checkpoints carry inf/NaN there because SDXL never runs that
   layer: it reads CLIP-L's penultimate hidden state (diffusers `StableDiffusionXLPipeline.encode_prompt`:
@@ -2030,7 +2034,15 @@ Each is answered with a recommendation where there is one; none holds any work t
   The non-finite warning then names only tensors a picture reads, which is what it is for. Expected after the
   rollout: SDXL text-stage plans are new shapes (one full trace each, no discard), CLIP-L copies 14 MiB smaller,
   no `[bake] ... layers.11 ...` lines.
-- 6.3 WRITTEN 12-18 (engine bf5882f1, not built): the Z-Image / Flux2 hires size goes through
+  Written: `clip_l.hpp/.cpp` (`kClipLLayersRead`, `clip_l_reads`, `clip_l_lora_stem_read` over the four
+  spellings a LoRA names CLIP-L in: kohya `lora_te1_` / `lora_te_`, diffusers `text_encoder.`, ComfyUI
+  `text_encoders.clip_l.`), the loader's one `reads_key` for the sizing pass and the router, the persisted digest
+  renamed `clip_l_r11`, the coverage warning, the trainer, and one more site the search found: the text stage's
+  plan streamed `layers - 1` CLIP-L blocks a chunk (`sdxl_resource_plan.cpp`), now every block the module holds.
+  TEST owed with the next glucose build: an SDXL picture with a LoRA carrying te1 layer-11 modules (no "matched
+  no weight" for them), the `sdxl_checkpoint ... clip_l N params` line (about 116.0M, was 123.1M), no
+  `[bake] ... non-finite clean weights` line, a picture identical to one made before at the same seed.
+- 6.3 DONE (engine bf5882f1, built into glucose's 12-19 binary): the Z-Image / Flux2 hires size goes through
   `hires_ratio_size(…, 16)` (nearest 16, as Anima and MOSS; it was floor-16), held inside the 8192 edge.
 - `[training] pool_trace` / `pool_trace_mib` (the TEMPORARY 10-13 diagnostic) removed from glucose's INI 12-18.
 - Glucose's `urgency_premium_budget_ms = 12000` / `urgency_free_budget_ms = 180000` RESTORED 12-18 (owner:

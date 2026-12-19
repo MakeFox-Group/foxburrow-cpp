@@ -451,9 +451,9 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
             encoders = make_sdxl_clip_shape(prepared);
         }
         // The weights: each tensor's aligned storage (module_layout: the loader's slot size) and its
-        // bytes (the upload), and the streamed alternatives' blocks. A chunk streams the CLIP-L layers its
-        // penultimate output needs (all but the last) and every CLIP-G layer (the pooled output reads the final
-        // one): the encoders' forward(return_layer = -2).
+        // bytes (the upload), and the streamed alternatives' blocks. A chunk streams every CLIP-L layer (the
+        // module holds only the layers SDXL reads, clip_l.hpp) and every CLIP-G layer (the pooled output reads
+        // the final one).
         plan.resident_weights_bytes = checked_resource_add(module_layout(*encoders.left, dtype).bytes,
                                                            module_layout(*encoders.right, dtype).bytes);
         plan.initial_h2d_bytes = checked_resource_add(resident_module_bytes(*encoders.left, torch::kMeta),
@@ -469,7 +469,7 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
         };
         auto& left_layers = encoders.left->encoder->layers;
         auto& right_layers = encoders.right->transformer->resblocks;
-        blocks(left_layers, left_layers->size() - 1);
+        blocks(left_layers, left_layers->size());
         blocks(right_layers, right_layers->size());
         const auto left_layer = module_layout(*left_layers[0], dtype);
         const auto right_layer = module_layout(*right_layers[0], dtype);

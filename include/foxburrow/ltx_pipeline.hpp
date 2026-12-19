@@ -275,8 +275,6 @@ public:
     // than leaving the decode to discover a full card afterwards.
     LtxVideoVAE&    load_tae();
     void unload_tae();   bool tae_loaded()   const;
-    // Return freed blocks to the driver, not just to the caching allocator.
-    void release_free_vram();
 
 private:
     torch::Device   device_;

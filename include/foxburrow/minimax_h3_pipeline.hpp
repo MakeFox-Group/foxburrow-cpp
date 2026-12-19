@@ -265,8 +265,6 @@ public:
     void release_vvae();
     void release_avae();
 
-    void release_free_vram();
-
 private:
     SampleOut sample_pass(const GenerateParams& req, const Geometry& geo,
                           const torch::Tensor& text_states, const torch::Tensor& cond_rows,

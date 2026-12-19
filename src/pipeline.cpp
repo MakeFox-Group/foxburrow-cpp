@@ -388,7 +388,7 @@ torch::Tensor encode_clip_l_chunk(CLIPLEncoder& clip, const PromptChunk& chunk, 
     auto input_ids = ids_to_tensor(chunk.tokens, device);
     const auto override = chunk_override(chunk, embeddings, /*clip_g=*/false, device,
                                          clip->embeddings->token_embedding->weight.scalar_type());
-    return clip->forward(input_ids, /*return_layer=*/-2, override.keep, override.replace);
+    return clip->forward(input_ids, override.keep, override.replace);
 }
 
 // Run CLIP-G over a chunk; returns {penultimate [1,77,1280], pooled [1,1280]}.

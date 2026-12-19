@@ -3,7 +3,6 @@
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/block_prefetcher.hpp"
 
-#include "foxburrow/state_dict_loader.hpp"
 
 #include <stdexcept>
 
@@ -93,13 +92,11 @@ CLIPLEncoderImpl::CLIPLEncoderImpl(int hidden_size, int num_heads, int ffn_size,
                                    int num_layers, int vocab_size, int max_pos)
     : num_layers_(num_layers), max_pos_(max_pos) {
     (void)vocab_size;  // baked at 49408 in CLIPLEmbeddings; arg kept for future use
-    embeddings       = register_module("embeddings",       CLIPLEmbeddings());
-    encoder          = register_module("encoder",          CLIPLEncoderInner(hidden_size, num_heads, ffn_size, num_layers));
-    final_layer_norm = register_module("final_layer_norm",
-        foxburrow::nn::LayerNorm(static_cast<int64_t>(hidden_size), 1e-5));
+    embeddings = register_module("embeddings", CLIPLEmbeddings());
+    encoder    = register_module("encoder",    CLIPLEncoderInner(hidden_size, num_heads, ffn_size, num_layers));
 }
 
-torch::Tensor CLIPLEncoderImpl::forward(const torch::Tensor& input_ids, int return_layer,
+torch::Tensor CLIPLEncoderImpl::forward(const torch::Tensor& input_ids,
                                         const torch::Tensor& keep, const torch::Tensor& replace) {
     const auto T = fb::dim(input_ids, -1);
     auto positions = fb::arange(T, torch::TensorOptions().dtype(torch::kLong).device(input_ids.device()));
@@ -109,40 +106,52 @@ torch::Tensor CLIPLEncoderImpl::forward(const torch::Tensor& input_ids, int retu
     if (replace.defined()) tokens = tokens * keep + replace;
     auto h = tokens + embeddings->position_embedding->forward(positions);
 
-    // return_layer counted from the end of the layer stack:
-    //   -1 → after the last layer + final_layer_norm
-    //   -2 → after the second-to-last layer (no final LN). SDXL default.
-    const int n = num_layers_;
-    const int target = (return_layer < 0) ? (n + return_layer + 1) : return_layer;
-    if (target < 1 || target > n) {
-        throw std::out_of_range("CLIP-L return_layer out of range");
-    }
-
     const auto layer = [&](std::size_t i) {
         h = encoder->layers[i]->as<CLIPLEncoderLayerImpl>()->forward(h);
     };
     if (stream_host && !stream_session)
         throw std::logic_error("streamed CLIP-L has no execution session");
-    run_blocks(stream_session.get(), 0, static_cast<std::size_t>(target), layer);
-    if (target == n && return_layer == -1) {
-        h = final_layer_norm->forward(h);
-    }
+    run_blocks(stream_session.get(), 0, static_cast<std::size_t>(num_layers_), layer);
     return h;
 }
 
-// ---------- Build helper ----------
+namespace {
+// The layer number a key starting with `prefix` names, or -1.
+int layer_after(std::string_view key, std::string_view prefix) {
+    if (key.substr(0, prefix.size()) != prefix) return -1;
+    int n = 0;
+    std::size_t i = prefix.size();
+    if (i >= key.size() || key[i] < '0' || key[i] > '9') return -1;
+    for (; i < key.size() && key[i] >= '0' && key[i] <= '9'; ++i) n = n * 10 + (key[i] - '0');
+    return n;
+}
+}  // namespace
 
-CLIPLEncoder build_clip_l_from_safetensors(
-    SafetensorsFile& weights, torch::Device device, c10::ScalarType dtype)
-{
-    auto m = CLIPLEncoder();
-    m->to(device, dtype);
-    auto stats = load_state_dict_with_prefix(
-        *m, weights,
-        "conditioner.embedders.0.transformer.text_model.",
-        device, dtype);
-    // position_ids is a buffer in HF — we don't register it (we build it on the fly).
-    return m;
+bool clip_l_reads(std::string_view key) {
+    if (key.substr(0, 17) == "final_layer_norm.") return false;
+    const int layer = layer_after(key, "encoder.layers.");
+    return layer < kClipLLayersRead;
+}
+
+bool clip_l_lora_stem_read(std::string_view stem) {
+    // The spellings a LoRA names CLIP-L's modules in (lora.cpp's te1 candidates):
+    // kohya's for SDXL and for a one-encoder model, diffusers' and ComfyUI's.
+    struct Spelling { std::string_view model, projection, layers; };
+    static constexpr Spelling kSpellings[] = {
+        {"lora_te1_text_model_", "lora_te1_text_projection", "encoder_layers_"},
+        {"lora_te_text_model_", "lora_te_text_projection", "encoder_layers_"},
+        {"text_encoder.text_model.", "text_encoder.text_projection", "encoder.layers."},
+        {"text_encoders.clip_l.transformer.text_model.", "text_encoders.clip_l.transformer.text_projection",
+         "encoder.layers."},
+    };
+    for (const auto& spelling : kSpellings) {
+        if (stem == spelling.projection) return false;
+        if (stem.substr(0, spelling.model.size()) != spelling.model) continue;
+        const auto rest = stem.substr(spelling.model.size());
+        if (rest.substr(0, 16) == "final_layer_norm") return false;
+        return layer_after(rest, spelling.layers) < kClipLLayersRead;
+    }
+    return true;   // not a CLIP-L module
 }
 
 }  // namespace foxburrow

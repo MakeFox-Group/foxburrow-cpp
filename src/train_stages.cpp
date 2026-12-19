@@ -2638,7 +2638,7 @@ SdxlTextOutput sdxl_encode_token_rows(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g
     if (batch <= 0 || ids_l.size(0) % batch || ids_l.sizes() != ids_g.sizes())
         throw std::logic_error("text token rows do not divide into the batch");
     const auto windows = ids_l.size(0) / batch;
-    auto left = clip_l->forward(ids_l, /*return_layer=*/-2);
+    auto left = clip_l->forward(ids_l);
     auto right = clip_g->forward_masked(ids_g, eos, /*return_layer=*/-2);
     if (emphasis.defined()) {
         left = sdxl_emphasised(left, emphasis.narrow(-1, 0, 1));

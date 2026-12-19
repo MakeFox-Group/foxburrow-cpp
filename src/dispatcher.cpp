@@ -879,6 +879,12 @@ namespace {
 // + the verified full-file digest. The versioned namespace excludes historical
 // sampled payloads. Distinct load dtypes have separate entries; names and
 // timestamps do not authorize reuse of component bytes.
+// CLIP-L's persisted name: "clip_l_r11", the bag of the 11 layers SDXL reads
+// (clip_l.hpp). A digest written under "clip_l" is of the 12-layer bag and must
+// never stand for this one.
+constexpr const char* kClipLPayloadName = "clip_l_r11";
+static_assert(kClipLLayersRead == 11, "kClipLPayloadName names the CLIP-L layer count it holds");
+
 std::string payload_key(const char* comp, c10::ScalarType dt, const std::string& ctag) {
     return std::string(ModelRegistry::kContentExtraPrefix) + comp + "_" + std::to_string(static_cast<int>(dt))
          + "_" + ctag;
@@ -891,7 +897,7 @@ SDXLCheckpointPayloads read_cached_payloads(ModelRegistry& reg,
         auto v = reg.file_extra(path, payload_key(comp, dt, ctag));
         return v ? payload_from_hex(*v) : ComponentPayloadHash{};
     };
-    return SDXLCheckpointPayloads{rd("unet"), rd("clip_l"), rd("clip_g"), rd("vae")};
+    return SDXLCheckpointPayloads{rd("unet"), rd(kClipLPayloadName), rd("clip_g"), rd("vae")};
 }
 // Same read, reachable from outside this TU (Stage::keep_set). Defined as a
 // free function so the member below is a one-liner and the anonymous-namespace
@@ -903,7 +909,7 @@ void persist_payloads(ModelRegistry& reg, const std::filesystem::path& path,
                       c10::ScalarType dt, const SDXLCheckpoint& ck,
                       const std::string& ctag) {
     reg.set_file_extra(path, payload_key("unet",   dt, ctag), ck.unet_payload.digest.hex());
-    reg.set_file_extra(path, payload_key("clip_l", dt, ctag), ck.clip_l_payload.digest.hex());
+    reg.set_file_extra(path, payload_key(kClipLPayloadName, dt, ctag), ck.clip_l_payload.digest.hex());
     reg.set_file_extra(path, payload_key("clip_g", dt, ctag), ck.clip_g_payload.digest.hex());
     if (ck.vae_payload.valid())
         reg.set_file_extra(path, payload_key("vae", dt, ctag), ck.vae_payload.digest.hex());

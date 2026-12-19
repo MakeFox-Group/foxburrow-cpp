@@ -422,15 +422,6 @@ void LtxPipeline::set_bundle(Bundle bundle) {
     bundle_ = std::move(bundle);
 }
 
-// Stock-only. The banded-era rationale ("still counts as device_used and will
-// OOM the next component's load") no longer holds: under VMM the dropped
-// module's granules are idle-reusable in the arena without a driver
-// round-trip, and the per-call full sweep here was part of the fleet-wide
-// sweep<->remap driver-lock thrash (2026-08-27).
-void LtxPipeline::release_free_vram() {
-    fb::FbCudaAllocator::instance().emptyStockCache();
-}
-
 void LtxPipeline::invalidate_loaded() {
     unload_text(); unload_conn(); unload_dit(); unload_tae();
 }
@@ -1298,14 +1289,15 @@ std::vector<std::uint8_t> LtxPipeline::stage_encode_video(const GenerateParams& 
     enc.submit(transfer_prepared_tensor(clip, device_));
     auto out = enc.finish();
 
-    // Job's over — hand the caching allocator's freed blocks (the decode's large
-    // pixel/activation buffers) back to the driver so the card doesn't ratchet
-    // toward full across successive gens. WSL2 otherwise keeps that VRAM reserved
-    // and, once near-full, silently spills new allocations to system RAM (sysmem
-    // fallback), which pages the DiT weights over PCIe and slows the sample loop
-    // gen-over-gen. Resident (tracked) models are untouched — only unused cached
-    // blocks are released. Cheap next to a ~25 s video gen.
-    release_free_vram();
+    // Job's over: the stock caching allocator's cached blocks go back to the
+    // driver. On a carved card the stock allocator serves nothing (allocate()
+    // and the raw_alloc door both refuse rather than fall through), so this
+    // finds nothing to free: glucose 12-19 reads "stock alloc=0/resv=0 MiB" in
+    // every inventory. It does its work only on a card the arena did not carve,
+    // where stock serves everything. The arena's own idle granules are not
+    // touched (reusable without a driver round-trip; a per-call sweep of them
+    // was part of the 2026-08-27 driver-lock thrash).
+    fb::FbCudaAllocator::instance().emptyStockCache();
     return out;
 }
 

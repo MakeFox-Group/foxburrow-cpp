@@ -6018,7 +6018,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         const auto epoch = epoch_it == j.end() ? std::nullopt : parse_wire_epoch(*epoch_it);
         const auto scope = jstr(j, "scope");
         if (jid.empty()) {
-            refusal = "missing job_id (a string, or an integer)";
+            refusal = "no usable job_id (a string, or an integer)";
         } else if (epoch && !claimable_job_id(jid)) {
             refusal = "job_id is not one a claim could carry (letters, digits and -_.: up to 64)";
         } else if (jbad_str(j, "scope") || (scope == "current" && epoch_it != j.end())
@@ -6038,12 +6038,16 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                          epoch ? fmt::format("{}.{}", epoch->gen, epoch->seq) : std::string("current"),
                          to_wire(*outcome));
         } else {
-            spdlog::warn("[cancel] received for job '{}' — refused: {}", jid, refusal);
+            // (an id no claim could carry is not written out whole: it may be any length, with newlines)
+            spdlog::warn("[cancel] received for job '{}' — refused: {}",
+                         claimable_job_id(jid) ? jid : fmt::format("<not a job id, {} bytes>", jid.size()), refusal);
         }
         nlohmann::json a;
         a["type"]   = "ack";
         a["of"]     = "cancel";
-        a["job_id"] = jid;
+        // (echoed when it is one a claim could carry, or when the cancel was handled: an operator's
+        // scope=current of an existing job)
+        if (outcome || claimable_job_id(jid)) a["job_id"] = jid;
         a["ok"]     = outcome && cancel_took(*outcome);
         if (epoch) a["attempt_epoch"] = {{"gen", epoch->gen}, {"seq", epoch->seq}};
         if (outcome) {

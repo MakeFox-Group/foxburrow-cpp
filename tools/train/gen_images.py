@@ -11,8 +11,8 @@ images for trained adapters.
 import argparse
 import asyncio
 import json
-import sys
 import re
+import sys
 import time
 from pathlib import Path
 

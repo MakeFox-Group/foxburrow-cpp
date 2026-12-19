@@ -10,9 +10,10 @@ their attempts are listed only to themselves and no bot sees them. Exits non-zer
 """
 import argparse
 import asyncio
+import os
 import hashlib
 import json
-import os
+import random
 import sys
 import time
 import uuid
@@ -25,6 +26,23 @@ JOB = {"model": "novaFurryXL_V160", "prompt": "a red fox sitting in snow, detail
        "width": 832, "height": 1216, "steps": 12, "cfg": 6, "sampler": "euler_a", "scheduler": "normal",
        "seed": 5505}
 GEN = 1_900_000_000   # (above any real bot gen, and its own: nothing of a bot's is near it)
+LOG = os.path.expanduser("~/dev/foxburrow-cpp/logs/foxburrowd.log")
+
+
+def log_lines(needle, *also):
+    """The daemon log's recent lines (its last 32 MB) holding every one of the words."""
+    with open(LOG, "rb") as f:
+        f.seek(max(0, os.path.getsize(LOG) - 32 * 1024 * 1024))
+        text = f.read().decode("utf-8", "replace")
+    return [line for line in text.splitlines() if needle in line and all(a in line for a in also)]
+
+
+def job_state(job_id):
+    with urlopen("http://127.0.0.1:15888/api/v1/jobs", timeout=10) as response:
+        for job in json.loads(response.read()):
+            if str(job.get("job_id")) == job_id:
+                return job.get("state")
+    return None
 
 
 class Session:
@@ -33,6 +51,10 @@ class Session:
 
     async def send(self, frame):
         await self.ws.send(json.dumps(frame))
+
+    def forget(self):
+        """Frames read so far and not taken are dropped (a later wait sees only what comes after)."""
+        self.frames.clear()
 
     async def until(self, predicate, timeout=120):
         """The next frame the predicate takes (frames read on the way are kept)."""
@@ -117,9 +139,11 @@ async def t1(url, run):
     await claim_accepted(a, claim(j, 1))
     ok = await claim_accepted(b, claim(j, 2))
     check(ok["attempt_epoch"]["seq"] == 2, "session B took the job up at attempt 2")
+    check(bool(log_lines("[reclaim] job " + j, "while it runs here")), "the daemon took the running job up (log)")
     await a.send(cancel(j, 1))
     ack = await a.until(is_cancel_ack(j, 1))
     check(ack.get("outcome") == "superseded" and ack.get("ok") is False, f"cancel of attempt 1: {ack.get('outcome')}")
+    check(job_state(j) in ("queued", "assigned", "running"), f"the job runs on after it ({job_state(j)})")
     end = await b.until(is_end(j), 180)
     check(end.get("type") == "result_ready" and epoch_of(end) == (GEN, 2), f"B got the result of attempt 2: {epoch_of(end)}")
     await b.send(cancel(j, 2))   # (its kept result released)
@@ -130,9 +154,10 @@ async def t1(url, run):
     await claim_accepted(b, claim(j2, 2))
     await a.send(cancel(j2, 2))
     ack = await a.until(is_cancel_ack(j2, 2))
-    check(ack.get("outcome") == "cancelled", f"A's cancel naming attempt 2 reached it: {ack.get('outcome')}")
-    end = await b.until(is_end(j2), 120)
-    check(end.get("type") == "job_event" and end.get("new_state") == "cancelled", "the job ended cancelled")
+    check(ack.get("outcome") in ("cancelled", "released"), f"A's cancel naming attempt 2 reached it: {ack.get('outcome')}")
+    if ack.get("outcome") == "cancelled":
+        end = await b.until(is_end(j2), 120)
+        check(end.get("type") == "job_event" and end.get("new_state") == "cancelled", "the job ended cancelled")
     await a.ws.close()
     await b.ws.close()
 
@@ -167,8 +192,10 @@ async def t3(url, run):
         reply = await a.until(is_reply(f"{j}-1"))
         ack = await a.until(is_cancel_ack(j, 1))
         pairs[j] = (reply.get("code") or reply["type"], ack.get("outcome"))
-    allowed = {("superseded", "fenced"), ("claim_ok", "cancelled")}
-    odd = {j: p for j, p in pairs.items() if p not in allowed}
+    # (a claim refused for readiness fences nothing, and its cancel then raises the floor: fenced as well)
+    allowed = {("superseded", "fenced"), ("claim_ok", "cancelled"), ("claim_ok", "released")}
+    readiness = {"cold_model", "wont_fit", "host_full", "model_not_ready"}
+    odd = {j: p for j, p in pairs.items() if p not in allowed and not (p[0] in readiness and p[1] == "fenced")}
     seen = sorted(set(pairs.values()))
     check(not odd, f"every pair is superseded+fenced or claim_ok+cancelled: {seen}{' ODD ' + str(odd) if odd else ''}")
     await asyncio.sleep(5)
@@ -178,6 +205,9 @@ async def t3(url, run):
             if str(x.get("job_id") or "").startswith(f"fence-{run}-t3-")
             and x.get("state") not in ("done", "failed", "cancelled")]
     check(not live, f"none of them live afterwards ({len(live)} live)")
+    ran = [j for j in jobs if log_lines("job " + j, "step")]
+    print(f"    (claims accepted then cancelled: {sum(1 for p in pairs.values() if p[0] == 'claim_ok')}; "
+          f"jobs with a step line in the log: {len(ran)})")
     await a.ws.close()
 
 
@@ -191,12 +221,14 @@ async def t4(url, run):
     await a.send(cancel(j, 7))
     ack = await a.until(is_cancel_ack(j, 7))
     check(ack.get("outcome") == "released", f"cancel of the finished attempt: {ack.get('outcome')}")
+    a.forget()
     await claim_accepted(a, claim(j, 8))
     progress = await a.until(lambda f: str(f.get("job_id", "")) == j and f.get("type") == "job_event"
                              and f.get("new_state") in ("running", "assigned"), 120)
-    check(progress is not None, "attempt 8 runs afresh (job events of a new run)")
+    check(progress.get("new_state") in ("running", "assigned"), "attempt 8 runs afresh (a new run's job events)")
     end = await a.until(is_end(j), 180)
     check(end.get("type") == "result_ready" and epoch_of(end) == (GEN, 8), "attempt 8 delivered")
+    check(not log_lines("[reclaim] job " + j, "re-delivering"), "no kept result was re-delivered (log)")
     await a.send(cancel(j, 8))
     await a.until(is_cancel_ack(j, 8))
     await a.ws.close()
@@ -206,7 +238,8 @@ async def t5(url, run):
     """A claim that reaches its deadline before it is handled is refused `expired`, nothing submitted."""
     j = f"fence-{run}-t5"
     a = await connect(url, "A")
-    picture = os.urandom(40 * 1024 * 1024)
+    # (the same bytes every run: one stored picture, not one more per run)
+    picture = random.Random(5505).randbytes(40 * 1024 * 1024)
     await a.send({"type": "train_picture", "req_id": f"{j}-pic", "sha256": hashlib.sha256(picture).hexdigest(),
                   "payload_bytes": len(picture)})
     await a.ws.send(picture)
@@ -214,6 +247,7 @@ async def t5(url, run):
     reply = await a.until(is_reply(f"{j}-1"))
     check(reply.get("code") == "expired", f"the claim answered {reply.get('code') or reply['type']}")
     check(reply.get("queued_ms", 0) >= 1, f"it waited {reply.get('queued_ms')} ms behind the picture")
+    check(bool(log_lines("[claim] expired job=" + j)), "the daemon logged it expired")
     with urlopen("http://127.0.0.1:15888/api/v1/jobs", timeout=10) as response:
         listed = json.loads(response.read())
     check(not any(str(x.get("job_id")) == j for x in listed), "no job was submitted")

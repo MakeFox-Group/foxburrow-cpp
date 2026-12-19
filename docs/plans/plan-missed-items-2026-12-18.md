@@ -617,6 +617,12 @@ Work is engine-first within a tier so one build and one test round cover as much
       verdict is already "offered". Glucose restarted 18:39 without `plan_trace_dir`; the fix is in the
       second build. LESSON for 2.4 A: fan-out is for alternatives that are all offered; an alternative
       that is usually dropped is asked after the one that decides it.
+    - SECOND BUILD 12-18 (3797e96c), glucose restarted 18:47. First four minutes of prod traffic, cold
+      store: `denoise_base` plan builds 1.3 to 3.1 s (6), SDXL waits 1.5 to 5.1 s (3), no error, no
+      forecast miss, no failed build ahead, settle 0 / 0 / 0; ahead `sdxl_vae_decode_final` 6 of 6 hit,
+      `sdxl_finalize` 4 of 4 hit; probes queued 21, traced 7, covered 1, dropped 13 (job ended first).
+      Between 18:39 and 18:47 (first build, no `plan_trace_dir`) the builds were still 16 to 29 s: the
+      trace directory was not the cause.
     - T5 (first reading, same run, prod's SDXL traffic): probes `sdxl_denoise_base` queued 12, traced 9.
     - OWED: step 9's measurement, a second build with the fixes above, T2 to T8.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan

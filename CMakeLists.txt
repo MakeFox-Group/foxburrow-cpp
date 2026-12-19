@@ -537,6 +537,7 @@ add_library(foxburrow_core STATIC
     src/s3_dit.cpp
     src/safetensors.cpp
     src/file_publish.cpp
+    src/log_sink.cpp
     src/safetensors_writer.cpp
     src/fp8_weight_cache.cpp
     src/weight_disk_cache.cpp

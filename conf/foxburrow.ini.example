@@ -18,6 +18,14 @@ io_threads     = 4
 hasher_threads = 4
 # trace, debug, info, warning, error, critical, off
 log_level = info
+# The log directory, relative to the working directory: segments
+# foxburrowd-<RUN>-<SEQ>.log (RUN the start in UTC), the symlink foxburrowd.log
+# to the live one, foxburrowd.crash.log. Read once at start.
+#log_dir = logs
+# The kept history in GiB: a segment closes at a 32nd of it (256 MiB at 8) and
+# the oldest closed segments are removed past it. 0 keeps everything (segments
+# then close at 256 MiB).
+#log_keep_gib = 8
 # Exact output SHA256 diagnostics; synchronizes D2H and changes timings.
 # Boot reserves 64 KiB in the shared host domain for each GPU lane.
 stage_output_fingerprints = false

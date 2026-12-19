@@ -71,13 +71,10 @@ inline void clear(int gpu) {
     slots()[gpu].live.store(false, std::memory_order_release);
 }
 
-// A dedicated always-append crash log, opened lazily and kept open.
-//
-// stderr alone is NOT good enough. The daemon is commonly run as
-// `foxburrowd | tee foxburrowd.log`, which captures STDOUT only — so a report
-// written to stderr lands on a tmux pane nobody is looking at and is gone
-// forever when the pane scrolls. Writing to a real file means the post-mortem
-// survives regardless of how the process was launched or who was watching.
+// A dedicated always-append crash log, kept open (log::open opens it in the
+// log directory). A report goes to stderr, which is the log's live segment,
+// AND here: segments are rotated and the oldest removed (log_sink.hpp), and
+// this file is neither, so a post-mortem outlives the log's kept history.
 inline std::atomic<int>& crash_fd() { static std::atomic<int> fd{-1}; return fd; }
 
 inline void open_crash_log(const char* path) {

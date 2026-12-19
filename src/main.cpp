@@ -1,4 +1,5 @@
 #include "foxburrow/ascii_case.hpp"
+#include "foxburrow/log_sink.hpp"   // log::open: the segments, before anything else logs
 #include "foxburrow/gpu_recovery.hpp"
 #include "foxburrow/pixel_ceiling.hpp"
 #include "foxburrow/llm_service.hpp"
@@ -291,6 +292,35 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // The command line, then the log, before anything else: every later line (and every raw write to stderr)
+    // goes to the log's segment (log_sink.hpp). A usage error RETURNS from main, never std::exit (round-6
+    // audit: worker threads started later are joined by RAII guards in this scope).
+    std::string config_path = "./foxburrow.ini";
+    {
+        struct UsageError {};
+        try {
+            for (int i = 1; i < argc; ++i) {
+                std::string a = argv[i];
+                auto need = [&](const char* opt) {
+                    if (i + 1 >= argc) { spdlog::error("{} needs an arg", opt); usage(); throw UsageError{}; }
+                    return std::string(argv[++i]);
+                };
+                if (a == "--config") config_path = need("--config");
+                else if (a == "-h" || a == "--help") { usage(); return 0; }
+                else { spdlog::error("unknown arg: {}", a); usage(); return 2; }
+            }
+        } catch (const UsageError&) {
+            return 2;
+        }
+    }
+    // No fallback to the inherited stdout: a log that cannot be opened stops the daemon, its reason on stderr
+    // (the journal).
+    try {
+        foxburrow::log::open(config_path);
+    } catch (const std::exception& e) {
+        spdlog::critical("log: {}", e.what());
+        return 2;
+    }
     foxburrow::install_native_module_inventory();
     c10::cuda::CUDACachingAllocator::setAllocatorSettings(
         "max_split_size_mb:512,expandable_segments:False");
@@ -299,9 +329,6 @@ int main(int argc, char** argv) {
     // LoRA workers apply nested parallelism limits only to their own threads.
     at::init_num_threads();
 
-    // Every line carries its full date: the log appends across runs, and a time alone
-    // matches the same minute of every earlier day.
-    spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] %v");
     // StageProfile journal (redesign P1): every stage execution persists its
     // measured working set to data/profiles/, which is what the Planner's
     // cost model reads instead of static constants. Relative to the launch
@@ -752,12 +779,8 @@ int main(int argc, char** argv) {
     // terminate handler above, so they get their own — on an alternate stack so a
     // stack-overflow segfault can still report itself. Both nets print the same
     // per-GPU in-flight snapshot.
-    // Post-mortems go to a real file as well as stderr. The daemon is usually run
-    // as `foxburrowd | tee foxburrowd.log`, which captures STDOUT only — so a
-    // report written to stderr ends up on a tmux pane nobody is reading and is
-    // lost the moment it scrolls. This file is append-only and survives however
-    // the process was launched.
-    foxburrow::crash::open_crash_log("foxburrowd.crash.log");
+    // Post-mortems go to the log's segment (stderr) and to the crash log beside it, which log::open opened: that
+    // file is never rotated or reaped, so a report outlives the log's kept history.
     foxburrow::crash::install_fatal_signal_handlers();
 
     // cuDNN tuning. By default cuDNN's benchmark mode tries every algorithm
@@ -799,8 +822,6 @@ int main(int argc, char** argv) {
     // fp16, the softmax accumulator does not.
     at::globalContext().setAllowFP16BF16ReductionMathSDP(false);
 
-    std::string config_path = "./foxburrow.ini";
-
     std::vector<std::string> models_dirs;
     std::vector<std::string> loras_dirs;
     std::vector<std::string> zimage_dirs;
@@ -827,35 +848,11 @@ int main(int argc, char** argv) {
     std::string assets_dir = "/home/makefoxbot/foxburrow-cpp/assets/tokenizer";
     std::string qwen3_tokenizer_dir = "/home/makefoxbot/foxburrow-cpp/assets/qwen3_tokenizer";
 
-    // A usage error RETURNS from main, never std::exit (round-6 audit): the
-    // host monitor and the event reaper are already running by here and are
-    // joined by RAII guards in this scope; std::exit skips them, static
-    // destruction then destroys a joinable std::thread -> terminate -> the
-    // FATAL report and exit 134 for a typo on the command line.
-    struct UsageError {};
-    try {
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        auto need = [&](const char* opt) {
-            if (i + 1 >= argc) { spdlog::error("{} needs an arg", opt); usage(); throw UsageError{}; }
-            return std::string(argv[++i]);
-        };
-        if (a == "--config") config_path = need("--config");
-        else if (a == "-h" || a == "--help") { usage(); return 0; }
-        else { spdlog::error("unknown arg: {}", a); usage(); return 2; }
-    }
-    } catch (const UsageError&) {
-        return 2;
-    }
 
     // ----------------------------------------------------------------------
     // Load the required INI configuration.
     // ----------------------------------------------------------------------
-    foxburrow::Config ini;
-    if (!std::filesystem::exists(config_path)) {
-        spdlog::error("--config '{}': file not found", config_path);
-        return 2;
-    }
+    foxburrow::Config ini;   // (a missing file already stopped log::open, which reads it first)
     // Install before any device allocation; every execution path needs accounting.
     const auto install_allocator = [&]() -> int {
         const std::string& m = ini.defaults.fb_allocator;
@@ -909,7 +906,6 @@ int main(int argc, char** argv) {
         foxburrow::GpuRecovery::shutdown_seconds.store(ini.defaults.gpu_recovery_shutdown_seconds);
         foxburrow::GpuRecovery::probe_attempts.store(ini.defaults.gpu_recovery_probe_attempts);
         foxburrow::GpuRecovery::execution_failures.store(ini.defaults.gpu_recovery_execution_failures);
-        spdlog::set_level(spdlog::level::from_str(ini.server.log_level));
         foxburrow::start_native_kernel_profile(ini.server.kernel_profile_path);
         // Retain the log sink for the process lifetime: CUDA may report errors
         // from background threads and during static resource teardown. The

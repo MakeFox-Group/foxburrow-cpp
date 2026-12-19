@@ -13,13 +13,15 @@ Group=@FB_USER@
 # libtorch), conf/, assets/ (tokenizers), data/ (profile journal) and logs/.
 #
 # WorkingDirectory is load-bearing, not cosmetic: the daemon writes
-# data/profiles/*.jsonl and foxburrowd.crash.log RELATIVE to it.
+# data/profiles/*.jsonl and its log directory ([server] log_dir, default logs/:
+# the segments, the foxburrowd.log symlink to the live one, the crash log)
+# RELATIVE to it.
 WorkingDirectory=@FB_PREFIX@
 ExecStart=@FB_PREFIX@/bin/foxburrowd --config @FB_PREFIX@/conf/settings.ini
 
-# Logs append across restarts, same as the fleet.
-StandardOutput=append:@FB_PREFIX@/logs/foxburrowd.log
-StandardError=append:@FB_PREFIX@/logs/foxburrowd.log
+# No StandardOutput/StandardError: the daemon opens its own log first thing and
+# points stdout and stderr at it (log_sink.hpp). The journal gets only the few
+# lines before that, and a reason the log could not be opened.
 
 # Auto-recover on crash only (never restarts a healthy-but-stuck daemon -- the
 # process stays up on a stuck job, so this won't scythe it). ~20 s gives the CUDA

@@ -1,3 +1,4 @@
+#include "foxburrow/log_sink.hpp"   // the log object of status
 #include "foxburrow/ascii_case.hpp"
 #include "foxburrow/job_wait_clock.hpp"
 #include "foxburrow/plan_cache.hpp"
@@ -4053,6 +4054,9 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     // Lives at the top level so the bot's status_update parser picks it up
     // alongside the per-endpoint values without nesting weirdness.
     out["max_concurrent_main_lane"] = dispatcher.max_concurrent_main_lane();
+
+    // The engine's log: its directory, run, live segment, kept history and any loss (log_sink.hpp).
+    out["log"] = foxburrow::log::status_json();
 
     // TOTAL count of healthy capable workers, IGNORING busy/queued state.
     // This is what the bot uses as its dispatch ceiling for

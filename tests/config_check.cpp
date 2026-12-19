@@ -110,8 +110,8 @@ int main(int argc, char** argv) {
         // The gates and stage lists are typed at load (plan DESIGN 9.2 §4): a word naming no op or stage is refused.
         fixture.rejects("[GPU-fixture]\nallow_ops=unet_sampel", "[GPU-fixture] allow_ops", "unet_sampel");
         fixture.rejects("[GPU-fixture]\ndeny_stages=ltx_dit_sampel", "[GPU-fixture] deny_stages", "ltx_dit_sampel");
-        fixture.rejects("[GPU-fixture]\nstream_when_best=h3_dit_sample", "[GPU-fixture] stream_when_best",
-                        "h3_dit_sample");
+        fixture.rejects("[GPU-fixture]\nstream_when_best=h3_dti_sample", "[GPU-fixture] stream_when_best",
+                        "h3_dti_sample");
         {
             using foxburrow::GateOp;
             using foxburrow::ModelFamily;
@@ -119,8 +119,8 @@ int main(int argc, char** argv) {
             using foxburrow::StageStep;
             const auto config = fixture.parse("[GPU-fixture]\nallow_ops=tag, video\ndeny_stages=ltx_dit_sample, "
                                               "wan_text_encode, tag_load, train_sdxl_segment, moss_ref_encode2");
-            require(config.per_gpu.size() == 1, "GPU section not parsed");
-            const auto& gpu = config.per_gpu.front();
+            require(config.gpus.size() == 1, "GPU section not parsed");
+            const auto& gpu = config.gpus.front();
             require(gpu.allow_ops == std::set<GateOp>{GateOp::Tag, GateOp::ClipLEncode, GateOp::UnetSample,
                                                       GateOp::VaeEncode, GateOp::VaeDecode, GateOp::VideoEncode},
                     "allow_ops group not expanded to its ops");

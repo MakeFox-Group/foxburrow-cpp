@@ -314,6 +314,8 @@ private:
         // stage is built again, in the ordinary way, when it is ready and its inputs are real.
         bool forecast = false;
     };
+    // A group whose asker has every answer: its entries still queued are dropped (plan::PlanFanout::retire).
+    void retire_plan_group(const std::shared_ptr<plan::PlanTaskGroup>& group);
     // (tick thread only) the pending stages whose reason for not being planned ahead has been counted.
     std::unordered_set<StageId> ahead_unavailable_noted_;
     // A composite's identity for its builds: its op, card and width (a narrower cohort is another composite).

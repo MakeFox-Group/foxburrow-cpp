@@ -3,6 +3,7 @@
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/plan_dim.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>

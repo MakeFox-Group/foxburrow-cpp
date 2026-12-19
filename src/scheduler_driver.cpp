@@ -108,7 +108,7 @@ void SchedulerDriver::start() {
     // (a build's requests planned at once on the plan workers: plan::plan_each)
     plan::install_plan_fanout({[this](std::shared_ptr<plan::PlanTaskGroup> group, std::size_t helpers) {
         submit_plan_group(std::move(group), helpers);
-    }});
+    }, [this](const std::shared_ptr<plan::PlanTaskGroup>& group) { retire_plan_group(group); }, this});
     auto wake_now = [this](const auto&) { wake(); };
     sub_job_submitted_ = events_.subscribe<JobSubmitted>(wake_now);
     sub_stage_ready_   = events_.subscribe<StageReady>(wake_now);
@@ -190,7 +190,7 @@ void SchedulerDriver::stop() {
     {
         // (no build hands the workers a group from here on; one handed over already is finished by its
         // asker, which runs every task no worker took: PlanTaskGroup)
-        plan::install_plan_fanout({});
+        plan::remove_plan_fanout(this);
         std::array<std::deque<PlanTask>, kPlanTaskClasses> dropped;
         {
             std::lock_guard lock(plan_mu_);
@@ -1497,6 +1497,19 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         plan_queue(PlanTaskClass::Placement).push_back(std::move(task));
         return true;
     });
+    // The same for a replay made ahead (a training segment's) still queued when its stage became ready:
+    // placement waits for it now, and as an Ahead task it would start only behind every ordinary replay and
+    // never on the last free thread (audit 2.4-1 F6). (A build from phantoms is no stage's plan: dropped
+    // above, never promoted.)
+    std::erase_if(plan_queue(PlanTaskClass::Ahead), [&](PlanTask& task) {
+        if (task.forecast || !task.stage || task.stage->state() != StageState::Ready) return false;
+        const auto found = accepting.find(task.stage->id());
+        if (found == accepting.end() || !found->second.count(gpus.lane(task.lane).card().cuda_index())) return false;
+        task.klass = PlanTaskClass::Placement;
+        queued.push_back(task.stage->id());
+        plan_queue(PlanTaskClass::Placement).push_back(std::move(task));
+        return true;
+    });
     for (const auto& [id, cuda] : taken_up)
         if (const auto found = plan_builds_.find(id); found != plan_builds_.end())
             found->second.ahead_failed.erase(cuda);
@@ -1633,6 +1646,20 @@ void SchedulerDriver::submit_plan_group(std::shared_ptr<plan::PlanTaskGroup> gro
     if (!idle) wake();
 }
 
+void SchedulerDriver::retire_plan_group(const std::shared_ptr<plan::PlanTaskGroup>& group) {
+    std::deque<PlanTask> dropped;   // (let go outside the lock)
+    std::lock_guard lock(plan_mu_);
+    auto& queue = plan_queue(PlanTaskClass::Fanout);
+    for (auto task = queue.begin(); task != queue.end();) {
+        if (task->group == group) {
+            dropped.push_back(std::move(*task));
+            task = queue.erase(task);
+        } else {
+            ++task;
+        }
+    }
+}
+
 bool SchedulerDriver::start_plan_worker_locked(std::size_t limit) {
     if (plan_threads_ >= limit) return false;
     try {
@@ -1709,8 +1736,11 @@ void SchedulerDriver::plan_worker() {
         if (runnable_locked()) plan_cv_.notify_one();
         const bool work = plan_cv_.wait_for(lock, kPlanWorkerIdle,
             [this] { return plan_stop_ || runnable_locked(); });
-        --plan_idle_;
+        // (asked while this worker still counts itself idle, as the wait's predicate asked: may_run_locked.
+        // Asked after, one more counted busy, a class after Placement the predicate allowed was refused, and
+        // the worker ended with its task queued: audit 2.4-1 F2.)
         const auto klass = plan_stop_ || !work ? std::nullopt : runnable_locked();
+        --plan_idle_;
         if (!klass) {
             --plan_threads_;
             return;

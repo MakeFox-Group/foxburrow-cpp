@@ -240,8 +240,19 @@ private:
 // Where plan_each hands a group to the plan pool (SchedulerDriver installs it at start, and takes it away
 // before its workers end): `submit` queues the group for up to `helpers` pool threads and returns at once.
 // None installed (the tools, the tests): plan_each runs on the asking thread alone.
-struct PlanFanout { std::function<void(std::shared_ptr<PlanTaskGroup> group, std::size_t helpers)> submit; };
+// `retire` (may be empty) is told when the group's asker has every answer, so entries no pool thread took
+// are dropped and wake nobody. `owner` names the installer: remove_plan_fanout(owner) takes away only its own
+// (a second driver's stop never clears the first's).
+struct PlanFanout {
+    std::function<void(std::shared_ptr<PlanTaskGroup> group, std::size_t helpers)> submit;
+    std::function<void(const std::shared_ptr<PlanTaskGroup>& group)> retire{};
+    const void* owner = nullptr;
+};
 void install_plan_fanout(PlanFanout fanout);
+void remove_plan_fanout(const void* owner);
+// A request's identity among plan_stage's answers (its memo key: the key, the card, the bindings): for a
+// planner that remembers something it derived from one answer.
+std::string request_identity(const PlanRequest& request);
 
 // Answers each request as plan_stage would, results in request order. On a plan worker with a fan-out
 // installed the requests run at once, on the plan pool's threads and on this one (each pool thread given

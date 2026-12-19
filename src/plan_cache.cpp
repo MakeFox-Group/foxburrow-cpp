@@ -12,6 +12,7 @@
 #include "foxburrow/plan_operator.hpp"
 #include "foxburrow/plan_store.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/train_autograd.hpp"   // train::DeterministicScope: carried to a pool thread
 #include "foxburrow/train_job.hpp"   // ahead_plan_replay: carried to a pool thread (PlanThreadContext)
 #include "foxburrow/weights.hpp"
 #include <ATen/ThreadLocalState.h>
@@ -559,6 +560,12 @@ public:
         ++stats_.memo_hits;
         return *hit;
     }
+    // Whether the memo holds `key` at `generation` (any generation when none is given): no hit counted, no copy.
+    bool remembers(const std::string& key, MemoKind kind, std::optional<std::uint64_t> generation) {
+        std::lock_guard lock(mu_);
+        const auto* hit = memo_of(kind).find(key);
+        return hit && (!generation || hit->generation == *generation);
+    }
 
     void remember(const std::string& key, Memo memo, MemoKind kind = MemoKind::Templated) {
         std::lock_guard lock(mu_);
@@ -808,7 +815,11 @@ std::vector<StageResourcePlan> plans_of(const std::vector<PlanDraft>& drafts, bo
 
 // Where this thread's full traces leave their plans as traced (before any finish), when someone wants them:
 // plan_each's pool threads under plan_trace_dir, for the asking thread's comparison.
-thread_local std::vector<std::vector<StageResourcePlan>>* trace_capture = nullptr;
+struct CapturedTrace {
+    bool templated = false;   // (a template trace, inside a PlanTrace: compared with one made the same way)
+    std::vector<StageResourcePlan> plans;
+};
+thread_local std::vector<CapturedTrace>* trace_capture = nullptr;
 
 // A full trace inside a PlanTrace (the template tier's), compiled into a variant when it can be.
 Traced template_trace(const PlanRequest& request) {
@@ -828,7 +839,7 @@ Traced template_trace(const PlanRequest& request) {
         for (const auto& a : trace.allocations()) out.nonzero += a.asked > 0 ? 1 : 0;
         out.nonzero += trace.skipped_nonzero();   // (the settled passes fb::plan_repeat skipped)
         out.plans = plans_of(drafts, request.per_stage);
-        if (trace_capture) trace_capture->push_back(out.plans);
+        if (trace_capture) trace_capture->push_back({true, out.plans});
         try {
             out.variant = PlanVariant::compile(trace, std::move(drafts));
             // C2: an input's declared sizes the template never reads (its own storage aside) mean the trace
@@ -867,7 +878,7 @@ std::vector<StageResourcePlan> exact_trace(const PlanRequest& request) {
         drafts = request.trace(symbols);
     }
     auto plans = plans_of(drafts, request.per_stage);
-    if (trace_capture) trace_capture->push_back(plans);
+    if (trace_capture) trace_capture->push_back({false, plans});
     return plans;
 }
 
@@ -1173,6 +1184,8 @@ std::vector<std::vector<std::int64_t>> binding_history(const std::string& family
     for (auto& tuple : tuples) values.push_back(std::move(tuple.first));
     return values;
 }
+
+std::string request_identity(const PlanRequest& request) { return memo_key_of(request); }
 
 PlanCacheStats plan_cache_stats() { return Cache::instance().stats(); }
 
@@ -1779,6 +1792,12 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
         std::lock_guard lock(entry->mu);
         end_check();
+        // (one flight serves every card and job that asked together: its variant, the same object, is added
+        //  by the first of them only; audit 2.4-1 F4)
+        if (traced.variant && std::ranges::any_of(entry->variants, [&](const VariantState& state) {
+                return state.variant == traced.variant;
+            }))
+            served_meanwhile = true;
         if (entry->generation != generation || entry->exact_only) {
             // (discarded meanwhile)
         } else if (answer) {
@@ -1862,7 +1881,12 @@ void PlanTaskGroup::work(bool pooled) {
     for (;;) {
         const auto index = next_.fetch_add(1, std::memory_order_relaxed);
         if (index >= tasks_.size()) return;
-        tasks_[index](pooled);
+        // (a task keeps its own failure, FanoutAnswer::error; whatever else it throws ends here, or the
+        //  group would never end and its asker's frame be unwound under the pool's threads)
+        try {
+            tasks_[index](pooled);
+        } catch (...) {
+        }
         std::lock_guard lock(mu_);
         if (++done_ == tasks_.size()) ended_.notify_all();
     }
@@ -1891,11 +1915,12 @@ std::shared_ptr<const PlanFanout> fanout;   // under fanout_mu
 //   train_stages.cpp replaying_ahead                      set_ahead_plan_replay
 //   stage_resource_plan.cpp plan_ahead                    PlanAheadScope
 //   plan_cache.cpp active_probe                           PlanProbeScope
+//   train_autograd.cpp deterministic_operators            train::DeterministicScope (a training stage's VAE)
 //   vmm_space.cpp DeviceClaim::active_, the CUDA context  its own claim, attach and guard on the request's card
 //
 //  ITS OWN, MERGED AFTER (the asker's would be written by several threads):
 //   stage_resource_plan.cpp plan_book_recording           a book a request, into the asker's in request order
-//   lora.cpp active_plan_structure                        a scope a request, its records adopted in request order
+//   lora.cpp active_plan_structure                        a scope a request, its records adopted after the asker's own
 //
 //  NEVER HERE: plan_no_trace and plan_book_reading (placement reads in order on its own thread).
 //
@@ -1906,9 +1931,10 @@ std::shared_ptr<const PlanFanout> fanout;   // under fanout_mu
 //   preparation_ms (read only as a difference inside one call); meta_operator_plan.cpp active; lora.cpp
 //   active_meta_trace, resident_bake_planning, t_plan_mirrors, t_plan_mirror_cast, t_read_factors (opened by
 //   the bake planners inside a trace); stage_resource_plan.cpp `known`; shape_module_construction.hpp;
-//   host_tensor_allocation.cpp and image_io.cpp (a query's own scope); train_stages.cpp micro_batch_size and
-//   train_autograd.cpp, train_adapter.hpp, train_dataset.cpp (training plans are not asked through
-//   plan_each); moss_dit.cpp g_adapters and g_rope, regional.cpp, h3_veda.cpp, h3_vdn.cpp,
+//   host_tensor_allocation.cpp and image_io.cpp (a query's own scope); train_stages.cpp micro_batch_size,
+//   train_adapter.hpp, train_dataset.cpp and the rest of train_autograd.cpp (a training step's own scopes,
+//   opened inside its trace; a training encode or decode stage does reach plan_each, through the SDXL VAE's
+//   planner, under train::DeterministicScope: carried, above); moss_dit.cpp g_adapters and g_rope, regional.cpp, h3_veda.cpp, h3_vdn.cpp,
 //   h3_attn_profile.cpp, sdxl_host_blocks.cpp, reduction_plan.cu (a forward's own scopes, opened by the
 //   model code a trace runs); kernel_tuning.cpp, sdxl_fp8_gemm.cu, gemma4_engine.cpp, s3_dit.cpp (caches a
 //   thread keeps for itself).
@@ -1927,6 +1953,9 @@ struct PlanThreadContext {
     bool ahead = ahead_plan_replay();
     bool from_forecast = PlanAheadScope::active();   // (planned from phantom inputs: no device memory)
     const PlanProbe* probe = PlanProbeScope::current();   // (a coverage probe's requests: checked as its own)
+    // (a deterministic training job's encode and decode stages plan their VAE through plan_each: the
+    //  attention geometry reads it)
+    bool deterministic = train::DeterministicScope::enabled();
     const fb::PlanInputArrival* arrival = fb::PlanInputArrival::current();
     DeferredPlanChecks* checks = DeferredPlanChecks::current();
     bool structure = PlanStructureScope::current() != nullptr;
@@ -1940,7 +1969,7 @@ struct FanoutAnswer {
     bool pooled = false;
     PlanBook book;                                           // (a pool thread's: what it was answered)
     std::vector<PlanStructureRecord> structure;              // (a pool thread's traces)
-    std::vector<std::vector<StageResourcePlan>> traced;      // (a pool thread's full traces, under plan_trace_dir)
+    std::vector<CapturedTrace> traced;                       // (a pool thread's full traces, under plan_trace_dir)
 };
 
 // One request answered on a pool thread, as the asker would have answered it.
@@ -1953,6 +1982,7 @@ void answer_pooled(const PlanRequest& request, const PlanThreadContext& context,
     } const ahead(context.ahead);
     const PlanAheadScope from_forecast(context.from_forecast);
     const PlanProbeScope probing(context.probe);
+    const train::DeterministicScope deterministic(context.deterministic);
     const int cuda = request.key.cuda_index();
     auto* arena = fb::FbCudaAllocator::instance().arena(cuda);
     TORCH_CHECK(arena, "plan: a request planned on a pool thread requires a managed physical device");
@@ -1968,7 +1998,7 @@ void answer_pooled(const PlanRequest& request, const PlanThreadContext& context,
     std::optional<PlanBookRecording> recording;
     if (context.recording) recording.emplace(out.book);
     struct Capture {
-        explicit Capture(std::vector<std::vector<StageResourcePlan>>* into) { trace_capture = into; }
+        explicit Capture(std::vector<CapturedTrace>* into) { trace_capture = into; }
         ~Capture() { trace_capture = nullptr; }
     } const capture(context.tracing ? &out.traced : nullptr);
     struct Records {   // (kept however the request ends: a trace that threw is still in the build's line)
@@ -1979,6 +2009,32 @@ void answer_pooled(const PlanRequest& request, const PlanThreadContext& context,
     out.plans = plan_stage(request);
 }
 }  // namespace
+
+// Whether plan_stage would answer `request` from the memo now (a hint for plan_each: a wrong "no" costs a
+// queued group, a wrong "yes" one request answered in turn).
+static bool remembered(const PlanRequest& request) {
+    auto& cache = Cache::instance();
+    if (!request.memoize) return false;
+    const auto memo_key = memo_key_of(request);
+    const auto kind = request.per_stage ? MemoKind::Stage : !request.templated ? MemoKind::Exact : MemoKind::Templated;
+    if (!request.templated) return cache.remembers(memo_key, kind, std::nullopt);
+    const auto entry = cache.known_entry(request.key.text());
+    if (!entry) return false;
+    std::string answer_key;
+    std::uint64_t generation = 0;
+    {
+        std::lock_guard lock(entry->mu);
+        if (entry->exact_only) return cache.remembers(memo_key, kind, std::nullopt);
+        generation = entry->generation;
+        answer_key = templated_memo_key(request, entry->variants);
+    }
+    return cache.remembers(answer_key, MemoKind::Templated, generation);
+}
+
+void remove_plan_fanout(const void* owner) {
+    std::lock_guard lock(fanout_mu);
+    if (fanout && fanout->owner == owner) fanout.reset();
+}
 
 void install_plan_fanout(PlanFanout installed) {
     auto next = installed.submit ? std::make_shared<const PlanFanout>(std::move(installed)) : nullptr;
@@ -1995,6 +2051,10 @@ std::vector<std::vector<StageResourcePlan>> plan_each(const std::vector<PlanRequ
         std::lock_guard lock(fanout_mu);
         pool = fanout;
     }
+    // (every request remembered: answered here in microseconds; a group would only queue entries and wake
+    //  workers for nothing, on every warm build: audit 2.4-1 F5)
+    if (pool && std::ranges::all_of(requests, [](const PlanRequest& request) { return remembered(request); }))
+        pool.reset();
     if (!pool) {
         for (std::size_t index = 0; index < requests.size(); ++index) {
             plans[index] = plan_stage(requests[index]);
@@ -2013,15 +2073,24 @@ std::vector<std::vector<StageResourcePlan>> plan_each(const std::vector<PlanRequ
             try {
                 if (pooled) answer_pooled(requests[index], context, out);
                 else out.plans = plan_stage(requests[index]);
+                Cache::instance().count_fanout(requests[index], pooled);
             } catch (...) {
                 out.error = std::current_exception();
             }
-            Cache::instance().count_fanout(requests[index], pooled);
         });
     const auto group = std::make_shared<PlanTaskGroup>(std::move(tasks));
-    pool->submit(group, requests.size() - 1);
+    // (a submit that throws has handed the group to no thread it did not finish queuing for: those entries
+    //  are answered or dropped as any; the asker runs the rest, and waits for every task either way)
+    try {
+        pool->submit(group, requests.size() - 1);
+    } catch (const std::exception& error) {
+        spdlog::warn("[plan] a build's requests could not be handed to the plan workers: {}", error.what());
+    }
     group->work(false);
     group->wait();   // (every task has ended: nothing of this frame is read by another thread past here)
+    if (pool->retire) {
+        try { pool->retire(group); } catch (...) {}   // (its entries still queued: nothing left to start)
+    }
     auto* const book = PlanBookRecording::current();
     auto* const structure = PlanStructureScope::current();
     for (std::size_t index = 0; index < requests.size(); ++index) {
@@ -2035,11 +2104,14 @@ std::vector<std::vector<StageResourcePlan>> plan_each(const std::vector<PlanRequ
             // The same request traced again here, where every scope of the asker is live by construction.
             std::string differs;
             try {
-                const auto inline_plans = exact_trace(requests[index]);
+                // (made as the pool thread's was: a template trace and an exact one count a repeat's passes
+                //  by different rules, plan_repeat, and would differ in work with nothing wrong)
+                const auto inline_plans = traced.templated ? template_trace(requests[index]).plans
+                                                           : exact_trace(requests[index]);
                 constexpr PlanComparison kFanned{"pool thread", "asking thread", 0};
                 constexpr PlanComparison kInline{"asking thread", "pool thread", 0};
-                differs = compare_plans(traced, inline_plans, 0, 0, kFanned);
-                if (differs.empty()) differs = compare_plans(inline_plans, traced, 0, 0, kInline);
+                differs = compare_plans(traced.plans, inline_plans, 0, 0, kFanned);
+                if (differs.empty()) differs = compare_plans(inline_plans, traced.plans, 0, 0, kInline);
             } catch (const std::exception& error) {
                 differs = std::string("the asking thread's trace threw: ") + error.what();
             }

@@ -38,7 +38,7 @@ public:
     PlanStructureScope& operator=(const PlanStructureScope&) = delete;
     bool empty() const noexcept { return records_.empty(); }
     // A plan-pool thread's traces for one of the asking thread's requests (plan::plan_each): taken out of its
-    // scope there, and added after the asker's own here, in request order.
+    // scope there, and added after the asker's own here (the pool threads' in request order).
     std::vector<PlanStructureRecord> release() noexcept { return std::exchange(records_, {}); }
     void adopt(std::vector<PlanStructureRecord> records);
     // This thread's scope, if any.

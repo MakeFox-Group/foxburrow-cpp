@@ -114,10 +114,6 @@ public:
         const std::vector<torch::Tensor>& inputs, const AnimaStageSizes* sizes, const GenerateParams& req,
         int width, int height, std::deque<StageResourcePlan>& traced,
         const std::shared_ptr<PreparedAnimaWeights>& dit = nullptr, const TileCandidate* only = nullptr);
-    // The tiling candidates of a stage holding `components` for this request (tile_candidates over its VAE's
-    // ladder; the one untiled candidate for a stage that runs no VAE).
-    static std::vector<TileCandidate> plan_candidates(const ComponentPlanRequest& components, const Gpu& card,
-                                                      const GenerateParams& req, int width, int height);
     // The request's AnimaStageSizes (its prompts: the prepared host's Anima text; none without one).
     static AnimaStageSizes request_sizes(const GenerateParams& req);
     // The request's latent sides (width, height; /8, each snapped up to even for the 2x2 patch) and its
@@ -140,6 +136,10 @@ public:
         bool resident_only = false;        // never offer streamed alternatives
         std::function<void(AnimaPipeline&, torch::Tensor& output, InpaintConditioning& inpaint)> body;
     };
+    // The tiling candidates of a stage holding `components` for this request (tile_candidates over its VAE's
+    // ladder; the one untiled candidate for a stage that runs no VAE).
+    static std::vector<TileCandidate> plan_candidates(const ComponentPlanRequest& components, const Gpu& card,
+                                                      const GenerateParams& req, int width, int height);
     // The drafts (traced into `traced`, alive until plan_stage returns), and for a caller that takes plans
     // as they are (training: the exact tier) the drafts' plans. `sizes`: as resource_plans; `dit`: the prepared
     // DiT master snapshot the plans are traced from (a DiT stage's; none otherwise).

@@ -1296,6 +1296,23 @@ Work is engine-first within a tier so one build and one test round cover as much
   job=990011739 attempt=1797683306.1 outcome=ended` (the run had finished: a 3 s SDXL job), the ack ended the
   stall at once (`answering again; takes new claims`), no MARK BURROW DOWN in the minute after. One picture,
   the row FINISHED with worker 38 (run 1's job 990011738 kept NULL, from before the fix).
+  T7 (12-19 06:31, INJ_LOSTACK_KEEP, 60 steps 1216x1216): the attempt left running; with glucose the test
+  bot's only burrow, the dispatcher's next pass claimed it again at once (attempt .3) and glucose logged
+  `[reclaim] job 990011740 claimed again while it runs here: kept as it is`: one run, one picture, row worker
+  38. That proves the take-up, not R3 (the dispatcher reached the burrow before any status frame); R3 is
+  proven by T10, its real trigger.
+  T10 PASSED 12-19 06:38: the test bot killed 2 s into job 990011742's run on glucose and restarted; its
+  welcome listed `1 readable attempt(s) ... 990011742@1797683755.1`, R3 logged `waits to be placed and burrow
+  38 has attempt ... running: held to be taken up there`, the dispatcher `found again on burrow 38 (Glucose):
+  taken up there`, glucose `[reclaim] job 990011742 claimed again while it runs here: kept as it is`; the job
+  FINISHED on glucose (row worker 38), one picture, Arden saw no sign of the restart.
+  T9 (from the debug line at every test-bot welcome today, while the prod bot runs on glucose): glucose's
+  welcome listed 0 attempts at idle and only the test bot's own job (990011742) mid-run, never a prod id
+  (35xxxxxx). PASSED.
+  T8 needs the orphan's replacement promoted on another burrow, which INJ_LOSTACK_KEEP never allows (every
+  claim's answer dropped, no job ever has a Worker): added INJ_LOSTACK_ORPHAN (FOX_DEBUG; only the first
+  claim's answer dropped, the attempt left, the job steered off the burrow for 2 min), and sucrose re-enabled
+  for the test bot.
 - 5.6 NuGet packages updated where safe.
 
 ### Tier 6: smaller fixes (each still a valid finding in today's code)

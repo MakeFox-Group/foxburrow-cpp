@@ -12498,7 +12498,34 @@ through the one rule and the one key below.
     the create tracking and the withdrawal (the duplicated blocks removed);
   - bot: a run's model_not_found records no words for the user (a burrow's failure text, a path among it, is
     internals); the Absent ending's fallback is `Generate.NoWorkersForTask` in the user's language.
-  - AUDIT 45 (of 758cd557, 54439dcd, e7b43cbf) running; build 96 building.
+  - Build 96 (758cd557): ns_test 19/19. T7 RE-RUN (Arden 04:22, job 990011719): classed
+    `model_not_found`, glucose withdrew the file ("cannot be read (Permission denied): withdrawn"), the bot
+    ended the job at once, refunded: "❌ No workers are available to process this task." The generic text
+    was a gap (the refusing burrow's inventory still listed the LoRA when the ending was judged): bot 590477c2
+    judges the ending with the refusing burrows LEFT OUT (CheckChosen/RefusalOf `leftOut`), so it names what
+    they lacked. T7b (probe 3, job 990011720): "❌ The following LORAs are not available: zz_t7b_probe." PASSED.
+  - [x] AUDIT 45 (of 758cd557, 54439dcd, e7b43cbf): 4 MEDIUM, 7 LOW, NITs; ALL fixed (engine 6841b642, bot
+    068892cc):
+    - MEDIUM every errno made a file "unreadable", EMFILE included (prod 2026-08-16 ran out of descriptors:
+      every model would have been withdrawn): only an errno of the FILE does (`machine_errno` keeps EMFILE,
+      ENFILE, ENOMEM, ENOBUFS, EINTR, EAGAIN a plain error).
+    - MEDIUM training's own files (resume state, export read-back) read through the same readers became
+      model_not_found, which releases the dataset and state: `read_own_file` keeps them a fault.
+    - MEDIUM a private LoRA the burrow could not read answered "present, not ready" for ever, so a job
+      waited for ever: verdict `Unreadable`; the upload REPLACES such a file with the bytes sent (rename over
+      it), and refuses (422 `unreadable`) when the burrow cannot read the copy it wrote, which ends the wait.
+    - MEDIUM a burrow never online since the start held EVERY unplaceable job the full hour, silently: it
+      holds only a job queued before the start, said once per burrow.
+    - LOW the sweep re-advertised a withdrawn file from its fpcache row without a read: the row is dropped at
+      withdrawal. LOW nothing asked for a retry (30-min sweep only): the watcher tries each withdrawn file
+      again, 10 s doubling to 30 min. LOW a late hook call could outlive the registry, LOW the queue was
+      unbounded: the hook is gone; a process-wide deduplicated list the watcher takes. LOW pth pread, a file
+      gone mid-read, the LTX statistics and embedding reads untyped: typed. LOW a gone file left a Failed
+      entry ("tried again"): ENOENT forgets it. LOW the retry-ceiling text carried the path: one `AbsentText`.
+    - NITs `<utility>`; UntoldMayHold asks every worker; a clean close before the first online counts as
+      found down; strerror replaced by the error category's words. Answered: the watcher already stats these
+      paths in its event handling, so its open adds no new blocking class.
+  - AUDIT 46 (of 6841b642, 590477c2, 068892cc) running; build 97 building.
 - [x] T10 (12-19 04:07-04:12, Arden as admin): `BurrowNamespace` test -> test2 and `/admin reload settings`
   ("1 value(s) changed: BurrowNamespace: test → test2"): each of the five burrow sessions logged "the bot's
   namespace is now 'test2' ... reconnecting" once, glucose's hello said `namespace='test2'`, and a LoRA-missing

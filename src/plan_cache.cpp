@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <exception>
 #include <functional>
 #include <future>

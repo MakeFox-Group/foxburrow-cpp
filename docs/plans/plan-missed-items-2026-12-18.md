@@ -936,6 +936,18 @@ Work is engine-first within a tier so one build and one test round cover as much
     Left, noted in the code: the gate tests that the composite key has a book, not that the book
     answers this cohort's sizes (the read is that test; a miss is the same build the old gate reached
     after the members' builds, bounded by `composite_misses_`).
+  - **TEST 9 (build 9d32d595, 22:58) 6/6, settle 0 differences, forecasts 0 misses: BOTH HIRES COHORTS
+    PLACED AT WIDTH 3 FROM PLANS BUILT AHEAD.** `sdxl_cohort` asked 6, built 6, hit 2. Round 1: asked
+    22:58:21.895, built by 22.439, formed and placed 22.484. Round 2: asked 27.569 (1.9 s ahead, down
+    the chain from the encode's recorded output), built by 28.625, placed 29.461. No "not built yet"
+    line in the run. Base cohorts still have no head start (stated limit: nothing precedes them).
+  - **AUDIT 17 (825a2a67, 9d32d595) 12-18: 0 CRITICAL, 0 HIGH; 2 MEDIUM, 4 LOW, 3 NIT.** Fixed: an
+    output is recorded only by a build that made plans (an ordinary build with none overwrote a
+    forecast's record with nothing) and the lookup takes the job's card, else the lowest card whose
+    record declares the slot; the worker wakes the pass whenever it sets a time to ask again (it woke
+    it only as the stage's last build); the recorded plan is the least of {streamed, tiled}, the
+    selector's own tie-break; comments, include order. Not defects (traced by the audit): one spare
+    wake for a time already taken up; the end-of-pass erase.
   - **AUDIT 15 (91354290, 957caf6c) 12-18: 0 CRITICAL, 0 HIGH; 1 MEDIUM, 3 LOW, 2 NIT.** Confirmed: the
     three declared pictures equal what their stages publish. Fixed: a stage remembered as asked ahead
     still has its cards asked every pass (a card that refused then, or was offline, was never asked);

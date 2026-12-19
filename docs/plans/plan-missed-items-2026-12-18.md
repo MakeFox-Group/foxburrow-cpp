@@ -1497,6 +1497,14 @@ Bot:
       Prompt Assist model."), as for a GPU job nothing can take. Softer wording is a string change.
   11. **A request whose size cannot be counted by the card is sent anyway** and the card decides
       (the alternative was to wait for ever on an estimate).
+  CHECKED against bot 234ac8df+ (12-19): 1 holds (no slot is held back: `FoxQueue.Assist.cs` takes the card's slot
+  the round chose, "a slot the chat took in the meantime simply leaves the job waiting"). 2 CHANGED: there is no
+  bot-side encoding wait any more: the picture is sent marked as the stored image it is (`PromptAssist/Image.cs`
+  `UserMessage`), and the burrow takes its encoding from its vision-encoding cache, or encodes it as part of the
+  request, inside the slot. 3 holds (`AssistRecord.SystemPromptSha1`: "the file is read at each attempt"). 6
+  holds (the chain's next model; ends when none is left). 9 holds (`FoxQueue.Status.cs`: "typing…" only where a
+  Telegram wait is why the user sees nothing). 10 holds (`AssistNoWorkerError`). 4, 5, 7, 8, 11: unchanged code
+  paths, as written. All eleven go into the owner question list as they stand (2 with its new answer).
 
 - 7.8 OPEN (found 12-18 at the build): **check targets that no longer compile.** The check tools are outside
   the ordinary build (EXCLUDE_FROM_ALL), so they rot unseen: `video_encoder_check` had not linked since

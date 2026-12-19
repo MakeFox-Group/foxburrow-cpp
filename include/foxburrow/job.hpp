@@ -3,6 +3,7 @@
 #pragma once
 
 #include "foxburrow/failure.hpp"
+#include "foxburrow/job_kind.hpp"
 #include "foxburrow/job_params.hpp"   // legacy per-kind Params
 
 #include "foxburrow/gpu.hpp"
@@ -42,17 +43,6 @@ foxburrow::Dispatcher* dispatcher_for_generate();
 
 using JobId = std::string;
 
-// Top-level kind. Atomic kinds map 1:1 to a concrete Job subclass;
-// composite kinds (Generate) carry a family that maps to a StageDecomposer.
-enum class JobKind : std::uint8_t {
-    Unknown        = 0,
-    Generate       = 10,    // composite (decompose to Stage DAG)
-    Upscale        = 20,    // atomic
-    Tag            = 21,    // atomic
-    Bgremove       = 22,    // atomic
-    Embed          = 23,    // atomic: an image's vision encoding for the LLM (LLM_DESIGN §6.1)
-    Train         = 30,    // composite (LoRA training; see train_job.hpp)
-};
 
 
 // Coarse scheduling class — drives priority bias inside the scheduler
@@ -76,17 +66,8 @@ enum class JobState : std::uint8_t {
     Cancelled  = 5,
 };
 
-// The words of a job's kind and state, as GET /jobs, job_event and the outbox write them and the ?kind= /
-// ?state= filters read them (plan DESIGN 9.2 §3, §5). JobKind::Unknown has no word ("unknown" by word_of).
-inline constexpr std::array<WireWord<JobKind>, 6> kJobKindWords{{
-    {JobKind::Generate, "generate"},
-    {JobKind::Upscale,  "upscale"},
-    {JobKind::Tag,      "tag"},
-    {JobKind::Bgremove, "bgremove"},
-    {JobKind::Embed,    "embed"},
-    {JobKind::Train,    "train"},
-}};
-static_assert(words_unique(kJobKindWords));   // (JobKind is not dense)
+// The words of a job's state, as GET /jobs, job_event and the outbox write them and the ?state= filter reads
+// them (plan DESIGN 9.2 §5). (A job's kind and its words: job_kind.hpp.)
 inline constexpr std::array<WireWord<JobState>, 6> kJobStateWords{{
     {JobState::Queued,    "queued"},
     {JobState::Assigned,  "assigned"},
@@ -96,8 +77,6 @@ inline constexpr std::array<WireWord<JobState>, 6> kJobStateWords{{
     {JobState::Cancelled, "cancelled"},
 }};
 static_assert(words_in_enum_order(kJobStateWords, JobState::Cancelled));
-constexpr std::string_view to_wire(JobKind kind) { return word_of(kJobKindWords, kind); }
-constexpr std::optional<JobKind> job_kind_from_wire(std::string_view word) { return value_of(kJobKindWords, word); }
 constexpr std::string_view to_wire(JobState state) { return word_of(kJobStateWords, state); }
 constexpr std::optional<JobState> job_state_from_wire(std::string_view word) {
     return value_of(kJobStateWords, word);
@@ -519,5 +498,10 @@ private:
     int requested_width_;
     int requested_height_;
 };
+
+// The class a card's policy counts the job under while it runs `stage` (WorkClass, job_kind.hpp): a generation
+// is of its job's family; a job of a generation kind that is no GenerateJob, of its stage's; every other kind of
+// no family.
+WorkClass work_class_of(const Job& job, const Stage& stage);
 
 }  // namespace foxburrow

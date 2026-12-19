@@ -2577,7 +2577,8 @@ int main(int argc, char** argv) {
             for (const int lane : card->lane_indices())
                 if (foxburrow::gpu_op_allowed(lane, "h3_encode_video") ||
                     foxburrow::gpu_op_allowed(lane, "ltx_encode_video")) ++count;
-            const int video_limit = card->max_parallel_for("video");
+            const int video_limit =
+                card->max_parallel_for(foxburrow::ParallelKey::group_of(foxburrow::ParallelGroup::Video));
             if (video_limit >= 0) count = std::min(count, video_limit);
             if (count) encoder_cards.emplace_back(card->cuda_index(), count);
             encoder_lanes += count;

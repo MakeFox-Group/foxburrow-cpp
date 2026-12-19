@@ -1110,7 +1110,7 @@ void MinimaxH3Pipeline::release_for_dit_sample() {
     release_vvae();
     release_avae();
     if (device_.is_cuda())
-        Gpus::instance().card(device_.index()).evict_foreign_video_dits("h3_dit");
+        Gpus::instance().card(device_.index()).evict_foreign_video_dits(ModelSubkind::H3Dit);
     if (device_.is_cuda()) {
         if (auto* card = Gpus::instance().card(device_.index()).arena(); card != nullptr) {
             const auto settled = card->settle_wait_all();

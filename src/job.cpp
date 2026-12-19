@@ -1156,6 +1156,13 @@ std::vector<std::shared_ptr<Stage>> UpscaleJob::decompose(const StageDecomposerC
 // GenerateJob (composite)
 // ============================================================================
 
+WorkClass work_class_of(const Job& job, const Stage& stage) {
+    if (const auto* generate = dynamic_cast<const GenerateJob*>(&job)) return {job.kind(), generate->family()};
+    if (job.kind() == JobKind::Generate || job.kind() == JobKind::Unknown)
+        return {job.kind(), stage.model_ref().family};
+    return {job.kind(), ModelFamily::Unknown};
+}
+
 GenerateJob::GenerateJob(JobId id, ModelFamily family, GenerateParams params)
     : GenerateJob(std::move(id), JobKind::Generate,
           (params.wants_hires() ? SchedulingClass::GenerateHires

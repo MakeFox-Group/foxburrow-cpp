@@ -718,14 +718,15 @@ std::optional<int> get_opt_int(const Section& s, const std::string& key) {
     return parse_int(s.qualified_key(key), it->second);
 }
 
-// `max_parallel = ltx:1, anima:2` -> {{"ltx",1},{"anima",2}}.
+// `max_parallel = ltx:1, anima:2` -> {{LTX,1},{Anima,2}}: each word read once into its ParallelKey (plan DESIGN
+// 9.2 §3). A word that names no key is refused: it would cap nothing, and a key that silently does nothing reads
+// as one that took effect.
 //
 // An absent key yields an EMPTY map, which means "no type is capped" — every
 // type then inherits parallel_stages. That is deliberately different from a
 // cap of 1: absence is "no opinion", not "one at a time".
-std::map<std::string, int> parse_max_parallel(const Section& s,
-                                              const std::string& where) {
-    std::map<std::string, int> out;
+ParallelLimits parse_max_parallel(const Section& s, const std::string& where) {
+    ParallelLimits out;
     auto it = s.values.find("max_parallel");
     if (it == s.values.end()) return out;
     for (const auto& tok : split_csv(it->second)) {
@@ -739,13 +740,19 @@ std::map<std::string, int> parse_max_parallel(const Section& s,
         const std::string val = tok.substr(colon + 1);
         // Trim; split_csv already strips the outer whitespace of each token.
         while (!key.empty() && std::isspace(static_cast<unsigned char>(key.back()))) key.pop_back();
+        const auto parsed = parallel_key_from_wire(key);
+        if (!parsed) {
+            throw std::runtime_error(
+                "config: [" + where + "] max_parallel '" + key + "' names no family and no group (a family's word, "
+                "or video, image_families, upscale, bgremove, tag, embed, train)");
+        }
         const int n = parse_int(s.qualified_key("max_parallel " + key), val);
         if (n < 0) {
             throw std::runtime_error(
                 "config: [" + where + "] max_parallel " + key +
                 " must be >= 0 (0 disables the type on this card)");
         }
-        if (key == "video" && n != 1) {
+        if (parsed->group == ParallelGroup::Video && n != 1) {
             throw std::runtime_error(
                 "config: [" + where + "] max_parallel video must be 1; "
                 "video jobs are exclusive for the lifetime of the job");
@@ -757,15 +764,12 @@ std::map<std::string, int> parse_max_parallel(const Section& s,
         // 0 keeps its meaning, "this card runs none": such a card is not a
         // tagging card even where its section pins a tagger
         // (Dispatcher::pinned_taggers), and it stays in the map as tag:0.
-        if (key == "tag" || key == "tags") {
-            if (n > 0) {
-                spdlog::warn("config: [{}] max_parallel {}:{} has no effect and is ignored: a card runs one "
-                             "tagger (the one its section pins), and tag jobs queue on it", where, key, n);
-                continue;
-            }
-            key = "tag";
+        if (parsed->group == ParallelGroup::Tag && n > 0) {
+            spdlog::warn("config: [{}] max_parallel {}:{} has no effect and is ignored: a card runs one "
+                         "tagger (the one its section pins), and tag jobs queue on it", where, key, n);
+            continue;
         }
-        out[key] = n;
+        out[*parsed] = n;
     }
     return out;
 }

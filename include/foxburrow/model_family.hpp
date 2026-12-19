@@ -89,7 +89,7 @@ constexpr std::string_view family_to_string(ModelFamily f) {
 inline constexpr std::array<ModelFamily, 2> kVideoFamilies{
     ModelFamily::LTX, ModelFamily::MinimaxH3};
 
-inline bool family_is_video(ModelFamily f) {
+constexpr bool family_is_video(ModelFamily f) {
     for (ModelFamily v : kVideoFamilies)
         if (v == f) return true;
     return false;
@@ -100,7 +100,7 @@ inline constexpr std::array<ModelFamily, 6> kImageFamilies{
     ModelFamily::SDXL, ModelFamily::SD15, ModelFamily::ZImage,
     ModelFamily::Flux2, ModelFamily::Anima, ModelFamily::Moss};
 
-inline bool family_is_image(ModelFamily f) {
+constexpr bool family_is_image(ModelFamily f) {
     for (ModelFamily v : kImageFamilies)
         if (v == f) return true;
     return false;
@@ -110,7 +110,7 @@ inline bool family_is_image(ModelFamily f) {
 // or a video one, by the two lists above. A word that names a family is taken
 // for a capability, a model group, a sampler menu or a demand only when this
 // holds; the families that are a LoRA's architecture and nothing more are not.
-inline bool family_has_pipeline(ModelFamily f) {
+constexpr bool family_has_pipeline(ModelFamily f) {
     return family_is_image(f) || family_is_video(f);
 }
 
@@ -118,15 +118,10 @@ inline bool family_has_pipeline(ModelFamily f) {
 // (max_parallel image_families) goes to first when jobs of several wait
 // (owner, 2026-11-27): MOSS-Image ahead of the other image families. Video is
 // ahead of every image family by its own drain (Gpu::video_demanded).
-inline int image_family_priority(ModelFamily f) {
+constexpr int image_family_priority(ModelFamily f) {
     return f == ModelFamily::Moss ? 1 : 0;
 }
 
-// The cap key a family shares with its group, or empty when it is capped only
-// under its own name. Kept next to family_is_video so the two cannot drift.
-inline std::string_view family_group_key(ModelFamily f) {
-    return family_is_video(f) ? std::string_view{"video"} : std::string_view{};
-}
 
 constexpr ModelFamily family_from_string(std::string_view s) {
     if (s == "sdxl")   return ModelFamily::SDXL;

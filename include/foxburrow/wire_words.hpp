@@ -271,6 +271,42 @@ inline constexpr std::array<WireWord<BurrowFeature>, 15> kBurrowFeatureWords{{
 static_assert(words_in_enum_order(kBurrowFeatureWords, BurrowFeature::ColdModel));
 constexpr std::string_view to_wire(BurrowFeature feature) { return word_of(kBurrowFeatureWords, feature); }
 
+// ── Parallel limits ─────────────────────────────────────────────────────────
+// A key of a card's `max_parallel` (the INI's words, parsed once in parse_max_parallel; plan DESIGN 9.2 §3): a
+// family's own jobs, every video job (the group), the number of image families at once, or a kind of work of no
+// family. The INI is unchanged: `max_parallel = sdxl:3, ltx:1, video:1, image_families:1`.
+enum class ParallelGroup : std::uint8_t { Family, Video, ImageFamilies, Upscale, Bgremove, Tag, Embed, Train };
+inline constexpr std::array<WireWord<ParallelGroup>, 7> kParallelGroupWords{{
+    {ParallelGroup::Video,         "video"},
+    {ParallelGroup::ImageFamilies, "image_families"},
+    {ParallelGroup::Upscale,       "upscale"},
+    {ParallelGroup::Bgremove,      "bgremove"},
+    {ParallelGroup::Tag,           "tag"},
+    {ParallelGroup::Embed,         "embed"},
+    {ParallelGroup::Train,         "train"},
+}};
+static_assert(words_unique(kParallelGroupWords));   // (Family's word is the family's)
+struct ParallelKey {
+    ParallelGroup group  = ParallelGroup::Family;
+    ModelFamily   family = ModelFamily::Unknown;   // Family only
+    friend constexpr auto operator<=>(const ParallelKey&, const ParallelKey&) = default;
+    static constexpr ParallelKey of(ModelFamily f) { return {ParallelGroup::Family, f}; }
+    static constexpr ParallelKey group_of(ParallelGroup g) { return {g, ModelFamily::Unknown}; }
+};
+// The key's INI word.
+constexpr std::string_view to_wire(ParallelKey key) {
+    return key.group == ParallelGroup::Family ? family_to_string(key.family) : word_of(kParallelGroupWords, key.group);
+}
+// The key an INI word names: a family's word, or a group's ("tags" is "tag", as it always was read); none for a
+// word that names neither (parse_max_parallel refuses it).
+constexpr std::optional<ParallelKey> parallel_key_from_wire(std::string_view word) {
+    if (word == "tags") word = "tag";
+    if (const auto group = value_of(kParallelGroupWords, word)) return ParallelKey::group_of(*group);
+    if (const auto family = family_from_string(word); family != ModelFamily::Unknown) return ParallelKey::of(family);
+    return std::nullopt;
+}
+using ParallelLimits = std::map<ParallelKey, int>;
+
 // ── Frame types ─────────────────────────────────────────────────────────────
 // The type of a text frame a client sends a burrow's socket (plan DESIGN 9.2 §5): the receive chain switches
 // over it, and an ack's or error's `of` is written from it. A pushed submit's type is "submit_<kind>": Submit,

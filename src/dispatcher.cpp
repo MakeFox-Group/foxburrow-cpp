@@ -389,7 +389,8 @@ std::map<int, std::string> Dispatcher::pinned_taggers() const {
             // `max_parallel = tag:0` says the card runs no tag job at all:
             // it wins over the pin, and says so.
             const auto caps = eff_max_parallel(w->gpu, config_.defaults);
-            if (const auto none = caps.find("tag"); none != caps.end() && none->second == 0) {
+            if (const auto none = caps.find(ParallelKey::group_of(ParallelGroup::Tag));
+                none != caps.end() && none->second == 0) {
                 // (said once a card: this is asked for every scheduler slot
                 // of the card, and more than once at startup)
                 static std::mutex said_mutex;
@@ -1997,7 +1998,8 @@ void Dispatcher::reload_gpu_policy(const foxburrow::Config& config) {
                 || gpu_allows_op(replacement, "ltx_encode_video")
                 ? static_cast<int>(card.lane_indices().size()) : 0;
             const auto caps = eff_max_parallel(replacement, config.defaults);
-            if (const auto cap = caps.find("video"); cap != caps.end() && cap->second >= 0)
+            if (const auto cap = caps.find(ParallelKey::group_of(ParallelGroup::Video));
+                cap != caps.end() && cap->second >= 0)
                 required = std::min(required, cap->second);
             if (static_cast<std::size_t>(required) > video_encoder_session_capacity(device))
                 throw std::runtime_error("GPU policy reload requires more initialized NVENC sessions on cuda:"
@@ -2421,6 +2423,17 @@ bool Dispatcher::held_by_training(Capability cap, const std::string& model,
     return training;
 }
 
+namespace {
+// The max_parallel key a capability's work counts under: its family's (a family's spellings, "sdxl_hires" and
+// "sdxl", resolve through the family registry to the one key, so neither escapes the cap), or the key its own
+// word names for work of no family (upscale, bgremove, embed); none for a capability no key names.
+std::optional<ParallelKey> capability_parallel_key(Capability cap) {
+    if (const auto* traits = FamilyRegistry::instance().find_by_capability(cap))
+        return ParallelKey::of(traits->family);
+    return parallel_key_from_wire(to_wire(cap));
+}
+}  // namespace
+
 std::size_t Dispatcher::total_for_capability(Capability cap,
                                              bool subtract_running) const {
     if (cap == kCapTag || cap == kCapTags)
@@ -2452,15 +2465,9 @@ std::size_t Dispatcher::total_for_capability(Capability cap,
         ++per_card[w->device.index()];
     }
 
-    // max_parallel is keyed by FAMILY NAME, while `cap` may be a spelling of it
-    // ("sdxl_hires" -> sdxl, "anima_hires" -> anima). Resolve through the family
-    // registry so both spellings clamp to the same underlying limit rather than
-    // one of them silently escaping the cap.
-    std::string fam_key;
-    if (const auto* ft = FamilyRegistry::instance().find_by_capability(cap))
-        fam_key = std::string(family_to_string(ft->family));
-    else
-        fam_key = std::string(to_wire(cap));   // standalone kinds (upscale/bgremove/tag): their word IS the key
+    const auto key = capability_parallel_key(cap);
+    const auto advertised_family =
+        key && key->group == ParallelGroup::Family ? key->family : ModelFamily::Unknown;
 
     std::size_t n = 0;
     for (const auto& [dev, lanes] : per_card) {
@@ -2469,11 +2476,10 @@ std::size_t Dispatcher::total_for_capability(Capability cap,
         // not the lane table: on a split-lane card lane(dev) is a different card.
         if (dev >= 0 && dev < static_cast<int>(Gpus::instance().card_count())) {
             auto& card = Gpus::instance().card(dev);
-            const auto advertised_family = family_from_string(fam_key);
             if (subtract_running && family_has_pipeline(advertised_family)
                 && !card.accepts_job_family(advertised_family))
                 allowed = 0;
-            const int lim = card.max_parallel_for(fam_key);
+            const int lim = key ? card.max_parallel_for(*key) : -1;
             // <0 = uncapped (no entry); 0 = disabled here. Never raise the count
             // above the lanes that actually exist, nor above a refusal just made.
             if (lim >= 0) allowed = std::min<std::size_t>(allowed, static_cast<std::size_t>(lim));
@@ -2508,7 +2514,7 @@ std::size_t Dispatcher::total_for_capability(Capability cap,
             // self-capped at ~half its cards while the fleet queue backed
             // up 47 deep.
             if (subtract_running) {
-                const std::size_t running = card.family_active_jobs(fam_key);
+                const std::size_t running = key ? card.active_jobs(*key) : 0;
                 allowed = (running >= allowed) ? 0 : allowed - running;
             }
 
@@ -2516,15 +2522,12 @@ std::size_t Dispatcher::total_for_capability(Capability cap,
             // whatever engine it is, so an LTX job already running must zero the
             // H3 advertisement as well -- otherwise the same bounce reappears
             // one family over.
-            const auto famv = family_from_string(fam_key);
-            if (allowed > 0 && family_is_video(famv)) {
-                const int glim = card.max_parallel_for("video");
+            if (allowed > 0 && family_is_video(advertised_family)) {
+                const auto video = ParallelKey::group_of(ParallelGroup::Video);
+                const int glim = card.max_parallel_for(video);
                 if (glim >= 0) {
                     if (subtract_running) {
-                        std::size_t vrunning = 0;
-                        for (const ModelFamily vf : kVideoFamilies)
-                            vrunning += card.family_active_jobs(
-                                std::string(family_to_string(vf)));
+                        const std::size_t vrunning = card.active_jobs(video);
                         const std::size_t vfree =
                             (vrunning >= static_cast<std::size_t>(glim))
                                 ? 0 : static_cast<std::size_t>(glim) - vrunning;
@@ -2622,8 +2625,7 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         std::shared_lock lk(worker->gpu_mu);
         // (the training opening: see Opening::train_caps)
         bool video = card.video_stages_active() || card.video_demanded();
-        for (auto member : kVideoFamilies)
-            video = video || card.family_active_jobs(std::string(family_to_string(member))) > 0;
+        video = video || card.active_jobs(ParallelKey::group_of(ParallelGroup::Video)) > 0;
         // (which video this card serves at all, busy or not: see Opening::video_caps)
         for (auto member : kVideoFamilies) {
             const auto capability = Capability::of(member);
@@ -2678,22 +2680,19 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         for (const auto& capability : capabilities[device]) {
             if (conditional_capabilities().count(capability)
                 && !const_cast<Dispatcher*>(this)->capability_enabled_anywhere(capability)) continue;
-            // (the key the card counts this work under: the family's word, or the
-            // capability's own for work of no family)
-            const auto* traits = FamilyRegistry::instance().find_by_capability(capability);
-            const auto family_kind = traits ? traits->family : ModelFamily::Unknown;
-            const std::string family = traits
-                ? std::string(family_to_string(traits->family)) : std::string(to_wire(capability));
+            // (the key the card counts this work under)
+            const auto key = capability_parallel_key(capability);
+            const auto family_kind =
+                key && key->group == ParallelGroup::Family ? key->family : ModelFamily::Unknown;
             if (family_kind != ModelFamily::Unknown
                 && !card.accepts_job_family(family_kind)) continue;
-            const auto limit = card.max_parallel_for(family);
-            if (limit >= 0 && card.family_active_jobs(family) >= static_cast<std::size_t>(limit)) continue;
+            const auto limit = key ? card.max_parallel_for(*key) : -1;
+            const std::size_t running = key ? card.active_jobs(*key) : 0;
+            if (limit >= 0 && running >= static_cast<std::size_t>(limit)) continue;
+            const auto video = ParallelKey::group_of(ParallelGroup::Video);
             if (family_is_video(family_kind)) {
-                const auto group_limit = card.max_parallel_for("video");
-                std::size_t active = 0;
-                for (auto member : kVideoFamilies)
-                    active += card.family_active_jobs(std::string(family_to_string(member)));
-                if (group_limit >= 0 && active >= static_cast<std::size_t>(group_limit)) continue;
+                const auto group_limit = card.max_parallel_for(video);
+                if (group_limit >= 0 && card.active_jobs(video) >= static_cast<std::size_t>(group_limit)) continue;
             }
             // A capability opening is not a guessed whole-job byte promise.
             // Exact stage geometry and components are committed at dispatch.
@@ -2701,12 +2700,10 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
             auto free = opening.lanes_free;
             if (limit >= 0)
                 free = std::min(free, static_cast<std::size_t>(limit)
-                    - std::min(static_cast<std::size_t>(limit), card.family_active_jobs(family)));
+                    - std::min(static_cast<std::size_t>(limit), running));
             if (family_is_video(family_kind)) {
-                const auto group_limit = card.max_parallel_for("video");
-                std::size_t active = 0;
-                for (auto member : kVideoFamilies)
-                    active += card.family_active_jobs(std::string(family_to_string(member)));
+                const auto group_limit = card.max_parallel_for(video);
+                const std::size_t active = card.active_jobs(video);
                 if (group_limit >= 0)
                     free = std::min(free, static_cast<std::size_t>(group_limit)
                         - std::min(static_cast<std::size_t>(group_limit), active));

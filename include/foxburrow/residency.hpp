@@ -217,16 +217,10 @@ public:
     // Rows-only liveness (no arena short-circuit) — see the slot-pin audit.
     [[nodiscard]] bool        has_live_row(const std::string& tenant) const;
     [[nodiscard]] std::size_t bytes_resident() const;
-    // Bytes a job whose whole stack registers under `label` would actually
-    // pin here — the warm-credit source. Exact-label match: clean stacks
-    // mint the bare checkpoint label, baked stacks mint the FNV hex
-    // baked_label for EVERY component. Unknown stack => don't call.
-    [[nodiscard]] std::size_t warm_model_bytes(const std::string& family,
-                                               const std::string& label) const;
-    // Configuration-pinned (policy) resident bytes; family empty = all.
+    // Configuration-pinned (policy) resident bytes.
     // DIAGNOSTIC ONLY — nothing subtracts it (see planner_shadow.cpp: the
     // subtraction was refuted and deleted; only the aux caches mint the flag).
-    [[nodiscard]] std::size_t policy_pinned_bytes(const std::string& family) const;
+    [[nodiscard]] std::size_t policy_pinned_bytes() const;
     // Live bytes of the kind's rows (one label's when `label` is given).
     [[nodiscard]] std::size_t resident_bytes_for(ModelSubkind kind, const std::string& label = {}) const;
     [[nodiscard]] std::vector<ResidentComponent> snapshot() const;

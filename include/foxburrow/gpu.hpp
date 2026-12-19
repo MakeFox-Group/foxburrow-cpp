@@ -25,6 +25,7 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/vmm_space.hpp"
 #include "foxburrow/cpu_meter.hpp"
+#include "foxburrow/job_kind.hpp"       // WorkClass, ParallelKey
 #include "foxburrow/model_family.hpp"   // card_accepts_family
 #include <shared_mutex>
 #include <atomic>
@@ -228,7 +229,8 @@ public:
 
     // Claims belong to stage attempts and survive job cancellation until the
     // runner has established CUDA completion. All sibling lanes share this map.
-    bool try_claim_stage(const Stage& stage, const std::string& family,
+    // `work`: the class the card's policy counts the stage's job under (work_class_of).
+    bool try_claim_stage(const Stage& stage, WorkClass work,
                          const std::vector<torch::Tensor>& inputs, int copy_lane, std::string& reason);
     void release_stage_claim(const std::string& stage);
     bool validate_stage_capacity(const std::string& stage, std::size_t bytes) const;
@@ -248,14 +250,14 @@ public:
     };
     [[nodiscard]] std::vector<StageCompletionQuote> stage_completion_quotes() const;
     [[nodiscard]] std::vector<std::string> active_stage_jobs() const;
-    [[nodiscard]] std::vector<std::pair<std::string, std::string>> active_stage_models() const;
     [[nodiscard]] std::size_t active_stage_count() const;
     [[nodiscard]] std::size_t job_reservation_count() const;
     [[nodiscard]] std::size_t occupied_lane_count() const;
     [[nodiscard]] bool has_job_reservation(const std::string& job,
                                            std::uint64_t attempt) const;
     [[nodiscard]] bool video_stages_active() const;
-    [[nodiscard]] std::size_t family_active_jobs(const std::string& family) const;
+    // The jobs reserved here that `key` counts (counts_under), but for those in their encode (weights_done).
+    [[nodiscard]] std::size_t active_jobs(ParallelKey key) const;
     // `embed`: for the Unknown family, whether the job is an EMBED (rather than
     // an upscale or background removal), when the caller knows.
     [[nodiscard]] bool accepts_job_family(ModelFamily family,
@@ -592,9 +594,9 @@ public:
     // A type with NO entry is UNCAPPED — it inherits parallel_stages. Absence
     // means "no opinion", never "one at a time", so a card that caps only ltx
     // still runs four bgremove jobs in parallel.
-    void set_max_parallel(std::map<std::string, int> caps);
+    void set_max_parallel(ParallelLimits caps);
     // 0 = this type is disabled here; <0 = uncapped (no entry).
-    [[nodiscard]] int max_parallel_for(const std::string& type) const;
+    [[nodiscard]] int max_parallel_for(ParallelKey key) const;
     // Residency list for this card, warmth-ordered. ≡ the old
     // vram_registry_for(dev)->snapshot(); /vram and the placement scorer both
     // read it.
@@ -615,10 +617,11 @@ public:
     // job is RUNNING here, so a foreign DiT (H3 ~12 GiB / LTX ~10 GiB) is a
     // FINISHED job's warm cache -- unload_model()'s hook grants because nothing
     // forwards through it, and declines authoritatively if it somehow is held.
-    // Keeps whatever matches `keep_subkind` (the engine about to load). Returns
+    // Keeps the rows of kind `keep` (the engine about to load). Returns
     // bytes reclaimed. Without this, the foreign DiT keeps the weights band full
     // and the incoming DiT spills into the middle, OOMing its own activation.
-    std::size_t evict_foreign_video_dits(const std::string& keep_subkind);
+    std::size_t evict_foreign_video_dits(ModelSubkind keep);
+
 
     // reclaim_pool_if_tight and peaks() are GONE. The first handed fully-free
     // caching-pool segments back to the driver, because that pool bloated and
@@ -803,12 +806,8 @@ public:
     // handed the label to residency's SUBKIND test, so /taggers, /bgremovers and /upscalers never reported a
     // loaded copy.)
     std::size_t resident_bytes_for(ModelSubkind kind, const std::string& label = {}) const;
-    // Warm-credit probe: bytes a job whose stack registers under `label`
-    // (bare for clean, baked_label(...) for LoRA'd) would pin here.
-    std::size_t warm_model_bytes(const std::string& family,
-                                 const std::string& label) const;
-    // Configuration-pinned resident bytes (family empty = all).
-    std::size_t policy_pinned_bytes(const std::string& family) const;
+    // Configuration-pinned resident bytes.
+    std::size_t policy_pinned_bytes() const;
     // Were ledger_free_vram / ledger_total_vram. The names distinguished "what
     // the ledger believes" from "what the driver reports", back when the two
     // could differ and the ledger's figure could be 0 on a failed query. They
@@ -1065,7 +1064,8 @@ private:
         void release() noexcept;
     };
     struct StageClaim {
-        std::string stage, job, family, model;
+        std::string stage, job, model;
+        WorkClass work;
         std::string op;   // the stage's op tag (account_native_code at release)
         // Execution began (mark_stage_started), and no other claim was made on
         // the card since: what the driver took meanwhile is this stage's alone.
@@ -1086,7 +1086,7 @@ private:
         std::optional<EncodeHold> encode_hold = std::nullopt;
     };
     // The fields every claim starts from. Empty, with the reason, when the stage names no member.
-    [[nodiscard]] std::optional<StageClaim> make_stage_claim_(const Stage& stage, const std::string& family,
+    [[nodiscard]] std::optional<StageClaim> make_stage_claim_(const Stage& stage, WorkClass work,
         const std::vector<torch::Tensor>& inputs, std::shared_ptr<const std::string> execution,
         std::string& reason) const;
     // The job's row here ends (terminal, or moved to another card): let go now, or, while a claim of the job
@@ -1147,7 +1147,7 @@ private:
     struct JobReservation {
         std::string job;
         std::uint64_t attempt = 0;
-        std::string family;
+        WorkClass work;
         bool established = false;
         bool terminal = false;
         // A later stage established the attempt on another card. Keep this
@@ -1169,7 +1169,7 @@ private:
     // video:1 must remain held while a video job moves from text encode through
     // denoise, decode and NVENC; otherwise another lane can enter in the gaps.
     std::unordered_map<std::string, JobReservation> job_reservations_;
-    std::map<std::string, int> max_parallel_;
+    ParallelLimits max_parallel_;
     std::string         uuid_;
     std::string         name_;
     cudaDeviceProp      props_{};

@@ -13,7 +13,7 @@
 #include "foxburrow/video_encoder.hpp"   // nvenc_sessions_in_use (ctx ratchet quiescence)
 
 #include "foxburrow/content_key.hpp"   // complete ContentKey for tokens_for/warm_bytes
-#include "foxburrow/model.hpp"          // to_string(ModelSubkind) for key_matches_entry
+#include "foxburrow/model.hpp"
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/family_traits.hpp"   // drains_for_image_family: the family's defining stage
@@ -277,19 +277,18 @@ Gpu::RowRelease Gpu::release_tenant_row(const std::string& tenant) {
     return forgot ? RowRelease::gone : RowRelease::declined;
 }
 
-std::size_t Gpu::evict_foreign_video_dits(const std::string& keep_subkind) {
+std::size_t Gpu::evict_foreign_video_dits(ModelSubkind keep) {
     // The video DiT subkinds. A new video engine adds its subkind here the day
     // it lands -- the same "bound by property, not by a list someone remembers"
     // rule the scheduler's kVideoFamilies group cap follows.
-    static constexpr std::array<std::string_view, 2> kVideoDitSubkinds{
-        "h3_dit", "ltx_dit"};
+    static constexpr std::array<ModelSubkind, 2> kVideoDitSubkinds{ModelSubkind::H3Dit, ModelSubkind::LtxDit};
     std::size_t freed = 0;
     // Snapshot first: unload_model() mutates the residency, so iterate a copy.
     for (const auto& e : residency_snapshot()) {
-        bool is_video_dit = false;
-        for (const auto sk : kVideoDitSubkinds)
-            if (e.subkind == sk) { is_video_dit = true; break; }
-        if (!is_video_dit || e.subkind == keep_subkind) continue;
+        // (by the row's typed kind: its subkind string is display)
+        const bool is_video_dit = std::find(kVideoDitSubkinds.begin(), kVideoDitSubkinds.end(), e.kind)
+                                  != kVideoDitSubkinds.end();
+        if (!is_video_dit || e.kind == keep) continue;
         // Token, not label: forget() runs the unload hook, which drops the
         // owner's module and frees the bytes -- and DECLINES (returns 0) if a
         // lane still forwards through it, so this can never free live memory.
@@ -300,7 +299,7 @@ std::size_t Gpu::evict_foreign_video_dits(const std::string& keep_subkind) {
             spdlog::info("[video-evict] dev={} retired foreign video DiT "
                          "'{}.{}' ({} MiB) so '{}' lands in the weights band",
                          device().index(), e.label, e.subkind, got >> 20,
-                         keep_subkind);
+                         to_string(keep));
         else if (fg)
             // A zero-byte GRANT is not a decline (r4 BLOCK-3, applied here
             // r5 ID-8): the row went, there was just nothing left to free.
@@ -310,10 +309,11 @@ std::size_t Gpu::evict_foreign_video_dits(const std::string& keep_subkind) {
         else
             spdlog::info("[video-evict] dev={} foreign video DiT '{}.{}' still "
                          "held — declined; '{}' may spill to the middle",
-                         device().index(), e.label, e.subkind, keep_subkind);
+                         device().index(), e.label, e.subkind, to_string(keep));
     }
     return freed;
 }
+
 
 TenancyPins Gpu::pin(const std::vector<TenantId>& tenants) {
     return TenancyPins(device().index(), tenants);
@@ -568,7 +568,7 @@ void log_vram_inventory(int device, const char* why) {
     spdlog::warn("[vram-inventory] dev={} ({}) — {} named resident "
                  "component(s), policy-pinned total {} MiB:",
                  device, why, snap.size(),
-                 card.policy_pinned_bytes(std::string{}) >> 20);
+                 card.policy_pinned_bytes() >> 20);
     for (const auto& s : snap) {
         named += s.bytes;
         spdlog::warn("[vram-inventory]   {:>8.0f} MiB  {}{}{} idle={:.0f}s",
@@ -703,7 +703,7 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         const double rate = resident.label.empty() ? 0.0 : demand.demand(resident.label);
         double heat = std::max(1e-3, (0.1 + rate) * std::exp2(-resident.idle_s / 60.0));
         if (card.video_stages_active()) {
-            const auto family = family_from_string(resident.family);
+            const auto family = kind_family(resident.kind);   // (typed: a row's family string is display)
             if (family != ModelFamily::Unknown && !family_is_video(family)) heat = 1e-3;
         }
         if (upcoming && resident.payload.valid())
@@ -960,7 +960,7 @@ std::vector<TenantId> Gpu::tokens_for(const std::vector<ContentKey>& keys) const
 //   hash valid  -> CONTENT. "the same bytes, whoever loaded them." This is what
 //                  warmth wants: another checkpoint's byte-identical CLIP-L is
 //                  genuinely reusable, and a label comparison cannot see that.
-//   hash absent -> REFERENCE (family, subkind, label). This is what a KEEP set
+//   hash absent -> REFERENCE (subkind, label). This is what a KEEP set
 //                  wants: "pin MY component for this forward." Content identity
 //                  is the wrong question there -- a stage is not asking whether
 //                  someone else's copy would do, it is asking not to have its
@@ -975,34 +975,10 @@ std::vector<TenantId> Gpu::tokens_for(const std::vector<ContentKey>& keys) const
 bool Gpu::key_matches_entry(const ContentKey& k, const ResidentComponent& e) noexcept {
     if (k.hash.valid()) return e.payload.valid() && k.hash == e.payload;
     if (k.ref.label.empty() || e.label != k.ref.label) return false;
-    const std::string_view fam = family_to_string(k.ref.family);
-    if (e.family != fam) return false;
-
-    // TWO SPELLINGS, and both are required. The enum's name and the string the
-    // ledger entry actually carries DISAGREE for most components:
-    //
-    //   ModelSubkind::SdxlUnet   -> "sdxl_unet"    ledger entry: "unet"
-    //   ModelSubkind::AnimaQwen3 -> "anima_qwen3"  ledger entry: "qwen3"
-    //   ModelSubkind::ZImageS3Dit-> "zimage_s3_dit" ledger entry: "s3_dit"
-    //   ModelSubkind::AnimaDit   -> "anima_dit"    ledger entry: "anima_dit"  (agree)
-    //
-    // because each ComponentStore::get() passes its own bare subkind literal
-    // while to_string() is family-qualified. Comparing only the qualified form
-    // would match NOTHING for sdxl/zimage and for the shared Qwen3 encoders --
-    // silently, since a keep set that resolves to no tokens looks exactly like a
-    // stage that legitimately keeps nothing.
-    //
-    // So accept the qualified name or the same name with its "<family>_" prefix
-    // stripped. This is the identical accommodation scheduler.cpp's warmth check
-    // already makes, and it is recorded in the plan as an argument for
-    // content-keyed residency: the registry's identity strings disagree.
-    const std::string_view sk = to_string(k.ref.subkind);
-    if (e.subkind == sk) return true;
-    if (sk.size() > fam.size() + 1 && sk.compare(0, fam.size(), fam) == 0
-        && sk[fam.size()] == '_') {
-        return e.subkind == sk.substr(fam.size() + 1);
-    }
-    return false;
+    // (by the row's TYPED kind, the loaders' own: the strings a row is spelled by for /vram -- "unet" for
+    // SdxlUnet, "qwen3" for AnimaQwen3, the SDXL VAE's family "vae" -- are display only and disagreed with the
+    // enum's names, which this compared through a prefix-stripping accommodation)
+    return e.kind == k.ref.subkind;
 }
 
 std::size_t Gpu::warm_bytes(const std::vector<ContentKey>& keys) const {
@@ -1042,7 +1018,7 @@ bool Gpu::model_pinned(TenantId t) const {
     return residency_of(device().index()).is_pinned(t);
 }
 
-bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
+bool Gpu::try_claim_stage(const Stage& stage, WorkClass work,
                           const std::vector<torch::Tensor>& inputs, int copy_lane, std::string& reason) {
     if (copy_lane < 0 || copy_lane >= static_cast<int>(lane_indices_.size()))
         throw std::logic_error("stage admission has an invalid physical-card lane");
@@ -1082,7 +1058,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                     // The job was admitted here when its hold was taken, and the hold is its commitment:
                     // no admission rule applies again, nothing is planned and nothing more is claimed.
                     if (stage_claims_.count(stage.id())) { reason = "stage already claimed"; return false; }
-                    auto claim = make_stage_claim_(stage, family, inputs, row->second.encode_hold->execution, reason);
+                    auto claim = make_stage_claim_(stage, work, inputs, row->second.encode_hold->execution, reason);
                     if (!claim) return false;
                     claim->budget = row->second.encode_hold->budget;
                     const auto plan = row->second.encode_hold->plan;
@@ -1153,7 +1129,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                             transfer_demand.get(), alternatives, &upcoming, true, &stage);
         if (alternatives.empty()) { reason = "streaming here is not clearly best now"; return false; }
     }
-    auto made = make_stage_claim_(stage, family, inputs, std::make_shared<const std::string>(stage.id()), reason);
+    auto made = make_stage_claim_(stage, work, inputs, std::make_shared<const std::string>(stage.id()), reason);
     if (!made) return false;
     StageClaim claim = std::move(*made);
     const auto claim_members = claim.members;
@@ -1204,9 +1180,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         reason = "card is seating its tagger first";
         return false;
     }
-    const auto incoming_family = family_from_string(family);
-    const auto group = family_group_key(incoming_family);
-    const bool incoming_video = !group.empty();
+    const auto incoming_family = work.family;
+    const bool incoming_video = family_is_video(incoming_family);
     std::vector<std::string> reservation_keys;
     reservation_keys.reserve(claim.members.size());
     for (const auto& member : claim_members) {
@@ -1230,7 +1205,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // (Tag stages never come here: they run on the card's tagger, in its
     // standing reservation, and hold no claim or reservation among these.
     // See claim_tag_stage.)
-    if (family == "train") {
+    if (work.kind == JobKind::Train) {
         if (reservation_keys.size() != 1 || training_owner_ != reservation_keys.front()) {
             reason = "card is not designated to this training job";
             return false;
@@ -1249,8 +1224,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // alike. Stages of jobs already reserved here finish. A card held for EMBED
     // as well takes its EMBEDs, which are what the hold waits on: refusing them
     // would hold the card for neither (the hold refuses the video meanwhile).
-    if (video_demanded() && !incoming_video && family != "train"
-        && !(family == "embed" && embed_exclusive()) && !all_reserved) {
+    if (video_demanded() && !incoming_video && work.kind != JobKind::Train
+        && !(work.kind == JobKind::Embed && embed_exclusive()) && !all_reserved) {
         reason = "card is draining for queued video work";
         return false;
     }
@@ -1266,7 +1241,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         return false;
     }
     // Held for EMBED: the work already reserved here finishes, nothing else starts.
-    if (embed_exclusive() && family != "embed" && !all_reserved) {
+    if (embed_exclusive() && work.kind != JobKind::Embed && !all_reserved) {
         reason = "card is held for image embedding";
         return false;
     }
@@ -1274,17 +1249,16 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         family_is_image(incoming_family) && !all_reserved
         && image_family_priority(incoming_family) < image_family_priority(wanted)) {
         reason = "card is draining for queued " + std::string(family_to_string(wanted))
-            + " work and starts no new " + family + " job";
+            + " work and starts no new " + std::string(to_wire(work)) + " job";
         return false;
     }
     if (family_is_image(incoming_family) && !encoding_only) {
-        const auto limit = max_parallel_.find("image_families");
+        const auto limit = max_parallel_.find(ParallelKey::group_of(ParallelGroup::ImageFamilies));
         if (limit != max_parallel_.end()) {
-            std::set<std::string> families{family};
+            std::set<ModelFamily> families{incoming_family};
             for (const auto& [key, held] : job_reservations_)
-                if (!is_member_reservation(key) && !held.weights_done
-                    && family_is_image(family_from_string(held.family)))
-                    families.insert(held.family);
+                if (!is_member_reservation(key) && !held.weights_done && family_is_image(held.work.family))
+                    families.insert(held.work.family);
             if (families.size() > static_cast<std::size_t>(limit->second)) {
                 reason = "configured concurrent image-family limit";
                 return false;
@@ -1294,7 +1268,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     for (const auto& [key, held] : job_reservations_) {
         if (encoding_only) break;
         if (is_member_reservation(key) || held.weights_done) continue;
-        const auto held_family = family_from_string(held.family);
+        const auto held_family = held.work.family;
         const bool held_video = family_is_video(held_family);
         if ((incoming_video && family_is_image(held_family))
             || (family_is_image(incoming_family) && held_video)) {
@@ -1302,24 +1276,20 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             return false;
         }
     }
-    auto at_limit = [&](const std::string& type, bool grouped) {
-        auto limit = max_parallel_.find(type);
+    auto at_limit = [&](ParallelKey limit_key) {
+        auto limit = max_parallel_.find(limit_key);
         if (limit == max_parallel_.end() || limit->second < 0) return false;
         if (encoding_only) return false;
         std::size_t jobs = 0;
-        for (const auto& [key, held] : job_reservations_) {
-            if (held.weights_done) continue;
-            const bool matches = grouped
-                ? family_group_key(family_from_string(held.family)) == type
-                : held.family == type;
-            if (matches) ++jobs;
-        }
+        for (const auto& [key, held] : job_reservations_)
+            if (!held.weights_done && counts_under(held.work, limit_key)) ++jobs;
         std::size_t incoming = 0;
         for (const auto& key : reservation_keys)
             if (!job_reservations_.count(key)) ++incoming;
         return jobs + incoming > static_cast<std::size_t>(limit->second);
     };
-    if (at_limit(family, false) || (!group.empty() && at_limit(std::string(group), true))) {
+    if (at_limit(parallel_key_of(work))
+        || (incoming_video && at_limit(ParallelKey::group_of(ParallelGroup::Video)))) {
         reason = "configured parallelism limit";
         return false;
     }
@@ -1363,7 +1333,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     std::vector<std::string> inserted_reservations;
     for (const auto& member : claim_members) {
         const auto key = job_attempt_key(member.job, member.attempt);
-        JobReservation reservation{member.job, member.attempt, family, false, false, false};
+        JobReservation reservation{member.job, member.attempt, work, false, false, false};
         // (read again, under this lock: the mark sets the Job's flag under its card's claim lock, and a row
         // made here after that must not hold a lane the job has let go)
         for (const auto& entry : member_lanes)
@@ -1393,7 +1363,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 job_reservations_.erase(found);
         }
     };
-    struct Established { std::string job; std::uint64_t attempt = 0; std::string family; };
+    struct Established { std::string job; std::uint64_t attempt = 0; WorkClass work; };
     const auto establish_locked = [&](std::vector<Established>& established) {
         for (const auto& reservation_key : reservation_keys) {
             auto reservation = job_reservations_.find(reservation_key);
@@ -1401,7 +1371,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             if (!reservation->second.established) {
                 reservation->second.established = true;
                 established.push_back({reservation->second.job, reservation->second.attempt,
-                                       reservation->second.family});
+                                       reservation->second.work});
             }
             // This card is the destination again. A row marked moved
             // during an earlier A→B handoff must become durable when a
@@ -1413,7 +1383,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     const auto log_established = [&](const std::vector<Established>& established) {
         for (const auto& reservation : established)
             spdlog::info("[job-reservation] action=acquire job={} attempt={} family={} cuda={}",
-                         reservation.job, reservation.attempt, reservation.family, cuda_index_);
+                         reservation.job, reservation.attempt, to_wire(reservation.work), cuda_index_);
     };
     if (encode) {
         // THE INLINE HOLD: an encode with no hold anywhere usable (the mark could not take one, or it was
@@ -1727,7 +1697,7 @@ void Gpu::release_stage_claim(const std::string& stage) {
     for (const auto& released_reservation : released_reservations)
         spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason={}",
                      released_reservation.job, released_reservation.attempt,
-                     released_reservation.family, cuda_index_,
+                     to_wire(released_reservation.work), cuda_index_,
                      released_reservation.terminal ? "terminal" : "moved");
     // Releasing resident ownership may synchronize captured streams. Never
     // hold the card's admission lock while a driver operation can block.
@@ -1775,12 +1745,6 @@ std::vector<std::string> Gpu::active_stage_jobs() const {
     for (const auto& [id, claim] : stage_claims_)
         for (const auto& member : claim.members) jobs.insert(member.job);
     return {jobs.begin(), jobs.end()};
-}
-std::vector<std::pair<std::string, std::string>> Gpu::active_stage_models() const {
-    std::lock_guard lk(stage_claim_mu_);
-    std::vector<std::pair<std::string, std::string>> models;
-    for (const auto& [id, claim] : stage_claims_) models.emplace_back(claim.family, claim.model);
-    return models;
 }
 std::size_t Gpu::active_stage_count() const {
     std::lock_guard lk(stage_claim_mu_);
@@ -1903,7 +1867,7 @@ bool Gpu::video_stages_active() const {
     std::lock_guard lk(stage_claim_mu_);
     // (a job in its encode -- Job::weights_done -- no longer makes the card a video card)
     for (const auto& [id, claim] : stage_claims_) {
-        if (!family_is_video(family_from_string(claim.family))) continue;
+        if (!family_is_video(claim.work.family)) continue;
         const bool encoding = std::all_of(claim.members.begin(), claim.members.end(), [&](const auto& member) {
             const auto held = job_reservations_.find(job_attempt_key(member.job, member.attempt));
             return held != job_reservations_.end() && held->second.weights_done;
@@ -1912,11 +1876,11 @@ bool Gpu::video_stages_active() const {
     }
     return false;
 }
-std::size_t Gpu::family_active_jobs(const std::string& family) const {
+std::size_t Gpu::active_jobs(ParallelKey key) const {
     std::lock_guard lk(stage_claim_mu_);
     std::size_t jobs = 0;
     for (const auto& [id, reservation] : job_reservations_)
-        if (reservation.family == family && !reservation.weights_done) ++jobs;
+        if (counts_under(reservation.work, key) && !reservation.weights_done) ++jobs;
     return jobs;
 }
 
@@ -2579,7 +2543,6 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
         }
     }
     if (family == ModelFamily::Unknown) return true;
-    const auto family_name = std::string(family_to_string(family));
     // Draining stops new jobs. Existing image owners must finish their DAGs
     // before video can acquire the mutually exclusive whole-job reservation.
     if (family_is_image(family) && video_demanded()
@@ -2588,12 +2551,12 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     if (family_is_image(family) && (own.empty() || !job_reservations_.count(own))
         && image_family_priority(family) < image_family_priority(image_family_demanded())) return false;
     if (family_is_image(family)) {
-        const auto limit = max_parallel_.find("image_families");
+        const auto limit = max_parallel_.find(ParallelKey::group_of(ParallelGroup::ImageFamilies));
         if (limit != max_parallel_.end()) {
-            std::set<std::string> families{family_name};
+            std::set<ModelFamily> families{family};
             for (const auto& [key, held] : job_reservations_)
-                if (key != own && !held.weights_done && family_is_image(family_from_string(held.family)))
-                    families.insert(held.family);
+                if (key != own && !held.weights_done && family_is_image(held.work.family))
+                    families.insert(held.work.family);
             if (families.size() > static_cast<std::size_t>(limit->second)) return false;
         }
     }
@@ -2601,19 +2564,19 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     std::size_t same_group = 0;
     for (const auto& [key, held] : job_reservations_) {
         if ((!own.empty() && key == own) || held.weights_done) continue;
-        const auto held_family = family_from_string(held.family);
+        const auto held_family = held.work.family;
         if ((family_is_video(family) && family_is_image(held_family))
             || (family_is_image(family) && family_is_video(held_family)))
             return false;
-        if (held.family == family_name) ++same_family;
+        if (counts_under(held.work, ParallelKey::of(family))) ++same_family;
         if (family_is_video(family) && family_is_video(held_family)) ++same_group;
     }
-    if (const auto limit = max_parallel_.find(family_name);
+    if (const auto limit = max_parallel_.find(ParallelKey::of(family));
         limit != max_parallel_.end() && limit->second >= 0
         && same_family >= static_cast<std::size_t>(limit->second))
         return false;
     if (family_is_video(family)) {
-        if (const auto limit = max_parallel_.find("video");
+        if (const auto limit = max_parallel_.find(ParallelKey::group_of(ParallelGroup::Video));
             limit != max_parallel_.end() && limit->second >= 0
             && same_group >= static_cast<std::size_t>(limit->second))
             return false;
@@ -2647,7 +2610,7 @@ void Gpu::end_job_reservation_(const std::string& job, std::uint64_t attempt, bo
         }
     }
     spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason={}",
-                 job, attempt, ended.mapped().family, cuda_index_, terminal ? "terminal" : "moved");
+                 job, attempt, to_wire(ended.mapped().work), cuda_index_, terminal ? "terminal" : "moved");
     if (retired)
         if (auto* driver = scheduler_driver_instance()) driver->request_pass();
 }
@@ -2665,7 +2628,8 @@ void Gpu::mark_job_reservation_weights_done(const std::string& job, std::uint64_
     reservation->second.weights_done = true;
     reservation->second.takes_lane = false;   // (Job::counts_toward_main_lane, from now on)
     spdlog::info("[job-reservation] action=weights-done job={} attempt={} family={} cuda={} "
-                 "(its encode holds no lane or slot)", job, attempt, reservation->second.family, cuda_index_);
+                 "(its encode holds no lane or slot)", job, attempt, to_wire(reservation->second.work),
+                 cuda_index_);
 }
 
 // ---- THE ENCODE HOLD (design 1.1) ------------------------------------------------------------------------
@@ -2718,7 +2682,7 @@ std::optional<Gpu::StageClaim> Gpu::make_stage_claim_(const Stage& stage, const 
         reason = "stage execution has no ownership members";
         return std::nullopt;
     }
-    claim.family = family;
+    claim.work = work;
     claim.op = stage.op_tag();
     claim.model = stage.model_ref().label;
     // Keep the same input owners used by placement until execution completion.
@@ -2798,8 +2762,7 @@ bool Gpu::reserve_encode(const Stage& encode, const std::shared_ptr<Job>& job,
     if (!hold) return false;
     hold->release_reason = "not kept";   // (until the row takes it)
     const auto key = job_attempt_key(job->id(), job->attempt_id());
-    const auto* generate = dynamic_cast<const GenerateJob*>(job.get());
-    const auto family = std::string(family_to_string(generate ? generate->family() : encode.model_ref().family));
+    const auto work = work_class_of(*job, encode);
     bool defect = false;
     {
         std::lock_guard lk(stage_claim_mu_);
@@ -2824,10 +2787,10 @@ bool Gpu::reserve_encode(const Stage& encode, const std::shared_ptr<Job>& job,
                 reason = "card is kept for the next stage of video job " + video_awaited_by_.front();
                 return false;
             }
-            JobReservation made{job->id(), job->attempt_id(), family, true, false, false};
+            JobReservation made{job->id(), job->attempt_id(), work, true, false, false};
             row = job_reservations_.emplace(key, std::move(made)).first;
             spdlog::info("[job-reservation] action=acquire job={} attempt={} family={} cuda={} (for its encode)",
-                         job->id(), job->attempt_id(), family, cuda_index_);
+                         job->id(), job->attempt_id(), to_wire(work), cuda_index_);
         } else if (row->second.terminal) {
             reason = "job ended";
             return false;
@@ -2857,7 +2820,7 @@ bool Gpu::reserve_encode(const Stage& encode, const std::shared_ptr<Job>& job,
         return false;
     }
     spdlog::info("[job-reservation] action=weights-done job={} attempt={} family={} cuda={} "
-                 "(its encode is held here; it holds no lane or slot)", job->id(), job->attempt_id(), family,
+                 "(its encode is held here; it holds no lane or slot)", job->id(), job->attempt_id(), to_wire(work),
                  cuda_index_);
     return true;
 }
@@ -2887,11 +2850,11 @@ void Gpu::retain_encode_holds(const std::set<std::string>& live) {
                       hold.job, hold.attempt, hold.cuda);
 }
 
-void Gpu::set_max_parallel(std::map<std::string, int> caps) {
+void Gpu::set_max_parallel(ParallelLimits caps) {
     std::lock_guard lk(stage_claim_mu_);
     max_parallel_ = std::move(caps);
     for (const auto& [k, v] : max_parallel_) {
-        spdlog::info("[cuda:{}] max_parallel {} = {}{}", cuda_index_, k, v,
+        spdlog::info("[cuda:{}] max_parallel {} = {}{}", cuda_index_, to_wire(k), v,
                      v == 0 ? " (disabled on this card)" : "");
     }
 }
@@ -2899,12 +2862,12 @@ void Gpu::set_max_parallel(std::map<std::string, int> caps) {
 bool Gpu::image_family_excluded(ModelFamily family) const {
     if (!family_is_image(family)) return false;
     std::lock_guard lk(stage_claim_mu_);
-    const auto limit = max_parallel_.find("image_families");
+    const auto limit = max_parallel_.find(ParallelKey::group_of(ParallelGroup::ImageFamilies));
     if (limit == max_parallel_.end()) return false;
-    std::set<std::string> families{std::string(family_to_string(family))};
+    std::set<ModelFamily> families{family};
     for (const auto& [key, held] : job_reservations_)
-        if (family_is_image(family_from_string(held.family)))
-            families.insert(held.family);
+        if (family_is_image(held.work.family))
+            families.insert(held.work.family);
     return families.size() > static_cast<std::size_t>(limit->second);
 }
 
@@ -2917,20 +2880,18 @@ bool Gpu::drains_for_image_family(ModelFamily family) const {
         || power_status() != Power::Online || defragging()) return false;
     const auto* traits = FamilyRegistry::instance().find(family);
     if (!traits || !traits->defining_stage) return false;
-    const auto name = std::string(family_to_string(family));
-    if (max_parallel_for(name) == 0) return false;
+    if (max_parallel_for(ParallelKey::of(family)) == 0) return false;
     bool runs = false;
     for (const int lane : lane_indices())
         runs = runs || gpu_op_allowed(lane, traits->defining_stage);
     if (!runs) return false;
     return image_family_excluded(family)
-        || (image_family_demanded() == family && family_active_jobs(name) == 0);
+        || (image_family_demanded() == family && active_jobs(ParallelKey::of(family)) == 0);
 }
 
-int Gpu::max_parallel_for(const std::string& type) const {
-    if (type.empty()) return -1;
+int Gpu::max_parallel_for(ParallelKey key) const {
     std::lock_guard lk(stage_claim_mu_);
-    auto it = max_parallel_.find(type);
+    auto it = max_parallel_.find(key);
     // NO ENTRY = UNCAPPED. The type inherits parallel_stages, which is what
     // makes "cap only ltx" leave bgremove free to use every lane.
     return it == max_parallel_.end() ? -1 : it->second;
@@ -2973,13 +2934,8 @@ std::size_t Gpu::resident_bytes_for(ModelSubkind kind, const std::string& label)
     return residency_of(device().index()).resident_bytes_for(kind, label);
 }
 
-std::size_t Gpu::warm_model_bytes(const std::string& family,
-                                  const std::string& label) const {
-    return residency_of(device().index()).warm_model_bytes(family, label);
-}
-
-std::size_t Gpu::policy_pinned_bytes(const std::string& family) const {
-    return residency_of(device().index()).policy_pinned_bytes(family);
+std::size_t Gpu::policy_pinned_bytes() const {
+    return residency_of(device().index()).policy_pinned_bytes();
 }
 
 // Was ledger_free_vram, to distinguish "what the ledger believes" from "what

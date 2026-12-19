@@ -100,6 +100,20 @@ int main(int argc, char** argv) {
             fixture.rejects("[defaults]\nmax_parallel=ltx:" + value, "[defaults] max_parallel ltx", value);
         }
         require(fixture.parse("[server]\nport=+15888 # comment").server.port == 15888, "valid integer failed");
+        // max_parallel's words are parsed once (plan DESIGN 9.2 §3): a word naming nothing is refused, "tags" is
+        // the tag key, a family and a group are their keys.
+        fixture.rejects("[defaults]\nmax_parallel=sdxll:1", "[defaults] max_parallel 'sdxll'");
+        {
+            const auto limits = fixture.parse("[defaults]\nmax_parallel=tags:0, sdxl:3, video:1, image_families:1")
+                                    .defaults.max_parallel;
+            using foxburrow::ParallelGroup;
+            using foxburrow::ParallelKey;
+            require(limits.size() == 4 && limits.at(ParallelKey::group_of(ParallelGroup::Tag)) == 0
+                        && limits.at(ParallelKey::of(foxburrow::ModelFamily::SDXL)) == 3
+                        && limits.at(ParallelKey::group_of(ParallelGroup::Video)) == 1
+                        && limits.at(ParallelKey::group_of(ParallelGroup::ImageFamilies)) == 1,
+                    "max_parallel keys not parsed to their ParallelKeys");
+        }
         require(fixture.parse("[caches]\nfp8_disk_cache_gib=-1").caches.fp8_disk_cache_gib == -1,
                 "documented negative sentinel rejected");
         require(fixture.parse("[server]\napi_token=\"#opaque; secret\"").server.api_token == "#opaque; secret",

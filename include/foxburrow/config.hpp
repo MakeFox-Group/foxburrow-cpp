@@ -308,9 +308,10 @@ struct DefaultsConfig {
     // Video is always exclusive by default. An explicit family cap may further
     // restrict one engine, but may not make two video jobs share a card.
     //
-    // Keys are family names as they appear in a job: sdxl, anima, ltx, wan,
-    // zimage, flux2 — plus the standalone kinds upscale, bgremove, tag.
-    std::map<std::string, int> max_parallel;
+    // Keys (ParallelKey, parsed once): a family's word (sdxl, anima, ltx, h3,
+    // zimage, flux2, moss, ...), the groups video and image_families, and the
+    // kinds of no family upscale, bgremove, tag, embed, train.
+    ParallelLimits max_parallel;
     // Tile-batched RealESRGAN upscaler (rrdbnet_tiled_forward). Same idea
     // as vae_tile_batch — pack N tiles into one net->forward(). Cards with
     // small L2 / few SMs benefit most because per-launch overhead dominates.
@@ -1335,7 +1336,7 @@ struct GpuConfig {
     // Per-card `max_parallel = ltx:1, anima:2`. MERGED over [defaults] rather
     // than replacing it, so a card can cap one extra type without restating the
     // fleet-wide ones. An unlisted type stays uncapped (= parallel_stages).
-    std::map<std::string, int> max_parallel;
+    ParallelLimits max_parallel;
     std::optional<int> upscale_tile_batch;
     std::optional<int> text_embed_batch_tokens;
     std::optional<int> cudnn_workspace_mib;
@@ -1556,14 +1557,14 @@ inline int eff_batch_max(const GpuConfig& g, const DefaultsConfig& d) {
 // for this engine specifically — an operator who omits the line gets four lanes
 // of thrash, not a working burrow. Still overridable: an explicit h3:N in
 // [defaults] or the card's own section wins.
-inline std::map<std::string, int>
+inline ParallelLimits
 eff_max_parallel(const GpuConfig& g, const DefaultsConfig& d) {
     // Built in: one video job and one MOSS-Image job per card. video:1 is
     // required (parse_max_parallel refuses anything else). moss:1 is the
     // default only: a card's own moss:N raises it where N jobs fit (owner,
     // 2026-11-27; two jobs with the same LoRA stack share one merged DiT, two
     // with different stacks hold one each), and moss:0 disables it there.
-    std::map<std::string, int> out = { {"video", 1}, {"moss", 1} };
+    ParallelLimits out = {{ParallelKey::group_of(ParallelGroup::Video), 1}, {ParallelKey::of(ModelFamily::Moss), 1}};
     for (const auto& [k, v] : d.max_parallel) out[k] = v;
     for (const auto& [k, v] : g.max_parallel) out[k] = v;
     return out;

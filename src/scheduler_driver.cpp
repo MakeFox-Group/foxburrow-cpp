@@ -914,7 +914,6 @@ void SchedulerDriver::reconcile_image_family_demand(WorkQueue& wq) {
         if (!dispatcher) break;
         const auto* traits = FamilyRegistry::instance().find(family);
         if (!traits || !traits->defining_stage) continue;
-        const auto name = std::string(family_to_string(family));
         const auto may_run = [&](const Gpu& card, const GenerateJob& job) {
             const auto pin = job.pinned_gpu();
             for (const int lane : card.lane_indices())
@@ -925,7 +924,7 @@ void SchedulerDriver::reconcile_image_family_demand(WorkQueue& wq) {
         std::vector<Seat> seats;
         for (auto* card : cards) {
             if (wanted.count(card->cuda_index()) || !card->drains_for_image_family(family)) continue;
-            const int limit = card->max_parallel_for(name);
+            const int limit = card->max_parallel_for(ParallelKey::of(family));
             seats.push_back({card, card->image_family_demanded(), card->occupied_lane_count(),
                              limit > 0 ? limit : static_cast<int>(card->lane_indices().size())});
         }
@@ -1087,21 +1086,6 @@ bool terminal_job(const std::shared_ptr<Job>& job) {
     if (!job) return true;
     const auto state = job->state();
     return state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled;
-}
-std::string stage_policy_family(const Job& job, const Stage& stage) {
-    // Training is its own whole-card policy family, whatever model it trains.
-    if (job.kind() == JobKind::Train) return "train";
-    if (auto* generate = dynamic_cast<const GenerateJob*>(&job))
-        return std::string(family_to_string(generate->family()));
-    switch (job.kind()) {
-        // (never claimed under it: a tag stage runs on its card's tagger,
-        // see place_tag_stage)
-        case JobKind::Tag: return "tag";
-        case JobKind::Upscale: return "upscale";
-        case JobKind::Bgremove: return "bgremove";
-        case JobKind::Embed: return "embed";
-        default: return std::string(family_to_string(stage.model_ref().family));
-    }
 }
 }
 
@@ -4084,7 +4068,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             bool claimed = false;
             try {
                 claimed = card.try_claim_stage(
-                    *stage, stage_policy_family(*owner, *stage), inputs,
+                    *stage, work_class_of(*owner, *stage), inputs,
                     Gpus::instance().lane(lane).split_slot(), reason);
             } catch (const std::exception& error) {
                 if (cohort_claims.empty()) throw;
@@ -4097,7 +4081,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 cohort_members.clear();
                 prepare(stage);
                 claimed = card.try_claim_stage(
-                    *stage, stage_policy_family(*owner, *stage), inputs,
+                    *stage, work_class_of(*owner, *stage), inputs,
                     Gpus::instance().lane(lane).split_slot(), reason);
             }
             while (!claimed && cohort_members.size() > 2) {
@@ -4121,7 +4105,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 try {
                     prepare(stage);
                     claimed = card.try_claim_stage(
-                        *stage, stage_policy_family(*owner, *stage), inputs,
+                        *stage, work_class_of(*owner, *stage), inputs,
                         Gpus::instance().lane(lane).split_slot(), reason);
                 } catch (const std::exception& error) {
                     spdlog::warn("scheduler: narrower SDXL cohort failed; running width one: {}",
@@ -4140,14 +4124,14 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 inputs = original_inputs;
                 cohort_claims.clear();
                 prepare(stage);
-                claimed = card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs,
+                claimed = card.try_claim_stage(*stage, work_class_of(*owner, *stage), inputs,
                                                Gpus::instance().lane(lane).split_slot(), reason);
             }
             if (!claimed && cohort_claims.empty() && stage != original_stage) {
                 stage = original_stage;
                 inputs = original_inputs;
                 prepare(stage);
-                claimed = card.try_claim_stage(*stage, stage_policy_family(*owner, *stage), inputs,
+                claimed = card.try_claim_stage(*stage, work_class_of(*owner, *stage), inputs,
                                                Gpus::instance().lane(lane).split_slot(), reason);
             }
             if (!claimed) {

@@ -9,8 +9,19 @@
 
 namespace foxburrow::plan {
 
-// A freed slot is reused by the smallest free slot that holds the request; with none, the pool grows by the
-// request. Without capture (no graph pool) every allocation is charged as asked and nothing is kept.
+// THE ONE REUSE RULE of a pool that never splits a block (the arena's private and stage pools, cuda_arena.cpp,
+// and this simulation, which must choose as they do): a freed block serves a request only when it is at most
+// twice the request. Unbounded, a 360 KiB tensor took a freed 48 MiB block and the next 48 MiB request grew the
+// pool, so one allocation more on one side moved a large block and the plan came up a block short (E21). PyTorch
+// bounds the same case (an unsplit oversize block serves only requests within a margin of it, get_free_block);
+// a ratio here, as size classes do, because our sizes scale with the job.
+constexpr bool pool_block_serves(std::size_t block, std::size_t asked) noexcept {
+    return block >= asked && block - asked <= asked;
+}
+
+// A freed slot is reused by the smallest free slot that holds the request and that pool_block_serves allows; with
+// none, the pool grows by the request. Without capture (no graph pool) every allocation is charged as asked and
+// nothing is kept.
 class PoolSimulation {
 public:
     explicit PoolSimulation(bool capture = false) : capture_(capture) {}

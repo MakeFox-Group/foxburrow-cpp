@@ -808,8 +808,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         auto draft = fb::draft_of(plan);
         fb::finish_trace(draft, trace, {video, audio});
         // What the forward holds at its fullest against what the reuse pool grows to holding it (the pool
-        // hands a request the smallest free block that fits and never splits one): the gap is what tensor
-        // sizes that do not recur cost.
+        // hands a request the smallest free block that fits within twice its size and never splits one,
+        // plan::pool_block_serves): the gap is what tensor sizes that do not recur cost.
         {
             std::map<std::size_t, std::size_t> by_size;
             for (const auto bytes : current_meta_pool_slot_sizes()) ++by_size[bytes];

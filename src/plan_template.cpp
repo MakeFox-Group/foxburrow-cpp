@@ -43,6 +43,8 @@ std::size_t PoolSimulation::allocate(std::size_t asked) {
         // best fit: the smallest free size that holds the request
         it = std::lower_bound(free_.begin(), free_.end(), asked,
                               [](const auto& run, std::size_t size) { return run.first < size; });
+        // (the smallest that holds it is the one to test: a larger free size serves it less)
+        if (it != free_.end() && !pool_block_serves(it->first, asked)) it = free_.end();
         if (it != free_.end()) charged = it->first;
     }
     const auto live = checked_resource_add(live_, charged);

@@ -3,6 +3,7 @@
 #include "foxburrow/cuda_arena.hpp"
 
 #include "foxburrow/meta_pool_state.hpp"
+#include "foxburrow/pool_simulation.hpp"   // pool_block_serves: the reuse rule the plan simulates
 #include "foxburrow/stage_profiler.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
@@ -3100,6 +3101,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         auto& pool = pit->second;
         pool_generation = pool.generation;
         for (auto it = pool.cached_by_size.lower_bound(bytes); it != pool.cached_by_size.end();) {
+            // (ascending: every block from here on is larger than the rule lets this request take)
+            if (!foxburrow::plan::pool_block_serves(it->first, bytes)) break;
             const auto found = pool_blocks_.find(it->second);
             if (found == pool_blocks_.end() || !found->second.cached ||
                 found->second.span.bytes != it->first || found->second.pool != pool_id) {
@@ -3146,13 +3149,14 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         if (pool.execution_workspace)
             if (const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
                 threshold && bytes >= threshold) try {
-                // Every block of the pool that would have held the request, and why it could not: a growth the
-                // plan's simulation (best fit over freed slots, pool_simulation.hpp) did not make is one of these.
+                // Every block of the pool the reuse rule lets serve the request, and why it could not: a growth
+                // the plan's simulation (pool_simulation.hpp, the same rule) did not make is one of these.
                 // (allocate is noexcept: a record that fails is lost, never the allocation)
                 std::string held;
                 for (const auto base : pool.blocks) {
                     const auto found = pool_blocks_.find(base);
-                    if (found == pool_blocks_.end() || found->second.span.bytes < bytes) continue;
+                    if (found == pool_blocks_.end() ||
+                        !foxburrow::plan::pool_block_serves(found->second.span.bytes, bytes)) continue;
                     const auto& block = found->second;
                     const char* state = block.live ? "live"
                         : block.quarantined ? "quarantined"

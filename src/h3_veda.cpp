@@ -769,9 +769,9 @@ std::string h3_veda_prepare(H3VedaCtx& ctx, const std::filesystem::path& predict
     const auto bundle = veda_arm(ctx, predictor, g, heads, head_dim, layers, device);
     // Everything that lives as long as the denoise is made here, ahead of the
     // first forward. The workspace pool hands a request the smallest free
-    // block that holds it and never splits one, so a small tensor first made
-    // in the middle of a forward would pin a large block until the denoise
-    // ends. The head lists of every block are views of one tensor.
+    // block that holds it, never one more than twice its size, and never
+    // splits one (plan::pool_block_serves), so a small tensor first made in
+    // the middle of a forward would pin a block until the denoise ends. The head lists of every block are views of one tensor.
     std::vector<int64_t> all_heads;
     struct Pending { int layer; VedaTileShape shape; int64_t start, count; };
     std::vector<Pending> pending;

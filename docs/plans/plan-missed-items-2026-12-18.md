@@ -11955,3 +11955,8 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
 - NOT fixed, by design: `wants_hires()` (above 1.001) is the one hires test, scheduling class included.
   A named file reached only through a symlinked directory under a walked root, or under a model root
   nested in a side root (already an error at start), is not found: the configuration's fault, said.
+
+### Tier 3 stage 2, TEST 5 (build 77 = audit 25 fixes; glucose restarted 12-19 01:16:51)
+- Start: 4150 files, all 4150 ready from the cache, 0 hashed; JTP-3 seated at once; `edit` offered.
+- Family set 4 ok (Anima, MOSS, MOSS + reference picture, SDXL + embedding) + the 2 expected refusals;
+  refusal set 3 + 1; cohort round 6/6, 0 tripwires; 0 error lines. AUDIT 26 (of the fixes) running.

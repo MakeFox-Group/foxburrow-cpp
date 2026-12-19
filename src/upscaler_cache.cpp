@@ -11,6 +11,7 @@
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/size_class.hpp"
+#include <mutex>
 #include <climits>
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_cache.hpp"
@@ -459,7 +460,9 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
             // (the model's layout: constant work of the key's weights, never the trace or its pool)
             const plan::PlanTracePause untraced;
             const MetaAllocationTracePause unpooled;
-            auto& [shape_model, resident] = shared->shape;
+            // (into locals: a throw leaves nothing half made for the candidate that asks next)
+            RRDBNet shape_model{nullptr};
+            std::size_t resident = 0;
             int blocks = 0;
             while (weights->get("body." + std::to_string(blocks) + ".rdb1.conv1.weight")) ++blocks;
             if (!blocks) throw std::logic_error("RRDB host master has no dense blocks");
@@ -474,6 +477,7 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
             shape_model->eval();
             for (const auto& name : weights->keys())
                 resident = checked_resource_add(resident, aligned_device_tensor_bytes(fb::weight_bytes(*weights->get(name))));
+            shared->shape = {shape_model, resident};
         });
         return shared->shape;
     };

@@ -342,7 +342,7 @@ public:
     std::shared_ptr<ModelBase> prepared_model() const {
         const auto storage = retain_host_preparation();
         if (!storage || storage->owners.size() != 1)
-            throw std::logic_error("tagger stage has no prepared host source");
+            throw PlannedBeforePreparation("tagger stage has no prepared host source");
         return storage->owners.front();
     }
     void set_token_grid(int grid_height, int grid_width) {
@@ -422,7 +422,7 @@ public:
     std::shared_ptr<ModelBase> prepared_model() const {
         const auto storage = retain_host_preparation();
         if (!storage || storage->owners.size() != 1)
-            throw std::logic_error("background removal stage has no prepared host source");
+            throw PlannedBeforePreparation("background removal stage has no prepared host source");
         return storage->owners.front();
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
@@ -504,7 +504,7 @@ public:
     std::shared_ptr<ModelBase> prepared_model() const {
         const auto storage = retain_host_preparation();
         if (!storage || storage->owners.size() != 1)
-            throw std::logic_error("embed stage has no prepared vision tower");
+            throw PlannedBeforePreparation("embed stage has no prepared vision tower");
         return storage->owners.front();
     }
     // Written by the preparation thread before it publishes; read by the
@@ -521,7 +521,7 @@ public:
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         if (inputs.size() != 4 || !inputs.front().defined())
-            throw std::logic_error("embed planning has no prepared patches");
+            throw PlannedBeforePreparation("embed planning has no prepared patches");
         const auto [rows, columns] = gemma4::vision_patch_grid(resized_height_, resized_width_);
         return {embedder_resource_plan(prepared_model(), card, rows, columns)};
     }
@@ -785,7 +785,7 @@ public:
     std::shared_ptr<ModelBase> prepared_model() const {
         const auto storage = retain_host_preparation();
         if (!storage || storage->owners.size() != 1)
-            throw std::logic_error("text embed stage has no prepared text embedder");
+            throw PlannedBeforePreparation("text embed stage has no prepared text embedder");
         return storage->owners.front();
     }
     // Its prepared embedder's key; none once its preparation is released.
@@ -992,7 +992,7 @@ public:
     std::shared_ptr<ModelBase> prepared_model() const {
         const auto storage = retain_host_preparation();
         if (!storage || storage->owners.size() != 1)
-            throw std::logic_error("upscale stage has no prepared model source");
+            throw PlannedBeforePreparation("upscale stage has no prepared model source");
         return storage->owners.front();
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
@@ -1003,7 +1003,7 @@ public:
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         if (inputs.size() != 1 || !inputs.front().defined())
-            throw std::logic_error("upscale planning has no prepared image");
+            throw PlannedBeforePreparation("upscale planning has no prepared image");
         auto* dispatcher = dispatcher_for_generate();
         if (!dispatcher) throw std::logic_error("upscale planning has no device configuration");
         const int batch = tile_batch_ > 0 ? tile_batch_ : std::max(1,

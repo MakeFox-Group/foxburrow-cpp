@@ -994,14 +994,15 @@ at::Tensor phantom_like(const at::Tensor& like, const std::vector<std::int64_t>&
     foxburrow::PlannedOutput planned;
     planned.sizes = sizes;
     planned.strides.assign(sizes.size(), 1);
-    std::int64_t elements = 1;
+    // (sizes from a history file: checked, never trusted)
+    std::size_t elements = 1, numel = 1;
     for (std::size_t d = sizes.size(); d-- > 0;) {
-        planned.strides[d] = elements;
-        elements *= std::max<std::int64_t>(sizes[d], 1);
+        if (sizes[d] < 0) throw std::invalid_argument("plan: a phantom of a negative size");
+        planned.strides[d] = static_cast<std::int64_t>(elements);
+        elements = foxburrow::checked_resource_mul(elements, static_cast<std::size_t>(std::max<std::int64_t>(sizes[d], 1)));
+        numel = foxburrow::checked_resource_mul(numel, static_cast<std::size_t>(sizes[d]));
     }
-    std::int64_t numel = 1;
-    for (const auto size : sizes) numel *= size;
-    planned.storage_bytes = numel * static_cast<std::int64_t>(like.element_size());
+    planned.storage_bytes = static_cast<std::int64_t>(foxburrow::checked_resource_mul(numel, like.element_size()));
     planned.dtype = static_cast<int>(like.scalar_type());
     return phantom_input(planned, like.device());
 }

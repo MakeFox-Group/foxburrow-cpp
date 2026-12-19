@@ -1,3 +1,4 @@
+#include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/anima_image.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/image_preparation.hpp"
@@ -193,7 +194,7 @@ std::shared_ptr<const PreparedAnimaImage> prepare_anima_image(
 }
 const PreparedAnimaImage& prepared_picture(const GenerateParams& request, const char* family) {
     if (!request.prepared_anima_image)
-        throw std::logic_error(std::string(family) + " image GPU stage has no CPU-prepared inputs");
+        throw PlannedBeforePreparation(std::string(family) + " image GPU stage has no CPU-prepared inputs");
     return *request.prepared_anima_image;
 }
 }

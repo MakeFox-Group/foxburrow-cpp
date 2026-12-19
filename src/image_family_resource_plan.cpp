@@ -741,11 +741,29 @@ std::vector<StageResourcePlan> image_family_resource_plans(
                 matches = plan::traced_values(shapes[i]) == inputs[i].sizes().vec();   // (any layout: key_layout)
             // (a coverage probe: the stage's inputs are its own job's, the sizes planned another's. Planned
             //  from inputs of those sizes with nothing in them, as a stage planned ahead of its inputs is.)
-            if (!matches && plan::PlanProbeScope::current() && shapes.size() == inputs.size() &&
-                std::ranges::all_of(inputs, [](const torch::Tensor& input) { return input.defined(); })) {
+            // What each input IS (a base or a hires latent: a template reads that off the inputs' sizes) is
+            // the stage's own, so it is read from the job's unprobed request and its real inputs; the sizes
+            // are then the probe's.
+            if (!matches && plan::PlanProbeScope::current()) {
+                auto unprobed = owner->params();
+                unprobed.prepared_host = prepared;
+                if (storage) unprobed.prepared_anima_image = storage->anima_image;
+                const auto structure = prepared->family == ModelFamily::Moss ? moss_template(op, unprobed, inputs)
+                                                                             : anima_template(op, unprobed, inputs);
+                const auto probed_shapes = structure.templated && structure.names == image_template.names
+                    ? structure.inputs(values) : std::vector<plan::Shape>{};
+                if (probed_shapes.size() != inputs.size() || inputs.empty() ||
+                    !std::ranges::all_of(inputs, [](const torch::Tensor& input) { return input.defined(); }))
+                    throw plan::PlanProbeRefused("not_plannable");
                 std::vector<torch::Tensor> probed;
-                for (std::size_t i = 0; i < inputs.size(); ++i)
-                    probed.push_back(fb::phantom_like(inputs[i], plan::traced_values(shapes[i])));
+                bool differs = false;
+                for (std::size_t i = 0; i < inputs.size(); ++i) {
+                    const auto sizes = plan::traced_values(probed_shapes[i]);
+                    differs = differs || sizes != inputs[i].sizes().vec();
+                    probed.push_back(fb::phantom_like(inputs[i], sizes));
+                }
+                // (likenesses of the very inputs it was given would come back here: not this planner's sizes)
+                if (!differs) throw plan::PlanProbeRefused("not_plannable");
                 return image_family_resource_plans(stage, card, probed, width, height);
             }
             if (!matches) {

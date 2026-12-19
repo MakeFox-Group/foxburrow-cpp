@@ -382,7 +382,8 @@ std::shared_ptr<ModelBase> prepared_upscaler_for(const Stage& stage) {
     if (storage)
         for (const auto& owner : storage->owners)
             if (owner && owner->key().ref.subkind == ModelSubkind::Upscaler) return owner;
-    throw std::logic_error("hires upscaler resource plan has no prepared source");
+    // (the stage's own preparation publishes it: a build made ahead of that is told so)
+    throw PlannedBeforePreparation("hires upscaler resource plan has no prepared source");
 }
 
 foxburrow::ZImagePipeline*
@@ -2509,6 +2510,8 @@ private:
 // Nothing here throws into the plan build.
 static void request_anima_pixel_ceiling(const Stage& stage, const Gpu& card,
     const std::vector<torch::Tensor>& inputs, int width, int height) {
+    // (a coverage probe asks nothing of the card's ceiling: request_pixel_ceiling)
+    if (plan::PlanProbeScope::current()) return;
     try {
         if (inputs.size() != 4 || width < 8 || height < 8) return;
         for (const auto& input : inputs)
@@ -3149,6 +3152,8 @@ foxburrow::MossPipeline* ensure_moss_pipeline_for(Lane& lane, foxburrow::Generat
 // the bot sent work no card could take. Nothing here throws into the plan build.
 static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
     const std::vector<torch::Tensor>& inputs, int width, int height) {
+    // (a coverage probe asks nothing of the card's ceiling: request_pixel_ceiling)
+    if (plan::PlanProbeScope::current()) return;
     try {
         if (stage.op_tag() != "moss_dit_sample" || inputs.size() != 2 || width < 16 || height < 16) return;
         for (const auto& input : inputs)

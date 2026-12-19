@@ -1,3 +1,4 @@
+#include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/ltx_resource_plan.hpp"
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -302,8 +303,8 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
 
     if (op == "ltx_text_encode") {
         const auto storage = stage.retain_host_preparation();
-        TORCH_CHECK(storage && storage->prepared_inputs.size() == 1,
-                    "LTX text plan requires CPU-prepared embeddings");
+        if (!storage || storage->prepared_inputs.size() != 1)
+            throw PlannedBeforePreparation("LTX text plan requires CPU-prepared embeddings");
         const auto prompt = std::static_pointer_cast<const PreparedLtxText>(storage->prepared_inputs.front());
         plan::key_source(key, "text_encoder", prepared->bundle.text_encoder);
         plan::key_source(key, "text_projection", prepared->bundle.text_projection);

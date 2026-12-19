@@ -2651,6 +2651,10 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     auto& [made, text_resident, text_upload, dit_resident, dit_upload, dit_blocks, dit_block_upload, vae_resident,
            vae_upload, dit_config, block_layouts] = measurement;
     std::call_once(made, [&] {
+        // (from nothing: a throw leaves the flag unset, and the candidate that asks next measures again)
+        text_resident = text_upload = dit_resident = dit_upload = dit_blocks = dit_block_upload = 0;
+        vae_resident = vae_upload = 0;
+        block_layouts.clear();
         const plan::PlanTracePause untraced;
         if (text) {
             MetaAllocationTraceScope weights(512);

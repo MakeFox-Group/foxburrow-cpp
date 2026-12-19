@@ -1911,8 +1911,9 @@ void SchedulerDriver::plan_worker() {
                         // (the stage's planner cannot make probes: no more are asked of it; any other
                         //  reason is these sizes' alone: another key, another tier)
                         outcome = why.what();
+                        // (`exact_tier` is one key's or one size's: counted with the sizes' refusals)
                         stage_refused = outcome == "no_explicit_planner" || outcome == "unknown_symbol" ||
-                                        outcome == "not_plannable" || outcome == "exact_tier";
+                                        outcome == "not_plannable";
                         size_refused = !stage_refused;
                     } catch (const PlannedBeforePreparation&) {
                         outcome = "not_prepared";   // (its weights are not prepared yet: these sizes again later)

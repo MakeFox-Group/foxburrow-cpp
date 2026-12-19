@@ -606,28 +606,40 @@ public:
     // then rethrown here too).
     T once(std::unordered_map<std::string, std::shared_future<std::shared_ptr<const T>>>& flights,
            const std::string& key, const std::function<T()>& build, bool* built = nullptr) {
-        std::shared_ptr<std::promise<std::shared_ptr<const T>>> producer;
-        std::shared_future<std::shared_ptr<const T>> future;
-        {
-            std::lock_guard lock(mu_);
-            if (const auto it = flights.find(key); it != flights.end()) future = it->second;
-            else {
-                producer = std::make_shared<std::promise<std::shared_ptr<const T>>>();
-                future = producer->get_future().share();
-                flights.emplace(key, future);
+        for (;;) {
+            std::shared_ptr<std::promise<std::shared_ptr<const T>>> producer;
+            std::shared_future<std::shared_ptr<const T>> future;
+            {
+                std::lock_guard lock(mu_);
+                if (const auto it = flights.find(key); it != flights.end()) future = it->second;
+                else {
+                    producer = std::make_shared<std::promise<std::shared_ptr<const T>>>();
+                    future = producer->get_future().share();
+                    flights.emplace(key, future);
+                }
             }
-        }
-        if (built) *built = producer != nullptr;
-        if (producer) {
+            if (built) *built = producer != nullptr;
+            if (producer) {
+                try {
+                    producer->set_value(std::make_shared<const T>(build()));
+                } catch (...) {
+                    producer->set_exception(std::current_exception());
+                }
+                std::lock_guard lock(mu_);
+                flights.erase(key);
+                return *future.get();
+            }
+            // A build made ahead of its stage (PlanAheadScope) ends with errors only it can have: its weights
+            // not prepared yet, a device allocation it may not make. They are its own, never a waiter's whose
+            // stage is ready: that one asks again (leading the flight now, or waiting for another's).
             try {
-                producer->set_value(std::make_shared<const T>(build()));
-            } catch (...) {
-                producer->set_exception(std::current_exception());
+                return *future.get();
+            } catch (const PlannedBeforePreparation&) {
+                if (PlanAheadScope::active()) throw;
+            } catch (const AheadAllocationRefused&) {
+                if (PlanAheadScope::active()) throw;
             }
-            std::lock_guard lock(mu_);
-            flights.erase(key);
         }
-        return *future.get();
     }
 
     std::unordered_map<std::string, std::shared_future<std::shared_ptr<const Traced>>> trace_flights;
@@ -1257,8 +1269,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     if (request.bindings.size() != request.symbols.size())
         throw std::logic_error("plan: " + request.key.op() + " binds " + std::to_string(request.bindings.size()) +
                                " values to " + std::to_string(request.symbols.size()) + " symbols");
-    // A coverage probe's request (PlanProbeScope): one of the keys the stage's own build asked, at exactly the
-    // probe's sizes, none of them an input's; never remembered (a probe's answers would only push out the
+    // A coverage probe's request (PlanProbeScope): what a job of the probe's shape asks of this stage (its
+    // inputs likenesses at those sizes); never remembered (a probe's answers would only push out the
     // plans jobs reuse), and no use of its key (the periodic check counts jobs).
     const auto* const probe = PlanProbeScope::current();
     if (probe) {
@@ -1266,7 +1278,10 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         //  key names everything a trace reads, the inputs' layouts with it. The checks here keep a probe to
         //  what it was sent for; they are not what makes its answers right.)
         if (std::ranges::find(probe->keys, key) != probe->keys.end()) {
-            bool same = request.symbols.size() == probe->symbols.size() && request.bindings == probe->bindings;
+            // (a probe with a shape plans what a job of that shape asks ON THIS JOB: the symbols the shape
+            //  does not decide, a prompt's token counts, are this job's own and need not be the history's)
+            bool same = request.symbols.size() == probe->symbols.size() &&
+                        (!probe->shape.empty() || request.bindings == probe->bindings);
             for (std::size_t k = 0; same && k < request.symbols.size(); ++k)
                 same = request.symbols[k].name == probe->symbols[k];
             if (!same) throw PlanProbeRefused("bindings_differ");

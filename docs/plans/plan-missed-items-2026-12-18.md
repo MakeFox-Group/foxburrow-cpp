@@ -11894,5 +11894,6 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   intake with `model_not_ready` and the expected texts.
 - FOUND, not of this change (OPEN, to fix): the set's Z-Image job was ACCEPTED and then failed with
   "lane 4 (cuda:1) denies op zimage_init_latent". A job whose ops no lane of the burrow allows must be
-  refused at intake, not after acceptance.
+  refused at intake, not after acceptance. Goes with 2.5: the one readiness snapshot lists a model only
+  where a lane may run its family, and intake refuses a model that is not listed.
 - Refusal set 3 + 1 as expected; cohort round 6/6, 0 tripwires.

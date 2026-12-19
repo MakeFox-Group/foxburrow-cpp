@@ -1283,8 +1283,8 @@ Work is engine-first within a tier so one build and one test round cover as much
   - the cancel's ack came back in the same millisecond, before the stall was set after it, so nothing ended
     the stall: the stall is now set before the cancel is sent (bot ac938bfb);
   - the delivered job's row kept worker NULL (it never started on a burrow in this process): the burrow it
-    was delivered by is now written as its worker (RecordDeliveringWorkerAsync, replacing the unused
-    SetWorker).
+    was delivered by is now written as its worker (RecordDeliveringWorkerAsync; bot 4cf964fb,
+    whose removal of SetWorker as unused was wrong, it is the claim's promotion: restored).
   Seen on the way, outside 5.5 (to fix in order): the bot's /model menu listed the Z-Image models with "(1)"
   available worker, while no burrow advertises the zimage capability (glucose has the files, not the cap);
   the job was then refused "No workers are available". The menu's worker count ignores capabilities.

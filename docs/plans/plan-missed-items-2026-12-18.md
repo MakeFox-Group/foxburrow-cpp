@@ -1556,6 +1556,18 @@ New or folded actions:
 - 8.4 The engine's log is never rotated: maltose's is 39.9 GB in one file, and reading it is itself a load
   on a prod machine. Rotation by size with a kept history, in the engine's logger (research: spdlog's
   rotating sink, what the log readers and the testset's log window expect).
+  **WRITTEN 2026-12-19, awaiting the glucose build and tests T1-T7:** steps 1-8 committed (f2f8b3b8 config +
+  sink, e171f959 main/unit/status/INI, d8e9dbb2 daemon_log.py + run_testset, 4a1f5e8d every other reader,
+  de16d01a restart_burrow.sh deleted + docs; the self-review fixes below in the next commit). Step 2 needed
+  nothing: `reap_oldest_used` already returns the removed entries. Self-review fixes before the audit: (a) a
+  reap's own removal line could rotate and re-enter the reap on the same thread (std::mutex: deadlock); the reap
+  now try-locks and leaves the request pending, so no logging thread ever waits on an unlink; (b) the legacy
+  rename used renameat, which overwrites: a restart under the old unit (systemd recreates the plain file) could
+  replace an earlier set-aside log; now renameat2 RENAME_NOREPLACE with a numeric suffix; (c) a failed dup2 at
+  rotation left the new file, so every later attempt failed on O_EXCL: it is now removed and fds 1/2 restored;
+  (d) the symlink temp takes publish_file's temp naming so the existing `remove_stale_temps` clears a crash's
+  leftover (my own sweeper deleted: duplication). Step 10 (glucose's installed unit) and owner decisions 1-3
+  (prod units, legacy rename on prod) remain.
 - 8.5 The 12-14 model-types audit's LOW and NIT items still in today's code (each re-read, then fixed):
   the compatibility paths with no removal trigger (`FoxBurrowWords.cs:258` IsRetired, `FoxModelTypes`
   OldEngineClassifies: every burrow now runs an engine past them, to confirm, then delete); the bot's own

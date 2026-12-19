@@ -8,8 +8,11 @@
 #include <spdlog/sinks/sink.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <memory>
@@ -21,7 +24,7 @@
 #include <vector>
 
 #include <fcntl.h>
-#include <signal.h>
+#include <stdio.h>   // renameat2, RENAME_NOREPLACE
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -124,6 +127,9 @@ public:
         if (reap_due_.exchange(false)) reap_();
     }
 
+    // The boot reap's result, for the one boot line about the kept history.
+    void reap_now() { reap_due_.store(false); reap_(); }
+
     void flush() override {}   // every line is in the kernel when log() returns
 
     void set_pattern(const std::string& pattern) override {
@@ -135,9 +141,6 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         formatter_ = std::move(formatter);
     }
-
-    // The boot reap's result, for the one boot line about the kept history.
-    void reap_now() { reap_due_.store(false); reap_(); }
 
     nlohmann::json status() const {
         nlohmann::json out;
@@ -159,7 +162,7 @@ public:
     }
 
     std::string oldest_kept() const {
-        std::lock_guard<std::mutex> lk(scan_mu_);
+        std::lock_guard<std::mutex> lk(scan_mu_);   // (boot only: no reap runs concurrently)
         return oldest_;
     }
 
@@ -232,9 +235,19 @@ private:
         // lands wholly in one file or the other).
         (void)write_raw_line_(STDOUT_FILENO, spdlog::level::info, "[log] segment continues in " + name);
         const bool moved = ::dup2(fd, STDOUT_FILENO) >= 0 && ::dup2(fd, STDERR_FILENO) >= 0;
+        const int dup_errno = errno;
         ::close(fd);
         if (!moved) {
-            // fds 1 and 2 still name the old segment: it stays the live one, and says so.
+            // fds 1 and 2 still name the old segment (a half-done move is undone): it stays the live one and says
+            // so; the new file goes, so the next attempt can create it again (no gap in SEQ for the reader).
+            const int old_fd = ::openat(dirfd_, previous.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+            if (old_fd >= 0) {
+                (void)::dup2(old_fd, STDOUT_FILENO);
+                (void)::dup2(old_fd, STDERR_FILENO);
+                ::close(old_fd);
+            }
+            ::unlinkat(dirfd_, name.c_str(), 0);
+            errno = dup_errno;
             rotation_failures_.fetch_add(1, std::memory_order_relaxed);
             ++failed_attempts_;
             --seq_;
@@ -255,7 +268,8 @@ private:
 
     // The symlink, relative, replaced atomically (a temp link renamed over it).
     bool point_link_(const std::string& target) {
-        const auto temp = ".foxburrowd.log." + std::to_string(::getpid()) + ".tmp";
+        // publish_file's temp naming ("<file>.<pid>.<n>.tmp"), so remove_stale_temps clears one a crash left
+        const auto temp = std::string(kLink) + "." + std::to_string(::getpid()) + ".0.tmp";
         ::unlinkat(dirfd_, temp.c_str(), 0);
         if (::symlinkat(target.c_str(), dirfd_, temp.c_str()) != 0) return false;
         if (::renameat(dirfd_, temp.c_str(), dirfd_, kLink) != 0) {
@@ -269,8 +283,15 @@ private:
 
     // The oldest closed segments past the budget, removed outside the write lock (an unlink of a large file can
     // take milliseconds; no logging thread waits for it, and reap_oldest_used logs each removal).
+    //
+    // Never waits: a reap already running (another thread's, or this thread's own, when a removal line it logs
+    // rotates the segment) leaves the request pending for the next line.
     void reap_() {
-        std::lock_guard<std::mutex> scan(scan_mu_);
+        std::unique_lock<std::mutex> scan(scan_mu_, std::try_to_lock);
+        if (!scan.owns_lock()) {
+            reap_due_.store(true, std::memory_order_relaxed);
+            return;
+        }
         std::string live;
         std::uint64_t live_bytes = 0;
         {
@@ -333,19 +354,6 @@ std::shared_ptr<SegmentSink>& the_sink() {
     return sink;
 }
 
-// Removes a temp symlink a dead process left (".foxburrowd.log.<pid>.tmp"): kill(pid, 0) fails with ESRCH.
-void remove_stale_link_temps(int dirfd, const std::filesystem::path& dir) {
-    static const std::regex temp(R"(^\.foxburrowd\.log\.(\d+)\.tmp$)");
-    std::error_code ec;
-    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        const auto name = it->path().filename().string();
-        std::smatch m;
-        if (!std::regex_match(name, m, temp)) continue;
-        const long pid = std::strtol(m[1].str().c_str(), nullptr, 10);
-        if (pid > 0 && ::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH) ::unlinkat(dirfd, name.c_str(), 0);
-    }
-}
-
 }  // namespace
 
 void open(const std::filesystem::path& config_path) {
@@ -360,7 +368,6 @@ void open(const std::filesystem::path& config_path) {
     if (ec) throw std::runtime_error("cannot resolve log directory " + settings.log_dir + ": " + ec.message());
     const int dirfd = ::open(dir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC);
     if (dirfd < 0) throw std::runtime_error("cannot open log directory " + dir.string() + ": " + std::strerror(errno));
-    remove_stale_link_temps(dirfd, dir);
 
     // A plain foxburrowd.log (an older engine's single file, appended by its unit) is set aside under a name outside
     // the segment pattern: never read as a segment, never removed. Renamed, never deleted, never written beside.
@@ -368,11 +375,15 @@ void open(const std::filesystem::path& config_path) {
     std::uint64_t legacy_bytes = 0;
     struct stat st{};
     if (::fstatat(dirfd, kLink, &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISLNK(st.st_mode)) {
-        legacy = "foxburrowd-legacy-" + utc_stamp(st.st_mtime) + ".log";
         legacy_bytes = static_cast<std::uint64_t>(st.st_size);
-        if (::renameat(dirfd, kLink, dirfd, legacy->c_str()) != 0)
-            throw std::runtime_error("cannot set the old log " + (dir / kLink).string() + " aside as " + *legacy +
-                                     ": " + std::strerror(errno));
+        // Never over another set-aside log (RENAME_NOREPLACE): a second one of the same second takes a suffix.
+        for (int n = 1;; ++n) {
+            legacy = "foxburrowd-legacy-" + utc_stamp(st.st_mtime) + (n == 1 ? "" : "-" + std::to_string(n)) + ".log";
+            if (::renameat2(dirfd, kLink, dirfd, legacy->c_str(), RENAME_NOREPLACE) == 0) break;
+            if (errno != EEXIST || n == 1000)
+                throw std::runtime_error("cannot set the old log " + (dir / kLink).string() + " aside as " + *legacy +
+                                         ": " + std::strerror(errno));
+        }
     }
 
     auto sink = std::make_shared<SegmentSink>(dir, dirfd, run, static_cast<std::uint64_t>(settings.log_keep_gib) << 30);
@@ -382,6 +393,7 @@ void open(const std::filesystem::path& config_path) {
     logger->set_level(spdlog::level::from_str(settings.log_level));
     spdlog::set_default_logger(std::move(logger));
     the_sink() = sink;
+    remove_stale_temps(dir, std::string(kLink) + ".", "log");   // a symlink temp a crash left
 
     spdlog::info("[log] {} (run {}, segments of {} MiB, keeping {})", dir.string(), run,
                  (settings.log_keep_gib ? (static_cast<std::uint64_t>(settings.log_keep_gib) << 30) / 32 : kDefaultCap) >> 20,

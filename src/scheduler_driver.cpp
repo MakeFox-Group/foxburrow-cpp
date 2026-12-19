@@ -1894,7 +1894,25 @@ std::optional<std::pair<PlannedOutput, int>> SchedulerDriver::planned_output_of(
                 const auto declared = std::ranges::find(plan.outputs, slot, &PlannedOutput::slot);
                 if (declared == plan.outputs.end()) continue;
                 if (!output) output = &*declared;
-                else if (!laid_alike(*output, *declared)) alike = false;
+                else if (!laid_alike(*output, *declared)) {
+                    alike = false;
+                    // (said once a producer: which two layouts)
+                    if (ahead_chain_noted_.insert("differ|" + producer.id()).second) {
+                        const auto text = [](const PlannedOutput& o) {
+                            const auto list = [](const std::vector<std::int64_t>& values) {
+                                std::string out;
+                                for (const auto value : values) out += (out.empty() ? "" : ",") + std::to_string(value);
+                                return out;
+                            };
+                            return "sizes=[" + list(o.sizes) + "] strides=[" + list(o.strides) + "] offset=" +
+                                   std::to_string(o.storage_offset) + " dtype=" + std::to_string(o.dtype) +
+                                   (o.host ? " host" : "") + " storage=" + std::to_string(o.storage_bytes);
+                        };
+                        spdlog::info("[plan-build] stage={} op={} cuda={}: its plans lay slot {} out differently ({} "
+                                     "against {}), so the stage after it is not planned ahead of it",
+                                     producer.id(), producer.op_tag(), cuda, slot, text(*output), text(*declared));
+                    }
+                }
                 if (!alike) break;
             }
             if (!alike) break;
@@ -3817,8 +3835,26 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             } else {
                 std::vector<StageId> members;
                 for (const auto& member : cohort_members) members.push_back(member->id());
-                plans.ready = [this, members](int cuda) {
-                    return std::ranges::all_of(members, [&](const StageId& id) { return plan_built(id, cuda); });
+                // (the cards every member was asked for: none the workers passed over. On one of those the
+                //  cohort needs no member's own plan once its own is built -- a build made ahead, or an
+                //  earlier cohort's -- and a member's own build, asked the moment it became ready, may still
+                //  be a worker's: test 6's cohort, its plan built 35 ms before it formed, narrowed to single
+                //  jobs for the one member whose own plan was 5 ms from done.)
+                std::set<int> asked_of_all;
+                for (const auto* card : Gpus::instance().all()) {
+                    const int cuda = card->cuda_index();
+                    if (std::ranges::all_of(members, [&](const StageId& id) {
+                            const auto asked = plan_asked_.find(id);
+                            return asked != plan_asked_.end() && asked->second.count(cuda) > 0;
+                        }))
+                        asked_of_all.insert(cuda);
+                }
+                plans.ready = [this, members, asked_of_all, composite = stage, wide = cohort_members.size()](int cuda) {
+                    if (std::ranges::all_of(members, [&](const StageId& id) { return plan_built(id, cuda); }))
+                        return true;
+                    if (!asked_of_all.count(cuda)) return false;
+                    std::lock_guard lock(plan_mu_);
+                    return composite_books_.count(composite_key(*composite, cuda, wide)) > 0;
                 };
                 // (a key unbuilt: built by a plan worker, never here, and the cohort narrows meanwhile; the book
                 // the last build on each card made answers what the plan cache no longer remembers)

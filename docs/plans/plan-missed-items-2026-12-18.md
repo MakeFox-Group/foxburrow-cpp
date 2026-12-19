@@ -897,6 +897,21 @@ Work is engine-first within a tier so one build and one test round cover as much
     (`PlannedBeforePreparation`), and a build that ends ahead of the job's preparation is asked ahead
     again (100, 200, 400, 800 ms; 5 asks), since the metadata is published a moment after the job's
     first stage starts; before, it was never asked ahead again.
+  - **TEST 5 (build 06c28249, 22:34) 6/6: the keys are the same.** Round 1's build made ahead answered
+    key b5c4c5660ae223f0 and the formed cohort asked b5c4c5660ae223f0, 48 ms before the build ended
+    (the likeness fix, or it always was: test 4's lines named no key). Still seen only from the
+    encode's placement on.
+  - **TEST 6 (build 0d92d9be, 22:41) 6/6, settle 0 differences, forecasts 0 misses: built in time, and
+    refused for another reason.** Round 1's cohort plans were built ahead at widths 3 and 2 (470/514
+    ms) 73 and 35 ms before the cohort formed, and it narrowed to single jobs with no plan missed:
+    "no complete plan yet" was the placement gate that a composite is read only on a card where EVERY
+    member's own plan is built, and one member's own build (asked the moment it became ready) was
+    still a worker's. FIX WRITTEN: on a card every member was asked for (none the workers passed
+    over, which is what the gate is for), a cohort whose own key has a built book is read without the
+    members' own plans. Also read: hires denoise `producer_plans_differ` 6: the encode's plans lay its
+    latent out differently between themselves, so the chain still stops at the encode and the cohort
+    is seen about 0.5 s ahead; which two layouts is now said once a producer. Round 2's cohort was not
+    asked ahead at all, with no line: to be read with the next run.
   - **AUDIT 15 (91354290, 957caf6c) 12-18: 0 CRITICAL, 0 HIGH; 1 MEDIUM, 3 LOW, 2 NIT.** Confirmed: the
     three declared pictures equal what their stages publish. Fixed: a stage remembered as asked ahead
     still has its cards asked every pass (a card that refused then, or was offline, was never asked);

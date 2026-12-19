@@ -82,7 +82,7 @@ public:
     // Construct + load on first call; return the live module on subsequent
     // calls. Bumps the registry's last-used timestamp on every call.
     // CLIP/UNet are owned per-checkpoint by this CM. The VAE is the VAE
-    // kind's (vae_cache.hpp: one standalone master shared across
+    // kind's (vae_kind.hpp: one standalone master shared across
     // checkpoints), so get_vae() returns a value-typed handle — its
     // underlying impl is reference-counted internally.
     CLIPLEncoder&  get_clip_l();

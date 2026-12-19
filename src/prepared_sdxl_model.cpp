@@ -7,7 +7,7 @@
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/sdxl_components.hpp"
-#include "foxburrow/vae_cache.hpp"
+#include "foxburrow/vae_kind.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
 #include <spdlog/spdlog.h>

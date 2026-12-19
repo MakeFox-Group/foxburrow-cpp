@@ -50,7 +50,7 @@
 #include "foxburrow/train_autograd.hpp"
 #include "foxburrow/train_state.hpp"
 #include "foxburrow/train_job.hpp"
-#include "foxburrow/tagger_cache.hpp"
+#include "foxburrow/tagger_kind.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/dit_fit_record.hpp"
 #include "foxburrow/lora_bake.hpp"
@@ -63,7 +63,7 @@
 #include "foxburrow/http_server.hpp"
 #include "foxburrow/stage_profiler.hpp"
 #include "foxburrow/image_io.hpp"      // set_max_input_edge_limit()
-#include "foxburrow/vae_cache.hpp"
+#include "foxburrow/vae_kind.hpp"
 #include "foxburrow/demand_tracker.hpp"
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/owned_tasks.hpp"

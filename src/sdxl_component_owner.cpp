@@ -17,7 +17,7 @@
 #include "foxburrow/pipeline.hpp"   // baked_label
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/state_dict_loader.hpp"
-#include "foxburrow/vae_cache.hpp"
+#include "foxburrow/vae_kind.hpp"
 #include "foxburrow/model_loader.hpp"   // device_copy
 #include "foxburrow/weights.hpp"
 
@@ -124,7 +124,7 @@ void SDXLPipeline::set_sdxl_checkpoint(std::shared_ptr<const SDXLCheckpoint> ckp
 
 void SDXLPipeline::set_vae_override(ModelSource vae) {
     if (vae_override_ == vae) return;
-    // VAE residency is the VAE kind's (vae_cache.hpp); we just record which file
+    // VAE residency is the VAE kind's (vae_kind.hpp); we just record which file
     // should be served next time get_vae() is called. A copy an earlier load
     // made stays loaded — another pipeline may still want it (multiple SDXL
     // checkpoints share an override VAE file). Residency evicts it.
@@ -591,7 +591,7 @@ LoraScope SDXLPipeline::access_clip_g(const std::string& want_sig) {
 }
 
 AutoencoderKL SDXLPipeline::get_vae() {
-    // The VAE kind (vae_cache.hpp): a standalone file's master keyed by its registered content, an embedded
+    // The VAE kind (vae_kind.hpp): a standalone file's master keyed by its registered content, an embedded
     // one by its checkpoint's VAE payload; the master holds the prepared bag, so the VAE stays valid while
     // the checkpoint's own entry is evicted.
   // PIN-OR-RETRY — see get_clip_l. A displaced VAE decodes a wrong-but-

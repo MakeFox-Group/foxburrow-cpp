@@ -9,7 +9,7 @@
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/realesrgan.hpp"
-#include "foxburrow/upscaler_cache.hpp"
+#include "foxburrow/upscaler_kind.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
 #include <unordered_set>

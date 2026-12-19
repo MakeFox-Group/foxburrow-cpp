@@ -49,7 +49,7 @@
 #include "foxburrow/stage_kind.hpp"
 #include "foxburrow/tiled_vae.hpp"
 #include "foxburrow/tokenization.hpp"
-#include "foxburrow/upscaler_cache.hpp"
+#include "foxburrow/upscaler_kind.hpp"
 #include "foxburrow/vae_tile_selector.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/job.hpp"

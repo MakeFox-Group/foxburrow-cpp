@@ -1,4 +1,4 @@
-#include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/bgremover_kind.hpp"
 
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/model_loader.hpp"

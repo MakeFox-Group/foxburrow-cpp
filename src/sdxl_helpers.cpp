@@ -20,9 +20,9 @@
 #include "foxburrow/stage_bus.hpp"        // set_stage_kind — the VAE decode reports VAE_DECODE_TILED at runtime
 #include "foxburrow/tiled_vae.hpp"
 #include "foxburrow/upscale_op.hpp"
-#include "foxburrow/upscaler_cache.hpp"
+#include "foxburrow/upscaler_kind.hpp"
 #include "foxburrow/vae.hpp"
-#include "foxburrow/vae_cache.hpp"
+#include "foxburrow/vae_kind.hpp"
 #include "foxburrow/vae_tile_selector.hpp"
 
 #include <c10/cuda/CUDAGuard.h>

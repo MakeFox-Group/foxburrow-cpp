@@ -1,7 +1,7 @@
 #include "foxburrow/embed_local.hpp"
 
 #include "foxburrow/dispatcher.hpp"
-#include "foxburrow/embedder_cache.hpp"
+#include "foxburrow/embedder_kind.hpp"
 #include "foxburrow/gemma4_vision.hpp"
 #include "foxburrow/model_registry.hpp"   // default_unit_name
 #include "foxburrow/work_queue.hpp"

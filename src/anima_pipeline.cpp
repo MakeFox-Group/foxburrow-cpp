@@ -69,7 +69,7 @@
 #include "foxburrow/vae_tile_selector.hpp"       // pick_vae_tile_encode/decode — cost-scored, driver-truth
 #include "foxburrow/fbcache.hpp"                 // First-Block-Cache — per-gen DiT block-skip acceleration
 #include "foxburrow/runtime_tuning.hpp"          // INI [anima] toggles (fp8, cfg-interval)
-#include "foxburrow/upscaler_cache.hpp"         // upscaler_on (RealESRGAN hires)
+#include "foxburrow/upscaler_kind.hpp"         // upscaler_on (RealESRGAN hires)
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>   // at::cuda::getDeviceProperties (fp8 per-arch key)

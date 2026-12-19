@@ -10,8 +10,8 @@
 #include "foxburrow/llm_service.hpp"   // the status's llm[]
 #include "foxburrow/pinned_staging.hpp"
 
-#include "foxburrow/bgremover_cache.hpp"
-#include "foxburrow/embedder_cache.hpp"
+#include "foxburrow/bgremover_kind.hpp"
+#include "foxburrow/embedder_kind.hpp"
 #include "foxburrow/text_embedder.hpp"
 #include "foxburrow/gemma4_vision.hpp"
 #include "foxburrow/gpus.hpp"
@@ -38,9 +38,9 @@
 #include "foxburrow/sampler.hpp"   // sampler_menu() — per-family sampler advertisement
 #include "foxburrow/wire_words_json.hpp"   // the typed words, written as their words
 #include "foxburrow/tagger.hpp"
-#include "foxburrow/tagger_cache.hpp"
+#include "foxburrow/tagger_kind.hpp"
 #include "foxburrow/traffic_stats.hpp"
-#include "foxburrow/upscaler_cache.hpp"
+#include "foxburrow/upscaler_kind.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/train_job.hpp"

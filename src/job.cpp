@@ -19,11 +19,11 @@
 #include "foxburrow/stage_decomposer.hpp"    // legacy GenerateParams + GeneratedImage
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/upscale_op.hpp"
-#include "foxburrow/upscaler_cache.hpp"
-#include "foxburrow/tagger_cache.hpp"
-#include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/upscaler_kind.hpp"
+#include "foxburrow/tagger_kind.hpp"
+#include "foxburrow/bgremover_kind.hpp"
 #include "foxburrow/embed_local.hpp"   // kInvalidImage
-#include "foxburrow/embedder_cache.hpp"
+#include "foxburrow/embedder_kind.hpp"
 #include "foxburrow/text_embedder.hpp"
 #include "foxburrow/gemma4_vision.hpp"
 #include "foxburrow/stage_decomposer.hpp"

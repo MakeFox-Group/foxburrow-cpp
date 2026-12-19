@@ -1,4 +1,4 @@
-#include "foxburrow/vae_cache.hpp"
+#include "foxburrow/vae_kind.hpp"
 #include "foxburrow/model_loader.hpp"
 #include "foxburrow/plan_access.hpp"     // fb::meta_like
 

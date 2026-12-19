@@ -1,4 +1,4 @@
-#include "foxburrow/vae_cache.hpp"
+#include "foxburrow/vae_kind.hpp"
 #include "foxburrow/sdxl_resource_plan.hpp"
 
 #include "foxburrow/convolution_plan.hpp"

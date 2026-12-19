@@ -4,7 +4,7 @@
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
 #include "foxburrow/residency.hpp"
-#include "foxburrow/upscaler_cache.hpp"
+#include "foxburrow/upscaler_kind.hpp"
 #include "foxburrow/model_loader.hpp"
 
 #include "foxburrow/content_digest.hpp"

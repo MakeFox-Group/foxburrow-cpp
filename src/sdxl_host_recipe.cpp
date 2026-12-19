@@ -6,7 +6,7 @@
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/model_loader_gate.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
-#include "foxburrow/vae_cache.hpp"
+#include "foxburrow/vae_kind.hpp"
 
 #include <algorithm>
 #include <array>

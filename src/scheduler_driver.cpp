@@ -34,7 +34,7 @@
 #include "foxburrow/sdxl_stage_fusion.hpp"
 #include "foxburrow/broker.hpp"          // §7.10 speculation pre-warm decision
 #include "foxburrow/ready_pool.hpp"      // §7.2.1 shared-pool vs local stage policy
-#include "foxburrow/tagger_cache.hpp"    // the cards' tagger seats
+#include "foxburrow/tagger_kind.hpp"    // the cards' tagger seats
 
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>

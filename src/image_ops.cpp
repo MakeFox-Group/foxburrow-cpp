@@ -2,14 +2,14 @@
 #include "foxburrow/image_ops.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 
-#include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/bgremover_kind.hpp"
 #include "foxburrow/birefnet.hpp"
 #include "foxburrow/fp8_quant.hpp"
 #include <climits>
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/tagger.hpp"
-#include "foxburrow/tagger_cache.hpp"
+#include "foxburrow/tagger_kind.hpp"
 #include "foxburrow/weights.hpp"
 
 #include <c10/cuda/CUDAGuard.h>

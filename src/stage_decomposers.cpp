@@ -1,5 +1,5 @@
 #include "foxburrow/plan_cache.hpp"
-#include "foxburrow/vae_cache.hpp"
+#include "foxburrow/vae_kind.hpp"
 #include "foxburrow/h3_resource_plan.hpp"
 #include "foxburrow/stage_decomposers.hpp"
 #include "foxburrow/runtime_tuning.hpp"
@@ -11,7 +11,7 @@
 #include "foxburrow/sdxl_stage_fusion.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/image_family_resource_plan.hpp"
-#include "foxburrow/upscaler_cache.hpp"
+#include "foxburrow/upscaler_kind.hpp"
 #include "foxburrow/image_io.hpp"     // decode_image_bytes (Enhance source stage)
 #include "foxburrow/flux2_pipeline.hpp"
 #include "foxburrow/stage_decomposer.hpp"

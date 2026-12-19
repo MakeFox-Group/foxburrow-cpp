@@ -5,7 +5,7 @@
 
 // Shared module materialisation helpers.
 //
-// These were duplicated verbatim in component_manager.cpp and vae_cache.cpp;
+// These were duplicated verbatim in component_manager.cpp and vae_kind.cpp;
 // every Model<Module>::materialise() needs the same two steps, so they live in
 // one place now. Behaviour is unchanged from either copy.
 

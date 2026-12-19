@@ -4,7 +4,7 @@
 #include "foxburrow/cuda_allocator.hpp"   // the arena IS residency now
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/scheduler_driver.hpp"   // request_pass (a retired encode hold is let go by the next pass)
-#include "foxburrow/tagger_cache.hpp"   // tagger_seat_plan
+#include "foxburrow/tagger_kind.hpp"   // tagger_seat_plan
 #include "foxburrow/cuda_thread.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
 #include "foxburrow/torch.hpp"

@@ -2,7 +2,7 @@
 
 #include "foxburrow/residency.hpp"
 #include "foxburrow/realesrgan.hpp"
-#include "foxburrow/upscaler_cache.hpp"
+#include "foxburrow/upscaler_kind.hpp"
 
 #include <torch/torch.h>
 

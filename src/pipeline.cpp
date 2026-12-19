@@ -31,8 +31,8 @@
 #include "foxburrow/regional.hpp"
 #include "foxburrow/sampler.hpp"
 #include "foxburrow/tiled_vae.hpp"
-#include "foxburrow/upscaler_cache.hpp"
-#include "foxburrow/vae_cache.hpp"
+#include "foxburrow/upscaler_kind.hpp"
+#include "foxburrow/vae_kind.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>

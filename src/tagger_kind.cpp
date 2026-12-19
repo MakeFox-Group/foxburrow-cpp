@@ -5,7 +5,7 @@
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/dtype.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
-#include "foxburrow/tagger_cache.hpp"
+#include "foxburrow/tagger_kind.hpp"
 #include "foxburrow/model_loader.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
 #include "foxburrow/gpus.hpp"

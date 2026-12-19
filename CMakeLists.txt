@@ -468,8 +468,8 @@ add_library(foxburrow_core STATIC
     src/birefnet.cpp
     src/birefnet_deform.cpp
     src/birefnet_swin.cpp
-    src/bgremover_cache.cpp
-    src/embedder_cache.cpp
+    src/bgremover_kind.cpp
+    src/embedder_kind.cpp
     src/text_embedder.cpp
     src/embed_local.cpp
     src/image_ops.cpp
@@ -499,7 +499,7 @@ add_library(foxburrow_core STATIC
     src/traffic_stats.cpp
     src/upscale_op.cpp
     src/sdxl_components.cpp
-    src/vae_cache.cpp
+    src/vae_kind.cpp
     src/cuda_arena.cpp
     src/vmm_driver.cpp
     src/vmm_space.cpp
@@ -564,7 +564,7 @@ add_library(foxburrow_core STATIC
     src/hydra35.cpp
     src/state_dict_loader.cpp
     src/tagger.cpp
-    src/tagger_cache.cpp
+    src/tagger_kind.cpp
     src/tiled_vae.cpp
     src/tokenization.cpp
     src/train_adapter.cpp
@@ -577,7 +577,7 @@ add_library(foxburrow_core STATIC
     src/train_stages.cpp
     src/train_state.cpp
     src/unet.cpp
-    src/upscaler_cache.cpp
+    src/upscaler_kind.cpp
     src/vae.cpp
     src/gemma3_tokenizer.cpp
     src/gemma3_encoder.cpp
@@ -752,7 +752,7 @@ set(FB_PLAN_CHECKED_SOURCES
     src/qwenimage_vae.cpp
     src/anima_pipeline.cpp
     src/realesrgan.cpp
-    src/upscaler_cache.cpp
+    src/upscaler_kind.cpp
     src/inpaint_common.cpp
     src/regional.cpp
     src/h3_veda_plan.cpp

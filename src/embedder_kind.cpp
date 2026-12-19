@@ -1,5 +1,5 @@
 #include "foxburrow/plan_cache.hpp"
-#include "foxburrow/embedder_cache.hpp"
+#include "foxburrow/embedder_kind.hpp"
 
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/gpu.hpp"

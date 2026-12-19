@@ -1,6 +1,6 @@
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_cache.hpp"
-#include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/bgremover_kind.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/model_loader.hpp"

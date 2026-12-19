@@ -3135,7 +3135,6 @@ std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) 
         }
     }
     return variant;
-}    return std::nullopt;
 }
 
 std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name) const {

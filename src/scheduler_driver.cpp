@@ -1853,7 +1853,7 @@ void SchedulerDriver::plan_worker() {
                         probe->symbols = choice.symbols;
                         probe->bindings = std::move(sizes);
                         probe->shape = std::move(asked_shape);
-                        probe->own = choice.built;
+                        probe->own = choice.own;
                         PlanTask probing{task.stage, task.lane, task.inputs, PlanTaskClass::Probe};
                         probing.probe_id = id_of(choice.keys.front(), probe->bindings);
                         probing.probe = std::move(probe);
@@ -2126,6 +2126,7 @@ void SchedulerDriver::plan_worker() {
                         choice->keys.push_back(answer.probe_key);
                     if (std::ranges::find(choice->built, answer.bindings) == choice->built.end())
                         choice->built.push_back(answer.bindings);
+                    choice->own.emplace_back(answer.probe_key, answer.bindings);
                 }
             }
             if (one_kind && !choice->keys.empty()) {

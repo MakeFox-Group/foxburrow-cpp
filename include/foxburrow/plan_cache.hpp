@@ -186,9 +186,9 @@ struct PlanProbe {
     // (apply_probe_shape, job.hpp). With a shape the planner asks what a job of that shape asks, so a key
     // that is not among `keys` (a tiling candidate only that size has) is planned too.
     std::vector<std::pair<std::string, std::int64_t>> shape;
-    // The sizes the stage's own build asked of those keys: a shaped probe that plans them again was not
-    // moved by its shape ("bindings_differ").
-    std::vector<std::vector<std::int64_t>> own;
+    // The sizes the stage's own build asked, each with its key: a shaped probe that plans a key's own again
+    // was not moved by its shape ("bindings_differ").
+    std::vector<std::pair<std::string, std::vector<std::int64_t>>> own;
 };
 // One entry of the binding history: sizes some job asked, and that job's shape.
 struct PlanBindingRecord {
@@ -196,7 +196,8 @@ struct PlanBindingRecord {
     std::vector<std::pair<std::string, std::int64_t>> shape;
 };
 // A probe that was not made, with the counted reason: "key_differs" (the stage's planner asked another key at
-// the probe's sizes: they are not the same key), "bindings_differ" (it did not plan the probe's sizes; with a shape: it planned the job's own again),
+// the probe's sizes: they are not the same key), "bindings_differ" (it did not plan the probe's sizes;
+// with a shape: it planned the job's own again),
 // "exact_tier" (the key is served by exact traces: no template to cover).
 struct PlanProbeRefused : std::runtime_error {
     explicit PlanProbeRefused(const std::string& why) : std::runtime_error(why) {}

@@ -470,8 +470,8 @@ public:
     int requested_height() const { return requested_height_; }
 
     ModelRef primary_model() const override;
-    // (width, height and steps of a picture made from noise: SDXL, MOSS; Anima's width and height, its steps
-    // being its prepared text's. Not a job with a source
+    // (width, height and steps of a picture made from noise: SDXL; MOSS's and Anima's width and height, their
+    // steps being their prepared prompts'. Not a job with a source
     // picture, whose prepared pixels are its own; not the video families, whose plans read the prompt's
     // token runs and the noise their host preparation made.)
     std::vector<std::pair<std::string, std::int64_t>> probe_shape() const override;

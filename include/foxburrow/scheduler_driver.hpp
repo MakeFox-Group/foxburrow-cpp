@@ -306,6 +306,7 @@ private:
         std::string family, op;
         std::vector<std::pair<std::string, std::int64_t>> shape;   // (the job's: Job::probe_shape)
         std::vector<std::vector<std::int64_t>> built;
+        std::vector<std::pair<std::string, std::vector<std::int64_t>>> own;   // (each with its key: PlanProbe::own)
     };
     struct PlanTask {
         std::shared_ptr<Stage> stage;

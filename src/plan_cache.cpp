@@ -625,11 +625,13 @@ public:
                 } catch (...) {
                     // (the flight is gone before its waiters hear of the failure: one that asks again never
                     //  finds the ended flight and turns on the cache's lock until this thread takes it)
-                    {
+                    const auto error = std::current_exception();
+                    try {
                         std::lock_guard lock(mu_);
                         flights.erase(key);
+                    } catch (...) {
                     }
-                    producer->set_exception(std::current_exception());
+                    producer->set_exception(error);
                     return *future.get();
                 }
                 std::lock_guard lock(mu_);
@@ -1290,7 +1292,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             //  those again, which covers nothing)
             bool same = request.symbols.size() == probe->symbols.size() &&
                         (probe->shape.empty() ? request.bindings == probe->bindings
-                                              : std::ranges::find(probe->own, request.bindings) == probe->own.end());
+                                              : std::ranges::find(probe->own, std::pair{key, request.bindings}) ==
+                                                    probe->own.end());
             for (std::size_t k = 0; same && k < request.symbols.size(); ++k)
                 same = request.symbols[k].name == probe->symbols[k];
             if (!same) throw PlanProbeRefused("bindings_differ");

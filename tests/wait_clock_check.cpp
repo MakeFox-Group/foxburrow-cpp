@@ -168,6 +168,7 @@ void classifier_checks() {
         {ErrorReason::Invariant, WithdrawnFailure::Cancel},   // ("SDXL GPU execution preceded CPU preparation")
         {ErrorReason::RequestInvalid, WithdrawnFailure::Cancel},
         {ErrorReason::Displaced, WithdrawnFailure::Cancel},
+        {ErrorReason::LibraryRefused, WithdrawnFailure::Cancel},   // (a library declining says nothing of the card)
     };
     for (const auto state : {StageState::Cancelled, StageState::Failed}) {
         for (const auto& c : cases) {

@@ -146,11 +146,11 @@ void safetensors_write(const std::filesystem::path& path,
             for (const auto& [name, host] : flat) {
                 f.write(reinterpret_cast<const char*>(host.const_data_ptr()),
                         static_cast<std::streamsize>(host.nbytes()));
-                if (!f) throw std::runtime_error("short write of tensor " + *name);
+                if (!f) throw JobFailure(ErrorReason::DiskWriteFailed, "short write of tensor " + *name);
             }
         }, durable);
     } catch (const std::exception& e) {
-        // (said in this writer's words, its reason kept: host memory is HostFull, a short write is the disk's)
+        // (said in this writer's words, its reason kept: host memory is HostFull, the disk's refusal DiskWriteFailed)
         const auto failure = with_prefix(failure_of(e), "safetensors_write: ");
         throw JobFailure(failure.reason, failure.message);
     }

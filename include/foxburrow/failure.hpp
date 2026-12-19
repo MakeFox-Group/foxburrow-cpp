@@ -40,6 +40,7 @@ enum class ErrorReason : std::uint8_t {
     AcceptRefused,           // whole-DAG accept refusal ("accept: ..."): routing
     CardFull,                // the runner's ladder could not seat the stage
     HostFull,                // HostCapacityUnavailable, std::bad_alloc
+    DiskWriteFailed,         // this burrow's disk refused a write (full, read-only, an I/O error): file_publish
     PlanOverdraft,           // a stage outgrew its committed resource plan
     StreamRingUnfunded,      // a committed streaming ring could not be materialised
     CardContextDead,         // poisoned / abandoned arena: the card is going offline
@@ -119,6 +120,7 @@ inline constexpr std::array<ErrorReasonRow, kErrorReasonCount> kErrorReasons = [
         {R::AcceptRefused,           "accept_refused",              C::Capacity, E::None, A::Bounce},
         {R::CardFull,                "card_full",                   C::Capacity, E::None, A::Bounce},
         {R::HostFull,                "host_full",                   C::Capacity, E::None, A::Bounce},
+        {R::DiskWriteFailed,         "disk_write_failed",           C::Retryable, E::None, A::FailNow},
         {R::PlanOverdraft,           "plan_overdraft",              C::Capacity, E::None, A::Bounce},
         {R::StreamRingUnfunded,      "stream_ring_unfunded",        C::Capacity, E::None, A::Bounce},
         {R::CardContextDead,         "card_context_dead",           C::Capacity, E::None, A::Bounce},

@@ -10391,8 +10391,10 @@ built, because it rewrites the same functions.
       own code does, plus the boundary rule. **505 checks, 0 failed (12-19 13:36).**
     - The audit's HIGH finding (`http_server.cpp:7532`, still calling the removed `to_string(ErrorClass)`) was
       already gone: E2 rewrote that writer.
-    - The audit's note that cuDNN "Frontend error:" texts are all Invariant stands. Torch writes only the
-      frontend's message, never its `error_code_t`, so there is nothing typed to read.
+    - ~~The audit's note that cuDNN "Frontend error:" texts are all Invariant stands.~~ SUPERSEDED 12-19 (see
+      "E3/E4 AUDITS, FIXED"): torch writes only the frontend's message, never its `error_code_t`, but that
+      message names a CUDNN_STATUS when it has one, and one that names none is the frontend declining the
+      graph: LibraryRefused, not an engine defect.
   - **Q2 applied: `ModelAbsent` is gone.** Unready is unknown (ruling at "Q2 (9.2's ModelUnknown and
     ModelAbsent): ONE reason"). The slot becomes **`ModelFileUnreadable`** (wire model_not_found, FailNow). It
     is not an intake state but a READY file the run could not open or read (758cd557's typed
@@ -10631,6 +10633,30 @@ built, because it rewrites the same functions.
         beside the failure's words (an empty `what()` read as success).
       - Checked and left: `tiled_vae`'s multiple-of-8 and the samplers' `steps >= 1` are invariants
         (intake bounds and rounds the dims, `parse_generate_query` refuses steps), so Invariant is right.
+    - **THE FIX PASS'S AUDIT, FIXED 12-19.** Its eight findings:
+      - **A new reason, `DiskWriteFailed`** (wire retryable, FailNow; after HostFull, 9.2 is unshipped so the
+        order is still free). `file_publish`'s refusals (cannot open, short write, cannot sync, rename
+        failed) and the safetensors writer's short write throw it. They were Unclassified, and
+        `safetensors_write`'s "reason kept" kept only that. **The bot learns the word in B-steps** (its
+        reason list, `NoteUnknown` until then).
+      - **stb's own out-of-memory is the host's:** `throw_decode_failure` in `image_io` throws HostFull when
+        `stbi_failure_reason()` is "outofmem", RequestInvalid otherwise. `gemma4_vision` turns only the
+        picture's RequestInvalid into its `invalid_argument` (it turned every failure into the picture's).
+      - **The weight disk cache misses only on the FILE's faults** (ModelUnusable, ModelFileUnreadable, or a
+        throw not yet given a reason); any other failure goes on as thrown, where a list of three rethrows
+        let a cancel, a displaced load or an arena refusal delete a good entry. Its two own throws are
+        ModelUnusable, and every plain throw in `safetensors.cpp` now has its reason: corrupt content is
+        ModelUnusable (16), a source that changed or read short ModelFileUnreadable, a refused host
+        allocation HostFull.
+      - `throw_cuda_error` takes the caller's words: `cu_check` sends the driver's own string (a driver-only
+        code the runtime does not name kept its text); `cu_err` stays used.
+      - The H3 layer's log is at debug for an out-of-memory the runner evicts and retries (one line per rung
+        buried the failures that end a job), at warn otherwise, and names the reason.
+      - Tests: the stale "cuDNN Frontend error: no engine" row expects LibraryRefused; `wait_clock_check`
+        pins LibraryRefused → Cancel; T1 has the new reason's row.
+      - **Decided, not changed:** a LibraryRefused on a card already offline is not bounced as a dead card
+        (`dead_card_bounce` asks `device_failure`): a library declining a call is not the card's death, and
+        the job fails retryable as any refusal does.
 - E5. `RefusalCode`, `ClaimKind`, `build_job`, the frame parser, `train_picture` handler, REST filters,
   `TrafficKind` words.
   - **E5a WRITTEN 12-19 (commit 2ea1dadd).** `RefusalCode` and `kRefusalCodeWords` in `wire_words.hpp`, the

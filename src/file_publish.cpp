@@ -1,5 +1,7 @@
 #include "foxburrow/file_publish.hpp"
 
+#include "foxburrow/failure.hpp"
+
 #include <spdlog/spdlog.h>
 
 #include <fcntl.h>
@@ -36,10 +38,10 @@ void publish_file(const std::filesystem::path& path, const std::function<void(st
     };
     try {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        if (!out) throw std::runtime_error("cannot open " + temp.string());
+        if (!out) throw JobFailure(ErrorReason::DiskWriteFailed, "cannot open " + temp.string());
         write(out);
         out.flush();
-        if (!out) throw std::runtime_error("short write to " + temp.string());
+        if (!out) throw JobFailure(ErrorReason::DiskWriteFailed, "short write to " + temp.string());
     } catch (...) {
         discard();
         throw;
@@ -55,15 +57,17 @@ void publish_file(const std::filesystem::path& path, const std::function<void(st
     };
     if (durable && !sync_path(temp, O_RDONLY)) {
         discard();
-        throw std::runtime_error("could not force " + temp.string() + " to disk");
+        throw JobFailure(ErrorReason::DiskWriteFailed, "could not force " + temp.string() + " to disk");
     }
     std::filesystem::rename(temp, path, ec);
     if (ec) {
         discard();
-        throw std::runtime_error("renaming " + temp.string() + " to " + path.string() + " failed: " + ec.message());
+        throw JobFailure(ErrorReason::DiskWriteFailed,
+                         "renaming " + temp.string() + " to " + path.string() + " failed: " + ec.message());
     }
     if (durable && path.has_parent_path() && !sync_path(path.parent_path(), O_RDONLY | O_DIRECTORY))
-        throw std::runtime_error("could not force the directory of " + path.string() + " to disk");
+        throw JobFailure(ErrorReason::DiskWriteFailed,
+                         "could not force the directory of " + path.string() + " to disk");
 }
 
 void remove_stale_temps(const std::filesystem::path& directory, std::string_view prefix, std::string_view tag) {

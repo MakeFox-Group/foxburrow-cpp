@@ -168,9 +168,11 @@ std::string cu_err(CUresult r) {
     return s ? std::string(s) : ("CUresult " + std::to_string(static_cast<int>(r)));
 }
 
-// (a driver status is thrown with its code, as a runtime one is: the driver's codes share the runtime's numbers)
+// (a driver status is thrown with its code, as a runtime one is: the driver's codes share the runtime's numbers;
+// the text is the driver's own)
 void cu_check(CUresult r, const char* what) {
-    if (r != CUDA_SUCCESS) throw_cuda_error(static_cast<int>(r), std::string("video_encoder: ") + what + " failed");
+    if (r != CUDA_SUCCESS)
+        throw_cuda_error(static_cast<int>(r), std::string("video_encoder: ") + what + " failed", cu_err(r).c_str());
 }
 
 // ---------------------------------------------------------------------------

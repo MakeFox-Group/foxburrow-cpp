@@ -27,10 +27,12 @@ namespace foxburrow {
 // classify_failure reads (cuda_error_reason), so a sticky or hardware fault keeps its card effect whatever the
 // words around it. `code` is a cudaError_t, or a CUresult (the driver's codes share the runtime's numbers and
 // meanings: plan DESIGN 9.2 E1). The text is "<what>: <the runtime's words for the code>", as these throws
-// have always said it.
-[[noreturn]] inline void throw_cuda_error(int code, const std::string& what) {
+// have always said it, or the caller's `words` for it (the driver's own string, which names a driver-only code
+// the runtime does not).
+[[noreturn]] inline void throw_cuda_error(int code, const std::string& what, const char* words = nullptr) {
     throw c10::AcceleratorError({__func__, __FILE__, static_cast<std::uint32_t>(__LINE__)}, code,
-                                what + ": " + cudaGetErrorString(static_cast<cudaError_t>(code)));
+                                what + ": " + (words != nullptr ? words
+                                                                : cudaGetErrorString(static_cast<cudaError_t>(code))));
 }
 
 }  // namespace foxburrow

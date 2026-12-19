@@ -386,6 +386,7 @@ bool device_failure(ErrorReason reason) noexcept {
         case ErrorReason::AcceptRefused:
         case ErrorReason::CardFull:
         case ErrorReason::HostFull:
+        case ErrorReason::DiskWriteFailed:
         case ErrorReason::PlanOverdraft:
         case ErrorReason::StreamRingUnfunded:
         case ErrorReason::CardUnavailable:

@@ -1,4 +1,5 @@
 #include "foxburrow/gemma4_vision.hpp"
+#include "foxburrow/failure.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/rope_ops.hpp"
 
@@ -280,7 +281,7 @@ torch::Tensor decode_image_for_vision(const std::uint8_t* data, std::size_t len)
             decoded = decode_image_bytes(data, len, false);
         } catch (const std::invalid_argument&) {
             throw;
-        } catch (const std::exception& e) {
+        } catch (const RequestInvalid& e) {   // (the picture's own; the host's room or a card's fault go on typed)
             throw std::invalid_argument(std::string("cannot decode the image: ") + e.what());
         }
         // A transparent image (alpha, or a PNG/GIF transparency key, which

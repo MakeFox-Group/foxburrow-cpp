@@ -29,6 +29,7 @@
 // GPU via set_data(), then the safetensors loader writes real weights there.
 
 #include "foxburrow/cuda_arena.hpp"   // fb::current_lane / kMaxLanes
+#include "foxburrow/failure.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 
 #include <array>
@@ -256,10 +257,15 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
       } catch (const std::exception& e) {
         // The layer is named in the log, and the failure goes on as it was thrown: its type is its reason (an
         // out-of-memory evicts and retries, a sticky fault takes the card offline), which a new exception
-        // made of its text would lose.
+        // made of its text would lose. (An out-of-memory the runner evicts and retries is said at debug: one
+        // line per rung of its ladder would bury the failures that end a job.)
         if (!debug_name.empty()) {
-            const std::string_view what = e.what();
-            spdlog::warn("[layer] {} failed: {}", debug_name, what.substr(0, what.find('\n')));
+            const auto failure = foxburrow::failure_of(e);
+            const std::string_view text = failure.message;
+            spdlog::log(foxburrow::runner_action(failure.reason) == foxburrow::RunnerAction::EvictAndRetry
+                            ? spdlog::level::debug : spdlog::level::warn,
+                        "[layer] {} failed ({}): {}", debug_name, foxburrow::to_wire(failure.reason),
+                        text.substr(0, text.find('\n')));
         }
         throw;
       }

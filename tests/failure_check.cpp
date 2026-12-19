@@ -92,6 +92,7 @@ int main() {
         {ErrorReason::AcceptRefused, ErrorClass::Capacity},
         {ErrorReason::CardFull, ErrorClass::Capacity},
         {ErrorReason::HostFull, ErrorClass::Capacity},   // (changed: bad_alloc was retryable)
+        {ErrorReason::DiskWriteFailed, ErrorClass::Retryable},   // (new: a disk's refusal was unclassified)
         {ErrorReason::PlanOverdraft, ErrorClass::Capacity},
         {ErrorReason::StreamRingUnfunded, ErrorClass::Capacity},
         {ErrorReason::CardContextDead, ErrorClass::Capacity},
@@ -206,7 +207,7 @@ int main() {
         {"cuDNN Frontend error: [cudnn_frontend] Error: No execution plans support the graph.",
          ErrorReason::LibraryRefused},
         {"cuDNN error: CUDNN_STATUS_BAD_PARAM", ErrorReason::Invariant},
-        {"cuDNN Frontend error: no engine", ErrorReason::Invariant},
+        {"cuDNN Frontend error: no engine", ErrorReason::LibraryRefused},   // (the frontend declining the graph)
     };
     for (const auto& [text, reason] : cudnn)
         classed(std::string("CuDNNError \"") + text + "\"", reason,

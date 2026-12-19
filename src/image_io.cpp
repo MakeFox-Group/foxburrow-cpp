@@ -58,6 +58,15 @@ void* codec_realloc(void* pointer, std::size_t old_bytes, std::size_t bytes) noe
 #include "stb_image.h"
 
 namespace {
+// A decode stb could not finish: the picture's own fault, unless stb's own allocation failed ("outofmem"), which
+// is the host's.
+[[noreturn]] void throw_decode_failure(const char* what) {
+    const char* reason = stbi_failure_reason();
+    const std::string text = std::string(what) + (reason != nullptr ? reason : "unknown");
+    if (reason != nullptr && std::strcmp(reason, "outofmem") == 0)
+        throw foxburrow::JobFailure(foxburrow::ErrorReason::HostFull, text);
+    throw foxburrow::RequestInvalid(text);
+}
 thread_local std::size_t* resize_allocation_query = nullptr;
 void* resize_malloc(std::size_t bytes) noexcept {
     if (resize_allocation_query) { *resize_allocation_query = bytes; return nullptr; }
@@ -124,8 +133,7 @@ torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
     unsigned char* raw = stbi_load_from_memory(
         data, static_cast<int>(len), &W, &H, &C_in, desired);
     if (!raw) {
-        throw foxburrow::RequestInvalid(std::string("image_io: stbi_load failed: ") +
-                                        stbi_failure_reason());
+        throw_decode_failure("image_io: stbi_load failed: ");
     }
     // Adopt native pixels directly; shared ownership also covers exceptions
     // while constructing the tensor's storage object.

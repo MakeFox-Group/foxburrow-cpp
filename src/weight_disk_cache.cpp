@@ -199,7 +199,7 @@ std::shared_ptr<const Weights> WeightDiskCache::load(const Id& id, const std::st
         auto f = SafetensorsFile::open_selected(p, {""}, std::nullopt,
             [&](const SafetensorsFile& header, std::size_t bytes) {
                 if (!identity_matches(header.metadata(), id))
-                    throw std::runtime_error("cache identity mismatch");
+                    throw JobFailure(ErrorReason::ModelUnusable, "cache identity mismatch");
                 auto storage = allocate(bytes);
                 gate.emplace(model_loader_gate().acquire());
                 return storage;
@@ -207,7 +207,7 @@ std::shared_ptr<const Weights> WeightDiskCache::load(const Id& id, const std::st
         gate.reset();
 
         const auto keys = f->keys();
-        if (keys.empty()) throw std::runtime_error("holds no tensors");
+        if (keys.empty()) throw JobFailure(ErrorReason::ModelUnusable, "holds no tensors");
 
         auto w = std::make_shared<Weights>(label, prefix, dtype, /*home_node=*/-1);
         w->retain_storage(f->storage());
@@ -226,20 +226,18 @@ std::shared_ptr<const Weights> WeightDiskCache::load(const Id& id, const std::st
         spdlog::info("[{}] HIT {} — {} tensors, {} MiB, {} ms", tag_, p.filename().string(),
                      keys.size(), w->bytes() >> 20, ms);
         return w;
-    } catch (const HostCapacityUnavailable&) {
-        throw;
-    } catch (const HostPeakTooLarge&) {   // (the host's room, never the file's)
-        throw;
-    } catch (const std::logic_error&) {
-        // Not the file's: a fault of the caller's accounting (the storage it
-        // funded does not hold the entry). Never turned into a quiet miss.
-        throw;
     } catch (const std::exception& e) {
-        // A CORRUPT ENTRY COSTS A SLOW LOAD, NEVER A FAILED ONE. Anything at all
-        // wrong with the file -- another version, truncated, wrong dtype,
-        // unreadable -- is a miss, and the file is removed: left in place it would
-        // be a miss on every load and block its own rewrite (save() does not write
-        // over an entry that is there).
+        // A CORRUPT ENTRY COSTS A SLOW LOAD, NEVER A FAILED ONE. Anything wrong
+        // with the FILE -- another version, truncated, wrong dtype, unreadable --
+        // is a miss, and the file is removed: left in place it would be a miss on
+        // every load and block its own rewrite (save() does not write over an
+        // entry that is there). Anything else is not the file's and goes on as
+        // it was thrown: the host's room (HostFull, TooLargeHere), the caller's
+        // accounting (an Invariant), a cancel, a displaced load.
+        const auto reason = failure_of(e).reason;
+        if (reason != ErrorReason::ModelUnusable && reason != ErrorReason::ModelFileUnreadable
+            && reason != ErrorReason::Unclassified)
+            throw;
         discard(id, std::string("unusable (") + e.what() + ")");
         return nullptr;
     }

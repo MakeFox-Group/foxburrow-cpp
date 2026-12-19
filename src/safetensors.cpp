@@ -171,7 +171,8 @@ std::shared_ptr<SafetensorsFile> ModelSource::read() const {
 std::shared_ptr<ModelBase> ModelSource::prepare(const ModelRef& role,
     const SafetensorsFile::TensorPreparations& tensors) const {
     if (!captured_version_)
-        throw std::runtime_error("model source unavailable at preparation: " + path_.string());
+        throw JobFailure(ErrorReason::ModelFileUnreadable,
+                         "model source unavailable at preparation: " + path_.string());
     (void)header(); // freeze retained metadata on the CPU preparation stage
     const std::string content = content_tag();
     const std::string storage_key = content + ":" + selection_tag_;
@@ -511,7 +512,9 @@ void SafetensorsFile::prepare_tensors(const TensorPreparations& tensors, Storage
     if (total) {
         if (!allocator) throw std::logic_error("host preparation has no conversion funding: " + source_path_.string());
         storage = HostWeightSlab::make(total, allocator(total));
-        if (!storage) throw std::runtime_error("prepared host layout allocation failed: " + source_path_.string());
+        if (!storage)
+            throw JobFailure(ErrorReason::HostFull,
+                             "prepared host layout allocation failed: " + source_path_.string());
     }
     std::vector<std::pair<std::string, torch::Tensor>> converted;
     converted.reserve(pending.size());
@@ -547,7 +550,7 @@ SafetensorsReadSession::SafetensorsReadSession(std::filesystem::path path,
     const auto version = FileVersion::read_descriptor(fd_);
     if (!version || *version != header_->source_version()) {
         ::close(fd_); fd_ = -1;
-        throw std::runtime_error("bounded source reader version changed: " + path_.string());
+        throw JobFailure(ErrorReason::ModelFileUnreadable, "bounded source reader version changed: " + path_.string());
     }
 }
 SafetensorsReadSession::~SafetensorsReadSession() { if (fd_ >= 0) ::close(fd_); }
@@ -556,7 +559,8 @@ void SafetensorsReadSession::verify_complete() const {
     const auto descriptor = FileVersion::read_descriptor(fd_);
     const auto path = model_file_version_now(path_);
     if (!descriptor || !path || *descriptor != header_->source_version() || *path != *descriptor)
-        throw std::runtime_error("source changed during bounded preparation: " + path_.string());
+        throw JobFailure(ErrorReason::ModelFileUnreadable,
+                         "source changed during bounded preparation: " + path_.string());
 }
 
 void SafetensorsReadSession::read_into(std::string_view key,
@@ -590,7 +594,9 @@ void SafetensorsReadSession::read_into(std::string_view key,
                                       static_cast<off_t>(offset + read + done));
             if (count < 0 && errno == EINTR) continue;
             if (count < 0) throw_model_file_error(errno, path_, "pread");
-            if (!count) throw std::runtime_error("short bounded source read: " + path_.string());
+            if (!count)
+                throw JobFailure(ErrorReason::ModelFileUnreadable,
+                                 "short bounded source read: " + path_.string());
             done += static_cast<std::size_t>(count);
         }
         if (convert) {
@@ -660,12 +666,13 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
 
     const auto version = FileVersion::read_descriptor(fd);
     if (!version || (expected_version && version != expected_version))
-        throw std::runtime_error("safetensors source differs from resolved content: " + path.string());
+        throw JobFailure(ErrorReason::ModelFileUnreadable,
+                         "safetensors source differs from resolved content: " + path.string());
     self->source_version_ = *version;
     self->map_size_ = static_cast<std::size_t>(version->size);
 
     if (self->map_size_ < 8) {
-        throw std::runtime_error("File too small to be a safetensors archive: " + path.string());
+        throw JobFailure(ErrorReason::ModelUnusable, "File too small to be a safetensors archive: " + path.string());
     }
 
     // One sequential front-to-back pass. No WILLNEED: we are not asking the
@@ -785,7 +792,8 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
                             throw_model_file_error(errno, path, "pread");
                         }
                         if (got == 0)
-                            throw std::runtime_error("unexpected EOF reading " + path.string());
+                            throw JobFailure(ErrorReason::ModelFileUnreadable,
+                                             "unexpected EOF reading " + path.string());
                         done += static_cast<std::size_t>(got);
                     }
                 } catch (...) {
@@ -909,7 +917,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
 
         const auto& offs = v.at("data_offsets");
         if (!offs.is_array() || offs.size() != 2) {
-            throw std::runtime_error("safetensors data_offsets malformed for: " + key);
+            throw JobFailure(ErrorReason::ModelUnusable, "safetensors data_offsets malformed for: " + key);
         }
         const auto start = offs[0].get<std::uint64_t>();
         const auto end = offs[1].get<std::uint64_t>();
@@ -930,23 +938,23 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         std::size_t elem_count = 1;
         for (auto d : e.shape) {                       // audit: reject negative dims + guard overflow
             if (d < 0)
-                throw std::runtime_error("safetensors: negative dim for " + key);
+                throw JobFailure(ErrorReason::ModelUnusable, "safetensors: negative dim for " + key);
             const std::size_t ud = static_cast<std::size_t>(d);
             if (ud != 0 && elem_count > SIZE_MAX / ud)
-                throw std::runtime_error("safetensors: shape product overflow for " + key);
+                throw JobFailure(ErrorReason::ModelUnusable, "safetensors: shape product overflow for " + key);
             elem_count *= ud;
         }
         if (elem_size != 0 && elem_count != 0 && elem_count > SIZE_MAX / elem_size)
-            throw std::runtime_error("safetensors: size product overflow for " + key);
+            throw JobFailure(ErrorReason::ModelUnusable, "safetensors: size product overflow for " + key);
         if (elem_size * elem_count != e.bytes) {
-            throw std::runtime_error(
+            throw JobFailure(ErrorReason::ModelUnusable,
                 "safetensors size mismatch for " + key + ": header says " +
                 std::to_string(e.bytes) + " bytes, dtype+shape implies " +
                 std::to_string(elem_size * elem_count));
         }
 
         auto [stored, fresh] = self->index_.emplace(key, std::move(e));
-        if (!fresh) throw std::runtime_error("duplicate safetensors tensor: " + key);
+        if (!fresh) throw JobFailure(ErrorReason::ModelUnusable, "duplicate safetensors tensor: " + key);
         if (prefixes == nullptr || std::any_of(prefixes->begin(), prefixes->end(),
                 [&](const std::string& prefix) { return key.starts_with(prefix); }))
             offsets.emplace_back(&stored->second, static_cast<std::size_t>(start));
@@ -997,7 +1005,8 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         const numa::AllocSteer steer(storage_bytes);
         self->resident_owner_ = HostWeightSlab::make(storage_bytes, std::move(claim));
         if (!self->resident_owner_)
-            throw std::runtime_error("cannot allocate declared safetensors storage for " + path.string());
+            throw JobFailure(ErrorReason::HostFull,
+                             "cannot allocate declared safetensors storage for " + path.string());
         for (const auto& range : ranges) {
             read_exact(self->resident_owner_->data() + range.target,
                        range.bytes, static_cast<off_t>(8 + header_len + range.source));
@@ -1015,7 +1024,8 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
     // DONE WITH THE FILE. Closed here rather than at scope exit so the handle is
     // not held across index construction below.
     if (FileVersion::read_descriptor(fd) != version || model_file_version_now(path) != version)
-        throw std::runtime_error("safetensors source changed while reading: " + path.string());
+        throw JobFailure(ErrorReason::ModelFileUnreadable,
+                         "safetensors source changed while reading: " + path.string());
     ::close(fd);
     fd_closer.fd = -1;
 

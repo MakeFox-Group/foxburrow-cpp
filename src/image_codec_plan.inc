@@ -416,7 +416,7 @@ torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
     if (raw && info.bits_per_channel == 16)
         raw = stbi__convert_16_to_8(static_cast<stbi__uint16*>(raw), width, height, plan.prefer_rgba ? 4 : channels);
     if (scope.failure) std::rethrow_exception(scope.failure);
-    if (!raw) throw foxburrow::RequestInvalid(std::string("image_io: decode failed: ") + stbi_failure_reason());
+    if (!raw) throw_decode_failure("image_io: decode failed: ");
     const auto found = scope.live.find(raw);
     if (width != plan.width || height != plan.height || (plan.prefer_rgba ? 4 : channels) != plan.channels ||
         found == scope.live.end() || found->second->capacity() != plan.output_bytes || scope.live.size() != 1)

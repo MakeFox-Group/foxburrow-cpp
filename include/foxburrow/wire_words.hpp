@@ -107,6 +107,66 @@ constexpr std::string_view to_wire(ErrorClass error_class) {
     return kErrorClassWords[index < kErrorClassWords.size() ? index : 0].word;
 }
 
+// ── Refusal codes ───────────────────────────────────────────────────────────
+// The `code` of a claim_error, a submit_error and an `error` frame: why the burrow did not take a frame's work
+// (plan DESIGN 9.2 §2). The words are the ones the bot has always been sent.
+enum class RefusalCode : std::uint8_t {
+    BadParams,           // the request's own values cannot be run
+    MissingPayload,      // a kind that needs a binary part came without one
+    MissingPictures,     // a training dataset's pictures are not all here (the bot sends them, then claims again)
+    ModelNotReady,       // a model, LoRA or part the job names is not ready on this burrow
+    NoInitLora,          // the LoRA a training run continues from is not here
+    UnknownKind,         // a kind the frame's path does not take
+    WontFit,             // no room for it here now (capacity: another burrow, or here a moment later)
+    WontFitForever,      // no card of this burrow can ever run it
+    ColdModel,           // its checkpoint is not in host memory, and the claim said it may not wait for the read
+    Superseded,          // a claim at or below the epoch accepted or fenced here
+    Expired,             // the claim reached its reply_within_ms deadline before it was accepted
+    UnexpectedBinary,    // a binary frame no announced submit or claim was waiting for
+    PayloadSizeMismatch, // the binary part is not the size its frame announced
+    BadJson,             // a text frame that is not JSON
+    BadFrame,            // a JSON frame missing what its type needs
+    SubmitInflight,      // a second submit or claim while one waits for its binary part
+    UnknownCommand,      // a frame type this burrow does not know
+};
+struct RefusalCodeWord {
+    RefusalCode      code;
+    std::string_view word;
+};
+inline constexpr std::array<RefusalCodeWord, 17> kRefusalCodeWords{{
+    {RefusalCode::BadParams,           "bad_params"},
+    {RefusalCode::MissingPayload,      "missing_payload"},
+    {RefusalCode::MissingPictures,     "missing_pictures"},
+    {RefusalCode::ModelNotReady,       "model_not_ready"},
+    {RefusalCode::NoInitLora,          "no_init_lora"},
+    {RefusalCode::UnknownKind,         "unknown_kind"},
+    {RefusalCode::WontFit,             "wont_fit"},
+    {RefusalCode::WontFitForever,      "wont_fit_forever"},
+    {RefusalCode::ColdModel,           "cold_model"},
+    {RefusalCode::Superseded,          "superseded"},
+    {RefusalCode::Expired,             "expired"},
+    {RefusalCode::UnexpectedBinary,    "unexpected_binary"},
+    {RefusalCode::PayloadSizeMismatch, "payload_size_mismatch"},
+    {RefusalCode::BadJson,             "bad_json"},
+    {RefusalCode::BadFrame,            "bad_frame"},
+    {RefusalCode::SubmitInflight,      "submit_inflight"},
+    {RefusalCode::UnknownCommand,      "unknown_command"},
+}};
+static_assert([] {
+    for (std::size_t i = 0; i < kRefusalCodeWords.size(); ++i)
+        if (static_cast<std::size_t>(kRefusalCodeWords[i].code) != i) return false;
+    return static_cast<std::size_t>(RefusalCode::UnknownCommand) + 1 == kRefusalCodeWords.size();
+}(), "kRefusalCodeWords: one row per RefusalCode, in enum order");
+// (a value outside the enum reads as bad_params, never out of bounds)
+constexpr std::string_view to_wire(RefusalCode code) {
+    const auto index = static_cast<std::size_t>(code);
+    return kRefusalCodeWords[index < kRefusalCodeWords.size() ? index : 0].word;
+}
+// A capacity refusal (the bot re-routes the job): the two wont_fit words.
+constexpr bool capacity_refusal(RefusalCode code) {
+    return code == RefusalCode::WontFit || code == RefusalCode::WontFitForever;
+}
+
 // ── Advertised job kinds ────────────────────────────────────────────────────
 // The kinds of work a burrow says it runs (its `job_kinds`). Not JobKind
 // (job.hpp: what a claim's `kind` is parsed into), SchedulingClass or

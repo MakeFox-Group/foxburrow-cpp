@@ -5541,7 +5541,9 @@ bool handle_private_lora_upload(tcp::socket& socket,
     }
     // (a file another upload linked that is Ready as another kind, or that its adoption refused and removed
     // already, will never be this LoRA: the same bytes, by the name; refused as the early answer refuses it)
-    if (!linked && (ready_lora() == std::optional<bool>(false) || !std::filesystem::exists(dest, fec))) {
+    // (gone: only when the stat says not found, never on another error of it)
+    if (!linked && (foxburrow::refused_as_lora(dest) || ready_lora() == std::optional<bool>(false) ||
+                    (!std::filesystem::exists(dest, fec) && !fec))) {
         spdlog::warn("http[{}] {} upload {} refused: the same bytes, linked by another upload, are no LoRA",
                      conn_id, what, sha256);
         send(http::status::unprocessable_entity, keep_alive, err_json("the upload is not a LoRA", "bad_file"));

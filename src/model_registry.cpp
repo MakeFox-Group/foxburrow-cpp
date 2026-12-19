@@ -1098,6 +1098,14 @@ bool same_written_bytes(const FileVersion& now, const FileVersion& hashed) {
     return now.device == hashed.device && now.inode == hashed.inode && now.size == hashed.size &&
            now.modified.tv_sec == hashed.modified.tv_sec && now.modified.tv_nsec == hashed.modified.tv_nsec;
 }
+
+// THE FILE IDENTITY BY WHAT HAPPENED TO IT. After a write (a close after writing, or a path that exists
+// again after its removal) the change time counts too: a rewrite in place that restores the size and the
+// modification time (cp --preserve, rsync -t --inplace) moves only it, and so does a removed file's
+// recycled inode. After a link, rename or chmod it does not: those move the change time only.
+bool same_file(const FileVersion& now, const FileVersion& recorded, bool written) {
+    return written ? now == recorded : same_written_bytes(now, recorded);
+}
 }  // namespace
 
 void ModelRegistry::withdraw_name_locked(bool lora, const std::string& name,
@@ -1562,7 +1570,7 @@ void ModelRegistry::watch_loop() {
     // IN_DELETE, an unpaired IN_MOVED_FROM (swept), and the fallback when a
     // paired move turns out not to be an in-place LoRA rename.
     // (do_track_create, below: a removal that finds a file at the path again hands it there)
-    std::function<void(const std::filesystem::path&)> track_create;
+    std::function<void(const std::filesystem::path&, bool)> track_create;
     auto do_delete_path = [&](const std::filesystem::path& full) {
         const std::string spelled = full.string();
         // A FILE AT THE PATH AGAIN, written since the removal this event says. Settling: its own events
@@ -1572,7 +1580,7 @@ void ModelRegistry::watch_loop() {
         // entry at all.
         // (a model file only: a directory removed where a file of another name kind now is is no model's)
         if (std::error_code ec; full.extension() == ".safetensors" && std::filesystem::is_regular_file(full, ec)) {
-            if (!settling.count(spelled)) track_create(full);
+            if (!settling.count(spelled)) track_create(full, /*written=*/true);
             return;
         }
         settling.erase(spelled);
@@ -1581,7 +1589,9 @@ void ModelRegistry::watch_loop() {
 
     // Start (or refresh) settle-tracking for a newly-appeared .safetensors.
     // Reused by IN_CREATE / IN_CLOSE_WRITE and an unpaired IN_MOVED_TO.
-    auto do_track_create = [&](const std::filesystem::path& full) {
+    // `written`: the event says the file was written (a close after writing, a path there again after its
+    // removal), so its change time counts in its identity (same_file).
+    auto do_track_create = [&](const std::filesystem::path& full, bool written) {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(full, ec)) return;
         std::optional<std::string> departed_name;
@@ -1603,21 +1613,22 @@ void ModelRegistry::watch_loop() {
                 // unadvertised in the one case where a relocation superseded
                 // an existing entry. Nothing re-reads a path once it is
                 // Ready, so nothing would ever have noticed.
-                // The same BYTES by same_written_bytes (a link, rename or chmod since moves the change time
-                // only, and is no new file); an entry with no version is taken as changed.
+                // The same FILE by same_file (after a link, rename or chmod the change time does not count;
+                // after a write it does); an entry with no version is taken as changed.
                 std::error_code sec;
                 const auto cur_sz = std::filesystem::file_size(full, sec);
                 const auto cur_mt = file_mtime_ns(full);
                 const auto cur_version = FileVersion::read(full);
                 const bool changed =
                     !sec && (!cur_version || !kit->second->file_version ||
-                             !same_written_bytes(*cur_version, *kit->second->file_version) ||
+                             !same_file(*cur_version, *kit->second->file_version, written) ||
                              static_cast<std::uint64_t>(cur_sz) != kit->second->size_bytes ||
                              (cur_mt != 0 && cur_mt != kit->second->mtime_ns));
                 // (a failed read is retried; a defect of these very bytes is not: they are what was judged)
                 const bool judged_defect = kit->second->status == HashStatus::Failed && kit->second->defect_version &&
-                                           cur_version && same_written_bytes(*cur_version, *kit->second->defect_version);
-                if ((kit->second->status != HashStatus::Failed || judged_defect) && !changed) return;
+                                           cur_version && same_file(*cur_version, *kit->second->defect_version, written);
+                const bool failed = kit->second->status == HashStatus::Failed;
+                if ((!failed || judged_defect) && !changed) return;
                 if (changed && kit->second->status != HashStatus::Failed)
                     spdlog::info("registry: '{}' was REPLACED on disk ({} -> {} bytes) "
                                  "— re-hashing rather than serving the old identity",
@@ -1637,8 +1648,9 @@ void ModelRegistry::watch_loop() {
                 withdraw_name_locked(true, name_key(*kit->second), kit->second, promoted);
                 withdraw_name_locked(false, name_key(*kit->second), kit->second, promoted);
                 by_path_.erase(kit);
-                spdlog::info("registry: '{}' changed after a failed hash — "
-                             "will retry once it settles", full.stem().string());
+                if (failed)
+                    spdlog::info("registry: '{}' changed after a failed hash — "
+                                 "will retry once it settles", full.stem().string());
             }
         }
         if (departed_name) {
@@ -1797,17 +1809,17 @@ void ModelRegistry::watch_loop() {
                     // Not an in-place LoRA rename (checkpoint, not-yet-hashed,
                     // cross-dir, collision): fall back to delete-old + create-new.
                     do_delete_path(old_path);
-                    do_track_create(full);
+                    do_track_create(full, /*written=*/false);
                     continue;
                 }
                 // Unpaired move-in (from an unwatched dir) → a genuinely new file.
-                do_track_create(full);
+                do_track_create(full, /*written=*/false);
                 continue;
             }
 
             // Plain create (created / closed-after-write) and plain delete.
             if (ev->mask & (IN_CREATE | IN_CLOSE_WRITE))
-                do_track_create(full);
+                do_track_create(full, /*written=*/(ev->mask & IN_CLOSE_WRITE) != 0);
             if (ev->mask & IN_DELETE)
                 do_delete_path(full);
         }
@@ -3781,6 +3793,15 @@ bool ModelRegistry::known_file(const std::filesystem::path& path) const {
     return it != by_path_.end() && it->second->status != HashStatus::Failed;
 }
 
+bool ModelRegistry::refused_as_lora(const std::filesystem::path& path) const {
+    std::shared_lock lock(mu_);
+    const auto it = by_path_.find(path.string());
+    if (it == by_path_.end()) return false;
+    const auto& e = *it->second;
+    return (e.status == HashStatus::Ready && e.kind != ModelKind::LoRA) ||
+           (e.status == HashStatus::Failed && e.defect_version.has_value());
+}
+
 bool ModelRegistry::read_failed_file(const std::filesystem::path& path) const {
     std::shared_lock lock(mu_);
     const auto it = by_path_.find(path.string());
@@ -3853,6 +3874,11 @@ Adoption adopt_written(const std::filesystem::path& file, const SafetensorsHashe
     auto* registry = g_unit_registry.load(std::memory_order_acquire);
     // (a tool with no registry: nothing reads the file, so nothing makes it ready; kept, as it was)
     return registry ? registry->adopt_written(file, hashes) : Adoption::Reading;
+}
+
+bool refused_as_lora(const std::filesystem::path& path) {
+    const auto* registry = g_unit_registry.load(std::memory_order_acquire);
+    return registry && registry->refused_as_lora(path);
 }
 
 bool known_file(const std::filesystem::path& path) {

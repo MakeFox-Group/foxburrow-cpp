@@ -782,6 +782,9 @@ public:
     // gates again (fire_inventory_settled, LoraAdopted) once discovery is complete (before, the walk's
     // own settle does).
     Adoption adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes);
+    // Whether the file at the path will never be a LoRA as it is: Ready as another kind, or failed with a
+    // defect of its bytes (adopt_written refuses such a file; this says so to another writer of it).
+    bool refused_as_lora(const std::filesystem::path& path) const;
     // The registry's state at one moment (ReadySnapshot).
     ReadySnapshot ready_snapshot(const Viewer& viewer = {}) const;
 
@@ -1087,6 +1090,7 @@ std::optional<ModelEntry> ready_file(const std::filesystem::path& path);   // (M
 Adoption adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes);   // (ModelRegistry::adopt_written)
 // (ModelRegistry::known_file; in a tool that has no registry, whether the file is on the disk)
 bool known_file(const std::filesystem::path& path);
+bool refused_as_lora(const std::filesystem::path& path);   // (ModelRegistry::refused_as_lora; false with none)
 // THE unit a request that names none is given: the kind's usual one when it is ready (RealESRGAN_x2plus for
 // an upscaler, JTP-3 for a tagger, RMBG-2.0 for a background remover), else the first ready by name. Empty
 // when the kind has no ready unit. The one empty-name rule for the side kinds.

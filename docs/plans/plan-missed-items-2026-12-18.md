@@ -668,7 +668,55 @@ Work is engine-first within a tier so one build and one test round cover as much
         Anima's and MOSS's replay modules (the replay's loaders rebind their parameters, per
         candidate) and LTX's VAE module (its forward is not shown safe across threads,
         ltx_resource_plan.cpp).
-    - OWED: audit 5 of the above, the fourth build, step 9's measurement, T2 to T8.
+    - FOURTH BUILD (f6a1c73c, glucose restarted 19:18), tests 19:18 to 19:24 (`round43_fanout.ini` 7 of
+      7, `round43_probes.ini` 6 of 6, beside prod): no error, settle 58 / 0 / 0 / 0, 0 discards.
+      T4 (ahead, every family): `anima_vae_decode`, `anima_finalize`, `moss_finalize`, `h3_vae_decode`
+      (2), `h3_encode_video`, `h3_audio_decode`, `ltx_vae_decode` (2), `ltx_encode_video` (2) built
+      ahead; `sdxl_vae_decode_final` 3 of 3 hit, `sdxl_finalize` 1 of 1 hit, `h3_dit_sample` 2 built,
+      1 hit. `not_prepared` (as designed, the stage planned at its turn): `moss_dit_sample`,
+      `ltx_connect`, `ltx_dit_sample`, `h3_dit_sample` 3 of 5 (2 of 5 planned ahead: an earlier job had
+      left the source resident). HONEST LIMIT: a stage whose plan reads weights its own storage
+      preparation loads cannot be planned ahead, since that preparation is held until the stage's
+      producers are done (`declare_after_target`, so host memory is taken no earlier than the stage
+      could start); its ahead ask costs one task of 0 to 46 ms, once a stage and card. The stages that
+      gain are the ones after a denoise (decode, finalize, encode, audio), which were the long cold
+      builds (`h3_vae_decode` 9.4 s on the job's path in the third build, now built while the DiT runs).
+      FOUND: `anima_dit_sample` ahead `failed` ("Anima plan lost prepared DiT ownership", an untyped
+      throw); the `h3_dit_sample` forecast still missed (the published tensor is a [1,24,72,26,40]
+      float VIEW, 7,188,480 bytes, of a 7,292,160-byte storage: neither the span nor the aligned
+      allocation); every `not_prepared` logged an info "failed" line.
+      T5 (probes): `sdxl_denoise_base` queued 31, traced 14, covered 6, dropped 11; MOSS probes for
+      the first time: `moss_dit_sample` 2 traced of 2, `moss_init_latent` 2 of 2, `moss_text_encode`
+      2 of 2, `moss_vae_decode` 1 of 1.
+      Plan builds on a job's path: `h3_dit_sample` 1.5 s mean, `h3_vae_decode` 4.6 s (one, a stage
+      not asked ahead), `ltx_dit_sample` 3.4 s; SDXL preparation p50 60 ms, max 415 ms.
+    - STEP 9 FIRST READING (key fragmentation, MOSS): `moss_vae_decode` 53 keys from 4 stages: one
+      key per tile candidate (tile x batch, 7 to 13 a size) and card, each traced once ("no variant
+      yet" 53 of 53, 97 to 178 ms each, in parallel). Not a job-level fragmentation: no key carries a
+      job's own value; too few MOSS jobs in a window to show reuse. To prove in the fifth build: the
+      same test set twice, the second run answered by templates.
+    - AUDIT 5 (Sonnet, eefdefb3, f6a1c73c and the three commits before): no crash or hang; 5 MEDIUM,
+      7 LOW, 2 NIT. ALL FIXED (04bba972, 59684919), in the fifth build:
+      - A flight's waiter got its leader's exception: an ahead build's `PlannedBeforePreparation`
+        could fail another job's ordinary build of the same key. `Cache::once` now loops: a waiter
+        not itself ahead asks again after a leader's ahead-only error.
+      - Untyped "not prepared" throws typed: `prepared_upscaler_for`, `prepared_picture`
+        (anima_image.cpp), the LTX text plan, Anima's DiT ownership, and seven stage sources in
+        job.cpp.
+      - MOSS and Anima probes compared the whole binding tuple (prompt token counts included): a
+        probe with a shape now needs the same symbol names only; the symbols the shape does not
+        decide are the probing job's own.
+      - A probed `*_vae_decode` read "hires" off the probed sizes against the real latent and planned
+        the wrong variant: what each input is comes from the job's unprobed template; the sizes are
+        the probe's; a stage it cannot do this for refuses (`not_plannable`).
+      - `exact_tier` again one size's refusal, not the stage's. `phantom_like` sizes checked.
+        `call_once` bodies build from nothing. No pixel-ceiling work under a probe. `not_prepared`
+        logs no failure line.
+      - The published storage bytes of a view: `TraceAllocation::span` (the unaligned bytes
+        `explain()` saw the allocation made for), returned when it equals the storage's bytes.
+      Not changed, with the reason: probes run under `PlanAheadScope` (a planner that allocates on the
+      device cannot be probed: the same limit as a stage planned ahead).
+    - OWED: audit 6 (the fixes above, running), the fifth build (compiling), T2 to T8, step 9's proof.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

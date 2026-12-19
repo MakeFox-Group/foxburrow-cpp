@@ -49,16 +49,47 @@
 
 namespace foxburrow {
 
-std::string_view to_string(JobKind k) {
-    switch (k) {
-        case JobKind::Generate: return "generate";
-        case JobKind::Upscale:  return "upscale";
-        case JobKind::Tag:      return "tag";
-        case JobKind::Bgremove: return "bgremove";
-        case JobKind::Embed:    return "embed";
-        case JobKind::Train:    return "train";
-        default:                return "unknown";
-    }
+namespace {
+struct JobKindWord {
+    JobKind          kind;
+    std::string_view word;
+};
+constexpr std::array<JobKindWord, 6> kJobKindWords{{
+    {JobKind::Generate, "generate"},
+    {JobKind::Upscale,  "upscale"},
+    {JobKind::Tag,      "tag"},
+    {JobKind::Bgremove, "bgremove"},
+    {JobKind::Embed,    "embed"},
+    {JobKind::Train,    "train"},
+}};
+// (by index: the enum's own order, checked)
+constexpr std::array<std::string_view, 6> kJobStateWords{"queued", "assigned", "running", "done", "failed",
+                                                         "cancelled"};
+static_assert(static_cast<std::size_t>(JobState::Cancelled) + 1 == kJobStateWords.size(),
+              "kJobStateWords: one word per JobState, in enum order");
+}  // namespace
+
+std::string_view to_wire(JobKind kind) {
+    for (const auto& row : kJobKindWords)
+        if (row.kind == kind) return row.word;
+    return "unknown";
+}
+
+std::optional<JobKind> job_kind_from_wire(std::string_view word) {
+    for (const auto& row : kJobKindWords)
+        if (row.word == word) return row.kind;
+    return std::nullopt;
+}
+
+std::string_view to_wire(JobState state) {
+    const auto index = static_cast<std::size_t>(state);
+    return index < kJobStateWords.size() ? kJobStateWords[index] : std::string_view("unknown");
+}
+
+std::optional<JobState> job_state_from_wire(std::string_view word) {
+    for (std::size_t index = 0; index < kJobStateWords.size(); ++index)
+        if (kJobStateWords[index] == word) return static_cast<JobState>(index);
+    return std::nullopt;
 }
 
 namespace {

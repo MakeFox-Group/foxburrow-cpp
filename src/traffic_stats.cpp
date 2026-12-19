@@ -9,17 +9,6 @@
 namespace foxburrow {
 
 // Local replacement for the old job.hpp helper.
-inline const char* job_kind_str(TrafficKind k) {
-    switch (k) {
-        case TrafficKind::Generate: return "generate";
-        case TrafficKind::Upscale:  return "upscale";
-        case TrafficKind::Tag:      return "tag";
-        case TrafficKind::Bgremove: return "bgremove";
-        case TrafficKind::Embed:    return "embed";
-    }
-    return "?";
-}
-
 namespace {
 
 // Conservative fallback predictions used when we have no history yet.
@@ -43,7 +32,7 @@ TrafficStats::TrafficStats(std::size_t samples_per_series,
 std::string TrafficStats::make_key(TrafficKind k, const std::string& model, int gpu) {
     std::string out;
     out.reserve(model.size() + 16);
-    out.append(job_kind_str(k));
+    out.append(to_wire(k));
     out.push_back(':');
     out.append(model.empty() ? "*" : model);
     out.push_back(':');

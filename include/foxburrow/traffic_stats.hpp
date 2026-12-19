@@ -39,6 +39,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -64,6 +65,11 @@ inline constexpr std::size_t kTrafficKindCount = 5;
 inline constexpr auto kTrafficKindWords =
     std::to_array<const char*>({"generate", "upscale", "tag", "bgremove", "embed"});
 static_assert(kTrafficKindWords.size() == kTrafficKindCount);
+// (a value outside the enum reads as "?", never out of bounds)
+constexpr std::string_view to_wire(TrafficKind kind) {
+    const auto index = static_cast<std::size_t>(kind);
+    return index < kTrafficKindWords.size() ? std::string_view(kTrafficKindWords[index]) : std::string_view("?");
+}
 
 // Install the LIVE occupancy source for snapshot()'s in_flight/queued columns:
 // returns {queued, in_flight} per TrafficKind index. main() wires this to

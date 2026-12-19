@@ -2515,7 +2515,7 @@ void ws_push_result_ready(WSSession& session,
     meta["type"]   = "result_ready";
     meta["req_id"] = info.req_id;
     meta["job_id"] = job_id;
-    meta["kind"]   = std::string(foxburrow::to_string(j->kind()));
+    meta["kind"]   = std::string(foxburrow::to_wire(j->kind()));
     meta["epoch_gen"] = info.epoch.gen;
     meta["epoch_seq"] = info.epoch.seq;
     // (on every terminal delivery, ok or not: what this attempt waited here and how long it was served;
@@ -7477,15 +7477,8 @@ void handle_one_request(
                     out["result_token"] = foxburrow::delivery_token(
                         ws_instance_id() + ":result", rm.revision, rm.secret);
                 }
-                out["kind"]   = std::string(foxburrow::to_string(j.kind()));
-                switch (terminal.state) {
-                    case foxburrow::JobState::Queued:    out["state"] = "queued"; break;
-                    case foxburrow::JobState::Assigned:  out["state"] = "assigned"; break;
-                    case foxburrow::JobState::Running:   out["state"] = "running"; break;
-                    case foxburrow::JobState::Done:      out["state"] = "done"; break;
-                    case foxburrow::JobState::Failed:    out["state"] = "failed"; break;
-                    case foxburrow::JobState::Cancelled: out["state"] = "cancelled"; break;
-                }
+                out["kind"]   = std::string(foxburrow::to_wire(j.kind()));
+                out["state"]  = std::string(foxburrow::to_wire(terminal.state));
                 out["progress"] = j.progress_pct();
                 if (auto p = j.pinned_gpu()) out["pinned_gpu"] = *p;
                 const auto& err = terminal.error;
@@ -7505,21 +7498,27 @@ void handle_one_request(
                 auto q = parse_query(target);
                 std::optional<foxburrow::JobState> sf;
                 std::optional<foxburrow::JobKind>  kf;
+                // (a filter word that names no state or kind is refused: ignored, it listed every job as if
+                // the filter had matched them all)
                 if (auto it = q.find("state"); it != q.end()) {
-                    const auto& s = it->second;
-                    if      (s == "queued")    sf = foxburrow::JobState::Queued;
-                    else if (s == "assigned")  sf = foxburrow::JobState::Assigned;
-                    else if (s == "running")   sf = foxburrow::JobState::Running;
-                    else if (s == "done")      sf = foxburrow::JobState::Done;
-                    else if (s == "failed")    sf = foxburrow::JobState::Failed;
-                    else if (s == "cancelled") sf = foxburrow::JobState::Cancelled;
+                    sf = foxburrow::job_state_from_wire(it->second);
+                    if (!sf) {
+                        auto r = make_error_response(req.version(), req.keep_alive(), http::status::bad_request,
+                                                     "unknown state '" + it->second.substr(0, 64) + "'", "bad_args");
+                        write_http(socket, r, ec);
+                        if (ec || !req.keep_alive()) break;
+                        continue;
+                    }
                 }
                 if (auto it = q.find("kind"); it != q.end()) {
-                    const auto& s = it->second;
-                    if      (s == "generate") kf = foxburrow::JobKind::Generate;
-                    else if (s == "upscale")  kf = foxburrow::JobKind::Upscale;
-                    else if (s == "tag")      kf = foxburrow::JobKind::Tag;
-                    else if (s == "bgremove") kf = foxburrow::JobKind::Bgremove;
+                    kf = foxburrow::job_kind_from_wire(it->second);
+                    if (!kf) {
+                        auto r = make_error_response(req.version(), req.keep_alive(), http::status::bad_request,
+                                                     "unknown kind '" + it->second.substr(0, 64) + "'", "bad_args");
+                        write_http(socket, r, ec);
+                        if (ec || !req.keep_alive()) break;
+                        continue;
+                    }
                 }
                 nlohmann::json arr = nlohmann::json::array();
                 for (const auto& j :
@@ -8772,7 +8771,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             || j->state() != JobState::Queued) return;
         // Admission already cleared the old outbox synchronously. A delayed
         // lifecycle event must never clear this attempt's terminal record.
-        const std::string kind(foxburrow::to_string(j->kind()));   // (j: checked above)
+        const std::string kind(foxburrow::to_wire(j->kind()));   // (j: checked above)
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "queued"));
         StatusBroadcaster::get().notify_dirty();
@@ -8782,7 +8781,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         if (!j || j->attempt_id() != ev.attempt_id || terminal_job_state(j->state())) return;
         const std::string kind =
-            j ? std::string(foxburrow::to_string(j->kind())) : "?";
+            j ? std::string(foxburrow::to_wire(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "assigned", "queued", ev.gpu_index));
         StatusBroadcaster::get().notify_dirty();
@@ -8798,7 +8797,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         auto j = foxburrow::WorkQueue::instance().get_job_for_stage(ev.stage_id);
         if (!j || terminal_job_state(j->state())) return;
         const std::string kind =
-            j ? std::string(foxburrow::to_string(j->kind())) : "?";
+            j ? std::string(foxburrow::to_wire(j->kind())) : "?";
         // The op TYPE rides the event (ev.op_tag) so the live label is independent of the stage_id
         // FORMAT — positional ids ("<job_id>#<index>") carry no '.'-delimited op to parse.
         const std::string& op = ev.op_tag;
@@ -8825,7 +8824,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // job again tells this frame from the new attempt's by it)
         extra.update(attempt_epoch_field(fence_epoch(ev.job_id)));
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
-            frame_for(ev.job_id, std::string(foxburrow::to_string(j->kind())), "running", "",
+            frame_for(ev.job_id, std::string(foxburrow::to_wire(j->kind())), "running", "",
                       -1, "", -1, -1.0, -1.0, extra));
         StatusBroadcaster::get().notify_dirty();
     });
@@ -8854,7 +8853,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         nlohmann::json extra;
         extra.update(attempt_epoch_field(fence_epoch(ev.job_id)));
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
-            frame_for(ev.job_id, std::string(foxburrow::to_string(j->kind())), "running", "running", ev.gpu_index,
+            frame_for(ev.job_id, std::string(foxburrow::to_wire(j->kind())), "running", "running", ev.gpu_index,
                       foxburrow::to_string(foxburrow::stage_kind_from_op_tag(ev.op_tag)), percent,
                       static_cast<double>(waited_here_ms(*j)), static_cast<double>(served_here_ms(*j)), extra));
     });
@@ -8878,7 +8877,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         const int percent = ev.total_steps > 0
             ? static_cast<int>(std::min<std::int64_t>(99, ev.step * 100 / ev.total_steps)) : -1;
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
-            frame_for(ev.job_id, std::string(foxburrow::to_string(j->kind())), "running", "running",
+            frame_for(ev.job_id, std::string(foxburrow::to_wire(j->kind())), "running", "running",
                       ev.gpu_index, foxburrow::to_string(StageKind::TRAIN), percent,
                       static_cast<double>(waited_here_ms(*j)), static_cast<double>(served_here_ms(*j)), extra));
     });
@@ -9000,7 +8999,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         if (!j || j->attempt_id() != ev.attempt_id || terminal_job_state(j->state())) return;
         const std::string kind =
-            j ? std::string(foxburrow::to_string(j->kind())) : "?";
+            j ? std::string(foxburrow::to_wire(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "running", "running",
                       ev.gpu_index, foxburrow::to_string(ev.kind)));
@@ -9123,7 +9122,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         const auto term_epoch = fence_epoch(ev.job_id);   // before active -> retired
         retire_claim_fence(ev.job_id);
         const std::string kind =
-            j ? std::string(foxburrow::to_string(j->kind())) : "?";
+            j ? std::string(foxburrow::to_wire(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "done", /*old_state=*/"", /*gpu_index=*/-1,
                       /*stage=*/"", /*progress_pct=*/-1, ev.waited_ms, ev.served_ms,
@@ -9166,7 +9165,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // progress-floor entry for the life of the process.
         progress_forget(ev.job_id);
         const std::string kind =
-            j ? std::string(foxburrow::to_string(j->kind())) : "?";
+            j ? std::string(foxburrow::to_wire(j->kind())) : "?";
         // EXPECTATIONS.md §8 line 332: bot decides re-queue vs terminal
         // fail-fast based on `error_class`. We always send both the
         // legacy `extra` text (back-compat) and the structured
@@ -9217,7 +9216,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         const auto term_epoch = fence_epoch(ev.job_id);   // before active -> retired
         retire_claim_fence(ev.job_id);
         const std::string kind =
-            j ? std::string(foxburrow::to_string(j->kind())) : "?";
+            j ? std::string(foxburrow::to_wire(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "cancelled", /*old_state=*/"", /*gpu_index=*/-1, /*stage=*/"",
                       /*progress_pct=*/-1, static_cast<double>(waited_here_ms(*j)),

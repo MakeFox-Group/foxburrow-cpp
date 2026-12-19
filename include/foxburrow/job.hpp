@@ -53,7 +53,12 @@ enum class JobKind : std::uint8_t {
     Train         = 30,    // composite (LoRA training; see train_job.hpp)
 };
 
-std::string_view to_string(JobKind k);
+// The words of a job's kind and state, as GET /jobs writes them and its ?kind= / ?state= filters read them
+// (plan DESIGN 9.2 §3). A kind outside the list is "unknown".
+std::string_view to_wire(JobKind kind);
+std::optional<JobKind> job_kind_from_wire(std::string_view word);
+std::string_view to_wire(JobState state);
+std::optional<JobState> job_state_from_wire(std::string_view word);
 
 // Coarse scheduling class — drives priority bias inside the scheduler
 // (Tag gets a fast-lane bonus, Hires a separate admission cap, etc.).

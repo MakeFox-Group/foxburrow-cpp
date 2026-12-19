@@ -12613,6 +12613,19 @@ through the one rule and the one key below.
     session): Queued 04:55:20.6, Training 04:55:21.7; glucose installed the result in ns/test/private/ and hashed
     it 04:55:41.17; the page's first look at the new result (04:55:42.37) listed it on Glucose, a list fed only
     by burrows' deltas (FoxPlacement.ReadyOn). Before the run the old result was listed on Glucose too.
+  - [x] T6 PASSED (2026-12-19 04:56, Arden): four plain jobs then `<lora:zz_t6_probe:0.5>`; the probe left
+    glucose's ns/test 160 ms after that job's row appeared (04:56:40.17 queued, 40.33 moved). Glucose claimed it
+    at once: inotify's live removal (40.331) and the stage's read (40.350) met; bake-prep failed "model file
+    unreadable: stat(...): No such file or directory", classified model_not_found; the bot: "what it chose is
+    ready on no online burrow — ending it now: ❌ The following LORAs are not available: zz_t6_probe." (the one
+    text, the job CANCELLED with no retry). The four plain jobs made pictures.
+  - FOUND by T8's first try: `<emb:NAME>` was refused "Unknown wildcard: <emb:zzt8probe>": FoxWildcards took
+    every <...> other than a LoRA tag as a wildcard, so the explicit embedding tag (11-23) never worked, on prod
+    too (prod carries FoxEmbeddings). Fixed bot 5f4103b4: FoxEmbeddings.IsExplicitTag, skipped by the expander
+    as LoRA tags are. Audit 50 running. T8 to run again on it.
+  - Seen in T11: the bot's delete of the continued job's old private result (ee08aef4..., made 12-18 before
+    the test bot had a namespace) answered 404: it lies in the DEFAULT namespace's loras/private/, which a
+    `test` request must never delete (correct). A pre-namespace leftover: on the owner's leaked-files list (Q5).
 - [x] T10 (12-19 04:07-04:12, Arden as admin): `BurrowNamespace` test -> test2 and `/admin reload settings`
   ("1 value(s) changed: BurrowNamespace: test → test2"): each of the five burrow sessions logged "the bot's
   namespace is now 'test2' ... reconnecting" once, glucose's hello said `namespace='test2'`, and a LoRA-missing

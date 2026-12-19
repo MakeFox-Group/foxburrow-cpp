@@ -52,7 +52,7 @@
 #include "foxburrow/lora.hpp"                    // bake_module_inplace (GPU-resident LoRA bake)
 #include "foxburrow/noise_blend.hpp"            // make_job_generator (per-job stochastic sampler RNG)
 #include "foxburrow/realesrgan.hpp"             // rrdbnet_tiled_forward (hires)
-#include "foxburrow/qwen3_encoder.hpp"          // Qwen3Model + qwen_module_cache()
+#include "foxburrow/qwen3_encoder.hpp"          // Qwen3Model
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/qwenimage_vae.hpp"
 #include "foxburrow/block_prefetcher.hpp"
@@ -270,8 +270,8 @@ std::vector<double> build_anima_hires_schedule(const GenerateParams& req) {
 //  [-1,1], so the SDXL [0,1] clamp must NOT be applied here.)
 
 // Content-addressed, GpuLedger-registered GPU caches — the SAME tier SDXL uses
-// for CLIP (ComponentModuleCache). Each anima checkpoint's DiT is unique content →
-// its own entry; the Qwen3-0.6B text encoder reuses the shared qwen_module_cache()
+// for CLIP (the content-addressed loader). Each anima checkpoint's DiT is unique content →
+// its own entry; the Qwen3-0.6B text encoder reuses the shared load_diffusion_qwen3
 // (a byte-identical Qwen file across models resolves to ONE refcounted GPU copy).
 // Registering here is what makes anima's residency VISIBLE to the scheduler credit
 // + eviction ledger (the old bare load_resident was off-ledger → the placement
@@ -404,7 +404,7 @@ void AnimaPipeline::set_bundle(Bundle bundle) {
 
 void AnimaPipeline::invalidate_loaded() {
     // Drop THIS pipeline's holders + tokens. The GPU modules live in the content-
-    // addressed ComponentModuleCaches (refcounted); releasing our holder just drops a
+    // addressed loader masters (refcounted); releasing our holder just drops a
     // use_count — the registry keeps the entry resident + reusable until another model
     // needs the room, then its eviction hook reclaims it (use_count recheck).
     impl_->qwen = Qwen3Model{nullptr};   impl_->qwen_loaded = false; impl_->qwen_token = kNoTenant;

@@ -8,7 +8,7 @@
 
 #include "foxburrow/component_id.hpp"          // content_tag / payload_hash_of
 #include "foxburrow/cuda_allocator.hpp"        // emptyStockCache — stock-only flushes
-#include "foxburrow/component_model.hpp"         // content-addressed shared component masters
+#include "foxburrow/model_loader.hpp"           // content-addressed shared component masters
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/stage_resource_plan.hpp"   // StageResourcePlanScope: the committed plan
 #include "foxburrow/vae_tile_selector.hpp"     // selected_vae_tiles: the plan's tiles
@@ -160,36 +160,6 @@ void load_with_mapper(ModuleT& m, SafetensorsFile& w,
     }
 }
 
-// §7.6.2 process-wide content-addressed Z-Image VAE cache, mirroring the SDXL
-// CLIP-L/CLIP-G caches in component_manager.cpp. The Flux AutoencoderKL VAE is
-// stateless across forwards (read-only weights), so a byte-identical VAE shared by
-// two Z-Image checkpoints resolves to ONE refcounted GPU copy keyed by content
-// payload — re-loading per pipeline is avoided and the scheduler's residency credit
-// reflects a real reuse. (global_vae_cache() is NOT reusable here: it hard-codes the
-// AutoencoderKL holder and keys on a source pointer, not content.)
-ComponentStore<FluxAutoencoderKL>& zimage_vae_cache() {
-    static ComponentStore<FluxAutoencoderKL> inst;
-    return inst;
-}
-
-// §7.6.2 process-wide content-addressed Z-Image S3-DiT cache. A byte-identical DiT
-// across pipeline instances resolves to ONE refcounted GPU copy keyed by content
-// payload, so the scheduler's residency credit reflects a genuine reuse.
-//
-// SHARING IS SAFE ONLY BECAUSE THE STREAMED FORWARD TAKES THE COPY'S MUTATION
-// GUARD EXCLUSIVELY (see stage_dit_sample). This comment used to argue that
-// "one-task-per-GPU means each per-device cached module is touched by exactly one
-// forward at a time" — that is FALSE: one-task-per-GPU is enforced per LANE
-// (Lane::busy_, per-lane active_job_) while this copy is keyed by physical cuda
-// ordinal, so with parallel_stages > 1 both lanes of a card get the SAME module.
-// A streamed forward does not merely read it: the streamed walk re-binds block
-// parameters mid-forward and one member session is driven from the forwarding
-// thread.
-ComponentStore<S3DiT>& zimage_dit_cache() {
-    static ComponentStore<S3DiT> inst;
-    return inst;
-}
-
 // The S3-DiT's and the VAE's cache identities: their files' content and, for the DiT, its representation: a
 // resident module (depth 0) and a streamed one at each prefetch depth are different components (a streamed
 // module's session holds its rings at its depth, as Anima's). One answer for the loaders and plan_components.
@@ -207,18 +177,6 @@ std::string zimage_dit_file_prefix(const ModelSource& primary) {
 constexpr int kZImageMinVaeTile = 8;
 
 }  // namespace
-
-// §7.6.2 Shared Qwen3 text-encoder cache — DEFINED here (3b), reused by Flux2 (3c).
-// Z-Image's 4B and Flux2's 8B are distinct files → distinct content keys → distinct
-// entries in this one cache. Like the DiT, the per-device copy is shared across
-// LANES, so any in-place mutation of it must hold the copy's mutation guard — the
-// old "same one-task-per-GPU argument" rested on the same false premise (that gate
-// is per lane, the copy is per card). Anima takes that guard for its at-output
-// TE-LoRA; Z-Image and Flux2 do not mutate this encoder.
-ComponentStore<Qwen3Model>& qwen_module_cache() {
-    static ComponentStore<Qwen3Model> inst;
-    return inst;
-}
 
 struct ZImagePipeline::Impl {
     torch::Device device;
@@ -244,7 +202,7 @@ struct ZImagePipeline::Impl {
     // while lane A is inside block_forward_fn on them, with two threads mutating
     // one prefetcher deque.
     //
-    // The comment above zimage_dit_cache() justified sharing with
+    // The S3-DiT's old store comment justified sharing with
     // "one-task-per-GPU means exactly one forward at a time". That is enforced
     // per LANE (Lane::busy_, per-lane active_job_) while the copy is per CARD, so
     // the premise is false — as this file already knows: the RoPE table cache was
@@ -290,8 +248,8 @@ struct ZImagePipeline::Impl {
     ~Impl() {
         // No liveness flag to flip: no eviction hook points at this Impl at all.
         // No registry tokens are forgotten here: the Qwen3 / S3-DiT / VAE registry
-        // entries now ALL belong to the content-addressed caches (qwen_module_cache(),
-        // zimage_dit_cache(), zimage_vae_cache()), not this pipeline. Dropping the
+        // entries now ALL belong to the loader's content-addressed masters (model_loader.hpp),
+        // not this pipeline. Dropping the
         // holder members below releases our use_count refs; each cache's own eviction
         // hook reclaims the GPU copy once the last holder releases. Calling
         // reg->forget here would yank a cache's entry out from under it (the prior VAE
@@ -316,7 +274,7 @@ struct ZImagePipeline::Impl {
     void unload_qwen() {
         if (qwen_loaded) {
             spdlog::info("[{}] unloading Qwen3", device.str());
-            // Qwen3 is now content-shared in qwen_module_cache(): the registry token +
+            // Qwen3 is now content-shared (model_loader.hpp): the registry token +
             // entry belong to the CACHE, not this pipeline. Just drop our holder ref
             // (clear our token reference WITHOUT touching the registry) — the cache's
             // own eviction hook reclaims the GPU copy once the last holder (use_count)
@@ -328,7 +286,7 @@ struct ZImagePipeline::Impl {
     void unload_dit() {
         if (dit_loaded) {
             spdlog::info("[{}] unloading S3-DiT", device.str());
-            // S3-DiT is now content-shared in zimage_dit_cache(): the registry token +
+            // S3-DiT is now content-shared (model_loader.hpp): the registry token +
             // entry belong to the CACHE, not this pipeline. Drop our holder ref only;
             // the cache's eviction hook reclaims the GPU copy once use_count falls.
             tok_dit = kNoTenant;
@@ -338,7 +296,7 @@ struct ZImagePipeline::Impl {
     void unload_vae() {
         if (vae_loaded) {
             spdlog::info("[{}] unloading VAE", device.str());
-            // The VAE is now content-shared in zimage_vae_cache(): the registry
+            // The VAE is now content-shared (model_loader.hpp): the registry
             // token + entry belong to the CACHE, not this pipeline. Just drop our
             // holder ref (and forget our token reference WITHOUT touching the
             // registry) — the cache's own eviction hook reclaims the GPU copy once
@@ -398,20 +356,16 @@ struct ZImagePipeline::Impl {
         }
         spdlog::info("[{}] loading S3-DiT (file={} prefix='{}', {})",
                      device.str(), file_dtype, file_prefix, streamed ? "streaming blocks" : "resident");
-        ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("S3-DiT"));
 
-        // §7.6.2 content-addressed SHARED S3-DiT cache (zimage_dit_cache()). Key on the
-        // DiT file's content_tag — a byte-identical DiT resolves to ONE refcounted GPU
-        // copy, keeping the scheduler residency credit ("s3_dit" subkind, "zimage"
-        // family) sound. bf16 vs per-tensor-fp8 are different FILES → different keys.
-        // src_pin = the bundle's DiT SafetensorsFile shared_ptr: the DiTStreamingSource
-        // below holds a RAW SafetensorsFile* into it, so the pin MUST be that shared_ptr
-        // or the streaming source dangles.
+        // Content-addressed and shared (model_loader.hpp): a byte-identical DiT is ONE copy; bf16 and per-tensor
+        // fp8 are different FILES, so different keys. SHARING IS SAFE ONLY BECAUSE THE STREAMED FORWARD TAKES THE
+        // COPY'S MUTATION GUARD EXCLUSIVELY (stage_dit_sample): one task per GPU is enforced per LANE while the copy
+        // is per card, and a streamed walk re-binds block parameters mid-forward.
         const auto payload = zimage_dit_payload(bundle.primary->content_tag(), depth);
-        auto loaded = zimage_dit_cache().get(
-            payload, device, inference_dtype, "s3_dit",
-            stage_model_or("S3-DiT"), /*evict_priority=*/1.0,
-            [src = bundle.primary, file_prefix, streamed](S3DiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
+        LoadRecipe<S3DiT> recipe;
+        recipe.cold_load = [src = bundle.primary, file_prefix, streamed](S3DiT& m, const LoadContext& ctx) {
+                const auto dev = ctx.device;
+                const auto dt = ctx.dtype;
                 m = S3DiT();
                 auto f = src.read();   // transient: resident params copied out below, then freed
                 auto base_mapper = make_dit_key_mapper();
@@ -461,32 +415,28 @@ struct ZImagePipeline::Impl {
                              stats.bytes_copied / (1024.0 * 1024.0));
 
                 DiTStreamingSource ssrc;
-                ssrc.host = host_w;      // stream from RAM
+                ssrc.host = ctx.master;  // stream from RAM
                 ssrc.mapper = mapper;    // shares the same prefix-aware mapper
                 ssrc.device = dev;
                 ssrc.dtype = dt;
                 m->set_streaming_source(std::move(ssrc));
-            },
-            /*family=*/"zimage",
-            /*min_bytes=*/nullptr, /*builder=*/{}, /*finish=*/{},
-            /*stream_total_bytes=*/0,
-            // HOST MASTER at the READY dtype -- what BlockPrefetcher asks the
-            // file for. Whole file (empty prefix): the DiT's streamed keys go
-            // through a `mapper`, not a fixed prefix, and this file holds only
-            // the DiT.
-            // (a streamed plan's only: a resident DiT loads from the file and never reads a master)
-            /*host_fn=*/streamed ? ComponentStore<S3DiT>::HostFn(
-                [src = bundle.primary](torch::Device, c10::ScalarType dt) {
-                    auto f = src.read();
-                    return capture_file_to_host(*f, "", "zimage:s3_dit", dt, /*ready=*/true);
-                }) : ComponentStore<S3DiT>::HostFn{},
-            // Lane identity for the device-copy slot. Streamed components get
-            // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
-            /*lane_slot=*/lane_slot);
+            };
+        // HOST MASTER at the READY dtype, what BlockPrefetcher asks the file for; a streamed plan's only (a resident
+        // DiT loads from the file and never reads a master). Whole file (empty prefix): the DiT's streamed keys go
+        // through a `mapper`, not a fixed prefix, and this file holds only the DiT.
+        if (streamed)
+            recipe.host = [src = bundle.primary](const LoadContext& ctx) {
+                auto f = src.read();
+                return capture_file_to_host(*f, "", "zimage:s3_dit", ctx.dtype, /*ready=*/true);
+            };
+        auto loaded = component_on<S3DiT>(payload, device,
+            LoadSpec{.subkind = ModelSubkind::ZImageS3Dit, .label = stage_model_or("S3-DiT"),
+                     .dtype = inference_dtype, .load_stage = StageKind::LOAD_DIT},
+            std::move(recipe), lane_slot);
         dit        = loaded.model;
         tok_dit    = loaded.token;
         dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward
-        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
+        // (writer fence: recorded by the loader's materialise before the copy is published)
         dit_loaded = true;
         dit_depth = depth;
         return dit;
@@ -496,36 +446,29 @@ struct ZImagePipeline::Impl {
         if (vae_loaded) return vae;
         if (!bundle.vae) throw std::runtime_error("Z-Image: no VAE bundle");
         spdlog::info("[{}] loading Flux VAE (fp32)", device.str());
-        ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("Z-Image VAE"));
 
-        // §7.6.2 content-addressed shared VAE. Key on the source file's size/mtime
-        // fingerprint (content_tag) — a byte-identical VAE across checkpoints resolves
-        // to ONE refcounted GPU copy. src_pin = the bundle's VAE SafetensorsFile so the
-        // raw source can't dangle while the module is cached. The Flux VAE loads fp32.
+        // Content-addressed and shared: a byte-identical VAE across checkpoints is ONE copy. It loads fp32 and keeps
+        // a host master (fixed architecture, no LoRA, no arch-dependent quantisation: card-independent), so a VRAM
+        // eviction costs an H2D from RAM instead of a disk read, a re-parse and a re-convert.
         const auto payload = zimage_vae_payload(bundle.vae->content_tag());
-        auto loaded = zimage_vae_cache().get(
-            payload, device, c10::kFloat, "vae",
-            stage_model_or("Z-Image VAE"), /*evict_priority=*/1.0,
-            [src = bundle.vae](FluxAutoencoderKL& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
-                m = FluxAutoencoderKL();
-                auto f = src.read();   // transient; the master is captured from the module after
-                // No prefix — Flux VAE keys are bare `decoder.*` etc.
-                auto mapper = [](const std::string& name)
-                    -> std::optional<std::string> { return name; };
-                load_with_mapper(m, *f, mapper, dev, dt, "Flux-VAE");
-            },
-            /*family=*/"zimage", /*min_bytes=*/nullptr,
-            // Host master (plan §2): fixed architecture, no LoRA, no
-            // arch-dependent quantisation, so the captured master is
-            // card-independent. A VRAM eviction now costs an H2D from RAM
-            // instead of a disk read plus a re-parse plus a re-convert.
-            /*builder=*/[](FluxAutoencoderKL& m, torch::Device, c10::ScalarType) {
-                m = FluxAutoencoderKL();
-            });
+        LoadRecipe<FluxAutoencoderKL> recipe;
+        recipe.cold_load = [src = bundle.vae](FluxAutoencoderKL& m, const LoadContext& ctx) {
+            m = FluxAutoencoderKL();
+            auto f = src.read();   // transient; the master is captured from the module after
+            // No prefix — Flux VAE keys are bare `decoder.*` etc.
+            auto mapper = [](const std::string& name) -> std::optional<std::string> { return name; };
+            load_with_mapper(m, *f, mapper, ctx.device, ctx.dtype, "Flux-VAE");
+        };
+        recipe.build = [](FluxAutoencoderKL& m, const LoadContext&) { m = FluxAutoencoderKL(); };
+        recipe.capture = true;
+        auto loaded = component_on<FluxAutoencoderKL>(payload, device,
+            LoadSpec{.subkind = ModelSubkind::ZImageVae, .label = stage_model_or("Z-Image VAE"),
+                     .dtype = c10::kFloat, .load_stage = StageKind::LOAD_VAE},
+            std::move(recipe));
         vae        = loaded.model;
         tok_vae    = loaded.token;
         vae_mu     = loaded.mu;
-        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
+        // (writer fence: recorded by the loader's materialise before the copy is published)
         vae_loaded = true;
         return vae;
     }
@@ -633,9 +576,8 @@ torch::Tensor ZImagePipeline::stage_text_encode(const GenerateParams& req) {
     // Release the shared Qwen3 handle. The hidden states are already computed,
     // so nothing needs the encoder again this job.
     //
-    // This one is cross-family: qwen_module_cache() is a SINGLE
-    // ComponentModuleCache shared by Z-Image, Flux2 AND Anima
-    // (zimage_pipeline.cpp:181). A pipeline sitting on its handle makes the
+    // This one is cross-family: a byte-identical encoder is ONE master
+    // whichever of Z-Image, Flux2 and Anima asks (load_diffusion_qwen3). A pipeline sitting on its handle makes the
     // cache's unload hook decline on use_count() > 1 for the OTHER families
     // too, not just its own. Anima proved it: a hires run logged
     // "DECLINED ... anima:qwen3" after its DiT and VAE releases had landed.
@@ -738,7 +680,7 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     // Uncontended at parallel_stages = 1, which is every card in prod today.
     SharedModuleGuard dit_stream_lk(impl_->dit_mu, device,
                                     SharedModuleGuard::Mode::Exclusive);
-    // SHARED-DiT LoRA leak guard: the DiT is now content-shared in zimage_dit_cache()
+    // SHARED-DiT LoRA leak guard: the DiT is now content-shared (model_loader.hpp)
     // across pipeline instances on this device, and set_streamer_loras mutates the
     // shared module's streamer_.loras in place. Explicitly clear any LoRA set left by a
     // prior job on THIS device BEFORE installing this job's (usually-empty) set, so job

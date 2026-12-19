@@ -13,7 +13,7 @@
 #include "foxburrow/flux2_dit.hpp"
 #include "foxburrow/progress.hpp"               // report_step: progress + cancel poll
 #include "foxburrow/component_id.hpp"            // content_tag / payload_hash_of
-#include "foxburrow/component_model.hpp"         // content-addressed shared component masters
+#include "foxburrow/model_loader.hpp"           // content-addressed shared component masters
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (load timing)
 #include "foxburrow/flux2_vae.hpp"
 #include "foxburrow/module_bytes.hpp"
@@ -116,30 +116,6 @@ std::vector<double> get_schedule(int num_steps, int image_seq_len) {
     return ts;
 }
 
-// §7.6.2 process-wide content-addressed Flux2 VAE cache, mirroring the SDXL
-// CLIP-L/CLIP-G caches and zimage_vae_cache(). The Flux2VAE is stateless across
-// forwards (read-only weights), so a byte-identical VAE across checkpoints resolves
-// to ONE refcounted GPU copy keyed by content payload. (global_vae_cache() is NOT
-// reusable: it hard-codes the AutoencoderKL holder and keys on a source pointer.)
-ComponentStore<Flux2VAE>& flux2_vae_cache() {
-    static ComponentStore<Flux2VAE> inst;
-    return inst;
-}
-
-// §7.6.2 process-wide content-addressed Flux2 DiT cache (mirrors zimage_dit_cache()).
-// A streamed DiT's walk re-binds its blocks in place during forward(), so sharing
-// is safe ONLY because stage_dit_sample holds the copy's mutation guard
-// exclusively. (This used to claim one-task-per-GPU made it race-free; that gate
-// is per LANE while the copy is per CARD.)
-// A byte-identical Flux2 DiT resolves to ONE refcounted GPU copy keyed by
-// content payload, keeping the scheduler residency credit ("flux2_dit" subkind,
-// "flux2" family) sound. (Flux2 has NO LoRA path, so there is no streamer-LoRA
-// leak to guard against, unlike the S3-DiT.)
-ComponentStore<Flux2DiT>& flux2_dit_cache() {
-    static ComponentStore<Flux2DiT> inst;
-    return inst;
-}
-
 // The DiT's and the VAE's cache identities: their files' content and, for the DiT, its representation: a
 // resident module (depth 0) and a streamed one at each prefetch depth are different components (a streamed
 // module's session holds its rings at its depth). One answer for the loaders and plan_components.
@@ -215,8 +191,8 @@ struct Flux2Pipeline::Impl {
     ~Impl() {
         // No liveness flag to flip: no eviction hook points at this Impl at all.
         // No registry tokens are forgotten here: the Qwen3 / Flux2 DiT / VAE registry
-        // entries now ALL belong to the content-addressed caches (qwen_module_cache(),
-        // flux2_dit_cache(), flux2_vae_cache()), not this pipeline (3c). Dropping the
+        // entries now ALL belong to the loader's content-addressed masters (model_loader.hpp),
+        // not this pipeline (3c). Dropping the
         // holder members below releases our use_count refs; each cache's own eviction
         // hook reclaims the GPU copy once the last holder releases. Calling reg->forget
         // here would yank a cache's entry out from under it.
@@ -242,7 +218,7 @@ struct Flux2Pipeline::Impl {
     void unload_qwen_inner() {
         if (qwen_loaded) {
             spdlog::info("[{}] unloading Flux2 Qwen3-8B", device.str());
-            // Qwen3-8B is now content-shared in qwen_module_cache(): the registry
+            // Qwen3-8B is now content-shared (load_diffusion_qwen3): the registry
             // token + entry belong to the CACHE, not this pipeline (3c). Drop our
             // holder ref only (clear our token reference WITHOUT touching the
             // registry); the cache's eviction hook reclaims the GPU copy once the
@@ -255,7 +231,7 @@ struct Flux2Pipeline::Impl {
     void unload_dit_inner() {
         if (dit_loaded) {
             spdlog::info("[{}] unloading Flux2 DiT", device.str());
-            // Flux2 DiT is now content-shared in flux2_dit_cache(): the registry token
+            // Flux2 DiT is now content-shared (model_loader.hpp): the registry token
             // + entry belong to the CACHE, not this pipeline (3c). Drop our holder ref
             // only; the cache's eviction hook reclaims the GPU copy once use_count falls.
             tok_dit = kNoTenant;
@@ -265,7 +241,7 @@ struct Flux2Pipeline::Impl {
     void unload_vae_inner() {
         if (vae_loaded) {
             spdlog::info("[{}] unloading Flux2 VAE", device.str());
-            // The VAE is now content-shared in flux2_vae_cache(): the registry token
+            // The VAE is now content-shared (model_loader.hpp): the registry token
             // + entry belong to the CACHE, not this pipeline. Just drop our holder ref
             // (and forget our token reference WITHOUT touching the registry) — the
             // cache's eviction hook reclaims the GPU copy once the last holder
@@ -276,12 +252,12 @@ struct Flux2Pipeline::Impl {
     }
 
     // (register_flux2_bytes removed in 3c: Qwen3-8B / Flux2 DiT now register
-    // through their content-addressed ComponentModuleCache, which measures the
+    // through the content-addressed loader (model_loader.hpp), which measures the
     // real resident footprint and owns the registry entry + unload hook. The VAE
-    // already routed through flux2_vae_cache().)
+    // already routed through the shared loader.)
 
     // ---- Qwen3-8B (streamed) ----
-    // Routed through the SHARED qwen_module_cache(); GPU storage is allocated
+    // Routed through the SHARED load_diffusion_qwen3; GPU storage is allocated
     // ONLY for non-`layers.*` params (embed_tokens + final norm) inside the
     // loader closure. Layers are CPU-empty until the streaming forward copies
     // them in. Same pattern z-image uses for Qwen3-4B.
@@ -311,19 +287,15 @@ struct Flux2Pipeline::Impl {
         if (dit_loaded) return dit;
         if (!bundle.primary) throw std::runtime_error("Flux2: no DiT");
         spdlog::info("[{}] loading Flux2 DiT ({})", device.str(), streamed ? "streaming blocks" : "resident");
-        ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Flux2 DiT"));
 
-        // §7.6.2 content-addressed SHARED Flux2 DiT cache (flux2_dit_cache()). Key on
-        // the DiT file's content_tag — a byte-identical DiT resolves to ONE refcounted
-        // GPU copy, keeping the scheduler residency credit ("flux2_dit" subkind,
-        // "flux2" family) sound. src_pin = the bundle's DiT SafetensorsFile shared_ptr:
-        // the Flux2DiTStreamingSource installed below holds a RAW SafetensorsFile* into
-        // it, so the pin MUST be that shared_ptr or the streaming source dangles.
+        // Content-addressed and shared (model_loader.hpp): a byte-identical DiT is ONE copy. Its streamed walk
+        // re-binds its blocks in place during forward(), so sharing is safe ONLY because stage_dit_sample holds
+        // the copy's mutation guard exclusively (that gate is per LANE while the copy is per CARD).
         const auto payload = flux2_dit_payload(bundle.primary->content_tag(), depth);
-        auto loaded = flux2_dit_cache().get(
-            payload, device, inference_dtype, "flux2_dit",
-            stage_model_or("Flux2 DiT"), /*evict_priority=*/1.0,
-            [src = bundle.primary, streamed](Flux2DiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
+        LoadRecipe<Flux2DiT> recipe;
+        recipe.cold_load = [src = bundle.primary, streamed](Flux2DiT& m, const LoadContext& ctx) {
+                const auto dev = ctx.device;
+                const auto dt = ctx.dtype;
                 auto f = src.read();   // transient
                 Klein9BParams params;   // klein-9b-kv has identical arch to klein-9b
                 m = Flux2DiT(params);
@@ -369,29 +341,26 @@ struct Flux2Pipeline::Impl {
 
                 // Install the block-streaming source ONTO the module: blocks stream from the host master.
                 Flux2DiTStreamingSource ssrc;
-                ssrc.host = host_w;      // stream from RAM
+                ssrc.host = ctx.master;      // stream from RAM
                 ssrc.device = dev;
                 ssrc.dtype = dt;
                 m->set_streaming_source(std::move(ssrc));
-            },
-            /*family=*/"flux2",
-            /*min_bytes=*/nullptr, /*builder=*/{}, /*finish=*/{},
-            /*stream_total_bytes=*/0,
-            // Whole file (empty prefix): this file holds only the DiT, and its
-            // streamed keys are block-prefixed rather than sharing one prefix.
-            // (a streamed plan's only: a resident DiT loads from the file and never reads a master)
-            /*host_fn=*/streamed ? ComponentStore<Flux2DiT>::HostFn(
-                [src = bundle.primary](torch::Device, c10::ScalarType dt) {
-                    auto f = src.read();
-                    return capture_file_to_host(*f, "", "flux2:dit", dt, /*ready=*/true);
-                }) : ComponentStore<Flux2DiT>::HostFn{},
-            // Lane identity for the device-copy slot. Streamed components get
-            // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
-            /*lane_slot=*/lane_slot);
+            };
+        // (a streamed plan's only: a resident DiT loads from the file and never reads a master. Whole file, empty
+        // prefix: this file holds only the DiT, and its streamed keys are block-prefixed.)
+        if (streamed)
+            recipe.host = [src = bundle.primary](const LoadContext& ctx) {
+                auto f = src.read();
+                return capture_file_to_host(*f, "", "flux2:dit", ctx.dtype, /*ready=*/true);
+            };
+        auto loaded = component_on<Flux2DiT>(payload, device,
+            LoadSpec{.subkind = ModelSubkind::Flux2Dit, .label = stage_model_or("Flux2 DiT"),
+                     .dtype = inference_dtype, .load_stage = StageKind::LOAD_DIT},
+            std::move(recipe), lane_slot);
         dit        = loaded.model;
         tok_dit    = loaded.token;
         dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward
-        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
+        // (writer fence: recorded by the loader's materialise before the copy is published)
         dit_loaded = true;
         dit_depth = depth;
         return dit;
@@ -402,37 +371,34 @@ struct Flux2Pipeline::Impl {
         if (vae_loaded) return vae;
         if (!bundle.vae) throw std::runtime_error("Flux2: no VAE");
         spdlog::info("[{}] loading Flux2 VAE", device.str());
-        ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("Flux2 VAE"));
 
-        // §7.6.2 content-addressed shared VAE. Key on the source file's size/mtime
-        // fingerprint (content_tag) — a byte-identical VAE across checkpoints resolves
-        // to ONE refcounted GPU copy. src_pin = the bundle's VAE SafetensorsFile so the
-        // raw source can't dangle while the module is cached. The Flux2 VAE loads fp32.
+        // Content-addressed and shared: a byte-identical VAE across checkpoints is ONE copy. It loads fp32, and
+        // keeps a host master (fixed architecture, fp32, no LoRA, no arch-dependent quantisation: card-independent
+        // by construction), so a reload after an eviction is an H2D.
         const auto payload = flux2_vae_payload(bundle.vae->content_tag());
-        auto loaded = flux2_vae_cache().get(
-            payload, device, torch::kFloat32, "vae",
-            stage_model_or("Flux2 VAE"), /*evict_priority=*/1.0,
-            [src = bundle.vae](Flux2VAE& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
-                m = Flux2VAE();
-                m->to(dev);
-                auto f = src.read();   // transient
-                auto stats = load_state_dict_with_prefix(
-                    *m, *f, /*prefix=*/"", dev, dt);
-                // (never a silently uninitialised parameter)
-                if (!stats.missing.empty())
-                    throw std::runtime_error("Flux2 VAE file has no tensor for " + stats.missing.front());
-            },
-            /*family=*/"flux2", /*min_bytes=*/nullptr,
-            // Host master (plan §2): fixed architecture, fp32, no LoRA, no
-            // arch-dependent quantisation -- card-independent by construction.
-            /*builder=*/[](Flux2VAE& m, torch::Device dev, c10::ScalarType) {
-                m = Flux2VAE();
-                m->to(dev);
-            });
+        LoadRecipe<Flux2VAE> recipe;
+        recipe.cold_load = [src = bundle.vae](Flux2VAE& m, const LoadContext& ctx) {
+            m = Flux2VAE();
+            m->to(ctx.device);
+            auto f = src.read();   // transient
+            auto stats = load_state_dict_with_prefix(*m, *f, /*prefix=*/"", ctx.device, ctx.dtype);
+            // (never a silently uninitialised parameter)
+            if (!stats.missing.empty())
+                throw std::runtime_error("Flux2 VAE file has no tensor for " + stats.missing.front());
+        };
+        recipe.build = [](Flux2VAE& m, const LoadContext& ctx) {
+            m = Flux2VAE();
+            m->to(ctx.device);
+        };
+        recipe.capture = true;
+        auto loaded = component_on<Flux2VAE>(payload, device,
+            LoadSpec{.subkind = ModelSubkind::Flux2Vae, .label = stage_model_or("Flux2 VAE"),
+                     .dtype = torch::kFloat32, .load_stage = StageKind::LOAD_VAE},
+            std::move(recipe));
         vae        = loaded.model;
         tok_vae    = loaded.token;
         vae_mu     = loaded.mu;
-        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
+        // (writer fence: recorded by the loader's materialise before the copy is published)
         vae_loaded = true;
         return vae;
     }
@@ -507,9 +473,8 @@ torch::Tensor Flux2Pipeline::stage_text_encode(const GenerateParams& req)
     // Release the shared Qwen3 handle. The hidden states are already computed,
     // so nothing needs the encoder again this job.
     //
-    // This one is cross-family: qwen_module_cache() is a SINGLE
-    // ComponentModuleCache shared by Z-Image, Flux2 AND Anima
-    // (zimage_pipeline.cpp:181). A pipeline sitting on its handle makes the
+    // This one is cross-family: a byte-identical encoder is ONE master
+    // whichever of Z-Image, Flux2 and Anima asks (load_diffusion_qwen3). A pipeline sitting on its handle makes the
     // cache's unload hook decline on use_count() > 1 for the OTHER families
     // too, not just its own. Anima proved it: a hires run logged
     // "DECLINED ... anima:qwen3" after its DiT and VAE releases had landed.

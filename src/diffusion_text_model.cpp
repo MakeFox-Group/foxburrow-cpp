@@ -21,7 +21,19 @@ ComponentPayloadHash diffusion_qwen3_payload(const ModelSource& source,
     return payload_hash_of(source.content_tag() + ":qwen" + representation + adapters);
 }
 
-ComponentStore<Qwen3Model>::Loaded load_diffusion_qwen3(
+namespace {
+ModelSubkind diffusion_qwen3_kind(ModelFamily family) {
+    switch (family) {
+        case ModelFamily::ZImage: return ModelSubkind::ZImageQwen3;
+        case ModelFamily::Flux2:  return ModelSubkind::Flux2Qwen3;
+        case ModelFamily::Anima:  return ModelSubkind::AnimaQwen3;
+        default: throw std::logic_error("no diffusion Qwen3 text encoder for family " +
+                                        std::string(family_to_string(family)));
+    }
+}
+}  // namespace
+
+ComponentLoaded<Qwen3Model> load_diffusion_qwen3(
     const ModelSource& source, ModelFamily family, torch::Device device,
     c10::ScalarType dtype, const std::string& label, int copy_lane) {
     const auto plan = StageResourcePlanScope::current();
@@ -45,11 +57,13 @@ ComponentStore<Qwen3Model>::Loaded load_diffusion_qwen3(
             total_layers = checked_resource_mul(layout.entry_bytes, geometry.layers);
     if (streamed && (!total_layers || depth < 1))
         throw std::logic_error("diffusion text streaming layout is absent from committed plan");
-    ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, label);
-    return qwen_module_cache().get(payload, device, dtype, "qwen3", label, 1.0,
-        [geometry, streamed, depth, needs_factors = family == ModelFamily::Anima, factor_owner = std::weak_ptr<const PreparedLoraFactors>(factors)]
-                                  (Qwen3Model& model, torch::Device target, c10::ScalarType target_dtype,
-                                   const std::shared_ptr<const Weights>& prepared) {
+    LoadRecipe<Qwen3Model> recipe;
+    recipe.cold_load = [geometry, streamed, depth, needs_factors = family == ModelFamily::Anima,
+                        factor_owner = std::weak_ptr<const PreparedLoraFactors>(factors)]
+                       (Qwen3Model& model, const LoadContext& ctx) {
+            const auto target = ctx.device;
+            const auto target_dtype = ctx.dtype;
+            const auto& prepared = ctx.master;
             if (!prepared) throw std::logic_error("diffusion text loading has no prepared host master");
             ShapeModuleConstructionScope shape;
             model = Qwen3Model(geometry.vocabulary, geometry.hidden, geometry.layers,
@@ -88,9 +102,9 @@ ComponentStore<Qwen3Model>::Loaded load_diffusion_qwen3(
                                 if (tensor.defined())
                                     model->register_buffer("adapter_storage_" + std::to_string(index++), tensor);
             }
-        }, std::string(family_to_string(family)).c_str(), nullptr, {}, {},
-        streamed ? total_layers : 0,
-        [source](torch::Device, c10::ScalarType target_dtype) {
+        };
+    recipe.host = [source](const LoadContext& ctx) {
+            const auto target_dtype = ctx.dtype;
             const auto file = source.read();
             Weights prepared("diffusion-qwen3", "model.", target_dtype, file->home_node());
             prepared.set_storage_allocator(file->storage_allocator());
@@ -101,7 +115,12 @@ ComponentStore<Qwen3Model>::Loaded load_diffusion_qwen3(
                 prepared.insert(key, std::move(tensor));
             }
             return prepared;
-        }, copy_lane);
+        };
+    return component_on<Qwen3Model>(payload, device,
+        LoadSpec{.subkind = diffusion_qwen3_kind(family), .label = label, .dtype = dtype,
+                 .load_stage = StageKind::LOAD_TEXT_ENCODER, .streamed = streamed,
+                 .stream_total_bytes = streamed ? total_layers : 0},
+        std::move(recipe), copy_lane);
 }
 
 Qwen3Model make_diffusion_qwen3_shape(ModelFamily family, c10::ScalarType dtype) {

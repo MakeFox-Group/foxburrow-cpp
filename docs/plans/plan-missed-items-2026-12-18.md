@@ -9963,6 +9963,14 @@ built, because it rewrites the same functions.
 **Engine**
 - E0. Re-read every file:line here (they move). Run the scratch extractor again (Appendix A method) and
   regenerate the table if sites moved.
+  - **E0 reading 12-19 (on 8df62d74, after 9.1):** the extractor finds 375 TORCH_CHECKs (377 on 0daaee1c): 9 gone
+    (the deleted caches' "host master is absent" checks in bgremover/embedder/text_embedder/upscaler, the upscaler's
+    missing-tensor checks (now the loader's `master_from_file`), the LTX text plan's prepared-embeddings check), 7
+    new (gemma3 host embedding shape, int8-convrot row alignment, plan_cache's pool-thread arena / CUDA context /
+    device claim; the two LTX connector checks re-keyed to `ctx.master`). All new ones are Invariant by rule 7
+    except `plan_cache.cpp` "the request's device is unavailable" (rule 5, CardUnavailable). The override
+    `upscaler_cache.cpp:147` is gone with its file (now the loader's checks). `classify_error` moved to
+    `events.hpp:139`. Every file:line is re-read again when E1 starts.
 - E1. `failure.hpp/.cpp`: `ErrorReason`, the table, `Failure`, `JobFailure`, `RequestInvalid`,
   `ArenaOutOfMemory`, `LibraryFailure`, `classify_failure`, `cuda_error_reason` (switch written from the CUDA
   13.3 `driver_types.h`), `foreign_library_reason`. `ErrorClass` moves to `wire_words.hpp` (no `default`).

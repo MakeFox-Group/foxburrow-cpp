@@ -12466,7 +12466,39 @@ through the one rule and the one key below.
     no longer use up a burrow's one uncounted run-time refusal (per job, per burrow, run time only).
   - LOW (answered) the dispatch Absent records the snapshot's generation: the picture the offer was made by.
   - NITs doc blocks back on their methods; an orphaned comment removed.
-- [ ] AUDIT 44 (of fb25b0f4) running. Engine build 95 (108407a8): ns_test 19/19.
+- [x] AUDIT 44 (of fb25b0f4): 1 HIGH, 2 MEDIUM, 3 LOW, 3 NIT; ALL fixed in 54439dcd:
+  - HIGH "coming once per send" refused a second caller sharing the send and any later re-send: THE BURROW'S
+    OWN ANSWER decides, at every look (a file it is still reading is not listed, so the look sends it again;
+    with Expect: 100-continue the burrow answers before the body: present and reading = coming; refused =
+    nothing to send). No per-send memory.
+  - MEDIUM a burrow whose socket connected but whose session never came up stayed "unheard" for good: known
+    down = a connect or a session failed before it was ever Online (`_everOnline`, set in MarkRoutable).
+  - MEDIUM a job queued before a bot start was ended when its only burrow's first connect failed (a staggered
+    restart): a burrow never online since the start holds such jobs (AwayMayRun; structural clock); a NEW
+    request is refused, as for any away burrow (Q1).
+  - LOW the coming map never pruned (gone with it); LOW the removed-worker cleanup skipped by an early return
+    (runs first); LOW the per-job uncounted set lives with the job object (bounded per bot start: answered).
+  - NITs the namespace note clears on an empty value; every worker's unheard note kept; `_everConnected`
+    volatile.
+- Engine build 95 (108407a8): ns_test 19/19.
+- [x] T6/T7 step A (Arden 04:12): `/generate <lora:zz_t6_probe:0.5> ...`, the probe only in glucose's test
+  namespace: "⏳ Assigned to Glucose..." and the picture (job 990011717, worker 38).
+- DEFECT FOUND by T7 step B (04:14): a second probe (`zz_t7_probe`) made unreadable after it was listed
+  (chmod 000; the watcher does not watch attributes, so the registry kept it Ready): the claim was accepted,
+  the bake's `open(...)` failed "Permission denied", the engine classed it `retryable`, and the bot retried
+  the same burrow twice and errored the job (990011718, ERROR, retry 2). The same classification hit the real
+  race: a file removed between the resolve and the read fails "No such file or directory", also retryable.
+  By the readiness rule a file the burrow cannot read is not ready. FIXED (engine 758cd557, bot e7b43cbf):
+  - a typed `ModelFileUnreadable` ("model file unreadable: open(path)") at every model-file open and read
+    (safetensors' four sites, pth's open) classifies `ModelNotFound`, ahead of the cancel rule (the path is
+    anyone's text): the bot sends the job to a burrow that has it, or ends it as one no burrow has;
+  - the registry is told through a hook; its watcher thread withdraws a Ready entry it still cannot open
+    (Failed with no defect: the sweep reads it again; advertised again once readable). ONE failure step
+    (`fail_entry_locked`) and ONE departure publish (`publish_departure`) now serve the hasher's failure,
+    the create tracking and the withdrawal (the duplicated blocks removed);
+  - bot: a run's model_not_found records no words for the user (a burrow's failure text, a path among it, is
+    internals); the Absent ending's fallback is `Generate.NoWorkersForTask` in the user's language.
+  - AUDIT 45 (of 758cd557, 54439dcd, e7b43cbf) running; build 96 building.
 - [x] T10 (12-19 04:07-04:12, Arden as admin): `BurrowNamespace` test -> test2 and `/admin reload settings`
   ("1 value(s) changed: BurrowNamespace: test → test2"): each of the five burrow sessions logged "the bot's
   namespace is now 'test2' ... reconnecting" once, glucose's hello said `namespace='test2'`, and a LoRA-missing

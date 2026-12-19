@@ -523,7 +523,9 @@ static_assert(words_in_enum_order(kTraceReasonWords, TraceReason::ExactPeriodicC
 // Why a template is discarded and its key served by exact traces (plan DESIGN 9.2 E8): set where the reason is
 // made, its word what GET /plan's `discards` counts (an exact-by-design path is not a fault: logged at info,
 // not counted), its detail only in the log and the persisted entry.
-enum class DiscardReason { SettleCheck, PeriodicCheck, Verification, NoTemplate, ExactByDesign, SelfCheck, VariantLimit };
+enum class DiscardReason {
+    SettleCheck, PeriodicCheck, Verification, NoTemplate, ExactByDesign, SelfCheck, VariantLimit,
+};
 constexpr std::array<WireWord<DiscardReason>, 7> kDiscardReasonWords{{
     {DiscardReason::SettleCheck, "settle check"},
     {DiscardReason::PeriodicCheck, "periodic check"},
@@ -741,7 +743,8 @@ public:
     // failed ones included), by its reason's kind.
     void count_trace(const PlanRequest& request, TraceReason kind) {
         std::lock_guard lock(mu_);
-        ++op_records_[{request.key.family(), request.key.op()}].full_traces[std::string(word_of(kTraceReasonWords, kind))];
+        auto& record = op_records_[{request.key.family(), request.key.op()}];
+        ++record.full_traces[std::string(word_of(kTraceReasonWords, kind))];
     }
     // A published output checked against its plan's forecast; true when this miss is to be logged (the
     // first of its op, then each time the count doubles: a wrong mapping misses on every job).
@@ -1961,7 +1964,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             }
         } else if (!traced.variant) {
             discard_template(*entry, request,
-                             traced.by_design ? DiscardReason::ExactByDesign : DiscardReason::NoTemplate, traced.reason);
+                             traced.by_design ? DiscardReason::ExactByDesign : DiscardReason::NoTemplate,
+                             traced.reason);
         } else if (served_meanwhile) {
             // (the variant another job added serves these bindings; its verification follows on later jobs)
         } else if (!fresh_diff.empty()) {

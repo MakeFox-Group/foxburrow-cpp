@@ -353,7 +353,8 @@ int requested_steps(const GenerateParams& req, bool hires) {
 float moss_cfg(const GenerateParams& req) { return fixed_steps_of(req) > 0 ? 1.0f : req.cfg_scale; }
 // (an unnamed request runs Euler a, as the request's old "euler_a" default did; outside the menu, refused)
 Sampler moss_sampler(const GenerateParams& req) {
-    return fixed_steps_of(req) > 0 ? Sampler::Euler : request_sampler(req, ModelFamily::Moss, Sampler::EulerA, "MOSS-Image");
+    return fixed_steps_of(req) > 0 ? Sampler::Euler
+                                   : request_sampler(req, ModelFamily::Moss, Sampler::EulerA, "MOSS-Image");
 }
 }  // namespace
 

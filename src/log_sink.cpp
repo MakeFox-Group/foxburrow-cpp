@@ -211,7 +211,7 @@ private:
 
     // The segment's first line, which a reader proves the segment's run and boot by (daemon_log.py _run_boot): 0,
     // or the errno of a write that did not complete (the segment is then not used). `size`: the line's bytes.
-    int write_header_(int fd, const std::string& previous, std::size_t& size) {
+    int write_header_(int fd, const std::string& previous, std::uint64_t& size) {
         char host[256] = {};
         (void)::gethostname(host, sizeof host - 1);
         std::error_code ec;
@@ -327,16 +327,19 @@ private:
         const int old_fd = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
         const int old_fd_errno = errno;
         ++seq_;
-        failed_attempts_ = 0;
-        std::size_t header = 0;
+        // (a failure below counts one more attempt from this count, so each costs a cap's worth of lines, never
+        // one a line: reset only once the rotation is done)
+        const unsigned prior_attempts = failed_attempts_;
+        std::uint64_t header = 0;
         if (const int err = write_header_(fd, previous, header); err != 0) {
             // A segment without its whole header cannot be proved by a reader: it goes, the live one stays.
             ::close(fd);
             if (old_fd >= 0) ::close(old_fd);
-            ::unlinkat(dirfd_, name.c_str(), 0);
             rotation_failures_.fetch_add(1, std::memory_order_relaxed);
-            ++failed_attempts_;
-            --seq_;
+            failed_attempts_ = prior_attempts + 1;
+            // Removed, its number is used again; left behind (a removal refused), the next rotation takes the next
+            // number, and a reader says the gap: never a name that blocks every later rotation.
+            if (::unlinkat(dirfd_, name.c_str(), 0) == 0) --seq_;
             segment_bytes_ += write_raw_line_(STDOUT_FILENO, spdlog::level::warn,
                 "[log] cannot write the header of " + name + ": " + std::strerror(err) + "; writing on in " + previous);
             return;
@@ -355,16 +358,16 @@ private:
                 (void)::dup2(old_fd, STDERR_FILENO);
                 ::close(old_fd);
             }
-            ::unlinkat(dirfd_, name.c_str(), 0);
             errno = dup_errno;
             rotation_failures_.fetch_add(1, std::memory_order_relaxed);
-            ++failed_attempts_;
-            --seq_;
+            failed_attempts_ = prior_attempts + 1;
+            if (::unlinkat(dirfd_, name.c_str(), 0) == 0) --seq_;
             segment_bytes_ += write_raw_line_(STDOUT_FILENO, spdlog::level::warn,
                 "[log] cannot move stdout and stderr to " + name + ": " + std::strerror(errno) + "; writing on in " +
                 previous);
             return;
         }
+        failed_attempts_ = 0;
         {
             spdlog::memory_buf_t footer;
             formatter_->format(

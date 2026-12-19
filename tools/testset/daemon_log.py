@@ -151,6 +151,7 @@ def _this_boots_runs(directory: Path, listed: list[tuple[tuple[str, int], str]],
         if k[0] not in judged:
             run_boot = _run_boot(directory, name, name == newest)
             if run_boot is None:
+                foreign.add(k[0])   # (not judged yet: no proof of anything, a writer gone included)
                 break
             judged[k[0]] = run_boot == boot
             if not judged[k[0]]:

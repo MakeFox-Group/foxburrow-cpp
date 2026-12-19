@@ -751,10 +751,14 @@ std::vector<StageResourcePlan> sdxl_unet_plans(const Gpu& card, const plan::Plan
         request.trace = trace_of(query_tile, std::make_shared<StageResourcePlan>());
         requests.push_back(std::move(request));
     }
-    // Whether tiling the attention saves workspace at this key and these sizes on this card: decided once
-    // from the native answer's attention plans and remembered (each call prepared every geometry again, on
-    // the scheduler's thread too: audit 2.4-1 F7). A dominated tiled request is then not asked at all, so
-    // placement never needs its memo.
+    // The tiled-query alternative only where it needs less library workspace than the native one: decided
+    // from the native answer's attention plans, once per request identity, and remembered (each call prepared
+    // every geometry again, on the scheduler's thread too: audit 2.4-1 F7). Where the verdict is not known
+    // the native request is answered FIRST and the tiled one asked only if it can win: its trace is 4 to
+    // 10 times the native one's operators, and most sizes never need it. (glucose 12-18: asked beside the
+    // native one at every new size, plan_each, a cold denoise build went from 1.2 s to 14-127 s and prod's
+    // SDXL jobs waited 19 s at the median.) Both at once, plan_each, only where the tiled one is known to be
+    // offered.
     static std::mutex verdict_mu;
     static std::unordered_map<std::string, bool> verdicts;   // (request identity -> dominated; under verdict_mu)
     const auto identity = plan::request_identity(requests[0]);
@@ -763,24 +767,29 @@ std::vector<StageResourcePlan> sdxl_unet_plans(const Gpu& card, const plan::Plan
         std::lock_guard lock(verdict_mu);
         if (const auto found = verdicts.find(identity); found != verdicts.end()) known = found->second;
     }
-    if (known && *known) return plan::plan_stage(requests[0]);
-    auto answers = plan::plan_each(requests);
-    auto plans = std::move(answers[0]);
-    // (no native answer: nothing is offered, as before; the tiled request was asked beside it for nothing)
-    if (plans.empty()) return plans;
-    bool dominated = known.value_or(true);
-    if (!known) {
-        for (const auto& native : plans.front().attention_plans) {
-            const auto tiled = prepare_attention(card.cuda_index(), native->geometry(), 128);
-            if (tiled->workspace_bytes() < native->workspace_bytes()) { dominated = false; break; }
-        }
+    if (known && !*known) {
+        auto answers = plan::plan_each(requests);
+        auto plans = std::move(answers[0]);
+        if (plans.empty()) return plans;   // (no native answer: nothing is offered)
+        plans.insert(plans.end(), std::make_move_iterator(answers[1].begin()), std::make_move_iterator(answers[1].end()));
+        return plans;
+    }
+    auto plans = plan::plan_stage(requests[0]);
+    if (plans.empty() || known) return plans;
+    bool dominated = true;
+    for (const auto& native : plans.front().attention_plans) {
+        const auto tiled = prepare_attention(card.cuda_index(), native->geometry(), 128);
+        if (tiled->workspace_bytes() < native->workspace_bytes()) { dominated = false; break; }
+    }
+    {
         std::lock_guard lock(verdict_mu);
         // (bounded: forgotten whole, each then decided again from its native answer)
         if (verdicts.size() >= 4096) verdicts.clear();
         verdicts[identity] = dominated;
     }
-    if (!dominated)
-        plans.insert(plans.end(), std::make_move_iterator(answers[1].begin()), std::make_move_iterator(answers[1].end()));
+    if (dominated) return plans;
+    auto tiled = plan::plan_stage(requests[1]);
+    plans.insert(plans.end(), std::make_move_iterator(tiled.begin()), std::make_move_iterator(tiled.end()));
     return plans;
 }
 }  // namespace

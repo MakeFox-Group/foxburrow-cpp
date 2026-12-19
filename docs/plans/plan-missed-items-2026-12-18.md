@@ -607,6 +607,16 @@ Work is engine-first within a tier so one build and one test round cover as much
       (3) "asked" was counted once a stage and "built" once a card: both once a card now.
       OPEN to read after the next build: `sdxl_esrgan` ahead `no_plan` 2 (its planner returned nothing
       while the decode ran).
+    - REGRESSION FOUND 12-18 18:39, on prod's jobs on glucose (build fae5f1d5, 18:25 to 18:39): SDXL jobs
+      waited 19 s at the median (77 ms in the hour before); `denoise_base` plan builds took 14 to 127 s
+      (1.2 to 4 s before). Cause: step 3 (and audit 1's F7 rewrite) asked the tiled-attention request
+      beside the native one at every new size (`plan_each`), where the old code traced it only when
+      tiling the attention saves workspace; its trace is 0.7 to 2.0 million operators against 0.2 to
+      0.5 million. `plan_trace_dir` (set for T1) added its inline re-trace on top. FIXED: native first,
+      the verdict from its answer, the tiled request only if it can win; both at once only where the
+      verdict is already "offered". Glucose restarted 18:39 without `plan_trace_dir`; the fix is in the
+      second build. LESSON for 2.4 A: fan-out is for alternatives that are all offered; an alternative
+      that is usually dropped is asked after the one that decides it.
     - T5 (first reading, same run, prod's SDXL traffic): probes `sdxl_denoise_base` queued 12, traced 9.
     - OWED: step 9's measurement, a second build with the fixes above, T2 to T8.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan

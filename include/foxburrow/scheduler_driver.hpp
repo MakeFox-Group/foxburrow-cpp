@@ -404,12 +404,17 @@ private:
     };
     static constexpr int kAheadUnpreparedAsks = 5;
     std::unordered_map<StageId, AskedAhead> asked_ahead_;
-    // What a stage not placed yet will publish in `slot`, as its own builds planned it: the output every
-    // plan of every answer in its book declares alike, on the first card (`first_cuda` before the others)
-    // whose build of it has ended; or, with no build at all, the output the stage itself declares
-    // (Stage::declared_output). None when it has neither, or its plans differ or declare none.
-    // (tick thread.)
-    std::optional<std::pair<PlannedOutput, int>> planned_output_of(const Stage& producer, int slot, int first_cuda);
+    // What a stage not placed yet will publish in `slot`: the output the stage itself declares
+    // (Stage::declared_output), else as its own builds planned it: the output that every plan declaring the
+    // slot, of every answer in its book, lays out alike (sizes, strides, offset, element type, host or card;
+    // a stage's book also holds the answers of requests that publish nothing, and alternatives whose storage
+    // is asked a little differently), on the first card (`first_cuda` before the others) whose build of it has
+    // ended. None otherwise, and `why` says which: "producer_not_planned" (no build of it has ended),
+    // "producer_outputs_undeclared" (no plan declares the slot), "producer_plans_differ". (tick thread.)
+    std::optional<std::pair<PlannedOutput, int>> planned_output_of(const Stage& producer, int slot, int first_cuda,
+                                                                   std::string_view& why);
+    // (tick thread only) The pending stages whose chain stopped at a producer, said once each with the reason.
+    std::unordered_set<std::string> ahead_chain_noted_;
     // Placement read `composite` whole on `cuda`: its builds are no longer in a row. Any thread.
     void read_detached(const std::string& key);
     // Gives `composite` (of `width` members) the book its key's last build on each card made. Any thread.
@@ -428,6 +433,7 @@ private:
     struct CohortAsked {
         std::chrono::steady_clock::time_point first, next;
         std::chrono::milliseconds wait{100};
+        std::string said{};   // (what came of the last ask, said when it changes)
     };
     static constexpr std::chrono::milliseconds kCohortAheadLongestWait{1600};
     std::unordered_map<std::string, CohortAsked> cohort_ahead_asked_;

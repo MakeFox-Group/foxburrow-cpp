@@ -1480,9 +1480,19 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                     const auto state = producer->second->state();
                     if (state == StageState::Pending || state == StageState::Ready) {
                         // (not placed yet: what its own build, made ahead or just now, planned for the slot)
-                        const auto planned = planned_output_of(*producer->second, ref.slot, job_cuda);
+                        std::string_view why;
+                        const auto planned = planned_output_of(*producer->second, ref.slot, job_cuda, why);
                         // (a picture's place is host memory; a device output's card must be known)
-                        if (!planned || (!planned->first.host && planned->second < 0)) { eligible = false; break; }
+                        if (!planned || (!planned->first.host && planned->second < 0)) {
+                            // (said once a stage and reason, GET /plan ahead: where a job's chain stops)
+                            if (!planned && why != "producer_not_planned") {
+                                if (ahead_chain_noted_.size() >= 4096) ahead_chain_noted_.clear();
+                                if (ahead_chain_noted_.insert(stage->id() + "|" + std::string(why)).second)
+                                    plan::count_ahead(stage->op_tag(), why);
+                            }
+                            eligible = false;
+                            break;
+                        }
                         try {
                             inputs[index] = fb::phantom_input(planned->first, planned->first.host ? torch::Device(torch::kCPU)
                                 : torch::Device(torch::kCUDA, static_cast<c10::DeviceIndex>(planned->second)));
@@ -1853,9 +1863,11 @@ std::string SchedulerDriver::composite_key(const Stage& composite, int cuda, std
 }
 
 std::optional<std::pair<PlannedOutput, int>> SchedulerDriver::planned_output_of(const Stage& producer, int slot,
-                                                                                int first_cuda) {
+                                                                                int first_cuda,
+                                                                                std::string_view& why) {
     // (a picture in host memory is the stage's to say, with no plan)
     if (auto declared = producer.declared_output(slot)) return std::pair{std::move(*declared), first_cuda};
+    why = "producer_not_planned";
     std::vector<int> cards;
     {
         std::lock_guard lock(plan_mu_);
@@ -1868,6 +1880,10 @@ std::optional<std::pair<PlannedOutput, int>> SchedulerDriver::planned_output_of(
     std::ranges::sort(cards);
     cards.erase(std::unique(cards.begin(), cards.end()), cards.end());
     std::ranges::stable_partition(cards, [first_cuda](int cuda) { return cuda == first_cuda; });
+    const auto laid_alike = [](const PlannedOutput& a, const PlannedOutput& b) {
+        return a.sizes == b.sizes && a.strides == b.strides && a.storage_offset == b.storage_offset &&
+               a.dtype == b.dtype && a.host == b.host;
+    };
     for (const auto cuda : cards) {
         const auto book = producer.plan_book(cuda);
         if (!book) continue;
@@ -1876,14 +1892,15 @@ std::optional<std::pair<PlannedOutput, int>> SchedulerDriver::planned_output_of(
         for (const auto& [memo_key, answer] : book->answers) {
             for (const auto& plan : answer.plans) {
                 const auto declared = std::ranges::find(plan.outputs, slot, &PlannedOutput::slot);
-                if (declared == plan.outputs.end()) alike = false;
-                else if (!output) output = &*declared;
-                else if (!(*output == *declared)) alike = false;
+                if (declared == plan.outputs.end()) continue;
+                if (!output) output = &*declared;
+                else if (!laid_alike(*output, *declared)) alike = false;
                 if (!alike) break;
             }
             if (!alike) break;
         }
         if (alike && output) return std::pair{*output, cuda};
+        why = alike ? "producer_outputs_undeclared" : "producer_plans_differ";
     }
     return std::nullopt;
 }
@@ -1918,6 +1935,17 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
             if (!fresh && entry->second.next > now) continue;   // (once a cohort and card)
             entry->second.next = never;
         }
+        // (what came of an ask, said when it is not what was said of this cohort last)
+        const auto say = [&](const std::string& what, std::string_view outcome) {
+            {
+                std::lock_guard lock(plan_mu_);
+                const auto entry = cohort_ahead_asked_.find(asked);
+                if (entry == cohort_ahead_asked_.end() || entry->second.said == outcome) return;
+                entry->second.said = outcome;
+            }
+            spdlog::info("[plan-build] cohort ahead ({}) cuda={} {}: {}", forecast ? "its members pending" : "at its barrier",
+                         cuda, what, outcome);
+        };
         const auto again = [&](std::chrono::milliseconds after) {
             std::lock_guard lock(plan_mu_);
             if (const auto entry = cohort_ahead_asked_.find(asked); entry != cohort_ahead_asked_.end())
@@ -1945,14 +1973,15 @@ void SchedulerDriver::plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>
             // (its key being built for another cohort: asked again shortly. Refused, the key given up until a
             //  cohort reads it -- this card has a lane and planning runs, or the pass had ended above: asked
             //  again after a second, by when one may have)
+            const auto composite_id = composite->id();
             switch (build_detached(composite, std::move(inputs), cuda, std::move(members), &asked)) {
-                case DetachedAsk::Queued: break;
-                case DetachedAsk::Busy: again(retry); break;
-                case DetachedAsk::Refused: again(std::chrono::seconds(1)); break;
+                case DetachedAsk::Queued: say(composite_id, "queued"); break;
+                case DetachedAsk::Busy: say(composite_id, "its key is being built"); again(retry); break;
+                case DetachedAsk::Refused: say(composite_id, "its key is given up until read"); again(std::chrono::seconds(1)); break;
             }
         } catch (const SdxlCohortUnavailable& unavailable) {
             // (a peer whose conditioning is not published yet)
-            spdlog::debug("[plan-build] cohort ahead not asked: {}", unavailable.what());
+            say("width " + std::to_string(width) + " led by " + stages.front()->id(), unavailable.what());
             again(retry);
         } catch (const std::exception& error) {
             // (nothing of a build made ahead may end the pass: said once, this cohort is not asked again)

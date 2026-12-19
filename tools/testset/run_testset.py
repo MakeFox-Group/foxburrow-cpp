@@ -806,29 +806,34 @@ def main():
                     seen += 1
                 acquisitions[job_id] += 1
                 held = active[cuda]
-                if key in held:
+                # (the run is judged, not the burrow's other traffic: an overlap counts when the run's own job is
+                #  on either side of it; two real jobs beside each other are not this run's finding)
+                own = job_id.startswith("testset-")
+                judged = {held_key: value for held_key, value in held.items()
+                          if own or held_key[0].startswith("testset-")}
+                if key in held and own:
                     assertion_failures.append(
                         f"duplicate reservation acquire for {job_id}@{attempt_id} "
                         f"on cuda:{cuda}: held {held[key]}, acquired {family}")
                 videos = {"h3", "ltx"}
                 images = {"sdxl", "sd15", "zimage", "flux2", "anima"}
-                if family in videos and any(value in videos for value in held.values()):
+                if family in videos and any(value in videos for value in judged.values()):
                     assertion_failures.append(
                         f"cuda:{cuda}: overlapping video reservations at {job_id}")
-                if ((family in videos and any(value in images for value in held.values()))
-                        or (family in images and any(value in videos for value in held.values()))):
+                if ((family in videos and any(value in images for value in judged.values()))
+                        or (family in images and any(value in videos for value in judged.values()))):
                     assertion_failures.append(
                         f"cuda:{cuda}: overlapping video/image reservations at {job_id}")
                 if (cfg.getboolean("assert_image_family_exclusion", False)
                         and family in images
-                        and any(value in images and value != family for value in held.values())):
+                        and any(value in images and value != family for value in judged.values())):
                     assertion_failures.append(
                         f"cuda:{cuda}: overlapping image families at {job_id}")
                 held[key] = family
                 # (the run's own concurrency: a real SDXL job beside it must not meet the floor for it)
                 peak_sdxl[cuda] = max(peak_sdxl[cuda],
-                                      sum(value == "sdxl" and job.startswith("testset-")
-                                          for (job, _), value in held.items()))
+                                      sum(value == "sdxl" and held_job.startswith("testset-")
+                                          for (held_job, _), value in held.items()))
             else:
                 releases[job_id] += 1
                 prior = active[cuda].get(key)

@@ -1785,8 +1785,13 @@ int main(int argc, char** argv) {
     // resolved once, against an empty catalog, and stayed wrong until restart:
     // `allow_models = sdxl_checkpoints` denied every model on the card, and a
     // hot-dropped model was never added to an existing allow set.
-    dispatcher.registry().set_on_inventory_settled(
-        [&dispatcher]() { dispatcher.finalize_model_gates(); });
+    // (one LoRA this burrow wrote changes only the loras group: nothing to redo for gates that do not
+    // name it)
+    dispatcher.registry().set_on_inventory_settled([&dispatcher](foxburrow::InventoryChange cause) {
+        if (cause == foxburrow::InventoryChange::LoraAdopted && !dispatcher.gates_name_group(foxburrow::kGroupLoras))
+            return;
+        dispatcher.finalize_model_gates();
+    });
 
     // Start NVML thermal/power probe per GPU. Drives the GpuThrottle
     // event (EXPECTATIONS.md §4 line 181). Silently no-ops on hosts

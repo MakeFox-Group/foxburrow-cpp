@@ -96,8 +96,6 @@ bool is_ascii_whitespace(unsigned char c) { return c == ' ' || c == '\t' || c ==
     return 0xFFFD;
 }
 
-
-
 }  // anonymous namespace
 
 const std::unordered_map<uint8_t, std::string>& ClipBPE::byte_to_unicode() {

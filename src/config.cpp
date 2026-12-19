@@ -499,7 +499,6 @@ std::string trim(std::string s) {
     return s;
 }
 
-
 std::vector<std::string> split_csv(const std::string& s) {
     std::vector<std::string> out;
     std::string cur;

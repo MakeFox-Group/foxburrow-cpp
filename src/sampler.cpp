@@ -92,7 +92,6 @@ const char* to_string(SigmaScheduler s) {
     return "?";
 }
 
-
 std::optional<SigmaScheduler> parse_scheduler(const std::string& s) {
     auto k = ascii_lower(s);
     if (k.empty() || k == "normal" || k == "default" || k == "linear" || k == "linspace")

@@ -220,7 +220,13 @@ std::string install_private_lora(const std::filesystem::path& source, const std:
             ready = held && held->sha256 == hashes->sha256_full;
         } else {
             std::filesystem::rename(partial, destination);
-            ready = adopt_written(destination, *hashes);
+            const auto adoption = adopt_written(destination, *hashes);
+            if (adoption == Adoption::Refused) {
+                // (a training's own result that is no LoRA: not kept among the LoRAs, and said)
+                std::filesystem::remove(destination, ec);
+                throw std::runtime_error("the trained file " + source.string() + " is not a LoRA");
+            }
+            ready = adoption == Adoption::Ready;
         }
     } catch (...) {
         std::filesystem::remove(partial, ec);

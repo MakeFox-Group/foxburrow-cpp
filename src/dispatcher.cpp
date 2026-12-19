@@ -2218,6 +2218,20 @@ void Dispatcher::finalize_model_gates(bool warn) {
     }
 }
 
+bool Dispatcher::gates_name_group(ModelGroup group) const {
+    for (const auto& w : workers_) {
+        if (!w) continue;
+        std::shared_lock lk(w->gpu_mu);
+        const auto& g = w->gpu;
+        // (the tokens as configured: captured at the first expansion, the lists themselves before it)
+        for (const auto* tokens : {g.models_raw_captured ? &g.allow_models_raw : &g.allow_models,
+                                   g.models_raw_captured ? &g.deny_models_raw : &g.deny_models})
+            for (const auto& token : *tokens)
+                if (model_group_from_wire(token) == group) return true;
+    }
+    return false;
+}
+
 GpuConfig Dispatcher::gpu_config(int worker_index) const {
     if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
         throw std::out_of_range("Dispatcher::gpu_config: index " +

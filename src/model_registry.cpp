@@ -1449,9 +1449,11 @@ void ModelRegistry::start() {
 void ModelRegistry::add_watch_tree_locked(const std::filesystem::path& dir) {
     // (a directory and every one below it: a tree made at once, as `mkdir -p ns/x/private` or a directory
     // moved in whole, has its inner directories before this watch can report them)
+    // (a directory that cannot be read is passed over, not the end of the walk)
     add_watch_locked(dir);
     std::error_code ec;
-    for (std::filesystem::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+    for (std::filesystem::recursive_directory_iterator it(dir, std::filesystem::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec))
         if (std::error_code dec; it->is_directory(dec)) add_watch_locked(it->path());
 }
 
@@ -2798,7 +2800,7 @@ void ModelRegistry::report_hash_progress() {
     }
 }
 
-void ModelRegistry::set_on_inventory_settled(std::function<void()> cb) {
+void ModelRegistry::set_on_inventory_settled(std::function<void(InventoryChange)> cb) {
     {
         std::lock_guard lk(settled_mu_);
         on_inventory_settled_ = std::move(cb);
@@ -2811,7 +2813,7 @@ void ModelRegistry::set_on_inventory_settled(std::function<void()> cb) {
     if (discovery_complete()) fire_inventory_settled();
 }
 
-void ModelRegistry::fire_inventory_settled() {
+void ModelRegistry::fire_inventory_settled(InventoryChange cause) {
     // settled_mu_ is HELD ACROSS cb(), deliberately.
     //
     // Copying the callback and dropping the lock let set_on_inventory_settled(nullptr)
@@ -2836,7 +2838,7 @@ void ModelRegistry::fire_inventory_settled() {
     // into that loop and kill the worker for the rest of the process, taking
     // hashing or live model discovery with it.
     try {
-        cb();
+        cb(cause);
     } catch (const std::exception& ex) {
         spdlog::error("registry: inventory-settled callback threw ({}) — "
                       "model gates may be stale until the next change", ex.what());
@@ -3163,7 +3165,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
 }
 
 std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) const {
-    const std::string lname = ascii_lower(std::string(name));
+    const std::string lname = ascii_lower(name);
     {
         std::shared_lock lock(mu_);
         auto it = ckpt_by_lname_.find(lname);
@@ -3196,7 +3198,7 @@ std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) 
 }
 
 std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name, std::string_view ns) const {
-    const std::string lname = ascii_lower(std::string(name));
+    const std::string lname = ascii_lower(name);
     std::shared_lock lock(mu_);
     if (!ns.empty())
         if (auto it = lora_by_lname_.find(index_key(ns, lname)); it != lora_by_lname_.end()) return *it->second;
@@ -3206,7 +3208,7 @@ std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name, std::s
 }
 
 std::optional<ModelEntry> ModelRegistry::find_lora_by_sha256(std::string_view sha256, std::string_view ns) const {
-    const std::string h = ascii_lower(std::string(sha256));
+    const std::string h = ascii_lower(sha256);
     std::shared_lock lock(mu_);
     for (const auto& key : {index_key(ns, h), h}) {
         if (auto it = by_sha256_.find(key); it != by_sha256_.end() && it->second->kind == ModelKind::LoRA)
@@ -3368,8 +3370,8 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
                                                 std::string_view new_stem,
                                                 bool do_disk_rename, std::string_view ns)
 {
-    const std::string lold = index_key(ns, ascii_lower(std::string(old_stem)));
-    const std::string lnew = index_key(ns, ascii_lower(std::string(new_stem)));
+    const std::string lold = index_key(ns, ascii_lower(old_stem));
+    const std::string lnew = index_key(ns, ascii_lower(new_stem));
 
     std::filesystem::path old_path, new_path;
     std::string new_name, sha256;               // captured under lock, used after
@@ -3676,7 +3678,7 @@ ModelRegistry::PrivateLoras ModelRegistry::private_loras(const Viewer& viewer) c
 
 std::vector<std::filesystem::path> ModelRegistry::private_lora_files(std::string_view sha256,
                                                                     const Viewer& viewer) const {
-    const std::string wanted = ascii_lower(std::string(sha256));
+    const std::string wanted = ascii_lower(sha256);
     std::vector<std::filesystem::path> files;
     std::shared_lock lock(mu_);
     for (const auto& [_, e] : by_path_) {
@@ -3685,7 +3687,6 @@ std::vector<std::filesystem::path> ModelRegistry::private_lora_files(std::string
     }
     return files;
 }
-
 
 std::vector<ModelEntry> ModelRegistry::list_loras_of_arch(std::optional<ModelFamily> arch,
                                                           const Viewer& viewer) const {
@@ -3856,9 +3857,10 @@ std::optional<ModelEntry> ready_file(const std::filesystem::path& path) {
     return registry ? registry->ready_file(path) : std::nullopt;
 }
 
-bool adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes) {
+Adoption adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes) {
     auto* registry = g_unit_registry.load(std::memory_order_acquire);
-    return registry && registry->adopt_written(file, hashes);
+    // (a tool with no registry: nothing reads the file, so nothing makes it ready)
+    return registry ? registry->adopt_written(file, hashes) : Adoption::Reading;
 }
 
 bool known_file(const std::filesystem::path& path) {
@@ -3931,7 +3933,7 @@ bool ModelRegistry::under_moss_root(const std::filesystem::path& file) const {
     return under_root_prefixes(moss_root_prefixes(), file);
 }
 
-bool ModelRegistry::adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes) {
+Adoption ModelRegistry::adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes) {
     const std::string spelled = file.string();
     // (the root by visibility_of's rule, either spelling, and the file registered under the same one)
     const auto dir = std::find_if(lora_dirs_.begin(), lora_dirs_.end(), [&](const std::filesystem::path& d) {
@@ -3941,48 +3943,54 @@ bool ModelRegistry::adopt_written(const std::filesystem::path& file, const Safet
     });
     if (dir == lora_dirs_.end()) {
         spdlog::error("registry: {} was written by this burrow outside every LoRA directory: not registered", spelled);
-        return false;
+        return Adoption::Refused;
     }
     const auto entry = [&]() -> std::shared_ptr<ModelEntry> {
         std::shared_lock lock(mu_);
         const auto it = by_path_.find(spelled);
         return it == by_path_.end() ? nullptr : it->second;
     };
-    // Ready as a LoRA with these bytes' hash: what the burrow may say is saved.
-    const auto ready_lora = [&](const ModelEntry& e) {
-        return e.status == HashStatus::Ready && e.kind == ModelKind::LoRA && e.sha256 == hashes.sha256_full;
+    // Ready as a LoRA with these bytes' hash: what the burrow may say is saved. Ready as anything else, or
+    // failed: never a LoRA. Anything else: still being read.
+    const auto outcome = [&](const ModelEntry& e) {
+        if (e.status == HashStatus::Ready)
+            return e.kind == ModelKind::LoRA && e.sha256 == hashes.sha256_full ? Adoption::Ready
+                 : e.kind == ModelKind::LoRA ? Adoption::Reading   // (another writer's bytes, re-read)
+                 : Adoption::Refused;
+        return e.status == HashStatus::Failed ? Adoption::Refused : Adoption::Reading;
     };
     auto e = entry();
     if (!e) {
         scan_file(*dir, false, ModelKind::LoRA, /*only_new=*/false, file, file.stem().string(), {}, &hashes);
         e = entry();
-        if (!e) return false;
+        if (!e) return Adoption::Refused;   // (scan_file refused the place: said there)
     }
     {
         // (found by the watcher first, still waiting for a hasher: it takes these hashes too)
         std::unique_lock lock(mu_);
         const auto it = by_path_.find(spelled);
-        if (it == by_path_.end() || it->second != e) return false;
-        if (e->status == HashStatus::Ready) return ready_lora(*e);
+        if (it == by_path_.end() || it->second != e) return Adoption::Reading;   // (replaced meanwhile)
+        if (e->status == HashStatus::Ready || e->status == HashStatus::Failed) return outcome(*e);
         // (another writer's file under the same name, as two uploads of one private LoRA: not these
         // bytes, so not this caller's to vouch for; its own adoption or a hasher makes it Ready)
         if (e->status != HashStatus::Pending || !e->file_version ||
             !same_written_bytes(*e->file_version, hashes.file_version))
-            return false;
+            return Adoption::Reading;
         e->sha256 = hashes.sha256_full;
         e->sha256_data = hashes.sha256_data;
     }
     process_entry(e);   // (the header read and the classification; a queued copy of it is a no-op later)
-    bool ready = false;
+    auto adoption = Adoption::Reading;
     {
         std::shared_lock lock(mu_);
         const auto it = by_path_.find(spelled);
-        ready = it != by_path_.end() && it->second == e && ready_lora(*e);
+        if (it != by_path_.end() && it->second == e) adoption = outcome(*e);
     }
     // A file read here never reaches a hash queue's drain, where the per-card model gates are made again
-    // (an allow list of the loras group names it only then): made again now, as a removal does.
-    if (ready) fire_inventory_settled();
-    return ready;
+    // (an allow list of the loras group names it only then): made again now, as a removal does. Not
+    // before discovery is complete: the walk's own settle makes them then.
+    if (adoption == Adoption::Ready && discovery_complete()) fire_inventory_settled(InventoryChange::LoraAdopted);
+    return adoption;
 }
 
 ReadySnapshot ModelRegistry::ready_snapshot(const Viewer& viewer) const {

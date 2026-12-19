@@ -78,9 +78,8 @@ bool contains(const Json& haystack, std::string_view needle) {
     return false;
 }
 
-// ASCII case mapping. Python maps all of Unicode; tool schemas and their type
-// names are ASCII, and the parity corpus is what proves the shapes in use.
-
+// (ASCII case mapping, ascii_case.hpp: Python maps all of Unicode; tool schemas and their type names are
+// ASCII, and the parity corpus is what proves the shapes in use.)
 
 // Jinja `dictsort`: by key, case-insensitively, stable (equal keys keep their
 // insertion order, as Python's sort does).

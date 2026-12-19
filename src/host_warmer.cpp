@@ -32,7 +32,8 @@ constexpr std::size_t kRingMax = 16;
 // lowercases in find_checkpoint; the bot compares OrdinalIgnoreCase). rank_of_ is
 // the one join that was not, and video is the one family whose pool label is the
 // raw claim string rather than the on-disk stem, so a settings row that differs in
-// case only made the whole map inert behind a successful ack.
+// case only made the whole map inert behind a successful ack: every rank_of_ key
+// and every lookup in it is ascii_lower'd (ascii_case.hpp).
 
 // A read that failed recently is not re-kicked for this long; the next CLAIM
 // for it is accepted instead, so the job fails through its prep with the real

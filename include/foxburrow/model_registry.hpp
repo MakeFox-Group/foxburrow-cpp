@@ -380,6 +380,19 @@ struct Viewer {
 // Where a path is visible: its namespace, whether it is a private LoRA, and whether its place is one
 // a file may have at all (a directory under ns/ that is no valid name, or a file directly in ns/, is
 // refused: not registered).
+// What a settle callback is told moved (ModelRegistry::set_on_inventory_settled).
+enum class InventoryChange {
+    Settled,       // the discovery walk, a hash drain, a sweep, a removal
+    LoraAdopted,   // one LoRA this burrow wrote, Ready by adopt_written
+};
+
+// What adopt_written made of a file this burrow wrote.
+enum class Adoption {
+    Ready,     // a Ready LoRA with these bytes' hash
+    Reading,   // a hasher, or another writer's adoption, is reading it: the inventory says when it is ready
+    Refused,   // its bytes are no LoRA (Ready as another kind), or its header could not be read: never a LoRA
+};
+
 struct Visibility {
     std::string ns;
     bool is_private = false;
@@ -763,8 +776,9 @@ public:
     // `hashes.file_version` is the version they were computed at; a link or rename since moves only
     // the change time. Returns whether the file is Ready with that hash (false: it is being read by a
     // hasher already, another writer's file under the name, or its bytes are no LoRA; the inventory says when it is
-    // ready). An adopted file that is Ready makes the per-card model gates again (fire_inventory_settled).
-    bool adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes);
+    // ready). An adopted file that is Ready makes the per-card model gates again (fire_inventory_settled,
+    // LoraAdopted) once discovery is complete (before, the walk's own settle does).
+    Adoption adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes);
     // The registry's state at one moment (ReadySnapshot).
     ReadySnapshot ready_snapshot(const Viewer& viewer = {}) const;
 
@@ -864,12 +878,15 @@ public:
     //
     // Runs on a hasher thread with no registry lock held. Exceptions are caught
     // and logged rather than allowed to kill the hasher.
-    void set_on_inventory_settled(std::function<void()> cb);
+    // The cause says what moved: a settle of the catalogue, or one LoRA this burrow wrote and adopted
+    // (adopt_written), which changes nothing but the loras group (a consumer whose gates do not name
+    // that group has nothing to redo for it).
+    void set_on_inventory_settled(std::function<void(InventoryChange)> cb);
 
 private:
-    void fire_inventory_settled();
+    void fire_inventory_settled(InventoryChange cause = InventoryChange::Settled);
     std::mutex            settled_mu_;
-    std::function<void()> on_inventory_settled_;
+    std::function<void(InventoryChange)> on_inventory_settled_;
 
     // Returns the FpCache for a directory, creating + loading it on first
     // use. Caches live in the same directory as the file (e.g.
@@ -1060,7 +1077,7 @@ void set_unit_registry(ModelRegistry* registry);
 std::optional<ModelEntry> ready_unit(ModelKind kind, std::string_view name);   // nullopt: unknown or not ready
 std::vector<std::string> ready_unit_names(ModelKind kind);
 std::optional<ModelEntry> ready_file(const std::filesystem::path& path);   // (ModelRegistry::ready_file)
-bool adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes);   // (ModelRegistry::adopt_written)
+Adoption adopt_written(const std::filesystem::path& file, const SafetensorsHashes& hashes);   // (ModelRegistry::adopt_written)
 // (ModelRegistry::known_file; in a tool that has no registry, whether the file is on the disk)
 bool known_file(const std::filesystem::path& path);
 // THE unit a request that names none is given: the kind's usual one when it is ready (RealESRGAN_x2plus for

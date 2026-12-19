@@ -286,6 +286,8 @@ public:
     // until restart. `warn` suppresses the "not a known model or group" diagnostic
     // for that first, deliberately-premature pass.
     void finalize_model_gates(bool warn = true);
+    // Whether any card's allow_models or deny_models names this group (as configured, before expansion).
+    bool gates_name_group(ModelGroup group) const;
 
     // Prepares the host sources of pinned/preload upscalers and background
     // removers. Called once from main, post-carve and post-staging-rings,

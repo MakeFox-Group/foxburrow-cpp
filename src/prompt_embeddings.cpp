@@ -13,7 +13,6 @@
 #include <memory>
 #include <stdexcept>
 
-
 namespace foxburrow {
 
 namespace {
@@ -21,7 +20,6 @@ namespace {
 constexpr int kMaxVectors = 75;               // what one 75-token chunk can hold
 constexpr std::uint64_t kMaxHeaderBytes = 16 * 1024 * 1024;
 constexpr std::uintmax_t kMaxFileBytes = kMaxPromptEmbeddingBytes;
-
 
 std::vector<char> read_file(const std::filesystem::path& path) {
     const auto size = std::filesystem::file_size(path);

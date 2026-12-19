@@ -1867,8 +1867,10 @@ private:
             }
             // (the default namespace's renames and this one's: new name -> {old name, sha256})
             std::map<std::string, std::pair<std::string, std::string>> renames;
+            // (this namespace's own rename wins over the default's to the same new name in one frame)
             for (const auto& [key, info] : renamed)
-                if (key.first.empty() || key.first == ns) renames.emplace(key.second, info);
+                if (key.first == ns) renames.insert_or_assign(key.second, info);
+                else if (key.first.empty()) renames.emplace(key.second, info);
 
             // PRIVATE LoRAs travel as hashes only (private_loras below): a name
             // that is one now, or was one when this loop last looked, is in
@@ -5224,7 +5226,8 @@ void write_http(tcp::socket& socket, Message& message, beast::error_code& ec) {
 // with a final status instead (a LoRA already present, a refusal) sends none. Called
 // by an upload handler just before it reads the body.
 void continue_if_expected(tcp::socket& socket, const http::request<http::empty_body>& req, beast::error_code& ec) {
-    if (!beast::iequals(req[http::field::expect], "100-continue")) return;
+    // (an HTTP/1.0 request's Expect is ignored: RFC 9110 10.1.1)
+    if (req.version() < 11 || !foxburrow::ascii_iequals(req[http::field::expect], "100-continue")) return;
     http::response<http::empty_body> r{http::status::continue_, req.version()};
     write_http(socket, r, ec);
 }
@@ -5381,10 +5384,17 @@ bool handle_lora_upload(Dispatcher& dispatcher,
         return keep_alive;
     }
     std::filesystem::remove(tmp, fec);
-    // READY WHEN SAID TO BE STORED: registered with the hashes just computed and read at once. Not
-    // ready (its bytes are no LoRA, or a hasher took it first): "hashing", as before, and the
-    // inventory says when it is.
-    const bool ready = foxburrow::adopt_written(dest, *hashes);
+    // READY WHEN SAID TO BE STORED: registered with the hashes just computed and read at once. Still
+    // being read (a hasher took it first): "hashing", as before, and the inventory says when it is
+    // ready. Bytes that are no LoRA (a checkpoint, an embedding) are not kept under a LoRA's name.
+    const auto adoption = foxburrow::adopt_written(dest, *hashes);
+    if (adoption == foxburrow::Adoption::Refused) {
+        std::filesystem::remove(dest, fec);
+        spdlog::warn("http[{}] lora upload '{}' refused: its bytes are no LoRA", conn_id, name);
+        send(http::status::unprocessable_entity, keep_alive, err_json("the upload is not a LoRA", "bad_file"));
+        return keep_alive;
+    }
+    const bool ready = adoption == foxburrow::Adoption::Ready;
     spdlog::info("http[{}] lora upload '{}' ({:.1f} MiB) -> {} ({})",
                  conn_id, name, total / 1048576.0, dest.string(), ready ? "ready" : "not ready yet");
     nlohmann::json ok;
@@ -5498,7 +5508,8 @@ bool handle_private_lora_upload(tcp::socket& socket,
     }
     // Publish without clobber. EEXIST means a concurrent upload of the same
     // content landed first, which is the same bytes by construction.
-    if (::link(tmp.c_str(), dest.c_str()) != 0 && errno != EEXIST) {
+    const bool linked = ::link(tmp.c_str(), dest.c_str()) == 0;
+    if (!linked && errno != EEXIST) {
         const int e = errno;
         std::filesystem::remove(tmp, fec);
         send(http::status::internal_server_error, keep_alive,
@@ -5507,8 +5518,16 @@ bool handle_private_lora_upload(tcp::socket& socket,
     }
     std::filesystem::remove(tmp, fec);
     // READY WHEN SAID TO BE SAVED: registered with the hashes just verified and read at once (a
-    // concurrent upload's file, linked first, is the same bytes and answers by its own entry).
-    const bool ready = foxburrow::adopt_written(dest, *hashes) || foxburrow::ready_file(dest).has_value();
+    // concurrent upload's file, linked first, is the same bytes and answers by its own entry). Bytes
+    // that are no LoRA are not kept among the private LoRAs (this upload's own file only).
+    const auto adoption = foxburrow::adopt_written(dest, *hashes);
+    if (adoption == foxburrow::Adoption::Refused) {
+        if (linked) std::filesystem::remove(dest, fec);
+        spdlog::warn("http[{}] {} upload {} refused: its bytes are no LoRA", conn_id, what, sha256);
+        send(http::status::unprocessable_entity, keep_alive, err_json("the upload is not a LoRA", "bad_file"));
+        return keep_alive;
+    }
+    const bool ready = adoption == foxburrow::Adoption::Ready || foxburrow::ready_file(dest).has_value();
     spdlog::info("http[{}] {} upload {} ({:.1f} MiB) -> {} ({})",
                  conn_id, what, sha256, total / 1048576.0, dest.string(), ready ? "ready" : "not ready yet");
     nlohmann::json ok;
@@ -6304,7 +6323,8 @@ void handle_one_request(
             }
             // THE ASKING NAMESPACE (request_namespace): every route below answers in it, the WebSocket
             // upgrade's included. One that is no name is refused here, before a body is read: never
-            // served as the default.
+            // served as the default. (The LLM routes, answered above, have no namespace: they read no
+            // file of any.)
             const auto request_ns = request_namespace(hparser.get());
             if (!request_ns) {
                 auto r = make_error_response(hparser.get().version(), false, http::status::bad_request,
@@ -8524,7 +8544,9 @@ void handle_one_request(
     // and the reset can destroy the answer before the client has read it (the client sees a broken
     // pipe, not the answer). The rest is read and dropped until the client closes, for a few seconds
     // at most; a client that has read its answer closes at once.
-    if (socket.is_open()) {   // (not a socket handed to a WebSocket session)
+    // (not a socket handed to a WebSocket session; not while the server is stopping, which waits for this
+    // thread)
+    if (socket.is_open() && !stopping.load(std::memory_order_relaxed)) {
         try {
             foxburrow::SocketDeadline linger(socket, std::chrono::seconds(kLingerSeconds));
             std::array<char, 64 * 1024> drop;

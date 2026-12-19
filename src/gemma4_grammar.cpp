@@ -116,7 +116,6 @@ std::string reason(const std::exception& e) {
     return s;
 }
 
-
 // An object's members in the template's order (Jinja dictsort: by key,
 // case-insensitively, stable).
 std::vector<std::pair<std::string, const Json*>> sorted_members(const Json& object) {

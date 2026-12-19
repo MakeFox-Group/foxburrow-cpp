@@ -2,15 +2,14 @@
 
 // ModelBase / DeviceCopy / Model<Module> — one model, one master, N device copies.
 //
-// The tree has SIX caches that all mean "this thing is loaded": Cache<T> for
-// host files, Cache<Checkpoint> for materialised SDXL bags, ComponentModuleCache
-// and DeviceModuleCache for device modules (near-line-for-line twins of each
-// other), plus VAECache/UpscalerCache/TaggerCache/BgremoverCache layered on top.
-// Each keeps its own budget, its own LRU, its own single-flight latch and its own
-// GpuLedger token, and none of them can see the others. That is why the same
-// 161 MiB VAE file can be resident under forty different labels at once.
+// Every model kind is ONE class, Model<Module>, described by a LoadSpec (what it is: its typed kind, label,
+// dtype, load stage, streamed form) and a LoadRecipe (the steps in which it differs: its structure, how its
+// master reaches the device, a per-card finish). The one materialise is in model_loader.hpp, beside the door
+// every caller loads through (pooled_model, device_copy, component_on, the unit-kind helpers). It replaced six
+// caches that each meant "this thing is loaded", each with its own budget, LRU, single-flight latch and ledger
+// token, none able to see the others (plan 9.1).
 //
-// The split here is the one that was missing:
+// The split:
 //
 //   ModelBase   — the MASTER. Host-side, one per ContentKey, owned by a
 //                 ModelPool. Knows what it is and how big it is in RAM.

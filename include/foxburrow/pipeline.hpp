@@ -99,7 +99,7 @@ struct GenerateParams {
     std::string vae_override;
 
     // Per-request VAE compute dtype ("fp32"|"fp16"|"bf16"; empty = config
-    // default). Threaded into SdxlComponentOwner::set_vae_dtype_override.
+    // default). Folded into the prepared VAE's dtype by the dispatcher's SDXL preparation.
     std::string vae_dtype;
 
     // Per-request TEXT ENCODER override, as a bare FILENAME inside the family's

@@ -107,11 +107,6 @@ void drop_component(const ComponentPayloadHash& payload, torch::Device device, c
     if (const auto token = master->device_token_on(card)) card.unload_model(token);
 }
 
-bool resident_on(const ContentKey& key, const Gpu& card) {
-    const auto master = ModelCache::system().find(key);
-    return master && master->resident_on(card);
-}
-
 void require_preparation_thread(std::string_view what) {
     if (fb::ExecutionScope::current())
         throw std::logic_error(std::string(what) + " preparation cannot run inside a GPU execution");

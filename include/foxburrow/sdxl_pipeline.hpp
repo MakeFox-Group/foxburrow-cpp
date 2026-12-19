@@ -76,19 +76,13 @@ public:
     void set_vae_override(ModelSource vae);
     const ModelSource& current_vae_override() const { return vae_override_; }
 
-    // Per-request VAE compute-dtype override. nullopt → use the
-    // VAECache's configured default (fp16 standalone / bf16 embedded).
-    // Set by the SDXL pipeline from the request's `vae_dtype` API param.
-    void set_vae_dtype_override(std::optional<c10::ScalarType> dt) { vae_dtype_override_ = dt; }
-    std::optional<c10::ScalarType> vae_dtype_override() const { return vae_dtype_override_; }
-
     // Force-destroy all loaded components (used on shutdown).
     void invalidate_components();
 
     // Construct + load on first call; return the live module on subsequent
     // calls. Bumps the registry's last-used timestamp on every call.
-    // CLIP/UNet are owned per-checkpoint by this CM. VAE goes through the
-    // global VAECache (one (file, prefix, device) entry shared across
+    // CLIP/UNet are owned per-checkpoint by this CM. The VAE is the VAE
+    // kind's (vae_cache.hpp: one standalone master shared across
     // checkpoints), so get_vae() returns a value-typed handle — its
     // underlying impl is reference-counted internally.
     CLIPLEncoder&  get_clip_l();
@@ -296,7 +290,7 @@ public:
     bool has_clip_l() const { return clip_l_loaded_; }
     bool has_clip_g() const { return clip_g_loaded_; }
     bool has_unet()   const { return unet_loaded_; }
-    // VAE residency is tracked by the global VAECache + GpuLedger, not
+    // VAE residency is tracked by the VAE kind's master + residency, not
     // by this CM. has_vae() reflects whether we've SEEN a load through
     // this CM (i.e. tok_vae_ was last assigned to a still-valid token).
     bool has_vae()    const { return tok_vae_ != kNoTenant; }
@@ -382,15 +376,14 @@ private:
     std::shared_ptr<Life> life_ = std::make_shared<Life>();
     std::shared_ptr<const SDXLCheckpoint> sdxl_ckpt_;
     ModelSource vae_override_;
-    std::optional<c10::ScalarType>   vae_dtype_override_;
     std::string label_;   // e.g. checkpoint short-name
     double baked_evict_priority_ = 1.0;   // <1.0 → baked variants evict first
 
     std::shared_ptr<const struct PreparedSdxlWeights> prepared_unet_;
 
     // Module holders. Null when unloaded; populated by get_*(). VAE no
-    // longer lives here — it's served by the global VAECache (whether
-    // SafetensorsFile override-backed or SDXLCheckpoint embedded-backed).
+    // longer lives here — it's served by the VAE kind (whether
+    // standalone-file or checkpoint-embedded).
     CLIPLEncoder  clip_l_{nullptr};
     CLIPGEncoder  clip_g_{nullptr};
     SDXLUNet      unet_{nullptr};
@@ -559,9 +552,6 @@ public:
 
 
 private:
-    // Apply req.vae_dtype to the SdxlComponentOwner (empty → config default).
-    void apply_vae_dtype(const GenerateParams& req);
-
     const ClipBPE& bpe_;
 };
 

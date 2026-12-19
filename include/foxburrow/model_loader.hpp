@@ -309,8 +309,6 @@ DeviceCopy resident_component(const ComponentPayloadHash& payload, torch::Device
 void drop_component(const ComponentPayloadHash& payload, torch::Device device, c10::ScalarType dtype,
                     ModelSubkind kind);
 
-// Whether the master `key` names has a copy on `card` (VAECache::has_entry's replacement).
-bool resident_on(const ContentKey& key, const Gpu& card);
 
 // ---------------------------------------------------------------------------
 // Unit kinds: a model made from one Ready registry unit (the upscaler, the background remover, the two

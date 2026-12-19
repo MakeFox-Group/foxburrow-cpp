@@ -108,6 +108,10 @@ public:
         std::string vae_sdxl_default;
         std::string vae_sd15_default;
         std::string vae_zimage_default;
+        // [vae] standalone_dtype / embedded_dtype: the SDXL VAE's compute dtype for a standalone file and for a
+        // checkpoint's own (a request's vae_dtype overrides either).
+        c10::ScalarType vae_standalone_dtype = c10::kFloat;
+        c10::ScalarType vae_embedded_dtype   = c10::kFloat;
 
         int hasher_threads = 4;
         // [dirs] reconcile_minutes -- see DirsConfig. Passed straight through
@@ -315,53 +319,6 @@ public:
     // The Qwen3 tokenizer the Z-Image and Flux2 pipelines are built with (null when not loaded).
     const Qwen3Tokenizer* qwen_tokenizer() const noexcept { return qwen_tok_.get(); }
 
-    // Find an AUX-or-mixed device that has `model_name` listed in its
-    // pinned_models. Returns std::nullopt if no such card exists; caller
-    // should run locally on its current device.
-    //
-    // The hires-fix path uses this to hand ESRGAN off to a card where the
-    // upscaler is guaranteed to be warm (and where the small extra forward
-    // load doesn't fight with the UNet running on the primary).
-    std::optional<torch::Device> find_aux_for_model(const std::string& model_name) const;
-
-    // Unified placement picker. Returns the BEST device to load a model
-    // that needs `predicted_bytes` of VRAM at peak (weights + activations
-    // + workspace combined). Applies the same rules to any model kind:
-    //
-    //   Tier 1 — model already resident, idle (queue=0)
-    //   Tier 2 — model already resident, busy (still cheaper than reload)
-    //   Tier 3 — capability + enough FREE VRAM, no eviction needed
-    //   Tier 4 — capability + enough free+evictable to make room
-    //   (skip) — can't possibly fit, even after evicting everything
-    //
-    // `required_capability` filters by [GPU-...] capabilities (e.g.
-    // "upscale", "tags", "bgremove", "sdxl"). Empty string = no filter.
-    //
-    // `is_resident` is supplied by the caller — it knows which cache holds
-    // the model. E.g. for an upscaler `RealESRGAN_x2plus`:
-    //     [&](Device d) { return resident_on(key, Gpus::instance().card(d.index())); }
-    // with `key` the master's ContentKey (model_loader.hpp; the override VAE's likewise).
-    //
-    // `preferred_local` (optional) is the device the caller is already
-    // running on. If set, ties between Tier-1 candidates break in favor
-    // of the local device (zero PCIe transfer). Pass kCPU/empty to ignore.
-    //
-    // Returns std::nullopt only when no device meets even Tier 4 —
-    // i.e. the model genuinely doesn't fit anywhere in the fleet.
-    std::optional<torch::Device> find_placement_for(
-        std::size_t predicted_bytes,
-        std::optional<Capability> required_capability,
-        std::function<bool(torch::Device)> is_resident,
-        std::optional<torch::Device> preferred_local = std::nullopt) const;
-
-    // Thin wrappers around find_placement_for, supplied for the existing
-    // cross-GPU VAE handoff hook (VAEAuxFinder). Returns std::nullopt to
-    // stay local; returns a sibling device when handoff is preferable.
-    std::optional<torch::Device> find_vae_aux_device(
-        torch::Device local_device,
-        std::size_t predicted_bytes,
-        const std::string& vae_identity,
-        const std::string& vae_qualifier) const;
 
     // Snapshot for /status.
     ModelRegistry& registry() { return *registry_; }

@@ -2018,19 +2018,8 @@ void SDXLPipeline::set_bundle(Bundle bundle) {
     (*this).set_vae_override(std::move(bundle.vae));
 }
 
-// Per-request VAE compute-dtype override. Empty string → nullopt (use the
-// VAECache's configured default). Applied to the SDXLPipeline so the
-// VAE get()/decode/encode paths pick it up.
-void SDXLPipeline::apply_vae_dtype(const GenerateParams& req) {
-    std::optional<c10::ScalarType> dt;
-    if (!req.vae_dtype.empty())
-        dt = foxburrow::compute_dtype_from_string(req.vae_dtype, c10::kFloat);
-    (*this).set_vae_dtype_override(dt);
-}
-
 torch::Tensor SDXLPipeline::initial_vae_encode_only(const GenerateParams& req) {
     HandleScope handles{this};
-    apply_vae_dtype(req);
     if (!req.prepared_inpaint || !req.prepared_inpaint->encode_image.defined())
         throw std::logic_error("initial VAE stage has no prepared input pixels");
     const auto image = transfer_prepared_tensor(req.prepared_inpaint->encode_image.to(inference_dtype()), device());
@@ -2095,7 +2084,6 @@ SDXLPipeline::generate_batch_no_decode(const std::vector<BaseDenoiseBatchItem>& 
     }
 
     HandleScope handles{this};
-    apply_vae_dtype(first);
     torch::NoGradGuard no_grad;
     const auto device = this->device();
     const auto dtype = inference_dtype();
@@ -2326,7 +2314,6 @@ SDXLPipeline::generate_batch_no_decode(const std::vector<BaseDenoiseBatchItem>& 
 SDXLPipeline::PreDecodeResult
 SDXLPipeline::generate_base_no_decode(const GenerateParams& req,
                                       const EncodedPrompts* pre, const torch::Tensor& initial_latent) {
-    apply_vae_dtype(req);
     GenerateParams patched = req;
     const bool is_hires_job = req.wants_hires();
     patched.hires_upscale = 1.0f;
@@ -2456,7 +2443,6 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
     // held load pin gives the slot pins>0, so forget() DECLINED retirement
     // permanently: the exact D2 class, left open here.
     SDXLPipeline::HandleScope _handles{this};
-    apply_vae_dtype(req);
     // Don't unconditionally unload UNet+CLIPs. EXPECTATIONS §5(2)
     // requires "Maximise model residency. Models stay loaded until
     // something else needs the space." The VAE decode's
@@ -2552,7 +2538,6 @@ SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
                                    const GenerateParams& req)
 {
     SDXLPipeline::HandleScope handles{this};
-    apply_vae_dtype(req);
     const auto [width, height] = hires_ratio_size(req, 64);
     if (!req.wants_hires() || width != upscaled.width || height != upscaled.height)
         throw std::invalid_argument("hires VAE encode image does not match requested geometry");

@@ -1468,6 +1468,9 @@ int main(int argc, char** argv) {
     cfg.vae_sdxl_default   = vae_sdxl_default;
     cfg.vae_sd15_default   = vae_sd15_default;
     cfg.vae_zimage_default = vae_zimage_default;
+    // (a request's `vae_dtype` overrides either)
+    cfg.vae_standalone_dtype = foxburrow::compute_dtype_from_string(vae_standalone_dtype, c10::kFloat);
+    cfg.vae_embedded_dtype   = foxburrow::compute_dtype_from_string(vae_embedded_dtype,   c10::kFloat);
     cfg.hasher_threads = hasher_threads;
     cfg.reconcile_minutes = ini.dirs.reconcile_minutes;
     cfg.per_gpu = std::move(per_gpu);
@@ -1709,11 +1712,6 @@ int main(int argc, char** argv) {
     // ModelRegistry can attach before scanning. ----------------------
     foxburrow::EventBus bus;
 
-    // Configure VAE compute dtypes (fp16-fix VAE → fp16 by default, embedded
-    // → bf16). A per-request `vae_dtype` API param can still override these.
-    foxburrow::global_vae_cache().set_dtypes(
-        foxburrow::compute_dtype_from_string(vae_standalone_dtype, c10::kFloat),
-        foxburrow::compute_dtype_from_string(vae_embedded_dtype,   c10::kFloat));
     spdlog::info("VAE dtypes: standalone={} embedded={}",
                  vae_standalone_dtype, vae_embedded_dtype);
 

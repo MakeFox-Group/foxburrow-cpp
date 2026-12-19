@@ -1208,7 +1208,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // these bytes.
             //
             // A pin spans a STAGE; a module handle outlives one. The standalone
-            // VAE is held by VAECache across stages and shared by every lane on
+            // VAE is held by its master across stages and shared by every lane on
             // the card, so between two decodes its slot reads pins == 0 while
             // three live modules still point into it. Releasing on a pin count
             // alone handed that span to the next filler and tore a module being

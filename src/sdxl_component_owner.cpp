@@ -125,11 +125,10 @@ void SDXLPipeline::set_sdxl_checkpoint(std::shared_ptr<const SDXLCheckpoint> ckp
 
 void SDXLPipeline::set_vae_override(ModelSource vae) {
     if (vae_override_ == vae) return;
-    // VAE residency is the VAECache's concern; we just record which file
-    // should be served next time get_vae() is called. If a previous load
-    // through this CM is still in the cache, it stays loaded — another CM
-    // may still want it (multiple SDXL checkpoints can share an override
-    // VAE file). The cache's LRU evictor handles cleanup.
+    // VAE residency is the VAE kind's (vae_cache.hpp); we just record which file
+    // should be served next time get_vae() is called. A copy an earlier load
+    // made stays loaded — another pipeline may still want it (multiple SDXL
+    // checkpoints share an override VAE file). Residency evicts it.
     vae_override_ = std::move(vae);
     tok_vae_ = kNoTenant;
 }
@@ -164,7 +163,7 @@ namespace {
 // so a checkpoint switch reuses the stock encoders instead of re-loading them and
 // the scheduler's cross-checkpoint residency credit reflects a real reuse. The UNet
 // stays per-pipeline (its payload is unique — never shares). NOTE deviation from
-// register_load: no with_oom_recovery wrapper here (mirrors VAECache — the placement
+// register_load: no with_oom_recovery wrapper here (as the VAE kind — the placement
 // reservation covers the load; a true OOM propagates to the caller's recovery).
 
 // WAIT OUT AN IN-FLIGHT RETIREMENT before retrying a missed load pin.
@@ -605,13 +604,9 @@ LoraScope SDXLPipeline::access_clip_g(const std::string& want_sig) {
 }
 
 AutoencoderKL SDXLPipeline::get_vae() {
-    // Delegated to the global VAECache. Two flavors share the same cache:
-    //   override → keyed by SafetensorsFile*, qualifier=""
-    //   embedded → keyed by &SDXLCheckpoint::vae (Weights*), qualifier="embedded"
-    // The cache handles GpuLedger registration + measurement; pinning
-    // the source (SafetensorsFile or SDXLCheckpoint shared_ptr) is held in
-    // the entry so the VAE stays valid even if the upstream cache evicts
-    // the checkpoint while this VAE is still resident.
+    // The VAE kind (vae_cache.hpp): a standalone file's master keyed by its registered content, an embedded
+    // one by its checkpoint's VAE payload; the master holds the prepared bag, so the VAE stays valid while
+    // the checkpoint's own entry is evicted.
   // PIN-OR-RETRY — see get_clip_l. A displaced VAE decodes a wrong-but-
   // plausible image the tripwire cannot see; the retry re-fetches from the
   // cache (fresh copy once the raced eviction completes).
@@ -620,6 +615,8 @@ AutoencoderKL SDXLPipeline::get_vae() {
   const auto plan = StageResourcePlanScope::current();
   const bool streamed = plan && plan->streamed;
   for (int attempt = 0; ; ++attempt) {
+    // (the dtype CPU preparation funded the bag in: the request's, else the configured form's)
+    const auto dtype = prepared_unet_->vae_dtype;
     LoadedVAE handle;
     if (vae_override_) {
         // Name the VAE timing rows by the forced VAE itself (not the checkpoint) — the gpu_runner
@@ -628,13 +625,11 @@ AutoencoderKL SDXLPipeline::get_vae() {
         // (img2img init encode during a denoise), which relabeled every later row of that stage —
         // job 31956731 (lactose) logged LOAD_UNET and DENOISE_BASE rows as "sdxl-vae-fp16-fix".
         set_stage_vae_model(vae_override_->path().stem().string());
-        handle = global_vae_cache().get(
-            vae_override_, "", device_, label_, vae_dtype_override_,
-            prepared_unet_->vae_representation, streamed, lane_slot());
+        handle = vae_on(payload_hash_of(vae_override_.content_tag() + ":vae"), /*standalone=*/true, device_,
+            label_, dtype, prepared_unet_->vae_representation, streamed, lane_slot());
     } else if (sdxl_ckpt_ && sdxl_ckpt_->vae) {
-        handle = global_vae_cache().get_embedded(
-            sdxl_ckpt_, device_, label_, vae_dtype_override_,
-            prepared_unet_->vae_representation, streamed, lane_slot());
+        handle = vae_on(sdxl_ckpt_->vae_payload.valid() ? sdxl_ckpt_->vae_payload : component_payload(*sdxl_ckpt_->vae),
+            /*standalone=*/false, device_, label_, dtype, prepared_unet_->vae_representation, streamed, lane_slot());
     } else {
         throw std::runtime_error(
             "SDXLPipeline::get_vae: no override VAE and no embedded VAE "

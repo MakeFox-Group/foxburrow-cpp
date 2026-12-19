@@ -535,8 +535,9 @@ std::vector<int> vae_tile_ladder(const GenerateParams& request, int width, int h
     return tiles;
 }
 
-void Stage::probe_resource_plans(const Gpu&, const std::vector<torch::Tensor>&, const plan::PlanProbe&) const {
-    throw plan::PlanProbeRefused("no_explicit_planner");
+void Stage::probe_resource_plans(const Gpu& card, const std::vector<torch::Tensor>& inputs,
+                                 const plan::PlanProbe&) const {
+    (void)resource_plans(card, inputs);
 }
 
 std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(

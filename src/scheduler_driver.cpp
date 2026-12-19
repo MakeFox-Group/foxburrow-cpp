@@ -1425,20 +1425,13 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 std::vector<torch::Tensor> inputs;
                 try { inputs = stage->retained_inputs(bus_); } catch (...) { continue; }
                 bool eligible = inputs.size() == stage->inputs().size(), phantoms = false;
-                // Every preparation done (a control dependency of role Prep: its weights' host preparation,
-                // its job's load stages): what they publish is published only then, and its planner reads it.
-                // (glucose 12-18, T1: asked on its inputs alone, the MOSS, Anima, H3 and LTX sampling stages
-                // were planned before their weights were prepared, and every such build failed.)
-                // (a control dependency that is a stage of the chain itself, running now, as an input's
-                // producer is: nothing it prepares is the planner's; second build 12-18: required Done too,
-                // no MOSS, Anima, H3 or LTX stage was asked ahead at all)
-                for (const auto& ref : stage->after()) {
-                    const auto before = by_id.find(ref.producer_stage_id);
-                    if (before == by_id.end()) { eligible = false; break; }
-                    const auto state = before->second->state();
-                    const bool prepares = before->second->role() == StageRole::Prep;
-                    if (state != StageState::Done && (prepares || state != StageState::Running)) { eligible = false; break; }
-                }
+                // (No rule on its control dependencies: a stage's own host preparation, GenerateStageStoragePrep,
+                // is itself held until the stage's producers are done, declare_after_target, so "every
+                // preparation done" is never true ahead: builds 2 and 3 of 12-18 asked no MOSS, Anima, H3
+                // or LTX stage at all. A planner that needs what that preparation publishes says so,
+                // PlannedBeforePreparation: `not_prepared`, quiet, and the stage is planned when ready, as
+                // always. A planner that needs only what earlier jobs left prepared, a VAE's or an
+                // encoder's cached source, is planned ahead: the decode and finalize stages.)
                 std::string_view unavailable;
                 for (std::size_t index = 0; eligible && index < inputs.size(); ++index) {
                     const auto& ref = stage->inputs()[index];
@@ -1830,9 +1823,11 @@ void SchedulerDriver::plan_worker() {
                 std::vector<PlanTask> chosen;
                 // (nothing thrown here may end the worker or leave the count of running probes standing)
                 if (wanted) try {
-                    for (auto& sizes : plan::binding_history(choice.family, choice.op, choice.symbols)) {
+                    for (auto& [sizes, asked_shape] : plan::binding_history(choice.family, choice.op, choice.symbols)) {
                         if (chosen.size() >= kProbesPerBuild) break;
                         if (std::ranges::find(choice.built, sizes) != choice.built.end()) continue;
+                        // (the job's own shape plans the job's own sizes: nothing to probe)
+                        if (asked_shape.empty() || asked_shape == choice.shape) continue;
                         // (a size that ran, or is queued, takes none of the build's places: the sizes
                         //  after it in the history are reached)
                         {
@@ -1850,6 +1845,7 @@ void SchedulerDriver::plan_worker() {
                         probe->keys = choice.keys;
                         probe->symbols = choice.symbols;
                         probe->bindings = std::move(sizes);
+                        probe->shape = std::move(asked_shape);
                         PlanTask probing{task.stage, task.lane, task.inputs, PlanTaskClass::Probe};
                         probing.probe_id = id_of(choice.keys.front(), probe->bindings);
                         probing.probe = std::move(probe);
@@ -1890,7 +1886,7 @@ void SchedulerDriver::plan_worker() {
             // One probe: the stage planned at sizes other jobs of its keys have asked, if a job of those
             // sizes would still be traced.
             std::string outcome = "dropped";
-            bool stage_refused = false;
+            bool stage_refused = false, size_refused = false, unfinished = false;
             if (wanted) {
                 const auto& probe = *task.probe;
                 bool covered = false;
@@ -1906,6 +1902,9 @@ void SchedulerDriver::plan_worker() {
                     const auto started = std::chrono::steady_clock::now();
                     try {
                         const PlanWorkerScope worker;
+                        // (a stage with inputs is planned from likenesses of them, fb::phantom_like: no
+                        //  device memory, as a stage planned ahead of its inputs)
+                        const PlanAheadScope from_phantoms(!task.inputs.empty());
                         (void)task.stage->resource_plans_for_inputs(card, task.inputs, &probe);
                         outcome = "traced";
                     } catch (const plan::PlanProbeRefused& why) {
@@ -1913,7 +1912,14 @@ void SchedulerDriver::plan_worker() {
                         //  reason is these sizes' alone: another key, another tier)
                         outcome = why.what();
                         stage_refused = outcome == "no_explicit_planner" || outcome == "unknown_symbol" ||
-                                        outcome == "not_plannable";
+                                        outcome == "not_plannable" || outcome == "exact_tier";
+                        size_refused = !stage_refused;
+                    } catch (const PlannedBeforePreparation&) {
+                        outcome = "not_prepared";   // (its weights are not prepared yet: these sizes again later)
+                        unfinished = true;
+                    } catch (const AheadAllocationRefused&) {
+                        outcome = "allocation_refused";
+                        stage_refused = true;
                     } catch (const std::exception& error) {
                         // (said once: the stage's other probes are dropped)
                         outcome = "failed";
@@ -1936,11 +1942,19 @@ void SchedulerDriver::plan_worker() {
             lock.lock();
             --probes_running_;
             probe_queued_.erase(probe_id);
-            if (outcome != "dropped") {
+            if (outcome != "dropped" && !unfinished) {
                 // (these sizes are not asked again of this key on this card; bounded: forgotten whole, each
                 //  then asked once more and found covered)
                 if (probe_done_.size() >= 8192) probe_done_.clear();
                 probe_done_.insert(probe_id);
+            }
+            // (a stage whose planner plans none of the sizes it is sent, three in a row: its stored sizes
+            //  are not the request's, or its key follows the size; it is probed no more)
+            if (size_refused) {
+                if (probe_misses_.size() >= 4096) probe_misses_.clear();
+                if (++probe_misses_[stage_id] >= 3) stage_refused = true;
+            } else if (outcome == "traced" || outcome == "covered") {
+                probe_misses_.erase(stage_id);
             }
             if (stage_refused) {
                 if (probe_refused_.size() >= 256) probe_refused_.clear();   // (as above)
@@ -2069,16 +2083,23 @@ void SchedulerDriver::plan_worker() {
             set_ahead_plan_replay(false);
             if (task_forecast) plan::count_ahead(op, forecast_outcome);
         }
-        // COVERAGE PROBES (plan 2.4 C). An ordinary build of a stage that can be probed (Stage::probe_support)
+        // COVERAGE PROBES (plan 2.4 C). An ordinary build of a stage whose job has a shape (Job::probe_shape)
         // tells the history the sizes it asked, once a build. When it traced (a new key, a size no variant
         // had verified), the other sizes this burrow's jobs ask of the same keys would be traced too, each
         // on its own job's path: they are traced now instead, at the lowest class, while this job runs. The
         // choice among them is a task of its own (PlanTask::select): not on this build's path.
         std::optional<PlanTask> selecting;
         std::shared_ptr<const ProbeSelection> noting;   // (the sizes this build asked: counted once a stage)
-        if (wanted && failure.empty() && !task_ahead && !task_forecast &&
-            task.stage->probe_support() == Stage::ProbeSupport::Supported) {
+        // (a stage of a job that has a shape, Job::probe_shape; never a preparation, a training segment's
+        // or a tag stage)
+        auto shape = wanted && failure.empty() && !task_ahead && !task_forecast && owner &&
+                     task.stage->role() != StageRole::Prep &&
+                     task.stage->sched_class() != SchedulingClass::Train &&
+                     task.stage->sched_class() != SchedulingClass::Tag
+            ? owner->probe_shape() : std::vector<std::pair<std::string, std::int64_t>>{};
+        if (!shape.empty()) {
             auto choice = std::make_shared<ProbeSelection>();
+            choice->shape = std::move(shape);
             bool one_kind = true;
             if (const auto book = task.stage->plan_book(cuda)) {
                 for (const auto& [memo_key, answer] : book->answers) {
@@ -2099,6 +2120,7 @@ void SchedulerDriver::plan_worker() {
                 }
             }
             if (one_kind && !choice->keys.empty()) {
+                std::ranges::sort(choice->keys);   // (a book's answers are in no order: a probe's id is its first key's)
                 noting = choice;
                 // (this build traced: a book's answer says only whether what it was given was once a trace's)
                 if (!structure.empty()) {
@@ -2211,7 +2233,7 @@ void SchedulerDriver::plan_worker() {
             if (noting) {
                 try {
                     for (const auto& sizes : noting->built)
-                        plan::note_bindings(noting->family, noting->op, noting->symbols, sizes);
+                        plan::note_bindings(noting->family, noting->op, noting->symbols, sizes, noting->shape);
                 } catch (const std::exception& error) {
                     spdlog::warn("[plan-build] stage={} op={}: its sizes were not added to the history: {}", id, op,
                                  error.what());

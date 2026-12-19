@@ -180,10 +180,20 @@ struct PlanProbe {
     std::vector<std::string> keys;        // the template keys the stage's own build asked: a probe asks no other
     std::vector<std::string> symbols;     // their symbol names, in order
     std::vector<std::int64_t> bindings;   // the sizes probed, in that order
+    // The shape of the job that asked those sizes (Job::probe_shape: a picture job's width, height and
+    // steps), which the probe's planner is run at: every read of the job's request gives it
+    // (apply_probe_shape, job.hpp). With a shape the planner asks what a job of that shape asks, so a key
+    // that is not among `keys` (a tiling candidate only that size has) is planned too.
+    std::vector<std::pair<std::string, std::int64_t>> shape;
+};
+// One entry of the binding history: sizes some job asked, and that job's shape.
+struct PlanBindingRecord {
+    std::vector<std::int64_t> bindings;
+    std::vector<std::pair<std::string, std::int64_t>> shape;
 };
 // A probe that was not made, with the counted reason: "key_differs" (the stage's planner asked another key at
 // the probe's sizes: they are not the same key), "bindings_differ" (it did not plan the probe's sizes),
-// "inputs_follow_symbols" (an input's size is a symbol: there is no input of the probed size).
+// "exact_tier" (the key is served by exact traces: no template to cover).
 struct PlanProbeRefused : std::runtime_error {
     explicit PlanProbeRefused(const std::string& why) : std::runtime_error(why) {}
 };
@@ -212,10 +222,11 @@ void configure_binding_history(const std::filesystem::path& file);
 // for a stage that can be probed (never by plan_stage: one build asks several keys of an op, and placement
 // and a build made ahead ask the same sizes again).
 void note_bindings(const std::string& family, const std::string& op, const std::vector<std::string>& symbols,
-                   const std::vector<std::int64_t>& bindings);
+                   const std::vector<std::int64_t>& bindings,
+                   const std::vector<std::pair<std::string, std::int64_t>>& shape);
 // The history's sizes for (family, op, symbols), most asked first, then most recent.
-std::vector<std::vector<std::int64_t>> binding_history(const std::string& family, const std::string& op,
-                                                       const std::vector<std::string>& symbols);
+std::vector<PlanBindingRecord> binding_history(const std::string& family, const std::string& op,
+                                               const std::vector<std::string>& symbols);
 // One coverage probe's fate, per stage op (GET /plan `probes`): "queued", "traced" (it ran a full trace),
 // "covered" (covered by the time it ran), "dropped" (its job ended, its card went, a training capture), or
 // a PlanProbeRefused reason, or "failed".

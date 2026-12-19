@@ -24,7 +24,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     const std::vector<ContentKey>& components, int width, int height,
     bool encode, int overlap, int max_tile_batch, int requested_tile,
     const GenerateParams& request, bool source_prepared_pixels = false,
-    const torch::Tensor& latent = {});
+    const torch::Tensor& latent = {}, int published_slot = -1);
 std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeights& prepared,
     const PreparedSdxlPrompts& prompts, const Gpu& card, const std::vector<ContentKey>& components);
 

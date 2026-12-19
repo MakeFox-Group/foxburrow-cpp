@@ -304,6 +304,7 @@ private:
     struct ProbeSelection {
         std::vector<std::string> keys, symbols;
         std::string family, op;
+        std::vector<std::pair<std::string, std::int64_t>> shape;   // (the job's: Job::probe_shape)
         std::vector<std::vector<std::int64_t>> built;
     };
     struct PlanTask {
@@ -337,6 +338,7 @@ private:
     // not asked again), and the Probe-class tasks running (one at a time: a probe's trace is CPU beside its
     // own job's host thread).
     std::unordered_set<std::string> probe_done_;
+    std::unordered_map<StageId, int> probe_misses_;   // (under plan_mu_: a stage's probes refused in a row)
     // under plan_mu_: the stages whose sizes the binding history has counted (once a stage, whatever its cards)
     std::unordered_set<StageId> bindings_noted_;
     std::size_t probes_running_ = 0;

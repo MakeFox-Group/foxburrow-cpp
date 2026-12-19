@@ -159,7 +159,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     const PreparedSdxlWeights& prepared, const Gpu& card,
     const std::vector<ContentKey>& components, int width, int height,
     bool encode, int overlap, int max_tile_batch, int requested_tile,
-    const GenerateParams& request, bool source_prepared_pixels, const torch::Tensor& latent) {
+    const GenerateParams& request, bool source_prepared_pixels, const torch::Tensor& latent, int published_slot) {
     if (width <= 0 || height <= 0 || width % 8 || height % 8)
         throw std::invalid_argument("VAE resource plan requires positive pixel dimensions divisible by eight");
     max_tile_batch = std::max(1, max_tile_batch);
@@ -255,6 +255,11 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             const auto inpaint_box_sizes = key_prepared_inpaint(plan_request, request);
             // (the tile and the batch are constants of the tiling code, TileAxis: key fields)
             key.count("tile", tile).count("batch", batch);
+            // (an encode stage publishes the trace's own output, its latent, at this slot: the stage after
+            // it is planned from it while the encode runs. A decode's picture leaves through the host and is
+            // declared by its stage, declare_image_output; a training caller publishes nothing of it.)
+            key.count("published_slot", published_slot);
+            if (published_slot >= 0) plan_request.output_slots = {published_slot};
             const auto width_size = plan_request.size("width", width, 8);
             const auto height_size = plan_request.size("height", height, 8);
             // The source: a bus latent keeps its strides on the same card (cross-card transport makes it

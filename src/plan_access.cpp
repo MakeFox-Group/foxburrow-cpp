@@ -877,6 +877,15 @@ Dim output_storage_bytes(PlanTrace* trace, const at::Tensor& t, bool published =
     if (published) {
         const auto span = foxburrow::plan::storage_bytes(trace->layout_of(t), t.element_size());
         if (span.traced_value() == nbytes) return span;
+        // (a tensor made by a planned allocation: its Meta storage has the bytes asked of the allocator,
+        //  the span rounded up to the trace's alignment, where the card's has the span itself: glucose
+        //  12-18, h3_dit_sample slot 0, planned 7,292,416, published 7,292,160)
+        if (const auto id = foxburrow::plan::detail::traced_allocation_id(t)) {
+            const auto& a = trace->allocations().at(*id);
+            if (a.asked == nbytes && span.traced_value() <= nbytes && nbytes - span.traced_value() < 512 &&
+                t.storage_offset() == 0)
+                return span;
+        }
     }
     if (const auto id = foxburrow::plan::detail::traced_allocation_id(t)) {
         const auto& a = trace->allocations().at(*id);
@@ -979,6 +988,23 @@ at::Tensor phantom_input(const foxburrow::PlannedOutput& output, at::Device devi
         c10::scalarTypeToTypeMeta(static_cast<c10::ScalarType>(output.dtype)));
     impl->set_sizes_and_strides(output.sizes, output.strides, output.storage_offset);
     return at::Tensor(std::move(impl));
+}
+
+at::Tensor phantom_like(const at::Tensor& like, const std::vector<std::int64_t>& sizes) {
+    if (!like.defined()) throw std::logic_error("plan: a phantom of no tensor");
+    foxburrow::PlannedOutput planned;
+    planned.sizes = sizes;
+    planned.strides.assign(sizes.size(), 1);
+    std::int64_t elements = 1;
+    for (std::size_t d = sizes.size(); d-- > 0;) {
+        planned.strides[d] = elements;
+        elements *= std::max<std::int64_t>(sizes[d], 1);
+    }
+    std::int64_t numel = 1;
+    for (const auto size : sizes) numel *= size;
+    planned.storage_bytes = numel * static_cast<std::int64_t>(like.element_size());
+    planned.dtype = static_cast<int>(like.scalar_type());
+    return phantom_input(planned, like.device());
 }
 
 TraceOutputSlots::TraceOutputSlots(const std::vector<int>* slots) : outer_(trace_output_slots) {

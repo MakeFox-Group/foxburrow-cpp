@@ -127,6 +127,9 @@ public:
     // scoring. Atomic jobs return their single model; composite jobs
     // return the family's hero model (e.g. SDXL UNet).
     virtual ModelRef primary_model() const = 0;
+    // The job's shape for coverage probes (plan_cache.hpp PlanProbe::shape): the request's sizes another job
+    // of the same kind could have instead, by name. Empty: the job's stages are not probed.
+    virtual std::vector<std::pair<std::string, std::int64_t>> probe_shape() const { return {}; }
 
     // Admission charges transport-owned encoded inputs to the same physical
     // host ledger as model and preparation storage. Once every preparation
@@ -452,6 +455,11 @@ private:
 // by the Dispatcher (resolved_loras, per-card tile/cache defaults). The
 // StageDecomposer reads it via GenerateJob::params() in decompose().
 
+// Under a coverage probe with a shape (plan::PlanProbeScope), gives `request` the probed job's sizes: every
+// planner's read of its job's request goes through here (params_copy_for; image_family_resource_plan.cpp).
+// A name it does not know: plan::PlanProbeRefused("unknown_symbol").
+void apply_probe_shape(GenerateParams& request);
+
 class GenerateJob : public Job {
 public:
     GenerateJob(JobId id, ModelFamily family, GenerateParams params);
@@ -462,6 +470,10 @@ public:
     int requested_height() const { return requested_height_; }
 
     ModelRef primary_model() const override;
+    // (width, height and steps of a picture made from noise: SDXL, MOSS, Anima. Not a job with a source
+    // picture, whose prepared pixels are its own; not the video families, whose plans read the prompt's
+    // token runs and the noise their host preparation made.)
+    std::vector<std::pair<std::string, std::int64_t>> probe_shape() const override;
     void fund_request_storage() override;
     void release_request_storage() noexcept override;
     bool stage_consumes_request_storage(std::string_view op,

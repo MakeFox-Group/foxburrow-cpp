@@ -189,12 +189,11 @@ public:
     // stage's book is left as it was. Throws plan::PlanProbeRefused when the probe cannot be made.
     std::vector<StageResourcePlan> resource_plans_for_inputs(
         const Gpu& g, const std::vector<torch::Tensor>& inputs, const plan::PlanProbe* probe = nullptr) const;
-    // Whether this stage can be planned at sizes other than its job's (a coverage probe): only a stage whose
-    // planner takes every probed size from its arguments, and none from an input.
-    enum class ProbeSupport : std::uint8_t { Supported, NoExplicitPlanner };
-    virtual ProbeSupport probe_support() const { return ProbeSupport::NoExplicitPlanner; }
-    // Runs the stage's planner on `card` with the job's own parameters, only the probe's sizes replaced (by
-    // their symbol names). A name it does not take from its arguments: plan::PlanProbeRefused.
+    // Runs the stage's planner on `card` as a job of the probe's shape would (PlanProbe::shape): its every
+    // read of the job's request gives the probed sizes (apply_probe_shape), and a planner whose inputs' sizes
+    // follow them plans from inputs of those sizes (fb::phantom_like). The default is the stage's own
+    // resource_plans; a stage that keeps its job's sizes in members replaces them here. Whatever the planner
+    // then does not ask as the probe meant is refused in plan_stage: plan::PlanProbeRefused.
     virtual void probe_resource_plans(const Gpu& card, const std::vector<torch::Tensor>& inputs,
                                       const plan::PlanProbe& probe) const;
     // This stage's book on a card (PlanBook), and one given it: a composite, made anew each pass, is given the

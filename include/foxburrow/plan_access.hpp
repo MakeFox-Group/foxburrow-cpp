@@ -313,6 +313,9 @@ void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAlloca
 // it. Any op on it runs a Meta kernel (a data read throws); nothing can launch on the device. What a stage
 // is planned from ahead of its inputs (PlanAheadScope), each number the producer's plan's own.
 at::Tensor phantom_input(const foxburrow::PlannedOutput& output, at::Device device);
+// A phantom of `sizes` with `like`'s element type and device, contiguous: a coverage probe's input, where the
+// stage's real input has the job's sizes and the probe plans another's.
+at::Tensor phantom_like(const at::Tensor& like, const std::vector<std::int64_t>& sizes);
 // The bus slots of the outputs this thread's trace finishes with (plan_cache's traces set it around a
 // request's trace; set and read on the tracing thread only). Null or empty: none are recorded.
 class TraceOutputSlots {

@@ -1,9 +1,11 @@
+#include "foxburrow/plan_cache.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/job_wait_clock.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/model_cache.hpp"
 
+#include <limits>
 #include <openssl/rand.h>   // result delivery secrets (next_result_secret)
 #include <array>
 
@@ -1262,6 +1264,25 @@ bool GenerateJob::stage_consumes_request_storage(
     // root so it can overlap text preparation. Every other encoded-image read
     // is inside an explicit host-preparation stage.
     return preparation_stage || (family_ == ModelFamily::SDXL && op == "sdxl_enhance_source");
+}
+
+std::vector<std::pair<std::string, std::int64_t>> GenerateJob::probe_shape() const {
+    if (family_ != ModelFamily::SDXL && family_ != ModelFamily::Moss && family_ != ModelFamily::Anima) return {};
+    if (!params_.init_image.empty() || !params_.init_mask.empty()) return {};
+    if (params_.width <= 0 || params_.height <= 0 || params_.steps <= 0) return {};
+    return {{"width", params_.width}, {"height", params_.height}, {"steps", params_.steps}};
+}
+
+void apply_probe_shape(GenerateParams& request) {
+    const auto* probe = plan::PlanProbeScope::current();
+    if (!probe) return;
+    for (const auto& [name, value] : probe->shape) {
+        if (value <= 0 || value > std::numeric_limits<int>::max()) throw plan::PlanProbeRefused("unknown_symbol");
+        if (name == "width") request.width = static_cast<int>(value);
+        else if (name == "height") request.height = static_cast<int>(value);
+        else if (name == "steps") request.steps = static_cast<int>(value);
+        else throw plan::PlanProbeRefused("unknown_symbol");
+    }
 }
 
 ModelRef GenerateJob::primary_model() const {

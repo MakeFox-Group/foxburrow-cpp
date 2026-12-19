@@ -698,7 +698,14 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     const auto owner = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
     const bool moss = prepared->family == ModelFamily::Moss;
     if (moss && !owner) throw std::logic_error("image resource planning lost its owning job");
-    const auto moss_masters = moss ? MossPipeline::masters(*prepared, op, owner->params()) : MossPipeline::Masters{};
+    // The job's request as this planner reads it: the job's own, or under a coverage probe the probed job's
+    // sizes in it (apply_probe_shape).
+    const auto job_params = [&owner] {
+        auto params = owner->params();
+        apply_probe_shape(params);
+        return params;
+    };
+    const auto moss_masters = moss ? MossPipeline::masters(*prepared, op, job_params()) : MossPipeline::Masters{};
     if (text_op && moss)
         key.flag("moss_text_master", moss_masters.text != nullptr)
            .layout("moss_text_master.layout", master_layout(moss_masters.text));
@@ -721,7 +728,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     // (the stage's CPU-prepared picture: its box and own size are the template's symbols)
     const auto storage = stage.retain_host_preparation();
     if (reads_job && (prepared->family == ModelFamily::Moss || prepared->family == ModelFamily::Anima)) {
-        auto own = owner->params();
+        auto own = job_params();
         own.prepared_host = prepared;
         if (storage) own.prepared_anima_image = storage->anima_image;
         image_template = prepared->family == ModelFamily::Moss ? moss_template(op, own, inputs)
@@ -732,6 +739,15 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             bool matches = shapes.size() == inputs.size();
             for (std::size_t i = 0; matches && i < inputs.size(); ++i)
                 matches = plan::traced_values(shapes[i]) == inputs[i].sizes().vec();   // (any layout: key_layout)
+            // (a coverage probe: the stage's inputs are its own job's, the sizes planned another's. Planned
+            //  from inputs of those sizes with nothing in them, as a stage planned ahead of its inputs is.)
+            if (!matches && plan::PlanProbeScope::current() && shapes.size() == inputs.size() &&
+                std::ranges::all_of(inputs, [](const torch::Tensor& input) { return input.defined(); })) {
+                std::vector<torch::Tensor> probed;
+                for (std::size_t i = 0; i < inputs.size(); ++i)
+                    probed.push_back(fb::phantom_like(inputs[i], plan::traced_values(shapes[i])));
+                return image_family_resource_plans(stage, card, probed, width, height);
+            }
             if (!matches) {
                 spdlog::warn("[plan] {}: the stage's inputs differ from the request's sizes; planned exactly", op);
                 image_template = {};
@@ -765,7 +781,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         return std::pair{flat, metadata};
     };
     key.flag("reads_job", reads_job);
-    if (reads_job) key_generate_request(key, owner->params(), !image_template.templated);
+    if (reads_job) key_generate_request(key, job_params(), !image_template.templated);
     key.flag("anima_text", prepared->anima_text != nullptr);
     if (prepared->anima_text) key_anima_text(key, *prepared->anima_text, !image_template.templated);
     key_anima_image(plan_request, storage ? storage->anima_image.get() : nullptr, image_template.templated);
@@ -804,7 +820,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
            .count("moss_fbcache_taylor", settings.fbcache_taylor_order)
            .choice("moss_edit_layout", settings.edit_layout).flag("moss_edit_adapter", moss_edit_available());   // (the replay's own test)
         plan::key_source(key, "moss_distill", prepared->bundle.moss_distill_time);
-        auto request = owner->params();
+        auto request = job_params();
         request.prepared_host = prepared;
         request.resolved_loras = prepared->loras;
         if (storage) request.prepared_anima_image = storage->anima_image;
@@ -839,7 +855,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     }
     std::vector<StageResourcePlan> plans;
     if (prepared->family == ModelFamily::Anima) {
-        auto request = owner->params();
+        auto request = job_params();
         request.prepared_host = prepared;
         request.resolved_loras = prepared->loras;
         // The image stages' plans replay the VAE encode over the CPU-
@@ -871,7 +887,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         // The DiT and VAE stages replay their bodies on Meta (ZImagePipeline / Flux2Pipeline::resource_plans), the
         // exact tier's: the sizes and inputs keyed above.
         const bool zimage = prepared->family == ModelFamily::ZImage;
-        auto request = owner->params();
+        auto request = job_params();
         request.prepared_host = prepared;
         request.resolved_loras = prepared->loras;
         const auto* tokenizer = dispatcher->qwen_tokenizer();

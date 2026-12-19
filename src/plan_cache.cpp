@@ -958,6 +958,7 @@ struct BindingHistory {
     struct Seen {
         std::uint64_t count = 0;
         std::int64_t last = 0;
+        std::vector<std::pair<std::string, std::int64_t>> shape;   // (the last job's that asked it)
     };
     static constexpr std::size_t kTuples = 4096;   // (sizes kept per (family, op, names))
     std::mutex mu;
@@ -980,8 +981,10 @@ struct BindingHistory {
     }
     static std::vector<std::string> line(const std::string& family, const std::string& op, const std::string& names,
                                          const std::vector<std::int64_t>& values, const Seen& seen) {
-        return {"binding", "1", family, op, names, joined(values), std::to_string(seen.count),
-                std::to_string(seen.last)};
+        std::string shape;
+        for (const auto& [name, value] : seen.shape) shape += (shape.empty() ? "" : ",") + name + "=" + std::to_string(value);
+        return {"binding", "2", family, op, names, joined(values), std::to_string(seen.count),
+                std::to_string(seen.last), shape};
     }
 };
 
@@ -1120,7 +1123,8 @@ bool would_trace(const std::string& key, std::span<const std::int64_t> bindings)
 }
 
 void note_bindings(const std::string& family, const std::string& op, const std::vector<std::string>& symbols,
-                   const std::vector<std::int64_t>& bindings) {
+                   const std::vector<std::int64_t>& bindings,
+                   const std::vector<std::pair<std::string, std::int64_t>>& shape) {
     const auto joined = BindingHistory::joined(symbols);
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1138,6 +1142,7 @@ void note_bindings(const std::string& family, const std::string& op, const std::
     auto& seen = tuples[bindings];
     ++seen.count;
     seen.last = now;
+    seen.shape = shape;
     // (under the lock: the file's lines in the order of the counts; rare, a line per doubling)
     if (std::has_single_bit(seen.count))
         measurement_table::append(history.file, BindingHistory::line(family, op, joined, bindings, seen),
@@ -1166,15 +1171,28 @@ void configure_binding_history(const std::filesystem::path& file) {
     bool foreign = false;   // (a line of another version: a newer build's, kept: the file is not rewritten)
     for (const auto& fields : measurement_table::read(file)) {
         ++lines;
-        if (fields.size() >= 2 && fields[0] == "binding" && fields[1] != "1") foreign = true;
-        if (fields.size() != 8 || fields[0] != "binding" || fields[1] != "1") continue;
+        // (version 1, this build's first hours on glucose, had no shape: its lines are dropped, compacted away)
+        if (fields.size() >= 2 && fields[0] == "binding" && fields[1] != "1" && fields[1] != "2") foreign = true;
+        if (fields.size() != 9 || fields[0] != "binding" || fields[1] != "2") continue;
         const auto values = numbers(fields[5]);
         const auto count = numbers(fields[6]);
         const auto last = numbers(fields[7]);
         if (!values || !count || count->size() != 1 || count->front() <= 0 || !last || last->size() != 1) continue;
+        // (name=value pairs: the job's shape)
+        std::vector<std::pair<std::string, std::int64_t>> shape;
+        bool shaped = !fields[8].empty();
+        for (std::size_t at = 0; shaped && at <= fields[8].size();) {
+            const auto end = std::min(fields[8].find(',', at), fields[8].size());
+            const auto equals = fields[8].find('=', at);
+            const auto value = equals < end ? numbers(fields[8].substr(equals + 1, end - equals - 1)) : std::nullopt;
+            if (!value || value->size() != 1) { shaped = false; break; }
+            shape.emplace_back(fields[8].substr(at, equals - at), value->front());
+            at = end + 1;
+        }
+        if (!shaped) continue;
         // (a later line wins: the same tuple at a higher count)
         history.seen[fields[2] + "\t" + fields[3] + "\t" + fields[4]][*values] =
-            {static_cast<std::uint64_t>(count->front()), last->front()};
+            {static_cast<std::uint64_t>(count->front()), last->front(), std::move(shape)};
     }
     std::vector<std::vector<std::string>> compacted;
     for (const auto& [name, tuples] : history.seen) {
@@ -1208,8 +1226,8 @@ void configure_binding_history(const std::filesystem::path& file) {
         (void)measurement_table::rewrite(file, compacted, "plan binding history");
 }
 
-std::vector<std::vector<std::int64_t>> binding_history(const std::string& family, const std::string& op,
-                                                       const std::vector<std::string>& symbols) {
+std::vector<PlanBindingRecord> binding_history(const std::string& family, const std::string& op,
+                                               const std::vector<std::string>& symbols) {
     auto& history = BindingHistory::instance();
     std::vector<std::pair<std::vector<std::int64_t>, BindingHistory::Seen>> tuples;
     {
@@ -1221,10 +1239,10 @@ std::vector<std::vector<std::int64_t>> binding_history(const std::string& family
     std::ranges::sort(tuples, [](const auto& a, const auto& b) {
         return a.second.count != b.second.count ? a.second.count > b.second.count : a.second.last > b.second.last;
     });
-    std::vector<std::vector<std::int64_t>> values;
-    values.reserve(tuples.size());
-    for (auto& tuple : tuples) values.push_back(std::move(tuple.first));
-    return values;
+    std::vector<PlanBindingRecord> records;
+    records.reserve(tuples.size());
+    for (auto& tuple : tuples) records.push_back({std::move(tuple.first), std::move(tuple.second.shape)});
+    return records;
 }
 
 std::string request_identity(const PlanRequest& request) { return memo_key_of(request); }
@@ -1244,12 +1262,17 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     // plans jobs reuse), and no use of its key (the periodic check counts jobs).
     const auto* const probe = PlanProbeScope::current();
     if (probe) {
-        if (std::ranges::find(probe->keys, key) == probe->keys.end()) throw PlanProbeRefused("key_differs");
-        if (!request.input_symbols.empty()) throw PlanProbeRefused("inputs_follow_symbols");
-        bool same = request.symbols.size() == probe->symbols.size() && request.bindings == probe->bindings;
-        for (std::size_t k = 0; same && k < request.symbols.size(); ++k)
-            same = request.symbols[k].name == probe->symbols[k];
-        if (!same) throw PlanProbeRefused("bindings_differ");
+        // (What is traced for a key at its bindings is that key's plan at those bindings whoever asks: the
+        //  key names everything a trace reads, the inputs' layouts with it. The checks here keep a probe to
+        //  what it was sent for; they are not what makes its answers right.)
+        if (std::ranges::find(probe->keys, key) != probe->keys.end()) {
+            bool same = request.symbols.size() == probe->symbols.size() && request.bindings == probe->bindings;
+            for (std::size_t k = 0; same && k < request.symbols.size(); ++k)
+                same = request.symbols[k].name == probe->symbols[k];
+            if (!same) throw PlanProbeRefused("bindings_differ");
+        } else if (probe->shape.empty()) {
+            throw PlanProbeRefused("key_differs");
+        }
         if (request.memoize) {
             auto unremembered = request;
             unremembered.memoize = false;

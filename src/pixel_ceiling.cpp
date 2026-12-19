@@ -1,3 +1,4 @@
+#include "foxburrow/plan_cache.hpp"
 #include "foxburrow/pixel_ceiling.hpp"
 #include "foxburrow/cuda_thread.hpp"
 
@@ -275,6 +276,8 @@ bool pixel_ceiling_wanted(ModelFamily family, bool hires, const std::string& wei
 
 void request_pixel_ceiling(PixelCeilingRequest request) {
     if (!request.smallest_plan || !request.architecture || request.op.empty()) return;
+    // (a coverage probe plans for the plan cache alone: the card's ceiling is asked by a job's own build)
+    if (plan::PlanProbeScope::current()) return;
     auto& s = state();
     const auto key = asked_key(request.family, request.hires, request.weights);
     {

@@ -93,6 +93,7 @@ const GenerateJob& as_generate(const Job& job) {
 inline foxburrow::GenerateParams params_copy_for(const GenerateJob& g, const Stage* stage)
 {
     auto req = g.params();
+    apply_probe_shape(req);   // (a coverage probe plans another job's sizes: job.hpp)
     if (const auto* dispatcher = dispatcher_for_generate())
         dispatcher->apply_generate_defaults(req);
     if (req.prepared_sdxl) {
@@ -966,38 +967,21 @@ public:
         return sdxl_denoise_resource_plans(*prepared, context->encoded, request,
             card, hires_, width_, height_, inputs, dispatcher_for_generate()->clip_tokenizer());
     }
-    // A first pass from noise reads no input: every size its plan depends on (the canvas, the step count) is
-    // an argument of its planner, so it can be planned at the sizes of other jobs of its key (plan 2.4 C).
-    ProbeSupport probe_support() const override {
-        return !hires_ && !initial_latent_ && inputs().empty() ? ProbeSupport::Supported
-                                                                : ProbeSupport::NoExplicitPlanner;
-    }
+    // A first pass from noise reads no input: its canvas is the request's, kept here in members, so a probe
+    // plans it at the probed job's (the request as params_copy_for gives it under the probe). The hires pass
+    // and a pass from a source latent read an input the probe has no likeness of.
     void probe_resource_plans(const Gpu& card, const std::vector<torch::Tensor>& inputs,
                               const plan::PlanProbe& probe) const override {
+        if (hires_ || initial_latent_ || !this->inputs().empty() || probe.shape.empty())
+            throw plan::PlanProbeRefused("no_explicit_planner");
         auto job = generate_job_for(*this);
-        auto request = params_copy_for(*job, this);
+        const auto request = params_copy_for(*job, this);
         const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
         const auto context = SdxlBaseContextRegistry::instance().get(job->attempt_id());
         if (!prepared || !context || !context->encoded.valid()) throw plan::PlanProbeRefused("not_plannable");
-        int width = width_, height = height_;
-        // (the job's own canvas fields follow the stage's, where they were the stage's)
-        const bool own_width = request.width == width_, own_height = request.height == height_;
-        for (std::size_t k = 0; k < probe.symbols.size() && k < probe.bindings.size(); ++k) {
-            const auto& name = probe.symbols[k];
-            const auto value = probe.bindings[k];
-            if (value <= 0 || value > std::numeric_limits<int>::max()) throw plan::PlanProbeRefused("unknown_symbol");
-            if (name == "width") {
-                width = static_cast<int>(value);
-                if (own_width) request.width = width;
-            } else if (name == "height") {
-                height = static_cast<int>(value);
-                if (own_height) request.height = height;
-            } else if (name == "steps") {
-                request.steps = static_cast<int>(value);
-            } else {
-                throw plan::PlanProbeRefused("unknown_symbol");
-            }
-        }
+        // (the stage's canvas where it is the request's own, as the decomposer made it)
+        const int width = job->params().width == width_ ? request.width : width_;
+        const int height = job->params().height == height_ ? request.height : height_;
         // (the planner only: the card's picture ceiling is the job's own build's to ask)
         (void)sdxl_denoise_resource_plans(*prepared, context->encoded, request, card, false, width, height, inputs,
                                           dispatcher_for_generate()->clip_tokenizer());
@@ -1220,9 +1204,10 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
         throw std::logic_error("VAE decode planning requires one retained latent");
     // (plan_stage keys every candidate by the VAE's layout, the source's structure and the settings, and
     // remembers it: plan_cache.hpp)
+    // (both encode stages publish their latent at slot 0)
     return sdxl_vae_resource_plans(*prepared, card, stage.keep_set(card), width, height,
         encode, req.vae_tile_overlap, max_batch, req.vae_tile_size, req,
-        source_prepared_pixels, encode ? torch::Tensor{} : inputs.front());
+        source_prepared_pixels, encode ? torch::Tensor{} : inputs.front(), encode ? 0 : -1);
 }
 
 class SdxlInitialVaeEncodeStage final : public Stage {

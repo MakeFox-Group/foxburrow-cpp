@@ -634,7 +634,41 @@ Work is engine-first within a tier so one build and one test round cover as much
       (`h3_vae_decode` was then built when ready, 9 s). FIXED (third build): a preparation (role Prep)
       must be Done; a chain stage may be running.
     - T5 (first reading, same run, prod's SDXL traffic): probes `sdxl_denoise_base` queued 12, traced 9.
-    - OWED: step 9's measurement, a second build with the fixes above, T2 to T8.
+    - THIRD BUILD, test 19:00 (`round43_fanout.ini` 7 of 7): settle 0 / 0 / 0. Ahead still SDXL only
+      (`sdxl_vae_decode_final` 4 of 4 hit, `sdxl_finalize` 3 of 3, `sdxl_vae_encode_hires` 1 of 1).
+      CAUSE: every family stage has its own `GenerateStageStoragePrep` (role Prep), which is
+      `declare_after_target`: held until the stage's producers are done. "Every preparation Done" is
+      therefore never true while a producer runs. Probes: queued 120, traced 29, covered 6, dropped 85.
+    - WRITTEN for the fourth build (eefdefb3, f6a1c73c; not built, not audited yet):
+      - Ahead gate: no rule on control dependencies. A planner that needs what its storage prep
+        publishes throws `PlannedBeforePreparation` (outcome `not_prepared`, quiet; the stage is
+        planned when ready as before); one that needs only cached sources is planned ahead.
+      - `h3_dit_sample` forecast miss (planned 7,292,416, published 7,292,160): a tensor made by a
+        planned allocation has the asked (aligned) bytes as its Meta storage; `output_storage_bytes`
+        now returns the span when the allocation is that tensor's own and the difference is under
+        the alignment.
+      - 2.4-a DONE (written): `sdxl_vae_resource_plans(..., published_slot)`: both SDXL encode stages
+        declare their latent at slot 0 (in the key); training callers pass none.
+      - 2.4-b DONE (written): a probe carries the asking job's shape (`Job::probe_shape`: width,
+        height, steps of an SDXL, MOSS or Anima job without a source picture; `PlanProbe::shape`,
+        stored with each tuple in `plan_bindings.tsv` version 2). `apply_probe_shape` gives it to
+        every planner's read of the request (`params_copy_for`, `image_family_resource_plans`), so
+        the stage's ordinary planner runs as that job's would; a templated MOSS or Anima stage whose
+        inputs are its own job's is planned from phantoms of the probed sizes (`fb::phantom_like`,
+        under `PlanAheadScope`). The `inputs_follow_symbols` refusal is gone; a key outside the
+        build's keys is allowed when the probe has a shape (a tiling candidate only that size has).
+        `Stage::probe_support` removed (default probe = the stage's planner). No pixel-ceiling ask
+        under a probe. A stage whose probes are refused for their sizes three times in a row is
+        probed no more. Not probed, by design: jobs with a source picture (their prepared pixels are
+        the job's own) and the video families (their plans read the prompt's token runs and the
+        host-prepared noise).
+      - 2.4-c DONE (written) where the work is shareable: the upscaler's RRDB shape module is one for
+        a build's candidates (`call_once`; its forward writes no member), and MOSS's weights
+        measurement is one per stage (`MossPipeline::PlanMeasurement`). NOT shared, with the reason:
+        Anima's and MOSS's replay modules (the replay's loaders rebind their parameters, per
+        candidate) and LTX's VAE module (its forward is not shown safe across threads,
+        ltx_resource_plan.cpp).
+    - OWED: audit 5 of the above, the fourth build, step 9's measurement, T2 to T8.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

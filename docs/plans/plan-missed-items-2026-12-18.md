@@ -11740,3 +11740,23 @@ listed, is refused, then listed after its reread, and the second ask runs; T-c a
 - A ready LoRA job ran (ok). T-d PASS: round44 6/6, 0 tripwires.
 - T-b (a Rereading file) OWED: needs a cache row of an older revision; run with AUDIT 21's fixes.
 - Found: the scan's summary line still says files of an older classifier are "listed"; fix with the audit's.
+
+### Tier 3 stage 1, AUDIT 21 (Sonnet, of 415de097..21d416b1): no state-corrupting bug; all findings fixed (build 71)
+- F1 (medium): card allow/deny lists hold names expanded at a settle; a file made ready during a long backlog
+  was outside them until the drain. FIXED: gates settled every 5 s while a backlog is worked
+  (`kBacklogSettleMs`; a refresh cadence, not a capacity number). The early-settle branch, dead once rereads
+  go first, is removed.
+- F2 (medium): `prioritize_known` walked every file per miss. FIXED: one comparison when nothing is queued or
+  in a hasher; no allocation per entry otherwise.
+- F3: fresh files wait behind rereads. BY DESIGN (4.1: a reread is one header read and returns a file to the
+  lists; a job naming a fresh file moves it to the front). Comments corrected.
+- F4: a file that leaves Ready between intake and the run fails `ModelNotFound`. BY DESIGN (4.7); the bot's
+  3.3 fix re-queues it without counting a retry. Until the bot change ships the job is refunded, as an
+  unknown model is today.
+- F5 reread key collision: FIXED (multimap). F6 status read outside the lock: FIXED.
+- F7 last-use: dead merge removed; a skipped day is noted again; a use noted during the row rewrite is
+  written after it. F8 comment. F9 MOSS variant name moves its base file. F10 the warmer's pump asks for an
+  unready map stem (the bot treats `unknown_model` and `not_ready` alike: FoxColdWait.cs:40, :242).
+- F11: a moved file that is no longer Ready is announced removed, never renamed with an empty hash.
+- F12: comments, the scan summary, the move log line, the gate warning's text.
+- Equivalence of the revision table with the old chain: confirmed by the audit for every `cv` class.

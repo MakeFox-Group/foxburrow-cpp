@@ -445,24 +445,21 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
     // The picture's sides are the template's symbols (their residue mod the unshuffle factor fixed: the
     // net pads to it); the rest are key counts.
     // (the batch limit and the override only choose the candidates: neither is in a candidate's key)
-    std::vector<plan::PlanRequest> requests;
-    requests.reserve(candidates.size());
-    for (std::size_t alternative = 0; alternative < candidates.size(); ++alternative) {
-      const auto [tile, tile_batch] = candidates[alternative];
-      const bool tiled = structure[alternative] & 1;   // (keyed: the grid's structure, never a guard in the trace)
-      const ModelPlanShape sizes{{"batch", b}, {"height", h, unshuffle}, {"width", w, unshuffle},
-                                 {"dtype", static_cast<std::int64_t>(caller_dtype)}, {"tile_pad", tile_pad},
-                                 {"channels_last", channels_last}, {"tile", tile}, {"tile_batch", tile_batch},
-                                 {"grid", structure[alternative]}};
-      requests.push_back(shared_model_request("upscale", "rrdb", prepared, card, sizes,
-        [=, &card](std::size_t limit, std::span<const plan::Dim> dims, std::deque<StageResourcePlan>& traced) {
-        torch::NoGradGuard no_grad;
-        RRDBNet shape_model{nullptr};
-        std::size_t resident = 0;
-        {
+    // The net's module and its resident bytes, made once per call and only when some candidate is traced: the
+    // candidates are planned at once (plan::plan_each), the first trace to ask makes it, the others wait for
+    // it, and all read it after (as the SDXL VAE's, sdxl_resource_plan.cpp: the net's forward, realesrgan.cpp,
+    // is convolutions over its parameters and writes no member).
+    struct SharedShape {
+        std::once_flag made;
+        std::pair<RRDBNet, std::size_t> shape{RRDBNet{nullptr}, 0};
+    };
+    const auto shared = std::make_shared<SharedShape>();
+    const auto model_shape = [shared, weights, scale, f, g]() -> const std::pair<RRDBNet, std::size_t>& {
+        std::call_once(shared->made, [&] {
             // (the model's layout: constant work of the key's weights, never the trace or its pool)
             const plan::PlanTracePause untraced;
             const MetaAllocationTracePause unpooled;
+            auto& [shape_model, resident] = shared->shape;
             int blocks = 0;
             while (weights->get("body." + std::to_string(blocks) + ".rdb1.conv1.weight")) ++blocks;
             if (!blocks) throw std::logic_error("RRDB host master has no dense blocks");
@@ -477,7 +474,24 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
             shape_model->eval();
             for (const auto& name : weights->keys())
                 resident = checked_resource_add(resident, aligned_device_tensor_bytes(fb::weight_bytes(*weights->get(name))));
-        }
+        });
+        return shared->shape;
+    };
+    std::vector<plan::PlanRequest> requests;
+    requests.reserve(candidates.size());
+    for (std::size_t alternative = 0; alternative < candidates.size(); ++alternative) {
+      const auto [tile, tile_batch] = candidates[alternative];
+      const bool tiled = structure[alternative] & 1;   // (keyed: the grid's structure, never a guard in the trace)
+      const ModelPlanShape sizes{{"batch", b}, {"height", h, unshuffle}, {"width", w, unshuffle},
+                                 {"dtype", static_cast<std::int64_t>(caller_dtype)}, {"tile_pad", tile_pad},
+                                 {"channels_last", channels_last}, {"tile", tile}, {"tile_batch", tile_batch},
+                                 {"grid", structure[alternative]}};
+      requests.push_back(shared_model_request("upscale", "rrdb", prepared, card, sizes,
+        [=, &card](std::size_t limit, std::span<const plan::Dim> dims, std::deque<StageResourcePlan>& traced) {
+        torch::NoGradGuard no_grad;
+        const auto& made = model_shape();
+        auto shape_model = made.first;   // (the holder: one module, read by every candidate's forward)
+        const auto resident = made.second;
         // The caller retains/transfers its input separately from this pool.
         const auto input = fb::empty({dims[0], 3, dims[1], dims[2]},
                                      at::TensorOptions().dtype(caller_dtype).device(at::kMeta));

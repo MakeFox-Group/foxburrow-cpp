@@ -2594,9 +2594,24 @@ std::vector<ContentKey> MossPipeline::plan_components(const Stage& stage, const 
     return components;
 }
 
+// What a stage's weights cost, the same for every tile candidate of one stage's build: constant work of the
+// key's layouts, measured once by the first candidate's trace and read by the others (plan item 2.4-c).
+struct MossPipeline::PlanMeasurement {
+    std::once_flag made;
+    std::size_t text_resident = 0, text_upload = 0;
+    std::size_t dit_resident = 0, dit_upload = 0, dit_blocks = 0, dit_block_upload = 0;
+    std::size_t vae_resident = 0, vae_upload = 0;
+    MossDitConfig dit_config;
+    std::vector<StreamingLayoutPlan> block_layouts;
+};
+std::shared_ptr<MossPipeline::PlanMeasurement> MossPipeline::plan_measurement() {
+    return std::make_shared<PlanMeasurement>();
+}
+
 std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, const Gpu& card,
     const std::vector<torch::Tensor>& metadata, const MossStageSizes* sizes, const GenerateParams& request,
-    int width, int height, std::deque<StageResourcePlan>& traced, const Masters* given, const TileCandidate* only) {
+    int width, int height, std::deque<StageResourcePlan>& traced, const Masters* given, const TileCandidate* only,
+    PlanMeasurement* measured) {
     if (!request.prepared_host) throw std::logic_error("MOSS planning has no prepared host metadata");
     const auto& prepared = *request.prepared_host;
     const auto op = stage.op_tag();
@@ -2627,16 +2642,15 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     // fits most of the time and gives the untiled result; tiles are the fallback.
     const auto candidates = only ? std::vector<TileCandidate>{*only} : plan_candidates(op, card, request, width, height);
 
-    // Weights are the same for every tile candidate: measured once a call on Meta, constant work of the key's
-    // layouts (never the stage's trace or pool: paused, as every family's loads are). A plan request traces
-    // one candidate a call (`only`), so a cold stage measures them once per candidate, at once on the plan
-    // workers (plan item 2.4-c: one measurement shared by a build's requests).
-    std::size_t text_resident = 0, text_upload = 0;
-    std::size_t dit_resident = 0, dit_upload = 0, dit_blocks = 0, dit_block_upload = 0;
-    std::size_t vae_resident = 0, vae_upload = 0;
-    MossDitConfig dit_config;
-    std::vector<StreamingLayoutPlan> block_layouts;
-    {
+    // Weights are the same for every tile candidate: measured once on Meta, constant work of the key's layouts
+    // (never the stage's trace or pool: paused, as every family's loads are). A plan request traces one
+    // candidate a call (`only`), at once on the plan workers: the stage's candidates share the one
+    // measurement (`measured`), the first to ask making it and the others waiting for it.
+    PlanMeasurement own_measurement;
+    auto& measurement = measured ? *measured : own_measurement;
+    auto& [made, text_resident, text_upload, dit_resident, dit_upload, dit_blocks, dit_block_upload, vae_resident,
+           vae_upload, dit_config, block_layouts] = measurement;
+    std::call_once(made, [&] {
         const plan::PlanTracePause untraced;
         if (text) {
             MetaAllocationTraceScope weights(512);
@@ -2686,7 +2700,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
                 vae_upload = checked_resource_add(vae_upload, bytes);
             }
         }
-    }
+    });
 
     std::vector<plan::PlanDraft> alternatives;
     for (const auto [tile, batch] : candidates) {

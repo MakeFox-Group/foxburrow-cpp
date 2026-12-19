@@ -843,6 +843,8 @@ std::vector<StageResourcePlan> image_family_resource_plans(
                 for (const auto& held : owners) plan.prepared_models.push_back(held);
             }
         };
+        // (the weights' measurement: one for the stage's candidates, plan item 2.4-c)
+        const auto measured = MossPipeline::plan_measurement();
         return candidate_plans(plan_request, MossPipeline::plan_candidates(op, card, request, width, height),
             [&](const TileCandidate& candidate, std::deque<StageResourcePlan>& traced,
                 std::span<const plan::Dim> symbols) {
@@ -850,7 +852,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
                 const auto sizes = image_template.templated ? std::optional(moss_sizes(flat, image_template.layout))
                                                             : std::nullopt;
                 return MossPipeline::resource_plans(stage, card, metadata, sizes ? &*sizes : nullptr, request, width,
-                                                    height, traced, &moss_masters, &candidate);
+                                                    height, traced, &moss_masters, &candidate, measured.get());
             });
     }
     std::vector<StageResourcePlan> plans;

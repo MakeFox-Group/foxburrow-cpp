@@ -355,10 +355,14 @@ public:
     // them to the run (scale_denoise_plans), the reference pass (once a stage) left as it is.
     // `only`: the one tiling candidate to trace (a plan request's own: plan_candidates); null: every one, in
     // order (the size sweeps, which take the plans as they are).
+    // `measured`: the weights' measurement shared by one stage's candidates (plan_measurement: made by the
+    // first trace to ask, read by the others); null: this call's own.
+    struct PlanMeasurement;
+    static std::shared_ptr<PlanMeasurement> plan_measurement();
     static std::vector<plan::PlanDraft> resource_plans(const Stage& stage, const Gpu& card,
         const std::vector<torch::Tensor>& metadata, const MossStageSizes* sizes, const GenerateParams& request,
         int width, int height, std::deque<StageResourcePlan>& traced, const Masters* masters = nullptr,
-        const TileCandidate* only = nullptr);
+        const TileCandidate* only = nullptr, PlanMeasurement* measured = nullptr);
     // The tiling candidates of `op`'s stage for this request (tile_candidates over its VAE's ladder; the one
     // untiled candidate for a stage that runs no VAE). A reference is encoded at its own picture's size.
     static std::vector<TileCandidate> plan_candidates(const std::string& op, const Gpu& card,

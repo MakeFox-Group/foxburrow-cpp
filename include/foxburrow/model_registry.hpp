@@ -502,8 +502,8 @@ Classification classify_safetensors_header(const nlohmann::json& header, std::st
 // A safetensors header's JSON text, parsed as a file's header is (parse_safetensors_metadata); throws when it is
 // no header (not an object, or empty).
 nlohmann::json parse_safetensors_header_text(std::string_view header_json);
-// The same for a file on disk, read by the registry's own header reader. Throws
-// std::runtime_error for a file that cannot be read as a safetensors file.
+// A file's safetensors header, read and parsed by the registry's own header reader (parse_safetensors_metadata's
+// checks). Throws std::runtime_error for a file that cannot be read as a safetensors file.
 nlohmann::json safetensors_file_header(const std::filesystem::path& path);
 
 

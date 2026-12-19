@@ -295,8 +295,9 @@ int main() {
             std::printf("FAIL long_key: got %zu bytes\n", got ? got->size() : 0);
         }
         std::string wide;
-        for (int i = 0; i < 150; ++i) wide += "\xc3\xa9";   // é, two bytes: byte 200 ends one exactly
-        wide += "\xc3\xa9";                                 // (and 201..202 is the one cut)
+        // 151 é (two bytes each), then "x": bytes 0..199 are 100 whole é and byte 200 begins the 101st, so the
+        // cut is at 200 and shows all 100 (a cut that dropped a whole character would show 99).
+        for (int i = 0; i < 151; ++i) wide += "\xc3\xa9";
         const auto cut = foxburrow::adapter_structure_error(foxburrow::parse_safetensors_header_text(
             "{\"" + wide + "x\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}"));
         ++cases;

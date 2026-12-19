@@ -8678,13 +8678,14 @@ Steps (status):
    - [x] Audit (fresh, of cc727415 + 43feaa17, 13:02-13:20): no crash or UB on hostile headers, and rule parity
      with the bot validator (bot git 78bdf4fa) line by line. Findings, all fixed (commit below):
      - MEDIUM no test of the 45-rule port. FIXED with `tests/lora_structure_check` (default target, host-only).
-       It holds 79 headers: every adapter type's valid form, and each rule's refusal. Each case's expected
+       It holds 77 headers: every adapter type's valid form, and each rule's refusal. Each case's expected
        answer is the OLD C# validator's own: the file at 78bdf4fa was built as a .NET 9 console program in
        scratch, and each header was run through `InspectAsync` as a complete safetensors file. Every `_ok`
        case was accepted and every `_bad` case refused. Three messages differ: the port names the module where
        the old "Invalid GLoRA factor." and "Standalone model weights are not a LoRA adapter." did not. For a
        scalar diff with a DoRA magnitude, the old code threw `IndexOutOfRangeException` where the port refuses.
-       The check adds three cases of its own: a cut long key, a UTF-8 cut, and a bare-suffix key.
+       The check adds three cases of its own (80 in all): a cut long key, a UTF-8 cut, and a bare-suffix key.
+       (The commit message of 82188f20 says 79: a miscount, caught by its audit.)
      - LOW `docs/LORA_CLASSIFIER.md` did not list `structure_error`. FIXED: the answer now lists it, with what
        it means. The revision-17 rollback effect is documented (a build older than 17 rereads files read under
        17 once).

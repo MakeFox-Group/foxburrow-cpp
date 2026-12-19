@@ -21,8 +21,9 @@
 
 namespace foxburrow {
 
-// Empty when every module fits; else the first reason (modules in key order) a module does not, naming it
-// (names longer than 200 bytes cut). `header` must come from parse_safetensors_metadata /
+// Empty when every module fits; else one reason, naming the tensor or module: a key that names no module or a
+// descriptor that is not one is said first (in the header's order), then the first module (by name) that does
+// not fit. Names longer than 200 bytes are cut. `header` must come from parse_safetensors_metadata /
 // parse_safetensors_header_text, which take only integer dimensions 0..INT64_MAX: a raw JSON header's float or
 // out-of-range dimension would be read here truncated or wrapped.
 std::optional<std::string> adapter_structure_error(const nlohmann::json& header);

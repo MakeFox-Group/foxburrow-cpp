@@ -91,8 +91,9 @@ length). Nothing is stored. Answer: `{ "kind", "arch"?, "reason"?, "structure_er
 parsed by the parser and under the limits a file's header is (`parse_safetensors_metadata`).
 `structure_error` appears only for a LoRA whose modules do not fit together
 (`adapter_structure_error`, `src/lora_structure.cpp`: THE structure check of an uploaded LoRA,
-the bot's former rules); it names the first module that does not, and the bot refuses the upload
-with it. Files already listed are not judged by it.
+the bot's former rules); it gives one reason, naming the tensor or module (a key that is no
+adapter tensor first, then the first module by name that does not fit), and the bot refuses the
+upload with it. Files already listed are not judged by it.
 
 `tools/lora_classify` gives the same answers offline, `structure_error` included: for files, or
 for a stream of `{"name", "header"}` lines (`--headers`).

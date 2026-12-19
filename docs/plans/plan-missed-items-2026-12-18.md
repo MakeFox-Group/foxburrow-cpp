@@ -12168,3 +12168,40 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
   change time (`same_written_bytes`). The PUT answers `"ready": true|false` beside `"status"` (additive);
   the training's install says in the log when a save is not ready yet.
 - C3 (namespaces): next.
+
+### Tier 3 stage 3, C3: namespaces (design as built, 12-19; from DESIGN 3.1-3.4 E6 and the bot design's C3)
+Research (recorded at DESIGN 3.1-3.4, "containerd namespaces"): per-namespace visibility over one
+content-addressed tree, chosen by the client's declared namespace; an administrative construct, not a
+security boundary. The requirement is that the prod bot never SEES what the test bot installs.
+Duplication search: `is_private_lora`'s prefix test is the only path-to-visibility rule today; the name and
+hash indexes are each written at ~25 sites through two helpers plus direct `erase_index_if` calls; the
+inventory, deltas, REST lists, intake and the dispatcher each look names up for themselves. All of them go
+through the one rule and the one key below.
+- **Which files.** Under a LoRA directory or the embeddings directory, `<dir>/ns/<name>/...` is namespace
+  `<name>`; everything else is the default namespace (empty). `<name>` is `[a-z0-9_-]{1,32}`; a directory
+  under `ns/` that does not match is logged once per walk and its files are not registered (a visible
+  refusal). `private/` keeps its meaning inside either (`<dir>/private/`, `<dir>/ns/<name>/private/`).
+  ONE function, `ModelRegistry::visibility_of(path) -> Visibility{ns, is_private}`; `is_private_lora` is
+  its `is_private`. Checkpoints and family parts are never namespaced. `ModelEntry::ns` holds it.
+- **One key.** Every name and hash index key is `index_key(ns, key)` (`<ns>/<key>`, or `<key>` for the
+  default; `/` is in no file stem or digest), so two namespaces never compete for a name or a hash.
+- **Who sees what.** A session of namespace N sees default + N (its own first, for a name both have); a
+  session without one sees default only. Lookups take the asking namespace (`find_lora`,
+  `find_lora_by_sha256`, `find_by_hash`, `find_embedding`, `private_lora_files`, `embeddings`,
+  `private_loras`, `ready_snapshot`, `find_known`, `list_known`, `list_loras_of_arch`); the default
+  argument is the default namespace. A foreign item is unknown, with the same refusal.
+- **The asking namespace.** Request header `X-Foxburrow-Namespace`, read by ONE helper
+  `request_namespace(req)` at the WebSocket upgrade (stored in the session before the welcome; `ws hello`
+  logs it) and on every REST request. An invalid value: HTTP 400 / the upgrade refused with the reason.
+  A job carries it (`GenerateParams::ns`, `TrainParams::ns`), set at intake from the session or request,
+  so the dispatcher's lookups and a training's init LoRA and saves are of the namespace that sent it.
+- **Writes.** A private LoRA PUT from namespace N goes to `<first LoRA dir>/ns/N/private/<sha>`; a training
+  save of a job of N likewise. Delete requests act only on what the requester sees.
+- **Lists.** `ready_inventory(registry, ask, ns)` and the REST lists are per namespace; the card gates
+  are built over EVERY namespace (a card's `loras` group gates every file); the advertisement's
+  `models_available` stays the default namespace's (status frames go to every session; a namespace's
+  LoRAs reach its bot through its inventory frames, which are what placement reads).
+- **Deltas.** The delta broadcaster keeps its per-session state (private set, embedding set) per
+  namespace and renders each frame once per namespace that has a session
+  (`WSManager::broadcast_namespace`); the checkpoint and MOSS-variant state is shared (never namespaced).
+- Prod is unchanged until its bot sends a header: it sends none and sees default only.

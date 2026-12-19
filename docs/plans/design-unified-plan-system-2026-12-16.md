@@ -677,6 +677,18 @@ closed only outside this session's hands: P3 items 2-5 and 8-12 (prediction and 
 snapshots, logs/plan_snapshots/10.0.2.50.jsonl, once glucose serves prod, the fleet after the owner's rollout),
 item 6 (the embedder, served only by burrows not yet on this build).
 
+- **P3 READING 12-19 07:30 local (glucose daemon up since 06:04 local; window 14:19-15:29Z, 70 minutes of
+  prod-shaped traffic, MOSS-heavy):** settle checks 14,847, differences 0, refusals 0, errors 0; discards 0 on
+  every op; plan failures 0. Full traces per hour (first hour -> last 10 minutes, scaled) and template answer
+  share: moss_dit_sample 431 -> 383/h at 89%; moss_text_encode 237 -> 156/h at 84-88%; moss_init_latent 194 -> 132/h
+  at 92-96%; moss_hires_encode 120 -> 982/h at 79-82% (new sizes: "R3: a symbol's range" 84, "no variant yet" 80);
+  moss_vae_decode 811 -> 982/h at 72% -> 44% (616 keys, new sizes); sdxl vae_decode 961 -> 36/h at 61%
+  (periodic checks 670 of the first hour); sdxl denoise_base 101 -> 24/h at 40%; rrdb 161 -> 407/h at 50-57%;
+  ltx_text_encode 2/h at 93-100%, ltx_connect 1/h at 96-100%. Verdict: no defect (0 discards, 0 differences,
+  0 refusals). Items 3, 4, 5, 8, 9, 11, 12 stay OPEN: 70 minutes is not a settled window (the MOSS ops' traces
+  are still driven by new sizes, R3 coverage filling), and this daemon is replaced by the 9.1 build now compiling
+  (plan-missed-items 9.1), which opens the next window.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

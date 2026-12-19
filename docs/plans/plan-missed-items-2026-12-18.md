@@ -1317,7 +1317,7 @@ Bot, embedding removal (2762d583), with Tier 5.4:
     through the shared reap_oldest_used.
     (5) A load holds gc.lock shared, so a sweep in this process cannot remove a key's bodies under a reader.
     OWED: the audit, the build, T1-T8 (T3/T6 need no INI edit on glucose: the default is on).
-- 2.4: DESIGNED 12-18, rolled in below ("DESIGN 2.4: cold plan cost (alternatives in parallel, next stage planned ahead, coverage probes, plan queue classes)").
+- 2.4: DONE 12-18 20:02 (built, tested, audited; see item 2.4). DESIGNED 12-18, rolled in below ("DESIGN 2.4: cold plan cost (alternatives in parallel, next stage planned ahead, coverage probes, plan queue classes)").
 - 3.1-3.4: DESIGNED 12-18, rolled in below ("DESIGN 3.1-3.4: readiness (one ready path, one advertised list, no waits, one availability function, test/prod isolation)").
 - 2.2 (with the 12-18 upscale discard): DESIGNED 12-18, rolled in below ("DESIGN 2.2: the template discards (a and b already fixed; c: layout facts rule S9, uniform RRDB tiling, R3 divisibility)").
 - 5.5: DESIGNED 12-18, rolled in below ("DESIGN 5.5: late claim reply (cancel by attempt, engine fence, claim deadline, reconcile by attempt)").
@@ -4985,7 +4985,7 @@ memory use only for the better, and leaves the output bits unchanged.
 
 This design includes searching every bit of code for duplication and correcting it.
 
-Status: DESIGN, nothing built. Item 2.4 of `docs/plans/plan-missed-items-2026-12-18.md` (list C.14). It builds on
+Status: BUILT, TESTED AND AUDITED 12-18 20:02 (the record is item 2.4 above). Item 2.4 of `docs/plans/plan-missed-items-2026-12-18.md` (list C.14). It builds on
 `design-unified-plan-system-2026-12-16.md` (§4 R3/R4, §5.2a, §5.6, E19) and assumes item 2.3 (every plan kept
 on disk, the plan store) exists as designed in `plan-missed-items-2026-12-18.md` "DESIGN 2.3".
 

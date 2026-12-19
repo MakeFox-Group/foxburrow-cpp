@@ -965,8 +965,10 @@ ModelRegistry::ModelRegistry(Config cfg) : cfg_(std::move(cfg)) {
 bool ModelRegistry::publish_name_locked(const std::shared_ptr<ModelEntry>& e,
                                         std::vector<ModelReady>& promoted) {
     const auto name = to_lower(e->name);
-    const bool checkpoint = checkpoint_kind(e->kind) && e->status != HashStatus::Failed;
-    const bool lora = e->kind == ModelKind::LoRA && e->status != HashStatus::Failed;
+    // A NAME BELONGS TO A READY ENTRY ONLY (plan Tier 3, E1): a file that is not hashed and read by this
+    // classifier does not exist to a lookup by name, so no caller tests a status after one.
+    const bool checkpoint = checkpoint_kind(e->kind) && e->status == HashStatus::Ready;
+    const bool lora = e->kind == ModelKind::LoRA && e->status == HashStatus::Ready;
     if (!checkpoint) withdraw_name_locked(false, name, e, promoted);
     if (!lora) withdraw_name_locked(true, name, e, promoted);
     if (!checkpoint && !lora) return true;
@@ -1000,7 +1002,7 @@ void ModelRegistry::withdraw_name_locked(bool lora, const std::string& name,
     // entry that happens to reuse its path or display name.
     std::erase_if(candidates, [&](const auto& weak) {
         const auto candidate = weak.lock();
-        if (!candidate || candidate == e || candidate->status == HashStatus::Failed ||
+        if (!candidate || candidate == e || candidate->status != HashStatus::Ready ||
             to_lower(candidate->name) != name ||
             (lora ? candidate->kind != ModelKind::LoRA : !checkpoint_kind(candidate->kind)))
             return true;
@@ -1009,16 +1011,13 @@ void ModelRegistry::withdraw_name_locked(bool lora, const std::string& name,
     });
 
     if (departing_owner) {
-        auto next = std::find_if(candidates.begin(), candidates.end(), [](const auto& weak) {
-            return weak.lock()->status == HashStatus::Ready;
-        });
-        if (next == candidates.end()) next = candidates.begin();
+        // (every candidate left is Ready: the erase above)
+        const auto next = candidates.begin();
         if (next == candidates.end()) {
             names.erase(owner);
         } else {
             const auto replacement = next->lock();
-            if (replacement->status == HashStatus::Ready)
-                promoted.push_back(ModelReady{replacement->name, replacement->path.string()});
+            promoted.push_back(ModelReady{replacement->name, replacement->path.string()});
             owner->second = replacement;
             candidates.erase(next);
         }
@@ -1236,7 +1235,7 @@ void ModelRegistry::start() {
             total = by_path_.size();
             for (const auto& [_, e] : by_path_) {
                 if (e->status == HashStatus::Ready) ++ready;
-                if (e->classification_stale) ++stale;
+                if (e->status == HashStatus::Rereading) ++stale;
             }
         }
         spdlog::info("registry: discovered {} files in {} ms ({} cached, {} to hash; {} of the cached "
@@ -2054,12 +2053,13 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 // without it is re-classified from the header, once.
                 const bool reason_complete = !parsed_kind || *parsed_kind != ModelKind::Unknown ||
                                              row->extras.contains("why");
-                // A complete row is restored and ADVERTISED, whichever
-                // classifier wrote it. One an older classifier wrote is marked
-                // stale and queued as well, so that its header is read again by
-                // this one while the file stays on the lists (a library host's
-                // whole LoRA tier would otherwise be gone from every job for
-                // the length of the re-read).
+                // A complete row is restored: Ready and advertised when this
+                // classifier's rules let it stand, else Rereading, its hash kept
+                // and its header queued to be read by this classifier. A
+                // Rereading file is NOT on any list and owns no name until it is
+                // read (owner 12-18: a file that is not hashed and ready does not
+                // exist; the burrow serves what it has meanwhile, and the files
+                // rejoin one by one).
                 if (cvit != row->extras.end() && parsed_kind && reason_complete &&
                     row->extras.contains("lora_arch") && flags_complete) {
                     const auto flag = [&](const char* k) {
@@ -2070,11 +2070,10 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     e->sdxl_v_pred = flag("v_pred");
                     e->sdxl_ztsnr = flag("ztsnr");
                     e->lora_arch = arch_from_cache(row->extras.at("lora_arch"));
-                    e->classification_stale = !classifier_current;
                     // (a row that stands unread is, by the rule that lets it stand,
                     // what this build would make of it)
                     e->classification_revision = classifier_current ? kClassifierRevision : row_revision;
-                    e->status = HashStatus::Ready;
+                    e->status = classifier_current ? HashStatus::Ready : HashStatus::Rereading;
                     cached_ready = true;
                     // Same silent drop as a fresh Unknown, replayed from cache on
                     // every warm start -- so it is said on every warm start too,
@@ -2100,7 +2099,8 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     // coalescer turns these into large inventory_delta
                     // blocks as the walk proceeds (owner: "start sending the
                     // inventory as it finds it, in large blocks").
-                    if (EventBus* bus = bus_.load(std::memory_order_acquire))
+                    // (a row waiting to be read again is not ready: said when it has been)
+                    if (EventBus* bus = bus_.load(std::memory_order_acquire); bus && e->status == HashStatus::Ready)
                         bus->publish(ModelReady{e->name, de.path().string()});
                 }
                 // else: e->sha256 is set (re-hash skipped) but cached_ready stays false → the entry
@@ -2135,7 +2135,6 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             }
             if (FileVersion::read(de.path()) != e->file_version) {
                 cached_ready = false;
-                e->classification_stale = false;
                 e->sha256.clear();
                 e->sha256_data.clear();
                 e->status = HashStatus::Pending;
@@ -2144,7 +2143,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             // A cache-restored Ready entry never passes through process_entry,
             // which is where the hash maps were filled -- so after a warm
             // restart find_by_hash() missed every model. Fill them here too.
-            if (cached_ready) {
+            if (cached_ready && e->status == HashStatus::Ready) {
                 if (!e->sha256.empty())      by_sha256_[e->sha256] = e;
                 if (!e->sha256_data.empty()) by_sha256_data_[e->sha256_data] = e;
             }
@@ -2158,7 +2157,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             spdlog::warn("registry: {} registered by path; another model owns its name",
                          de.path().string());
 
-        if (!cached_ready || e->classification_stale) {
+        if (!cached_ready || e->status == HashStatus::Rereading) {
             {
                 std::lock_guard ql(q_mu_);
                 enqueue_locked(e, /*stale=*/cached_ready);
@@ -2384,12 +2383,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     if (!e) return;
     ModelEntry work;
     // TWO kinds of work come off the queue, through this one function:
-    //   * a file that is not advertised yet (Pending): it goes Hashing, is
-    //     hashed if it has no hash, classified, and becomes Ready;
-    //   * a REREAD: a file that is Ready and advertised by a classification an
-    //     older classifier made (classification_stale). It STAYS Ready and on
-    //     every list while its header is read again; everything else below is
-    //     the same code, and the commit replaces the classification in place.
+    //   * a file not hashed yet (Pending): it goes Hashing, is hashed, classified, and becomes Ready;
+    //   * a REREAD (Rereading): hashed, its classification an older classifier's. It stays Rereading
+    //     (on no list, owning no name) while its header is read; everything else below is the same code.
     // `in_flight` is the status the entry has while this worker owns it.
     bool reread = false;
     HashStatus in_flight = HashStatus::Hashing;
@@ -2397,11 +2393,11 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         std::unique_lock lock(mu_);
         const auto live = by_path_.find(e->path.string());
         if (live == by_path_.end() || live->second != e) return;
-        reread = e->status == HashStatus::Ready && e->classification_stale;
+        reread = e->status == HashStatus::Rereading;
         if (e->status != HashStatus::Pending && !reread) return;
         work = *e;  // immutable inputs for every unlocked read and diagnostic
         work.hash_attempt = ++e->hash_attempt;
-        if (reread) in_flight = HashStatus::Ready;
+        if (reread) in_flight = HashStatus::Rereading;
         else e->status = HashStatus::Hashing;
     }
     const Classification before_reread = work;
@@ -2415,7 +2411,6 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     // new snapshot; a removed/replaced entry cannot publish into its successor.
     auto fail_or_retry = [&] {
         bool retry = false;
-        bool kept_stale = false;
         std::optional<std::string> departed_name;
         std::vector<ModelReady> promoted;
         {
@@ -2423,16 +2418,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             const auto live = by_path_.find(e->path.string());
             if (live != by_path_.end() && live->second == e &&
                 e->hash_attempt == work.hash_attempt && e->status == in_flight) {
-                // A reread that could not READ the file (an I/O error; nothing
-                // proven about its bytes, the file where and as it was) leaves
-                // the entry as it is: listed, still stale, with no architecture
-                // said of it, to be read again at the next start. Only a file
-                // proven bad, gone or moved goes the way any such file goes.
-                if (reread && !content_defect && e->path == work.path &&
-                    FileVersion::read(work.path) == work.file_version) {
-                    kept_stale = true;
-                } else {
-                e->classification_stale = false;
+                // (A reread that could not READ the file fails as any file does: an I/O failure
+                //  records no defect, so the next sweep retires the entry and finds the file
+                //  again, by its cache row, as one to read again.)
                 retry = e->path != work.path && !stopping_.load();
                 if (retry) {
                     // (a moved file is hashed at its new place like a new one,
@@ -2441,7 +2429,6 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                     enqueue_locked(e, /*stale=*/false);
                     ++e->hash_attempt;
                     e->status = HashStatus::Pending;
-                    e->classification_stale = false;
                 } else {
                     const auto& names = e->kind == ModelKind::LoRA
                         ? lora_by_lname_ : ckpt_by_lname_;
@@ -2454,14 +2441,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                     erase_index_if(by_sha256_, e->sha256, e);
                     erase_index_if(by_sha256_data_, e->sha256_data, e);
                 }
-                }
             }
         }
-        if (kept_stale)
-            spdlog::warn("registry: {} could not be read again; it stays listed, with no architecture said of it, "
-                         "and is read again at the next start", work.path.string());
         if (retry) { note_hash_enqueued(); q_cv_.notify_one(); }
-        ready_cv_.notify_all();
         // Failure can leave no Ready successor. Invalidate the retired name
         // even then; the inventory consumer reconciles its current owner.
         if (departed_name) {
@@ -2480,21 +2462,16 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         if (work.file_version != before) {
             if (reread) {
                 // Not the bytes the cached hash is of: no longer a reread. The
-                // file is taken off the lists and hashed like a new one.
+                // file is hashed like a new one.
                 bool requeued = false;
                 {
                     std::unique_lock lock(mu_);
                     const auto live = by_path_.find(e->path.string());
                     if (live != by_path_.end() && live->second == e &&
-                        e->hash_attempt == work.hash_attempt && e->status == HashStatus::Ready) {
-                        std::vector<ModelReady> none;
-                        withdraw_name_locked(true, to_lower(e->name), e, none);
-                        withdraw_name_locked(false, to_lower(e->name), e, none);
-                        erase_index_if(by_sha256_, e->sha256, e);
-                        erase_index_if(by_sha256_data_, e->sha256_data, e);
+                        e->hash_attempt == work.hash_attempt && e->status == HashStatus::Rereading) {
+                        // (it owned no name and no hash index while it waited)
                         e->sha256.clear();
                         e->sha256_data.clear();
-                        e->classification_stale = false;
                         e->status = HashStatus::Pending;
                         ++e->hash_attempt;
                         std::lock_guard qlock(q_mu_);
@@ -2505,8 +2482,6 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                 if (requeued) {
                     note_hash_enqueued();
                     q_cv_.notify_one();
-                    if (EventBus* bus = bus_.load(std::memory_order_acquire))
-                        bus->publish(ModelRemoved{std::string{}, std::string{}, work.name});
                 }
                 return;
             }
@@ -2543,7 +2518,6 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         work.sdxl_v_pred = false;
         work.sdxl_ztsnr = false;
         work.lora_arch.reset();
-        work.classification_stale = false;
         work.classification_revision = kClassifierRevision;
         std::string unknown_reason;
         classify(header, work, unknown_reason);
@@ -2594,13 +2568,6 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             if (live != by_path_.end() && live->second == e && e->path == work.path &&
                 e->hash_attempt == work.hash_attempt && e->status == in_flight &&
                 FileVersion::read(work.path) == before) {
-                // A reread that changed what KIND of file this is leaves the
-                // name list of its old kind before it joins the new one's.
-                if (reread && (checkpoint_kind(before_reread.kind) != checkpoint_kind(work.kind) ||
-                               (before_reread.kind == ModelKind::LoRA) != (work.kind == ModelKind::LoRA))) {
-                    withdraw_name_locked(true, to_lower(e->name), e, promoted);
-                    withdraw_name_locked(false, to_lower(e->name), e, promoted);
-                }
                 // Liveness, version validation and every Ready index change
                 // belong to one transaction. No stale second lock acquisition.
                 *e = std::move(committed);
@@ -2611,7 +2578,6 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             }
         }
         if (!published) { fail_or_retry(); return; }
-        ready_cv_.notify_all();
         if (name_taken)
             spdlog::warn("registry: {} verified by path and hash; another model owns its name",
                          work.path.string());
@@ -2621,21 +2587,13 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         // Kept: the payload digests, when the bytes hashed the same (a header
         // re-read for a classifier bump, or a re-hash of an unchanged file).
         if (cache) cache->put_keeping(row, kContentExtraPrefix);
-        // A reread says nothing per file unless the file became something else
-        // to list (its kind changed): a whole library read again would be a
-        // frame a file for hours. What each LoRA turned out to be reaches the
-        // bots in the ONE inventory report_hash_progress sends when the queue
-        // has drained.
-        const bool kind_changed = reread && before_reread.kind != work.kind;
-        if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
-            if (kind_changed && work.kind == ModelKind::Unknown)
-                bus->publish(ModelRemoved{std::string{}, std::string{}, work.name});
-            else if (!reread || kind_changed)
-                bus->publish(ModelReady{work.name, work.path.string()});
-        }
+        // A file read again is said like a new one: it joins the lists only now. (The frames are the
+        // inventory's coalesced deltas, a block of names per half second, not one a file.)
+        if (EventBus* bus = bus_.load(std::memory_order_acquire))
+            bus->publish(ModelReady{work.name, work.path.string()});
         publish_name_promotions(promoted);
         if (reread) {
-            if (before_reread.lora_arch != work.lora_arch || kind_changed)
+            if (before_reread.lora_arch != work.lora_arch || before_reread.kind != work.kind)
                 spdlog::info("registry: {} read again: {} -> {}", work.path.string(),
                              before_reread.kind == ModelKind::LoRA ? "lora/" + arch_to_cache(before_reread.lora_arch)
                                                                   : std::string(model_kind_word(before_reread.kind)),
@@ -2771,7 +2729,6 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
                 enqueue_locked(e, /*stale=*/false);
                 ++e->hash_attempt;
                 e->status = HashStatus::Pending;
-                e->classification_stale = false;
             }
         }
         e->file_version = destination_version;
@@ -2787,7 +2744,6 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
         moved = *e;
     }
     if (rehash) { note_hash_enqueued(); q_cv_.notify_one(); }
-    ready_cv_.notify_all();
 
     // Persist the complete classification snapshot, including explicit false
     // flags and empty metadata. A classifier version alone is not a result.
@@ -2883,7 +2839,6 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
             enqueue_locked(e, /*stale=*/false);
             ++e->hash_attempt;
             e->status = HashStatus::Pending;
-            e->classification_stale = false;
         }
         e->file_version = destination_version;
         by_path_[new_path.string()] = e;
@@ -2895,7 +2850,6 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
     }  // release registry lock before touching the fpcache / publishing
 
     if (rehash) { note_hash_enqueued(); q_cv_.notify_one(); }
-    ready_cv_.notify_all();
 
     // Move complete classification fields with the row, and the payload
     // digests the old row held for the same bytes. A changed version
@@ -2950,28 +2904,17 @@ std::optional<ModelEntry> ModelRegistry::find_by_hash(std::string_view hash) con
     return std::nullopt;
 }
 
-std::optional<ModelEntry> ModelRegistry::await_ready(
-    const std::filesystem::path& path, std::chrono::milliseconds timeout)
-{
-    std::shared_ptr<ModelEntry> e;
-    {
-        std::shared_lock lock(mu_);
-        auto it = by_path_.find(path.string());
-        if (it == by_path_.end()) return std::nullopt;
-        e = it->second;
-        // audit (LOW race): read status (+ copy *e) UNDER the lock -- the hasher mutates e->status
-        // under mu_, so the old unlocked fast-path read below was a data race on the enum. The
-        // fast-return now happens within this shared_lock scope.
-        if ((e->status == HashStatus::Ready && !e->classification_stale) || e->status == HashStatus::Failed) return *e;
+std::optional<ModelEntry> ModelRegistry::find_known(std::string_view name_or_sha256) const {
+    const auto wanted = to_lower(std::string(name_or_sha256));
+    if (wanted.empty()) return std::nullopt;
+    std::shared_lock lock(mu_);
+    const ModelEntry* failed = nullptr;
+    for (const auto& [path, e] : by_path_) {
+        if (to_lower(e->name) != wanted && (e->sha256.empty() || e->sha256 != wanted)) continue;
+        if (e->status != HashStatus::Failed) return *e;   // (one still to be made ready, before one that failed)
+        failed = e.get();
     }
-
-    std::unique_lock<FairSharedMutex> lock(mu_);
-    if (!ready_cv_.wait_for(lock, timeout, [&]{
-        return (e->status == HashStatus::Ready && !e->classification_stale) || e->status == HashStatus::Failed;
-    })) {
-        return *e;
-    }
-    return *e;
+    return failed ? std::optional<ModelEntry>{*failed} : std::nullopt;
 }
 
 void ModelRegistry::prioritize(const std::filesystem::path& path) {
@@ -3107,7 +3050,7 @@ std::vector<ModelEntry> ModelRegistry::list_loras_of_arch(std::optional<ModelFam
     out.reserve(lora_by_lname_.size());
     for (auto& [_, e] : lora_by_lname_) {
         if (e->status != HashStatus::Ready || is_private_lora(e->path)) continue;
-        if (!arch || e->wire_lora_arch() == arch) out.push_back(*e);
+        if (!arch || e->lora_arch == arch) out.push_back(*e);
     }
     std::sort(out.begin(), out.end(),
               [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
@@ -3122,8 +3065,8 @@ std::vector<ModelIdentity> ModelRegistry::list_lora_identities_of_arch(
     out.reserve(lora_by_lname_.size());
     for (auto& [_, e] : lora_by_lname_) {
         if (e->status != HashStatus::Ready || is_private_lora(e->path)) continue;
-        if (arch && e->wire_lora_arch() != arch) continue;
-        out.push_back(ModelIdentity{e->name, e->sha256, e->wire_lora_arch(),
+        if (arch && e->lora_arch != arch) continue;
+        out.push_back(ModelIdentity{e->name, e->sha256, e->lora_arch,
                                     e->kind, e->sdxl_v_pred, e->sdxl_ztsnr});
     }
     std::sort(out.begin(), out.end(),

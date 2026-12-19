@@ -180,6 +180,9 @@ inline ModelFamily family_of(ModelKind k) {
 enum class HashStatus {
     Pending,    // discovered, not yet queued or in flight
     Hashing,    // worker thread is computing sha256
+    Rereading,  // hashed; its cached classification is an older classifier's and its header waits to be
+                // read by this one. NOT ready: to everything outside the registry's own intake the file
+                // does not exist until it is (plan Tier 3, E1)
     Ready,      // sha256 known + safetensors header parsed
     Failed,     // unreadable or bad format
 };
@@ -244,23 +247,10 @@ struct ModelEntry : Classification {
     std::uint64_t hash_attempt = 0;           // worker ownership, guarded by registry mutex
 
     HashStatus status = HashStatus::Pending;
-    // Ready, advertised, and classified by an OLDER classifier (restored from
-    // its cache row): its header waits on the hash queue to be read again by
-    // the current one (ModelRegistry::process_entry). Until then its lora_arch
-    // is the old classifier's, which may be that classifier's DEFAULT: it is
-    // used by nothing that decides and is NOT sent (wire_lora_arch). A job that
-    // names the file has it read first (prioritize + await_ready). In memory only.
-    bool classification_stale = false;
     // The classifier revision the classification above was made under (the
     // classification cache's `cv`): this build's, or an older one's for an
-    // entry that is classification_stale.
+    // entry that is Rereading.
     int classification_revision = kClassifierRevision;
-
-    // A LoRA's architecture as a client is told it: the current classifier's
-    // finding, and nothing while that is not known.
-    std::optional<ModelFamily> wire_lora_arch() const {
-        return classification_stale ? std::nullopt : lora_arch;
-    }
 
     // A1111/Forge-compatible fingerprints. Both empty until Ready.
     //   sha256       full-file SHA-256 (A1111 `cache.json` "sha256" / UI hash;
@@ -288,8 +278,7 @@ struct ModelEntry : Classification {
 struct ModelIdentity {
     std::string name;
     std::string sha256;
-    std::optional<ModelFamily> lora_arch;   // already what a client is told (ModelEntry::wire_lora_arch)
-    std::optional<ModelFamily> wire_lora_arch() const { return lora_arch; }
+    std::optional<ModelFamily> lora_arch;   // (of a Ready entry: this classifier's finding)
     ModelKind kind = ModelKind::Unknown;
     bool sdxl_v_pred = false;
     bool sdxl_ztsnr  = false;
@@ -486,13 +475,14 @@ public:
     void set_file_extra(const std::filesystem::path& file,
                         const std::string& key, const std::string& value);
 
-    // Block until the entry at `path` is Ready or Failed, or `timeout` elapses.
-    // If the entry isn't in the registry, returns nullopt.
-    std::optional<ModelEntry> await_ready(const std::filesystem::path& path,
-                                          std::chrono::milliseconds timeout = std::chrono::minutes(5));
+    // The file a name (a checkpoint's or LoRA's, any case) or a full sha256 means, WHATEVER its state: the
+    // only door to an entry that is not Ready. For the two callers that must see one: intake, which moves
+    // a file a job named to the front of the queue (prioritize) while it refuses the job as unknown, and
+    // the "on disk, not hashed" answer. Nothing that decides whether a file can be USED may call it.
+    std::optional<ModelEntry> find_known(std::string_view name_or_sha256) const;
 
-    // Move a queued entry to the FRONT of the hash queue. Used by the
-    // dispatcher to bump LoRAs/checkpoints a live request depends on past
+    // Move a queued entry to the FRONT of the hash queue. Used by intake
+    // to bump a file a refused request named past
     // the rest of the cold-scan backlog. No-op if the entry isn't in the
     // queue (already being hashed, already Ready, or already Failed).
     // Wakes one hasher in case all were idle.
@@ -666,7 +656,6 @@ private:
     std::atomic<std::uint64_t> fresh_pending_{0};
 
     // Wake any awaiters when an entry transitions to Ready/Failed.
-    std::condition_variable_any ready_cv_;
 
     std::vector<std::thread> hashers_;
     // Discovery runs OFF the startup path (see start()): the daemon must be

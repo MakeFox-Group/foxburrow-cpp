@@ -71,7 +71,8 @@ torch::Tensor read_matrix(const std::vector<char>& bytes, const nlohmann::json& 
     else throw JobFailure(ErrorReason::ModelUnusable, std::string("'") + key + "' is " + dtype_name);
     if (shape.size() != 2 || shape[1] != width || shape[0] < 1 || shape[0] > kMaxVectors)
         throw JobFailure(ErrorReason::ModelUnusable, std::string("'") + key + "' is not [1.." +
-                                                         std::to_string(kMaxVectors) + ", " + std::to_string(width) + "]");
+                                                         std::to_string(kMaxVectors) + ", " + std::to_string(width) +
+                                                         "]");
     // (each bound by subtraction from a known size: nothing here can wrap)
     const std::uint64_t data_bytes = bytes.size() - data_start;
     const std::uint64_t wanted = static_cast<std::uint64_t>(shape[0]) * static_cast<std::uint64_t>(shape[1]) * element;

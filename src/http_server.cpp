@@ -2677,7 +2677,8 @@ std::string refused_no_lane(const Dispatcher& dispatcher, const foxburrow::Job& 
     const auto pin = job.pinned_gpu();
     if (!capability || dispatcher.capability_runnable(*capability, pin)) return {};
     if (pin)
-        return "the card of lane " + std::to_string(*pin) + " is not allowed '" + foxburrow::wire_key(*capability) + "'";
+        return "the card of lane " + std::to_string(*pin) + " is not allowed '" + foxburrow::wire_key(*capability)
+            + "'";
     return "no card on this burrow is allowed '" + foxburrow::wire_key(*capability) + "'";
 }
 
@@ -3042,9 +3043,11 @@ JobBuild build_train_job(BuildContext& ctx) {
         train.start_step = 0;
     } else if (train.start_step > 0) {
         if (train.init_lora.empty())
-            return Refusal{RefusalCode::BadParams, "invalid training request: start.step needs the init_lora it goes on from"};
+            return Refusal{RefusalCode::BadParams,
+                           "invalid training request: start.step needs the init_lora it goes on from"};
         if (train.start_step >= static_cast<std::int64_t>(dataset->steps.size()))
-            return Refusal{RefusalCode::BadParams, "invalid training request: start.step is at or beyond the run's last step"};
+            return Refusal{RefusalCode::BadParams,
+                           "invalid training request: start.step is at or beyond the run's last step"};
         resume_step = train.start_step;
     }
     // A LoRA to continue must be here now: found missing only at
@@ -3339,7 +3342,8 @@ void ws_handle_claim(WSSession& session,
         frame["handled_ms"] = ms(now - started);
         // (an answer that leaves after the client stopped waiting: its client has given the attempt up and
         // cancels it; the line says where the time went)
-        if (clock.reply_within && now - clock.arrived >= *clock.reply_within && frame.value("code", "") != to_wire(RefusalCode::Expired))
+        if (clock.reply_within && now - clock.arrived >= *clock.reply_within
+            && frame.value("code", "") != to_wire(RefusalCode::Expired))
             spdlog::warn("[claim] answered after its deadline job={} attempt={}.{} answer={} queued_ms={} "
                          "handled_ms={} deadline_ms={}", frame.value("job_id", bot_job_id), attempt_epoch.gen,
                          attempt_epoch.seq, frame.value("code", frame.value("type", std::string{})), queued_ms,
@@ -3407,7 +3411,8 @@ void ws_handle_claim(WSSession& session,
         spdlog::warn("[claim] expired job={} attempt={}.{} queued_ms={} handled_ms={} deadline_ms={}", job_id,
                      attempt_epoch.gen, attempt_epoch.seq, queued_ms, ms(now - started),
                      clock.reply_within ? clock.reply_within->count() : 0);
-        nlohmann::json e{{"type", "claim_error"}, {"req_id", req_id}, {"code", std::string(to_wire(RefusalCode::Expired))}, {"job_id", job_id},
+        nlohmann::json e{{"type", "claim_error"}, {"req_id", req_id},
+                         {"code", std::string(to_wire(RefusalCode::Expired))}, {"job_id", job_id},
                          {"message", "the claim reached its reply_within_ms deadline before it was accepted"}};
         reply(e);
     };
@@ -3433,7 +3438,8 @@ void ws_handle_claim(WSSession& session,
                          job_id, attempt_epoch.gen, attempt_epoch.seq, fenced.gen, fenced.seq,
                          at == FenceCheck::Precheck ? "precheck" : at == FenceCheck::TakeUp ? "take-up" : "commit",
                          k + 1);
-        nlohmann::json e{{"type", "claim_error"}, {"req_id", req_id}, {"code", std::string(to_wire(RefusalCode::Superseded))}, {"job_id", job_id},
+        nlohmann::json e{{"type", "claim_error"}, {"req_id", req_id},
+                         {"code", std::string(to_wire(RefusalCode::Superseded))}, {"job_id", job_id},
                          {"message", "claim attempt_epoch is not above the highest epoch accepted or fenced here"}};
         reply(e);
     };

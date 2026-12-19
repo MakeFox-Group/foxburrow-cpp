@@ -385,12 +385,23 @@ private:
     void plan_cohort_ahead(const std::vector<std::shared_ptr<Stage>>& stages, int lane,
                            const std::vector<torch::Tensor>& first_inputs, bool forecast);
     // (tick thread only) Pairs of pending stages found to fuse (sdxl_denoise_fusion_compatible: a pair that
-    // fuses stays so), so the pass that plans ahead asks each pair once.
+    // fuses stays so), so the pass that plans ahead asks each pair once; and the pairs found not to, each
+    // with when it is compared again (a peer's prompt may have been encoded since).
     std::unordered_set<std::string> cohort_pairs_fusing_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> cohort_pairs_apart_;
+    // (tick thread only) The pending stages asked ahead from likenesses, each with those inputs (likenesses
+    // all: no tensor kept) and whether it may fuse into a cohort: a stage asked once is not worked out again
+    // at every pass, only kept (and, a cohort candidate, offered to the cohort pass) until it is ready.
+    struct AskedAhead {
+        std::vector<torch::Tensor> inputs;
+        bool cohort = false;
+    };
+    std::unordered_map<StageId, AskedAhead> asked_ahead_;
     // What a stage not placed yet will publish in `slot`, as its own builds planned it: the output every
     // plan of every answer in its book declares alike, on the first card (`first_cuda` before the others)
     // whose build of it has ended; or, with no build at all, the output the stage itself declares
     // (Stage::declared_output). None when it has neither, or its plans differ or declare none.
+    // (tick thread.)
     std::optional<std::pair<PlannedOutput, int>> planned_output_of(const Stage& producer, int slot, int first_cuda);
     // Placement read `composite` whole on `cuda`: its builds are no longer in a row. Any thread.
     void read_detached(const std::string& key);

@@ -1312,6 +1312,15 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     StageRole role() const override { return StageRole::Atomic; }   // single-shot CPU decode, home-stapled
+    std::optional<PlannedOutput> declared_output(int slot) const override {
+        if (slot != kSlotImageBytes) return std::nullopt;
+        try {
+            const auto req = params_copy_for(*generate_job_for(*this), this);
+            return image_output(slot, req.width, req.height);
+        } catch (const std::exception&) {
+            return std::nullopt;   // (a job no longer queued declares nothing)
+        }
+    }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>&) const override {
         std::vector<StageResourcePlan> plans(1);
@@ -1689,22 +1698,24 @@ static std::optional<int> sdxl_padded_chunks(std::uint64_t attempt, const Genera
 
 bool sdxl_denoise_fusion_structurally_compatible(
     const std::shared_ptr<Stage>& left, const std::shared_ptr<Stage>& right) {
-    if (!sdxl_denoise_fusion_candidate(left) || !sdxl_denoise_fusion_candidate(right))
-        return false;
+    // (their pass and size first: no request is copied for two that differ there)
     const auto a = std::dynamic_pointer_cast<SdxlDenoiseStage>(left);
     const auto b = std::dynamic_pointer_cast<SdxlDenoiseStage>(right);
-    if (!sdxl_denoise_stages_match(*a, *b)) return false;
+    if (!a || !b || !sdxl_denoise_stages_match(*a, *b)) return false;
+    if (!sdxl_denoise_fusion_candidate(left) || !sdxl_denoise_fusion_candidate(right))
+        return false;
     const auto aj = generate_job_for(*a), bj = generate_job_for(*b);
     return sdxl_denoise_structure_matches(params_copy_for(*aj, a.get()), params_copy_for(*bj, b.get()));
 }
 
 bool sdxl_denoise_fusion_could_join(const std::shared_ptr<Stage>& left,
                                     const std::shared_ptr<Stage>& right) {
-    if (!sdxl_denoise_fusion_candidate(left) || !sdxl_denoise_fusion_candidate(right))
-        return false;
+    // (their pass and size first: no request is copied for two that differ there)
     const auto a = std::dynamic_pointer_cast<SdxlDenoiseStage>(left);
     const auto b = std::dynamic_pointer_cast<SdxlDenoiseStage>(right);
-    if (!sdxl_denoise_stages_match(*a, *b)) return false;
+    if (!a || !b || !sdxl_denoise_stages_match(*a, *b)) return false;
+    if (!sdxl_denoise_fusion_candidate(left) || !sdxl_denoise_fusion_candidate(right))
+        return false;
     const auto aj = generate_job_for(*a), bj = generate_job_for(*b);
     const auto ar = params_copy_for(*aj, a.get()), br = params_copy_for(*bj, b.get());
     if (!sdxl_denoise_structure_matches(ar, br)) return false;
@@ -1715,11 +1726,12 @@ bool sdxl_denoise_fusion_could_join(const std::shared_ptr<Stage>& left,
 
 bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
                                     const std::shared_ptr<Stage>& right) {
-    if (!sdxl_denoise_fusion_candidate(left) || !sdxl_denoise_fusion_candidate(right))
-        return false;
+    // (their pass and size first: no request is copied for two that differ there)
     const auto a = std::dynamic_pointer_cast<SdxlDenoiseStage>(left);
     const auto b = std::dynamic_pointer_cast<SdxlDenoiseStage>(right);
-    if (!sdxl_denoise_stages_match(*a, *b)) return false;
+    if (!a || !b || !sdxl_denoise_stages_match(*a, *b)) return false;
+    if (!sdxl_denoise_fusion_candidate(left) || !sdxl_denoise_fusion_candidate(right))
+        return false;
     const auto aj = generate_job_for(*a), bj = generate_job_for(*b);
     const auto ar = params_copy_for(*aj, a.get()), br = params_copy_for(*bj, b.get());
     if (!sdxl_denoise_structure_matches(ar, br)) return false;

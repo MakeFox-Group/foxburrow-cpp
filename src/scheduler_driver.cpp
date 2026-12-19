@@ -1428,14 +1428,24 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 running = true;
                 if (const auto [plan, cuda] = stage->committed_resource_plan(); plan && cuda >= 0) job_cuda = cuda;
             }
+            // (what was asked ahead is kept through the pass between two of the job's stages, when none runs:
+            //  the chain's builds are what the stages after them are planned from)
+            for (const auto& stage : stages)
+                if (stage && stage->state() == StageState::Pending && plan_asked_.count(stage->id())) {
+                    pooled.insert(stage->id());
+                    if (asked_ahead_.count(stage->id())) candidates.insert(stage->id());
+                }
             if (!running) continue;
             for (const auto& stage : stages) {
                 if (!stage || stage->state() != StageState::Pending || stage->inputs().empty()) continue;
                 // (a tag stage is never planned: it commits its seat's plan)
                 if (stage->sched_class() == SchedulingClass::Train || stage->sched_class() == SchedulingClass::Tag)
                     continue;
-                // (asked before: kept until the stage is ready, when the Ready loop above takes it over)
-                if (plan_asked_.count(stage->id())) pooled.insert(stage->id());
+                // (asked ahead before: nothing of it is worked out again; a cohort's candidate is offered)
+                if (const auto asked = asked_ahead_.find(stage->id()); asked != asked_ahead_.end()) {
+                    if (asked->second.cohort) cohort_forecasts.push_back({stage, asked->second.inputs, job->pinned_gpu()});
+                    continue;
+                }
                 // Every producer running or done, each input the retained tensor when it is published and
                 // its producer's planned output otherwise.
                 std::vector<torch::Tensor> inputs;
@@ -1457,9 +1467,12 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                     if (state == StageState::Pending || state == StageState::Ready) {
                         // (not placed yet: what its own build, made ahead or just now, planned for the slot)
                         const auto planned = planned_output_of(*producer->second, ref.slot, job_cuda);
-                        if (!planned) { eligible = false; break; }
-                        inputs[index] = fb::phantom_input(planned->first, planned->first.host ? torch::Device(torch::kCPU)
-                            : torch::Device(torch::kCUDA, static_cast<c10::DeviceIndex>(planned->second)));
+                        // (a picture's place is host memory; a device output's card must be known)
+                        if (!planned || (!planned->first.host && planned->second < 0)) { eligible = false; break; }
+                        try {
+                            inputs[index] = fb::phantom_input(planned->first, planned->first.host ? torch::Device(torch::kCPU)
+                                : torch::Device(torch::kCUDA, static_cast<c10::DeviceIndex>(planned->second)));
+                        } catch (const std::exception&) { eligible = false; break; }
                         phantoms = true;
                         continue;
                     }
@@ -1478,18 +1491,26 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 if (!eligible) continue;
                 candidates.insert(stage->id());
                 if (!unavailable.empty()) {
-                    // (said once per stage: the stage is asked when it is ready, as it always was)
-                    if (ahead_unavailable_noted_.insert(stage->id()).second)
+                    // (said once per stage: the stage is asked when it is ready, as it always was; not of one
+                    //  asked already down its job's chain)
+                    if (!plan_asked_.count(stage->id()) && ahead_unavailable_noted_.insert(stage->id()).second)
                         plan::count_ahead(stage->op_tag(), unavailable);
                     continue;
                 }
                 // (a stage whose job has just left the queue is no candidate: nothing here may end the pass)
-                try {
-                    if (sdxl_denoise_fusion_candidate(stage))
-                        cohort_forecasts.push_back({stage, inputs, job->pinned_gpu()});
-                } catch (const std::exception&) {}
+                bool cohort = false;
+                try { cohort = sdxl_denoise_fusion_candidate(stage); } catch (const std::exception&) {}
+                if (cohort) cohort_forecasts.push_back({stage, inputs, job->pinned_gpu()});
                 // (every input published already: the stage is ready by the next pass, and asked there)
                 if (!phantoms) continue;
+                // (remembered as likenesses, none a tensor of the bus)
+                try {
+                    AskedAhead remembered;
+                    remembered.cohort = cohort;
+                    for (const auto& input : inputs)
+                        remembered.inputs.push_back(input.is_meta() ? input : fb::phantom_like(input, input.sizes().vec()));
+                    asked_ahead_.insert_or_assign(stage->id(), std::move(remembered));
+                } catch (const std::exception&) {}
                 pooled.insert(stage->id());
                 // (one "asked" a card, as "built" and the outcomes after it are counted)
                 for (auto asked = ask(stage, job, PlanTaskClass::Ahead, &inputs, true); asked; --asked)
@@ -1497,6 +1518,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             }
         }
         std::erase_if(ahead_unavailable_noted_, [&](const StageId& id) { return !candidates.count(id); });
+        std::erase_if(asked_ahead_, [&](const auto& entry) { return !candidates.count(entry.first); });
         // THE COHORT IS PLANNED WHILE ITS MEMBERS' PRODUCERS RUN (plan 2.5c). A cohort's composite exists only
         // from the pass that forms it, so its plan could never be built before that pass: the first cohort of
         // every key missed, was built by a worker for nobody, and narrowed to single jobs meanwhile (12-18:
@@ -1514,10 +1536,20 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 auto pair = a + "|" + b;
                 if (cohort_pairs_fusing_.count(pair)) return true;
                 if (const auto known = compared.find(pair); known != compared.end()) return known->second;
+                // (a pair found apart is compared again a tenth of a second on: a peer whose prompt was not
+                //  encoded yet may fuse then)
+                const auto now = std::chrono::steady_clock::now();
+                if (const auto apart = cohort_pairs_apart_.find(pair); apart != cohort_pairs_apart_.end() && now < apart->second) {
+                    compared.emplace(std::move(pair), false);
+                    return false;
+                }
                 bool result = false;
-                // (a peer whose prompt is not encoded yet does not fuse yet: asked again next pass)
                 try { result = sdxl_denoise_fusion_compatible(left.stage, right.stage); } catch (const std::exception&) {}
-                if (result) cohort_pairs_fusing_.insert(pair);
+                if (result) { cohort_pairs_fusing_.insert(pair); cohort_pairs_apart_.erase(pair); }
+                else {
+                    if (cohort_pairs_apart_.size() >= 4096) cohort_pairs_apart_.clear();
+                    cohort_pairs_apart_[pair] = now + std::chrono::milliseconds(100);
+                }
                 compared.emplace(std::move(pair), result);
                 return result;
             };
@@ -1533,8 +1565,6 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                     if (!in_a_set.count(cohort_forecasts[other].stage->id()) && fuses(leader, cohort_forecasts[other]))
                         peers.push_back(&cohort_forecasts[other]);
                 if (peers.empty()) continue;
-                in_a_set.insert(leader.stage->id());
-                for (const auto* peer : peers) in_a_set.insert(peer->stage->id());
                 std::set<int> cards;
                 for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
                     const int lane = static_cast<int>(lane_index);
@@ -1558,6 +1588,8 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                     }
                     if (members.size() < 2) continue;   // (another lane of the card may take more of them)
                     cards.insert(card.cuda_index());
+                    // (in a set only once a card was asked for it: one no card takes may lead its own)
+                    for (const auto& member : members) in_a_set.insert(member->id());
                     plan_cohort_ahead(members, lane, leader.inputs, true);
                 }
             }

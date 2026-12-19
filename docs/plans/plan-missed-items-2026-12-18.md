@@ -883,6 +883,21 @@ Work is engine-first within a tier so one build and one test round cover as much
     that publishes a picture says so without a plan (`Stage::declared_output`: the SDXL final decode
     and the upscaler, from the same `image_output` their plans declare), and `planned_output_of`
     reads that first: the encode after the upscaler is planned in the base denoise's first pass.
+  - **AUDIT 14 (25fd2075) 12-18: 0 CRITICAL, 0 HIGH; 3 MEDIUM, 5 LOW, 2 NIT.** Confirmed safe: a plan
+    built from a chained likeness is never run on other sizes (a forecast marks no card built; the ready
+    stage is built from its real inputs; placement answers an exact key only). Fixed: F1 a host picture
+    was never in a book (declared after the plan is made), so the chain stopped at every decode and
+    upscale: `Stage::declared_output`, written with test 3, and the source-picture stage too; F2 what was
+    asked ahead is kept through the pass between two of a job's stages (it was dropped whenever none
+    ran, and with it the builds the chain reads); F3 a stage asked ahead is not worked out again every
+    pass (`asked_ahead_`: its likenesses kept, a cohort candidate offered from them), the fusion tests
+    compare pass and size before copying a request (all three), a pair found apart is compared again
+    after 100 ms; F5 a stage is in a set only once a card was asked for it; F7 no "unavailable" count
+    for a stage already asked; F9 a likeness that cannot be made leaves the stage for its turn. Stated,
+    not changed: F4 a book that holds forecasts of differing outputs says nothing (the chain stops
+    there; safe); F6 the asked entry is by members, so a set that changes is asked again and the two
+    askers may each queue a build of one key (a memo hit); F8 a likeness on another card than the real
+    input's is a miss.
   - **AUDIT 13 (a24c4b26, 0f4c2350) 12-18: 0 CRITICAL, 0 HIGH; 3 MEDIUM, 5 LOW, 1 NIT.** Fixed: F1 the
     width asked ahead is no wider than the card's lanes and no card a member ran out of memory on is
     asked; F2 the candidate test cannot end the pass; F3 one set of the stages that fuse is asked at

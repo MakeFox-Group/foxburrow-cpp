@@ -1076,6 +1076,11 @@ Work is engine-first within a tier so one build and one test round cover as much
     class: nothing to fix. Coverage probes (item 2.4) now trace these geometries off the job's path.
 
 ### Tier 3: the readiness system (engine and bot together)
+- Tier 3 IN DESIGN 12-18 23:59: two design agents run (Opus 5.5, medium), one file each, rolled in here
+  when done: `design-3.1-engine-readiness.md` (the engine: the duplication search of every discovery, hash,
+  header read and presence test; the advertisement and intake paths; the one path) and
+  `design-3.2-bot-availability.md` (the bot: every reader of a burrow's sets, the one availability function,
+  the accepted-job race of 3.3, the test-bot registration of 3.4).
 - 3.1 One found-hashed-read-ready path for every file a job can use; nothing advertised before it is ready;
   intake rejects at once; every dispatcher wait removed (list D.24; the "Item 3" section above).
 - 3.2 Bot: one availability function for models and LoRAs (and embeddings a prompt names); a thing no burrow

@@ -9286,6 +9286,21 @@ Run through the real daemon and the testset runner / test bot, read the log and 
 | T8 | Load times | LOAD_* rows per kind against the last week's medians in glucose's log: none slower by more than 5% |
 | T9 | Milestone | the canonical testset once, unchanged |
 
+**Test record (build 27d468d3 = HEAD at 6b33bf83 for the engine; glucose restarted 09:58:57 local 12-19, pid
+1319930; ns_test 19/19):**
+- [x] **T1 PASSED (09:59).** "dispatcher: pinned tagger 'JTP-3' on cuda:0"; "[tagger] cuda=0 seat ... sized in 245
+  ms: 956 MiB of weights, 565 MiB of working memory"; "loader: jtp3 'JTP-3' on cuda:0 restored 956.0 MiB in 121 ms
+  (build 2 ms, alloc 0 ms, H2D 118 ms = 8.47 GB/s)": the typed row through the one loader; seated in 519 ms.
+  `/taggers`: JTP-3 `pinned_on` and `loaded_on` = cuda:0's four workers (0-3), not the 5080's (4); Hydra-3.5 and
+  JTP_PILOT2 neither. `loaded_on` was always empty before (the pre-existing bug the typed residency fixed).
+  `/vram`: the JTP-3 row `pinned: true` on cuda:0 only.
+- T2 running (`tools/testset/fb_9_1_kinds.jsonl`: upscale, bgremove, tag, text embed, vision embed, SDXL hires with
+  the standalone VAE, Anima, MOSS, H3 5 s, LTX).
+- Incident during the restart's cleanup (mine, repaired): taking them for ns_test's leftovers, I removed three test
+  bot LoRAs under `ns/test/` (T9's two CivitAI files, T11's trained result). Restored from the test bot's own
+  copies (`~/dev/bot/data/archive/loras`, `data/lora-training`), sha256 verified, glucose re-hashed them at once.
+  `run_ns.sh`'s boot wait now follows the new log segment (it timed out at 240 s on the segmented log).
+
 #### Risks
 
 - **Tenant strings change for VAE, CLIP, UNet and aux kinds** (payload suffix). A reader that recomputes a tenant

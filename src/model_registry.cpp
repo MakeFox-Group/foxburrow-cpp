@@ -1570,7 +1570,8 @@ void ModelRegistry::watch_loop() {
         // one of another version, or failed, is replaced and the file settled and read, an unknown file is
         // settled and read), so no lost event (an overflow) can leave the gone file's entry for it, or no
         // entry at all.
-        if (std::error_code ec; std::filesystem::is_regular_file(full, ec)) {
+        // (a model file only: a directory removed where a file of another name kind now is is no model's)
+        if (std::error_code ec; full.extension() == ".safetensors" && std::filesystem::is_regular_file(full, ec)) {
             if (!settling.count(spelled)) track_create(full);
             return;
         }
@@ -1602,14 +1603,21 @@ void ModelRegistry::watch_loop() {
                 // unadvertised in the one case where a relocation superseded
                 // an existing entry. Nothing re-reads a path once it is
                 // Ready, so nothing would ever have noticed.
+                // The same BYTES by same_written_bytes (a link, rename or chmod since moves the change time
+                // only, and is no new file); an entry with no version is taken as changed.
                 std::error_code sec;
                 const auto cur_sz = std::filesystem::file_size(full, sec);
                 const auto cur_mt = file_mtime_ns(full);
+                const auto cur_version = FileVersion::read(full);
                 const bool changed =
-                    !sec && (FileVersion::read(full) != kit->second->file_version ||
+                    !sec && (!cur_version || !kit->second->file_version ||
+                             !same_written_bytes(*cur_version, *kit->second->file_version) ||
                              static_cast<std::uint64_t>(cur_sz) != kit->second->size_bytes ||
                              (cur_mt != 0 && cur_mt != kit->second->mtime_ns));
-                if (kit->second->status != HashStatus::Failed && !changed) return;
+                // (a failed read is retried; a defect of these very bytes is not: they are what was judged)
+                const bool judged_defect = kit->second->status == HashStatus::Failed && kit->second->defect_version &&
+                                           cur_version && same_written_bytes(*cur_version, *kit->second->defect_version);
+                if ((kit->second->status != HashStatus::Failed || judged_defect) && !changed) return;
                 if (changed && kit->second->status != HashStatus::Failed)
                     spdlog::info("registry: '{}' was REPLACED on disk ({} -> {} bytes) "
                                  "— re-hashing rather than serving the old identity",

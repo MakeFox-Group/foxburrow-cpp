@@ -5534,10 +5534,16 @@ bool handle_private_lora_upload(tcp::socket& socket,
     // until that one's adoption ends). Bytes that are no LoRA are not kept among the private LoRAs
     // (removed by adopt_written).
     const auto adoption = linked ? foxburrow::adopt_written(dest, *hashes) : foxburrow::Adoption::Reading;
-    // (a file another upload linked that is Ready as another kind will never be this LoRA: refused as
-    // the early answer refuses it)
-    if (adoption == foxburrow::Adoption::Refused || (!linked && ready_lora() == std::optional<bool>(false))) {
+    if (adoption == foxburrow::Adoption::Refused) {
         spdlog::warn("http[{}] {} upload {} refused: its bytes are no LoRA", conn_id, what, sha256);
+        send(http::status::unprocessable_entity, keep_alive, err_json("the upload is not a LoRA", "bad_file"));
+        return keep_alive;
+    }
+    // (a file another upload linked that is Ready as another kind, or that its adoption refused and removed
+    // already, will never be this LoRA: the same bytes, by the name; refused as the early answer refuses it)
+    if (!linked && (ready_lora() == std::optional<bool>(false) || !std::filesystem::exists(dest, fec))) {
+        spdlog::warn("http[{}] {} upload {} refused: the same bytes, linked by another upload, are no LoRA",
+                     conn_id, what, sha256);
         send(http::status::unprocessable_entity, keep_alive, err_json("the upload is not a LoRA", "bad_file"));
         return keep_alive;
     }

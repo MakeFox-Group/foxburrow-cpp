@@ -351,7 +351,7 @@ struct Flux2Pipeline::Impl {
         if (streamed)
             recipe.host = [src = bundle.primary](const LoadContext& ctx) {
                 auto f = src.read();
-                return capture_file_to_host(*f, "", "flux2:dit", ctx.dtype, /*ready=*/true);
+                return master_from_file(*f, "flux2:dit", "", ctx.dtype, {.dtype = every_as(ctx.dtype)});
             };
         auto loaded = component_on<Flux2DiT>(payload, device,
             LoadSpec{.subkind = ModelSubkind::Flux2Dit, .label = stage_model_or("Flux2 DiT"),

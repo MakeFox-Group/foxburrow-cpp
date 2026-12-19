@@ -378,7 +378,7 @@ void load_module_from_weights(Module& m,
     // in-flight work -- and this is THE loading path, so that was every load of
     // every engine. It also poisoned the numbers it was placed here to collect:
     // a load reported the tail of somebody else's denoise as its own H2D time.
-    // (component_model.hpp measured that directly: 0.32 GiB/s against
+    // (the component loader measured that directly: 0.32 GiB/s against
     // 4.98 GiB/s for identical work, the 15x being peer waiting.)
     allocate_storage_on(*m, device, dtype);
     if (device.is_cuda()) {

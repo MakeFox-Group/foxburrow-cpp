@@ -2,8 +2,8 @@
 
 // CROSS-LANE ACCESS TO A SHARED COMPONENT COPY.
 //
-// ComponentStore hands every lane of a card the SAME device copy of a
-// fully-resident component (component_model.hpp: Model::slot_of() collapses the
+// The one loader hands every lane of a card the SAME device copy of a
+// fully-resident component (model_base.hpp: Model::slot_of() collapses the
 // slot to 0 unless the model reports streamed()). Only streamed components get
 // a copy per lane. So with parallel_stages>1 two lanes routinely forward
 // through one module object.

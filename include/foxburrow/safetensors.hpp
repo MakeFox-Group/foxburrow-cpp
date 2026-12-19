@@ -260,6 +260,8 @@ struct FileMasterRule {
 
 // A dtype rule: floating tensors as `dtype`, every other (integers, packed bytes) as stored.
 std::function<c10::ScalarType(const std::string&, c10::ScalarType)> floating_as(c10::ScalarType dtype);
+// FileMasterRule::dtype for every tensor held as `dtype` (exactly what a block streamer asks the file for).
+std::function<c10::ScalarType(const std::string&, c10::ScalarType)> every_as(c10::ScalarType dtype);
 
 // Every tensor of `file` under `prefix` (the master's prefix too), by `rule`.
 Weights master_from_file(SafetensorsFile& file, std::string label, std::string_view prefix, c10::ScalarType dtype,

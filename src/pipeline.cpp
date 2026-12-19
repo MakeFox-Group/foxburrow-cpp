@@ -13,8 +13,7 @@
 
 #include <limits>
 
-// allocated_bytes_on -- previously reached transitively through
-// vae_cache.hpp -> device_module_cache.hpp, which the VAE port removed.
+// allocated_bytes_on
 #include "foxburrow/module_bytes.hpp"
 
 #include "foxburrow/inpaint_common.hpp"

@@ -1,5 +1,5 @@
 #include "foxburrow/lora_master.hpp"
-#include "foxburrow/component_model.hpp"   // capture_file_to_host
+#include "foxburrow/safetensors.hpp"   // master_from_file
 #include "foxburrow/lora_keys.hpp"
 
 #include "foxburrow/model_family.hpp"
@@ -43,7 +43,8 @@ std::shared_ptr<LoraMasterModel> lora_master_handle(const FileContentIdentity& i
                 return storage;
             });
         gate.reset();
-        Weights bag = capture_file_to_host(*f, "", "lora:" + name, torch::kBFloat16);
+        // (the file's own form, packed formats kept)
+        Weights bag = master_from_file(*f, "lora:" + name, "", torch::kBFloat16);
         // ComfyUI-native SD-family keys -> kohya, once, here. Every applier and
         // baker downstream then sees the one convention the registry classified
         // the file under (the same function decides both). SD-family pools

@@ -1136,6 +1136,10 @@ std::function<c10::ScalarType(const std::string&, c10::ScalarType)> floating_as(
     };
 }
 
+std::function<c10::ScalarType(const std::string&, c10::ScalarType)> every_as(c10::ScalarType dtype) {
+    return [dtype](const std::string&, c10::ScalarType) { return dtype; };
+}
+
 namespace {
 void hold(Weights& weights, SafetensorsFile& file, const std::string& name, torch::Tensor tensor) {
     weights.retain_storage(file.storage_for(tensor.const_data_ptr()));

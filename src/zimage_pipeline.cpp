@@ -427,7 +427,7 @@ struct ZImagePipeline::Impl {
         if (streamed)
             recipe.host = [src = bundle.primary](const LoadContext& ctx) {
                 auto f = src.read();
-                return capture_file_to_host(*f, "", "zimage:s3_dit", ctx.dtype, /*ready=*/true);
+                return master_from_file(*f, "zimage:s3_dit", "", ctx.dtype, {.dtype = every_as(ctx.dtype)});
             };
         auto loaded = component_on<S3DiT>(payload, device,
             LoadSpec{.subkind = ModelSubkind::ZImageS3Dit, .label = stage_model_or("S3-DiT"),

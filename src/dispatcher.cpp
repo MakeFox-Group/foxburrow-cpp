@@ -154,6 +154,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     add_roots(config_.bgremover_dirs, RootRole::BgRemovers);
     add_roots(config_.embedder_dirs, RootRole::Embedders);
     if (!config_.vaes_dir.empty()) rcfg.roots.push_back({config_.vaes_dir, RootRole::Vaes});
+    if (!config_.embeddings_dir.empty()) rcfg.roots.push_back({config_.embeddings_dir, RootRole::Embeddings});
     add_roots(config_.lora_dirs, RootRole::Loras);
     rcfg.embedder_kind = [](const std::filesystem::path& unit_dir) {
         std::error_code ec;

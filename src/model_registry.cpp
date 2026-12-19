@@ -1,4 +1,5 @@
 #include "foxburrow/model_registry.hpp"
+#include "foxburrow/prompt_embeddings.hpp"
 #include "foxburrow/moss_pipeline.hpp"
 
 #include "foxburrow/checksum.hpp"
@@ -233,7 +234,7 @@ static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::MossTextEncoder, "ms_te"}, {ModelKind::Upscaler, "upscaler"},
     {ModelKind::Tagger, "tagger"}, {ModelKind::BgRemover, "bgremover"},
     {ModelKind::VisionEmbedder, "embed_vision"}, {ModelKind::TextEmbedder, "embed_text"},
-    {ModelKind::StandaloneVAE, "vae"}
+    {ModelKind::StandaloneVAE, "vae"}, {ModelKind::Embedding, "embedding"}
 };
 
 std::optional<ModelKind> cached_kind(std::string_view token) {
@@ -1206,7 +1207,7 @@ void ModelRegistry::start() {
     // they hold decides structure the caller builds at once (which card is a tagging card, which cache
     // a pinned name is for). Only the walk: a unit with no cache row is hashed by the hashers above.
     for (const auto& root : cfg_.roots) {
-        if (!side_role(root.role)) continue;
+        if (!walked_at_start(root.role)) continue;
         try {
             scan_root(root);
         } catch (const std::exception& ex) {
@@ -1294,7 +1295,7 @@ void ModelRegistry::start() {
         // families' files; the side kinds; LoRAs ALWAYS LAST, the bulk of the tree and unusable without
         // a checkpoint. Each role's files are published when that role has been walked.
         for (std::size_t i = 0; i < cfg_.roots.size(); ++i) {
-            if (side_role(cfg_.roots[i].role)) continue;   // (walked before this thread began)
+            if (walked_at_start(cfg_.roots[i].role)) continue;   // (walked before this thread began)
             walk(cfg_.roots[i]);
             if (i + 1 < cfg_.roots.size() && cfg_.roots[i + 1].role == cfg_.roots[i].role) continue;
             publish_new();
@@ -1861,10 +1862,26 @@ void ModelRegistry::scan_root(const RegistryRoot& root, bool only_new) {
 void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (!fs::is_directory(root.path, ec)) {
-        spdlog::error("registry: configured directory does not exist, SKIPPING it — everything under it "
-                      "will be missing: {}", root.path.string());
+    // A root that is not there holds no units: an ordinary, empty walk (what it held is dropped below),
+    // said once and once more when it is back. One that cannot be looked at proves nothing.
+    const bool missing = !fs::is_directory(root.path, ec);
+    if (missing && ec && ec != std::errc::no_such_file_or_directory) {
+        spdlog::error("registry: cannot look at {}: {}", root.path.string(), ec.message());
         return;
+    }
+    ec.clear();
+    {
+        std::lock_guard lock(missing_roots_mu_);
+        if (missing && missing_roots_.insert(root.path.string()).second) {
+            // (an embeddings directory is made when the first one is uploaded: no error that it is not)
+            if (root.role == RootRole::Embeddings)
+                spdlog::warn("registry: {} does not exist: no embeddings until it does", root.path.string());
+            else
+                spdlog::error("registry: configured directory does not exist — everything under it is "
+                              "missing: {}", root.path.string());
+        } else if (!missing && missing_roots_.erase(root.path.string())) {
+            spdlog::info("registry: {} is there now", root.path.string());
+        }
     }
     struct Unit {
         fs::path weight;
@@ -1886,7 +1903,25 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
         }
         return best;
     };
-    for (fs::directory_iterator it(root.path, ec), end; !ec && it != end; it.increment(ec)) {
+    // Embeddings: every .safetensors under the root, at any depth, small enough to be one (a dot-name
+    // is a download still under way). Known by content, so a unit's name is only its place.
+    if (!missing && root.role == RootRole::Embeddings) {
+        for (fs::recursive_directory_iterator it(root.path, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            if (stopping_.load(std::memory_order_acquire)) return;
+            const auto& p = it->path();
+            std::error_code fe;
+            if (!it->is_regular_file(fe) || p.extension() != ".safetensors") continue;
+            if (p.filename().string().front() == '.') continue;
+            const auto size = it->file_size(fe);
+            if (fe || size > kMaxPromptEmbeddingBytes) continue;
+            units[p.lexically_relative(root.path).replace_extension().string()] = Unit{p, ModelKind::Embedding, {}};
+        }
+    }
+    for (fs::directory_iterator it = missing || root.role == RootRole::Embeddings ? fs::directory_iterator()
+                                                                                 : fs::directory_iterator(root.path, ec),
+                                end;
+         !ec && it != end; it.increment(ec)) {
         if (stopping_.load(std::memory_order_acquire)) return;
         const auto& p = it->path();
         std::error_code fe;
@@ -1980,6 +2015,9 @@ void ModelRegistry::scan_units(const RegistryRoot& root, bool only_new) {
         spdlog::info("registry: {} '{}' is gone from {}", word, e->name, root.path.string());
         if (auto* cache = cache_for_dir(e->path.parent_path())) cache->erase_entry(e->path.filename().string());
     }
+    // (whatever this walk listed from a cache row or dropped: the set is compared by who is told)
+    if (root.role == RootRole::Embeddings)
+        if (EventBus* bus = bus_.load(std::memory_order_acquire)) bus->publish(EmbeddingsChanged{});
 }
 
 void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind hint,
@@ -2802,6 +2840,15 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             }
         }
 
+        // An embedding is one only if a prompt can use it (the file's own bytes say).
+        if (work.kind == ModelKind::Embedding) {
+            try {
+                check_prompt_embedding(work.path);
+            } catch (const std::exception&) {
+                content_defect = before;
+                throw;
+            }
+        }
         work.classification_revision = kClassifierRevision;
         std::string unknown_reason;
         if (!side) {
@@ -2908,6 +2955,8 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         // (Not a side unit: no list a client is sent holds one by this event.)
         if (EventBus* bus = bus_.load(std::memory_order_acquire); bus && !side)
             bus->publish(ModelReady{work.name, work.path.string()});
+        else if (bus && work.kind == ModelKind::Embedding)
+            bus->publish(EmbeddingsChanged{});
         publish_name_promotions(promoted);
         if (reread) {
             if (before_reread.lora_arch != work.lora_arch || before_reread.kind != work.kind)
@@ -3479,6 +3528,30 @@ std::vector<std::string> ModelRegistry::unit_names(ModelKind kind) const {
             if (e->kind == kind && e->status != HashStatus::Failed) names.insert(e->name);
     }
     return {names.begin(), names.end()};
+}
+
+std::optional<ModelEntry> ModelRegistry::find_embedding(std::string_view sha256) const {
+    std::string key(sha256);
+    for (auto& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::shared_lock lock(mu_);
+    for (const auto& [path, e] : side_units_)
+        if (e->kind == ModelKind::Embedding && e->status == HashStatus::Ready && e->sha256 == key) return *e;
+    return std::nullopt;
+}
+
+ModelRegistry::EmbeddingSet ModelRegistry::embeddings() const {
+    std::set<std::string> hashes;
+    {
+        std::shared_lock lock(mu_);
+        for (const auto& [path, e] : side_units_)
+            if (e->kind == ModelKind::Embedding && e->status == HashStatus::Ready) hashes.insert(e->sha256);
+    }
+    EmbeddingSet set;
+    set.hashes.assign(hashes.begin(), hashes.end());
+    set.stamp = 1469598103934665603ull;   // (FNV-1a over the sorted hashes)
+    for (const auto& hash : set.hashes)
+        for (const char c : hash) set.stamp = (set.stamp ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+    return set;
 }
 
 namespace {

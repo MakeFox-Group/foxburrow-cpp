@@ -11786,8 +11786,16 @@ STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.
       bgremove refused at intake when their unit is not ready. WRITTEN, in build 72. AUDIT 22 running.
       Known consequence: the FIRST start after this build hashes every side unit once (no cache row yet);
       until each is hashed its kind is refused there (seconds to a minute; the tagger seat retries itself).
-- [ ] 2.3b EmbeddingStore's walker, index and hasher folded into the registry (`Embedding` kind);
-      `[moss-full-precision]` files as single-file roots (F6).
+- [x] 2.3b The prompt embeddings are the registry's (kind `Embedding`, root role `Embeddings`): units found
+      by the sweep, hashed and kept in the cache rows like every file, checked by `check_prompt_embedding`
+      in the hasher (a file that fails is parked until it changes), listed by `embeddings()` (hashes + a
+      stamp of the set) and found by `find_embedding(sha256)`; `EmbeddingsChanged` on the bus wakes the
+      inventory delta. DELETED: `EmbeddingStore` (walker thread, inotify, sweep timer, index file, sha256
+      bookkeeping, `set_on_change`), about 430 lines; `prompt_embeddings.cpp` keeps the check and the load.
+      A side root that is missing is now an empty walk (its units are dropped), said once.
+      WRITTEN, NOT built. Rollout note: the first start hashes every embedding once (glucose: 1072 small
+      files); `<cache>/embeddings_index.tsv` is no longer read or written (left on disk, owner may delete).
+      The `[moss-full-precision]` files (F6) move to 2.4 with the other MOSS parts.
 - [ ] 2.4 `resolve_bundle` (new `src/bundle_resolve.cpp`) from `dispatcher.cpp` resolve_generate_host_; H3,
       LTX, MOSS parts found as Ready entries; MOSS steps in classification (revision 16); intake asks it.
 - [ ] 2.5 `ready_inventory()`: one snapshot for the ops advertisement, the card gates, `ws_push_inventory`,

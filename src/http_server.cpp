@@ -1619,17 +1619,13 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             if (running_) return;
         }
-        // (before the snapshot below, so a change after it always wakes the
-        // loop; and outside mu_: set_on_change waits out a callback in flight,
-        // and the callback takes mu_)
-        foxburrow::EmbeddingStore::instance().set_on_change([this] { on_embeddings_changed(); });
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (running_) return;
             dispatcher_ = d;
             running_ = true;
             stop_ = false;
-            embeddings_sent_ = foxburrow::EmbeddingStore::instance().hashes();
+            embeddings_sent_ = d->registry().embeddings().hashes;
             // Same reasoning as StatusBroadcaster: an unguarded thread entry turns
             // any transient fault in inventory serialisation into a process kill.
             thr_ = std::thread([this] {
@@ -1645,9 +1641,6 @@ public:
     }
 
     void shutdown() {
-        // (here and not only at the server's stop: whatever path ends this
-        // broadcaster, the store must not call into it afterwards)
-        foxburrow::EmbeddingStore::instance().set_on_change({});
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!running_) return;
@@ -1670,7 +1663,7 @@ public:
         on_added(name);
     }
 
-    // The embedding store's set changed: the next frame carries it whole.
+    // The registry's embedding set may have changed: the next frame carries it whole if it did.
     void on_embeddings_changed() {
         std::lock_guard<std::mutex> lk(mu_);
         dirty_ = true;
@@ -1678,15 +1671,21 @@ public:
     }
 
     // For a session registered for broadcasts after its inventory was built:
-    // the embedding set as it is now, when it changed since generation `sent`
+    // the embedding set as it is now, when it is not the one of stamp `sent`
     // (a delta broadcast in that gap went to every session but this one).
     // Under send_mu_, as the loop's frames are: whichever of the two reads the
-    // store later also reaches the session later, so it never ends a
-    // generation behind.
+    // registry later also reaches the session later, so it never ends a
+    // set behind.
     void send_embeddings_if_changed(WSSession& session, std::uint64_t sent) {
         std::lock_guard<std::mutex> lk(send_mu_);
-        auto now = foxburrow::EmbeddingStore::instance().snapshot();
-        if (now.generation == sent) return;
+        Dispatcher* dispatcher = nullptr;
+        {
+            std::lock_guard<std::mutex> state(mu_);
+            dispatcher = dispatcher_;
+        }
+        if (!dispatcher) return;
+        auto now = dispatcher->registry().embeddings();
+        if (now.stamp == sent) return;
         nlohmann::json f;
         f["type"]    = "inventory_delta";
         f["added"]   = nlohmann::json::array();
@@ -1854,7 +1853,7 @@ private:
 
             const bool private_changed = private_now.hashes != private_hashes_sent_;
             private_names_ = std::move(private_keys);
-            auto embeddings_now = foxburrow::EmbeddingStore::instance().hashes();
+            auto embeddings_now = reg.embeddings().hashes;
             const bool embeddings_changed = embeddings_now != embeddings_sent_;
             if (add_arr.empty() && rm_arr.empty() && renamed_arr.empty() && !private_changed &&
                 !embeddings_changed) continue;
@@ -1899,11 +1898,11 @@ private:
     std::set<std::string> private_names_;
     std::vector<std::string> private_hashes_sent_;
     // The embedding hashes as every session last learnt them (welcome or the
-    // last frame that carried them). Set at install, from the same store the
+    // last frame that carried them). Set at install, from the same registry the
     // welcome reads.
     std::vector<std::string> embeddings_sent_;
     // Held while a frame is built and sent, by the loop and by
-    // send_embeddings_if_changed: the two read the store and send in one order.
+    // send_embeddings_if_changed: the two read the registry and send in one order.
     std::mutex send_mu_;
 };
 
@@ -2090,10 +2089,10 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     done["private_loras"] = reg.private_loras().hashes;
     // Standalone textual-inversion embeddings, by sha256 (<emb:SHA256>); a
     // change later comes whole in an inventory_delta's `embeddings`.
-    auto embeddings = foxburrow::EmbeddingStore::instance().snapshot();
+    auto embeddings = reg.embeddings();
     done["embeddings"] = std::move(embeddings.hashes);
     session.push_json(done);
-    return embeddings.generation;
+    return embeddings.stamp;
 }
 
 // Live training jobs and the pictures they read, which the retention sweep
@@ -5024,7 +5023,6 @@ std::optional<IntakeRefusal> resolve_side_unit(ModelRegistry& reg, foxburrow::Mo
 // knows is text. SDXL only: the vectors are CLIP-L's and CLIP-G's.
 std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, GenerateParams& p) {
     constexpr std::string_view kOpen = "<emb:";
-    const auto& store = foxburrow::EmbeddingStore::instance();
     std::optional<std::string> refusal;
     const auto rewrite = [&](std::string& text) {
         if (text.find('<') == std::string::npos) return;
@@ -5053,7 +5051,7 @@ std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, Generat
             }
             std::string hash = text.substr(hex_at, 64);
             for (auto& c : hash) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (!refusal && !store.has(hash))
+            if (!refusal && !reg.find_embedding(hash))
                 refusal = "embedding 'sha256=" + hash + "' is not available on this burrow";
             if (std::find(p.embeddings.begin(), p.embeddings.end(), hash) == p.embeddings.end())
                 p.embeddings.push_back(hash);
@@ -5085,7 +5083,9 @@ std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, Generat
     auto vectors = std::make_shared<std::vector<foxburrow::SdxlPromptEmbedding>>();
     for (const auto& hash : p.embeddings) {
         try {
-            vectors->push_back(store.load(hash));
+            const auto file = reg.find_embedding(hash);
+            if (!file) return "embedding 'sha256=" + hash + "' is not available on this burrow";
+            vectors->push_back(foxburrow::load_prompt_embedding(file->path, hash));
         } catch (const std::exception& error) {
             return std::string(error.what());
         }
@@ -9217,6 +9217,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     bus.subscribe<ModelRemoved>([](const ModelRemoved& ev) {
         InventoryDeltaBroadcaster::get().on_removed(ev.label);
     });
+    bus.subscribe<EmbeddingsChanged>([](const EmbeddingsChanged&) {
+        InventoryDeltaBroadcaster::get().on_embeddings_changed();
+    });
     bus.subscribe<ModelRenamed>([](const ModelRenamed& ev) {
         InventoryDeltaBroadcaster::get().on_renamed(ev.old_name, ev.new_name, ev.sha256, ev.is_lora);
     });
@@ -9305,7 +9308,6 @@ void HttpServer::stop() {
     // they were joined only during static destruction, by which point they had
     // been dereferencing freed objects on their 5 s heartbeat.
     StatusBroadcaster::get().shutdown();
-    foxburrow::EmbeddingStore::instance().set_on_change({});
     InventoryDeltaBroadcaster::get().shutdown();
     // The WS handler pool and the tagger pool are function-local STATICS
     // constructed after every main local, so they are joined only at static

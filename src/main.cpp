@@ -1,6 +1,5 @@
 #include "foxburrow/gpu_recovery.hpp"
 #include "foxburrow/pixel_ceiling.hpp"
-#include "foxburrow/prompt_embeddings.hpp"
 #include "foxburrow/llm_service.hpp"
 #include "foxburrow/stage_output_fingerprint.hpp"
 #include "foxburrow/video_encoder.hpp"
@@ -818,6 +817,7 @@ int main(int argc, char** argv) {
     int io_threads = 4;
     int hasher_threads = 4;
     std::string vaes_dir;
+    std::filesystem::path embeddings_dir;
     std::string vae_sdxl_default;
     std::string vae_sd15_default;
     std::string vae_zimage_default;
@@ -1222,12 +1222,7 @@ int main(int argc, char** argv) {
         // Dirs from INI.
         if (!ini.dirs.checkpoints.empty()) models_dirs.push_back(ini.dirs.checkpoints.string());
         if (!ini.dirs.loras.empty())       loras_dirs.push_back(ini.dirs.loras.string());
-        // (walked in the background, the first walk included: what it finds
-        // reaches the bot as an inventory delta)
-        foxburrow::EmbeddingStore::instance().start(
-            ini.dirs.embeddings,
-            ini.dirs.cache.empty() ? std::filesystem::path() : ini.dirs.cache / "embeddings_index.tsv",
-            ini.dirs.reconcile_minutes);
+        embeddings_dir = ini.dirs.embeddings;
         if (!ini.dirs.zimage.empty())      zimage_dirs.push_back(ini.dirs.zimage.string());
         if (!ini.dirs.flux2.empty())       flux2_dirs.push_back(ini.dirs.flux2.string());
         if (!ini.dirs.anima.empty())       anima_dirs.push_back(ini.dirs.anima.string());
@@ -1473,6 +1468,7 @@ int main(int argc, char** argv) {
     for (const auto& d : embedders_dirs) cfg.embedder_dirs.emplace_back(d);
     cfg.sdxl_baked_evict_priority = ini.caches.sdxl_baked_evict_priority;
     if (!vaes_dir.empty()) cfg.vaes_dir = vaes_dir;
+    cfg.embeddings_dir = embeddings_dir;
     cfg.vae_sdxl_default   = vae_sdxl_default;
     cfg.vae_sd15_default   = vae_sd15_default;
     cfg.vae_zimage_default = vae_zimage_default;
@@ -2921,7 +2917,6 @@ int main(int argc, char** argv) {
     // (the picture ceilings' background thread reads the cards and the
     // dispatcher's tokenizer: ended before either goes)
     foxburrow::stop_pixel_ceilings();
-    foxburrow::EmbeddingStore::instance().stop();
     teardown();   // Keep the recovery watchdog alive while CUDA owners unwind.
     shutdown_watcher.request_stop();
     shutdown_watcher.join();

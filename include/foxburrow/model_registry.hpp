@@ -158,10 +158,12 @@ enum class ModelKind {
     VisionEmbedder,    // <root>/<name>/model.safetensors, not a Qwen3's directory
     TextEmbedder,      // <root>/<name>/model.safetensors + tokenizer.json, a text embedder's directory
     StandaloneVAE,     // <root>/<name>.safetensors
+    Embedding,         // any .safetensors under the root that is a prompt embedding (prompt_embeddings.hpp)
 };
 inline bool side_kind(ModelKind k) {
     return k == ModelKind::Upscaler || k == ModelKind::Tagger || k == ModelKind::BgRemover ||
-           k == ModelKind::VisionEmbedder || k == ModelKind::TextEmbedder || k == ModelKind::StandaloneVAE;
+           k == ModelKind::VisionEmbedder || k == ModelKind::TextEmbedder || k == ModelKind::StandaloneVAE ||
+           k == ModelKind::Embedding;
 }
 
 // Map a ModelKind to its top-level family.
@@ -306,12 +308,16 @@ struct Sidecar {
 enum class RootRole {
     Checkpoints, ZImage, Flux2, Anima, Ltx, H3, Moss,           // walked whole; each .safetensors classified
     Upscalers, Taggers, BgRemovers, Embedders, Vaes,            // units of a side kind
+    Embeddings,                                                 // units too: one a file, known by its sha256
     Loras,                                                      // walked whole, last: the bulk of the tree
 };
 inline bool side_role(RootRole r) {
     return r == RootRole::Upscalers || r == RootRole::Taggers || r == RootRole::BgRemovers ||
-           r == RootRole::Embedders || r == RootRole::Vaes;
+           r == RootRole::Embedders || r == RootRole::Vaes || r == RootRole::Embeddings;
 }
+// The side roots walked before ModelRegistry::start() returns: those whose units decide what the caller
+// builds at once. (Not the embeddings: a thousand files nothing is built from.)
+inline bool walked_at_start(RootRole r) { return side_role(r) && r != RootRole::Embeddings; }
 // Whether a side root of this role is what registers units of this kind (and so what may drop them).
 inline bool role_makes(RootRole r, ModelKind k) {
     switch (r) {
@@ -320,6 +326,7 @@ inline bool role_makes(RootRole r, ModelKind k) {
         case RootRole::BgRemovers: return k == ModelKind::BgRemover;
         case RootRole::Embedders: return k == ModelKind::VisionEmbedder || k == ModelKind::TextEmbedder;
         case RootRole::Vaes: return k == ModelKind::StandaloneVAE;
+        case RootRole::Embeddings: return k == ModelKind::Embedding;
         default: return false;
     }
 }
@@ -618,6 +625,16 @@ public:
     // name belongs to, which card is a tagging card. Nothing that USES a file may ask it.
     std::vector<std::string> unit_names(ModelKind kind) const;
 
+    // The standalone prompt embeddings ([dirs] embeddings), which are known by content: the Ready one
+    // of a sha256 (lower case; the first by path when two files are the same bytes), and the set of
+    // them, sorted, with a stamp that differs when the set does.
+    std::optional<ModelEntry> find_embedding(std::string_view sha256) const;
+    struct EmbeddingSet {
+        std::uint64_t stamp = 0;
+        std::vector<std::string> hashes;
+    };
+    EmbeddingSet embeddings() const;
+
     // A Ready file of a kind, for the family parts a burrow holds one of (a VAE, a text encoder): the
     // first by path, or the smallest or largest where a family ships two precisions of one part.
     enum class ReadyPick { First, Smallest, Largest };
@@ -718,6 +735,9 @@ private:
     // A sweep changed what is listed without a hash (a unit gone, a file ready from its cache row):
     // the reconcile that ran it delivers the settle no hash drain will.
     std::atomic<bool> sweep_changed_{false};
+    // Side roots found missing, so that each is said once (and once more when it is back).
+    std::mutex missing_roots_mu_;
+    std::set<std::string> missing_roots_;
     // "<lora dir>/private/" for each LoRA directory, as configured and
     // normalised. Made in the constructor, never changed.
     std::vector<std::string> private_lora_prefixes_;

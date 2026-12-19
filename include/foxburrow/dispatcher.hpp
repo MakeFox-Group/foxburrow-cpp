@@ -99,6 +99,8 @@ public:
         // Directory of standalone VAE .safetensors files, paired with the
         // [vae] family-default map below. Bare-name overrides resolve here.
         std::filesystem::path vaes_dir;
+        // Standalone prompt embeddings ([dirs] embeddings), the registry's as every file is.
+        std::filesystem::path embeddings_dir;
         // Per-family default VAE override (passed through from [vae] section).
         // Each value: empty=no override, bare stem=lookup in vaes_dir,
         // absolute path=load directly.

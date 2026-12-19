@@ -11,6 +11,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -64,7 +65,8 @@ namespace {
 std::string unlockable(const std::filesystem::path& path, int error) {
     std::string why = std::strerror(error);
     struct stat st{};
-    if (::lstat(path.c_str(), &st) == 0) {
+    // (removing is the remedy only for a file this process cannot open or lock as it is)
+    if ((error == EACCES || error == EPERM || error == ELOOP || error == EINVAL) && ::lstat(path.c_str(), &st) == 0) {
         char mode[8];
         std::snprintf(mode, sizeof mode, "%04o", static_cast<unsigned>(st.st_mode & 07777));
         why += std::string("; it is ") + (S_ISLNK(st.st_mode) ? "a symlink" : S_ISREG(st.st_mode) ? "a file" : "not a file") +
@@ -86,10 +88,11 @@ void hold_card(int device_index) {
     std::lock_guard guard(mu);
     if (const auto it = held.find(device_index); it != held.end()) {
         if (it->second.lock.current()) return;
+        // (the old lock is kept until the new one is taken: it excludes no one who opens the path afresh, but a
+        // process that opened the old file before its removal still waits on it)
         spdlog::error("[card-lock] cuda:{} ({}): its lock file was removed or replaced while this process held it; "
                       "until now another process could take the card. Taking the new file",
                       device_index, it->second.uuid);
-        held.erase(it);
     }
     const auto uuid = cuda_device_uuid(device_index);
     const auto card = "cuda:" + std::to_string(device_index) + " (" + uuid + ")";
@@ -99,6 +102,7 @@ void hold_card(int device_index) {
         FileLock lock(path, LOCK_EX | LOCK_NB);
         if (lock.held()) {
             if (lock.current()) {
+                held.erase(device_index);
                 held.emplace(device_index, Held{uuid, std::move(lock)});
                 return;
             }
@@ -116,6 +120,15 @@ void hold_card(int device_index) {
         }
         throw std::runtime_error(card + " is held by " + who + ": one process per card, so no context and no carve "
                                  "here (" + path.string() + ")");
+    }
+}
+
+void hold_card_for_tool(int device_index) {
+    try {
+        hold_card(device_index);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        std::exit(2);
     }
 }
 

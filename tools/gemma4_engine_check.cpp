@@ -8,6 +8,7 @@
 // case, how many greedy tokens agree before the first difference, and the
 // engine's throughput.
 
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/gemma4_attention.hpp"
 #include "foxburrow/gemma4_chat.hpp"
 #include "foxburrow/gemma4_engine.hpp"
@@ -42,6 +43,7 @@ int main(int argc, char** argv) {
     }
     const std::filesystem::path dir = argv[1];
     const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(std::stoi(argv[2])));
+    foxburrow::hold_card_for_tool(device.index());   // (one process per card, before its first context)
     const int greedy = std::stoi(argv[3]);
     c10::cuda::CUDAGuard guard(device);
 

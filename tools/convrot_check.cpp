@@ -7,6 +7,7 @@
 //
 // Needs a CUDA device. Exit 0 = pass.
 
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/int8_convrot.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 
@@ -186,6 +187,7 @@ int check_scale_tiles(int64_t M, int64_t K) {
 
 int main() {
     if (!torch::cuda::is_available()) { std::printf("no CUDA device; skipping\n"); return 0; }
+    foxburrow::hold_card_for_tool(0);   // (the current device: one process per card, before its first context)
     int fails = 0;
     // K values: a VAE-sized row (fits), the H3 MLP down_proj (K=25600, whole-row
     // needs 100 KiB -- over sm_120's opt-in cap, so fast path is not attempted

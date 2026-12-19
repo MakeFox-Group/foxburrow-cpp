@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -110,26 +111,33 @@ FileLock::FileLock(const std::filesystem::path& path, int operation) : path_(pat
     // Open without O_CREAT first (fs.protected_regular, above); create only when absent, and when another
     // process creates it between the two, open what it made.
     for (int attempt = 0; attempt < 8 && fd_ < 0; ++attempt) {
-        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        // (O_NONBLOCK: a FIFO planted at the path would block a read-only open until a writer came; flock's own
+        // waiting is LOCK_NB's, unaffected)
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd_ >= 0 || errno != ENOENT) break;
-        fd_ = ::open(path.c_str(), O_RDONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
-        // 0644 whatever the creator's umask: a file a umask-077 process made would refuse every other user
-        if (fd_ >= 0 && ::fchmod(fd_, 0644) != 0) {
-            error_ = errno;
-            ::close(fd_);
-            fd_ = -1;
-            return;
-        }
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
+        // 0644 whatever the creator's umask: a file a umask-077 process made would refuse every other user. A
+        // filesystem that refuses chmod is said; this process's lock works either way.
+        if (fd_ >= 0 && ::fchmod(fd_, 0644) != 0)
+            spdlog::warn("[lock] cannot make {} readable by every user ({}): another user's process cannot lock it",
+                         path.string(), std::strerror(errno));
         if (fd_ < 0 && errno != EEXIST) break;
     }
     if (fd_ < 0) {
         error_ = errno;
         return;
     }
+    struct stat st{};
+    if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {   // (only a regular file is a lock file)
+        error_ = EINVAL;
+        ::close(fd_);
+        fd_ = -1;
+        return;
+    }
     int locked = ::flock(fd_, operation);
     if (locked != 0 && errno == EBADF) {
         // (NFS emulates flock with a byte-range lock, which needs the file open for writing to lock exclusively)
-        const int writable = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        const int writable = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (writable >= 0) {
             ::close(fd_);
             fd_ = writable;

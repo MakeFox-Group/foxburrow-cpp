@@ -32,6 +32,7 @@
 // Needs a CUDA device with fp8 tensor cores (sm_89+). Exit 0 = pass, 1 = fail,
 // 77 = skipped (no suitable device), so a CI runner without a card does not report red.
 
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/no_init_layers.hpp"
 
@@ -160,6 +161,7 @@ int main() {
         return 77;
     }
     torch::Device dev(torch::kCUDA, 0);
+    foxburrow::hold_card_for_tool(dev.index());   // (one process per card, before its first context)
     if (!foxburrow::fp8::has_fp8_tensorcores(dev)) {
         std::printf("fp8_scale_check: SKIP — device has no fp8 tensor cores (needs sm_89+)\n");
         return 77;

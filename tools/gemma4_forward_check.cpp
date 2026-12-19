@@ -12,6 +12,7 @@
 // (torch.load-able), for tools/llm/gemma4_layer_reference.py.
 // Logs go to stderr so stdout stays JSON.
 
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/gemma4_model.hpp"
 #include "foxburrow/gemma4_ops.hpp"
 
@@ -56,6 +57,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(std::stoi(argv[2])));
+    foxburrow::hold_card_for_tool(device.index());   // (one process per card, before its first context)
     const int greedy = std::stoi(argv[3]);
     const int k = std::stoi(argv[4]);
     const std::string trace_dir = argc == 6 ? argv[5] : "";

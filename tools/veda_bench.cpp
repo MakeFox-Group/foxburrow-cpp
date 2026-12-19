@@ -22,6 +22,7 @@
 // concentration, which is the property sparse attention relies on. This tool
 // answers "is the kernel right" and "how long does it take", nothing else.
 // Run it with the daemon stopped: the daemon holds the card's memory.
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/h3_veda.hpp"
 #include "foxburrow/sage3.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
@@ -120,6 +121,7 @@ int main(int argc, char** argv) {
     if (predictor.empty()) { std::fprintf(stderr, "--predictor FILE is required\n"); return 2; }
     if (!torch::cuda::is_available()) { std::fprintf(stderr, "no CUDA device\n"); return 1; }
     const torch::Device device(torch::kCUDA, static_cast<torch::DeviceIndex>(device_index));
+    foxburrow::hold_card_for_tool(device.index());   // (one process per card, before its first context)
     const c10::cuda::CUDAGuard guard(device);
     torch::NoGradGuard no_grad;
     {

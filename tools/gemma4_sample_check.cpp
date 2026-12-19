@@ -13,6 +13,7 @@
 // path ran it), at 1, 4 and 32 rows.
 //   gemma4_sample_check [cuda index]
 
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/gemma4_sample.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -186,6 +187,7 @@ bool check(const std::string& name, const torch::Tensor& logits, const std::vect
 int main(int argc, char** argv) {
     const int index = argc > 1 ? std::stoi(argv[1]) : 0;
     const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(index));
+    foxburrow::hold_card_for_tool(device.index());   // (one process per card, before its first context)
     const c10::cuda::CUDAGuard guard(device);
     torch::NoGradGuard no_grad;
     torch::manual_seed(1);

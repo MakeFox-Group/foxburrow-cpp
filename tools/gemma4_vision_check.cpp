@@ -11,6 +11,7 @@
 // Ours is right when its error matches the bf16 reference's: both are the
 // rounding of the same bf16 computation.
 
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/gemma4_vision.hpp"
 #include "foxburrow/image_io.hpp"
 
@@ -57,6 +58,7 @@ int main(int argc, char** argv) {
     }
     const std::filesystem::path dir = argv[1], refs = argv[3];
     const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(std::stoi(argv[2])));
+    foxburrow::hold_card_for_tool(device.index());   // (one process per card, before its first context)
     c10::cuda::CUDAGuard guard(device);
 
     std::vector<std::filesystem::path> shards;

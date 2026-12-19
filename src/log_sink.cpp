@@ -529,7 +529,7 @@ void open(const std::filesystem::path& config_path) {
             if (::renameat2(dirfd, kLink, dirfd, legacy->c_str(), RENAME_NOREPLACE) == 0) break;
             if (errno != EEXIST || n == 1000) {
                 const int err = errno;
-                ::close(dirfd);   // (SegmentSink owns it from its construction on)
+                ::close(dirfd);   // (from SegmentSink's construction on it is kept for the process's life)
                 throw std::runtime_error("cannot set the old log " + (dir / kLink).string() + " aside as " + *legacy +
                                          ": " + std::strerror(err));
             }

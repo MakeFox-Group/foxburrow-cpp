@@ -7,6 +7,7 @@
 // int8_gemm_bench <cuda index> <shapes file>
 // Output: M N K | quantise ms | cuBLASLt ms | hand-written ms | speedup | T-ops/s each | max |diff|
 
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/int8_convrot.hpp"
 #include "foxburrow/sdxl_fp8_gemm.hpp"
 
@@ -44,6 +45,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(std::atoi(argv[1])));
+    foxburrow::hold_card_for_tool(device.index());   // (one process per card, before its first context)
     torch::NoGradGuard no_grad;
     std::ifstream in(argv[2]);
     if (!in) {

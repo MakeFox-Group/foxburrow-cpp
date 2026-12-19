@@ -12,6 +12,7 @@
 // for the plain decode of IMAGE (cuda:0; the metadata planning it runs first
 // needs a card, so there is no CPU mode).
 
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/flux2_vae.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
@@ -95,6 +96,7 @@ int main(int argc, char** argv) {
     foxburrow::install_meta_operator_planning();
     const int tile = argc > 4 ? std::stoi(argv[4]) : 32;
     const auto device = torch::Device(torch::kCUDA, 0);
+    foxburrow::hold_card_for_tool(device.index());   // (one process per card, before its first context)
 
     auto file = SafetensorsFile::open(argv[1]);
     Flux2VAE vae;

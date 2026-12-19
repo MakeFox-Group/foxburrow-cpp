@@ -10,6 +10,7 @@
 // The modules as the ResBlock wires them, with how far each format lands from fp16.
 //
 // sdxl_conv_fp8_check [cuda index] [kernel table]
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/fp8_quant.hpp"
 #include "foxburrow/group_norm_nhwc.hpp"
 #include "foxburrow/no_init_layers.hpp"
@@ -470,6 +471,7 @@ void check_s8_geglu_linear(const torch::Device& device, int64_t m, int64_t n, in
 
 int main(int argc, char** argv) {
     const int index = argc > 1 ? std::atoi(argv[1]) : 0;
+    foxburrow::hold_card_for_tool(index);   // (one process per card, before its first context)
     foxburrow::sdxl_fp8::configure(true, argc > 2 ? argv[2] : "");
     const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(index));
     torch::NoGradGuard no_grad;

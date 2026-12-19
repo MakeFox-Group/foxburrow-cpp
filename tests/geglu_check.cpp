@@ -1,3 +1,4 @@
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/fused_norm.hpp"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -24,6 +25,7 @@ int main() {
         torch::NoGradGuard no_grad;
         const auto devices = at::cuda::getNumGPUs();
         TORCH_CHECK(devices > 0, "GEGLU check requires a CUDA device");
+        for (int device = 0; device < devices; ++device) foxburrow::hold_card_for_tool(device);   // (before any context)
         for (int device = 0; device < devices; ++device) {
             const c10::cuda::CUDAGuard guard(device);
             const auto stream = c10::cuda::getStreamFromPool(false, device);

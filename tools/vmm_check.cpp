@@ -1493,16 +1493,18 @@ int main(int argc, char** argv) {
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 2; }
     const auto target = config.get<std::size_t>("vmm_check.pinned_copy_gib") << 30;
     std::istringstream devices(config.get<std::string>("vmm_check.devices"));
+    // Every card held before any runs (one process per card, before the first context on each): a card held
+    // elsewhere stops the check before the first card's cases, not after them.
+    std::vector<int> cards;
+    for (int card; devices >> card;) {
+        foxburrow::hold_card_for_tool(card);
+        cards.push_back(card);
+    }
     int dev;
     bool any = false;
-    while (devices >> dev) {
+    for (const int card : cards) {
+    dev = card;
     any = true;
-    try {
-        foxburrow::hold_card(dev);   // (one process per card, before the first context on it)
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "vmm_check: %s\n", e.what());
-        return 2;
-    }
     std::printf("vmm_check — standalone VMM diagnostics\n\n");
     bool ok = case0(dev, target);
     if (!ok || g_failures.load() != 0) {

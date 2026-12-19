@@ -144,8 +144,9 @@ int main(int argc, char** argv) {
                 if (line.find("is never read") != std::string::npos) unread += line;
             require(unread.find("settings.ini:6: [server] log_keep_gb") != std::string::npos, "misspelt key not said");
             require(unread.find("settings.ini:8: [defaults] log_level") != std::string::npos, "misplaced key not said");
-            require(unread.find("port") == std::string::npos && unread.find("defrag") == std::string::npos &&
-                        unread.find("evict_priority") == std::string::npos,
+            require(unread.find("[server] port is never read") == std::string::npos &&
+                        unread.find("[defaults] defrag_fragmentation_threshold is never read") == std::string::npos &&
+                        unread.find("[type-vlm] evict_priority is never read") == std::string::npos,
                     "a key that is read, retired or in a retired section was said as unread: " + unread);
             const auto path = fixture.file("preamble.ini");
             { std::ofstream out(path); out << "stray=1\n[cache-1]\nsize_gib=32\ndefault=true\n"; }

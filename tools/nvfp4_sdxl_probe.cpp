@@ -27,6 +27,7 @@
 //
 // Needs a Blackwell card (sm_100/sm_120). Prints SKIP otherwise.
 
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/nvfp4_native.hpp"
@@ -68,6 +69,7 @@ double rel_err(const torch::Tensor& a, const torch::Tensor& b) {
 int main() {
     if (!torch::cuda::is_available()) { std::printf("SKIP: no CUDA\n"); return 0; }
     torch::Device dev(torch::kCUDA, 0);
+    foxburrow::hold_card_for_tool(dev.index());   // (one process per card, before its first context)
     if (!foxburrow::nvfp4::has_nvfp4_tensorcores(dev)) {
         std::printf("SKIP: no NVFP4 tensor cores (needs sm_100/sm_120)\n");
         return 0;

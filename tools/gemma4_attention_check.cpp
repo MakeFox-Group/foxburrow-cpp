@@ -9,6 +9,7 @@
 //
 //   gemma4_attention_check [cuda index]
 
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/gemma4_attention.hpp"
 #include "foxburrow/gemma4_ops.hpp"
 
@@ -459,6 +460,7 @@ void times(const Fixture& f) {
 
 int main(int argc, char** argv) {
     const int index = argc > 1 ? std::stoi(argv[1]) : 0;
+    foxburrow::hold_card_for_tool(index);   // (one process per card, before its first context)
     const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(index));
     const c10::cuda::CUDAGuard guard(device);
     torch::NoGradGuard no_grad;

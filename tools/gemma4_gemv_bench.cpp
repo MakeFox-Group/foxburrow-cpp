@@ -8,6 +8,7 @@
 //                     "overlap": a decode-like step under a prompt read's GEMMs]
 //                     [L2 fetch granularity in bytes]
 
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/gemma4_gemv.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -306,6 +307,7 @@ void overlap(const torch::Device& dev) {
 
 int main(int argc, char** argv) {
     const int index = argc > 1 ? std::stoi(argv[1]) : 0;
+    foxburrow::hold_card_for_tool(index);   // (one process per card, before its first context)
     if (argc > 2) only = argv[2];   // "" leaves every shape
     const torch::Device dev(torch::kCUDA, static_cast<c10::DeviceIndex>(index));
     c10::cuda::CUDAGuard device_guard(dev);

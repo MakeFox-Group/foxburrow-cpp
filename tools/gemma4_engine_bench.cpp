@@ -11,6 +11,7 @@
 //   gemma4_engine_bench [--no-speculate] [--kv bf16|fp8_e4m3|fp8_e5m2] <model dir> <cuda index> <conversations>
 //                       <prompt tokens> <decode tokens> <text file>...
 
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/gemma4_attention.hpp"
 #include "foxburrow/gemma4_engine.hpp"
 #include "foxburrow/gemma4_model.hpp"
@@ -115,6 +116,7 @@ int main(int argc, char** argv) {
     }
     const std::filesystem::path dir = argv[1];
     const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(std::stoi(argv[2])));
+    foxburrow::hold_card_for_tool(device.index());   // (one process per card, before its first context)
     const int n = std::stoi(argv[3]);
     const std::int64_t prompt_tokens = std::stoll(argv[4]), decode = std::stoll(argv[5]);
     if (n < 1 || prompt_tokens < 2 || decode < 0) {

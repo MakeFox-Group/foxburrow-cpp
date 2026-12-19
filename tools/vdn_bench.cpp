@@ -12,6 +12,7 @@
 // Defaults are the 704x416 / 5 s bench clip: F=37, grid 13x22 (L=286),
 // text 40, audio 414 -> S = 40 + 414 + 37*286 = 11036 (the daemon's 13044
 // includes 2 keyframe frames of conditioning rows; pass --cond 2 for that).
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/h3_vdn.hpp"
 #include "foxburrow/sage_attention.hpp"
 #include "foxburrow/runtime_tuning.hpp"
@@ -287,6 +288,7 @@ int run_checks(bool sage) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    foxburrow::hold_card_for_tool(0);   // (its card: one process per card, before its first context)
     int64_t F = 37, gh = 13, gw = 22, text = 40, audio = 414, cond = 2;
     int reps = 10;
     bool sage = true;

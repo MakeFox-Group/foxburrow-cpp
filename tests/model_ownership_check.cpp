@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <sstream>
 #include <thread>
+#include <vector>
 
 namespace {
 int failures = 0;
@@ -296,8 +297,14 @@ int main(int argc, char** argv) {
         bool any = false;
         std::vector<int> native_devices;
         foxburrow::EventBus bus;
-        while (devices >> dev) {
-            foxburrow::hold_card(dev);   // (one process per card, before the first context on it)
+        // Every card held before any runs (one process per card, before the first context on each).
+        std::vector<int> cards;
+        for (int card; devices >> card;) {
+            foxburrow::hold_card(card);
+            cards.push_back(card);
+        }
+        for (const int card : cards) {
+            dev = card;
             cudaDeviceProp props{};
             if (cudaGetDeviceProperties(&props, dev) != cudaSuccess)
                 throw std::runtime_error("cannot enumerate configured CUDA device");

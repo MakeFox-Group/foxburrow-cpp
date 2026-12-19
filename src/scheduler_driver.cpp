@@ -1222,6 +1222,10 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             return true;
         });
     }
+    // (counted as a probe whose job ended before a worker reached it; a choice of probes is no probe)
+    for (const auto& task : ended_probes)
+        if (task.probe && task.stage) plan::count_probe(task.stage->op_tag(), "dropped");
+    ended_probes.clear();
     // (stage, card) pairs whose ahead failure has been taken up by an ordinary ask; and whose background
     // failure has (the card takes the job now).
     std::vector<std::pair<StageId, int>> taken_up, background_taken_up;

@@ -10809,6 +10809,77 @@ built, because it rewrites the same functions.
   **DONE 12-19** (records above).
 - E7. `StageOp`, `StageStep` table, `GateOp`, the 108 comparisons, progress bands; delete `classify_stage`,
   `canonical_gate_op`, `known_op_tags`, `stage_kind_from_op_tag`'s substring code.
+  - **S1 INVENTORY, READ 12-19** (every `Stage(...)` constructor in stage_decomposers.cpp, train_stages.cpp and
+    job.cpp, and every `make_shared<…Stage>` whose op is passed in).
+    - **Every op tag the engine makes.** These words stay the same on the wire, in logs and in `deny_stages`.
+      - sdxl: `load bake gpu_bake text_encode denoise_base denoise_hires vae_encode vae_encode_hires
+        vae_decode_final enhance_source esrgan hires_latent finalize`.
+      - zimage and flux2: `text_encode init_latent dit_sample vae_decode finalize`.
+      - anima: those five plus `dit_sample_hires enhance_source enhance_encode esrgan hires_encode hires_latent
+        inpaint_encode`.
+      - moss: anima's set plus `ref_encode0..3` (`MossPipeline::reference_op`).
+      - ltx: `text_encode image_encode connect dit_sample vae_decode encode_video`.
+      - h3: `text_encode image_encode dit_sample vae_decode audio_decode encode_video`.
+      - Any family: `<family>_load` (the host prepare), and every generate stage's storage prep, which is
+        `<its tag>_load`.
+      - `train_<sdxl|anima>_`: `prep cache_text cache_context cache_latents encode_latents segment preview
+        preview_decode validate export`.
+      - Bare: `tag tag_load bgremove bgremove_load bgremove_finalize embed embed_load upscale upscale_load`.
+      - **Not made by anything:** `_xfer` (the design's `StageModifier::Xfer`), `_snapshot`,
+        `vae_decode_final_hires`, `hires_pre`, and the `wan_` prefix. Their branches in the string code are
+        dead. `StageModifier` is therefore {None, Load}, and the step list gains `TrainPrep` and
+        `BgRemoveFinalize`, which the design's list lacked.
+    - **Only `Prep` of `StageRole` is ever read.** Twelve sites compare `role()` with `StageRole::Prep`.
+      Head, Denoise, TailDrain and Atomic are read nowhere except inside `MossStage`, where `role_ ==
+      Denoise` means "this is the DiT pass". 75 classes override `role()`, and two families disagree on
+      labels nobody reads (Anima calls enhance_source and hires_latent Head; SDXL calls them Atomic and
+      TailDrain).
+      - **Decision (best):** the row carries `bool prep`, `Stage::prep()` reads it, and `StageRole`,
+        `stage_role.hpp`, `classify_stage`, `component_group` (no caller) and all 75 overrides are deleted.
+        `MossStage` reads `op().step`.
+      - The row's `prep` is each class's own override: true for `Load`, `Bake`, every `_load`, `TrainPrep`,
+        `TrainExport` and `BgRemoveFinalize`. It is false for `GpuBake`; `classify_stage` would have said
+        Prep from its "bake" substring, but the class overrode it to Atomic.
+    - **The gate, read from the string code, is a function of the step alone:**
+      - TextEncode → clip_l_encode. EncodeVideo → video_encode.
+      - VaeEncode, VaeEncodeHires, HiresEncode, EnhanceEncode, InpaintEncode, RefEncode and ImageEncode →
+        vae_encode.
+      - VaeDecode, VaeDecodeFinal and AudioDecode → vae_decode.
+      - Esrgan and Upscale → esrgan. DenoiseBase/Hires and DitSample/Hires → unet_sample.
+      - Tag, BgRemove and Embed → their leaf. Every training step → train_step.
+      - InitLatent, Connect, Finalize, Load, Bake, GpuBake, HiresLatent, EnhanceSource and BgRemoveFinalize
+        → none.
+      - A `_load` gates as its step does. The substring code already did this for family-prefixed preps
+        (`sdxl_text_encode_load` → clip_l_encode), but not for bare ones (`tag_load` → none); the row makes
+        it one rule.
+    - **Two gate paths disagreed on the upscale stage, a defect.** main.cpp's installed `gpu_op_allowed`
+      maps the stage word "upscale" to "esrgan" (gate esrgan, plus the `deny_capabilities = upscale` fence).
+      The dispatcher's `gpu_allows_op(gpu, "upscale")` gave it no gate and no fence. With the row, both read
+      `Upscale → esrgan` and the fence.
+      - The aux fence (`kAux`) matched a stage tag equal to a leaf. No stage is named "esrgan", so its
+        upscale row fenced nothing on the dispatcher path. It now fences the bare job steps by step.
+      - main.cpp's `kindop` table maps job-kind words. No caller passes "generate", "img2img" or "train"
+        (grep: every caller passes a stage tag, a defining stage, or "embed"). It is deleted along with the
+        string signature.
+    - **Bands** (`stage_progress_pct`) are a function of the step: text_encode 8, init_latent 10,
+      image_encode 12, dit_sample 20, denoise_base 25, vae_decode and vae_decode_final 60, esrgan 70,
+      vae_encode 80, encode_video 96, finalize and bgremove_finalize 98. The hires steps: hires_encode and
+      vae_encode_hires 80, denoise_hires and dit_sample_hires 88. Every other step reports -1. A
+      StageProgress runs toward 98 on a hires step and toward 60 otherwise.
+    - **Kinds** are `stage_kind_from_op_tag`'s answers per step.
+      - A `_load` is LOAD_BGREMOVE, LOAD_ESRGAN or LOAD_EMBED for the BgRemove, Upscale and Embed steps, and
+        LOAD_CHECKPOINT for every other step.
+      - **`bgremove_finalize` was UNKNOWN** (no branch matched). It is now FINALIZE, a word already in the
+        bot's ENUM.
+    - **The INI's stage words.** `deny_stages`, `resident_stages`, `stream_when_best` and `prefer_stages`
+      are parsed into `StageOp` sets at load. A word that parses to no op refuses startup, as `max_parallel`
+      does since E6. Every live burrow's words parse (read 12-19):
+      - glucose: `ltx_*` and `h3_*`.
+      - maltose: `ltx_*` and `wan_*`. `wan` is a `ModelFamily` and every suffix is a step, so these parse;
+        they name stages nothing makes.
+      - sucrose: none. carbohydrate: none (`allow_ops = tag, embed`).
+    - **`FamilyTraits::defining_stage`** (a string) becomes the `StageStep`. Its op is `{family, step}`.
+      `DitShape::op_tag` becomes a `StageOp`.
 - E8. `Sampler`/`SigmaScheduler`/video enums in `GenerateParams`; `DiscardReason`.
 - E9. Code audit (the owner's rule: audit at stopping points), fixes, then the one build.
 

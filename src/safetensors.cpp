@@ -54,19 +54,16 @@ namespace {
 // layout (selected_storage_bytes) and the read, which must be one computation.
 constexpr std::size_t kSelectedBridgeGap = 16u << 20;
 
-class PreparedFileModel final : public Model<SafetensorsFile> {
+class PreparedFileModel final : public HostOnlyModel {
 public:
     PreparedFileModel(ContentKey key, std::shared_ptr<SafetensorsFile> file)
-        : Model<SafetensorsFile>(std::move(key)), file_(std::move(file)) {}
+        : HostOnlyModel(std::move(key)), file_(std::move(file)) {}
     std::size_t host_bytes() const noexcept override { return file_->host_bytes(); }
     void for_each_host_alloc(const HostAllocationVisitor& visit) const override {
         file_->for_each_host_alloc(visit);
     }
     const std::shared_ptr<SafetensorsFile>& file() const noexcept { return file_; }
 private:
-    DeviceCopy materialise(Gpu&) override {
-        throw std::logic_error("prepared file storage is not a device component");
-    }
     std::shared_ptr<SafetensorsFile> file_;
 };
 

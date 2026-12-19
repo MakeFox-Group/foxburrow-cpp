@@ -89,6 +89,8 @@ enum class ModelSubkind : std::uint8_t {
     LtxConnector   = 54,
     LtxDit         = 55,
     LtxTae         = 56,
+    // The audio branch's connector: the same module type as LtxConnector with its own payload, row and weight.
+    LtxAudioConnector = 93,
     // MiniMax-H3 fl2va. Four independently-evictable components: the text
     // encoder streams, the DiT is 11.9 GiB packed, and there are TWO
     // autoencoders because video and audio are generated jointly.

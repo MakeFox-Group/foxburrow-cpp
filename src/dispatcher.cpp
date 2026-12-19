@@ -1906,7 +1906,7 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
             case ModelSubkind::LtxGemma:
                 add(prepared.bundle.text_encoder);
                 add(prepared.bundle.text_projection); break;
-            case ModelSubkind::LtxConnector:
+            case ModelSubkind::LtxConnector: case ModelSubkind::LtxAudioConnector:
                 add(prepared.bundle.text_connectors); break;
             case ModelSubkind::ZImageS3Dit: case ModelSubkind::Flux2Dit:
             case ModelSubkind::AnimaDit: case ModelSubkind::LtxDit:

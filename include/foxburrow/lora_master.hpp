@@ -35,10 +35,10 @@ namespace foxburrow {
 //
 // Host-only: no device copy exists (appliers upload what they need per call),
 // so the device-side ModelBase surface is honestly empty here.
-class LoraMasterModel final : public ModelBase {
+class LoraMasterModel final : public HostOnlyModel {
 public:
     LoraMasterModel(ContentKey key, std::string label, Weights bag)
-        : ModelBase(std::move(key)), label_(std::move(label)),
+        : HostOnlyModel(std::move(key)), label_(std::move(label)),
           bag_(std::make_shared<const Weights>(std::move(bag))) {}
 
     // ADOPT an existing bag instead of copying one. The fp8 weight disk cache
@@ -47,7 +47,7 @@ public:
     // what the capture path above already gets for free by moving.
     LoraMasterModel(ContentKey key, std::string label,
                     std::shared_ptr<const Weights> bag)
-        : ModelBase(std::move(key)), label_(std::move(label)), bag_(std::move(bag)) {}
+        : HostOnlyModel(std::move(key)), label_(std::move(label)), bag_(std::move(bag)) {}
 
     const std::string& label() const noexcept { return label_; }
     std::shared_ptr<const Weights> bag() const noexcept { return bag_; }
@@ -60,15 +60,7 @@ public:
     }
     [[nodiscard]] std::string alloc_owner_name() const override { return "lora:" + label_; }
 
-    // ---- device surface: none. A LoRA has no resident device copy of its
-    // own; the applier that reads it puts the delta where it needs it. ----
-    DeviceCopy copy_on(Gpu&, int = 0) override { return {}; }
-    void drop_from(Gpu&) override {}
-    [[nodiscard]] bool resident_on(const Gpu&) const noexcept override { return false; }
-    [[nodiscard]] std::size_t device_bytes_on(const Gpu&) const noexcept override { return 0; }
-    [[nodiscard]] std::uint64_t device_token_on(const Gpu&) const noexcept override { return 0; }
-    [[nodiscard]] std::size_t holders_on(const Gpu&) const noexcept override { return 0; }
-    bool drop_copy_idx(int) override { return false; }
+    // (device surface: none, HostOnlyModel's. The applier that reads a LoRA puts the delta where it needs it.)
 
 private:
     std::string                    label_;

@@ -55,6 +55,9 @@ inline constexpr TenantId kNoTenant = 0;
     return model + "." + component;
 }
 
+// model.hpp's (declared opaque here: model.hpp includes gpu.hpp, which includes this header). Value 0 is Unknown.
+enum class ModelSubkind : std::uint8_t;
+
 // What a caller declares when it puts something on the card.
 struct ComponentTenancy {
     // Display/model name ("<checkpoint>"), which is what /vram and the
@@ -96,6 +99,9 @@ struct ComponentTenancy {
     // was retired, the slot handed back to its band, and scratch was allocated
     // over a module a live stage was still reading. Black renders.
     std::function<bool()> unload;
+    // The row's kind, typed (plan 9.1): what a reader decides by. `family` / `subkind` above are its strings as
+    // the status frames spell them (residency_strings), for display only. {} = ModelSubkind::Unknown.
+    ModelSubkind          kind{};
 };
 
 // A read-only view of one resident tenant.
@@ -123,6 +129,7 @@ struct ResidentComponent {
     // a number that was only ever true between two jobs.
     bool                 policy_pinned = false;
     int                  copy_lane = -1;
+    ModelSubkind         kind{};   // typed: decide by this, never by the strings
 };
 
 // EvictionCost / estimate_eviction are GONE. "What would displacing a tenant

@@ -67,12 +67,12 @@ struct PreparedLoraFactor {
 
 // Final CPU factors and their exact physical owner. GPU attachment transfers
 // these tensors without reconstructing LoHa/LoKr/DoRA/OFT or casting sources.
-class PreparedLoraFactors final : public ModelBase {
+class PreparedLoraFactors final : public HostOnlyModel {
 public:
     PreparedLoraFactors(ContentKey key, Weights storage,
                         std::vector<PreparedLoraFactor> factors,
                         std::size_t device_bytes)
-        : ModelBase(std::move(key)), records(std::move(factors)),
+        : HostOnlyModel(std::move(key)), records(std::move(factors)),
           device_bytes(device_bytes), storage_(std::move(storage)) {}
 
     const std::vector<PreparedLoraFactor> records;
@@ -81,13 +81,6 @@ public:
     void for_each_host_alloc(const HostAllocationVisitor& fn) const override {
         storage_.for_each_host_alloc(fn);
     }
-    DeviceCopy copy_on(Gpu&, int = 0) override { return {}; }
-    void drop_from(Gpu&) override {}
-    [[nodiscard]] bool resident_on(const Gpu&) const noexcept override { return false; }
-    [[nodiscard]] std::size_t device_bytes_on(const Gpu&) const noexcept override { return 0; }
-    [[nodiscard]] std::uint64_t device_token_on(const Gpu&) const noexcept override { return 0; }
-    [[nodiscard]] std::size_t holders_on(const Gpu&) const noexcept override { return 0; }
-    bool drop_copy_idx(int) override { return false; }
 private:
     const Weights storage_;
 };

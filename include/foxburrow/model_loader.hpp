@@ -1,0 +1,309 @@
+#pragma once
+
+// THE LOADER (plan 9.1): the one Model<Module>::materialise and the door every caller loads through.
+//
+// A kind is a LoadSpec (what it is) and a LoadRecipe (the steps in which it differs: its structure, how its
+// master reaches the device, a per-card finish); model_base.hpp declares both. Every device load of every
+// kind runs the steps below, in this order, so none can forget the writer fence, the weight, the tenant, the
+// lifetime or the billing (three of the ten loaders this replaced had).
+//
+// Any translation unit that makes or loads a Model<X> includes this header: the definition of materialise
+// lives here, beside the device layer it needs, and model_base.hpp stays free of it.
+
+#include "foxburrow/broker.hpp"            // the bandwidth sample
+#include "foxburrow/cuda_arena.hpp"        // LifetimeScope / WeightTenantScope
+#include "foxburrow/gpus.hpp"
+#include "foxburrow/model_base.hpp"
+#include "foxburrow/model_cache.hpp"       // masters live in ModelPool
+#include "foxburrow/module_bytes.hpp"
+#include "foxburrow/pcie_topology.hpp"
+#include "foxburrow/residency.hpp"
+#include "foxburrow/shared_module_guard.hpp"
+#include "foxburrow/stage_bus.hpp"         // ComponentLoadScope
+
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+namespace foxburrow {
+
+namespace loader_detail {
+
+// A torch ModuleHolder (the families' module types) reaches its nn::Module through **holder.
+template <class Module>
+concept TorchHolder = requires(Module& m) { { *m } -> std::convertible_to<torch::nn::Module&>; };
+
+template <class Module>
+std::shared_ptr<Module> empty_module() {
+    if constexpr (std::is_constructible_v<Module, std::nullptr_t>) return std::make_shared<Module>(nullptr);
+    else return std::make_shared<Module>();
+}
+
+// This lane's copies must have landed before the module is used; a peer lane's work is none of its business
+// (a device-wide sync made every load on a busy card wait out the card: the LTX VAE's "1384.9 MiB H2D in
+// 4244 ms" against 603 ms on a quiet card).
+inline void sync_current_stream(torch::Device device) {
+    if (!device.is_cuda()) return;
+    c10::cuda::CUDAGuard guard(device);
+    at::cuda::getCurrentCUDAStream(device.index()).synchronize();
+}
+
+inline double ms_between(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+}  // namespace loader_detail
+
+template <class Module>
+DeviceCopy Model<Module>::materialise(Gpu& g) {
+    using clock = std::chrono::steady_clock;
+    fb::AllocOwnerScope _own(this->alloc_owner_ref());
+    torch::NoGradGuard no_grad;
+    const torch::Device device = g.device();
+    const LoadRecipe<Module> recipe = recipe_snapshot_();
+
+    // 1. A card that cannot run the kind refuses before anything is allocated.
+    if (recipe.admit) recipe.admit(g);
+
+    // 2. Lifetime and tenant, for every kind, at one place. Without the lifetime a load inherits the stage's
+    // Transient (12 GiB of H3 DiT served out of a 384 MiB lane band, then OOM); without the tenant the bytes
+    // are anonymous while residency files them by tenant ("unpin found NO slot"). The tenant carries the
+    // payload, the only form that cannot collide (two dtypes, or a streamed and a resident form, of one label
+    // are different payloads), and the lane for a private copy.
+    const auto names = residency_strings(spec_.subkind);
+    const std::string row_subkind = spec_.variant.empty() ? std::string(names.subkind) : spec_.variant;
+    const int copy_lane = materialising_copy_lane_;
+    const std::string tenant = component_tenant(spec_.label, row_subkind) + ":payload=" + key().hash.digest.hex()
+        + (copy_lane < 0 ? std::string{} : ":lane=" + std::to_string(copy_lane));
+    fb::LifetimeScope _weights(fb::Lifetime::Weights);
+    fb::WeightTenantScope _tenant(tenant);
+
+    // 3. Billed as the load it is, named by the component itself (never the stage's model override).
+    ComponentLoadScope _load(spec_.load_stage, spec_.label);
+    const auto before = allocated_bytes_on(device);
+    const auto t0 = clock::now();
+
+    // 4. A master built from the source file on first device use, exactly once across every card.
+    if (recipe.host && !master()) {
+        const LoadContext build_ctx{g, device, spec_.dtype, tenant, copy_lane, nullptr};
+        const auto installed = install_master_once([&] { return recipe.host(build_ctx); });
+        spdlog::info("loader: {} '{}' host master built from source: {:.0f} MiB (later loads read RAM)",
+                     row_subkind, spec_.label, installed->bytes() / (1024.0 * 1024.0));
+    }
+    // ONE refcounted handle for the whole load: a recipe may keep it (a streamed source) for the copy's life.
+    const std::shared_ptr<const Weights> master_pin = master();
+    const LoadContext ctx{g, device, spec_.dtype, tenant, copy_lane, master_pin};
+
+    // 5. The module: built and poured from the master, or loaded cold.
+    std::shared_ptr<Module> module = loader_detail::empty_module<Module>();
+    const bool pours = recipe.build && (master_pin || recipe.pour);
+    LoadStats poured{};
+    double build_ms = 0.0, xfer_ms = 0.0;
+    if (pours) {
+        recipe.build(*module, ctx);
+        // BUILD IS NOT TRANSFER: the structure's allocation can evict or drain a band, none of it bytes on the
+        // link. Timed apart so the rate below means the copy alone.
+        const auto t_build = clock::now();
+        if (recipe.pour) poured = recipe.pour(*module, ctx);
+        else if constexpr (loader_detail::TorchHolder<Module>)
+            poured = restore_module_from_host(**module, *master_pin, device, spec_.dtype);
+        else throw std::logic_error("loader: " + key().describe() + " has a master and no pour");
+        loader_detail::sync_current_stream(device);
+        const auto t_end = clock::now();
+        build_ms = loader_detail::ms_between(t0, t_build);
+        xfer_ms = std::max(0.0, loader_detail::ms_between(t_build, t_end) - poured.alloc_ms);
+    } else if (recipe.cold_load) {
+        recipe.cold_load(*module, ctx);
+        loader_detail::sync_current_stream(device);
+        // Capture what the family's own loader produced (never a second reader that could disagree about
+        // quantisation or fix-ups): one D2H per cold load buys an H2D on every later one.
+        if constexpr (loader_detail::TorchHolder<Module>) {
+            if (recipe.capture && recipe.build && !recipe.host)
+                set_master(std::make_shared<const Weights>(capture_module_to_host(**module,
+                    row_subkind + ":" + spec_.label, spec_.dtype,
+                    ModelCache::system().pool_for(key().type()).storage_allocator(key()))));
+        }
+    } else {
+        throw std::logic_error("loader: " + key().describe() + " has no master and no cold load");
+    }
+
+    // 6. Per card, after the capture: never enters the shared master.
+    if (recipe.finish) recipe.finish(*module, ctx);
+
+    // 7. Measured from the module's own tensors (lane-local, reproducible); the card-wide allocator delta only
+    // when the walk sees nothing (it absorbs every sibling lane's allocations: one LTX payload read 10011 to
+    // 14427 MiB across four identical loads). A streamed module whose weights are all meta owns exactly zero.
+    const auto after = allocated_bytes_on(device);
+    const std::size_t delta_bytes = after > before ? after - before : 0;
+    std::size_t module_bytes = 0;
+    bool exact_streamed_zero = false;
+    if (recipe.measure) module_bytes = recipe.measure(*module, device);
+    else if constexpr (loader_detail::TorchHolder<Module>) {
+        module_bytes = resident_module_bytes(**module, device);
+        if (spec_.streamed && module_bytes == 0) {
+            bool meta = false, on_device = false;
+            const auto inspect = [&](const auto& entries) {
+                for (const auto& entry : entries) {
+                    const auto& tensor = entry.value();
+                    if (!tensor.defined() || !tensor.numel()) continue;
+                    meta |= tensor.is_meta();
+                    on_device |= tensor.is_cuda();
+                }
+            };
+            inspect((*module)->named_parameters(true));
+            inspect((*module)->named_buffers(true));
+            exact_streamed_zero = meta && !on_device;
+        }
+    } else throw std::logic_error("loader: " + key().describe() + " has no way to measure its module");
+    std::size_t measured = module_bytes > 0 || exact_streamed_zero ? module_bytes : delta_bytes;
+    if (recipe.min_bytes && *recipe.min_bytes > measured) {
+        spdlog::info("loader: {} '{}' measured {:.1f} MiB but the caller's floor is {:.1f} MiB: the floor is "
+                     "recorded (the measurement is blind to {:.1f} MiB of it)", row_subkind, spec_.label,
+                     measured / (1024.0 * 1024.0), *recipe.min_bytes / (1024.0 * 1024.0),
+                     (*recipe.min_bytes - measured) / (1024.0 * 1024.0));
+        measured = *recipe.min_bytes;
+    }
+
+    // 8. The bandwidth ledger hears only a pure RAM->VRAM copy, timed without build and allocation (a
+    // build-inclusive time taught it that the link was slow whenever the card was full). A cold load is
+    // disk-bound and is not a sample.
+    const double total_ms = loader_detail::ms_between(t0, clock::now());
+    const double copied = static_cast<double>(poured.bytes_copied ? poured.bytes_copied : measured);
+    std::string rate;
+    if (pours && device.is_cuda() && copied > 0 && xfer_ms > 0.5) {
+        broker_instance().add_switch_sample(PcieTopology::instance().switch_of(device.index()),
+                                            copied / xfer_ms, /*dirty=*/false);
+        const double gbps = (copied / 1e9) / (xfer_ms / 1000.0);
+        const double link = PcieTopology::instance().leaf_achievable_bpms(device.index()) * 1000.0 / 1e9;
+        rate = fmt::format(", H2D {:.0f} ms = {:.2f} GB/s{}", xfer_ms, gbps,
+                           link > 0.0 ? fmt::format(" [{:.0f}% of {:.2f} link]", 100.0 * gbps / link, link)
+                                      : std::string{});
+    }
+    spdlog::info("loader: {} '{}' on {} {} {:.1f} MiB in {:.0f} ms (build {:.0f} ms, alloc {:.0f} ms{}{}) payload={}",
+                 row_subkind, spec_.label, device.str(), pours ? "restored" : "cold", measured / (1024.0 * 1024.0),
+                 total_ms, build_ms, poured.alloc_ms, rate,
+                 poured.converted ? fmt::format("; {} converted -> {:.0f} MiB", poured.converted,
+                                                poured.converted_bytes / (1024.0 * 1024.0))
+                                  : std::string{},
+                 key().hash.digest.hex().substr(0, 12));
+
+    // 9. The copy. Form follows the measurement: a streamed declaration whose copy came out holding every block
+    // (the LTX DiT runs resident on a large card from the same registration) is Full.
+    std::size_t total = spec_.stream_total_bytes;
+    if (spec_.streamed && total == 0 && recipe.stream_total) total = recipe.stream_total(*module);
+    DeviceCopy copy(module, measured, total > measured ? DeviceCopy::Form::Streamed : DeviceCopy::Form::Full, total);
+    copy.set_tenant(tenant);
+    if (recipe.bind_copy) recipe.bind_copy(*module, copy);
+
+    // 10. The writer fence, recorded on the loading lane's stream where the write happened, BEFORE
+    // registration: copy_on publishes this copy and wakes latch waiters before the loader's caller sees it, and
+    // a throw after registration would leave a live row whose hook finds no copy.
+    publish_writer_fence(copy.mutation_mu_ptr(), device);
+
+    // 11. The row, typed, weighed by the model's one weight. The hook holds a weak reference (the pool reaps
+    // masters) and reports the truth: true only when the bytes are gone.
+    if (g.has_residency()) {
+        ComponentTenancy row;
+        row.kind = spec_.subkind;
+        row.family = std::string(names.family);
+        row.subkind = row_subkind;
+        row.label = spec_.label;
+        row.tenant = tenant;
+        row.payload = key().hash;
+        row.copy_lane = copy_lane;
+        row.bytes = measured;
+        row.evict_priority = evict_priority();
+        row.pinned_by_policy = g.policy_pinned(spec_.subkind, spec_.label);
+        std::weak_ptr<ModelBase> self = this->weak_from_this();
+        row.unload = [self, idx = g.cuda_index(), copy_lane]() -> bool {
+            const auto owner = self.lock();
+            return !owner || owner->drop_copy_slot_idx(idx, copy_lane);
+        };
+        copy.set_token(g.register_model(std::move(row)));
+    }
+    return copy;
+}
+
+// ---------------------------------------------------------------------------
+// The door. Free functions over ModelPool and Gpus: no singleton, no state of their own.
+
+// A pooled master of this kind for `key`, made by `make` (under the pool's per-key single flight) when absent.
+// A key held by a master of another module type is a collision, said, never a cast.
+template <class Module, class Make>
+std::shared_ptr<Model<Module>> pooled_model(const ContentKey& key, Make&& make) {
+    auto base = ModelCache::system().pool_for(key.type()).get_or_produce(
+        key, [&]() -> std::shared_ptr<ModelBase> { return make(); });
+    auto model = std::dynamic_pointer_cast<Model<Module>>(base);
+    if (!model)
+        throw std::runtime_error("loader: key collision on " + key.describe() +
+                                 ": a master of another module type already owns this key");
+    return model;
+}
+
+// The model's copy on `card` for this lane (loaded when absent), touched as used; the pool learns the
+// master's real size now (a master built inside the load was charged as nothing at insert).
+template <class Module>
+DeviceCopy device_copy(const std::shared_ptr<Model<Module>>& model, Gpu& card, int lane_slot = 0) {
+    DeviceCopy copy = model->copy_on(card, lane_slot);
+    ModelCache::system().pool_for(model->key().type()).trim_to_budget(&model->key());
+    if (copy.token()) card.touch_model(copy.token());
+    return copy;
+}
+
+// The identity of a component made from a payload (a bag's, or a Ready entry's), its dtype and its kind.
+ContentKey component_key(const ComponentPayloadHash& payload, c10::ScalarType dtype, ModelSubkind kind,
+                         const std::string& label);
+
+// What a pipeline holds of a component's copy: the module, its row token and tenant, the copy's mutation guard
+// and applied-stack signature (a LoraScope is built from these), and whether THIS call wrote device memory
+// (what a writer-fence publish gates on).
+template <class Module>
+struct ComponentLoaded {
+    Module                             model{nullptr};
+    TenantId                           token = kNoTenant;
+    std::string                        tenant;
+    std::shared_ptr<std::shared_mutex> mu;
+    std::shared_ptr<std::string>       sig;
+    bool                               fresh = false;
+};
+
+// A component's copy on `device` (cuda) for this lane. `per_job` steps (cold_load, min_bytes) replace the
+// master's on every request; the rest of `recipe` is used only when this call makes the master.
+template <class Module>
+ComponentLoaded<Module> component_on(const ComponentPayloadHash& payload, torch::Device device, LoadSpec spec,
+                                     LoadRecipe<Module> recipe, int lane_slot = 0) {
+    const ContentKey key = component_key(payload, spec.dtype, spec.subkind, spec.label);
+    const bool private_copy = spec.private_copy;
+    auto model = pooled_model<Module>(key, [&] {
+        return std::make_shared<Model<Module>>(key, std::move(spec), recipe);
+    });
+    if (private_copy) model->set_private_copy();
+    model->refresh(recipe);
+    const DeviceCopy copy = device_copy(model, Gpus::instance().card(device.index()), lane_slot);
+    return {copy.template as<Module>(), copy.token(), copy.tenant(), copy.mutation_mu_ptr(),
+            copy.applied_lora_sig_ptr(), copy.freshly_materialised()};
+}
+
+// The copy already resident for this component on `device` for this lane, or an invalid DeviceCopy. Never
+// loads, never waits. `lane_slot` is the caller's own: a streamed component has one copy per lane.
+DeviceCopy resident_component(const ComponentPayloadHash& payload, torch::Device device, c10::ScalarType dtype,
+                              ModelSubkind kind, int lane_slot = 0);
+
+// Asks residency to unload this component's copy on `device` (through the row's hook, which declines while a
+// holder is mid-forward).
+void drop_component(const ComponentPayloadHash& payload, torch::Device device, c10::ScalarType dtype,
+                    ModelSubkind kind);
+
+// Whether the master `key` names has a copy on `card` (VAECache::has_entry's replacement).
+bool resident_on(const ContentKey& key, const Gpu& card);
+
+}  // namespace foxburrow

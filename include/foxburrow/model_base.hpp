@@ -23,10 +23,12 @@
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/model_type.hpp"
 #include "foxburrow/shared_module_guard.hpp"   // fence_acquire/fence_release
+#include "foxburrow/stage_kind.hpp"            // LoadSpec::load_stage
 #include "foxburrow/weights.hpp"       // §2 Model<Module>::master_
 
 namespace foxburrow { bool residency_row_alive(int device, std::uint64_t token); }
 
+#include <any>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -134,6 +136,11 @@ public:
     // accessor is what keeps those call sites from having to change twice.
     [[nodiscard]] std::uint64_t token() const noexcept { return token_; }
     void set_token(std::uint64_t t) noexcept { token_ = t; }
+
+    // The arena tenant this copy's weights were allocated under, the same string its residency row matches by
+    // (Model<>::materialise makes it once; every reader takes it from here, never recomputes it).
+    [[nodiscard]] const std::string& tenant() const noexcept { return tenant_; }
+    void set_tenant(std::string t) { tenant_ = std::move(t); }
 
     // Typed access remains valid while this copy or an adopted holder is owned.
     template <class M> [[nodiscard]] M& as() { return *static_cast<M*>(module_.get()); }
@@ -249,6 +256,7 @@ private:
     // Never null, same rationale as the mutex/sig above.
     std::shared_ptr<WeightStamp> stamp_ = std::make_shared<WeightStamp>();
     std::shared_ptr<void> module_;
+    std::string   tenant_;
     std::size_t   bytes_ = 0;
     std::size_t   total_ = 0;
     std::uint64_t token_ = 0;
@@ -305,9 +313,9 @@ public:
     [[nodiscard]] virtual std::size_t host_bytes() const noexcept = 0;
 
     // This model's eviction weight, on the host and on a card alike (below 1 = evicted first, above 1 =
-    // last): its type's (ModelCache::evict_priority_for). A model that is not what its type's figure is
-    // tuned for says so here (a checkpoint's embedded VAE shares the standalone VAE's type).
-    [[nodiscard]] virtual double evict_priority() const;
+    // last): ModelCache::evict_priority_for(key), the one rule (its type's section, a bake's, the standalone
+    // VAE's, a component's code default). Asked of the key, never answered by a subclass.
+    [[nodiscard]] double evict_priority() const;
 
     // Does this model BLOCK-STREAM its weights rather than hold them all
     // resident? (LTX DiT, Wan, Flux2/Z-Image DiT + Qwen3.)
@@ -372,6 +380,9 @@ public:
     // PREFER THIS at any call site that dereferences the module or reads the
     // token after on() has returned -- which is all of them that do real work.
     virtual DeviceCopy  copy_on(Gpu&, int lane_slot = 0)  = 0;
+    // The copy already on `g` for this lane, or an invalid one: never loads, never waits (a model with no device
+    // form has none).
+    [[nodiscard]] virtual DeviceCopy try_copy_on(const Gpu&, int /*lane_slot*/ = 0) const { return {}; }
     virtual bool drop_copy_slot_idx(int cuda_index, int copy_lane) {
         return copy_lane < 0 && drop_copy_idx(cuda_index);
     }
@@ -632,11 +643,125 @@ private:
     }
 };
 
-// RRDBNet, BiRefNet, SDXLUNet, LtxDiT, ...
-template <class Module>
-class Model : public ModelBase {
+// A model that lives in RAM only (a LoRA's bag, prepared LoRA factors, a prepared source file): the pool charges
+// it and keeps it warm; no device copy exists (what reads it uploads what it needs per call), so the device
+// surface is honestly empty. One definition of that emptiness for every such kind.
+class HostOnlyModel : public ModelBase {
 public:
     using ModelBase::ModelBase;
+    DeviceCopy copy_on(Gpu&, int = 0) final { return {}; }
+    void drop_from(Gpu&) final {}
+    [[nodiscard]] bool resident_on(const Gpu&) const noexcept final { return false; }
+    [[nodiscard]] std::size_t device_bytes_on(const Gpu&) const noexcept final { return 0; }
+    [[nodiscard]] std::uint64_t device_token_on(const Gpu&) const noexcept final { return 0; }
+    [[nodiscard]] std::size_t holders_on(const Gpu&) const noexcept final { return 0; }
+    bool drop_copy_idx(int) final { return false; }
+};
+
+// ---------------------------------------------------------------------------
+// THE LOADER (plan 9.1). One Model<Module> per master, one materialise for every kind
+// (model_loader.hpp), driven by what a kind IS (LoadSpec) and the few steps in which
+// kinds truly differ (LoadRecipe). There are no subclasses: a kind is a spec and a recipe.
+
+// What a loaded model is, typed. Every field is a fact of the kind and its content, never of the job.
+struct LoadSpec {
+    ModelSubkind    subkind = ModelSubkind::Unknown;       // typed: the row's kind, its strings, its weight rules
+    std::string     label;                                  // display / row label (file stem, unit, checkpoint)
+    // The row's subkind string when one kind has several (the tagger's "jtp3" / "pilot2"); empty: the kind's own
+    // (residency_strings).
+    std::string     variant;
+    c10::ScalarType dtype = c10::kHalf;                     // the device module's dtype
+    StageKind       load_stage = StageKind::LOAD_CHECKPOINT;   // the LOAD_* row a device load bills
+    // The model block-streams (its device copy holds a working set, one copy per lane for the
+    // kinds whose walk rebinds parameters: private_copy).
+    bool            streamed = false;
+    // >0: what a full materialisation would cost (Form follows the measurement: Streamed only when
+    // the measured working set is smaller). 0 with streamed: the recipe's stream_total answers.
+    std::size_t     stream_total_bytes = 0;
+    bool            private_copy = false;                   // one device copy per lane
+};
+
+// What a recipe's steps read of the load in progress.
+struct LoadContext {
+    Gpu&                                  gpu;
+    torch::Device                         device;
+    c10::ScalarType                       dtype;
+    const std::string&                    tenant;     // the arena tenant (DeviceCopy::tenant), made once
+    int                                   copy_lane;  // -1 = the copy every lane shares
+    const std::shared_ptr<const Weights>& master;     // null for a kind with none (yet)
+};
+
+// The steps in which kinds differ. Every one is optional but `build` for a kind whose master is poured.
+// Captures are BY VALUE and own what they name: a master keeps its recipe for every re-materialise after an
+// eviction, so a [&] dangles on the second load, not the first (the 4ef8dd1 class).
+template <class Module> struct LoadRecipe {
+    // The module's structure on the device, no weights (ShapeModuleConstructionScope inside).
+    std::function<void(Module&, const LoadContext&)> build;
+    // How the master reaches the module. Unset: restore_module_from_host. Kinds that bind a streamed module
+    // to meta tensors, fill by prefix or by blocks, or use the pinned ring set it (and then may meet a null
+    // master, which they judge themselves: the SDXL UNet's block manifest has none).
+    std::function<LoadStats(Module&, const LoadContext&)> pour;
+    // Straight from the file, for a load with no master (yet). Per job: refreshed by every request.
+    std::function<void(Module&, const LoadContext&)> cold_load;
+    // The master built from the source file on first device use (a block-streamed component: the module
+    // never holds every block, so it cannot be captured).
+    std::function<Weights(const LoadContext&)> host;
+    // After a cold load, capture the module as the master (D2H once; every later load is an H2D).
+    bool capture = false;
+    // Per card, after the master is captured and never entering it (fp8/nvfp4 quantise, int8 transpose,
+    // fp8 expand, eval and device fields): a master is shared by every card and carries no architecture.
+    std::function<void(Module&, const LoadContext&)> finish;
+    // Once the device copy exists: a module that carries the copy's mutation guard takes it here.
+    std::function<void(Module&, DeviceCopy&)> bind_copy;
+    // Per card, before anything is allocated: throws when this card cannot run the kind. A refusal,
+    // never a fallback.
+    std::function<void(const Gpu&)> admit;
+    // The module's device bytes, for a module that is no torch holder (the tagger's polymorphic structure).
+    std::function<std::size_t(Module&, torch::Device)> measure;
+    // A streamed copy's full cost when it is only known from the built module (the SDXL UNet's layout).
+    std::function<std::size_t(Module&)> stream_total;
+    // A caller-known resident floor (LTX's resident DiT). Per job: refreshed by every request.
+    std::shared_ptr<std::size_t> min_bytes;
+};
+
+// The row strings of a kind: ComponentTenancy::family / subkind as /vram, /taggers and the status frames have
+// always spelled them (one table, model_loader.cpp).
+struct ResidencyStrings { std::string_view family, subkind; };
+[[nodiscard]] ResidencyStrings residency_strings(ModelSubkind) noexcept;
+
+// RRDBNet, BiRefNet, SDXLUNet, LtxDiT, ...
+template <class Module>
+class Model final : public ModelBase {
+public:
+    // `facts`: what the kind derived once from its master and its callers read (facts_of<T>).
+    Model(ContentKey key, LoadSpec spec, LoadRecipe<Module> recipe, std::any facts = {})
+        : ModelBase(std::move(key)), spec_(std::move(spec)), recipe_(std::move(recipe)),
+          facts_(std::move(facts)), private_copy_(spec_.private_copy) {}
+
+    [[nodiscard]] const LoadSpec& spec() const noexcept { return spec_; }
+    [[nodiscard]] const std::any& facts() const noexcept { return facts_; }
+    [[nodiscard]] bool streamed() const noexcept override { return spec_.streamed; }
+    // Set once, never cleared: the slot decision is the same for every requester of this key.
+    [[nodiscard]] bool needs_private_copy() const noexcept override {
+        return private_copy_.load(std::memory_order_acquire);
+    }
+    void set_private_copy() noexcept { private_copy_.store(true, std::memory_order_release); }
+    // ONE key space: the residency composition from the row strings, so ledger lookups keyed by tenants hit.
+    [[nodiscard]] std::string alloc_owner_name() const override {
+        const std::string component = spec_.variant.empty()
+            ? std::string(residency_strings(spec_.subkind).subkind) : spec_.variant;
+        if (spec_.label.empty()) return component;
+        return component.empty() ? spec_.label : spec_.label + "." + component;
+    }
+
+    // Adopt a later request's per-job steps (cold_load, min_bytes): the first request must not govern every
+    // re-materialise for the life of the process (LTX's loader captures that job's activation reserve). The
+    // other steps are properties of the CONTENT (one key = one shape, one finish) and are never replaced.
+    void refresh(const LoadRecipe<Module>& per_job) {
+        std::lock_guard<std::mutex> lk(load_mu_);
+        recipe_.cold_load = per_job.cold_load;
+        recipe_.min_bytes = per_job.min_bytes;
+    }
 
     // ANY slot on this card. A streamed model with per-lane copies is resident
     // on the card if any lane holds one -- "is it warm here" is a card question,
@@ -689,7 +814,6 @@ public:
                 return false;
             retired = copies_.extract(found);
         }
-        on_copy_dropped(cuda_index);
         return !retired.empty();
     }
 
@@ -835,27 +959,27 @@ public:
                 if (i->first.card == cuda_index) { i = copies_.erase(i); erased = true; }
                 else ++i;
         }
-        // Outside copies_mu_: a subclass may take its own lock here, and this
-        // runs inside an eviction hook where lock order matters.
-        if (erased) on_copy_dropped(cuda_index);
         return erased;
     }
 
-    // Hook for a subclass that holds per-card state alongside the DeviceCopy.
-    // ComponentModel uses it to release the source file a streamed copy was
-    // reading from — that source must outlive the copy, and only the copy's
-    // owner knows when it is gone.
-    virtual void on_copy_dropped(int /*cuda_index*/) {}
-
-protected:
-    // Subclasses implement the actual load. Called ONCE per (model, card) --
-    // Model::copy_on() holds the per-card latch across it, so N runner threads
-    // racing for the same model on the same card produce one copy, not N.
-    virtual DeviceCopy materialise(Gpu&) = 0;
-    // Materialization may run concurrently for different slots; invocation
-    // identity is thread-local and never mutable state on the shared master.
-    static int materialising_copy_lane() noexcept { return materialising_copy_lane_; }
+private:
+    // THE load (model_loader.hpp, the one definition). Called ONCE per (model, slot) -- copy_on() holds
+    // the per-slot latch across it, so N runner threads racing for one model on one card make one copy.
+    DeviceCopy materialise(Gpu&);
+    // Materialization may run concurrently for different slots; invocation identity is thread-local and
+    // never mutable state on the shared master.
     inline static thread_local int materialising_copy_lane_ = -1;
+    // The recipe's steps as one materialise reads them (cold_load and min_bytes may be refreshed meanwhile).
+    [[nodiscard]] LoadRecipe<Module> recipe_snapshot_() const {
+        std::lock_guard<std::mutex> lk(load_mu_);
+        return recipe_;
+    }
+
+    LoadSpec           spec_;
+    mutable std::mutex load_mu_;   // recipe_'s per-job steps (leaf)
+    LoadRecipe<Module> recipe_;
+    const std::any     facts_;
+    std::atomic<bool>  private_copy_;
 
 
 public:
@@ -906,7 +1030,7 @@ public:
         return out;
     }
 
-    [[nodiscard]] DeviceCopy try_copy_on(const Gpu& g, int lane_slot = 0) const {
+    [[nodiscard]] DeviceCopy try_copy_on(const Gpu& g, int lane_slot = 0) const override {
         std::lock_guard<std::mutex> lk(copies_mu_);
         auto it = copies_.find(slot_of(g, lane_slot));
         if (it == copies_.end() || !it->second.valid()) return {};
@@ -969,7 +1093,6 @@ private:
         // So a second caller for the same card WAITS and then takes the winner's
         // copy. Different cards never touch each other's latch.
         while (loading_.count(idx) != 0) loading_cv_.wait(lk);
-        bool dropped_stale = false;
         auto it = copies_.find(idx);
         if (it != copies_.end() && it->second.valid()) {
             // A COPY IS ONLY WARM IF ITS RESIDENCY ROW IS. valid() says the copy
@@ -994,7 +1117,6 @@ private:
                          "live residency row) — re-materialising",
                          key().describe(), g.cuda_index(), it->second.token());
             copies_.erase(it);
-            dropped_stale = true;   // hook runs below, OUTSIDE copies_mu_ (drop_copy's invariant)
         }
 
         // Allocate every publication resource before materialisation can
@@ -1005,7 +1127,6 @@ private:
         loading_.insert(idx);
         lk.unlock();
         try {
-            if (dropped_stale) on_copy_dropped(g.cuda_index());
             struct CopySlotScope {
                 int previous;
                 explicit CopySlotScope(int lane) : previous(materialising_copy_lane_) { materialising_copy_lane_ = lane; }

@@ -3080,6 +3080,20 @@ void Gpu::touch_model(TenantId t) {
     residency_of(device().index()).touch(t);
 }
 
+void Gpu::pin_policy(ModelSubkind kind, const std::string& label) {
+    {
+        std::lock_guard<std::mutex> lk(policy_pins_mu_);
+        policy_pins_.emplace(static_cast<std::uint8_t>(kind), label);
+    }
+    for (const auto& row : residency_snapshot())
+        if (row.kind == kind && row.label == label) pin_model(row.token, true, /*policy=*/true);
+}
+
+bool Gpu::policy_pinned(ModelSubkind kind, const std::string& label) const {
+    std::lock_guard<std::mutex> lk(policy_pins_mu_);
+    return policy_pins_.count({static_cast<std::uint8_t>(kind), label}) > 0;
+}
+
 void Gpu::pin_model(TenantId t, bool pinned, bool policy) {
     auto& r = residency_of(device().index());
     if (pinned) {

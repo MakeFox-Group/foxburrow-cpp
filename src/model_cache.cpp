@@ -977,18 +977,42 @@ ModelPool& ModelCache::pool_for(ModelType t) {
 //     its family and is the cheapest
 //     resident to read back, so at weight 1 a ranking by bytes freed per reload cost takes the most-shared
 //     object first and reloads it on nearly every job (glucose ran 2.00 from its INI; model_type.hpp).
-//     A checkpoint's embedded VAE has the same type and is one checkpoint's own: VaeModel answers 1.0 for it.
+//     A checkpoint's embedded VAE is one checkpoint's own (ModelSubkind::SdxlVae, the checkpoint's type): 1.0.
+//   * a video or MOSS component, by its kind (plan 9.1: the figures each call site passed, now the kind's, so
+//     every load of it is weighed the same; Q27): a text encoder is re-read cheaply from RAM and runs once a
+//     job (H3/MOSS 0.4), a DiT is the job's longest-lived resident but the most expensive to keep (H3/MOSS
+//     0.5), the autoencoders and LTX's small TAE are re-read in a fraction of a second (0.5, H3 audio 0.35),
+//     LTX's connectors are tiny and run once (0.25).
 //   * everything else: 1.0.
-double ModelCache::evict_priority_for(ModelType t) const {
+namespace {
+double kind_evict_priority(ModelSubkind kind) noexcept {
+    switch (kind) {
+        case ModelSubkind::H3Text:            return 0.4;
+        case ModelSubkind::H3Dit:             return 0.5;
+        case ModelSubkind::H3VideoVae:        return 0.5;
+        case ModelSubkind::H3AudioVae:        return 0.35;
+        case ModelSubkind::LtxConnector:
+        case ModelSubkind::LtxAudioConnector: return 0.25;
+        case ModelSubkind::LtxTae:            return 0.5;
+        case ModelSubkind::MossText:          return 0.4;
+        case ModelSubkind::MossDit:           return 0.5;
+        default:                              return 1.0;
+    }
+}
+}  // namespace
+
+double ModelCache::evict_priority_for(const ContentKey& key) const {
+    const ModelType t = key.type();
     if (auto it = policy_.find(t.name()); it != policy_.end() && it->second.evict_priority)
         return *it->second.evict_priority;
     if (t.role == ModelRole::Bake || t.role == ModelRole::Lora) return baked_evict_priority_;
-    return t.role == ModelRole::Vae ? kStandaloneVaeEvictPriority : 1.0;
+    if (t.role == ModelRole::Vae) return kStandaloneVaeEvictPriority;
+    return kind_evict_priority(key.ref.subkind);
 }
 
 // (a pool of a tool that never brought the cache system up holds its models at the plain weight)
 double ModelBase::evict_priority() const {
-    return ModelCache::initialised() ? ModelCache::system().evict_priority_for(type()) : 1.0;
+    return ModelCache::initialised() ? ModelCache::system().evict_priority_for(key()) : 1.0;
 }
 
 std::size_t ModelCache::host_bytes_total() const {

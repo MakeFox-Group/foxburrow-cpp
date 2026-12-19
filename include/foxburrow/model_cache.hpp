@@ -522,7 +522,7 @@ public:
     // upscaler, a bgremover, a VLM or a tagger, and does not separate a
     // checkpoint from its LoRAs.
     [[nodiscard]] ModelPool& pool_for(ModelType);
-    [[nodiscard]] double evict_priority_for(ModelType) const;
+    [[nodiscard]] double evict_priority_for(const ContentKey&) const;
 
     [[nodiscard]] std::size_t host_bytes_total() const;
     [[nodiscard]] std::vector<ModelPool*> pools();

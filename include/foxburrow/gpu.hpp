@@ -858,6 +858,12 @@ public:
                                           bool assume_idle = false) const;
     void        touch_model(TenantId t);
     void        pin_model(TenantId t, bool pinned, bool policy = false);
+    // POLICY PINS ([gpu] `pinned`, plan 9.1): a kind's unit, by name, held on this card for the life of the
+    // process. The card keeps them (one record for every kind: the five aux caches each kept their own set):
+    // pin_policy pins what is resident now, and the loader asks policy_pinned when it registers a copy made
+    // later, so a pin set before or after a load, after an eviction, or for one card only, all hold.
+    void        pin_policy(ModelSubkind kind, const std::string& label);
+    [[nodiscard]] bool policy_pinned(ModelSubkind kind, const std::string& label) const;
     std::size_t unload_model(TenantId t, bool* forgot = nullptr);
 
     // ------- admission (step 4) -------
@@ -1205,6 +1211,9 @@ private:
     // error_count() as this call left it, read under the same lock as the
     // transition, so an error counted from then on is seen as a later one.
     std::int64_t        go_offline_for_pulse_(std::string reason);
+
+    mutable std::mutex  policy_pins_mu_;   // leaf
+    std::set<std::pair<std::uint8_t, std::string>> policy_pins_;
 
     mutable std::mutex  state_mu_;
     bool               runner_unavailable_ = false;

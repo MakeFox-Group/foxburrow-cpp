@@ -112,29 +112,37 @@ def _this_boot() -> str:
     return boot
 
 
-def _run_boot(directory: Path, run: str) -> str:
-    """The boot that wrote a run, from its first segment's header; WindowLost when that cannot be proved."""
-    name = f"foxburrowd-{run}-0001.log"
+def _run_boot(directory: Path, name: str) -> Optional[str]:
+    """The boot that wrote a run, from the header of `name`, its first listed segment (every segment opens with
+    one). None: the header is not whole yet (the engine opened the segment and is writing it): asked again on the
+    next read. WindowLost when it can never be proved (removed meanwhile, or a header that names no boot)."""
     try:
         with open(directory / name, "rb") as f:
             header = f.readline(4096)
     except FileNotFoundError:
-        raise WindowLost(f"run {run}'s first segment was removed: its boot cannot be proved")
+        raise WindowLost(f"{name} was removed before its boot could be read")
+    if not header.endswith(b"\n"):
+        return None
     found = BOOT_ID.search(header)
-    if not found:
-        raise WindowLost(f"{name}'s header names no boot (an engine older than its boot_id): which boot wrote it "
-                         "cannot be proved")
+    if not found or found.group(1) == b"?":
+        raise WindowLost(f"{name}'s header names no boot (an engine older than its boot_id, or one that could not "
+                         "read it): which boot wrote it cannot be proved")
     return found.group(1).decode("ascii", errors="replace")
 
 
 def _this_boots_runs(directory: Path, listed: list[tuple[tuple[str, int], str]]) -> list[tuple[tuple[str, int], str]]:
+    """The listed segments of the runs this boot wrote. A run whose header is still being written ends the list:
+    it and what follows it are read on a later call, once it can be judged."""
     boot = _this_boot()
-    boots: dict[str, bool] = {}
+    judged: dict[str, bool] = {}
     kept = []
     for k, name in listed:
-        if k[0] not in boots:
-            boots[k[0]] = _run_boot(directory, k[0]) == boot
-        if boots[k[0]]:
+        if k[0] not in judged:
+            run_boot = _run_boot(directory, name)
+            if run_boot is None:
+                break
+            judged[k[0]] = run_boot == boot
+        if judged[k[0]]:
             kept.append((k, name))
     return kept
 
@@ -220,6 +228,10 @@ def advance(m: Mark) -> tuple[str, Mark]:
         _check_runs(later, None)
     else:
         later = [(k, name) for k, name in listed if k > start]
+        # (the marked run's own segments are this boot's by the mark; a run after it is judged by its header, so
+        # a run restored into the directory under a later name is never read as this boot's)
+        rest_of_run = [(k, name) for k, name in later if k[0] == start[0]]
+        later = rest_of_run + _this_boots_runs(m.directory, [(k, name) for k, name in later if k[0] != start[0]])
         # Removal is oldest first: while the marked segment is listed nothing after it can be gone unnoticed;
         # once it was removed too (read through the kept fd), its run's later segments may be gone as well, and
         # a following run's 0001 does not prove they never existed.

@@ -638,6 +638,17 @@ served by a further variant (sdxl vae_decode 175 first + 96 R3 over 174 keys, an
 discards with the trace rate settled, and 2.5c's builds restart the window each time; the window that can
 close them starts when 2.5c's last build is up.
 
+**P3 READING 12-19 01:14 (glucose restarted 01:04:23 on build 76 of the readiness work, Tier 3 stage 2;
+the window and the plan store restart with each: 10 minutes).** 0 `[plan]` discard lines since the start;
+`/api/v1/plan`: settle_checks 256, differences 0, refusals 0, errors 0, failures 0; keys 420, variants 483,
+traces 868, evaluations 6158, memo hits 5345. Coverage probes: moss_dit_sample 138 traced of 138,
+moss_init_latent and moss_text_encode 254 traced + 2 covered of 256, sdxl_denoise_base 66 traced, 50
+dropped; anima_text_encode 3 `bindings_differ` (a probe sent for a shape whose bindings on that job it
+already held: it covers nothing and is refused by design, plan_cache.cpp; not a settle refusal, not a
+discard). Too short a window for a rate, and build 77 (audit 25's fixes) restarts it again. No item closed:
+items 3, 4, 5, 8, 9, 11, 12 close after hours of 0 discards with the trace rate settled, which needs a
+glucose that stays up; that window starts when Tier 3 stage 2's last build is up.
+
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

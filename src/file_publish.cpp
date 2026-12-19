@@ -118,9 +118,11 @@ FileLock::FileLock(const std::filesystem::path& path, int operation) : path_(pat
         fd_ = ::open(path.c_str(), O_RDONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
         // 0644 whatever the creator's umask: a file a umask-077 process made would refuse every other user. A
         // filesystem that refuses chmod is said; this process's lock works either way.
-        if (fd_ >= 0 && ::fchmod(fd_, 0644) != 0)
+        if (fd_ >= 0 && ::fchmod(fd_, 0644) != 0) {
+            const int err = errno;
             spdlog::warn("[lock] cannot make {} readable by every user ({}): another user's process cannot lock it",
-                         path.string(), std::strerror(errno));
+                         path.string(), std::strerror(err));
+        }
         if (fd_ < 0 && errno != EEXIST) break;
     }
     if (fd_ < 0) {

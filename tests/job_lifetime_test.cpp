@@ -1,3 +1,4 @@
+#include "foxburrow/card_lock.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/gpu.hpp"
@@ -45,6 +46,7 @@ int main(int argc, char** argv) {
         check(hold.count() > 0 && rounds > 0, "test configuration must be positive");
         // Two execution lanes for the migration case: a lane is a slot of a real card (lane.hpp), so the
         // check takes card 0 as the ownership check does.
+        foxburrow::hold_card_for_tool(0);   // (one process per card, before anything here touches it)
         cudaDeviceProp props{};
         check(cudaGetDeviceProperties(&props, 0) == cudaSuccess, "CUDA device 0 enumerable");
         EventBus bus;

@@ -9,7 +9,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 
-#include <cerrno>
+#include <cerrno>   // (and glibc's program_invocation_short_name)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -127,7 +127,7 @@ void hold_card_for_tool(int device_index) {
     try {
         hold_card(device_index);
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "%s\n", e.what());
+        std::fprintf(stderr, "%s: %s\n", program_invocation_short_name, e.what());
         std::exit(2);
     }
 }

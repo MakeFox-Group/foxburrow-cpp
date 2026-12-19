@@ -303,8 +303,8 @@ int main(int argc, char** argv) {
             foxburrow::hold_card(card);
             cards.push_back(card);
         }
-        for (const int card : cards) {
-            dev = card;
+        for (const int index : cards) {
+            dev = index;
             cudaDeviceProp props{};
             if (cudaGetDeviceProperties(&props, dev) != cudaSuccess)
                 throw std::runtime_error("cannot enumerate configured CUDA device");

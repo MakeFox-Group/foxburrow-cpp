@@ -27,6 +27,7 @@
 #include "foxburrow/cpu_meter.hpp"
 #include "foxburrow/job_kind.hpp"       // WorkClass, ParallelKey
 #include "foxburrow/model_family.hpp"   // card_accepts_family
+#include "foxburrow/stage_op.hpp"      // StageOp (a stage claim's op)
 #include <shared_mutex>
 #include <atomic>
 #include <chrono>
@@ -1066,7 +1067,7 @@ private:
     struct StageClaim {
         std::string stage, job, model;
         WorkClass work;
-        std::string op;   // the stage's op tag (account_native_code at release)
+        StageOp op;   // the stage's op (account_native_code at release)
         // Execution began (mark_stage_started), and no other claim was made on
         // the card since: what the driver took meanwhile is this stage's alone.
         bool started = false, alone = false;

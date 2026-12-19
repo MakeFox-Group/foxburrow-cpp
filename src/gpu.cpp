@@ -1650,7 +1650,7 @@ void Gpu::release_stage_claim(const std::string& stage) {
             // growth is never recorded as a first run's).
             try {
                 // (a tag claim the tagger never ran loaded nothing)
-                if (tag.mapped().started) account_native_code(cuda_index_, "tag", false);
+                if (tag.mapped().started) account_native_code(cuda_index_, StageOp{.step = StageStep::Tag}, false);
             } catch (const std::exception& error) {
                 spdlog::warn("[native-code] cuda:{} accounting after a tag stage failed: {}", cuda_index_, error.what());
             }
@@ -1688,7 +1688,7 @@ void Gpu::release_stage_claim(const std::string& stage) {
                 account_native_code(cuda_index_, retired.mapped().op, retired.mapped().alone);
         } catch (const std::exception& error) {
             spdlog::warn("[native-code] cuda:{} accounting after {} failed: {}", cuda_index_,
-                         retired.mapped().op, error.what());
+                         op_tag(retired.mapped().op), error.what());
         }
         // (by the claim's own execution name: an encode's is its hold's, every other claim's its stage id)
         arena()->release_execution(retired.mapped().execution ? *retired.mapped().execution : stage);
@@ -2682,7 +2682,7 @@ std::optional<Gpu::StageClaim> Gpu::make_stage_claim_(const Stage& stage, WorkCl
         return std::nullopt;
     }
     claim.work = work;
-    claim.op = stage.op_tag();
+    claim.op = stage.op();
     claim.model = stage.model_ref().label;
     // Keep the same input owners used by placement until execution completion.
     // Cancellation may remove their bus entries while dispatch is committing.

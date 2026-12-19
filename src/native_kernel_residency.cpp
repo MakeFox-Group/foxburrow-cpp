@@ -785,7 +785,8 @@ void seal_native_code_baseline(int device) {
                  device, *untracked >> 20);
 }
 
-std::size_t native_code_forecast(int device, const std::string& op_tag) {
+std::size_t native_code_forecast(int device, const StageOp& stage_op) {
+    const auto op_tag = foxburrow::op_tag(stage_op);
     std::string model;
     try { model = kernel_tuning::card_model(device); } catch (...) { return 0; }
     std::lock_guard lock(native_code_mu);
@@ -808,7 +809,8 @@ std::size_t native_code_forecast(int device, const std::string& op_tag) {
     return largest;
 }
 
-void account_native_code(int device, const std::string& op_tag, bool record_first_run) {
+void account_native_code(int device, const StageOp& stage_op, bool record_first_run) {
+    const auto op_tag = foxburrow::op_tag(stage_op);
     auto* arena = fb::FbCudaAllocator::instance().arena(device);
     if (!arena) return;
     std::string model;

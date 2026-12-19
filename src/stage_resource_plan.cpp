@@ -613,7 +613,7 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     // free by admission as external bytes (lazy native code:
     // native_kernel_residency.hpp). Nothing once the op has run here. (A tag
     // stage is never planned: it commits its seat's plan, Gpu::claim_tag_stage.)
-    const auto native_code = native_code_forecast(card.cuda_index(), op_tag());
+    const auto native_code = native_code_forecast(card.cuda_index(), op());
     const auto placeable = card.placeable_vram();
     for (auto& plan : plans) {
         if (!demands.empty()) {

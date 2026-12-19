@@ -8,6 +8,7 @@
 #include "foxburrow/model_type.hpp"
 #include "foxburrow/scheduler_driver.hpp"
 #include "foxburrow/sdxl_components.hpp"
+#include "foxburrow/stage_op.hpp"
 #include "foxburrow/traffic_stats.hpp"
 
 #include <spdlog/spdlog.h>
@@ -116,7 +117,7 @@ int HostWarmer::eta_ms_locked_(std::size_t bytes, std::size_t ahead) const {
     if (const double rate = ring_bytes_per_ms(); rate > 0.0 && bytes > 0)
         base_ms = static_cast<double>(bytes) / rate;
     if (base_ms <= 0.0)
-        base_ms = global_traffic_stats().observed_op_runtime_ms("sdxl_load", 5, 0.9);
+        base_ms = global_traffic_stats().observed_op_runtime_ms(op_tag({ModelFamily::SDXL, StageStep::Load}), 5, 0.9);
     if (base_ms <= 0.0) return 0;
     const int permits = std::max(1, model_loader_gate().permits());
     const double waves = 1.0 + static_cast<double>(ahead) / static_cast<double>(permits);

@@ -571,8 +571,22 @@ Work is engine-first within a tier so one build and one test round cover as much
       (`plan::note_bindings`), 4,096 sizes kept per op; one probe runs at a time (`probes_running_`);
       a probe is dropped for a failed or cancelled stage; the history file is not rewritten when it
       holds another version's lines.
-    - OWED: step 9's measurement, an audit of audit 3's fixes and 2.4-a (running beside the build), one
-      build, T1 to T8.
+    - AUDIT 4 (Sonnet, audit 3's fixes, 2.4-a, the hit/retraced counters, 12-18): locks, counters, the
+      host-output layouts and the phantoms confirmed; 2 MEDIUM, 7 LOW, 2 NIT, ALL FIXED: the 64-probe cap
+      was spent on sizes already run or queued, so sizes past the 64th of the history were never
+      reached (now skipped before they count); a queued probe held its stage and inputs after its job
+      ended (the tick drops the Probe tasks of ended jobs); nothing thrown in either Probe branch can
+      end the worker or leave `probes_running_` standing; `would_trace` evaluates outside the entry's
+      lock again (plan_stage takes it on every call); a stage's sizes are counted once a stage, not once
+      a card and background build (`bindings_noted_`); the history evicts the size asked longest ago,
+      and is trimmed to 4,096 an op at start; the undeclared-output line is built only at debug level
+      and for a tensor with storage; `sdxl_enhance_source` reads the request as its run does and
+      declares nothing for a job no longer queued. NOT changed: `would_trace` cannot see a variant
+      refused at operator preparation (no operator is prepared there): such a size is traced by its own
+      job, as without probes.
+    - BUILD 12-18: the first build failed on one file (`moss_template` / `anima_template` still took a
+      width and height they no longer read: removed).
+    - OWED: step 9's measurement, the build, T1 to T8.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

@@ -526,8 +526,6 @@ ensure_anima_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
     return an;
 }
 
-// Pack a GeneratedImage (H*W*3 packed uint8 RGB) into a CPU uint8
-// tensor [H, W, 3] for transit through the StageBus.
 // What tensor_from_image publishes for a picture of this size, declared on every plan of a stage that
 // publishes one (StageResourcePlan::outputs): a host stage's product is no traced tensor, so its plan says it
 // by hand, and the stage after it is planned while this one runs (plan 2.4 B; checked at publish as every
@@ -546,6 +544,8 @@ void declare_image_output(std::vector<foxburrow::StageResourcePlan>& plans, int 
     }
 }
 
+// Pack a GeneratedImage (H*W*3 packed uint8 RGB) into a CPU uint8
+// tensor [H, W, 3] for transit through the StageBus.
 torch::Tensor tensor_from_image(const foxburrow::GeneratedImage& img) {
     auto t = torch::from_blob(
         const_cast<std::uint8_t*>(img.rgb.data()),
@@ -1322,9 +1322,13 @@ public:
         std::vector<StageResourcePlan> plans(1);
         plans.front().representation = "host-tensor-operation";
         plans.front().complete = true;
-        // (the upload is cropped and resized to the request's grid below, whatever its size)
-        const auto& req = generate_job_for(*this)->params();
-        declare_image_output(plans, kSlotImageBytes, req.width, req.height);
+        // (the upload is cropped and resized to the request's grid below, whatever its size: the request as
+        //  run reads it, params_copy_for; a job no longer queued declares nothing)
+        try {
+            const auto req = params_copy_for(*generate_job_for(*this), this);
+            declare_image_output(plans, kSlotImageBytes, req.width, req.height);
+        } catch (const std::exception&) {
+        }
         return plans;
     }
 

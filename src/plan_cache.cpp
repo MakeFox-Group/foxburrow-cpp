@@ -1050,7 +1050,7 @@ void check_forecast(const std::string& stage_id, int slot, const at::Tensor& ten
     if (running->outputs.empty()) {
         // (a plan that declares nothing: its consumers are planned when ready, GET /plan ahead
         //  producer_outputs_undeclared; what it published is said here, for whoever declares it)
-        if (tensor.defined())
+        if (tensor.defined() && tensor.has_storage() && spdlog::should_log(spdlog::level::debug))
             spdlog::debug("[plan] undeclared output: stage={} op={} slot={} dtype {} sizes {} strides {} offset {} "
                           "bytes {} {}", stage_id, op, slot, static_cast<int>(tensor.scalar_type()),
                           list(tensor.sizes()), list(tensor.strides()), tensor.storage_offset(),
@@ -1069,7 +1069,7 @@ void check_forecast(const std::string& stage_id, int slot, const at::Tensor& ten
     if (planned)
         planned_text = text(planned->dtype, planned->sizes, planned->strides, planned->storage_offset,
                             planned->storage_bytes);
-    if (tensor.defined()) {
+    if (tensor.defined() && tensor.has_storage()) {
         const auto bytes = static_cast<std::int64_t>(tensor.storage().nbytes());
         published_text = text(static_cast<int>(tensor.scalar_type()), tensor.sizes(), tensor.strides(),
                               tensor.storage_offset(), bytes);
@@ -1093,17 +1093,24 @@ const PlanProbe* PlanProbeScope::current() { return active_probe; }
 bool would_trace(const std::string& key, std::span<const std::int64_t> bindings) {
     const auto entry = Cache::instance().known_entry(key);
     if (!entry) return true;
-    // (under the entry's lock: arithmetic over the variant's formulas, no operator prepared, no copy of the
-    //  variants' verified sets)
-    std::lock_guard lock(entry->mu);
-    if (entry->exact_only) return false;
-    for (const auto& state : entry->variants) {
+    // (the variants as they are now, evaluated with the entry unlocked: plan_stage takes its lock on every
+    //  call, the scheduler's too. A VariantState's variant is shared and never changed; its verified sets
+    //  are copied with it, a few numbers a size.)
+    std::vector<VariantState> variants;
+    {
+        std::lock_guard lock(entry->mu);
+        if (entry->exact_only) return false;
+        variants = entry->variants;
+    }
+    for (const auto& state : variants) {
         // (not this key's symbols: no job of it has these sizes, and no probe)
         if (state.variant->pool().symbols().size() != bindings.size()) return false;
         try {
             const auto covered = state.variant->evaluate(bindings, -1, nullptr, nullptr, true, true);
             if (!covered.applies) continue;
-            // (the variant plan_stage would use: the first that applies)
+            // (the variant plan_stage would use: the first whose guards pass. Where its operators then
+            //  cannot be prepared plan_stage goes on to the next and may trace: not seen here, where no
+            //  operator is prepared; such a size is then traced by its own job, as without probes.)
             return !r3_missing(state, covered.signature, bindings, state.variant->pool()).empty();
         } catch (const std::exception&) {
             return true;   // (a variant that cannot be evaluated is not used: plan_stage traces)
@@ -1120,11 +1127,12 @@ void note_bindings(const std::string& family, const std::string& op, const std::
     auto& history = BindingHistory::instance();
     std::lock_guard lock(history.mu);
     auto& tuples = history.seen[family + "\t" + op + "\t" + joined];
-    // (bounded: the least asked tuple, the oldest among those, makes room; its line stays in the file until
-    //  the next start's compaction reads it back at its last count)
+    // (bounded: the tuple asked longest ago makes room)
+    // The OLDEST of the least asked goes, never the newest: a size seen once just now is the likeliest to be
+    // asked again (evicting the minimum by count alone would evict each newcomer by the next).
     if (tuples.size() >= BindingHistory::kTuples && !tuples.count(bindings)) {
         tuples.erase(std::ranges::min_element(tuples, [](const auto& a, const auto& b) {
-            return a.second.count != b.second.count ? a.second.count < b.second.count : a.second.last < b.second.last;
+            return a.second.last != b.second.last ? a.second.last < b.second.last : a.second.count < b.second.count;
         }));
     }
     auto& seen = tuples[bindings];
@@ -1176,8 +1184,27 @@ void configure_binding_history(const std::filesystem::path& file) {
             compacted.push_back(BindingHistory::line(name.substr(0, first), name.substr(first + 1, second - first - 1),
                                                      name.substr(second + 1), values, seen));
     }
+    // (bounded as note_bindings bounds it: the most recently asked kTuples of each)
+    bool trimmed = false;
+    for (auto& [name, tuples] : history.seen) {
+        while (tuples.size() > BindingHistory::kTuples) {
+            tuples.erase(std::ranges::min_element(tuples, [](const auto& a, const auto& b) {
+                return a.second.last != b.second.last ? a.second.last < b.second.last : a.second.count < b.second.count;
+            }));
+            trimmed = true;
+        }
+    }
+    if (trimmed) {
+        std::erase_if(compacted, [&](const std::vector<std::string>& fields) {
+            const auto found = history.seen.find(fields[2] + "\t" + fields[3] + "\t" + fields[4]);
+            if (found == history.seen.end()) return true;
+            return std::ranges::none_of(found->second, [&](const auto& tuple) {
+                return BindingHistory::joined(tuple.first) == fields[5];
+            });
+        });
+    }
     // (one line a tuple again; only the daemon opens this file, main.cpp, so no other process's lines are lost)
-    if (!foreign && lines > compacted.size())
+    if (!foreign && (trimmed || lines > compacted.size()))
         (void)measurement_table::rewrite(file, compacted, "plan binding history");
 }
 

@@ -337,6 +337,8 @@ private:
     // not asked again), and the Probe-class tasks running (one at a time: a probe's trace is CPU beside its
     // own job's host thread).
     std::unordered_set<std::string> probe_done_;
+    // under plan_mu_: the stages whose sizes the binding history has counted (once a stage, whatever its cards)
+    std::unordered_set<StageId> bindings_noted_;
     std::size_t probes_running_ = 0;
     // under plan_mu_: the probes queued or running (key and sizes), and the stages whose probes were refused
     // (their planner cannot make one: asked no more).

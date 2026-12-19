@@ -1,4 +1,5 @@
 #include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/model_registry.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
 #include "foxburrow/residency.hpp"    // component_tenant
@@ -153,49 +154,10 @@ std::string make_key(const std::string& name, torch::Device device) {
     return name + "|" + device.str();
 }
 
-// Resolve <root>/<name>/model.safetensors. Returns empty path if not found.
-std::filesystem::path resolve(const std::vector<std::filesystem::path>& dirs,
-                              const std::string& name)
-{
-    namespace fs = std::filesystem;
-    for (const auto& d : dirs) {
-        std::error_code ec;
-        if (!fs::is_directory(d, ec)) continue;
-        auto cand = d / name / "model.safetensors";
-        if (fs::exists(cand, ec)) return cand;
-    }
-    return {};
-}
-
 }  // namespace
 
-void BgremoverCache::set_dirs(std::vector<std::filesystem::path> dirs) {
-    std::unique_lock lk(meta_mu_);
-    dirs_ = std::move(dirs);
-}
-
-std::vector<std::filesystem::path> BgremoverCache::dirs() const {
-    std::shared_lock lk(meta_mu_);
-    return dirs_;
-}
-
 std::vector<std::string> BgremoverCache::available_names() const {
-    namespace fs = std::filesystem;
-    std::shared_lock lk(meta_mu_);
-    std::set<std::string> uniq;
-    for (const auto& d : dirs_) {
-        std::error_code ec;
-        if (!fs::is_directory(d, ec)) continue;
-        for (auto& de : fs::directory_iterator(d, ec)) {
-            std::error_code ec2;
-            if (!de.is_directory(ec2)) continue;
-            auto w = de.path() / "model.safetensors";
-            if (fs::exists(w, ec2)) {
-                uniq.insert(de.path().filename().string());
-            }
-        }
-    }
-    return {uniq.begin(), uniq.end()};
+    return ready_unit_names(ModelKind::BgRemover);
 }
 
 std::shared_ptr<ModelBase> BgremoverCache::prepare(const std::string& requested,
@@ -204,17 +166,8 @@ std::shared_ptr<ModelBase> BgremoverCache::prepare(const std::string& requested,
         throw std::logic_error("background-remover preparation cannot occupy GPU execution");
     std::string name = requested;
     if (name.empty()) {
-        const auto names = available_names();
-        if (names.empty()) throw std::runtime_error("no background-remover models installed");
-        name = names.front();
-    }
-    // Snapshot the discovery dirs for this load (the producer runs out of our
-    // lock; dirs_ is our state under meta_mu_). The pin state is NOT snapshotted
-    // — see pin_pred below.
-    std::vector<std::filesystem::path> dirs_snapshot;
-    {
-        std::shared_lock lk(meta_mu_);
-        dirs_snapshot = dirs_;
+        name = default_unit_name(ModelKind::BgRemover);
+        if (name.empty()) throw std::runtime_error("no background-remover models installed");
     }
     // LIVE pin predicate rather than a snapshot: the master outlives this call
     // and is reused across cards and across evict/reload cycles.
@@ -226,11 +179,9 @@ std::shared_ptr<ModelBase> BgremoverCache::prepare(const std::string& requested,
         };
 
     // Resolve up front so a missing model throws before we touch the load lock.
-    auto path = resolve(dirs_snapshot, name);
-    if (path.empty()) {
-        throw std::runtime_error("bgremover not found: '" + name +
-            "' (checked " + std::to_string(dirs_snapshot.size()) + " dir(s))");
-    }
+    const auto unit = ready_unit(ModelKind::BgRemover, name);
+    if (!unit) throw std::runtime_error("bgremover not found: '" + name + "'");
+    const auto& path = unit->path;
 
     const ModelSource source(path);
     ContentKey key;
@@ -258,9 +209,8 @@ std::shared_ptr<ModelBase> BgremoverCache::prepare(const std::string& requested,
 bool BgremoverCache::is_warm(const std::string& requested) const {
     std::string name = requested;
     if (name.empty()) {
-        const auto names = available_names();
-        if (names.empty()) return false;
-        name = names.front();
+        name = default_unit_name(ModelKind::BgRemover);
+        if (name.empty()) return false;
     }
     ContentKey key;
     {

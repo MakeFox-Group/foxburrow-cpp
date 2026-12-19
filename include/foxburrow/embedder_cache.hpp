@@ -47,8 +47,6 @@ const std::string& embedder_identity(const std::shared_ptr<ModelBase>& prepared)
 
 class EmbedderCache {
 public:
-    void set_dirs(std::vector<std::filesystem::path> dirs);
-    std::vector<std::filesystem::path> dirs() const;
 
     // Names of all discoverable towers.
     std::vector<std::string> available_names() const;
@@ -67,7 +65,6 @@ public:
 
 private:
     mutable std::shared_mutex meta_mu_;
-    std::vector<std::filesystem::path> dirs_;
     std::unordered_set<std::string> pinned_;
     std::unordered_map<std::string, ContentKey> prepared_keys_;   // name -> last pooled key
 };

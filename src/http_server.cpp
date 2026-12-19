@@ -1304,6 +1304,11 @@ nlohmann::json entry_to_slim_json(const ModelIdentity& e);
 inline constexpr std::string_view kLoraShaPrefix = "sha256=";
 // Why intake refuses a job: the wire code and the text sent with it.
 struct IntakeRefusal { std::string code; std::string text; };
+// The side unit (upscaler, background remover) a job runs on: `name` as the request gave it, or the
+// burrow's default written into it when it gave none; the refusal when that unit is not ready, which
+// is what an unknown name gets (a file on disk and unhashed is moved to the front of the queue).
+std::optional<IntakeRefusal> resolve_side_unit(ModelRegistry& reg, foxburrow::ModelKind kind,
+                                               std::string_view word, std::string& name);
 std::optional<IntakeRefusal> validate_models_ready(
     ModelRegistry& reg, GenerateParams& p);
 std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, GenerateParams& p);
@@ -2369,11 +2374,14 @@ void ws_handle_submit(WSSession& session,
         } else if (kind_str == "upscale") {
             if (image_bytes.empty())
                 return err("missing_payload", "upscale: expected binary attachment");
+            std::string upscaler = get_or<std::string>(q, "upscaler", "");
+            if (auto why = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::Upscaler, "upscaler", upscaler))
+                return err(why->code, why->text);
             job = std::make_shared<foxburrow::UpscaleJob>(
                 id_stem + "-upscale",
                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                     foxburrow::ModelSubkind::Upscaler,
-                    get_or<std::string>(q, "upscaler", "RealESRGAN_x2plus")},
+                    upscaler},
                 std::move(image_bytes),
                 parse_tile_size(q),
                 std::max(0, get_or<int>(q, "tile_pad", 10)),
@@ -2381,11 +2389,15 @@ void ws_handle_submit(WSSession& session,
         } else if (kind_str == "bgremove") {
             if (image_bytes.empty())
                 return err("missing_payload", "bgremove: expected binary attachment");
+            std::string remover = get_or<std::string>(q, "model", "");
+            if (auto why = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::BgRemover,
+                                             "background remover", remover))
+                return err(why->code, why->text);
             job = std::make_shared<foxburrow::BgremoveJob>(
                 id_stem + "-bgremove",
                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                     foxburrow::ModelSubkind::Bgremover,
-                    get_or<std::string>(q, "model", "RMBG-2.0")},
+                    remover},
                 std::move(image_bytes),
                 get_or<std::string>(q, "format", "rgba"));
         } else if (kind_str == "embed") {
@@ -2803,11 +2815,14 @@ void ws_handle_claim(WSSession& session,
         } else if (kind_str == "upscale") {
             if (image_bytes.empty())
                 return err("missing_payload", "upscale: expected binary attachment");
+            std::string upscaler = get_or<std::string>(q, "upscaler", "");
+            if (auto why = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::Upscaler, "upscaler", upscaler))
+                return err(why->code, why->text);
             job = std::make_shared<foxburrow::UpscaleJob>(
                 job_id,
                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                     foxburrow::ModelSubkind::Upscaler,
-                    get_or<std::string>(q, "upscaler", "RealESRGAN_x2plus")},
+                    upscaler},
                 std::move(image_bytes),
                 parse_tile_size(q),
                 std::max(0, get_or<int>(q, "tile_pad", 10)),
@@ -2815,11 +2830,15 @@ void ws_handle_claim(WSSession& session,
         } else if (kind_str == "bgremove") {
             if (image_bytes.empty())
                 return err("missing_payload", "bgremove: expected binary attachment");
+            std::string remover = get_or<std::string>(q, "model", "");
+            if (auto why = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::BgRemover,
+                                             "background remover", remover))
+                return err(why->code, why->text);
             job = std::make_shared<foxburrow::BgremoveJob>(
                 job_id,
                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                     foxburrow::ModelSubkind::Bgremover,
-                    get_or<std::string>(q, "model", "RMBG-2.0")},
+                    remover},
                 std::move(image_bytes),
                 get_or<std::string>(q, "format", "rgba"));
         } else if (kind_str == "embed") {
@@ -4967,6 +4986,18 @@ std::optional<IntakeRefusal> validate_models_ready(
     return std::nullopt;
 }
 
+std::optional<IntakeRefusal> resolve_side_unit(ModelRegistry& reg, foxburrow::ModelKind kind,
+                                               std::string_view word, std::string& name)
+{
+    if (name.empty()) name = foxburrow::default_unit_name(kind);
+    if (name.empty())
+        return IntakeRefusal{"model_not_ready", "no " + std::string(word) + " is available on this burrow"};
+    if (reg.find_ready(kind, name)) return std::nullopt;
+    reg.prioritize_known(name);
+    return IntakeRefusal{"model_not_ready", std::string(word) + " '" + name +
+                                            "' is not available (unknown or not finished hashing)"};
+}
+
 // <emb:SHA256> names a standalone textual-inversion embedding by content.
 // Each tag becomes prompt_embedding_word(hash) — with a space either side, so
 // it is a word of its own whatever it touched — and the hash is listed once in
@@ -7085,6 +7116,29 @@ void handle_one_request(
                         auto body_bytes = foxburrow::EncodedImageBytes::take_string(
                             std::move(req.body()));
                         std::shared_ptr<foxburrow::Job> rest_job;
+                        // (an upscale or bgremove names its unit, or is given the default; refused at
+                        // once when that unit is not ready, as on the websocket)
+                        std::string side_unit;
+                        std::optional<IntakeRefusal> side_refusal;
+                        if (kind_str == "upscale") {
+                            side_unit = get_or<std::string>(q, "upscaler", "");
+                            side_refusal = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::Upscaler,
+                                                             "upscaler", side_unit);
+                        } else if (kind_str == "bgremove") {
+                            side_unit = get_or<std::string>(q, "model", "");
+                            side_refusal = resolve_side_unit(dispatcher.registry(), foxburrow::ModelKind::BgRemover,
+                                                             "background remover", side_unit);
+                        }
+                        if (side_refusal) {
+                            http::response<http::string_body> r{http::status::bad_request, req.version()};
+                            r.set(http::field::content_type, "application/json");
+                            r.body() = json_dump(nlohmann::json{{"error", side_refusal->text},
+                                                                {"code", side_refusal->code}});
+                            r.prepare_payload();
+                            write_http(socket, r, ec);
+                            if (ec || !req.keep_alive()) break;
+                            continue;
+                        }
                         if (kind_str == "tag" && !dispatcher.tagging_available()) {
                             // (as on the websocket: no tagger here right now is
                             // a capacity miss, answered at once and in words)
@@ -7120,7 +7174,7 @@ void handle_one_request(
                                     .time_since_epoch().count()),
                                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                                     foxburrow::ModelSubkind::Upscaler,
-                                    get_or<std::string>(q, "upscaler", "RealESRGAN_x2plus")},
+                                    side_unit},
                                 std::move(body_bytes),
                                 parse_tile_size(q),
                                 std::max(0, get_or<int>(q, "tile_pad", 10)),
@@ -7198,7 +7252,7 @@ void handle_one_request(
                                     .time_since_epoch().count()),
                                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                                     foxburrow::ModelSubkind::Bgremover,
-                                    get_or<std::string>(q, "model", "RMBG-2.0")},
+                                    side_unit},
                                 std::move(body_bytes),
                                 get_or<std::string>(q, "format", "rgba"));
                         }

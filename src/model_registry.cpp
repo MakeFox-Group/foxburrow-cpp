@@ -1203,6 +1203,19 @@ void ModelRegistry::start() {
         hashers_.emplace_back(&ModelRegistry::hasher_loop, this);
     }
 
+    // THE SIDE ROOTS ARE WALKED HERE, before start() returns: a handful of small directories, and what
+    // they hold decides structure the caller builds at once (which card is a tagging card, which cache
+    // a pinned name is for). Only the walk: a unit with no cache row is hashed by the hashers above.
+    for (const auto& root : cfg_.roots) {
+        if (!side_role(root.role)) continue;
+        try {
+            scan_root(root);
+        } catch (const std::exception& ex) {
+            spdlog::error("registry: scan of {} aborted: {} — everything under it is MISSING until rescanned",
+                          root.path.string(), ex.what());
+        }
+    }
+
     scan_thread_ = std::thread([this] {
         // Completion on EVERY exit path, including one taken by a throw.
         //
@@ -1279,6 +1292,7 @@ void ModelRegistry::start() {
         // families' files; the side kinds; LoRAs ALWAYS LAST, the bulk of the tree and unusable without
         // a checkpoint. Each role's files are published when that role has been walked.
         for (std::size_t i = 0; i < cfg_.roots.size(); ++i) {
+            if (side_role(cfg_.roots[i].role)) continue;   // (walked before this thread began)
             walk(cfg_.roots[i]);
             if (i + 1 < cfg_.roots.size() && cfg_.roots[i + 1].role == cfg_.roots[i].role) continue;
             publish_new();
@@ -3422,6 +3436,41 @@ std::vector<std::string> ModelRegistry::ready_names(ModelKind kind) const {
             if (e->kind == kind && e->status == HashStatus::Ready) names.insert(e->name);
     }
     return {names.begin(), names.end()};
+}
+
+std::vector<std::string> ModelRegistry::unit_names(ModelKind kind) const {
+    std::set<std::string> names;
+    {
+        std::shared_lock lock(mu_);
+        for (const auto& [path, e] : by_path_)
+            if (e->kind == kind && e->status != HashStatus::Failed) names.insert(e->name);
+    }
+    return {names.begin(), names.end()};
+}
+
+namespace {
+std::atomic<const ModelRegistry*> g_unit_registry{nullptr};
+}
+
+void set_unit_registry(const ModelRegistry* registry) { g_unit_registry.store(registry, std::memory_order_release); }
+
+std::optional<ModelEntry> ready_unit(ModelKind kind, std::string_view name) {
+    const auto* registry = g_unit_registry.load(std::memory_order_acquire);
+    return registry ? registry->find_ready(kind, name) : std::nullopt;
+}
+
+std::vector<std::string> ready_unit_names(ModelKind kind) {
+    const auto* registry = g_unit_registry.load(std::memory_order_acquire);
+    return registry ? registry->ready_names(kind) : std::vector<std::string>{};
+}
+
+std::string default_unit_name(ModelKind kind) {
+    const auto names = ready_unit_names(kind);
+    if (names.empty()) return {};
+    const std::string_view usual = kind == ModelKind::Upscaler ? "RealESRGAN_x2plus"
+                                 : kind == ModelKind::Tagger ? "JTP-3"
+                                 : kind == ModelKind::BgRemover ? "RMBG-2.0" : "";
+    return std::find(names.begin(), names.end(), usual) != names.end() ? std::string(usual) : names.front();
 }
 
 std::optional<ModelEntry> ModelRegistry::first_ready(ModelKind kind, ReadyPick pick) const {

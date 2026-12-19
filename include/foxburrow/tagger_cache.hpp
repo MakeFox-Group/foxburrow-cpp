@@ -119,8 +119,6 @@ public:
     // residency proxy (TaggerModel::resident_on).
     std::size_t bytes_on_device(torch::Device device) const;
 
-    void set_dirs(std::vector<std::filesystem::path> dirs);
-    std::vector<std::filesystem::path> dirs() const;
 
     std::vector<std::string> available_names() const;
 
@@ -144,7 +142,6 @@ public:
 
 private:
     mutable std::shared_mutex meta_mu_;
-    std::vector<std::filesystem::path> dirs_;
     std::unordered_set<std::string> pinned_;   // "name|device" keys
     std::unordered_map<std::string, ContentKey> prepared_keys_;   // name -> last pooled key
 };

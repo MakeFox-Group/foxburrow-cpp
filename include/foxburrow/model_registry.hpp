@@ -604,6 +604,10 @@ public:
     // a side kind, sorted. Two roots of one role holding the same name: the first by path.
     std::optional<ModelEntry> find_ready(ModelKind kind, std::string_view name) const;
     std::vector<std::string> ready_names(ModelKind kind) const;
+    // Every unit of a side kind that is ON DISK, ready or still to be hashed (not one that failed), sorted.
+    // For what is decided by a NAME in the configuration before any file is used: which cache a pinned
+    // name belongs to, which card is a tagging card. Nothing that USES a file may ask it.
+    std::vector<std::string> unit_names(ModelKind kind) const;
 
     enum class ReadyPick { First, Smallest, Largest };
     std::optional<ModelEntry> first_ready(ModelKind kind, ReadyPick pick = ReadyPick::First) const;
@@ -830,5 +834,16 @@ private:
     bool                                      add_watch_locked(
                                                 const std::filesystem::path& dir);
 };
+
+// THE SOURCE OF SIDE UNITS for the caches that load them (upscalers, taggers, background removers, the
+// two embedders): the registry of the Dispatcher that owns one, set at its construction and cleared at its
+// end. A cache asks these two and nothing else: it walks no directory and tests no file for itself.
+void set_unit_registry(const ModelRegistry* registry);
+std::optional<ModelEntry> ready_unit(ModelKind kind, std::string_view name);   // nullopt: unknown or not ready
+std::vector<std::string> ready_unit_names(ModelKind kind);
+// THE unit a request that names none is given: the kind's usual one when it is ready (RealESRGAN_x2plus for
+// an upscaler, JTP-3 for a tagger, RMBG-2.0 for a background remover), else the first ready by name. Empty
+// when the kind has no ready unit. The one empty-name rule for the side kinds.
+std::string default_unit_name(ModelKind kind);
 
 }  // namespace foxburrow

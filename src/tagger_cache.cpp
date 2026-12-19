@@ -1,4 +1,5 @@
 #include "foxburrow/plan_cache.hpp"
+#include "foxburrow/model_registry.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/model_source.hpp"
@@ -207,86 +208,19 @@ struct ResolvedTaggerFiles {
     std::filesystem::path tags_json;        // only for pilot2; empty for jtp3
 };
 
-ResolvedTaggerFiles resolve_tagger(const std::vector<std::filesystem::path>& dirs,
-                                   const std::string& name)
-{
-    namespace fs = std::filesystem;
-    for (const auto& d : dirs) {
-        std::error_code ec;
-        if (!fs::is_directory(d, ec)) continue;
-
-        // 1) <root>/<name>/ — could be either PILOT2 (model.safetensors+tags.json)
-        //    or JTP-3 (single .safetensors with arch metadata).
-        auto sub = d / name;
-        if (fs::is_directory(sub, ec)) {
-            auto pilot_w = sub / "model.safetensors";
-            auto pilot_t = sub / "tags.json";
-            if (fs::exists(pilot_w, ec) && fs::exists(pilot_t, ec)) {
-                return {"pilot2", pilot_w, pilot_t};
-            }
-            // Any .safetensors in the subdir → assume JTP-3 single-file layout.
-            for (auto& de : fs::directory_iterator(sub, ec)) {
-                if (de.is_regular_file(ec) && de.path().extension() == ".safetensors") {
-                    return {"jtp3", de.path(), {}};
-                }
-            }
-        }
-
-        // 2) <root>/<name>.safetensors with sibling tags.json (legacy single-tagger).
-        auto pilot_w_flat = d / (name + ".safetensors");
-        auto pilot_t_flat = d / "tags.json";
-        if (fs::exists(pilot_w_flat, ec) && fs::exists(pilot_t_flat, ec)) {
-            return {"pilot2", pilot_w_flat, pilot_t_flat};
-        }
-    }
-    return {};
+// (the registry's unit: PILOT2 has its tags.json beside the weights, JTP-3 carries its own)
+ResolvedTaggerFiles resolve_tagger(const std::string& name) {
+    const auto unit = ready_unit(ModelKind::Tagger, name);
+    if (!unit) return {};
+    for (const auto& sidecar : unit->sidecars)
+        if (sidecar.path.filename() == "tags.json") return {"pilot2", unit->path, sidecar.path};
+    return {"jtp3", unit->path, {}};
 }
 
 }  // namespace
 
-void TaggerCache::set_dirs(std::vector<std::filesystem::path> dirs) {
-    std::unique_lock lk(meta_mu_);
-    dirs_ = std::move(dirs);
-}
-
-std::vector<std::filesystem::path> TaggerCache::dirs() const {
-    std::shared_lock lk(meta_mu_);
-    return dirs_;
-}
-
 std::vector<std::string> TaggerCache::available_names() const {
-    namespace fs = std::filesystem;
-    std::shared_lock lk(meta_mu_);
-    std::set<std::string> uniq;
-    for (const auto& d : dirs_) {
-        std::error_code ec;
-        if (!fs::is_directory(d, ec)) continue;
-        for (const auto& de : fs::directory_iterator(d, ec)) {
-            std::error_code ec2;
-            if (de.is_directory(ec2)) {
-                auto pilot_w = de.path() / "model.safetensors";
-                auto pilot_t = de.path() / "tags.json";
-                if (fs::exists(pilot_w, ec2) && fs::exists(pilot_t, ec2)) {
-                    uniq.insert(de.path().filename().string());
-                    continue;
-                }
-                // JTP-3 single-file in subdir
-                for (auto& d2 : fs::directory_iterator(de.path(), ec2)) {
-                    if (d2.is_regular_file(ec2) && d2.path().extension() == ".safetensors") {
-                        uniq.insert(de.path().filename().string());
-                        break;
-                    }
-                }
-                continue;
-            }
-            if (de.is_regular_file(ec2) && de.path().extension() == ".safetensors") {
-                if (fs::exists(d / "tags.json", ec2)) {
-                    uniq.insert(de.path().stem().string());
-                }
-            }
-        }
-    }
-    return {uniq.begin(), uniq.end()};
+    return ready_unit_names(ModelKind::Tagger);
 }
 
 class TaggerModel final : public Model<Tagger> {
@@ -355,12 +289,10 @@ std::shared_ptr<ModelBase> TaggerCache::prepare(const std::string& requested) {
         throw std::logic_error("tagger disk preparation cannot occupy a GPU execution");
     std::string name = requested;
     if (name.empty()) {
-        const auto names = available_names();
-        if (names.empty()) throw std::runtime_error("no tagger models installed");
-        const auto preferred = std::find(names.begin(), names.end(), "JTP-3");
-        name = preferred == names.end() ? names.front() : *preferred;
+        name = default_unit_name(ModelKind::Tagger);
+        if (name.empty()) throw std::runtime_error("no tagger models installed");
     }
-    const auto resolved = resolve_tagger(dirs(), name);
+    const auto resolved = resolve_tagger(name);
     if (resolved.kind.empty()) throw std::runtime_error("tagger not found: " + name);
     const ModelSource source(resolved.weights);
     const auto source_digest = source.content_tag();
@@ -405,10 +337,8 @@ std::shared_ptr<ModelBase> TaggerCache::prepare(const std::string& requested) {
 bool TaggerCache::is_warm(const std::string& requested) const {
     std::string name = requested;
     if (name.empty()) {
-        const auto names = available_names();
-        if (names.empty()) return false;
-        const auto preferred = std::find(names.begin(), names.end(), "JTP-3");
-        name = preferred == names.end() ? names.front() : *preferred;
+        name = default_unit_name(ModelKind::Tagger);
+        if (name.empty()) return false;
     }
     ContentKey key;
     {

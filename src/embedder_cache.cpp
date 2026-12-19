@@ -1,4 +1,5 @@
 #include "foxburrow/plan_cache.hpp"
+#include "foxburrow/model_registry.hpp"
 #include "foxburrow/embedder_cache.hpp"
 
 #include "foxburrow/content_digest.hpp"
@@ -130,18 +131,6 @@ std::string make_key(const std::string& name, torch::Device device) {
     return name + "|" + device.str();
 }
 
-std::filesystem::path resolve(const std::vector<std::filesystem::path>& dirs, const std::string& name) {
-    namespace fs = std::filesystem;
-    for (const auto& d : dirs) {
-        std::error_code ec;
-        if (!fs::is_directory(d, ec)) continue;
-        auto candidate = d / name / "model.safetensors";
-        // (a Qwen3's directory, a text embedder's or not, is never a tower)
-        if (fs::exists(candidate, ec) && !is_qwen3_dir(d / name)) return candidate;
-    }
-    return {};
-}
-
 std::shared_ptr<EmbedderModel> as_embedder(const std::shared_ptr<ModelBase>& prepared) {
     auto model = std::dynamic_pointer_cast<EmbedderModel>(prepared);
     if (!model || !model->master()) throw std::logic_error("embed planning requires the prepared vision tower");
@@ -191,54 +180,25 @@ StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepa
     return std::move(plans.front());
 }
 
-void EmbedderCache::set_dirs(std::vector<std::filesystem::path> dirs) {
-    std::unique_lock lk(meta_mu_);
-    dirs_ = std::move(dirs);
-}
-
-std::vector<std::filesystem::path> EmbedderCache::dirs() const {
-    std::shared_lock lk(meta_mu_);
-    return dirs_;
-}
-
 std::vector<std::string> EmbedderCache::available_names() const {
-    namespace fs = std::filesystem;
-    std::shared_lock lk(meta_mu_);
-    std::set<std::string> names;
-    for (const auto& d : dirs_) {
-        std::error_code ec;
-        if (!fs::is_directory(d, ec)) continue;
-        for (auto& entry : fs::directory_iterator(d, ec)) {
-            std::error_code ec2;
-            if (entry.is_directory(ec2) && fs::exists(entry.path() / "model.safetensors", ec2) &&
-                !is_qwen3_dir(entry.path()))
-                names.insert(entry.path().filename().string());
-        }
-    }
-    return {names.begin(), names.end()};
+    return ready_unit_names(ModelKind::VisionEmbedder);
 }
 
 std::shared_ptr<ModelBase> EmbedderCache::prepare(const std::string& requested) {
     if (fb::ExecutionScope::current()) throw std::logic_error("vision tower preparation cannot occupy GPU execution");
     std::string name = requested;
     if (name.empty()) {
-        const auto names = available_names();
-        if (names.empty()) throw std::runtime_error("no vision encoders installed");
-        name = names.front();
-    }
-    std::vector<std::filesystem::path> dirs_snapshot;
-    {
-        std::shared_lock lk(meta_mu_);
-        dirs_snapshot = dirs_;
+        name = default_unit_name(ModelKind::VisionEmbedder);
+        if (name.empty()) throw std::runtime_error("no vision encoders installed");
     }
     EmbedderModel::PinPredicate pin_pred = [this, name](int cuda_index) {
         const std::string k = make_key(name, torch::Device(torch::kCUDA, cuda_index));
         std::shared_lock lk(meta_mu_);
         return pinned_.count(k) > 0;
     };
-    const auto path = resolve(dirs_snapshot, name);
-    if (path.empty())
-        throw std::runtime_error("vision encoder not found: '" + name + "' (checked " + std::to_string(dirs_snapshot.size()) + " dir(s))");
+    const auto unit = ready_unit(ModelKind::VisionEmbedder, name);
+    if (!unit) throw std::runtime_error("vision encoder not found: '" + name + "'");
+    const auto& path = unit->path;
 
     const ModelSource source(path);
     ContentKey key;
@@ -258,9 +218,8 @@ std::shared_ptr<ModelBase> EmbedderCache::prepare(const std::string& requested) 
 bool EmbedderCache::is_warm(const std::string& requested) const {
     std::string name = requested;
     if (name.empty()) {
-        const auto names = available_names();
-        if (names.empty()) return false;
-        name = names.front();
+        name = default_unit_name(ModelKind::VisionEmbedder);
+        if (name.empty()) return false;
     }
     ContentKey key;
     {

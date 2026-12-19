@@ -1,4 +1,5 @@
 #include "foxburrow/plan_cache.hpp"
+#include "foxburrow/model_registry.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
@@ -207,52 +208,19 @@ private:
 
 namespace {
 
-bool is_upscaler_file(const std::filesystem::path& p) {
-    const auto ext = p.extension().string();
-    return ext == ".pth" || ext == ".pt" || ext == ".safetensors";
-}
-
 std::string key_of(const std::string& name, torch::Device device) {
     return name + "|" + device.str();
 }
 
 }  // namespace
 
-void UpscalerCache::set_dirs(std::vector<std::filesystem::path> dirs) {
-    std::unique_lock lk(meta_mu_);
-    dirs_ = std::move(dirs);
-}
-
-std::vector<std::filesystem::path> UpscalerCache::dirs() const {
-    std::shared_lock lk(meta_mu_);
-    return dirs_;
-}
-
 std::vector<std::string> UpscalerCache::available_names() const {
-    std::shared_lock lk(meta_mu_);
-    std::set<std::string> uniq;
-    for (const auto& d : dirs_) {
-        std::error_code ec;
-        if (!std::filesystem::exists(d, ec) || !std::filesystem::is_directory(d, ec)) continue;
-        for (auto& de : std::filesystem::directory_iterator(d, ec)) {
-            if (!de.is_regular_file() && !de.is_symlink()) continue;
-            if (!is_upscaler_file(de.path())) continue;
-            uniq.insert(de.path().stem().string());
-        }
-    }
-    return {uniq.begin(), uniq.end()};
+    return ready_unit_names(ModelKind::Upscaler);
 }
 
 std::filesystem::path UpscalerCache::resolve(const std::string& name) const {
-    std::shared_lock lk(meta_mu_);
-    for (const auto& d : dirs_) {
-        for (const char* ext : {".pth", ".pt", ".safetensors"}) {
-            auto cand = d / (name + ext);
-            std::error_code ec;
-            if (std::filesystem::exists(cand, ec)) return cand;
-        }
-    }
-    return {};
+    const auto unit = ready_unit(ModelKind::Upscaler, name);
+    return unit ? unit->path : std::filesystem::path{};
 }
 
 std::shared_ptr<ModelBase> UpscalerCache::prepare(const std::string& requested) {
@@ -260,10 +228,8 @@ std::shared_ptr<ModelBase> UpscalerCache::prepare(const std::string& requested) 
         throw std::logic_error("upscaler disk preparation cannot run inside a GPU execution");
     std::string name = requested;
     if (name.empty()) {
-        const auto names = available_names();
-        if (names.empty()) throw std::runtime_error("no upscalers are installed");
-        const auto preferred = std::find(names.begin(), names.end(), "RealESRGAN_x2plus");
-        name = preferred == names.end() ? names.front() : *preferred;
+        name = default_unit_name(ModelKind::Upscaler);
+        if (name.empty()) throw std::runtime_error("no upscalers are installed");
     }
     const auto path = resolve(name);
     if (path.empty()) throw std::runtime_error("upscaler not found: " + name);
@@ -299,10 +265,8 @@ std::shared_ptr<ModelBase> UpscalerCache::prepare(const std::string& requested) 
 bool UpscalerCache::is_warm(const std::string& requested) {
     std::string name = requested;
     if (name.empty()) {
-        const auto names = available_names();
-        if (names.empty()) return false;
-        const auto preferred = std::find(names.begin(), names.end(), "RealESRGAN_x2plus");
-        name = preferred == names.end() ? names.front() : *preferred;
+        name = default_unit_name(ModelKind::Upscaler);
+        if (name.empty()) return false;
     }
     const auto path = resolve(name);
     if (path.empty()) return false;

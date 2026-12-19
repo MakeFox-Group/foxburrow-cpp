@@ -1,4 +1,5 @@
 #include "foxburrow/plan_cache.hpp"
+#include "foxburrow/model_registry.hpp"
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/h3_resource_plan.hpp"
 #include "foxburrow/stage_decomposers.hpp"
@@ -332,7 +333,7 @@ public:
             if (target->op_tag().find("esrgan") != std::string::npos) {
                 const auto& requested = job->params().hires_upscaler;
                 const auto name = requested.empty() || requested == "latent"
-                    ? std::string("RealESRGAN_x2plus") : requested;
+                    ? default_unit_name(ModelKind::Upscaler) : requested;
                 storage->owners.push_back(global_upscaler_cache().prepare(name));
             }
         } catch (const HostCapacityUnavailable& blocked) {

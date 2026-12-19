@@ -39,8 +39,6 @@ struct UpscalerSlot {
 // (e.g. "RealESRGAN_x2plus") and device. Lazily loads on first request.
 class UpscalerCache {
 public:
-    void set_dirs(std::vector<std::filesystem::path> dirs);
-    std::vector<std::filesystem::path> dirs() const;
 
     // Per-device pinning — pinned slots are marked non-evictable in the
     // GpuLedger so the registry's LRU eviction never drops them.
@@ -79,7 +77,6 @@ private:
     // which names, and which are pinned -- which is a genuinely different
     // concern and stays.
     mutable std::shared_mutex meta_mu_;
-    std::vector<std::filesystem::path> dirs_;
     // Set of pinned "name|device" keys.
     std::unordered_set<std::string> pinned_;
 };

@@ -172,42 +172,24 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     set_cold_policy(config_.cold_claim_refuse);
     registry_->start();
 
-    // Publish upscaler dirs to the process-global cache. Lazy-load on demand.
-    global_upscaler_cache().set_dirs(config_.upscaler_dirs);
-    if (!config_.upscaler_dirs.empty()) {
-        auto names = global_upscaler_cache().available_names();
-        spdlog::info("dispatcher: {} upscaler(s) discovered: {}",
-                     names.size(),
-                     [&]{ std::string s; for (auto& n : names) { if (!s.empty()) s += ", "; s += n; } return s; }());
-    }
-    // Same for taggers.
-    global_tagger_cache().set_dirs(config_.tagger_dirs);
-    if (!config_.tagger_dirs.empty()) {
-        auto names = global_tagger_cache().available_names();
-        spdlog::info("dispatcher: {} tagger(s) discovered: {}",
-                     names.size(),
-                     [&]{ std::string s; for (auto& n : names) { if (!s.empty()) s += ", "; s += n; } return s; }());
-    }
-    // Same for bgremovers.
-    global_bgremover_cache().set_dirs(config_.bgremover_dirs);
-    if (!config_.bgremover_dirs.empty()) {
-        auto names = global_bgremover_cache().available_names();
-        spdlog::info("dispatcher: {} bgremover(s) discovered: {}",
-                     names.size(),
-                     [&]{ std::string s; for (auto& n : names) { if (!s.empty()) s += ", "; s += n; } return s; }());
-    }
-    global_embedder_cache().set_dirs(config_.embedder_dirs);
-    // Text embedders live in the same directories (text_embedder.hpp).
-    global_text_embedder_cache().set_dirs(config_.embedder_dirs);
-    if (!config_.embedder_dirs.empty()) {
-        auto names = global_embedder_cache().available_names();
-        spdlog::info("dispatcher: {} vision encoder(s) discovered: {}",
-                     names.size(),
-                     [&]{ std::string s; for (auto& n : names) { if (!s.empty()) s += ", "; s += n; } return s; }());
-        auto texts = global_text_embedder_cache().available_names();
-        spdlog::info("dispatcher: {} text embedder(s) discovered: {}",
-                     texts.size(),
-                     [&]{ std::string s; for (auto& n : texts) { if (!s.empty()) s += ", "; s += n; } return s; }());
+    // The side caches (upscalers, taggers, background removers, the two embedders) take their units from
+    // the registry, whose side roots start() has walked: what is on disk is known here, and each unit is
+    // usable once its hash is (at once, from its cache row, on every start but a unit's first).
+    set_unit_registry(registry_.get());
+    {
+        const auto said_units = [&](const char* what, ModelKind kind) {
+            const auto names = registry_->unit_names(kind);
+            std::string list;
+            for (const auto& n : names) { if (!list.empty()) list += ", "; list += n; }
+            spdlog::info("dispatcher: {} {} on disk: {}", names.size(), what, list);
+        };
+        if (!config_.upscaler_dirs.empty()) said_units("upscaler(s)", ModelKind::Upscaler);
+        if (!config_.tagger_dirs.empty()) said_units("tagger(s)", ModelKind::Tagger);
+        if (!config_.bgremover_dirs.empty()) said_units("bgremover(s)", ModelKind::BgRemover);
+        if (!config_.embedder_dirs.empty()) {
+            said_units("vision encoder(s)", ModelKind::VisionEmbedder);
+            said_units("text embedder(s)", ModelKind::TextEmbedder);
+        }
     }
     // Apply per-card pinning: foxburrow.ini may list model stems that must
     // stay resident on a specific GPU forever. We pin them in the cache
@@ -226,31 +208,16 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
             // Route pin to whichever cache owns this model name. A name
             // could in principle exist in multiple caches; we pin in all
             // matching ones so the operator can name freely in INI.
-            const auto upscalers = global_upscaler_cache().available_names();
-            if (std::find(upscalers.begin(), upscalers.end(), m) != upscalers.end()) {
-                global_upscaler_cache().pin_model(m, dev);
-                say("upscaler", m, dev);
-            }
-            const auto taggers = global_tagger_cache().available_names();
-            if (std::find(taggers.begin(), taggers.end(), m) != taggers.end()) {
-                global_tagger_cache().pin_model(m, dev);
-                say("tagger", m, dev);
-            }
-            const auto bgrs = global_bgremover_cache().available_names();
-            if (std::find(bgrs.begin(), bgrs.end(), m) != bgrs.end()) {
-                global_bgremover_cache().pin_model(m, dev);
-                say("bgremover", m, dev);
-            }
-            const auto embedders = global_embedder_cache().available_names();
-            if (std::find(embedders.begin(), embedders.end(), m) != embedders.end()) {
-                global_embedder_cache().pin_model(m, dev);
-                say("vision encoder", m, dev);
-            }
-            const auto texts = global_text_embedder_cache().available_names();
-            if (std::find(texts.begin(), texts.end(), m) != texts.end()) {
-                global_text_embedder_cache().pin_model(m, dev);
-                say("text embedder", m, dev);
-            }
+            // (a pin is a NAME's policy: it is set for a unit on disk, ready or still to be hashed)
+            const auto on_disk = [&](ModelKind kind) {
+                const auto names = registry_->unit_names(kind);
+                return std::find(names.begin(), names.end(), m) != names.end();
+            };
+            if (on_disk(ModelKind::Upscaler)) { global_upscaler_cache().pin_model(m, dev); say("upscaler", m, dev); }
+            if (on_disk(ModelKind::Tagger)) { global_tagger_cache().pin_model(m, dev); say("tagger", m, dev); }
+            if (on_disk(ModelKind::BgRemover)) { global_bgremover_cache().pin_model(m, dev); say("bgremover", m, dev); }
+            if (on_disk(ModelKind::VisionEmbedder)) { global_embedder_cache().pin_model(m, dev); say("vision encoder", m, dev); }
+            if (on_disk(ModelKind::TextEmbedder)) { global_text_embedder_cache().pin_model(m, dev); say("text embedder", m, dev); }
         }
     }
 
@@ -311,16 +278,17 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
 
 void Dispatcher::warm_pinned_models() {
     for (auto& w : workers_) {
-        std::set<std::string> upscalers_avail;
-        std::set<std::string> taggers_avail;
-        std::set<std::string> bgrs_avail;
-        std::set<std::string> embedders_avail;
-        try { for (auto& n : global_upscaler_cache().available_names())  upscalers_avail.insert(n); } catch (...) {}
-        try { for (auto& n : global_tagger_cache().available_names())    taggers_avail.insert(n); } catch (...) {}
-        try { for (auto& n : global_bgremover_cache().available_names()) bgrs_avail.insert(n); } catch (...) {}
-        try { for (auto& n : global_embedder_cache().available_names())  embedders_avail.insert(n); } catch (...) {}
-        std::set<std::string> texts_avail;
-        try { for (auto& n : global_text_embedder_cache().available_names()) texts_avail.insert(n); } catch (...) {}
+        // (which cache a listed name is for: the units on disk, ready or not; one not ready yet fails its
+        // preparation below, says so, and is prepared by the first stage that needs it)
+        const auto on_disk = [&](ModelKind kind) {
+            const auto names = registry_->unit_names(kind);
+            return std::set<std::string>(names.begin(), names.end());
+        };
+        const auto upscalers_avail = on_disk(ModelKind::Upscaler);
+        const auto taggers_avail = on_disk(ModelKind::Tagger);
+        const auto bgrs_avail = on_disk(ModelKind::BgRemover);
+        const auto embedders_avail = on_disk(ModelKind::VisionEmbedder);
+        const auto texts_avail = on_disk(ModelKind::TextEmbedder);
 
         std::vector<std::pair<std::string, std::string>> to_load;
         for (const auto& m : w->gpu.pinned_models)  to_load.emplace_back(m, "pinned");
@@ -371,10 +339,9 @@ std::set<int> Dispatcher::devices_allowing_op(const std::string& op_tag) const {
 
 std::map<int, std::string> Dispatcher::pinned_taggers() const {
     std::map<int, std::string> out;
+    // (a tagging card is one whose section pins a tagger ON DISK; it tags once that tagger is ready)
     std::set<std::string> taggers;
-    try {
-        for (auto& n : global_tagger_cache().available_names()) taggers.insert(n);
-    } catch (...) {}
+    for (auto& n : registry_->unit_names(ModelKind::Tagger)) taggers.insert(n);
     for (const auto& w : workers_) {
         if (!w->device.is_cuda()) continue;
         for (const auto& m : w->gpu.pinned_models) {
@@ -422,6 +389,7 @@ Dispatcher::~Dispatcher() {
     // a hasher / inotify thread; leaving it installed while our members unwind
     // is a use-after-free window. Clearing it here closes that window, and
     // ~ModelRegistry then joins those threads.
+    set_unit_registry(nullptr);
     if (registry_) registry_->set_on_inventory_settled(nullptr);
     // No worker threads to join — the foxburrow GpuRunner owns the per-card
     // thread. There is no longer a global table to drop the registries from:
@@ -2242,17 +2210,8 @@ ModelGroups Dispatcher::non_registry_model_groups() const {
             fill(ModelGroup::checkpoints_of(ModelFamily::Moss), moss_offered_names(e.name, e.path));
     }
 
-    std::error_code ec;
-    // Standalone override VAEs: .safetensors stems under [dirs] vaes, which is
-    // exactly the namespace `?vae=<stem>` and the [vae] family defaults resolve in.
-    if (!config_.vaes_dir.empty()
-        && std::filesystem::is_directory(config_.vaes_dir, ec)) {
-        for (const auto& de : std::filesystem::directory_iterator(config_.vaes_dir, ec)) {
-            if (!de.is_regular_file(ec) && !de.is_symlink(ec)) continue;
-            if (de.path().extension() != ".safetensors") continue;
-            out[kGroupStandaloneVaes].insert(de.path().stem().string());
-        }
-    }
+    // Standalone override VAEs: the stems `?vae=<stem>` and the [vae] family defaults resolve in.
+    if (registry_) fill(kGroupStandaloneVaes, registry_->ready_names(ModelKind::StandaloneVAE));
     return out;
 }
 

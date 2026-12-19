@@ -1,4 +1,5 @@
 #include "foxburrow/plan_access.hpp"
+#include "foxburrow/model_registry.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -1549,7 +1550,7 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
     auto img01 = ((base_pm1.to(dev, torch::kFloat32).clamp(-1.0f, 1.0f) + 1.0f) * 0.5f).contiguous();
 
     const std::string up_name = (req.hires_upscaler.empty() || req.hires_upscaler == "latent")
-        ? std::string("RealESRGAN_x2plus") : req.hires_upscaler;
+        ? default_unit_name(ModelKind::Upscaler) : req.hires_upscaler;
     auto slot = global_upscaler_cache().get_slot(up_name, dev);
     auto& net = slot.net;
 

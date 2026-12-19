@@ -1,4 +1,5 @@
 #include "foxburrow/plan_cache.hpp"
+#include "foxburrow/model_registry.hpp"
 #include "foxburrow/text_embedder.hpp"
 #include "foxburrow/config.hpp"   // DefaultsConfig::kTextEmbedBatchTokensMin
 
@@ -321,19 +322,6 @@ std::string make_key(const std::string& name, torch::Device device) {
     return name + "|" + device.str();
 }
 
-std::filesystem::path resolve(const std::vector<std::filesystem::path>& dirs, const std::string& name) {
-    namespace fs = std::filesystem;
-    for (const auto& d : dirs) {
-        std::error_code ec;
-        if (!fs::is_directory(d, ec)) continue;
-        const auto dir = d / name;
-        if (fs::exists(dir / "model.safetensors", ec) && fs::exists(dir / "tokenizer.json", ec) &&
-            is_text_embedder_dir(dir))
-            return dir;
-    }
-    return {};
-}
-
 std::shared_ptr<TextEmbedderModel> as_text_embedder(const std::shared_ptr<ModelBase>& prepared) {
     auto model = std::dynamic_pointer_cast<TextEmbedderModel>(prepared);
     if (!model || !model->master()) throw std::logic_error("text embed planning requires the prepared text embedder");
@@ -477,49 +465,25 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
     return std::move(plans.front());
 }
 
-void TextEmbedderCache::set_dirs(std::vector<std::filesystem::path> dirs) {
-    std::unique_lock lk(meta_mu_);
-    dirs_ = std::move(dirs);
-}
-
 std::vector<std::string> TextEmbedderCache::available_names() const {
-    namespace fs = std::filesystem;
-    std::shared_lock lk(meta_mu_);
-    std::set<std::string> names;
-    for (const auto& d : dirs_) {
-        std::error_code ec;
-        if (!fs::is_directory(d, ec)) continue;
-        for (auto& entry : fs::directory_iterator(d, ec)) {
-            std::error_code ec2;
-            if (entry.is_directory(ec2) && fs::exists(entry.path() / "model.safetensors", ec2) &&
-                fs::exists(entry.path() / "tokenizer.json", ec2) && is_text_embedder_dir(entry.path()))
-                names.insert(entry.path().filename().string());
-        }
-    }
-    return {names.begin(), names.end()};
+    return ready_unit_names(ModelKind::TextEmbedder);
 }
 
 std::shared_ptr<ModelBase> TextEmbedderCache::prepare(const std::string& requested) {
     if (fb::ExecutionScope::current()) throw std::logic_error("text embedder preparation cannot occupy GPU execution");
     std::string name = requested;
     if (name.empty()) {
-        const auto names = available_names();
-        if (names.empty()) throw std::runtime_error("no text embedders installed");
-        name = names.front();
-    }
-    std::vector<std::filesystem::path> dirs_snapshot;
-    {
-        std::shared_lock lk(meta_mu_);
-        dirs_snapshot = dirs_;
+        name = default_unit_name(ModelKind::TextEmbedder);
+        if (name.empty()) throw std::runtime_error("no text embedders installed");
     }
     TextEmbedderModel::PinPredicate pin_pred = [this, name](int cuda_index) {
         const std::string k = make_key(name, torch::Device(torch::kCUDA, cuda_index));
         std::shared_lock lk(meta_mu_);
         return pinned_.count(k) > 0;
     };
-    const auto dir = resolve(dirs_snapshot, name);
-    if (dir.empty())
-        throw std::runtime_error("text embedder not found: '" + name + "' (checked " + std::to_string(dirs_snapshot.size()) + " dir(s))");
+    const auto unit = ready_unit(ModelKind::TextEmbedder, name);
+    if (!unit) throw std::runtime_error("text embedder not found: '" + name + "'");
+    const auto dir = unit->path.parent_path();
 
     const ModelSource source(dir / "model.safetensors");
     ContentKey key;
@@ -543,9 +507,8 @@ std::shared_ptr<ModelBase> TextEmbedderCache::prepare(const std::string& request
 bool TextEmbedderCache::is_warm(const std::string& requested) const {
     std::string name = requested;
     if (name.empty()) {
-        const auto names = available_names();
-        if (names.empty()) return false;
-        name = names.front();
+        name = default_unit_name(ModelKind::TextEmbedder);
+        if (name.empty()) return false;
     }
     ContentKey key;
     {

@@ -97,7 +97,6 @@ torch::Tensor text_embed(LoadedTextEmbedder& embedder, const torch::Tensor& ids,
 
 class TextEmbedderCache {
 public:
-    void set_dirs(std::vector<std::filesystem::path> dirs);
 
     // Names of all discoverable text embedders.
     std::vector<std::string> available_names() const;
@@ -116,7 +115,6 @@ public:
 
 private:
     mutable std::shared_mutex meta_mu_;
-    std::vector<std::filesystem::path> dirs_;
     std::unordered_set<std::string> pinned_;
     std::unordered_map<std::string, ContentKey> prepared_keys_;   // name -> last pooled key
 };

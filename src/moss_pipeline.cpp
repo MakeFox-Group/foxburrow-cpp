@@ -7,6 +7,7 @@
 // plans that are an exact Meta replay of those methods.
 
 #include "foxburrow/moss_pipeline.hpp"
+#include "foxburrow/model_registry.hpp"
 #include "foxburrow/anima_image.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_operator.hpp"
@@ -2408,7 +2409,7 @@ torch::Tensor MossPipeline::stage_esrgan_upscale(const GenerateParams& req, cons
     const auto [hr_w, hr_h] = hires_size(req);
     auto image01 = ((base.to(device, torch::kFloat32).clamp(-1.0f, 1.0f) + 1.0f) * 0.5f).contiguous();
     const std::string name = req.hires_upscaler.empty() || req.hires_upscaler == "latent"
-        ? std::string("RealESRGAN_x2plus") : req.hires_upscaler;
+        ? default_unit_name(ModelKind::Upscaler) : req.hires_upscaler;
     auto slot = global_upscaler_cache().get_slot(name, device);
     auto& net = slot.net;
     auto result = esrgan_tiled_upscale(device, device.is_cuda() ? &Gpus::instance().card(device.index()) : nullptr,

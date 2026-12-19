@@ -8505,6 +8505,23 @@ This design includes searching every bit of code for duplication and correcting 
     - First real report: glucose's `[defaults] fb_planner` (read nowhere since 3a3bdf6e, 09-13) was removed from
       glucose's local INI. **Owner:** the prod burrows' INIs likely carry it, plus other dead keys; each restart on
       the new build will now say them by line.
+  - **Audit of b594e7fa (one MEDIUM, six LOW, three NIT), fixed in dec5363e:**
+    - MEDIUM: about 15 CUDA tools and benches made contexts and allocated with no lock. The audit offered
+      narrowing the wording, but that would be wrong: the arena commits lazily (640 MiB right after the carve), so
+      any allocation beside the daemon shrinks what its stages can commit. `hold_card_for_tool` (say on stderr,
+      exit 2) is now called in all 16 CMake-built CUDA tools before their first context.
+      `tools/sdxl_kernels/*.cu` and `tools/kernel_tuning/gemm_bench.cpp` are hand-built outside CMake; they are
+      named in `card_lock.hpp` as "only on a card no daemon uses".
+    - LOW, fixed: `vmm_check`/`model_ownership_check` hold every card before running any.
+    - LOW, fixed: a FIFO planted at a lock path blocked a read-only open forever. Opens are now `O_NONBLOCK`,
+      and only a regular file is locked.
+    - LOW, fixed: a failed `fchmod` is said, not fatal.
+    - LOW, fixed: the re-take keeps the old lock until the new one is taken.
+    - LOW, fixed: the false `dirfd` comment.
+    - LOW, fixed: the `config_check` substring match a temp path could defeat.
+    - NIT, fixed: "remove it" is said only for EACCES/EPERM/ELOOP/EINVAL.
+    - LOW "0644 lets any local user hold the card lock": ACCEPTED. On these single-owner hosts other local users
+      are the owner's own accounts, and check tools run as root must be able to take the lock too.
   - Rerun owed after the build: a non-log key error (for example `[server] port = x`) in a scratchpad INI whose
     `log_dir` is under `[server]`. Expected: exit 2, the error in a new segment there. A second hand run with the
     live INI must exit 2 at the log lock, and with its own `log_dir` at the card lock, without touching a card

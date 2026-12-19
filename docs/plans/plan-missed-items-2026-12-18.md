@@ -11141,10 +11141,75 @@ built, because it rewrites the same functions.
 - B1. `FoxBurrowWords.cs`: `ErrorClass`, `ErrorReason`, `RefusalCode`, `JobEventState`, `HintState`,
   `GpuHealth`, `BurrowFeature`, `FrameType`, `StageKind`, `ClaimKind.Tag`; `NoteUnknown`; `CheckVocabularies`;
   delete `ErrorClass.cs`; `.editorconfig` per owner decision 1.
+  **DONE 12-19 (bot 1e3a2eb8, finished in 3bacee09).**
+  - `WireVocabulary<T>` builds each concept's exact parser from `Enum.GetValues` and its exhaustive `ToWire`
+    switch, with no `_` arms, so a member added without a word fails to build.
+  - CS8524 is suppressed in the csproj, beside `TreatWarningsAsErrors`, not in `.editorconfig`. That keeps one
+    place that decides warnings. CS8509 stays an error (owner decision 1).
+  - `CheckVocabularies` reads the welcome's `vocabularies`. A burrow without them (the whole fleet at 4787983c)
+    has its top-level `error_classes` checked instead.
+  - Unknown words have one path, the worker's `NoteUnknownWord(what, word, meaning)`. It logs once per burrow
+    session at ERROR, and keeps the word to show. `NoteUnknown`, the rate-limited sibling B1 wrote, was merged
+    into it in 3bacee09, along with `WarnUnknownWord` and `UnknownClaimCode`.
 - B2. `BurrowJobFailure`, `SetError`'s reason switch, `LegacyReasonFromText`, `FoxUserError`; delete
   `_knownErrors`, the dead text rules, the `cold_infeasible` override.
+  **DONE 12-19 (bot 3bacee09). Two corrections to this design, found writing it.**
+  - **The outcome comes from the CLASS, not from a reason table.** The engine's own table already gives each
+    reason one class. The reason refines the outcome only where the bot once read the failure's words:
+    - `displaced` gives `Displaced`;
+    - `bake_non_finite` gives the LoRA hint.
+    The reason table above was wrong twice, and following it would have changed behaviour:
+    - `conditioning_non_finite` is not Fatal. The engine retries it cold on purpose
+      (`stage_decomposers.cpp:872`, the cold-reload experiment), so it stays `Retry`.
+    - The `model_not_found` reasons are not Fatal. Today they take the `Absent` re-queue to a burrow that has
+      the part. Fatal would end jobs that run elsewhere.
+    A reason the engine adds later is routed by its class with no bot change.
+  - `FoxJobFailure` (with its `JobOutcome`, `TextKey` and `TextArgs`) replaces the planned `FoxUserError`.
+    It is the one type for every failure that reaches `SetError`:
+    - the bot's own failures: unplaceable, the Prompt Assist failures, the worker timeout;
+    - `BurrowJobFailure` for a burrow's.
+
+    A bot-made failure carries its localized key, so `LocalizeKnownError`'s English-text matching is gone. No
+    resx string was added or changed. (`FoxUserException` is display-time text, not a failure, so this
+    duplicates nothing.)
+  - `JobOutcome`: Displaced, Capacity, NeverHere, Absent, Fatal, Retry, BurrowDown, Cancelled. SetError's switch
+    is over it. `daemonClass` is gone from SetError, ClaimErrorLocked and FinishErrorAsync, and from
+    `BurrowResultTransfers.FailAsync`.
+  - Deleted: `silentErrors`, `fatalErrors`, `oomErrors`, `_knownErrors`, `LocalizeKnownError`,
+    `IsDisplacementError`, `ErrorClass.cs` and the `cold_infeasible` override.
+  - Transport failures are now recognised by type, not by text:
+    - `HttpRequestException`, `HttpIOException` and `SocketException` are silent;
+    - `FoxSendQueue.IsUndeliverable` covers `CHANNEL_PRIVATE` and `CHAT_SEND_PHOTOS_FORBIDDEN`, and is fatal.
+  - The worker's `ReadFailure` builds the failure in one place for the failed job_event, result_ready with ok
+    false, and the outbox terminal. It reads `error_reason` when the burrow has `ErrorReasonV1`, and
+    `LegacyReasonFromText` otherwise.
 - B3. `OnClaimResult` on `RefusalCode`; `ClaimReply.Code`; `NoInitLora`.
+  **DONE 12-19 (bot 3bacee09).**
+  - An exhaustive switch expression over `RefusalCode`.
+  - A frame refusal (unexpected_binary, payload_size_mismatch, bad_json, bad_frame, submit_inflight,
+    unknown_command) is the bot's own fault. It is said, and is AffinityStale.
+  - `ClaimReply.Code` is `RefusalCode?`. `State` is `HintState?`.
+  - `NoInitLora` is AffinityStale, and the dispatcher calls `FoxLoraTraining.RestoreForWaitingJob`.
+  - `host_full` is no longer a claim word. It is not in the engine's `RefusalCode`, and no claim has been
+    refused with it since 2026-09-03; it would now be logged as unknown.
+  - submit_error's code is parsed, and unknown ones are said.
 - B4. The parsed frame type, states, features, health, stage kinds.
+  **DONE 12-19 (bot 3bacee09).**
+  - The receive switch is over `BurrowFrameType`. `case null` notes the unknown word. The three credit cases
+    are deleted. config_reloaded and the pinned_mirror frames are ignored by name.
+  - Acks dispatch on `of` parsed to `FrameType`. Hint acks are `HintState`, and an unknown state is a
+    decline, said.
+  - The error frame's `of` is parsed. The `msg.Contains("'cache_map'")` fallback is deleted (B0 proved
+    `of`).
+  - Job events: `JobEventState`.
+  - Features: `ImmutableHashSet<BurrowFeature>`; `FoxBurrowLedger.Supports(BurrowFeature)`.
+  - GPU health: `GpuHealth`. The unused `BurrowGpuHealth` accessor is removed.
+  - Stage kinds are parsed once, in `OnStageTiming`. `FoxDispatchStats` uses `IsLoad`. `FoxQueueStages` stores
+    `ToWire(kind)`, and UNKNOWN for a word this build lacks. The video VAE record keys on `VAE_DECODE`.
+  - Duplication found beside it: `FoxQueueStages.ModelLabel`, the extension strip, which was copied in
+    `FoxVideoSettings`. It is now one function.
+  - Outbound frames are written with `ToWire(FrameType.X)`, and `submit_tag` with `SubmitType(ClaimKind.Tag)`.
+  - Built in the background; a code audit of B1-B4 is running.
 - B5. (after the fleet rollout, on the owner's order) delete `LegacyReasonFromText` and every
   "burrow lacks error_reason_v1" branch.
 

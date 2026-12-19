@@ -1090,7 +1090,7 @@ Work is engine-first within a tier so one build and one test round cover as much
 - Tier 3 IN DESIGN 12-18 23:59: two design agents run (Opus 5.5, medium), one file each, rolled in here
   when done: `design-3.1-engine-readiness.md` (ROLLED IN 12-19 00:10 as "DESIGN 3.1 (engine readiness), second pass" at the end of this file; the engine: the duplication search of every discovery, hash,
   header read and presence test; the advertisement and intake paths; the one path) and
-  `design-3.2-bot-availability.md` (the bot: every reader of a burrow's sets, the one availability function,
+  `design-3.2-bot-availability.md` (ROLLED IN 12-19 00:25; the bot: every reader of a burrow's sets, the one availability function,
   the accepted-job race of 3.3, the test-bot registration of 3.4).
 - 3.1 One found-hashed-read-ready path for every file a job can use; nothing advertised before it is ready;
   intake rejects at once; every dispatcher wait removed (list D.24; the "Item 3" section above).
@@ -11040,3 +11040,670 @@ Where these systems and the owner's rules differ, the rules win: several of them
 (TorchServe's synchronous registration, Triton's explicit load), and the owner forbids any wait after
 acceptance and any route to a burrow that does not have the file ready.
 
+## DESIGN 3.2-3.4 (bot availability), second pass 12-19: read at bot 9826dfac, rolled in 12-19 00:25
+
+(The design agent's file, whole. Where it differs from the bot part of "DESIGN 3.1-3.4: readiness" above, THIS
+one holds.)
+
+## Design 3.2-3.4 (bot side): one availability function, the accepted-job race, test-bot isolation
+
+This design includes searching every bit of code for duplication and correcting it.
+
+Status: DESIGN ONLY, nothing implemented. Written 2026-12-18 against bot HEAD `9826dfac` and engine HEAD
+`8188bdd3`. Every file:line below was read at those commits. Bot paths are relative to
+`~/dev/bot/src/makefoxsrv/cs/`, engine paths to `~/dev/foxburrow-cpp/`.
+
+Binding rulings (SETTLED, not reopened): `plan-missed-items-2026-12-18.md` "Item 3" (lines 12-126) and
+Tier 3.2-3.4 (lines 1078-1090). In short:
+- "Available" = hashed and ready on at least one ONLINE burrow, answered by ONE function.
+- A thing no burrow has ready is unknown everywhere. The request is refused exactly as an unknown one: same
+  text, no job made, nothing charged, no new strings.
+- A job is assigned only to a burrow that has ALL its user-chosen parts ready (model, each LoRA, each
+  embedding). Everything else is the burrow's to fold into its advertisement.
+- The bot never holds a job waiting for a LoRA and never strips a LoRA.
+
+The engine half (one ready path, nothing advertised before it is ready, intake refuses at once, no
+`await_ready`) is design 3.1 (`design-3.1-engine-readiness.md`, written in parallel). This file depends on
+three engine contracts, C1-C3 in section 4.7. Each is marked where it is used.
+
+A previous combined draft exists in the plan file ("DESIGN 3.1-3.4", lines 3782-4820, bot HEAD
+`1a723056`). This file re-reads the code at today's HEAD, keeps what still holds, and changes three of its
+choices, each with the reason:
+1. No new string (the draft proposed `Generate.EmbeddingMissing`). The brief forbids one.
+2. The race fix needs no new wire field. The draft needed a typed `missing` array and a delta sequence
+   number. Frame order on one WebSocket is enough (4.5).
+3. The trainer's "ready" step and `NotePrivateLora` are covered. The draft did not cover them.
+
+---
+
+### 1. The duplication search
+
+Every place that keeps a burrow's model, LoRA or embedding sets, or reads them, or reads LoRA/model
+availability. Each is classified as one of three things:
+- **A**: an availability reader. It means "hashed and ready on an online burrow" and goes through the ONE
+  function.
+- **P**: a presence reader. It means "is the file on that burrow's disk". It is kept, under a name that says
+  so.
+- **I**: internal. It concerns a part the user does not choose, so it is the burrow's (owner: "who checks
+  what"). It is left alone.
+
+#### 1.1 Where the sets live (the state)
+
+| # | State (file:line) | What it holds | Design |
+|---|---|---|---|
+| S1 | `FoxBurrowWorker.AvailableCheckpoints`, `CheckpointsOf`, `ListsCheckpoint` (`FoxBurrowWorker.cs:47-63`) | listed checkpoints per family | kept as the parse result. `ListsCheckpoint` is deleted: its only caller is S-dup D4 |
+| S2 | `FoxBurrowWorker.CheckpointHashes` (`:68`), read live by `FoxModel.IsServedBy` (`FoxModel.cs:194-208`) | name -> sha256 | copied into `BurrowSnapshot` (new field `CheckpointHashes`). The model rule then reads the snapshot like every other rule (today it reads the live worker while LoRAs read the snapshot: two sources for one decision) |
+| S3 | `ModelsAvailable` (worker) / `BurrowSnapshot.ModelsByGroup` (`FoxBurrowLedger.cs:137`) | `models_available` groups | kept; snapshot only for decisions |
+| S4 | `_loraFiles`, `_lastKnownLoraFiles`, `LoraHashes`, `_loraFileByHash`, `AvailableLoras`, `LastKnownLoras` (`FoxBurrowWorker.cs:426-440`, `:709-727`; `FoxWorker.cs:73-86`) | LoRA files, hashes, translated names | kept. `AvailableLoras`/`LastKnownLoras` stop being read outside FoxBurrowWorker (every reader is converted below) |
+| S5 | `_privateLoraHashes`, `HasPrivateLora`, `NotePrivateLora`, `ForgetPrivateLora` (`:451`, `:578-618`) | private LoRA hashes | kept in the set. `HasPrivateLora` is split into A or P per caller (1.3, 1.4). `NotePrivateLora`: see 4.6 (C2) |
+| S6 | `_embeddingHashes` / `EmbeddingHashes` (`:457-496`) | embedding sha256s | kept; snapshot only for decisions |
+| S7 | `BurrowSnapshot.Loras`, `.Embeddings` (`FoxBurrowWorker.cs:7199-7200`, `FoxBurrowLedger.cs:147-151`) | the copies decisions read | THE source of the one function. Today a page of LoRAs (`AppendLoraPage`, `:4038-4086`) calls `PublishLoraFiles` but not `PublishLedger`, so the snapshot lags the live set until the next status frame (the comment at `FoxCacheMapPolicy.cs:300-303` works around exactly this). Fix: `PublishLoraFiles` and `TakeEmbeddings` publish the ledger themselves, as one step |
+| S8 | `FoxPlacement._lastKnown` (`FoxPlacement.cs:301`) | last online snapshot per burrow | kept for sizes (`ImageSizeNeverServed`) and `AwayMayRun` only (4.5) |
+| S9 | `FoxModel._workersRunningModel` (`FoxModel.cs:72`; writers `:604-608`, `:733`, `:754-756`; reader `:861`) | a SECOND model->burrow map | DELETED. Its only reader, the ReloadModels prune (`:861`), asks the one function |
+| S10 | `FoxLORAs._reportedByBurrows` (`FoxLORAs.cs:2558`) | every hash any burrow ever reported | P (CivitAI re-key safety); kept |
+
+#### 1.2 Duplicated decision code (the same test written more than once)
+
+| # | Duplicate (file:line) | Same test as | Design |
+|---|---|---|---|
+| D1 | `FoxPlacement.LackOn` / `CanRun` / `LackAmong` (`FoxPlacement.cs:158-229`) via `BurrowSnapshot.HoldsModelFor` / `HasModel` / `HasAllLoras` / `HasAllEmbeddings` (`FoxBurrowLedger.cs:253-294`) | (the original) | KEPT as the core. The three holding tests move from `BurrowSnapshot` into `FoxPlacement.IsReadyOn` (4.1), so there is one home |
+| D2 | `FoxPlacement.LorasNeverServed` (`:237-295`): reads worker `AvailableLoras` plus `_lastKnown`, answers "empty" while any burrow is unknown or away | D1, over another source | DELETED; replaced by `FoxPlacement.CheckChosen` (4.1) |
+| D3 | `FoxQueue.CheckWorkerAvailability` (`FoxQueue.cs:1328-1405`): kind, caps, `ListsCheckpoint`, `IsServedBy`, `AvailableLoras`, `EmbeddingHashes`, pixel limits, all on WORKER objects | D1 entirely | DELETED |
+| D4 | `FoxQueue.UnavailableComponents` (`FoxQueue.cs:1415-1510`): the "best burrow lacks" naming, with `GetWorkersRunningModel` | D1 + `LackAmong` | DELETED; its best-burrow naming moves into `CheckChosen` |
+| D5 | `FoxGenerate.EnsureWorkerAvailable` (`FoxGenerate.cs:32-51`), callers `:2061`, `:2835`, `commands/CmdGenerate.cs:282` | wrapper of D3/D4 | DELETED; replaced by `FoxGenerate.RequireAvailable` (4.3) |
+| D6 | LoRA rescue (`FoxGenerate.cs:2476-2515`): online `AvailableLoras` OR offline `LastKnownLoras` within `LoraRescueGraceSec` (900 s) | D1 over a third source | DELETED. Online half: an uncatalogued name held by an online burrow is available by the one function anyway. Offline half: contrary to "online burrows only"; see Q1 |
+| D7 | `FoxModel.IsAvailable` / `HasOnlineWorker` / `GetWorkersRunningModel` / `GetAvailableModels` (`FoxModel.cs:442-451`, `:501-506`) | D1's model rule over the live worker | re-pointed: `IsAvailable` = `IsEnabled && FoxPlacement.IsAvailable(Item.ModelOf(this))`; `GetWorkersRunningModel` becomes `FoxPlacement.ReadyOn(...)`; `HasOnlineWorker` DELETED (its two callers move to the function) |
+| D8 | `FoxBurrowWorker.RunnableLoraNames` (`:1328-1335`, "the single definition of available": union of online, enabled burrows' `AvailableLoras`) | D1's LoRA rule over the live worker | DELETED; replaced by `FoxPlacement.AvailableLoraNames()` over the same snapshots as placement |
+| D9 | `FoxLORAs.SubstituteRandomLoras` pool (`FoxLORAs.cs:1997-2008`): `AvailableLoras` of the model's workers | D1 | converted: `IsReadyOn` per burrow that has the model ready |
+| D10 | `FoxLORAs.SuggestSimilarLoras` (`:2373-2378`): `AvailableLoras` of ALL workers (disabled ones too) | D8 | converted to `AvailableLoraNames()` |
+| D11 | Trainer `BurrowsHolding` (`FoxLoraTraining.Run.cs:3338-3347`) → `LoraBurrows` (`:3424-3426`) and checkpoint `Available` (`:3440`): the trainer's "your LoRA is ready" step | D1 on `HasPrivateLora` | converted: `FoxPlacement.ReadyOn(Item.Lora(sha))` |
+| D12 | Trainer `ServedPublicly` (`FoxLoraTraining.Spread.cs:349-350`): `HoldsLora && AvailableLoras.Contains(name)` | D1 | converted: `IsReadyOn(snapshot, Item.Lora(name))` |
+| D13 | Trainer restore `Serves` + `HasPrivateLora` (`Spread.cs:917-927`) and `target.AvailableLoras.Contains(name)` (`Spread.cs:1044`) | D1 | converted: `IsReadyOn` |
+| D14 | Trainer `CanTrain` (`FoxLoraTraining.cs:705-725`): `ModelsAvailable` + `IsServedBy` for the base model (user-chosen) | D1's model rule | converted: `IsReadyOn(snapshot, Item.ModelOf(baseModel))` after the structural cap test |
+| D15 | `FoxCacheMapPolicy.cs:292`, `:313`, `:316` (`HasModel`, `HasAllLoras` on snapshots, for demand attribution) | D1 | converted to `IsReadyOn` (same snapshots; one rule) |
+| D16 | Refusal texts for the same fact: an invented model → `Generate.NoWorkers` (`FoxGenerate.cs:2257-2262`, the Tier 8 defect); a model gone by the prompt half → `Generate.ModelUnavailable` (`:2378-2379`, `:2668-2674`, `:2844-2850`); a catalogued LoRA held nowhere → `Generate.NoWorkersForTaskDetail` (via D5) but an uncatalogued unknown → `Generate.LoraMissing` (`:2517-2548`); `/model` for a known model nobody serves → `Models.NoWorkers` (`commands/CmdModels.cs:379-385`) but an unknown → `Models.NoMatch` (`:96-101`) | one fact, five texts | one text per kind of thing (4.4); `Generate.NoWorkers` and `Models.NoWorkers` become unused and are deleted from all five resx files |
+| D17 | `FoxBurrowWorker.AddressEmbeddingsByContent` (`:506-530`): an embedding the chosen burrow turns out not to hold is SENT AS A WORD, with a warning | a second, silent outcome of D1 | the silent fallback is DELETED: the offer is withdrawn as `Absent` (4.5) |
+
+#### 1.3 Availability readers converted (every one; "A")
+
+Request acceptance (every command reaches one of these):
+- `/generate`, `/img2img`, `/inpaint`, `/edit`, the web generator, the chatbot's `GenerateImage`, a resend:
+  all go through `FoxGenerate.Generate` → `Check` (`FoxGenerate.cs:2046-2062`) or the assisted path
+  (`:2828-2843`). Entry points found: `FoxGenerate.cs:230`, `:2725`, `FoxCallbacks.cs:415`,
+  `commands/CmdInpainting.cs:51`, `:112`, `web/FoxWebGenerate.cs:212`, `:378`,
+  `LLM/functions/GenerateImage.cs:76`. `commands/CmdGenerate.cs:282` calls D5 directly.
+- Prompt Assist rewrite: `FoxGenerate.cs:405-436` (`CheckVideoLoras`, `CheckPromptHalf` on the rewrite).
+- Video: `CheckVideo` → `CheckVideoLoras` (`FoxGenerate.cs:1966-2014`).
+- Model check in `CheckRequest` (`FoxGenerate.cs:2244-2263`).
+- `/model`: `commands/CmdModels.cs:90` (partial-name matches), `:379` (`SelectIfAvailable`), `:577`
+  (worker count shown), `:608` (menu pages).
+
+Lists and search:
+- `web/FoxWebLoras.cs:111-114` (list filter), `:305` (`Available`), `:856` (category counts), `:936`
+  (detail `Available`).
+- `web/FoxWeb.cs:852`, `:882` (`info:loras`).
+- `web/FoxWebModels.cs:20`, `:37`, `:83`.
+- `web/FoxWebModelTypes.cs:44` (`Supported` = the static `RunsHere` flag, which Tier 8 lists with 3.2).
+
+The chatbot's tools:
+- `LLM/functions/SearchLORAs.cs:42`; `LLM/functions/GetModels.cs:29`.
+- `GenerateImage` goes through `FoxGenerate.Generate` (above).
+
+Placement: `FoxQueue.Dispatch.cs:829`, `:883`, `:1418`, `:1421`, `:1477` (D1, unchanged callers).
+
+The trainer: D11-D14.
+
+Others: D9, D10, D15; `FoxLORAs.cs:3298-3299` (rename log line, diagnostic, converted for consistency).
+
+#### 1.4 Presence readers kept ("P"; renamed to say so)
+
+| Reader (file:line) | Why it is presence |
+|---|---|
+| `FoxBurrowWorker.LoraFileStemFor` / `HoldsLora` (`:765-774`) | live file, else last known. Renamed `LoraFileStemOnDisk` / `HasLoraFile` |
+| `FoxLORAs.IsHeldAnywhere` (`FoxLORAs.cs:2548-2551`), `AdoptionStillStands` (`:2759-2764`), `RekeyToRealFileAsync` (`:2644`), `AdoptAsMislistedAsync` (`:2877`) | "is there a file to lose" before a re-key |
+| `web/FoxWebLoras.cs:501` (`Installed` per server), `:792` (`CopyToServerAsync` "already has"), `:827` (`RemoveFromServerAsync` file stem), `:35-50` (`LoraBurrows`, offline burrows shown marked offline) | install, copy, remove, the manager's view |
+| `FoxLoraArchive.cs:263` (`PullFromBurrowAsync`) | fetch the file |
+| `FoxLoraTraining.Spread.cs:362` (take back what it has), `:435-438` (send only what it lacks) | sync |
+| `FoxLoraTraining.Run.cs:321`, `:1317`, `:1516`, `:2491`, `:3344`; `FoxLoraTraining.Publish.cs:179`, `:300`; `FoxLoraTraining.cs:1914` (`HasPrivateLora` used to find who has the file to continue from, fetch or publish) | file holder. These callers move to a new `HasPrivateLoraFile` (same set, P name) |
+| `FoxBurrowWorker.LoraHashFor` (`:975-990`), used by `AddressLorasByContent` (`:6336`) | maps a name to the hash on THAT burrow for the wire copy; runs only after placement chose the burrow |
+
+"Pending" files (on disk, not hashed) are reported by the burrow only for these readers (Item 3, Burrow rule
+5). If design 3.1 adds a `pending` list to the inventory, `HasLoraFile` reads ready ∪ pending ∪ last known.
+Without it, `HasLoraFile` reads ready ∪ last known, as today. See Q4.
+
+#### 1.5 Internal, left alone ("I")
+
+- `LLM/FoxLLMTextEmbeddings.cs:81` (`AnyCanEmbed`, text embedder).
+- `FoxPlacement.cs:174-184` (vision encoder, video text encoder).
+- `FoxBurrowWorker.PickVideoModel` (`:6102-6125`, the video checkpoint chosen at claim time). It does fall
+  back to the configured or any distilled checkpoint when the row's model is absent. That is out of this
+  item's scope and noted in Q6.
+
+#### 1.6 Registration from what a burrow advertises (3.4)
+
+| Path (file:line) | Writes |
+|---|---|
+| `AppendLoraPage` (`FoxBurrowWorker.cs:4038-4086`) and `OnInventoryDelta` (`:4429`) → `EnrichLorasInBackground` (`:4094-4120`) → `FoxLORAs.RegisterDetectedLoraAsync` (`FoxLORAs.cs:1335-1426`) → `CatalogueNewAsync` (`:3190`) + `ApplyCivitaiMetadataAsync` | a new `lora_info` row (+ names, images) for ANY advertised hash CivitAI knows |
+| `RegisterDetectedLoraAsync` → `AdoptAsMislistedAsync` (`:2845-2917`) → `RekeyToRealFileAsync` (`:2628-2690`) | RE-KEYS an existing row's hash to an advertised file |
+| `OnInventory` checkpoints (`FoxBurrowWorker.cs:3841-3858`) and delta `FireRegisterCheckpoint` (`:4130-4146`) → `FoxModel.RegisterFromBurrowInventory` | a `model_info` row (created disabled) |
+
+---
+
+### 2. What the burrow tells the bot today
+
+Engine `src/http_server.cpp`:
+- **`inventory`** (`ws_push_inventory`, `:1963-2066`):
+  - `instance_id`, `capabilities`, `limits{max_output_edge, max_input_edge, upscalers[]}`, `max_concurrent`;
+  - `checkpoints[]` (SDXL, Z-Image, Flux2, Anima, MOSS offered, LTX), each `entry_fill_identity`
+    (`:4253-4275`): `name`, `sha256`, `short_hash`, `kind`, SDXL `v_pred`/`ztsnr`, MOSS `steps`;
+  - `loras_total`, then `loras[]` paged at 4000 (`name`, `sha256`, `short_hash`, `kind`, `arch` only when
+    the current classifier found it), `loras_more`.
+- **`inventory_loras`**: the further pages (`:2058-2072`).
+- **`inventory_done`** (`:2074-2085`): `loras_total`, `private_loras[]` (sha256, Ready only:
+  `model_registry.cpp:3046-3057`), `embeddings[]` (sha256, from EmbeddingStore).
+- **`inventory_delta`** (`:1840-1866`, and `:1674-1684` for embeddings alone): `added[]` (entry identity),
+  `removed[]` (names), `renamed[]` (`old_name`, `new_name`, `sha256`), `private_loras` (always the whole
+  set), `embeddings` (the whole set, only when changed). There is NO sequence number on any inventory frame.
+- **welcome / status**: `job_kinds`, `models_available` groups (`:3755-3771`, `:6388-6402`), slots and
+  readiness.
+- **Intake**: `validate_models_ready` (`:4901-4946`) refuses a checkpoint or LoRA not Ready, by name or
+  `sha256=`, and a model whose file is not `model_sha256`. `resolve_prompt_embeddings` (`:4949-5020`)
+  refuses an `<emb:HEX>` the store lacks. The claim answer is `claim_error` with code `model_not_ready`
+  (`:2423`, `:2856`, training `:3024`/`:3027`, REST `:7141`). The same code covers "unknown" and "not
+  finished hashing".
+- **Run time**: `classify_error` (`include/foxburrow/events.hpp:263-273`) folds "unknown checkpoint",
+  "unknown lora", "lora failed", "not found", "no VAE" and "no text encoder" into `model_not_found`. The
+  dispatcher's "SDXL lora is not ready or compatible" (`src/dispatcher.cpp:1158`, after a 2-minute
+  `await_ready`) matches none of these and falls to `Retryable` (`events.hpp:349`).
+
+Bot parsing: `OnInventory` (`FoxBurrowWorker.cs:3740-3880`), `AppendLoraPage` (`:4038`), `OnInventoryDone`
+(`:4197-4232`), `OnInventoryDelta` (`:4238-4436`), `TakePrivateLoras` (`:631-660`), `TakeEmbeddings`
+(`:468-496`).
+
+**Can the bot see per-burrow embeddings? Yes.**
+- Each burrow's `embeddings` sha256 list is kept per burrow (`_embeddingHashes`, `:457`) and copied into
+  `BurrowSnapshot.Embeddings`.
+- Placement already requires them (`FoxPlacement.cs:191`, `HasAllEmbeddings`).
+- The wire copy uses them only when the burrow advertises the `embeddings_sha256` feature (`:514`).
+- Embeddings are known to the bot by catalogue (`FoxEmbeddings`, the DB tables `embeddings` and
+  `embedding_aliases`) and to the burrow by hash. A prompt word names an embedding through the catalogue
+  (`FoxEmbeddings.RequiredHashes`, `FoxEmbeddings.cs:541-588`).
+
+Check 1 of Item 3 (plan line 75) found that today a `classification_stale` entry stays Ready and is
+advertised (`model_registry.cpp:2022`, `:2390-2400`). Under 3.1 it leaves the advertisement. The bot needs
+no change for that: it sees fewer items.
+
+---
+
+### 3. Today's behaviour
+
+#### 3.3 An accepted job refused by a burrow for an unknown LoRA or model
+
+**A. At claim time (intake says `model_not_ready`).**
+1. `OnClaimResult` maps `model_not_ready` to `ClaimOutcomeKind.AffinityStale` (`FoxBurrowWorker.cs:6545`),
+   the same kind as `wont_fit` and `host_full` (`ClaimOutcome.cs:8-9`).
+2. The dispatch pass puts a cooldown on that (job, burrow) pair: `DispatchAffinityBackoffSec`, 3 s, or the
+   burrow's `retry_after_ms` (`FoxQueue.Dispatch.cs:1652-1666`). It tries the other candidates in the same
+   pass.
+3. When every candidate declines, the job gets `RetryDate = now + 3 s` (`:1810-1823`). No retry is counted
+   and nothing is terminal.
+4. While the burrow keeps advertising the item, the job is offered and refused every ~3 s with no end. No
+   refund is needed (it never ran), but it never ends and the user waits.
+5. When the item leaves every online burrow's advertisement, the job has no candidates. It goes to the
+   structural path (`:1412-1550`):
+   - the timer `StructuralFailSecFor` (`:195-199`): one hour (owner 2026-10-09), 120 s for EMBED;
+   - then `GiveUpUnplaceableAsync` (`:163-169`) → `SetError(..., ModelNotFound)` → FATAL → CANCELLED and
+     refunded (`FoxQueue.cs:3969-3987`, refund `:4354-4371`);
+   - the text is the Lack text "No available worker has the required LoRA(s): ..." (`:1522-1526`) or
+     "... the model '...' loaded." (`:1512-1516`), not the unknown text.
+
+So it does try burrows that have it, and it refunds in the end. But it waits up to an hour for a LoRA,
+which breaks "never hold a job waiting for a LoRA". It loops for as long as a burrow advertises what it
+refuses. And it ends with a different text.
+
+**B. At run time, "unknown lora: X" / "unknown checkpoint: X"** (the resolve after intake: file removed or
+replaced between intake and resolve).
+- `classify_error` gives `model_not_found`. `OnJobResult` passes it on (`FoxBurrowWorker.cs:5677-5708`).
+- `SetError` makes it FATAL (`FoxQueue.cs:3969-3987`): cancelled and refunded at once.
+- **No other burrow is tried, even one that has the file ready. This is the defect the plan asked about.**
+
+**C. At run time, "SDXL lora is not ready or compatible"** (after the dispatcher's 2-minute wait).
+- `Retryable`, so the job is retried with `NoteFailedOnBurrow` steering away (`FoxQueue.cs:3988-4008`).
+  That is a preference, so another holder is tried when one exists.
+- After `MaxRetries` (default 4) it ends with `Queue.ErrorMaxRetries`, FATAL and refunded
+  (`FoxQueue.cs:4166-4180`).
+- It waited 2 minutes on the burrow per attempt. 3.1 removes this case entirely (no wait; the wrong-family
+  case gets its own refusal).
+
+**D. Embeddings.** A job placed on a burrow that has since dropped an embedding is sent with the embedding
+as a WORD (`FoxBurrowWorker.cs:525-529`). The job runs with a different prompt: a silent change of the
+result.
+
+#### 3.4 A LoRA the test bot installs on a shared burrow is registered by the prod bot
+
+1. Both bots connect to the same burrows. The test DB's `lora_servers` rows install into glucose's and
+   maltose's live LoRA directories. This was read from the DBs on 12-18 and recorded in the plan,
+   lines 3976-3993; not re-read here (no DB access for this agent).
+2. The install (`FoxLoraServer.UploadFileAsync`, SFTP, as `<arch folder>/<sha256>.safetensors`,
+   `web/FoxWebLoras.cs:799`) lands in a directory the burrow serves to every session.
+3. The burrow hashes the file and pushes `inventory_delta` `added` to EVERY session: `broadcast({"status"},
+   f)`, `http_server.cpp:1866`.
+4. The prod bot's `OnInventoryDelta` → `EnrichLorasInBackground` (`FoxBurrowWorker.cs:4429`, `:4094-4120`)
+   → `RegisterDetectedLoraAsync` (`FoxLORAs.cs:1335`):
+   - the hash has no prod row, so it asks CivitAI by hash (`:1362`);
+   - CivitAI knows it, so `CatalogueNewAsync` writes a prod `lora_info` row, names and gallery
+     (`:1405-1425`). That is how prod LoRA 40352 appeared (plan, line 3991);
+   - had CivitAI not known it, `AdoptAsMislistedAsync` (`:1367`) could have RE-KEYED an existing prod row
+     to the test file (`:2915`).
+5. The same holds for checkpoints: `RegisterFromBurrowInventory` writes a disabled prod `model_info` row
+   (`FoxBurrowWorker.cs:3848`, `:4137`).
+6. And for the test bot's trained LoRAs: a training save or a `PUT /api/v1/loras/private/<sha>`
+   (`FoxLoraTraining.Run.cs:1625-1642`) goes into the shared `private/` directory, which the prod bot then
+   routes by hash (`private_loras`).
+
+---
+
+### 4. The design
+
+#### 4.1 The one function (`FoxPlacement.cs`)
+
+FoxPlacement already calls itself "the one answer" (`FoxPlacement.cs:12-17`). It becomes that for
+availability too. It reads ONE source, the ledger snapshots of ONLINE burrows
+(`FoxBurrowLedger.OnlineSnapshot()`), which are what the dispatch pass places by:
+
+```csharp
+public enum ItemKind { Model, Lora, Embedding }
+
+/// <summary>A part of a job its user chose. Model: a model's name (and, through the catalogue, its file
+/// hash). Lora: the name a job uses for it (a catalogue name, an uncatalogued file's name, or a private
+/// LoRA's hash or short hash: the names BurrowSnapshot.Loras holds). Embedding: its sha256.</summary>
+public readonly record struct Item(ItemKind Kind, string Key, ModelGroup? Group = null)
+{
+    public static Item ModelOf(FoxModel model) => new(ItemKind.Model, model.Name);
+    public static Item VideoModel(string name, FoxModel.ModelType engine)
+        => new(ItemKind.Model, name, ModelGroup.CheckpointsOf(engine));
+    public static Item Lora(string name) => new(ItemKind.Lora, name);
+    public static Item Embedding(string sha256) => new(ItemKind.Embedding, sha256);
+}
+
+/// <summary>THE availability test, for one burrow: it is online and its advertisement lists the item.
+/// A burrow advertises only what is hashed and ready (design 3.1, C1), so listed means ready.
+/// Every reader of "can this burrow use X" asks this, and nothing else.</summary>
+public static bool IsReadyOn(BurrowSnapshot burrow, Item item);
+
+/// <summary>Hashed and ready on at least one online burrow.</summary>
+public static bool IsAvailable(Item item);
+
+/// <summary>The online burrows that have it ready (trainer page, worker counts).</summary>
+public static IReadOnlyList<BurrowSnapshot> ReadyOn(Item item);
+
+/// <summary>Every LoRA name some online burrow has ready: one set per call, for lists and search.</summary>
+public static IReadOnlySet<string> AvailableLoraNames();
+
+/// <summary>What the user chose that keeps a job from every online burrow; null when one online burrow
+/// that runs this kind of job has ALL of it ready.</summary>
+public static Unavailable? CheckChosen(Needs needs);
+
+public sealed record Unavailable(
+    Lack Lack,                                // Worker, Model, Loras, Embeddings (Size is RequireServedSize's)
+    IReadOnlyList<string> LorasNowhere,       // ready on no online burrow at all: unknown
+    IReadOnlyList<string> EmbeddingsNowhere,  // catalogued, ready on no online burrow (names)
+    IReadOnlyList<string> NotTogether);       // each ready somewhere, never all on one: what the best lacks
+```
+
+**Rules inside `IsReadyOn`** (moved, not rewritten):
+- Model, picture or edit: the catalogue row's file is the burrow's file under the name. This is
+  `FoxModel.IsServedBy`'s rule (`FoxModel.cs:194-208`: a row without a hash runs by name), now applied to
+  the snapshot's new `CheckpointHashes`.
+- Model with `Group` set (video checkpoint, text embedder): `ModelsByGroup[group]` contains it (today's
+  `HasModel`).
+- Lora: `burrow.Loras.Contains(key)` (catalogue names, uncatalogued file names, private hashes and short
+  hashes: `TranslateLoraFiles`, `FoxBurrowWorker.cs:666-699`).
+- Embedding: `burrow.Embeddings.Contains(sha)`, when the burrow has `embeddings_sha256`.
+- An item removed by `NoteAbsent` (4.5) is not ready on that burrow.
+
+`BurrowSnapshot.HoldsModelFor`, `HasModel`, `HasAllLoras` and `HasAllEmbeddings` (`FoxBurrowLedger.cs:
+253-294`) are DELETED. `LackOn` (`FoxPlacement.cs:158-202`) asks `IsReadyOn` for the model, each LoRA and
+each embedding. The order of `Lack` is unchanged.
+
+**`CheckChosen`.**
+- Over online snapshots, with the job kind and lane tests of `LackOn` first, it finds:
+  - Worker, when none runs the kind;
+  - Model, when none has the model ready;
+  - otherwise the LoRAs and embeddings no online burrow has ready (`LorasNowhere`, `EmbeddingsNowhere`).
+- When everything exists somewhere but no one burrow has it all, it names what the burrow holding the most
+  lacks (`NotTogether`). This is the naming rule of `UnavailableComponents` (`FoxQueue.cs:1454-1476`, owner
+  incident 2026-09-01), moved here.
+- It never looks at capacity, as today.
+
+**Cost.**
+- One pass over the online snapshots (5 burrows) per request.
+- `AvailableLoraNames()` builds a union of the snapshots' `Loras` sets. That is the same work as
+  `RunnableLoraNames` today (maltose ~37,000 names), done once per web list call, as today.
+
+#### 4.2 Every call site converted
+
+| Site | Becomes |
+|---|---|
+| `FoxGenerate.Check` `:2061`, assisted `:2835`, `CmdGenerate.cs:282` (D5) | `RequireAvailable(user, FoxPlacement.Of(imgType, settings, enhanced))` |
+| `FoxGenerate.CheckRequest` `:2244-2263` | model null → `Generate.ModelUnavailable` (no other check reads a null model); disabled → `Generate.ModelDisabled` (kept: an admin's switch); then `RequireAvailable(user, needs with { Loras = ∅, Embeddings = ∅ })`, so an unavailable model is refused before Prompt Assist or any charge, as today's `:2257` is |
+| `FoxGenerate.CheckPromptHalf` `:2476-2548` | the rescue is deleted. The `missingLoras` out-parameter of `NormalizeLoraTags` is used only by `RestoreForPromptAsync` (trained LoRAs sent back from the bot's copy, `:2473`); the refusal is `RequireAvailable` at the end of `Check` (`:2061`), which covers catalogued and uncatalogued names alike |
+| `FoxGenerate.CheckVideoLoras` `:1977-2014` | `RequireAvailable` on the video's needs (model as `Item.VideoModel`). The bot's own turbo LoRA keeps `NoWorkersForTask(Detail)` (it is not the user's) |
+| `FoxGenerate.cs:2668-2674`, `:2844-2850` | unchanged (catalogue-null check, already `ModelUnavailable`) |
+| `CmdModels.cs:90`, `:608` | `FoxModel.GetAvailableModels()` (re-pointed, D7) |
+| `CmdModels.cs:75-81`, `:379-385` | a typed or pressed model that is enabled but not available is treated as unknown: `Models.NoMatch` with its name (the existing unknown text for `/model`). Disabled keeps `Generate.ModelDisabled`. `Models.NoWorkers` becomes unused and is deleted |
+| `CmdModels.cs:577`, `web/FoxWebModels.cs:37`, `:83` | `FoxPlacement.ReadyOn(Item.ModelOf(m)).Count` |
+| `web/FoxWebModels.cs:20`, `LLM/functions/GetModels.cs:29` | `GetAvailableModels()` |
+| `web/FoxWebModelTypes.cs:44` | `Supported = RunsHere && GetAvailableModels().Any(m => m.Type == row.Type)` (some online burrow has a model of that architecture ready; `FoxModel.Type` is `ModelTypeRow.Type`, `FoxModel.cs:86`) |
+| `web/FoxWebLoras.cs:27`, `:111`, `:856`, `:936`; `web/FoxWeb.cs:852`, `:882`; `LLM/functions/SearchLORAs.cs:42` | `FoxPlacement.AvailableLoraNames()` |
+| `FoxLORAs.cs:1997-2008` (D9) | `ReadyOn(Item.ModelOf(model))`, then each burrow's ready LoRAs through `IsReadyOn` |
+| `FoxLORAs.cs:2373-2378` (D10) | `AvailableLoraNames()` |
+| `FoxLORAs.cs:3298-3299` | `ReadyOn(Item.Lora(newStem))` |
+| `FoxLoraTraining.Run.cs:3338-3347`, `:3424-3426`, `:3440` (D11) | `ReadyOn(Item.Lora(sha256))` names; checkpoint `Available = IsAvailable(Item.Lora(sha))` |
+| `FoxLoraTraining.Spread.cs:350`, `:917-927`, `:1044` (D12, D13) | `IsReadyOn` |
+| `FoxLoraTraining.cs:705-725` (D14) | `IsReadyOn(snapshot, Item.ModelOf(baseModel))` (Anima's base models are in its components group, `:770`: `Item` with that group) |
+| `FoxCacheMapPolicy.cs:292`, `:313`, `:316` (D15) | `IsReadyOn` |
+| `FoxModel.cs:861` (ReloadModels prune, S9) | `ReadyOn(Item.ModelOf(m)).Count == 0` |
+| `FoxQueue.Dispatch.cs:829` (`samplerGated`) | `IsReadyOn(b, model item)` |
+| `FoxPlacement.LorasNeverServed` (D2), `FoxQueue.CheckWorkerAvailability`/`UnavailableComponents` (D3, D4), `FoxGenerate.EnsureWorkerAvailable` (D5), `FoxBurrowWorker.RunnableLoraNames` (D8), `FoxBurrowWorker.ListsCheckpoint` (S1), `FoxModel.HasOnlineWorker` and `_workersRunningModel` (S9), `LoraRescueGraceSec` reads | DELETED (rule: remove unused functions). The setting row `LoraRescueGraceSec` is left for the main session to delete as data |
+
+#### 4.3 The refusal path (`FoxGenerate.RequireAvailable`)
+
+```csharp
+/// <summary>Refuses a request whose chosen model, LoRAs or embeddings no online burrow has ready, with the
+/// text an unknown one gets. Asked before the job is made or charged.</summary>
+internal static void RequireAvailable(FoxUser user, FoxPlacement.Needs needs, string? botLora = null)
+```
+
+It throws `FoxUserException`. Order and texts, every key existing in all five resx files
+(`lang/Strings.resx`, `.de-DE`, `.es-ES`, `.fr-FR`, `.ru-RU`, each checked):
+
+| `Unavailable` | Key | English text today |
+|---|---|---|
+| Lack.Worker | `Generate.NoWorkersForTask` | "❌ No workers are available to process this task." (unchanged: no burrow does this kind of job at all) |
+| Lack.Model | `Generate.ModelUnavailable` | "❌ The selected model is not available right now. Please try a different /model." |
+| `LorasNowhere` non-empty | `Generate.LoraMissing` + `Generate.LoraDidYouMean` | "❌ The following LORAs are not available: {MissingNames}.{Suggestions}" / "Did you mean:" (suggestions from `AvailableLoraNames()` only) |
+| `EmbeddingsNowhere` non-empty | `Generate.NoWorkersForTaskDetail` | "❌ These models are currently unavailable: ..." (today's text for a missing embedding, via D4; see Q3) |
+| `NotTogether` non-empty | `Generate.LorasNotColocated` | "❌ No single worker has all the required LoRAs together. ..." (unchanged) |
+
+- **Why `Generate.ModelUnavailable` for the model.** It is already the bot's text for "a model the bot does
+  not know" (`FoxGenerate.cs:2376-2379`, `:2668-2674`). It reads right for an invented model (Tier 8's
+  chatbot case, plan line 1313) and for a model no burrow has ready. `Generate.NoWorkers`
+  ("no workers available ...") is the text Tier 8 found wrong. It becomes unused and is DELETED from all five
+  resx files. No string is added anywhere.
+- **No job, no charge.** `Check` and the assisted branch run before `FoxQueue.Add` and before any token
+  charge, as today (`FoxGenerate.cs:2828-2843`; the comment there: "anything is made or charged"). A
+  refusal ends the request before both.
+- **Never strips a LoRA.** The function only reads. The prompt, its LoRA tags and the stored settings are
+  not edited.
+
+#### 4.4 Assignment filter
+
+Assignment already uses `FoxPlacement.CanRun` (`FoxQueue.Dispatch.cs:883`, `:1418`). With `IsReadyOn`
+inside `LackOn`, a burrow is a candidate only when it has the model, every LoRA and every embedding ready
+(the owner's "never queue work to a burrow that doesn't have ALL components ready").
+
+`CanRun` also excludes a (job, burrow) pair under `Absent` (4.5), next to the existing `NeverFits` filter
+(`:1418-1419`).
+
+#### 4.5 The race fix (3.3)
+
+**Principle** (Omega-style optimistic concurrency; research recorded in the plan, lines 4130-4155). The
+bot places by its copy of the advertisements, and the burrow's intake validates. On a conflict, the bot
+refreshes its copy for that burrow and places again AT ONCE, never after a timed wait.
+
+**New claim outcome `ClaimOutcomeKind.Absent`** (`ClaimOutcome.cs`; `OnClaimResult`
+`FoxBurrowWorker.cs:6545`): `"model_not_ready" => ClaimOutcomeKind.Absent`. The XML doc of the enum names
+it. This is not a callback shape and not a DB shape. It is an internal enum.
+
+**Why no new wire field.** Inventory frames, deltas and claim replies of one burrow arrive in order on one
+WebSocket and are handled in order by its receive loop. So "after the refusal" is simply "a later frame on
+the same connection".
+- `FoxBurrowWorker` keeps `InventoryGeneration` (a `long`, incremented by every inventory, page, done,
+  delta and reconnect: in `PublishLoraFiles`, `TakeEmbeddings`, the checkpoint updates and
+  `OnOfflineCleanup`).
+- It is copied into `BurrowSnapshot.InventoryGeneration`.
+
+**On `Absent` (claim time, `FoxQueue.Dispatch.cs` beside `:1652`):**
+1. `NoteAbsent(job.ID, b.WorkerId, generation)`. The pair is excluded while that burrow's snapshot still
+   has the same `InventoryGeneration`. A real change on that burrow (the file arrives, is replaced or
+   leaves) ends the exclusion, so the job is offered there again at most once per real change: bounded,
+   never a 3 s loop.
+2. The same pass offers the job to the next candidate (the loop already continues). No cooldown and no
+   `RetryDate`.
+3. When no candidate is left, the terminal rule below runs in the same pass.
+
+**At run time (`SetError`, `FoxQueue.cs:3969`).** `ModelNotFound` stops being FATAL at once. It is handled
+like `WontFitForever` (`:3916-3923`):
+- `NoteAbsent(this.ID, worker, generation)`;
+- `errorType = OOM` (the uncounted re-queue path);
+- `RetryDate = FoxClock.Now`;
+- the burrow's text is kept as the job's `LastAbsentReason`.
+
+The dispatch pass then places it on another burrow that has everything ready, or ends it by the terminal
+rule. `ParamInvalid` stays FATAL as today.
+
+**Embeddings (D17).** In `AddressEmbeddingsByContent`, `notHeld` non-empty means the offer is not sent. The
+offer builder returns `ClaimOutcomeKind.Absent`, with the same `NoteAbsent`. "Sent as words" is deleted.
+
+**Terminal rule** (one place: the zero-candidate branch, `FoxQueue.Dispatch.cs:1412-1550`). When no online
+burrow can run the job because of its chosen parts (lack Model, Loras or Embeddings, or every capable
+burrow is `Absent` for it):
+- If `FoxPlacement.CheckChosen(needs)` says the model or a LoRA is ready nowhere online, end it AT ONCE:
+  `GiveUpUnplaceableAsync(job, text, ErrorClass.ModelNotFound)` → FATAL → cancelled and refunded
+  (`FoxQueue.cs:4354-4371`).
+  - The text is the unknown text in the job user's language: `Generate.LoraMissing` (names, no suggestions)
+    or `Generate.ModelUnavailable`, inside the existing `Queue.ErrorFatal` frame.
+  - When every capable burrow was `Absent` but all still advertise the items, the text is the last
+    burrow's `LastAbsentReason`.
+- The one exception is waiting for a BURROW, not a LoRA. When `AwayMayRun(needs, ...)` says a burrow that is
+  away (restarting) last had ALL of it ready, the existing structural timer runs (the owner's hour,
+  2026-10-09). See Q2.
+
+**Every failure mode and its handling:**
+
+| # | Case | Handling |
+|---|---|---|
+| 1 | Advertised ready, intake refuses (file replaced, burrow restarted on a new build) | `Absent`: next holder in the same pass, else ended at once and refunded with the unknown text |
+| 2 | Every holder refuses | each becomes Absent; when none is left, terminal. Bounded by the number of burrows |
+| 3 | A burrow flaps (re-advertises, refuses again) | one offer per real inventory change on it; no timed loop |
+| 4 | File deleted after intake, before resolve | run-time `ModelNotFound` → re-queued uncounted → another holder, or terminal |
+| 5 | Model replaced under the same name (new sha) | intake refuses (sha check); the delta carries the new sha, which `IsReadyOn` compares against the catalogue hash, so the burrow stays excluded for that model until the catalogue agrees |
+| 6 | A deterministic `ModelNotFound` with another cause ("not found" in some message) | hops at most once per burrow, then terminal with the burrow's own text: bounded |
+| 7 | Old burrow (before 3.1) during rollout | `model_not_ready` also means "still hashing" there. `Absent` still ends the pair's exclusion at that burrow's next delta, which is exactly when the hash completes (the delta announces it). It needs no version switch |
+| 8 | Burrow goes offline mid-claim | existing offline path; its snapshot leaves `OnlineSnapshot` |
+| 9 | Training run's own job (`QueueSource.TRAINING`) | held as today (`:1465-1469`), never ended by this rule |
+
+Memory needed:
+- `_absent`: `ConcurrentDictionary<(ulong Job, int Burrow), long Generation>`. It is pruned with
+  `ForgetUnplaceable` and the job's terminal, as `_neverFits` is.
+- It is not kept across a restart. After a restart the next refusal records it again; nothing is lost but
+  one round trip (rule `never-memory-only-storage` concerns state that must survive; this does not).
+
+#### 4.6 The trainer's "ready" step and `NotePrivateLora` (contract C2)
+
+`NotePrivateLora` (`FoxBurrowWorker.cs:588-600`) makes a private LoRA routable on the bot's word.
+- It is called after `PUT /loras/private/<sha>` returns (`FoxLoraTraining.Run.cs:1642`), after a training
+  save (`FoxLoraTraining.cs:1719`, `:1739`) and after a final result (`Run.cs:2097`).
+- Today's engine answers the PUT once the file is LINKED into place (`http_server.cpp:5268-5284`, status
+  `stored`). The registry hashes it later (Pending), so the bot calls it routable before the burrow has it
+  ready. That is a bot-side "available" the rule forbids.
+
+Design:
+- **With C2** (the engine registers a file it wrote itself, whose sha256 it has just verified, as Ready
+  before it answers): `NotePrivateLora` is the burrow's own word and stays, renamed `NoteBurrowSaidReady`.
+- **Without C2**: `NotePrivateLora` is DELETED. Availability comes only from the inventory delta, and
+  `RestoreOnceAsync` (`Spread.cs:1044`) reads `IsReadyOn` after the delta.
+- `ForgetPrivateLora` narrows availability, never widens it, so it stays either way.
+
+The trainer page shows `LoraBurrows` and `Available` from `ReadyOn` (D11).
+
+#### 4.7 Engine contracts this design needs (for design 3.1)
+
+- **C1.** Every advertised checkpoint, LoRA, private LoRA and embedding is hashed and ready (Item 3, Burrow
+  rule 4). A removal is announced by a delta.
+- **C2.** A file the burrow wrote and verified itself (a PUT of a private LoRA, a training save) is Ready
+  when the burrow says it is saved. Otherwise 4.6's "without C2" applies.
+- **C3** (3.4). A per-session namespace, chosen by a request header at the WebSocket upgrade and on every
+  REST call:
+  - a session of namespace N sees default + N; a session without the header sees default only;
+  - intake treats a foreign item as unknown (`model_not_ready`);
+  - a PUT, a training save and a delete from N act under N's directory;
+  - the prior draft's E6 (plan lines 4450-4478: `<dir>/ns/<name>/`, header `X-Foxburrow-Namespace`) is one
+    concrete form. The bot needs only the header and the visibility rule.
+
+#### 4.8 The 3.4 fix (bot)
+
+**Cause:** section 3.4. The prod bot registers whatever any session caused to appear. The fix is that the
+prod bot never SEES the test bot's files. A hash-named file says nothing about who installed it, so a
+bot-side filter cannot tell them apart (the draft's alternative 4, plan line 4231, rejected for that
+reason).
+
+1. **Setting `BurrowNamespace`** (DB `settings` row, read through `FoxSettings.Get<string>` at each use;
+   never an environment variable).
+   - Test DB: `test`. Prod DB: no row, meaning default.
+   - Live reload: each burrow session remembers the namespace it connected with. The status-frame handler
+     compares it with the setting, and on a difference closes the socket so the existing reconnect path
+     reconnects with the new header.
+2. **The header on every burrow request.**
+   - WebSocket: `ClientWebSocket.Options.SetRequestHeader` before connect (`FoxBurrowWorker.cs:2358`).
+   - REST: ONE burrow HTTP client, `FoxBurrowHttp` (new). It replaces the seven `HttpClient`s that talk
+     to burrows (a duplication found by this search):
+     - `BurrowResultClient.cs:17`;
+     - `FoxLoraTraining.cs:76`;
+     - `FoxBurrowWorker.cs:782`, `:833`, `:1112`;
+     - `FoxLoraArchive.cs:268` (a client per call);
+     - `web/FoxWebLoraTrainingModule.cs:166`.
+   - `LLM/BurrowLlm.cs:548` keeps its own handler settings but takes its client from
+     `FoxBurrowHttp.ClientFor(handlerSettings)`, so the header is stamped in one place.
+   - Each caller keeps its timeout, passed per call (linked `CancellationTokenSource`).
+3. **Install target (data, test DB, by the main session):** the test `lora_servers` rows' `lora_path`
+   point into the burrows' test namespace directory (`.../loras/ns/test` under C3's E6 form). The SFTP
+   install itself is unchanged.
+4. **Nothing changes in the prod bot's code for isolation.** It sends no header and sees default only, so
+   `RegisterDetectedLoraAsync`, `AdoptAsMislistedAsync` and `RegisterFromBurrowInventory` never see a test
+   file. Isolation starts when the burrow with C3 is rolled out.
+5. **Already leaked files:** an operations step, from a list shown to the owner first (Q5).
+
+#### 4.9 Bot rules checked
+
+- Warnings are errors, nullability explicit, no `!`: every signature above is nullable where it can be
+  absent (`ModelGroup?`, `Unavailable?`).
+- Callback shapes: none changes. The `/model` buttons and their data are as today; only the text of a
+  refused press changes.
+- Settings reload live: `BurrowNamespace` (4.8). `LoraRescueGraceSec` is no longer read.
+- The bot never strips a LoRA: 4.3, 4.5 (filters burrows, refuses requests, never edits a prompt).
+- The bot never detects schema state: no schema read or change.
+- No user-facing limits: none added.
+- Queue table only through FoxQueue: re-queue and terminal go through `SetError` /
+  `GiveUpUnplaceableAsync`.
+- One DB write path: no new writes.
+- UTC via FoxClock: `RetryDate = FoxClock.Now`. The exclusion uses generations, not time.
+- Plural strings / five languages: no string added. Two are deleted (`Generate.NoWorkers`,
+  `Models.NoWorkers`) from all five files together.
+
+---
+
+### 5. Open questions (each with what was checked)
+
+- **Q1. The offline half of the LoRA rescue.** It was added on 2026-08-31 so that maltose's ~30 s restarts
+  did not refuse library LoRAs.
+  - Checked: commit comment at `FoxGenerate.cs:2486-2500`; the setting `LoraRescueGraceSec` (900 s);
+    `same-models-all-burrows` (memory).
+  - The 12-18 ruling says online only, so the design deletes it. Requests naming LoRAs held only by a
+    restarting library burrow are then refused for those seconds. Owner to confirm (already plan question
+    9).
+- **Q2. An accepted job whose only holders are away.**
+  - Checked: `AwayMayRun` (`FoxPlacement.cs:375-393`) and the owner's hour (`FoxQueue.Dispatch.cs:
+    183-188`).
+  - The design keeps the hour only when an away burrow last had ALL of it ready (waiting for a burrow).
+    Every other case ends at once. Is waiting for a restarting burrow allowed under "never hold a job
+    waiting for a LoRA"? (Plan question 10.)
+- **Q3. A catalogued embedding no online burrow has ready.**
+  - Checked: `FoxEmbeddings` (`:1-40`: "a word that names nothing usable on that checkpoint is ordinary
+    prompt text, as in A1111"); today's request refusal through D4 (`FoxQueue.cs:1480-1505`); the engine
+    (`http_server.cpp:4945-4950`: a name nothing knows is text).
+  - "Exactly as unknown" would make it a plain word. That changes the user's result silently, against
+    `never-fall-back-silently`, and it would differ between request time and dispatch time, because
+    `RequiredHashes` is catalogue-based.
+  - The design keeps today's refusal text `Generate.NoWorkersForTaskDetail` naming it (an existing string).
+    The alternatives: a word, or a new string (forbidden by the brief). Owner to choose. (Plan question 11
+    asked about a new string; with no new strings this is the remaining choice.)
+- **Q4. "On disk, not hashed" for the presence readers.**
+  - Checked: the engine's inventory has no pending list today (`http_server.cpp:1963-2085`).
+  - Without one, `HasLoraFile` sees a file the burrow is still hashing as absent. The copy-to-server check
+    (`web/FoxWebLoras.cs:792`) would then re-upload a file that is already there; the burrow's
+    publish-without-clobber (`http_server.cpp:5272`, EEXIST) makes that harmless but wasteful.
+  - Does design 3.1 add `pending` (Item 3, Burrow rule 5)? If yes, it is read only in 1.4's readers.
+- **Q5. Files the test bot already installed in shared directories, and the prod rows they made.**
+  - Checked: plan lines 3976-3993 and 4625-4631. The DBs were not read by this agent.
+  - Move them into the test namespace from a list shown to the owner first; the prod rows are the owner's
+    to keep or remove. (Plan question 12.)
+- **Q6. Video checkpoints as "user-chosen".**
+  - Checked: `FoxVideoEngine.ModelNameFor` (`FoxVideoEngine.cs:61-64`; the bot's own settings
+    `VideoModel*`); `PickVideoModel` (`FoxBurrowWorker.cs:6102-6125`, which falls back to another checkpoint
+    when the row's is absent).
+  - The user chooses the engine, not a file. The design refuses a video whose checkpoint no online burrow
+    has ready with `Generate.NoWorkersForTask`, the existing video refusal (`FoxGenerate.cs:2010`), and
+    leaves `PickVideoModel`'s fallback for a separate item, since it is silent and out of 3.2's scope.
+- **Q7. Embeddings not together with LoRAs.** `Generate.LorasNotColocated` says "LoRAs". A job whose
+  embeddings and LoRAs are each ready somewhere but never together gets that text with the embedding names
+  in its list. Acceptable, or say the list without that text (`NoWorkersForTaskDetail`)?
+- **Q8. C2.** Whether the engine registers its own verified writes as Ready synchronously decides whether
+  `NotePrivateLora` stays (4.6). For design 3.1 to answer.
+
+---
+
+### 6. Test plan (quick, targeted; the TEST bot only, never the prod bot)
+
+The burrows are shared with prod. Every file manipulation happens only under the test namespace directory
+once C3 is in, so prod never sees it. Before C3, only checks that need no file changes are run (T1-T5).
+Queue-row and token checks are read by the main session from the test DB.
+
+| # | Check | Pass |
+|---|---|---|
+| T1 | Test bot: `/generate <lora:no_such_lora_zz:1> fox` | `Generate.LoraMissing` naming it; no queue row; token balance unchanged |
+| T2 | A test-catalogue LoRA whose file is on no burrow (pick one from the test web page with Available = false) | `Generate.LoraMissing` (was `NoWorkersForTaskDetail`) |
+| T3 | Chatbot on the test bot asked to use model `indigoFurryMixXL_noobaiEPS11` (Tier 8's invented name) | `Generate.ModelUnavailable`; no row |
+| T4 | `/model <exact name of an enabled model no burrow lists>` | `Models.NoMatch` with the name |
+| T5 | Admin dump (one log line) of `AvailableLoraNames().Count`, the web list's count with OnlyAvailable, SearchLORAs' pool size, `GetAvailableModels().Count` | all agree |
+| T6 | Claim race (after C3): copy a LoRA into glucose's test namespace, wait until the test bot lists it, `mv` it out while a test job naming it is queued behind a busy lane | log shows `Absent` from glucose, no 3 s cooldown lines; job ended at once, refunded, `Generate.LoraMissing` text |
+| T7 | Run-time missing (after C3): as T6, but `mv` the file right after `claim_ok` and before the resolve stage | failure `model_not_found` → re-queued uncounted (log) → terminal at once with the unknown text and a refund (single holder). A two-holder variant needs a second burrow's test namespace and so the owner's permission for that burrow |
+| T8 | Embedding drop (after C3): an embedding only in glucose's test namespace, removed after placement | no "sent as words" log line; the offer is withdrawn as `Absent` |
+| T9 | 3.4: test-bot install of a CivitAI LoRA | file lands under `ns/test/`; the test bot lists it; `curl` GET `/api/v1/loras` on glucose without the header does not list it; the main session's read-only prod query by hash finds no row |
+| T10 | Live setting: change the test DB's `BurrowNamespace` and reload settings | each burrow session reconnects once; the burrow's `ws hello` log shows the new namespace |
+| T11 | Trainer: a short test training run on glucose | the page's `LoraBurrows` fills only when glucose's delta lists the hash (or at the save, with C2) |
+| T12 | Build gate | `dotnet build` with warnings as errors; `grep -rn "AvailableLoras\|LastKnownLoras\|RunnableLoraNames\|HasOnlineWorker\|CheckWorkerAvailability\|LoraRescueGraceSec" cs/` shows only FoxBurrowWorker's own state and the presence readers |
+
+
+## Tier 3 decisions (mine, 12-19 00:25; the owner may overrule any; none stops the work)
+
+Engine questions (DESIGN 3.1 second pass, 5):
+- Q1 (the missing item typed on the wire): NO field. The owner ruled the job-event format unchanged; the bot's
+  `Absent` outcome needs none (frames on one WebSocket arrive in order, so the inventory delta that withdrew
+  the item is read before the refusal).
+- Q2 (9.2's ModelUnknown and ModelAbsent): ONE reason. Unready is unknown to everything outside intake.
+- Q3 (LoRA-shaped files under `[dirs] moss`): settled by the roles of 4.1 (a file under a family root is a
+  part, never a catalogue LoRA); glucose's `/api/v1/loras` is read for those names when E1 is built.
+- Q4 (tokenizers): family tokenizers under a family root become part files; boot assets stay boot checks.
+- Q5 (the LLM): outside the registry.
+- Q6 (H3 adaLN grid on disk, not hashed): H3 LoRA jobs are refused at intake until it is ready. Never a silent
+  quality change.
+- Q7: measured by T2 and written here. Q8: indexed only if T4's timing asks for it.
+Bot questions (DESIGN 3.2-3.4 second pass):
+- Q1: the offline half of the LoRA rescue is deleted (a LoRA no online burrow has ready does not exist).
+- Q2: the one-hour wait is kept only where a burrow that is away last had ALL the job's parts (the owner's
+  wait is for a burrow coming back, not for a thing nobody has).
+- Q3: a catalogued embedding no burrow has ready is refused with today's text (the bot never alters a
+  request: the standing rule for LoRAs applied alike; no new string).
+- Q4: no pushed "pending" list; install and copy checks ask `?include_unhashed=1` (engine E8).
+- Q5: the files the test bot already left and the prod rows they made are LISTED for the owner, not removed
+  (prod DB: no write without an order).
+- Q6: video checkpoints are user-chosen (a user picks the model): checked as models are.
+- Q7: today's refusal text; no new wording.
+- Q8: answered when E1 is read (whether a verified private write is Ready at once).
+
+Order of work: engine stage 1 = E1 (Rereading, names of Ready entries only, find_known, the revision table,
+three queues), E6 for models, LoRAs and embeddings, E7 (every await_ready and bounce gone). Stage 2 = roots and
+side kinds, resolve_bundle, ready_inventory, deltas' dependants, E8. Then the bot (one FoxPlacement function,
+the Absent outcome, the namespace). Each stage: written whole, audited, one build, targeted tests T1-T10.

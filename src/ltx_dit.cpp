@@ -1,3 +1,4 @@
+#include "foxburrow/model_base.hpp"   // kind_family, residency_strings
 #include "foxburrow/weights.hpp"
 #include "foxburrow/lora_keys.hpp"
 #include "foxburrow/shape_module_construction.hpp"
@@ -1535,8 +1536,12 @@ void LtxDiTImpl::publish_graph_residency() {
     auto live = std::make_shared<std::atomic<bool>>(true);
     ComponentTenancy row;
     row.label = graph_weights_key_.ref.label + ":graph";
-    row.family = "ltx";
-    row.subkind = "cuda_graph";
+    row.kind = ModelSubkind::LtxGraph;
+    {
+        const auto names = residency_strings(row.kind);
+        row.family = std::string(names.family);
+        row.subkind = std::string(names.subkind);
+    }
     row.tenant = tenant;
     row.payload = key.hash;
     row.bytes = bytes;

@@ -91,6 +91,8 @@ enum class ModelSubkind : std::uint8_t {
     LtxTae         = 56,
     // The audio branch's connector: the same module type as LtxConnector with its own payload, row and weight.
     LtxAudioConnector = 93,
+    // The LTX DiT's captured CUDA graph: its funded storage, a residency row of its own (never a pooled master).
+    LtxGraph       = 94,
     // MiniMax-H3 fl2va. Four independently-evictable components: the text
     // encoder streams, the DiT is 11.9 GiB packed, and there are TWO
     // autoencoders because video and audio are generated jointly.

@@ -1,3 +1,4 @@
+#include "foxburrow/model.hpp"   // ModelSubkind
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/sdxl_vae_execution.hpp"
 #include "foxburrow/residency.hpp"
@@ -129,7 +130,9 @@ torch::Tensor sdxl_esrgan_upscale(
     std::unordered_set<TenantId> keep;
     if (esrgan_dev.is_cuda())
         for (const auto& e : esrgan_card.residency_snapshot())
-            if (e.family == "sdxl") keep.insert(e.token);
+            if (e.kind == ModelSubkind::SdxlUnet || e.kind == ModelSubkind::SdxlClipL ||
+                e.kind == ModelSubkind::SdxlClipG)
+                keep.insert(e.token);
     auto up_res = esrgan_tiled_upscale(
         esrgan_dev, (esrgan_dev.is_cuda() ? &esrgan_card : nullptr), slot, net,
         img01, keep, esrgan_budget,

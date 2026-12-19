@@ -724,6 +724,8 @@ template <class Module> struct LoadRecipe {
 // always spelled them (one table, model_loader.cpp).
 struct ResidencyStrings { std::string_view family, subkind; };
 [[nodiscard]] ResidencyStrings residency_strings(ModelSubkind) noexcept;
+// The family whose weights a kind is (the same table): Unknown for a kind no family owns (the aux kinds).
+[[nodiscard]] ModelFamily kind_family(ModelSubkind) noexcept;
 
 // RRDBNet, BiRefNet, SDXLUNet, LtxDiT, ...
 template <class Module>

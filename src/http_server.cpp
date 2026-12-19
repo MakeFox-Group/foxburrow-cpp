@@ -4014,7 +4014,7 @@ nlohmann::json build_readiness_json(
             if (card.has_residency()) {
                 std::set<std::string> stems;
                 for (const auto& rc : card.residency_snapshot()) {
-                    if (rc.subkind != "unet" || rc.label.empty()) continue;
+                    if (rc.kind != foxburrow::ModelSubkind::SdxlUnet || rc.label.empty()) continue;
                     auto it = clean_unet_payload.find(rc.label);
                     if (it == clean_unet_payload.end() || !(it->second == rc.payload)) continue;
                     stems.insert(rc.label);
@@ -8670,64 +8670,28 @@ void handle_one_request(
             }
 
             // === GET /taggers, /bgremovers, /upscalers — auxiliary model lists.
-            // Returns a stable shape per entry: name, kind, pinned_on (list of
-            // GPU indices), loaded_on (currently-resident GPU indices).
-            if (req.method() == http::verb::get && path_only == "/taggers") {
-                auto names = foxburrow::ready_unit_names(foxburrow::ModelKind::Tagger);
+            // Returns a stable shape per entry: name, loaded_on (the scheduler slots whose card holds a copy),
+            // and for taggers pinned_on (the slots whose card's configuration pins it).
+            if (req.method() == http::verb::get &&
+                (path_only == "/taggers" || path_only == "/bgremovers" || path_only == "/upscalers")) {
+                const bool taggers = path_only == "/taggers";
+                const auto [unit_kind, row_kind] = taggers
+                    ? std::pair{foxburrow::ModelKind::Tagger, foxburrow::ModelSubkind::Tagger}
+                    : path_only == "/bgremovers"
+                        ? std::pair{foxburrow::ModelKind::BgRemover, foxburrow::ModelSubkind::Bgremover}
+                        : std::pair{foxburrow::ModelKind::Upscaler, foxburrow::ModelSubkind::Upscaler};
+                auto names = foxburrow::ready_unit_names(unit_kind);
                 std::sort(names.begin(), names.end());
                 nlohmann::json arr = nlohmann::json::array();
                 for (const auto& n : names) {
                     nlohmann::json j;
                     j["name"] = n;
-                    j["pinned_on"] = nlohmann::json::array();
+                    if (taggers) j["pinned_on"] = nlohmann::json::array();
                     j["loaded_on"] = nlohmann::json::array();
                     for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {
-                        const auto& card = foxburrow::Gpus::instance().lane(
-                            static_cast<int>(i)).card();
-                        if (card.resident_bytes_for("tagger", n) > 0)
-                            j["loaded_on"].push_back(i);
-                        if (card.policy_pinned(foxburrow::ModelSubkind::Tagger, n))
-                            j["pinned_on"].push_back(i);
-                    }
-                    arr.push_back(std::move(j));
-                }
-                if (!write_json(arr)) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
-            if (req.method() == http::verb::get && path_only == "/bgremovers") {
-                auto names = foxburrow::ready_unit_names(foxburrow::ModelKind::BgRemover);
-                std::sort(names.begin(), names.end());
-                nlohmann::json arr = nlohmann::json::array();
-                for (const auto& n : names) {
-                    nlohmann::json j;
-                    j["name"] = n;
-                    j["loaded_on"] = nlohmann::json::array();
-                    for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {
-                        if (foxburrow::Gpus::instance().lane(static_cast<int>(i))
-                                .card().resident_bytes_for("bgremover", n) > 0) {
-                            j["loaded_on"].push_back(i);
-                        }
-                    }
-                    arr.push_back(std::move(j));
-                }
-                if (!write_json(arr)) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
-            if (req.method() == http::verb::get && path_only == "/upscalers") {
-                auto names = foxburrow::ready_unit_names(foxburrow::ModelKind::Upscaler);
-                std::sort(names.begin(), names.end());
-                nlohmann::json arr = nlohmann::json::array();
-                for (const auto& n : names) {
-                    nlohmann::json j;
-                    j["name"] = n;
-                    j["loaded_on"] = nlohmann::json::array();
-                    for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {
-                        if (foxburrow::Gpus::instance().lane(static_cast<int>(i))
-                                .card().resident_bytes_for("upscaler", n) > 0) {
-                            j["loaded_on"].push_back(i);
-                        }
+                        const auto& card = foxburrow::Gpus::instance().lane(static_cast<int>(i)).card();
+                        if (card.resident_bytes_for(row_kind, n) > 0) j["loaded_on"].push_back(i);
+                        if (taggers && card.policy_pinned(row_kind, n)) j["pinned_on"].push_back(i);
                     }
                     arr.push_back(std::move(j));
                 }

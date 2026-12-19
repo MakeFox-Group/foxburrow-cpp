@@ -1,3 +1,4 @@
+#include "foxburrow/model.hpp"   // ModelSubkind
 #include "foxburrow/host_block_source.hpp"
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/residency.hpp"
@@ -454,7 +455,7 @@ void SchedulerDriver::reconcile_embed_exclusive(WorkQueue& wq) {
     };
     auto resident = [](Gpu& card) {
         for (const auto& e : card.residency_snapshot())
-            if (e.family == "embedder") return true;
+            if (e.kind == ModelSubkind::Gemma4Vision || e.kind == ModelSubkind::Qwen3TextEmbedder) return true;
         return false;
     };
 

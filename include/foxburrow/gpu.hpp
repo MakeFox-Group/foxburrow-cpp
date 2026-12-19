@@ -798,11 +798,10 @@ public:
     // fall through to stock on a card reporting gigabytes free.
     // Total bytes accounted as resident on this card.
     std::size_t resident_bytes() const;
-    // Bytes resident for one (family, label). NOTE the plan's correction #5:
-    // the underlying call returns the FIRST matching entry, not a sum, and an
-    // SDXL checkpoint has four -- so treat it as a presence probe, not a total.
-    std::size_t resident_bytes_for(const std::string& family,
-                                   const std::string& label) const;
+    // Live bytes of one kind's rows on this card (one label's when `label` is given). (It took a family and
+    // handed the label to residency's SUBKIND test, so /taggers, /bgremovers and /upscalers never reported a
+    // loaded copy.)
+    std::size_t resident_bytes_for(ModelSubkind kind, const std::string& label = {}) const;
     // Warm-credit probe: bytes a job whose stack registers under `label`
     // (bare for clean, baked_label(...) for LoRA'd) would pin here.
     std::size_t warm_model_bytes(const std::string& family,

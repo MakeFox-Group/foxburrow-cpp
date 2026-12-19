@@ -225,8 +225,8 @@ public:
     // DIAGNOSTIC ONLY — nothing subtracts it (see planner_shadow.cpp: the
     // subtraction was refuted and deleted; only the aux caches mint the flag).
     [[nodiscard]] std::size_t policy_pinned_bytes(const std::string& family) const;
-    [[nodiscard]] std::size_t resident_bytes_for(const std::string& family,
-                                                 const std::string& subkind) const;
+    // Live bytes of the kind's rows (one label's when `label` is given).
+    [[nodiscard]] std::size_t resident_bytes_for(ModelSubkind kind, const std::string& label = {}) const;
     [[nodiscard]] std::vector<ResidentComponent> snapshot() const;
     [[nodiscard]] std::vector<TenantId> tokens_for(
         const std::vector<std::string>& labels) const;

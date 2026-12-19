@@ -2969,9 +2969,8 @@ std::size_t Gpu::resident_bytes() const {
     return residency_of(device().index()).bytes_resident();
 }
 
-std::size_t Gpu::resident_bytes_for(const std::string& family,
-                                    const std::string& label) const {
-    return residency_of(device().index()).resident_bytes_for(family, label);
+std::size_t Gpu::resident_bytes_for(ModelSubkind kind, const std::string& label) const {
+    return residency_of(device().index()).resident_bytes_for(kind, label);
 }
 
 std::size_t Gpu::warm_model_bytes(const std::string& family,

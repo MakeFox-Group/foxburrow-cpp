@@ -366,7 +366,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
             for (auto& plan : plans)
                 plan.retained_components = {
                     component_key(stage, source.content_tag() + ":ltx_conn", dtype, ModelSubkind::LtxConnector, "ltx_connector"),
-                    component_key(stage, source.content_tag() + ":ltx_aconn", dtype, ModelSubkind::LtxConnector, "ltx_audio_connector")};
+                    component_key(stage, source.content_tag() + ":ltx_aconn", dtype, ModelSubkind::LtxAudioConnector, "ltx_audio_connector")};
         };
         return run();
     } else if (op == "ltx_dit_sample") {

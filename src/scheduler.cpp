@@ -1,4 +1,5 @@
 #include <set>
+#include "foxburrow/model_base.hpp"   // kind_family, residency_strings
 #include "foxburrow/job_wait_clock.hpp"
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/residency.hpp"
@@ -487,14 +488,15 @@ std::unordered_map<int, LayoutCommit> g_layout;
 // reading those bytes, so they are not what this placement would cost -- and
 // counting them would make a merely-busy card look permanently committed.
 std::size_t foreign_family_bytes(const Gpu& g, ModelFamily fam) {
-    const std::string want(family_to_string(fam));
     std::size_t n = 0;
     for (const auto& e : g.residency_snapshot()) {
         if (e.pinned) continue;
-        if (e.family == want) continue;
-        // Components that belong to no family (a standalone VAE, an upscaler)
-        // are shared across every family and are not part of anyone's layout.
-        if (e.family.empty() || e.family == "vae") continue;
+        const ModelFamily owner = kind_family(e.kind);
+        if (owner == fam) continue;
+        // Components that belong to no family (an upscaler) and the SDXL VAEs (the standalone file is shared
+        // by every checkpoint) are not part of anyone's layout.
+        if (owner == ModelFamily::Unknown || e.kind == ModelSubkind::VaeOverride || e.kind == ModelSubkind::SdxlVae)
+            continue;
         n += e.bytes;
     }
     return n;

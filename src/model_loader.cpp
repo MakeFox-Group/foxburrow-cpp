@@ -39,6 +39,7 @@ KindRow kind_row(ModelSubkind kind) noexcept {
         case ModelSubkind::LtxGemma:          return {F::LTX, "ltx", "ltx_gemma"};
         case ModelSubkind::LtxConnector:      return {F::LTX, "ltx", "ltx_connector"};
         case ModelSubkind::LtxAudioConnector: return {F::LTX, "ltx", "ltx_audio_connector"};
+        case ModelSubkind::LtxGraph:          return {F::LTX, "ltx", "cuda_graph"};
         case ModelSubkind::LtxDit:            return {F::LTX, "ltx", "ltx_dit"};
         case ModelSubkind::LtxTae:            return {F::LTX, "ltx", "ltx_tae"};
         case ModelSubkind::H3Text:            return {F::MinimaxH3, "h3", "h3_text"};
@@ -63,6 +64,8 @@ ResidencyStrings residency_strings(ModelSubkind kind) noexcept {
     const auto row = kind_row(kind);
     return {row.family_name, row.subkind_name};
 }
+
+ModelFamily kind_family(ModelSubkind kind) noexcept { return kind_row(kind).family; }
 
 ContentKey component_key(const ComponentPayloadHash& payload, c10::ScalarType dtype, ModelSubkind kind,
                          const std::string& label) {

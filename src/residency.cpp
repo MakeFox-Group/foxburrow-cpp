@@ -483,16 +483,14 @@ std::size_t CardResidency::policy_pinned_bytes(const std::string& family) const 
     return n;
 }
 
-std::size_t CardResidency::resident_bytes_for(const std::string& family,
-                                          const std::string& subkind) const {
+std::size_t CardResidency::resident_bytes_for(ModelSubkind kind, const std::string& label) const {
     DeviceState& s = state(device_);
     std::lock_guard<std::mutex> lk(s.mu);
     std::size_t n = 0;
     for (const auto& [t, r] : s.rows) {
         (void)t;
-        if (!r.live) continue;
-        if (!family.empty()  && r.e.family  != family)  continue;
-        if (!subkind.empty() && r.e.subkind != subkind) continue;
+        if (!r.live || r.e.kind != kind) continue;
+        if (!label.empty() && r.e.label != label) continue;
         n += r.e.bytes;
     }
     return n;

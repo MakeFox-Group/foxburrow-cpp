@@ -1561,23 +1561,17 @@ void ModelRegistry::watch_loop() {
     // Purge all maps for a path + publish ModelRemoved. Reused by a plain
     // IN_DELETE, an unpaired IN_MOVED_FROM (swept), and the fallback when a
     // paired move turns out not to be an in-place LoRA rename.
+    // (do_track_create, below: a removal that finds a file at the path again hands it there)
+    std::function<void(const std::filesystem::path&)> track_create;
     auto do_delete_path = [&](const std::filesystem::path& full) {
         const std::string spelled = full.string();
         // A FILE AT THE PATH AGAIN, written since the removal this event says. Settling: its own events
-        // track it. Its entry of these bytes (adopted, or read already): kept. Else the entry is the gone
-        // file's: dropped, and the file found as new by a walk (an event that would have told of it may
-        // have been lost to an overflow).
+        // track it. Else it is tracked as a creation is (do_track_create: an entry of these bytes is kept,
+        // one of another version, or failed, is replaced and the file settled and read, an unknown file is
+        // settled and read), so no lost event (an overflow) can leave the gone file's entry for it, or no
+        // entry at all.
         if (std::error_code ec; std::filesystem::is_regular_file(full, ec)) {
-            if (settling.count(spelled)) return;
-            const auto now = FileVersion::read(full);
-            {
-                std::shared_lock lk(mu_);
-                const auto it = by_path_.find(spelled);
-                if (it == by_path_.end()) return;   // (unknown yet: its creation event tracks it)
-                if (now && it->second->file_version && same_written_bytes(*now, *it->second->file_version)) return;
-            }
-            forget_path(spelled);
-            request_reconcile(std::chrono::milliseconds(0), /*full=*/false);
+            if (!settling.count(spelled)) track_create(full);
             return;
         }
         settling.erase(spelled);
@@ -1658,6 +1652,7 @@ void ModelRegistry::watch_loop() {
                          "to settle before hashing", full.stem().string());
         }
     };
+    track_create = do_track_create;
 
     // Paired-rename tracking. `mv a b` fires IN_MOVED_FROM(a) + IN_MOVED_TO(b)
     // sharing one cookie. We park the FROM here and pair it with the TO so a

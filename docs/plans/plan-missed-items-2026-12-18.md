@@ -9294,8 +9294,29 @@ Run through the real daemon and the testset runner / test bot, read the log and 
   `/taggers`: JTP-3 `pinned_on` and `loaded_on` = cuda:0's four workers (0-3), not the 5080's (4); Hydra-3.5 and
   JTP_PILOT2 neither. `loaded_on` was always empty before (the pre-existing bug the typed residency fixed).
   `/vram`: the JTP-3 row `pinned: true` on cuda:0 only.
-- T2 running (`tools/testset/fb_9_1_kinds.jsonl`: upscale, bgremove, tag, text embed, vision embed, SDXL hires with
-  the standalone VAE, Anima, MOSS, H3 5 s, LTX).
+- [x] **T2 PASSED (10:05-10:14).** `tools/testset/fb_9_1_kinds.jsonl` (upscale, bgremove, tag, text embed, vision
+  embed, SDXL hires with the standalone VAE, Anima, MOSS, H3 5 s, LTX): 10/10 FINISHED (second run, evidence
+  `logs/testset/96a17c44c85c4c83a2b0fd7eaaac8005`), 0 tripwires, 0 `logic_error`. Every first load logged one
+  `loader:` line with its typed subkind (unet, clip_l, clip_g, standalone, rrdbnet, birefnet, jtp3,
+  qwen3_text_embedder, gemma4_vision, qwen3, anima_dit, anima_vae, moss_text, moss_dit, moss_vae, h3_text, h3_dit,
+  h3_video_vae, h3_audio_vae, ltx_gemma, ltx_connector, ltx_audio_connector, ltx_dit, ltx_tae), restored from a
+  host master where one existed (H2D rate and build/alloc split printed) or cold from a master built once.
+  The first run's failures were the harness and my set, not the engine, each fixed:
+  - the set's upscale line came from an old file (`width`/`height`/`model`), refused `bad_params` (strict
+    parameters): replaced by the canonical set's line;
+  - "overlapping video/image reservations": the H3 job had logged `weights-done` (its encode only; 0911b15e lets
+    the next job start beside it) and the harness did not know the event: it now moves such a job out of the
+    exclusion while its release stays owed (bad38... `testset:` commits);
+  - "successful GPU job emitted no reservation acquire" for the tag job: a seated tagger's standing reservation is
+    the seat's (the 12-18 pre-9.1 tag runs show the same); the harness exempts tag jobs;
+  - "release without acquire" for real job 35633561 acquired before the window (also seen on 12-1x runs, jobs
+    32450649 ...): a real job's lines before its in-window acquire judge nothing now (4e2d1ef0).
+- FOUND by T2, fixed (ea877ee7, next build): the standalone VAE's row was named by the first checkpoint that loaded
+  it (`yiffInHell_yihMETLLICTETR` in `/vram`); the old VAECache did the same. Named by the VAE itself now.
+- FOUND by T2, a plan-system defect that predates 9.1: `moss_text_encode` outgrows its workspace plan by one
+  48 MiB span (plan 274,726,912 = 260.3 MiB, peak 322,909,696), 15 times on prod traffic from 12-18 15:31 to
+  12-19 03:25 and once here. Not seen by the P3 reading, which reads discards and settle results only. Being
+  read now, with every overdraft of the last day tabulated by op (below).
 - Incident during the restart's cleanup (mine, repaired): taking them for ns_test's leftovers, I removed three test
   bot LoRAs under `ns/test/` (T9's two CivitAI files, T11's trained result). Restored from the test bot's own
   copies (`~/dev/bot/data/archive/loras`, `data/lora-training`), sha256 verified, glucose re-hashed them at once.

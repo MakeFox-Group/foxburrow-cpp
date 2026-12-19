@@ -9134,6 +9134,84 @@ per the owner's build rules).
 12. Duplication re-search (the greps of the search section) on the finished tree; record the result here.
 13. Audit (Sonnet, background, all commits); fix every finding; then the one build and the tests below.
 
+#### Implementation record (2026-12-19)
+
+Steps 1-12 WRITTEN (not yet built: the one build follows the audit, step 13). Commits, in order: 6e75f7b3 (one
+HostOnlyModel), ca8e6527 (Flux2, Z-Image, diffusion Qwen3), 3171c256 (Anima, the five LTX components), 4d6a3699
+(H3, MOSS), eeede65f (upscaler; the door's unit-kind functions; policy pins on the card), 372ef1b5 (bgremover; the
+file master reader), f8d0a0d7 (vision embedder), d890fcc9 (text embedder), c09c0bdf (tagger), 1a26a229 (SDXL VAE),
+4b166353 (CLIP-L/G, UNet), 4dd7aa53 (component_model.hpp, device_module_cache.hpp deleted), 36febf92 (`*_cache` files
+renamed `*_kind`), 03d6ae27 (typed residency), b723b253 (file walks), 3d3a6f14 (header). Interleaved log fixes of
+audits 94/95: d8e1792d, 7caea13b, 67863a56. Step 13's audit (Sonnet, background) launched on all of them.
+
+Decisions taken while implementing, each against the code it replaced:
+
+- [x] **`load_name`** added to LoadSpec: the LOAD row names the file actually read (LTX's Gemma by its nvfp4/fp8
+  filename, the LTX DiT by its source file) where the label is the component's display name.
+- [x] **LTX's LoRA DiT label is `baked_label("LTX-DiT:"+mode, lora_key)`**, so the bake role (and its weight) comes
+  from the label through `ModelType::of`, as every other bake's does. `LtxAudioConnector = 93` (new number) gives the
+  audio connector its own payload, row and weight; the plan's retained key for it now carries the same subkind.
+- [x] **Unit kinds share one door**: `require_preparation_thread`, `ready_unit_or_default` / `ready_unit_named`,
+  `unit_key` (the unit's registered sha256 [+ further registered content], dtype, tag: nothing hashed for a key),
+  `prepared_is_warm`, `prepared_from_plan` (throws when absent), `model_of<M>`, `facts_of<T>` over the new virtual
+  `ModelBase::facts()`. Each kind writes only its key and its produce (`prepare_X` / `X_is_warm` / `X_on`).
+  `unit_key` keeps each kind's previous key formula, so every aux master's identity is unchanged EXCEPT where the
+  old key had hashed differently (D.7): those masters are read once more after the restart, then pooled.
+- [x] **Step 6 proven** (D.4): every upscaler GPU caller (`job.cpp:1011`, `stage_decomposers.cpp:1397`, `:1445`)
+  plans through `upscaler_resource_plans` -> `shared_model_request`, whose finish sets `prepared_models =
+  {prepared}`; the bgremover and both embedders plan through `shared_model_plans` likewise. The silent `prepare()`
+  fallback on the GPU thread was unreachable and is deleted; `prepared_from_plan` throws if a path ever lacks it.
+- [x] **The tagger's `make` hook**: `Tagger` is abstract (`make_structure()` builds the polymorphic module whole),
+  so LoadRecipe gained `make` beside `build`; `empty_module<M>()` returns null for a non-constructible M and the
+  loader throws if no structure reaches a pour or a cold load. A `Model<shared_ptr<Tagger>>` was rejected: callers
+  copying the inner pointer would escape the holder count residency's unload decline reads. The tagger's master is
+  the blueprint's own tensors (views of the file, retained), finalized; `TaggerFacts{blueprint}` feeds
+  `prepare_tagger_image`, the seat sizing and the grid plans. Its load stays LOAD_CHECKPOINT (a stage of its own
+  needs the bot's `queue_stages` ENUM first; the seat loads outside any stage run in any case).
+- [x] **The seat record lives on the card** (D.8): `Gpu::TaggerSeatRecord` (source, largest grid, plan, loaded)
+  with the failed-sizing source and the decline timestamp, under a LEAF `tagger_record_mu_` (never held across an
+  arena, pool or residency call); teardown releases it at the same point as before
+  (`Gpus::release_tagger_records`). The three function-static maps are gone. `tagger_seat_budget` takes `Gpu&`.
+- [x] **The dispatcher pinned taggers twice** (the per-card policy-pin loop and `global_tagger_cache().pin_model`):
+  one pin now. `resolve_tagger_name` uses `default_unit_name` (it repeated the "JTP-3 first" rule).
+- [x] **SDXL VAE**: standalone keys keep `VaeOverride` (the shared file's type and its 2.0 weight); the embedded
+  VAE's device master is typed `SdxlVae` (its checkpoint's pool and the plain weight, which `VaeModel::
+  evict_priority` hard-coded). Plans match by hash only, and host storage is counted once across pools, so the pool
+  move is safe. The dtype comes from the prepared bag (`PreparedSdxlWeights::vae_dtype`, decided once by the
+  dispatcher from `[vae]` and the request); `[vae]` dtypes moved into `DispatcherConfig` and the rule is inline at
+  its one site (a free function would need global state for one caller). Deleted as unused once the cache went:
+  `apply_vae_dtype` (five calls) and the pipeline's VAE dtype override, `find_vae_aux_device` (no caller),
+  `find_placement_for` and `find_aux_for_model` (callers gone), `VAECache::has_entry`, and the door's
+  `resident_on(key)` that was to replace it (no caller).
+- [x] **CLIP/UNet weight is the key's**: a baked checkpoint's components carry its baked label, so
+  `evict_priority_for` answers through the Bake role from the same `[caches] sdxl_baked_evict_priority` the pipeline
+  had been handed separately; `set_baked_evict_priority`, its member and `DispatcherConfig::sdxl_baked_evict_priority`
+  are deleted. The UNet key's label was verified equal to the row label the old code passed (baked label for a
+  bake, stem otherwise). The UNet's channels-last repack and fp8 settings/expand are the recipe's `finish`; a block
+  manifest source needs no master (the pour checks `SdxlHostBlockScope`).
+- [x] **The file master reader** (`master_from_file`, `take_file_tensor`, `master_from_module`, rules `floating_as`
+  / `every_as`) replaces every hand-written walk: `capture_file_to_host` (LoRA bag, Flux2 and Z-Image streamed DiTs),
+  LTX Gemma and source masters, H3 (dtype from the header, no tensor read to learn it), Anima DiT and VAE, MOSS VAE,
+  alias master and embedding table, the diffusion Qwen3, the SDXL standalone VAE, the training export check.
+  **Pre-existing bug fixed on the way: the Anima VAE and diffusion Qwen3 host masters were never finalized, so their
+  `bytes()` read 0** (the pool charged them nothing and the DeviceCopy's streamed total was wrong).
+- [x] **Residency by the typed kind** (duplication row 13): `resident_bytes_for(ModelSubkind, label)`. **Pre-existing
+  bug fixed: `Gpu::resident_bytes_for(family, label)` passed the label into residency's SUBKIND test, so `/taggers`,
+  `/bgremovers` and `/upscalers` never reported a `loaded_on` card.** The three listings are one handler, response
+  shapes unchanged. `foreign_family_bytes`, the hires keep-set, the embed-exclusive check and `/status`'s warm UNet
+  list read `kind` (`kind_family` from the one table). The LTX DiT's CUDA graph row, the only row registered outside
+  the loader, is typed `LtxGraph = 94`.
+- [x] **Renames**: `vae_kind`, `upscaler_kind`, `bgremover_kind`, `embedder_kind`, `tagger_kind` (.hpp/.cpp), both
+  CMake source lists.
+
+Step 12, the duplication re-search on the finished tree: no `global_*_cache`, `*_store()` or `ComponentStore`
+remains; the only `DeviceCopy materialise` is the loader's; the only bandwidth sample is the loader's; the only
+`register_model` outside the loader is the LTX graph row (typed). `component_tenant(` outside the loader remains only
+in `sdxl_checkpoint_loader.cpp:249-260`, which names Weights bags, not slots (as the Risks section foresaw). Seen
+and left: `cosmos_dit.cpp`'s RAM calibration map is the L1 in front of the shared on-disk fp8 calibration cache
+(fp8_calib_cache.hpp), a layered cache by design, not a second loader.
+
+
 #### Tests (glucose; each proves one point; minutes)
 
 Run through the real daemon and the testset runner / test bot, read the log and `GET /vram`, `GET /api/v1/status`.

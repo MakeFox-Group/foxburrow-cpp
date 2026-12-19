@@ -12448,7 +12448,34 @@ through the one rule and the one key below.
   - LOW a burrow LLM provider had its own client: `FoxBurrowHttp.ClientFor`.
   - LOW (answered, no change) the model-type row's `Supported` needs a ready model of the type: the design's.
   - NITs the shadowing name; stale comments; docs/web/api/models.md; send-back looks pruned with the job.
-- [ ] AUDIT 42 (of 150fcebf) running.
+- [x] AUDIT 42 (of 150fcebf): 3 MEDIUM, 6 LOW, 2 NIT; ALL fixed in fb25b0f4 (compiles clean):
+  - MEDIUM the Absent-everywhere ending ignored an untold burrow: the untold rule holds it too.
+  - MEDIUM (claim corrected, behaviour by the owner's Q1) a request is refused for what no online burrow has,
+    an away burrow's included; only a queued job waits for an away burrow (AwayMayRun, now also one that went
+    away before it told its inventory whole). The untold rule is: online and still telling, or unheard.
+  - MEDIUM an enabled burrow never heard from silenced every refusal, silently: ONE TEST
+    (`FoxPlacement.UnheardSinceStart`, also the picture-size check's): unheard only until a connect finds it
+    down (`FoxBurrowWorker.NeverReached`: a failed connect before it was ever reached; such a burrow is away,
+    not unknown), said once per burrow. Event-bound, no timer.
+  - LOW a sent-back LoRA the burrow never made ready was "coming" at every look: coming once per send.
+  - LOW a late look's finding leaked: the prune walks both records.
+  - LOW a bad namespace set again was not said again: the note clears on a valid value.
+  - LOW a refused namespace escaped the provider's handling: an LLMException (not marked errored, the chain
+    moves on); the client cache keyed by provider and burrow.
+  - LOW an attempt not sent by this process recorded generation 0: the burrow's present one; claim refusals
+    no longer use up a burrow's one uncounted run-time refusal (per job, per burrow, run time only).
+  - LOW (answered) the dispatch Absent records the snapshot's generation: the picture the offer was made by.
+  - NITs doc blocks back on their methods; an orphaned comment removed.
+- [ ] AUDIT 44 (of fb25b0f4) running. Engine build 95 (108407a8): ns_test 19/19.
+- [x] T10 (12-19 04:07-04:12, Arden as admin): `BurrowNamespace` test -> test2 and `/admin reload settings`
+  ("1 value(s) changed: BurrowNamespace: test → test2"): each of the five burrow sessions logged "the bot's
+  namespace is now 'test2' ... reconnecting" once, glucose's hello said `namespace='test2'`, and a LoRA-missing
+  request was then refused at once (the inventories had completed). A value that is no name ('Bad Name!'):
+  one ERROR line, every session closed ('(refused)'), every connect failed naming the reason
+  (NamespaceRefusedException, one line per failure run), and `/generate` answered "❌ No workers are available
+  to process this task." (nothing sent to the default namespace). Set back to `test`.
+- [x] Namespace isolation (part of T9): a probe LoRA (`zz_t6_probe`, 45d308de..., a copy of a small LoRA with
+  one metadata key added) in glucose's `loras/ns/test/` is listed with the `test` header and not without it.
 - Test bot on 150fcebf; the test DB's `BurrowNamespace` = `test` (the hello says `namespace='test'`),
   `LoraRescueGraceSec` row deleted.
 - [x] T1 (Arden, 12-19 03:55, on a2646e66): "❌ The following LORAs are not available: no_such_lora_zz." with

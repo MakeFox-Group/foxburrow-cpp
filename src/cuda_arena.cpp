@@ -3100,9 +3100,12 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         if (pit == private_pools_.end() || pit->second.use_count == 0) return out;
         auto& pool = pit->second;
         pool_generation = pool.generation;
-        for (auto it = pool.cached_by_size.lower_bound(bytes); it != pool.cached_by_size.end();) {
+        // The rule is tested on the aligned size, as the plan's Meta allocator asks it (blocks are carved
+        // aligned): on the raw size a 100-byte tensor would refuse the 512-byte block the plan reused.
+        const std::size_t reuse_asked = align_up(bytes);
+        for (auto it = pool.cached_by_size.lower_bound(reuse_asked); it != pool.cached_by_size.end();) {
             // (ascending: every block from here on is larger than the rule lets this request take)
-            if (!foxburrow::plan::pool_block_serves(it->first, bytes)) break;
+            if (!foxburrow::plan::pool_block_serves(it->first, reuse_asked)) break;
             const auto found = pool_blocks_.find(it->second);
             if (found == pool_blocks_.end() || !found->second.cached ||
                 found->second.span.bytes != it->first || found->second.pool != pool_id) {
@@ -3149,16 +3152,18 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         if (pool.execution_workspace)
             if (const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
                 threshold && bytes >= threshold) try {
-                // Every block of the pool the reuse rule lets serve the request, and why it could not: a growth
-                // the plan's simulation (pool_simulation.hpp, the same rule) did not make is one of these.
+                // Every block of the pool that holds the request, and why it could not serve it: a growth the
+                // plan's simulation (pool_simulation.hpp, the same rule) did not make is one of these. A block
+                // the reuse rule refuses (more than twice the request) is listed as too-large.
                 // (allocate is noexcept: a record that fails is lost, never the allocation)
+                const std::size_t asked = align_up(bytes);
                 std::string held;
                 for (const auto base : pool.blocks) {
                     const auto found = pool_blocks_.find(base);
-                    if (found == pool_blocks_.end() ||
-                        !foxburrow::plan::pool_block_serves(found->second.span.bytes, bytes)) continue;
+                    if (found == pool_blocks_.end() || found->second.span.bytes < asked) continue;
                     const auto& block = found->second;
-                    const char* state = block.live ? "live"
+                    const char* state = !foxburrow::plan::pool_block_serves(block.span.bytes, asked) ? "too-large"
+                        : block.live ? "live"
                         : block.quarantined ? "quarantined"
                         : block.retiring ? "retiring"
                         : pending_blocks_.count(base) != 0 ? "pending-events"

@@ -2750,8 +2750,9 @@ void replay_segment_schedule(const TrainDataset& dataset, int begin, int end,
 //
 // Left to grow as steps arrive, the pool depends on their order: a shape's
 // blocks serve a later, smaller shape (best fit finds each tensor a block at
-// least its size), but not a later, larger one, which grows a full set of its
-// own beside them. Three Anima buckets of one resolution came to 32 GiB that
+// least its size and at most twice it, plan::pool_block_serves), but not a
+// later, larger one, which grows a full set of its own beside them (as does
+// a shape whose tensors are less than half the size of the blocks it finds). Three Anima buckets of one resolution came to 32 GiB that
 // way against 19 GiB for the largest alone, and the segment fell back to
 // checkpointing. Replays the shapes largest first, each until it leaves the
 // pool unchanged, in a pool of its own, and returns the blocks that pool

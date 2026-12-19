@@ -732,6 +732,20 @@ item 6 (the embedder, served only by burrows not yet on this build).
     is at most half a block (it was unbounded), and some plans grow where they had counted a theft as
     reuse. Training's segment replays and the prewarm use the same pool model, so they stay exact; a much
     smaller shape (beyond 2x) no longer lives in a larger shape's blocks.
+  - **IMPLEMENTED 6538adc3; audit fixes in the next commit.** The audit found the arena testing the rule on
+    the raw request where the Meta allocator asks the 512-aligned size: a 100-byte tensor would refuse the
+    512-byte block the plan reused (any request just past a 512 multiple likewise). The arena now tests
+    `align_up(bytes)`. The growth record lists every block that holds the request, a refused one as
+    `too-large`, so a growth the rule causes stays visible. Stale index entries past the bound are left for
+    a later request of their size; each is re-validated on use (harmless). Open for the test round: the
+    template's periodic-settle detection (kSettlePeriods = 4) was tuned under the unbounded rule; a loop
+    that no longer settles costs planning time, never a wrong answer. Read the SDXL/H3 loops' settle lines
+    and the planned pools (`[execution-fit] planned=`) against today's for growth.
+  - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records
+    a minute with a 40-frame backtrace each during MOSS job 35634669's dit_sample (21 minutes, 72,459
+    records). The trace is off again (conf restored from the copy taken before it); glucose restarted at
+    11:26 without it. Rule for the next use: a threshold high enough to log only the sizes in question, and
+    only with no prod jobs on the card.
 - [ ] **E22** (FOUND 12-19, OPEN) **h3_text_encode text-only: plans of 750-762 MiB are 170.2 MiB short, every
   time** (17 stages 12-18 10:28 to 12-19 09:34, cuda:0, peak 920-932 MiB). The stage holds three 250 MiB spans
   (262,144,000) and plans counting three (906-972 MiB) fit; those miss by 0.1-0.4 MiB, also a defect (a second,

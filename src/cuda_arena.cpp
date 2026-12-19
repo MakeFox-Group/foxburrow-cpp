@@ -3121,6 +3121,13 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 return out;
             }
             pool.cached_by_size.erase(it);
+            // (the pool trace's other half: a smaller request taking a block of the traced size is invisible to
+            //  the growth record, and it is what makes the NEXT request of that size grow the pool)
+            if (pool.execution_workspace && block.span.bytes > bytes)
+                if (const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
+                    threshold && block.span.bytes >= threshold)
+                    spdlog::info("[pool-reuse] side=stage asked={} block={} stack:\n{}", bytes, block.span.bytes,
+                                 c10::get_backtrace(1, 40));
             if (auto live = lane_live_.find(block.span.base); live != lane_live_.end())
                 live->second.published = false;
             block.live = true;
@@ -3134,8 +3141,25 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         }
         if (pool.execution_workspace)
             if (const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
-                threshold && bytes >= threshold)
-                spdlog::info("[pool-growth] side=stage bytes={} stack:\n{}", bytes, c10::get_backtrace(1, 40));
+                threshold && bytes >= threshold) {
+                // Every block of the pool that would have held the request, and why it could not: a growth the
+                // plan's simulation (best fit over freed slots, pool_simulation.hpp) did not make is one of these.
+                std::string held;
+                for (const auto base : pool.blocks) {
+                    const auto found = pool_blocks_.find(base);
+                    if (found == pool_blocks_.end() || found->second.span.bytes < bytes) continue;
+                    const auto& block = found->second;
+                    const char* state = block.live ? "live"
+                        : block.quarantined ? "quarantined"
+                        : block.retiring ? "retiring"
+                        : pending_blocks_.count(base) != 0 ? "pending-events"
+                        : (!block.ready && block.stream != stream) ? "other-stream"
+                        : !block.cached ? "uncached" : "cached";
+                    held += fmt::format(" {}:{}", block.span.bytes, state);
+                }
+                spdlog::info("[pool-growth] side=stage bytes={} fitting:{} stack:\n{}", bytes,
+                             held.empty() ? std::string(" none") : held, c10::get_backtrace(1, 40));
+            }
         if (!pool.execution_workspace) lt = Lifetime::Pool;
     }
 

@@ -1254,7 +1254,7 @@ Work is engine-first within a tier so one build and one test round cover as much
   read; the KEEP injection does not stall (no cancel, so no ack would end it); bare gen/seq read only in an
   attempts entry. Audit 65 (engine eec05c3d + the test driver): a refused cancel's id not echoed or logged
   whole; the driver's checks made to prove their points (log lines, stale frames dropped). Audit 66 running.
-  BUILT 12-19 06:40: engine c4c0f727..0a78d8d5 on glucose (ns test 19/19); bot c30020e5 in Debug.
+  BUILT 12-19 06:03: engine c4c0f727..0a78d8d5 on glucose (ns test 19/19); bot c30020e5 in Debug.
   T1-T5 PASSED 12-19 (tools/testset/run_claim_fence.py, real SDXL claims, namespace fencetest):
   - T1: B took the running job up at attempt 2 (`[reclaim] ... while it runs here`); A's cancel of attempt 1
     answered `superseded`, the job ran on and B got attempt 2's result; A's cancel naming attempt 2
@@ -1272,7 +1272,23 @@ Work is engine-first within a tier so one build and one test round cover as much
   and is undone when the session ended as it was set; a declined adoption is taken back; R3 declines a job
   whose claim is being sent. NIT left: _reconcileWarned holds the attempts warned of until the next welcome
   (bounded by what the burrow lists). T9's debug line added (bot 00574034). Audit 67 running.
-  Next: T6-T10 on the test bot once audit 67 is in.
+  Audits 67-69 (bot 2610162e, ca64107b, c8a267f3): no stall on a removed or offline burrow; a session's stall
+  ends with it (escalation cancelled, teardown after FailPendingClaims, the removed path), and its
+  escalation never cuts a later or offline session; a declined adoption takes back only its own session's
+  mark; the welcome's debug line (T9) says when no list came and counts readable attempts.
+  T6 run 1 (12-19 06:22, test bot alone on glucose: test-DB workers 40, 41, 43, 47 disabled for T6-T8, to be
+  re-enabled): the claim timed out, its cancel answered `ended` (the job had finished: the injection drops
+  the waiter, so the run went on and its result was re-adopted and delivered, one picture), but the test bot
+  then logged MARK BURROW DOWN 8 s later. FAILED, two defects:
+  - the cancel's ack came back in the same millisecond, before the stall was set after it, so nothing ended
+    the stall: the stall is now set before the cancel is sent (bot ac938bfb);
+  - the delivered job's row kept worker NULL (it never started on a burrow in this process): the burrow it
+    was delivered by is now written as its worker (RecordDeliveringWorkerAsync, replacing the unused
+    SetWorker).
+  Seen on the way, outside 5.5 (to fix in order): the bot's /model menu listed the Z-Image models with "(1)"
+  available worker, while no burrow advertises the zimage capability (glucose has the files, not the cap);
+  the job was then refused "No workers are available". The menu's worker count ignores capabilities.
+  Audit 70 running; then T6 again.
 - 5.6 NuGet packages updated where safe.
 
 ### Tier 6: smaller fixes (each still a valid finding in today's code)

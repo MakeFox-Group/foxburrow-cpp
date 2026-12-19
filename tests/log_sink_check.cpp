@@ -1,14 +1,16 @@
 // log_sink_check — the segment sink's rotation (plan 8.4 T2 and T4), on a temporary directory with no daemon.
 //
-// Opens the log as the daemon does (log::open on an INI with log_keep_gib = 1: 32 MiB segments), writes a
-// raw stderr line, then spdlog lines until the sink has rotated twice, then raw stderr lines by fprintf,
-// std::cerr and write(2), and checks:
-//   T4  the raw stderr written after a rotation is in the live segment, and the one written before it is in
-//       the first (fd 2 followed the rotation, as libtorch's and the driver's writes must);
-//   T2  each closed segment ends "[log] segment continues in <the next one>", and each later one's header
-//       names the one before it (previous=...); status says no line lost and no rotation failed.
+// Opens the log as the daemon does (log::open on an INI with log_keep_gib = 1: 32 MiB segments) and writes
+// spdlog lines through two rotations, with raw stderr lines (fprintf, std::cerr, write(2)) before the first,
+// between the two, and after the second. Checks:
+//   T4  each raw line is in the segment that was live when it was written and in no other (fd 2 followed
+//       EACH rotation, as libtorch's and the driver's writes must: one rotation's move cannot hide another's);
+//   T2  each closed segment's last line is "[log] segment continues in <the next one>", the live one has no
+//       such line, the first header says previous=none and each later one names the one before it; status
+//       says no line lost, no rotation failed, no footer failed.
 // The results are said on the output the check started with (fds 1 and 2 belong to the log once it opens).
-// HOST-ONLY: no CUDA, a few seconds, about 70 MiB in the temporary directory (removed at the end).
+// HOST-ONLY: no CUDA, a few seconds, about 70 MiB in the temporary directory: removed when every check
+// passed, kept (and its path said) when one failed.
 
 #include "foxburrow/log_sink.hpp"
 
@@ -71,59 +73,84 @@ int main() {
         return 2;
     }
 
-    std::fprintf(stderr, "T4-before-rotation\n");
-    std::fflush(stderr);
-
-    // Until the second rotation: 32 MiB segments, so a little over 64 MiB of lines.
+    // Raw stderr three ways, each line naming the segment it must land in (1-based).
+    const auto raw_lines = [](int segment) {
+        const auto tag = "T4-segment-" + std::to_string(segment);
+        std::fprintf(stderr, "%s-fprintf\n", tag.c_str());
+        std::fflush(stderr);
+        std::cerr << tag << "-cerr" << std::endl;
+        const std::string raw = tag + "-write\n";
+        (void)::write(STDERR_FILENO, raw.data(), raw.size());
+    };
+    // 32 MiB segments: lines until the live segment is the `segment`th.
     const std::string payload(4000, 'x');
-    for (int i = 0; foxburrow::log::status_json().value("segments", 0) < 3 && i < 40000; ++i)
-        spdlog::info("[check] line {} {}", i, payload);
-
-    std::fprintf(stderr, "T4-after-fprintf\n");
-    std::fflush(stderr);
-    std::cerr << "T4-after-cerr" << std::endl;
-    const std::string raw = "T4-after-write\n";
-    (void)::write(STDERR_FILENO, raw.data(), raw.size());
+    int line = 0;
+    const auto write_until = [&](int segment) {
+        for (; foxburrow::log::status_json().value("segments", 0) < segment && line < 40000; ++line)
+            spdlog::info("[check] line {} {}", line, payload);
+    };
+    raw_lines(1);
+    write_until(2);
+    raw_lines(2);
+    write_until(3);
+    raw_lines(3);
     const auto status = foxburrow::log::status_json();
-    spdlog::default_logger()->flush();
 
-    std::vector<std::filesystem::path> segments;
-    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-        const auto name = entry.path().filename().string();
-        if (name.starts_with("foxburrowd-") && name.ends_with(".log") && !entry.is_symlink()) segments.push_back(entry.path());
-    }
-    std::sort(segments.begin(), segments.end());
-    expect(segments.size() >= 3, "at least three segments (" + std::to_string(segments.size()) + ")");
-    if (segments.size() >= 3) {
-        const auto live = std::filesystem::canonical(dir / "foxburrowd.log");
-        expect(live == std::filesystem::canonical(segments.back()), "the symlink names the last segment");
-        const auto first = read_file(segments.front());
-        const auto last = read_file(segments.back());
-        // T4
-        expect(first.find("T4-before-rotation") != std::string::npos, "T4: stderr before the rotation is in the first segment");
-        for (const char* marker : {"T4-after-fprintf", "T4-after-cerr", "T4-after-write"}) {
-            expect(last.find(marker) != std::string::npos, std::string("T4: ") + marker + " is in the live segment");
-            for (std::size_t i = 0; i + 1 < segments.size(); ++i)
-                expect(read_file(segments[i]).find(marker) == std::string::npos,
-                       std::string("T4: ") + marker + " is not in " + segments[i].filename().string());
+    try {
+        std::vector<std::filesystem::path> segments;
+        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+            const auto name = entry.path().filename().string();
+            // (the symlink is foxburrowd.log: no "foxburrowd-" prefix)
+            if (name.starts_with("foxburrowd-") && name.ends_with(".log")) segments.push_back(entry.path());
         }
-        // T2
-        for (std::size_t i = 0; i + 1 < segments.size(); ++i) {
-            const auto text = read_file(segments[i]);
-            const auto tail = text.substr(text.size() > 4096 ? text.size() - 4096 : 0);
-            const auto footer = "[log] segment continues in " + segments[i + 1].filename().string();
-            expect(tail.find(footer) != std::string::npos, "T2: " + segments[i].filename().string() + " ends with its footer");
-            const auto next = read_file(segments[i + 1]);
-            const auto head = next.substr(0, 4096);
-            expect(head.find("previous=" + segments[i].filename().string()) != std::string::npos,
-                   "T2: " + segments[i + 1].filename().string() + "'s header names the one before it");
+        std::sort(segments.begin(), segments.end());
+        expect(segments.size() == 3, "three segments (" + std::to_string(segments.size()) + ")");
+        if (segments.size() == 3) {
+            const auto live = std::filesystem::canonical(dir / "foxburrowd.log");
+            expect(live == std::filesystem::canonical(segments.back()), "the symlink names the last segment");
+            std::vector<std::string> texts;
+            for (const auto& segment : segments) texts.push_back(read_file(segment));
+            // T4: each raw line in its own segment and no other.
+            for (int written = 1; written <= 3; ++written)
+                for (const char* how : {"fprintf", "cerr", "write"}) {
+                    const auto marker = "T4-segment-" + std::to_string(written) + "-" + how;
+                    for (int in = 1; in <= 3; ++in) {
+                        const bool found = texts[in - 1].find(marker + "\n") != std::string::npos;
+                        const char* verdict = in == written ? " is in " : " is not in ";
+                        expect(found == (in == written), "T4: " + marker + verdict + segments[in - 1].filename().string());
+                    }
+                }
+            // T2: footers are each closed segment's last line, and only there; headers chain.
+            const std::string footer_word = "[log] segment continues in ";
+            for (std::size_t i = 0; i < segments.size(); ++i) {
+                const auto& text = texts[i];
+                const auto name = segments[i].filename().string();
+                const auto end = text.size() && text.back() == '\n' ? text.size() - 1 : text.size();
+                const auto last_line = text.substr(text.rfind('\n', end ? end - 1 : 0) + 1);
+                if (i + 1 < segments.size())
+                    expect(last_line.find(footer_word + segments[i + 1].filename().string()) != std::string::npos,
+                           "T2: " + name + "'s last line is its footer");
+                else
+                    expect(text.find(footer_word) == std::string::npos, "T2: the live " + name + " has no footer");
+                const auto first_line = text.substr(0, text.find('\n'));
+                const auto previous = i == 0 ? std::string("none") : segments[i - 1].filename().string();
+                expect(first_line.find("previous=" + previous + " ") != std::string::npos,
+                       "T2: " + name + "'s header says previous=" + previous);
+            }
         }
-    }
-    expect(status.value("lost_lines", -1) == 0, "status: lost_lines 0");
-    expect(status.value("rotation_failures", -1) == 0, "status: rotation_failures 0");
-    expect(status.value("footer_failures", -1) == 0, "status: footer_failures 0");
+        expect(status.value("lost_lines", -1) == 0, "status: lost_lines 0");
+        expect(status.value("rotation_failures", -1) == 0, "status: rotation_failures 0");
+        expect(status.value("footer_failures", -1) == 0, "status: footer_failures 0");
 
-    std::filesystem::remove_all(root);
-    say("log_sink_check: " + std::string(failures ? "FAILED" : "passed") + " (" + std::to_string(failures) + " failed)");
+    } catch (const std::exception& e) {
+        expect(false, std::string("reading the segments: ") + e.what());
+    }
+
+    if (failures)
+        say("the segments are kept in " + root.string());
+    else
+        std::filesystem::remove_all(root);
+    say("log_sink_check: " + std::string(failures ? "FAILED" : "passed") + " (" + std::to_string(failures) +
+        " failed)");
     return failures ? 1 : 0;
 }

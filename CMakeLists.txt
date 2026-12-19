@@ -838,13 +838,13 @@ target_link_libraries(foxburrowd PRIVATE
 # Host-only configuration regression checks use the same parser as the daemon.
 add_executable(config_check tests/config_check.cpp src/config.cpp src/file_publish.cpp)
 target_include_directories(config_check PRIVATE include)
-target_link_libraries(config_check PRIVATE spdlog::spdlog_header_only)
+target_link_libraries(config_check PRIVATE spdlog::spdlog_header_only nlohmann_json::nlohmann_json)
 
 # log_sink_check — the log's rotation (plan 8.4 T2, T4): footers, headers, and raw stderr following each
 # rotation, on a temporary directory. Host-only, seconds; in the default target so it cannot rot.
 add_executable(log_sink_check tests/log_sink_check.cpp src/log_sink.cpp src/config.cpp src/file_publish.cpp)
 target_include_directories(log_sink_check PRIVATE include)
-target_link_libraries(log_sink_check PRIVATE spdlog::spdlog_header_only)
+target_link_libraries(log_sink_check PRIVATE spdlog::spdlog_header_only nlohmann_json::nlohmann_json)
 
 # lora_structure_check — the uploaded-LoRA structure check (adapter_structure_error) against the verdicts of the
 # bot validator it was ported from (plan 8.5 R2). Host-only, seconds; in the default target so it cannot rot.

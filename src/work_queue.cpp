@@ -718,8 +718,7 @@ void WorkQueue::on_stage_complete(const StageId& id) {
             for (const auto& stage_id : admitted->second) {
                 const auto found = stages_.find(stage_id);
                 if (found != stages_.end() && owner->stage_consumes_request_storage(
-                        found->second.stage->op_tag(),
-                        found->second.stage->prep())) {
+                        found->second.stage->op(), found->second.stage->prep())) {
                     has_storage_consumer = true;
                     if (found->second.stage->state() != StageState::Done) {
                         storage_consumers_complete = false;

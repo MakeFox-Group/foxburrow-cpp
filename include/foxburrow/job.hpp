@@ -10,6 +10,7 @@
 #include "foxburrow/lane.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model.hpp"          // ModelRef + ModelSubkind
+#include "foxburrow/stage_op.hpp"       // StageOp (stage_consumes_request_storage)
 #include "foxburrow/pipeline.hpp"       // GenerateParams (canonical request struct)
 #include "foxburrow/urgency.hpp"       // ServiceTier (premium/free) for the urgency quad
 
@@ -144,8 +145,7 @@ public:
     // preserving request-presence metadata used by later GPU stages.
     virtual void fund_request_storage() {}
     virtual void release_request_storage() noexcept {}
-    virtual bool stage_consumes_request_storage(std::string_view,
-                                                bool preparation_stage) const {
+    virtual bool stage_consumes_request_storage(const StageOp&, bool preparation_stage) const {
         return preparation_stage;
     }
 
@@ -480,8 +480,7 @@ public:
     std::vector<std::pair<std::string, std::int64_t>> probe_shape() const override;
     void fund_request_storage() override;
     void release_request_storage() noexcept override;
-    bool stage_consumes_request_storage(std::string_view op,
-                                        bool preparation_stage) const override;
+    bool stage_consumes_request_storage(const StageOp& op, bool preparation_stage) const override;
 
     std::vector<std::shared_ptr<Stage>>
         decompose(const StageDecomposerCtx& ctx) override;

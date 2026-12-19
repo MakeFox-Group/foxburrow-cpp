@@ -1235,12 +1235,11 @@ void GenerateJob::release_request_storage() noexcept {
     for (auto& image : params_.ref_images) image.release_storage();
 }
 
-bool GenerateJob::stage_consumes_request_storage(
-    std::string_view op, bool preparation_stage) const {
+bool GenerateJob::stage_consumes_request_storage(const StageOp& op, bool preparation_stage) const {
     // SDXL enhance decodes the supplied image directly as an independent CPU
     // root so it can overlap text preparation. Every other encoded-image read
     // is inside an explicit host-preparation stage.
-    return preparation_stage || (family_ == ModelFamily::SDXL && op == "sdxl_enhance_source");
+    return preparation_stage || op.is(ModelFamily::SDXL, StageStep::EnhanceSource);
 }
 
 std::vector<std::pair<std::string, std::int64_t>> GenerateJob::probe_shape() const {

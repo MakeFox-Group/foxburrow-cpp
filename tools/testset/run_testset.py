@@ -14,12 +14,15 @@ import re
 import signal
 import subprocess
 import struct
+import sys
 from fractions import Fraction
 import tempfile
 import threading
 import time
 import uuid
 import zlib
+
+import daemon_log   # the engine log across its segments (this directory)
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
@@ -577,35 +580,32 @@ def main():
         "".join(json.dumps(job, sort_keys=True) + "\n" for job in jobs))
     RESULT_DIR = directory / "results"
     RESULT_DIR.mkdir()
-    log_path = (root / cfg["daemon_log"]).resolve()
-    with log_path.open("rb") as daemon_log:
-        start_stat = os.fstat(daemon_log.fileno())
-        daemon_log.seek(0, 2)
-        offset = daemon_log.tell()
-        manifest = {"run_id": run_id, "jobs": len(jobs), "config": dict(cfg),
-                    "log_inode": start_stat.st_ino, "log_offset": offset,
-                    "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
-        (directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
-        with tempfile.TemporaryDirectory(prefix="fb-testset-") as fixtures:
-            FIXTURE_DIR = fixtures
-            status_records, host_records = [], []
-            results = asyncio.run(run(jobs, cfg, directory / "jobs.jsonl", run_id,
-                                      status_records, host_records))
-            (directory / "host_capacity.jsonl").write_text(
-                "".join(json.dumps(record) + "\n" for record in host_records))
-            with (directory / "status.jsonl").open("w") as stream:
-                for record in status_records:
-                    stream.write(json.dumps(record) + "\n")
-        # Read only this run's append window; rotation/truncation invalidates
-        # the evidence instead of silently producing a clean count.
-        end_stat = log_path.stat()
-        # Every accepted daemon job emits lifecycle and RTT telemetry. Merely
-        # retaining the inode and old EOF is not evidence: a daemon started
-        # with another log sink used to produce an empty window that appeared
-        # valid and consequently reported zero tripwires and zero streaming.
-        valid_log = (end_stat.st_ino == start_stat.st_ino and end_stat.st_size > offset)
-        log = daemon_log.read().decode("utf-8", errors="replace")
-        (directory / "daemon.log").write_text(log)
+    log_mark = daemon_log.mark(root / cfg["daemon_log"])
+    manifest = {"run_id": run_id, "jobs": len(jobs), "config": dict(cfg),
+                "log_mark": log_mark.token,
+                "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    (directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    with tempfile.TemporaryDirectory(prefix="fb-testset-") as fixtures:
+        FIXTURE_DIR = fixtures
+        status_records, host_records = [], []
+        results = asyncio.run(run(jobs, cfg, directory / "jobs.jsonl", run_id,
+                                  status_records, host_records))
+        (directory / "host_capacity.jsonl").write_text(
+            "".join(json.dumps(record) + "\n" for record in host_records))
+        with (directory / "status.jsonl").open("w") as stream:
+            for record in status_records:
+                stream.write(json.dumps(record) + "\n")
+    # Read only this run's window, across the log's segments (daemon_log.py). A segment removed inside the window
+    # invalidates the evidence instead of silently producing a clean count; so does an empty window: every accepted
+    # daemon job emits lifecycle and RTT telemetry, and a daemon logging elsewhere used to produce an empty window
+    # that appeared valid and reported zero tripwires and zero streaming.
+    try:
+        log = daemon_log.read_since(log_mark)
+        valid_log = bool(log)
+    except daemon_log.WindowLost as lost:
+        print(f"daemon log window lost: {lost}", file=sys.stderr)
+        log, valid_log = "", False
+    (directory / "daemon.log").write_text(log)
     tripwires = [line for line in log.splitlines() if TRIPWIRE.search(line)]
     assertion_failures = []
     if not valid_log:

@@ -776,6 +776,23 @@ item 6 (the embedder, served only by burrows not yet on this build).
     every op. 4x is within 11% of each op's best: anima_vae_decode 11% (5,113 against 4,605 unbounded),
     ltx_vae_decode 10%, sdxl_vae_encode_hires 8%, the rest 6% or less. The H3/MOSS DiT and text traces were not taken (stored
     templates answered them); their 2x readings above stand until the P3 window on the 4x build.
+  - **4x ON GLUCOSE (build e7c66a3c, boot 12-19 11:55, a fresh plan store: every stage a first run).** MOSS
+    first run (diag_moss_text.ini), 8 MOSS sizes, H3 long prompt: all pass, **0 overdrafts**. Planned
+    workspace MiB, mean per op (unbounded 11:26 boot / 2x 11:36 / 4x 11:55):
+
+    | op | unbounded | 2x | 4x |
+    |---|---|---|---|
+    | h3_dit_sample | 1822 | 2166 | 1914 |
+    | h3_text_encode | 868 | 388 | 384 |
+    | h3_vae_decode | 722 | 706 | 694 |
+    | h3_audio_decode | 196 | 218 | 196 |
+    | moss_vae_decode cuda:0 | 390 | - | 412 |
+    | moss_dit_sample | 850 | 855 | 857-864 |
+    | moss_text_encode | 262 | 176 | 176 |
+
+    H3 total (the four stages): 3,608 unbounded, 3,478 at 2x, 3,188 at 4x. **E21 CLOSED** on these runs;
+    the P3 readings on this build are the proof over hours of traffic (any overdraft reopens it, and E22 is
+    read in the same windows).
   - **E23 (NEW, 12-19): a never-split pool is well over its live peak, whatever the bound.** Unbounded, the
     pools above are 1.26x (sdxl_vae_encode_hires, 3,290 against 2,619) to 2.14x (anima_vae_decode, 4,605
     against 2,151) their ops' live peak, 1.5x in total (19,832 against 12,842); at 4x, up to 2.4x (anima

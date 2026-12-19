@@ -1313,6 +1313,29 @@ Work is engine-first within a tier so one build and one test round cover as much
   claim's answer dropped, no job ever has a Worker): added INJ_LOSTACK_ORPHAN (FOX_DEBUG; only the first
   claim's answer dropped, the attempt left, the job steered off the burrow for 2 min), and sucrose re-enabled
   for the test bot.
+  T8 runs 1-4 found defects, each fixed before the next run:
+  - run 1 (06:42): R2 cancelled the orphan (`outcome=cancelled`), but glucose's failed result for that
+    attempt failed the JOB: SetError cancelled sucrose's running copy and retried it (one wasted run, one
+    retry spent). Fixed (bot 33b0b760, then reworked through audits 71-75, bot 337d5824, 74e75373,
+    b632ccc1, 187a9b55, e7cc638f): a terminal frame (failed result, failed or cancelled job event) is the
+    job's only when it is of the attempt the job runs here now. Decided on the job's side-effect chain before
+    anything is noted against the job (IsJobsAttemptAsync: a named frame waits for its own claim's promotion,
+    bounded, then needs the job PROCESSING here on that attempt; an older engine's unnamed frame needs the
+    job running here now), an older named attempt dropped at once (OfOlderAttempt), the change fenced by
+    SetError's attempt expectation, a GPU fault never dropped; the cleanup of a frame that is not the job's
+    removes only that exact object's stale entry, under the job lock (BurrowTasks.RemoveFrom, documented as
+    the registry's stale-entry door).
+  - run 2 (06:46): the first claim went to sucrose, whose result came while its claim went unanswered;
+    the dispatcher then offered the delivered job to glucose, which ran it again. Fixed (bot 113e57db, and
+    74e75373 at the loop top): the dispatcher offers only a job still PENDING/ERROR.
+  - runs 3-4: the first claim went to sucrose (an older engine, whose attempts are not listed), then R3
+    adopted the orphan before the replacement was placed: test injections added (FOX_DEBUG; the first claim
+    goes to a burrow that lists attempts, R3 leaves an INJ_LOSTACK_ORPHAN job for R2).
+  T8 PASSED 12-19 07:04 (run 5, job 990011747): glucose's claim at attempt .2 unanswered and left there;
+  the job placed on sucrose at .3; within 30 ms glucose's status listed .2 and R2 logged `replaced by
+  attempt 1797685403.3 on burrow 43; cancelled there`; glucose `[cancel] ... outcome=cancelled`; its failed
+  result dropped (`older than the one it runs ... not the job's failure`); the job FINISHED on sucrose,
+  row worker 43, retry_count 0, one picture.
 - 5.6 NuGet packages updated where safe.
 
 ### Tier 6: smaller fixes (each still a valid finding in today's code)

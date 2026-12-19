@@ -1183,6 +1183,31 @@ Work is engine-first within a tier so one build and one test round cover as much
   - A detached claim that has not started when its session begins closing is not run (its answer cannot be
     sent); the bot fails its waiter on the disconnect and cancels the attempt on the next session (§5).
   - Status frames are sent per namespace (status_namespaces + broadcast_namespace, the inventory's own way).
+  Audit 58 (12-19; the cancel guarantee holds: no path lets a cancel naming E touch attempt F). Every finding
+  fixed in the next engine commit:
+  - MEDIUM, detached claims parked handler-pool threads: each blocks on the burrow-wide admission mutex, up to
+    4 per session, so a burst could hold every thread the sessions' frame orders (cancel, acks) run on. Detached
+    work now runs on ONE strand of the pool (ws_detached_strand): claims serialise on the admission lease
+    anyway, so this costs no parallelism and holds at most one thread. Each claim checks its deadline at entry,
+    so a queue of stale claims is answered `expired` at once.
+  - MEDIUM, a REST cancel naming an attempt answered 404 when the job was not here, so it could never fence:
+    the cancel is now handled before the existence gate (a bare DELETE of an absent job stays a 404).
+  - LOW, scope=current (and a bare REST DELETE) released a finished job's kept result: it now only cancels what
+    runs, and answers Ended for a finished job.
+  - LOW, a floor a cancel raised above a live attempt F lost F's record at F's terminal (no outbox record, kept
+    result unlisted): ClaimFloor now carries `retired` (the accepted attempt whose terminal retired it, with its
+    ns and durability) beside `through`; a cancel naming the retired attempt releases its kept result; a floor
+    raised again keeps the retired record.
+  - LOW, OwnershipView torn read: a job in both the live walk and the kept list is listed kept only; one whose
+    terminal was handled between the walk and the fence lock is listed as the walk found it (its terminal is
+    in the outbox the same frame carries).
+  - LOW, `reply_within_ms` overflow: read as any number, held to one hour.
+  - LOW, integer-only epochs on a claim: kept (cancel was already strict; the bot writes integers); the
+    bad_frame answer now names the job and says why.
+  - NITs: superseded refusals are sent after the fence lock is let go (fenced_above + refuse_superseded);
+    run_detached throws if a frame detaches twice, and work a frame detached is dropped if its handling
+    throws; the take-up comment names `expired`. Timing (`queued_ms`/`handled_ms`) is on every answer to a
+    well-formed claim; a malformed frame's bad_frame and submit_inflight answers carry none.
   Bot steps 8-11 next.
 - 5.6 NuGet packages updated where safe.
 

@@ -689,6 +689,26 @@ item 6 (the embedder, served only by burrows not yet on this build).
   are still driven by new sizes, R3 coverage filling), and this daemon is replaced by the 9.1 build now compiling
   (plan-missed-items 9.1), which opens the next window.
 
+- **GAP IN THE P3 READING, found 12-19 (plan-missed-items 9.1, T2): it read discards and settle results only.**
+  A stage that outgrows its plan logs `[execution-overdraft] ... finished N byte(s) over plan` and is admitted
+  on the card's spare room: a wrong answer the reading never saw. The reading (`p3read.py`, scratch) now also
+  takes the daemon's log files and prints overdrafts per op (stages over plan of stages planned, median and max
+  over). Every overdraft is a defect, as a discard is. Tabulated by boot over 12-17 13:32 to 12-19 10:00 (glucose):
+  h3_text_encode (E22), moss_text_encode (E21), h3_dit_sample (1-16 MiB, 1-4 stages a boot on 12-17/18 builds;
+  none on the 12-19 builds: re-read in the next window before it is closed as fixed).
+- [ ] **E21** (FOUND 12-19, OPEN) **moss_text_encode: the first run per card after a boot carves one 48 MiB
+  workspace block more than its plan** (plan 274,726,912, peak 322,909,696; every later run fits at 272,913,408).
+  Reading so far is in plan-missed-items 9.1's T2 findings: every large span is a W4A8 weight expanded to int8
+  and its transposed copy; the extra block is the MLP's second projection's transposed copy, so a freed 48 MiB
+  block was taken or held between its free and that request on the first run only. The planner's
+  `PoolSimulation` and the arena's pool are both best fit, no split. fe0dee3d's trace names the cause
+  (`[pool-reuse]` for a smaller request taking a traced-size block, and every fitting block's state at a growth).
+- [ ] **E22** (FOUND 12-19, OPEN) **h3_text_encode text-only: plans of 750-762 MiB are 170.2 MiB short, every
+  time** (17 stages 12-18 10:28 to 12-19 09:34, cuda:0, peak 920-932 MiB). The stage holds three 250 MiB spans
+  (262,144,000) and plans counting three (906-972 MiB) fit; those miss by 0.1-0.4 MiB, also a defect (a second,
+  small term). Vision-path plans (800-1040) fit exactly, apart from one 189.5 MiB at plan 1012.8 (12-18 00:30). A
+  short text-only prompt reproduces it on every run: the first test of the build carrying fe0dee3d.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

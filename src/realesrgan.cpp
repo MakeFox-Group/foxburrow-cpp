@@ -2,7 +2,6 @@
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/plan_access.hpp"
 
-
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>

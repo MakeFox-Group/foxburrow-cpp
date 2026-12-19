@@ -61,8 +61,8 @@ ContentKey sdxl_clip_streamed_key(ContentKey resident);
 // bake EVERY time the stack flips. Keyed variants make the second visit a
 // resident hit.
 //
-// Baked variants carry evict_priority 0.10 (they are first out under pressure)
-// and an unbounded keyspace, so they must never live in a `forever` pool.
+// Baked variants carry evict_priority 0.10 (first out of the host pool under
+// pressure; a card weighs nothing) and an unbounded keyspace, so they must never live in a `forever` pool.
 //
 // At-output LoRA is deliberately NOT part of the key: it is derived state on a
 // device copy with replace-per-slot semantics, and keying on it would give two

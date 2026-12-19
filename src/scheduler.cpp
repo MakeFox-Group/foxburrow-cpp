@@ -1134,7 +1134,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // pending_work() at different instants on the driver thread while runner threads mutate residency/
     // busy state, so a card can flip busy/full between the gate check and the eviction-cost math →
     // transient mis-placement / a little extra eviction. NOT snapshotted on purpose: admission
-    // re-checks downstream (admit_activation + with_oom_recovery is the physical fence), so any
+    // re-checks downstream (the placement reservation and the stage's resource plan are the physical fence), so any
     // mis-score self-corrects on the next round. A per-candidate snapshot would only tighten cosmetics.
     //
     // For the occupancy term below: how many lanes share a card, and the queued stages' next uses

@@ -162,8 +162,8 @@ namespace {
 // so a checkpoint switch reuses the stock encoders instead of re-loading them and
 // the scheduler's cross-checkpoint residency credit reflects a real reuse. The UNet
 // stays per-pipeline (its payload is unique — never shares). NOTE deviation from
-// register_load: no with_oom_recovery wrapper here (as the VAE kind — the placement
-// reservation covers the load; a true OOM propagates to the caller's recovery).
+// register_load: no OOM-recovery wrapper here (as the VAE kind — the placement
+// reservation covers the load; a true OOM propagates to the caller).
 
 // WAIT OUT AN IN-FLIGHT RETIREMENT before retrying a missed load pin.
 //

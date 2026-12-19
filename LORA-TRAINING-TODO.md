@@ -679,7 +679,7 @@ job must (`job.hpp:248-250`):
   2. register with
      `residency_of(dev).adopt(ComponentTenancy{label=job label,
      family="sdxl"|"anima", subkind="train_state", tenant, payload, bytes,
-     evict_priority, unload})` (`residency.cpp:86-113`);
+     unload})` (the row's evict_priority was removed 12-19: a card weighs nothing) (`residency.cpp:86-113`);
   3. pin through the stage's `TenancyPins::adopt` (`residency.hpp:374-385`).
 - `tenant = "train:" + job + "@" + attempt`.
   `payload = payload_hash_of("train-state:" + job + "@" + attempt)`: unique to

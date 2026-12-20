@@ -1205,8 +1205,12 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
      settle_pending's note (51 reclaims, 0 MiB recovered) came from evictions that were not band-backed.
      **FIX:** after each eviction, the arena's pending frees are settled NON-BLOCKING (a fired event is a query,
      none is waited on), so the cover shows what the eviction released and the loop stops there; nothing is
-     credited that was not released and passed its fences. Verified by the LTX targeted set (the evictions stop
-     at the first component that covers the need).
+     credited that was not released and passed its fences. Its limit, by the no-wait rule (settle_pending's
+     note): a block whose event has not fired yet (a component still in use on its stream) is not counted, so an
+     eviction during such use can still take one tenant more than it needs; mitigated, not closed for that case.
+     AUDIT of 6cf3587f: never blocks, only fired events release, settled blocks are admissible at once, lock
+     order unchanged. TO VERIFY on glucose: the LTX targeted set's evictions stop at the first component that
+     covers the need (running).
   2. THE GRANULE SHORTFALL (FIXED in the next build): the plan's ring bytes (streaming_ring_bytes:
      tensor-aligned entries) were admitted as bytes, but the card funds whole granules: a ring span of S bytes
      covers up to ceil(S / g) + 1 granules. The ring's own comment records the same on maltose (12-08, 4 MiB

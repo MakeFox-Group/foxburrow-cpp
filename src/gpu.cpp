@@ -727,8 +727,8 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
             (void)arena->reap_free_slots();
             (void)arena->settle_pending();
         }
-        // (with what it covers after, against the need, and where the card's bytes are: an eviction whose release
-        //  the cover does not show is what takes every warm LTX component for one ask, E27, open)
+        // (with what it covers after, against the need, and where the card's bytes are: the record that found E27's
+        //  cause, pending frees an eviction did not settle; kept to say at once if a release goes uncounted again)
         if (bytes) {
             const auto* arena = card.arena();
             const auto space = arena ? arena->space_stats() : fb::VmmSpace::Stats{};

@@ -1199,6 +1199,14 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   its caller rebuilds. Now the throw site names the word: none for the refusal (`probes` counts it), "unbuilt"
   for PlanNotBuilt, "threw" for the rest; the answer share's denominator leaves "unbuilt" out (the miss is asked
   again once built). The count runs in a destructor that cannot throw (bea133ff).
+  AUDIT 3 (of 4afedfe7; all fixed): "threw" still took (MEDIUM) PlannedBeforePreparation and
+  AheadAllocationRefused, which a stage planned ahead of its weights or allocation throws and its caller plans
+  again (scheduler_driver's ahead builds and probes), and (LOW) a PlanProbeRefused thrown by a builder inside the
+  request. Naming words at throw sites kept missing cases, so the count moved to one place: plan_stage is now a
+  wrapper that catches, names the exception by its type (end_word: none for PlanProbeRefused, "unbuilt",
+  "unprepared", else "threw"), counts it when the request was past the probe's checks and had not logged, and
+  rethrows; plan_stage_counted is the old body. The count cannot replace the request's own exception (a failed
+  count is dropped). The answer share's denominator leaves "unbuilt" and "unprepared" out.
 
 - [x] **E27** (CLOSED 12-20 00:3x: both parts fixed and verified on glucose, 6cf3587f + 5497497b) (FOUND 12-19 23:32 on glucose, the LTX ancestral targeted set, a tripwire): an LTX text encode's
   45 MiB streaming ring was REFUSED on a card packed to its budget ("funding the span and its edge granules

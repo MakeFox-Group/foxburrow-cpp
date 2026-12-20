@@ -381,13 +381,15 @@ struct PlanOpStats {
     //  a probe is sent to sizes no template covers yet, so its traces are not traffic's. A trace is counted once,
     //  by the thread that leads its single flight; a request that waited on another's flight says so in its
     //  outcome ("trace-shared"). A job's stage planned ahead of its inputs (PlanAheadScope) is a job's.
-    //  Every request's outcome, by who asked, is its [plan] line's word, or, when it ended in an exception,
-    //  "unbuilt" (PlanNotBuilt under PlanNoTraceScope: a normal miss its caller rebuilds) or "threw" (an error):
+    //  Every request's outcome, by who asked, is its [plan] line's word, or, when it ended in an exception, the
+    //  word plan_stage names it by (end_word): "unbuilt" (PlanNotBuilt under PlanNoTraceScope), "unprepared"
+    //  (PlannedBeforePreparation, AheadAllocationRefused: planned ahead of its weights or allocation), each a
+    //  miss its caller plans again, else "threw" (a failure):
     //  answered with no trace: "template", "memo", "exact-memo", "book"; answered and verified by a trace:
     //  "template+verify", "template+check", "exact-memo+check", "exact-memo+mismatch"; traced: "trace",
     //  "trace-shared", "exact", "exact-unshared". The P3 reading's answer share is jobs' answered-with-no-
-    //  trace over jobs' outcomes less "unbuilt" (a miss asked again once built). A probe refused
-    //  (PlanProbeRefused) is counted in `probes` only.)
+    //  trace over jobs' outcomes less "unbuilt" and "unprepared" (misses asked again). A probe refused
+    //  (PlanProbeRefused, wherever thrown) is counted in `probes` only.)
     std::vector<std::pair<std::string, std::uint64_t>> probe_traces, job_outcomes, probe_outcomes;
 };
 // For tests and the log: the cache's counts.

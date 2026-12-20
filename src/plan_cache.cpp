@@ -751,7 +751,8 @@ public:
         auto& counts = PlanProbeScope::current() ? record.probe_traces : record.full_traces;
         ++counts[std::string(word_of(kTraceReasonWords, kind))];
     }
-    // A request's outcome (its [plan] line's word, or "threw"), by who asked (E28). Called with an entry's lock
+    // A request's outcome (its [plan] line's word, or the word plan_stage names its exception by: end_word), by
+    // who asked (E28). Called with an entry's lock
     // held at most (entry first, then mu_, as everywhere).
     void count_outcome(const PlanRequest& request, std::string_view outcome, bool probe) {
         std::lock_guard lock(mu_);
@@ -1347,7 +1348,54 @@ std::string key_tag(const std::string& memo_key) {
 
 PlanCacheStats plan_cache_stats() { return Cache::instance().stats(); }
 
+namespace {
+
+// How a request ended, for its outcome count (E28): `counted` once it is past a probe's checks (a probe refused
+// before is counted in `probes`), `logged` once its [plan] line has counted its outcome word.
+struct PlanEnd {
+    bool counted = false, logged = false;
+};
+
+// The word a request that ended in `e` is counted under (E28 audits 2-3): what its caller recovers from is
+// named apart from errors, so "threw" is a failure and the answer share's denominator can leave the rest out.
+std::string_view end_word(const std::exception& e) {
+    if (dynamic_cast<const PlanProbeRefused*>(&e)) return {};   // (a refusal: `probes` counts it)
+    if (dynamic_cast<const PlanNotBuilt*>(&e)) return "unbuilt";   // (PlanNoTraceScope: rebuilt by its caller)
+    // (a stage planned ahead of its weights or its allocation: planned again when ready)
+    if (dynamic_cast<const PlannedBeforePreparation*>(&e) || dynamic_cast<const AheadAllocationRefused*>(&e))
+        return "unprepared";
+    return "threw";
+}
+
+std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, PlanEnd& end);
+
+}  // namespace
+
 std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
+    PlanEnd end;
+    const auto count = [&](std::string_view word) {
+        if (!end.counted || end.logged || word.empty()) return;
+        // (counted while the request's exception is handled: a count that cannot be made (out of memory) is
+        //  lost, never put in place of the request's own exception)
+        try {
+            Cache::instance().count_outcome(request, word, PlanProbeScope::current() != nullptr);
+        } catch (...) {
+        }
+    };
+    try {
+        return plan_stage_counted(request, end);
+    } catch (const std::exception& e) {
+        count(end_word(e));
+        throw;
+    } catch (...) {
+        count("threw");
+        throw;
+    }
+}
+
+namespace {
+
+std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, PlanEnd& end) {
     auto& cache = Cache::instance();
     const auto begin = std::chrono::steady_clock::now();
     const auto& key = request.key.text();
@@ -1391,30 +1439,10 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     std::size_t evaluated_variant = 0, evaluated_of = 0;   // (the answering variant, of those tried in order)
     // (why a full trace ran: its kind, with R3's missing entry or the variants' refusals; on the outcome line)
     std::string trace_reason;
-    // (a request that ends in an exception is counted by who asked under the word its throw site set: "unbuilt"
-    //  (PlanNotBuilt under PlanNoTraceScope, a normal miss its caller rebuilds), else "threw" (a trace that
-    //  failed, an error); none for a probe refused here, which `probes` counts. So the outcomes sum to the
-    //  requests past the probe's checks: E28 audit.)
-    bool logged = false;
-    std::string_view ended = "threw";
-    struct EndCount {
-        const bool& logged;
-        const std::string_view& ended;
-        const PlanRequest& request;
-        bool probe;
-        int exceptions = std::uncaught_exceptions();
-        ~EndCount() {
-            if (logged || ended.empty() || std::uncaught_exceptions() <= exceptions) return;
-            // (run while the request's exception unwinds: a count that cannot be made (out of memory) is lost,
-            //  never a second exception out of a destructor)
-            try {
-                Cache::instance().count_outcome(request, ended, probe);
-            } catch (...) {
-            }
-        }
-    } end_count{logged, ended, request, probe != nullptr};
+    // (past the probe's checks: from here a request that ends in an exception is counted by plan_stage, E28)
+    end.counted = true;
     const auto log = [&](std::string_view outcome) {
-        logged = true;
+        end.logged = true;
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
         auto evaluated = evaluation_ms >= 0 ? fmt::format(" eval_ms={:.3f} variant={}/{}", evaluation_ms,
                                                           evaluated_variant + 1, evaluated_of)
@@ -1462,19 +1490,14 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         exact = exact || entry->exact_only;
     }
     // (a probe covers templates: an exact trace it would throw away covers nothing)
-    if (probe && exact) {
-        ended = {};   // (a refusal: `probes` counts it)
-        throw PlanProbeRefused("exact_tier");
-    }
+    if (probe && exact) throw PlanProbeRefused("exact_tier");
     if (exact) {
         if (PlanNoTraceScope::active()) {
             // (no trace here and no check: a remembered exact plan, or none yet)
             const bool unshared = cache.unshared(memo_key);
             const auto memo = unshared ? std::nullopt : cache.memo(memo_key, kind);
-            if (!memo || !(memo->generation == 0 || memo->traced)) {
-                ended = "unbuilt";   // (its throw; a book's answer logs "book")
+            if (!memo || !(memo->generation == 0 || memo->traced))
                 return unbuilt(request, memo_key, log, std::nullopt, unshared);
-            }
             log("exact-memo");
             return finished(request, memo->plans);
         }
@@ -1610,10 +1633,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     if (PlanNoTraceScope::active()) {
         // (the memo only: a variant's evaluation prepares operators, slow, and its answer may want
         // verification; a plan worker's build is what answers otherwise, Stage::resource_plans_for_inputs)
-        if (!answer) {
-            ended = "unbuilt";   // (its throw; a book's answer logs "book")
-            return unbuilt(request, memo_key, log, generation, cache.unshared(memo_key));
-        }
+        if (!answer) return unbuilt(request, memo_key, log, generation, cache.unshared(memo_key));
         log("memo");
         return finished(request, std::move(*answer), AnswerKind{generation, answer_traced});
     }
@@ -2151,6 +2171,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     log(used ? "template" : "memo");
     return finished(request, std::move(*answer), AnswerKind{generation, answer_traced});   // (false for a variant's)
 }
+
+}  // namespace
 
 // ---- plan_each: several requests at once ------------------------------------------------------------------
 

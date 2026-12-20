@@ -683,15 +683,20 @@ std::vector<std::string> vram_map_lines(int device) {
 // none: it must not walk the work queue from inside a claim. Applied after the
 // video-active override on purpose: a queued stage's certain need outranks that
 // preference.
+// What an eviction's stop condition counts as covered: the arena's admissible bytes with backing awaiting fences
+// (or the ledger's free bytes without an arena). One measure for the target and the stop: a target built on
+// another measure evicts the difference between the two as well (E27).
+static std::size_t eviction_covered(const Gpu& card) {
+    const auto* arena = card.arena();
+    return arena ? arena->admissible_after_fences() : card.available_bytes();
+}
+
 static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
                                       const std::unordered_set<TenantId>& keep,
                                       std::size_t* held_bytes = nullptr,
                                       const UpcomingComponentUses* upcoming = nullptr) {
     if (held_bytes) *held_bytes = 0;
-    const auto covered = [&] {
-        const auto* arena = card.arena();
-        return arena ? arena->admissible_after_fences() : card.available_bytes();
-    };
+    const auto covered = [&] { return eviction_covered(card); };
     if (covered() >= need) return 0;
     const auto snap = card.residency_snapshot();
     auto& demand = DemandTracker::instance();
@@ -771,9 +776,9 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
     if (!Gpus::initialised()) return 0;
     Gpu& card = Gpus::instance().card(cuda_dev);
     if (!card.has_residency()) return 0;
-    // Target = current free + the ask: evict_unpinned_for early-exits on
-    // available_bytes() >= need, so the ask is expressed beyond what is
-    // already free. Empty keep set: accepted work outranks every warm
+    // Target = what is covered now + the ask: evict_unpinned_for stops once
+    // eviction_covered() reaches its need, so the ask is expressed beyond what
+    // is covered on that same measure. Empty keep set: accepted work outranks every warm
     // tenant (owner ruling R3); pins still refuse on their own.
     // Honor the executing stage's about-to-pin keep set (audit C10): the
     // reserve path publishes it for exactly its make_room window, closing
@@ -783,8 +788,11 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
     const StageCtx* sc = current_stage_ctx();
     const std::unordered_set<TenantId> empty_keep;
     const auto& keep = (sc && sc->keep) ? *sc->keep : empty_keep;
+    // (the ask beyond what is covered NOW, on the measure the eviction stops on: a target of available_bytes()
+    //  + need evicted the gap between the ledger's and the arena's free bytes too -- 5,217 MiB for a 45 MiB ring,
+    //  glucose 12-19 23:32, E27)
     const std::size_t freed =
-        evict_unpinned_for(card, card.available_bytes() + need, keep);
+        evict_unpinned_for(card, eviction_covered(card) + need, keep);
     // SOFT-REAP the slots the eviction just emptied (audit follow-up): an
     // evicted weight slot's granules only become harvest fodder once the
     // slot VACATES — without this the freed bytes sat occupied-by-nothing

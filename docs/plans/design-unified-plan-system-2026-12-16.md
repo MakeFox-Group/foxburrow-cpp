@@ -1122,6 +1122,14 @@ item 6 (the embedder, served only by burrows not yet on this build).
       segment q to its free in segment q + k, and all are packed together (the loop's block is that packing's
       extent, no rotation area). This is decision 1's greedy over the loop's own flat order, which offset_pack.py
       measured within 0.7% of the live peak.
+      **READING 4 (12-19 23:3x, glucose on 0e408430, decision 10b; upscale set 8/8; LTX set 2/2 jobs ok but one
+      tripwire, E27):** 214 checks, 0 overlaps, settle 197/0/0/0, 0 `[plan]` errors. Region over the TRUE live
+      peak: sdxl vae_decode +0.6% (was +44%), sdxl vae_encode +0.2% (was +12%), moss_vae_decode +0.2%,
+      moss_hires_encode 0.0%, moss_text_encode +0.6%, moss_init_latent 0.0%; moss_dit_sample +42.5% (worst
+      1.45, 123 checks of prod traffic: its middle loops' carried classes made in head passes or freed in tail
+      passes keep rotation areas: next). Against the never-split pool: -21.1% in total (sdxl vae_decode -40%,
+      moss_text_encode -43%, moss_hires_encode -37%, moss_vae_decode -30%, sdxl vae_encode -25%, moss_dit_sample
+      -16%).
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.
@@ -1160,6 +1168,21 @@ R3 traces each served by a further variant. (The reading's per-hour deltas acros
 counters restart with the daemon; it now reads one daemon's window at a time.) No item closed: items 3, 4, 5, 8, 9,
 11, 12 need hours of 0 discards with the trace rate settled on serving traffic, and E21/E22 are open defects.
 
+- [ ] **E27** (FOUND 12-19 23:32 on glucose, the LTX ancestral targeted set, a tripwire): an LTX text encode's
+  45 MiB streaming ring was REFUSED on a card packed to its budget ("funding the span and its edge granules
+  passes the budget", held 32,270,974,976 > budget 32,266,780,672: 4 MiB = two 2 MiB granules), then the ring's
+  designed recovery evicted 5,217 MiB (a 320 MiB MOSS VAE and a 4,897 MiB SDXL UNet) and was served; the job
+  passed. Two defects:
+  1. OVER-EVICTION (FIXED in the next build): `vmm_immediate_reclaim` asked `evict_unpinned_for` for
+     `available_bytes() + need` (the ledger's free bytes) while the eviction stops on the arena's
+     `admissible_after_fences()`: the gap between the two measures was evicted as well. Now one measure for the
+     target and the stop (`eviction_covered`), so a 45 MiB ring evicts what covers 45 MiB.
+  2. THE GRANULE SHORTFALL (OPEN, next): the plan's ring bytes (streaming_ring_bytes: tensor-aligned entries)
+     are admitted as bytes, but the card funds whole granules: a ring span of S bytes covers up to
+     ceil(S / g) + 1 granules. The ring's own comment records the same on maltose (12-08, 4 MiB short, five jobs
+     failed before the recovery existed). Fix to design: the ring's charge in the plan at its granule cost
+     (the card's granule, known where resource_plans has its card), so admission never commits a ring the card
+     cannot fund; the recovery then never runs on a planned ring.
 - [ ] **E26** (FOUND 12-19 23:12 on glucose, the P3 reading of 23:3x; FIX in the next build): ltx_dit_sample's
   template discarded twice ("operator aten::randn_like has no shape rule"): the LTX sampler's stochastic steps
   (ltx_pipeline.cpp:1133, 1185) call torch::randn_like, which plan_rules.cpp did not list. A fresh tensor of its

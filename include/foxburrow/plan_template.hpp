@@ -266,6 +266,11 @@ public:
     // R3's entries (§4): the division nodes and loops whose facts a job's signature records.
     const std::vector<ExprId>& division_nodes() const noexcept { return divisions_; }
 
+    // E23's measurement: true for the first caller only, so a variant's static offsets are checked by one
+    // every-pass replay (its first fresh answer), besides the settle checks that replay every pass anyway.
+    bool claim_offset_check() const noexcept { return !offsets_claimed_.exchange(true, std::memory_order_relaxed); }
+    mutable std::atomic<bool> offsets_claimed_{false};
+
     // Serialisation support (plan_store.hpp).
     PlanVariant() = default;
     // The store's name for this variant's body, the SHA-256 of its encoding: set once, by the reader that

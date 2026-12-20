@@ -1683,11 +1683,12 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     // can fail for the card's reasons): it asks for the trace, whose R4 decides, and is said and counted.
     std::optional<std::vector<StageResourcePlan>> unskipped;   // (a differing settle check's every-pass answer)
     std::string settle_diff;   // (a proven disagreement: discards the variant)
-    // The same every-pass replay checks the answer's static offsets (E23 ALGORITHM 8 step 5) on every fresh answer,
-    // a skipping one or not: a measurement until the run takes the offsets (E23 step 9), so its defect is counted
-    // and said, never a reason to trace or discard.
-    if (answer && used && verify.empty() && !check_due) {
-        const bool settle_due = answer_skipped > 0;
+    // The same every-pass replay checks the answer's static offsets (E23 ALGORITHM 8 step 5): on every settle check,
+    // which replays every pass anyway, and once per variant besides (its first fresh answer: claim_offset_check),
+    // so an answer that skipped nothing pays it once a variant, not once a size. A measurement until the run takes
+    // the offsets (E23 step 9): its defect is counted and said, never a reason to trace or discard.
+    const bool settle_due = answer_skipped > 0;
+    if (answer && used && verify.empty() && !check_due && (settle_due || used->claim_offset_check())) {
         const auto settling = std::chrono::steady_clock::now();
         const auto prepared_before = operator_preparation_ms();
         std::string threw;
@@ -1699,6 +1700,11 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                                        true);
             offsets = std::move(full.offsets);
             offset_error = std::move(full.offset_error);
+            if (!settle_due && !full.applies)
+                // (the answer applied: an every-pass replay of the same bindings that does not is a defect, said)
+                spdlog::warn("[plan] family={} op={} cuda={} {}: the offsets' every-pass replay does not apply where "
+                             "the answer did: {}", request.key.family(), request.key.op(), request.key.cuda_index(),
+                             request.detail, bounded_text(full.reason, 400));
             if (settle_due) {
                 refused = !full.applies;
                 auto diff = refused ? "the unskipped replay does not apply: " + full.reason
@@ -1725,9 +1731,12 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 else if (!settle_diff.empty()) ++cache.stats_.settle_differences;
                 record.settle.add(std::max(0.0, ms));
             }
-            if (threw.empty()) {
+            // (a check: an evaluation that placed instances or found the offsets defective; one that planned no
+            //  simulation checked nothing and is not counted)
+            if (threw.empty() && (!offsets.empty() || !offset_error.empty())) {
                 ++cache.stats_.offset_checks;
                 ++record.offsets.checks;
+                if (!settle_due) record.offsets.ms += std::max(0.0, ms);
                 for (const auto& o : offsets) {
                     record.offsets.region += static_cast<double>(o.region);
                     record.offsets.pool += static_cast<double>(o.pool);

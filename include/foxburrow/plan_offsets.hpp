@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -76,7 +77,7 @@ public:
     const std::string& error() const noexcept { return error_; }
 private:
     const OffsetPlan& plan_;
-    std::vector<std::pair<std::size_t, std::size_t>> live_;   // (offset, bytes), sorted by offset
+    std::map<std::size_t, std::size_t> live_;   // offset -> bytes
     std::uint64_t checked_ = 0;
     std::string error_;
 };

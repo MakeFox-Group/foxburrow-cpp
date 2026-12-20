@@ -1059,8 +1059,19 @@ item 6 (the embedder, served only by burrows not yet on this build).
       numbers, `OffsetChecker` on the every-pass replay the plan cache now runs for every fresh answer (the
       settle check's replay, also for answers that skipped nothing); GET /plan per op `offsets` {checks, errors,
       region_mib, pool_mib, peak_mib} and `offset_checks` / `offset_errors`. The run does not take the offsets
-      until 0 errors and the region against the pool are read on glucose's traffic (closes 8; then 9). Audit
-      running.
+      until 0 errors and the region against the pool are read on glucose's traffic (closes 8; then 9).
+      AUDIT of 2af1ac16 (12-20), all fixed before any build: (HIGH) a site in a loop below the rotating loop's
+      middle body got 1 copy (its own body is not the middle: the test is now the site's ancestor at that depth);
+      (HIGH) the rotating classes of one site shared one area while each numbers its instances from its own range
+      (two classes alive in one pass both took index 0): one area per class now; (MEDIUM) the check replayed every
+      pass on every fresh answer, on the answering path: now once per variant (claim_offset_check) plus the
+      settle checks, which replay every pass anyway; (MEDIUM) a vector made per checked allocation and a sorted
+      vector's inserts: one reused buffer, a map; (LOW) checks counted with nothing checked, a silent refusal,
+      sums where means are read: counted only when instances were placed or a defect found, the refusal said,
+      GET /plan gives means and the measurement's own ms; (LOW) the packing scanned every placed item: indexed by
+      time buckets; (LOW) the program's invariants are checked (throws), not indexed past. BEFORE STEP 9 the
+      offsets the run takes must be checked for the bindings it runs (per memo key, as the settle check is), not
+      once a variant.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.

@@ -8392,6 +8392,9 @@ void handle_one_request(
                     for (const auto& [reason, count] : reasons) out[reason] = count;
                     return out;
                 };
+                const auto per_check = [](const foxburrow::plan::PlanOffsetStats& o, double total) {
+                    return o.checks ? total / static_cast<double>(o.checks) : 0.0;
+                };
                 j["ops"] = nlohmann::json::array();
                 for (const auto& t : stats.ops)
                     j["ops"].push_back({{"family", t.family}, {"op", t.op},
@@ -8410,10 +8413,12 @@ void handle_one_request(
                                                          {"skipped_passes", t.replay_skipped_mean},
                                                          {"reused_passes", t.replay_reused_mean},
                                                          {"cycled_passes", t.replay_cycled_mean}}},
+                                        // (per check, over its checked simulations: means)
                                         {"offsets", {{"checks", t.offsets.checks}, {"errors", t.offsets.errors},
-                                                     {"region_mib", t.offsets.region / 1048576.0},
-                                                     {"pool_mib", t.offsets.pool / 1048576.0},
-                                                     {"peak_mib", t.offsets.peak / 1048576.0}}}});
+                                                     {"mean_region_mib", per_check(t.offsets, t.offsets.region) / 1048576.0},
+                                                     {"mean_pool_mib", per_check(t.offsets, t.offsets.pool) / 1048576.0},
+                                                     {"mean_peak_mib", per_check(t.offsets, t.offsets.peak) / 1048576.0},
+                                                     {"mean_ms", per_check(t.offsets, t.offsets.ms)}}}});
                 // (published outputs against their plans' forecasts, per stage op: a miss is a defect of the
                 //  planner's output mapping or layout formulas, never of the job)
                 // (stages planned ahead of their inputs, per stage op: what became of each)

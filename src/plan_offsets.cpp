@@ -31,19 +31,29 @@ struct Item {
 };
 
 // Greedy by size, ties by birth (E23 decision 1): each item at the lowest offset clear of every placed item
-// alive at the same time. Returns the extent.
+// alive at the same time. Placed items are indexed by time buckets (a body's op positions split into at most 256),
+// so an item scans only the items whose lifetimes can meet its own (the measurement script's index,
+// offset_pack.py), not every item placed. Returns the extent.
 std::size_t pack(std::vector<Item*>& items) {
     std::stable_sort(items.begin(), items.end(), [](const Item* a, const Item* b) {
         return a->bytes != b->bytes ? a->bytes > b->bytes : a->birth < b->birth;
     });
-    std::vector<const Item*> placed;
+    std::uint32_t span = 1;
+    for (const auto* item : items) span = std::max(span, item->death + 1);
+    const std::uint32_t width = std::max<std::uint32_t>(1, (span + 255) / 256);
+    std::vector<std::vector<const Item*>> buckets((span + width - 1) / width);
     std::vector<std::pair<std::size_t, std::size_t>> busy;
+    std::vector<const Item*> seen;
     std::size_t extent = 0;
     for (auto* item : items) {
         busy.clear();
-        for (const auto* other : placed)
-            if (other->birth <= item->death && item->birth <= other->death)
-                busy.emplace_back(other->offset, other->offset + other->bytes);
+        seen.clear();
+        for (auto bucket = item->birth / width; bucket <= item->death / width; ++bucket)
+            for (const auto* other : buckets[bucket])
+                if (other->birth <= item->death && item->birth <= other->death) seen.push_back(other);
+        std::sort(seen.begin(), seen.end());
+        seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
+        for (const auto* other : seen) busy.emplace_back(other->offset, other->offset + other->bytes);
         std::sort(busy.begin(), busy.end());
         std::size_t at = 0;
         for (const auto& [lo, hi] : busy) {
@@ -52,7 +62,8 @@ std::size_t pack(std::vector<Item*>& items) {
         }
         item->offset = at;
         extent = std::max(extent, checked_sum(at, item->bytes));
-        if (item->bytes) placed.push_back(item);
+        if (!item->bytes) continue;
+        for (auto bucket = item->birth / width; bucket <= item->death / width; ++bucket) buckets[bucket].push_back(item);
     }
     return extent;
 }
@@ -95,12 +106,6 @@ private:
 
     // per body: the home items packed in it; per loop node: its rotation areas (site -> bytes)
     std::vector<std::vector<std::unique_ptr<Item>>> body_items_;
-    struct Rotation {
-        std::size_t stride = 0;
-        std::int64_t copies = 1;
-        std::size_t offset = 0;
-    };
-    std::vector<std::map<std::uint32_t, Rotation>> rotations_;   // per loop node: per site
     std::vector<std::pair<std::pair<std::uint32_t, std::size_t>, Item*>> home_items_;   // (site, rule) -> item
     std::vector<std::vector<std::pair<std::uint32_t, std::size_t>>> rotating_rules_;   // per loop: (site, rule)
     std::vector<std::uint64_t> covered_;   // per site: instances its rules cover
@@ -134,7 +139,6 @@ private:
         body_sites_.assign(bodies, {});
         reached_.assign(bodies, 0);
         body_items_.resize(bodies);
-        rotations_.resize(p_.loops.size());
         rotating_rules_.resize(p_.loops.size());
         plan_.rules.assign(p_.sites.size(), {});
         plan_.site_loops.assign(p_.sites.size(), {});
@@ -169,15 +173,19 @@ private:
     }
 
     // The body at `depth` above `body` (its ancestor), and the op in that ancestor holding `body`'s subtree.
+    // (the program's invariants, checked: a reference's depth beyond its body's, or a body not under the ancestor
+    //  asked, is a defect of the program said as one, never an index past a table)
     std::uint32_t ancestor(std::uint32_t body, std::uint32_t depth) const {
-        while (body_depth_[body] > depth) body = loop_body_[body_loop_[body]];
+        if (body_depth_.at(body) < depth) throw std::logic_error("plan offsets: an ancestor deeper than its body");
+        while (body_depth_[body] > depth) body = loop_body_.at(body_loop_.at(body));
         return body;
     }
     std::uint32_t position_in(std::uint32_t ancestor_body, std::uint32_t body, std::uint32_t op) const {
         while (body != ancestor_body) {
-            const auto loop = body_loop_[body];
-            op = loop_op_[loop];
-            body = loop_body_[loop];
+            const auto loop = body_loop_.at(body);
+            if (loop == kNoIndex) throw std::logic_error("plan offsets: a body outside the ancestor asked");
+            op = loop_op_.at(loop);
+            body = loop_body_.at(loop);
         }
         return op;
     }
@@ -249,7 +257,8 @@ private:
         std::vector<Target> targets(1);
         for (std::uint32_t d = 1; d <= shared; ++d) {
             const auto mine = ancestor(free_body, d);
-            const auto node = body_loop_[mine];
+            const auto node = body_loop_.at(mine);
+            if (node == kNoIndex) throw std::logic_error("plan offsets: a shared level above the root");
             const auto [first, last] = passes_running(node, mine);
             if (first > last) return;   // (not reached at these counts)
             if (d < shared || !carried) {
@@ -350,13 +359,14 @@ private:
         rule.kind = OffsetRule::Kind::Rotating;
         rule.depth = shared;
         rule.stride = checked_product(rule.unit, multiplicity(t.passes, shared));
-        const bool middle = loop.has_middle && site_body_[site] == loop.bodies.at(loop.head);
+        // (the pass body of the rotating loop the instance was made in: the site's own body or, for a site in a
+        //  loop below it, its ancestor at that depth)
+        const bool middle = loop.has_middle && ancestor(site_body_[site], shared) == loop.bodies.at(loop.head);
         rule.rotation_base = static_cast<std::int64_t>(loop.head);
         // (a middle site's instances of k + 1 consecutive passes are alive at once; a head or tail site's once)
         rule.copies = middle ? carried + 1 : 1;
-        auto& area = rotations_[node][site];
-        area.stride = std::max(area.stride, rule.stride);
-        area.copies = std::max(area.copies, rule.copies);
+        // (one area per class: two classes of one site alive in one pass are numbered each from its own range,
+        //  so a shared area would give both index 0)
         rules.push_back(std::move(rule));
         rotating_rules_[node].push_back({site, rules.size() - 1});
     }
@@ -422,16 +432,10 @@ private:
         for (const auto body : p_.loops[node].bodies)
             if (reached_[body]) region = std::max(region, pack_body(body));
         auto at = region;
-        for (auto& [site, area] : rotations_[node]) {
-            area.offset = at;
-            at = checked_sum(at, checked_product(area.stride, static_cast<std::size_t>(area.copies)));
-        }
         for (const auto& [site, index] : rotating_rules_[node]) {
             auto& rule = plan_.rules[site][index];
-            const auto& area = rotations_[node].at(site);
-            rule.offset = area.offset;
-            rule.stride = area.stride;
-            rule.copies = area.copies;
+            rule.offset = at;
+            at = checked_sum(at, checked_product(rule.stride, static_cast<std::size_t>(rule.copies)));
         }
         return at;
     }
@@ -491,12 +495,12 @@ std::size_t OffsetChecker::allocate(std::uint32_t site, std::size_t bytes,
         };
         if (at > plan_.region || bytes > plan_.region - at)
             return fail("passes the region " + std::to_string(plan_.region));
-        const auto it = std::lower_bound(live_.begin(), live_.end(), std::pair{at, std::size_t{0}});
+        const auto it = live_.lower_bound(at);
         if (it != live_.end() && it->first < at + bytes)
             return fail("overlaps a live instance at " + std::to_string(it->first));
         if (it != live_.begin() && std::prev(it)->first + std::prev(it)->second > at)
             return fail("overlaps a live instance at " + std::to_string(std::prev(it)->first));
-        live_.insert(it, {at, bytes});
+        live_.emplace_hint(it, at, bytes);
         return at;
     } catch (const std::exception& e) {
         error_ = e.what();
@@ -506,8 +510,8 @@ std::size_t OffsetChecker::allocate(std::uint32_t site, std::size_t bytes,
 
 void OffsetChecker::release(std::size_t offset, std::size_t bytes) noexcept {
     if (!error_.empty() || !bytes) return;
-    const auto it = std::lower_bound(live_.begin(), live_.end(), std::pair{offset, std::size_t{0}});
-    if (it == live_.end() || it->first != offset || it->second != bytes) {
+    const auto it = live_.find(offset);
+    if (it == live_.end() || it->second != bytes) {
         error_ = "a free of no live instance at " + std::to_string(offset);
         return;
     }

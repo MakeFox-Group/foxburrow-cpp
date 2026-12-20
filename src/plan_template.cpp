@@ -1463,11 +1463,12 @@ private:
         return std::any_of(checkers_.begin(), checkers_.end(), [](const OffsetChecker* c) { return c != nullptr; });
     }
     OffsetChecker* checker(std::uint32_t sim) const noexcept { return sim < checkers_.size() ? checkers_[sim] : nullptr; }
-    std::vector<std::int64_t> open_passes() const {
-        std::vector<std::int64_t> passes;
-        passes.reserve(frames_.size());
-        for (const auto& f : frames_) passes.push_back(f.pass);
-        return passes;
+    // The open loops' passes, outermost first (one buffer, refilled: called at every checked allocation).
+    std::vector<std::int64_t> passes_;
+    std::span<const std::int64_t> open_passes() {
+        passes_.clear();
+        for (const auto& f : frames_) passes_.push_back(f.pass);
+        return passes_;
     }
     std::vector<Frame> frames_;
     LevelPasses cur_;   // the open frames' passes (an allocation's key)
@@ -1541,8 +1542,8 @@ private:
                     if (record_) record_->push_back({op.a, bytes, sims_[site.sim].pool()});
                     auto& slot = locals_[level][ordinal++];   // (indexed afresh: a nested body may grow locals_)
                     if (slot.live) throw std::logic_error("plan: an allocation replayed twice");
-                    const auto* check = checker(site.sim);
-                    const auto offset = check ? checker(site.sim)->allocate(op.a, bytes, open_passes()) : 0;
+                    auto* check = checker(site.sim);
+                    const auto offset = check ? check->allocate(op.a, bytes, open_passes()) : 0;
                     slot = {Instance{charged, site.sim, op.a, offset, born_++}, true};
                     break;
                 }

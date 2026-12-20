@@ -1697,11 +1697,13 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         bool refused = false;
         std::vector<OffsetReading> offsets;
         std::string offset_error;
+        bool replay_applied = false;
         try {
             auto full = used->evaluate(request.bindings, request.key.cuda_index(), nullptr, nullptr, false, false,
                                        true);
             offsets = std::move(full.offsets);
             offset_error = std::move(full.offset_error);
+            replay_applied = full.applies;
             if (!settle_due && !full.applies)
                 // (the answer applied: an every-pass replay of the same bindings that does not is a defect, said)
                 spdlog::warn("[plan] family={} op={} cuda={} {}: the offsets' every-pass replay does not apply where "
@@ -1752,8 +1754,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 }
             }
         }
-        // (a variant's one check that checked nothing is given back: its next fresh answer checks)
-        if (offset_claimed && (!threw.empty() || (offsets.empty() && offset_error.empty()))) used->release_offset_check();
+        // (a variant's one check whose replay threw or did not apply is given back: its next fresh answer checks;
+        //  a variant with no capturing simulation has nothing to check, and keeps its claim)
+        if (offset_claimed && (!threw.empty() || !replay_applied)) used->release_offset_check();
         if (offset_said)
             spdlog::warn("[plan] family={} op={} cuda={} {}: the static offset plan is defective (E23, measured, not "
                          "used): {}", request.key.family(), request.key.op(), request.key.cuda_index(),

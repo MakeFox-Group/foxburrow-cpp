@@ -1299,6 +1299,29 @@ denoise_hires 14%, ltx_vae_decode 12%, ltx_dit_sample 8%. No rate is judgeable i
 4, 5, 8, 9, 11, 12 stay open; the next window is read after glucose runs hours unrestarted (no glucose restart is
 planned until E23's next build).
 
+**P3 READING 12-20 03:13 local (same daemon as 01:13, unrestarted since 00:26 on 6cf3587f: a 2 h 47 min window of
+prod traffic; trace rates from the snapshot record, all-window mean against the last hour, 08:09-09:13Z).** GET
+/api/v1/plan: settle_checks 16,611, differences 0, refusals 0, errors 0; offset_checks 16,733, offset_errors 0;
+failures 0; 0 discards on all 32 ops; 0 `[plan]` warning, error or critical lines in the run's log; forecasts 0
+misses. keys 1,931, variants 2,471, traces 9,792. Per op (answer share = answers over answers and traces; full traces
+per hour, window mean -> last hour; last hour's traces by kind):
+- moss_dit_sample 91% (15,436 answers); 577 -> 486/h; R3 division entry 228, symbol range 240, no variant yet 21,
+  no variant applies 21, periodic 5.
+- moss_vae_decode 56%; 986 -> 924/h; symbol range 605, no variant yet 92, periodic 76, loop count class 71,
+  division entry 69, no variant applies 66.
+- sdxl vae_decode 52%; 762 -> 746/h; periodic 194, symbol range 196, division entry 187, no variant yet 120,
+  no variant applies 69, loop count class 25.
+- moss_text_encode 83%; 264 -> 234/h. moss_init_latent 66%; 110 -> 97/h (symbol range 85).
+- sdxl vae_encode 52%; 206 -> 148/h (periodic 97 of them). upscale rrdb 48%; 129 -> 74/h (periodic 26).
+- sdxl denoise_base 21%; 51 -> 73/h (no variant yet 50). denoise_hires 15%; 18 -> 16/h. text_encode 14%; 24 -> 33/h.
+- ltx_vae_decode 29%; 22 -> 11/h. ltx_dit_sample 19%, ltx_image_encode 42%, ltx_text_encode 71%, ltx_connect 55%:
+  each under 6/h. H3 ops 12-45%, each under 5/h. tagger 100%; anima ops no traces in the window.
+Reading: correctness holds on every op (0 discards, 0 settle differences, 0 offset errors over 16.6k checks). Coverage
+is NOT settled: the high-traffic ops' rates fall only 5-15% hour on hour (moss_dit_sample 577 -> 486, moss_vae_decode
+986 -> 924, vae_decode 762 -> 746), and R3 range and division entries plus "no variant yet" still dominate, so new
+sizes are still arriving faster than R3 covers them. No item closed; items 3, 4, 5, 8, 9, 11, 12 stay open. The next
+reading continues on this daemon; the closing test is the per-op rate falling to its periodic-check floor.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

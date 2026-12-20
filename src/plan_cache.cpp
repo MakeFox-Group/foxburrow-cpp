@@ -1767,12 +1767,15 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         if (offset_claimed && (!evaluated || !replay_applied)) used->release_offset_check();
         // (E23's measurement, one line a check: the region against the true live peak and the pool, and where the
         //  region goes; a check runs once a variant and at settle checks)
-        for (const auto& o : offsets)
-            spdlog::info("[plan-offsets] family={} op={} cuda={} sim={} region_mib={:.1f} live_peak_mib={:.1f} "
-                         "pool_mib={:.1f} instances={} {}", request.key.family(), request.key.op(),
-                         request.key.cuda_index(), o.sim, static_cast<double>(o.region) / 1048576.0,
-                         static_cast<double>(o.peak) / 1048576.0, static_cast<double>(o.pool) / 1048576.0, o.checked,
-                         o.layout);
+        // (only for a counted check: a replay that did not apply measured nothing; a defective one says so, its
+        //  peak partial, the checker stopping at its first defect)
+        if (evaluated && replay_applied)
+            for (const auto& o : offsets)
+                spdlog::info("[plan-offsets] family={} op={} cuda={} sim={} region_mib={:.1f} live_peak_mib={:.1f} "
+                             "pool_mib={:.1f} instances={}{} {}", request.key.family(), request.key.op(),
+                             request.key.cuda_index(), o.sim, static_cast<double>(o.region) / 1048576.0,
+                             static_cast<double>(o.peak) / 1048576.0, static_cast<double>(o.pool) / 1048576.0,
+                             o.checked, offset_error.empty() ? "" : " defective", o.layout);
         if (offset_said)
             spdlog::warn("[plan] family={} op={} cuda={} {}: the static offset plan is defective (E23, measured, not "
                          "used): {}", request.key.family(), request.key.op(), request.key.cuda_index(),

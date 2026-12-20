@@ -1,5 +1,7 @@
 #include "foxburrow/plan_offsets.hpp"
 
+#include <spdlog/fmt/fmt.h>
+
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -482,15 +484,15 @@ std::size_t OffsetPlan::offset(std::uint32_t site, std::span<const std::int64_t>
 std::string OffsetPlan::describe(std::size_t limit) const {
     constexpr double mib = 1048576.0;
     auto sorted = blocks;
-    std::sort(sorted.begin(), sorted.end(), [](const LoopBlock& a, const LoopBlock& b) { return a.block > b.block; });
-    std::string out = "region=" + std::to_string(static_cast<double>(region) / mib) + "MiB never_freed=" +
-                      std::to_string(static_cast<double>(never_freed) / mib) + "MiB loops=" +
-                      std::to_string(blocks.size());
+    // (largest first, ties by loop node: two checks of one variant list the same loops)
+    std::sort(sorted.begin(), sorted.end(), [](const LoopBlock& a, const LoopBlock& b) {
+        return a.block != b.block ? a.block > b.block : a.node < b.node;
+    });
+    const auto in_mib = [](std::size_t bytes) { return fmt::format("{:.1f}", static_cast<double>(bytes) / mib); };
+    std::string out = "never_freed_mib=" + in_mib(never_freed) + " loops=" + std::to_string(blocks.size());
     for (std::size_t i = 0; i < sorted.size() && i < limit; ++i)
-        out += " [loop " + std::to_string(sorted[i].node) + " block=" +
-               std::to_string(static_cast<double>(sorted[i].block) / mib) + " bodies=" +
-               std::to_string(static_cast<double>(sorted[i].bodies) / mib) + " rotation=" +
-               std::to_string(static_cast<double>(sorted[i].rotation) / mib) + "]";
+        out += " [loop " + std::to_string(sorted[i].node) + " block=" + in_mib(sorted[i].block) + " bodies=" +
+               in_mib(sorted[i].bodies) + " rotation=" + in_mib(sorted[i].rotation) + "]";
     return out;
 }
 

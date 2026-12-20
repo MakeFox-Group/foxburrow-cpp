@@ -1055,6 +1055,12 @@ item 6 (the embedder, served only by burrows not yet on this build).
          the variant's offsets if two live instances' ranges overlap or one passes the region: run with the
          settle check (E19's place), so every offset plan the run takes has been checked once for its key.
     - [ ] 8 the offset plan in C++: sequence numbers, greedy by size with ties by birth, stored per variant.
+      WRITTEN 2af1ac16 (12-20 00:2x), as a MEASUREMENT first: `plan_offsets` (ALGORITHM 8) on the evaluation's
+      numbers, `OffsetChecker` on the every-pass replay the plan cache now runs for every fresh answer (the
+      settle check's replay, also for answers that skipped nothing); GET /plan per op `offsets` {checks, errors,
+      region_mib, pool_mib, peak_mib} and `offset_checks` / `offset_errors`. The run does not take the offsets
+      until 0 errors and the region against the pool are read on glucose's traffic (closes 8; then 9). Audit
+      running.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.

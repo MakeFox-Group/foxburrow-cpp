@@ -1386,6 +1386,16 @@ the [plan] lines behind it found **E28**: the measure counts coverage probes' tr
 design) as jobs', and counts a verified answer twice. No item closed; items 3, 4, 5, 8, 9, 11, 12 stay open. The
 closing readings are taken on the next build, with jobs' traces apart (E28).
 
+**P3 READING 12-20 07:13 local (same daemon, 6 h 47 min since 00:26).** GET /api/v1/plan: settle_checks 28,797,
+differences 0, refusals 0, errors 0; offset checks 28,996, offset errors 0; 0 discards on all 33 ops; 0 `[plan]`
+warning, error or critical lines. Last hour's full traces (12:10-13:13Z) against the window mean, as morning traffic
+rises: vae_decode 848/h (542; 678 of them periodic checks), vae_encode 248/h (136; 219 periodic), rrdb 162/h (90;
+116 periodic), moss_vae_decode 97/h (617), moss_dit_sample 101/h (344), denoise_base 66/h (41), ltx_vae_decode 65/h
+(46; 60 periodic). Coverage kinds (R3, "no variant yet") are a small minority of the last hour's traces on every
+large op; the periodic check dominates SDXL and RRDB, which this measure counts as traces (E28 separates it as
+"template+check"). Shares unchanged within a point of 05:13. No item closed: the measure is still E28's, so items 3,
+4, 5, 8, 9, 11, 12 wait for the build carrying E28.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

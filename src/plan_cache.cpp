@@ -1361,8 +1361,9 @@ struct PlanEnd {
 // "unprepared" is a stage planned before its weights or allocation where its caller asks again: planned ahead
 // of its inputs (PlanAheadScope; AheadAllocationRefused is only thrown there), or a coverage probe that came
 // before the stage's preparation or after it was released (scheduler_driver's `not_prepared`). A stage that is
-// never prepared would repeat it: GET /plan's `probes` and `ahead` count `not_prepared` per op, where it shows. An ordinary job's build
-// that meets unprepared weights is a defect (scheduler_driver classes and says it): "threw".
+// never prepared would repeat it: GET /plan's `probes` and `ahead` count `not_prepared` per op, where it shows.
+// An ordinary job's build that meets unprepared weights is a defect (scheduler_driver classes and says it):
+// "threw".
 std::string_view end_word(const std::exception& e) {
     if (dynamic_cast<const PlanProbeRefused*>(&e)) return {};   // (a refusal: `probes` counts it)
     if (dynamic_cast<const PlanNotBuilt*>(&e)) return "unbuilt";   // (PlanNoTraceScope: rebuilt by its caller)

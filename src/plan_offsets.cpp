@@ -719,6 +719,11 @@ private:
             // (a home whose body no pass lays has no instance; one with bytes and no image is a defect, said)
             if (h.item->spans.empty() && h.item->bytes && !laid_of_body_.at(h.body).empty())
                 throw std::logic_error("plan offsets: a home class laid with no image");
+            const auto& rule = plan_.rules[h.site][h.rule];
+            if (!h.item->spans.empty() && h.item->bytes > rule.unit) {
+                plan_.multiplied = checked_sum(plan_.multiplied, h.item->bytes);
+                ++plan_.multiplied_classes;
+            }
             plan_.rules[h.site][h.rule].offset = h.item->spans.empty() ? 0 : h.item->offset;
         }
         for (const auto& copies : carried) {
@@ -777,8 +782,9 @@ std::string OffsetPlan::describe(std::size_t limit) const {
     std::sort(sorted.begin(), sorted.end(), [&](const LoopLaid& a, const LoopLaid& b) {
         return weight(a) != weight(b) ? weight(a) > weight(b) : a.node < b.node;
     });
-    std::string out = fmt::format("never_freed_mib={:.1f} axis={} loops={}",
-                                  static_cast<double>(never_freed) / 1048576.0, axis, loops.size());
+    std::string out = fmt::format("never_freed_mib={:.1f} multiplied_mib={:.1f} multiplied_classes={} axis={} loops={}",
+                                  static_cast<double>(never_freed) / 1048576.0,
+                                  static_cast<double>(multiplied) / 1048576.0, multiplied_classes, axis, loops.size());
     for (std::size_t i = 0; i < sorted.size() && i < limit; ++i)
         out += fmt::format(" [loop {} slots={} placements={}]", sorted[i].node, sorted[i].slots, sorted[i].placements);
     return out;

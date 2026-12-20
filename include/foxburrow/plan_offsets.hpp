@@ -65,6 +65,9 @@ struct OffsetPlan {
     std::size_t axis = 0;
     std::vector<LoopLaid> loops;
     std::size_t never_freed = 0;
+    // the bytes of the home classes that stand for several instances (one block alive from the first making to the
+    // last free), and how many such classes
+    std::size_t multiplied = 0, multiplied_classes = 0;
     // One line of the above: the never-freed bytes, the axis, then the loops with the most positions first, ties by
     // loop node (at most `limit` of them). (The region itself is the caller's to print.)
     std::string describe(std::size_t limit) const;

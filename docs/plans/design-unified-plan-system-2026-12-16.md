@@ -1220,6 +1220,46 @@ item 6 (the embedder, served only by burrows not yet on this build).
       10.5% is the folding's conservativeness (a window slot unions its passes) and greedy's own loss; read next
       from its `[plan-offsets]` lines before step 9.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
+      **DESIGN 9 (12-20 17:4x; code read: cuda_arena.cpp's execution pool path 3124-3238 -- an owner's pool made at
+      its first Transient/Workspace allocation under a StageResourcePlanScope with workspace_reuse_bytes, best fit
+      with `pool_block_serves`, blocks reused on their stream or once ready; stage_resource_plan.hpp's
+      StageResourcePlan; plan_access.cpp's plan_repeat, ProgramLoop's `name`; plan_template.cpp 2408-2430 where
+      offset plans are made for checks):**
+      - 9a HAND-OFF. A stage's answer carries its capturing simulation's offsets: `StageResourcePlan::offsets`
+        (shared, const) = the OffsetPlan for the answer's numbers plus the RUN PROGRAM the cursor walks (per body
+        the simulation's Alloc ops with their site and aligned bytes, and the Loop ops with their loop's name and
+        geometry, copied from the variant's Program; per memo key, so the bindings are the job's own). Before a key's
+        offsets are handed out they are checked for THAT key (the OffsetChecker's every-pass replay, as a settle
+        check is; the requirement recorded in 8's first audit): a key whose check fails runs on the pool, logged
+        at error and counted (GET /plan `offsets.refused`), a defect read like a discard.
+      - 9b THE CURSOR. The run walks the same program: a thread-local stage cursor (set by the arena where the
+        execution pool is chosen, read only when the stage has offsets) holds a stack of (body, op position, the
+        open loops' passes). `plan_repeat` / `plan_chunks` tell it: loop begin (its name; it must be the next Loop
+        op of the current body, else the cursor is LOST), pass p begin (the body loop_body_for(p) gives), loop end.
+        An allocation of aligned size B takes the first Alloc op of the simulation at or after the cursor, within
+        64 ops of the current body (the resynchronising window measured at 99.2-100%, 12-19), whose site's
+        bytes are B; ops skipped are planned instances the run never made (their ranges stay unused). The scan
+        stops at a Loop op (a loop the run has not entered owns what is after it). No match: the allocation is
+        run-only (9e). A lost cursor serves the rest of the stage from the pool, logged and counted.
+      - 9c THE REGION. At the stage's first pool allocation with offsets: one workspace span of `region` bytes in
+        the execution pool's ownership (Lifetime::Workspace, the owner's claim: the same funding as the pool's
+        blocks); a matched allocation is the sub-span at OffsetPlan::offset(site, passes); its free returns the
+        range (no driver call). The region retires with the pool (retire_execution_pool), under the pool's own
+        stream-completion rules.
+      - 9d STREAMS (decision 5). A range freed by its own stream needs nothing (stream order). A sub-span used by
+        another stream (record_stream, the arena's stream_uses_) records an event on each such stream at its free;
+        an allocation whose range overlaps a range with pending events makes its stream wait on them
+        (cudaStreamWaitEvent, no host block) and the record is dropped once the events have fired. An event that
+        can not be recorded sends that range out of use for the rest of the stage (never a silent reuse).
+      - 9e RUN-ONLY ALLOCATIONS go to the pool path as today (best fit, the reuse bound), counted per op: GET /plan
+        `offsets.run` {stages, matched, run_only, run_only_peak_bytes, lost, refused}.
+      - 9f ADMISSION in two steps, each measured: (A) the run takes the offsets while the plan's workspace stays
+        the pool's (workspace_reuse_bytes from the Pool atom): plan == run by construction is proven on glucose
+        and run_only_peak_bytes is measured per op; (B) then workspace_reuse_bytes = region + the op's measured
+        run-only bound (a new atom, AtomKind::Region, beside Pool), and workspace_prewarm is not used for a
+        stage with offsets (the region is one span). (B) is where the -24..-42% of READING 6 reaches admission.
+      - 9g OPEN before code: which stages run under CUDA graph capture with an execution pool (capture forbids
+        recording events: such a stage keeps the pool path until read), and the plan_chunks/tile loops' hooks.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records

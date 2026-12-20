@@ -912,7 +912,7 @@ void WeightPreparation::publish(std::shared_ptr<Weights> weights, ComponentPaylo
     if (!producer_ || !state_ || !weights || !payload.valid())
         throw std::logic_error("invalid shared weight publication");
     if (state_->expected.valid() && state_->expected != payload)
-        throw std::runtime_error("prepared weight payload differs from resolved content");
+        throw JobFailure(ErrorReason::ModelFileChanged, "prepared weight payload differs from resolved content");
     auto& index = State::index();
     std::lock_guard lock(index.mutex);
     auto& canonical = index.entries[state_->domain + "/payload/" + payload.digest.hex()];

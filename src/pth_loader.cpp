@@ -36,7 +36,7 @@ public:
             const auto version = FileVersion::read_descriptor(fd_);
             if (!version || !std::in_range<std::size_t>(version->size) ||
                 (expected && version != expected))
-                throw std::runtime_error("pth source differs from resolved content: " + path_.string());
+                throw_model_file_changed(path_, "pth source differs from resolved content: " + path_.string());
             version_ = *version;
         } catch (...) {
             ::close(fd_);
@@ -72,7 +72,7 @@ public:
     void require_unchanged() const {
         const auto now = model_file_version_now(path_);   // (gone from its path while read: typed)
         if (FileVersion::read_descriptor(fd_) != version_ || *now != version_)
-            throw std::runtime_error("pth source changed while reading: " + path_.string());
+            throw_model_file_changed(path_, "pth source changed while reading: " + path_.string());
     }
 
 private:

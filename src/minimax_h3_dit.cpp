@@ -1,4 +1,5 @@
 #include <stdexcept>
+#include "foxburrow/model_file_unreadable.hpp"   // throw_model_file_changed / throw_model_file_error: the one throw of each
 #include <nlohmann/json.hpp>
 #include "foxburrow/weights.hpp"
 #include "foxburrow/lora_keys.hpp"
@@ -962,16 +963,16 @@ MinimaxH3Config MinimaxH3DiTImpl::config_from_source(const ModelSource& source) 
     std::error_code stat_error;
     const auto now = FileVersion::read(source.path(), stat_error);
     if (!now)
-        throw std::runtime_error("cannot read model file " + source.path().string() + ": " + stat_error.message());
+        throw_model_file_error(stat_error.value(), source.path(), "stat");
     if (*now != captured)
-        throw std::runtime_error("model source changed after capture: " + source.path().string());
+        throw_model_file_changed(source.path(), "model source changed after capture: " + source.path().string());
     const auto read = cache.get(source.path(), [&](const std::filesystem::path& path) {
         const auto file = SafetensorsFile::open_selected(path, {blob}, captured, {});
         return VersionedFileCache<Read>::Loaded{
             std::make_shared<const Read>(Read{captured, config_from_file(WeightSource(*file))}), 0};
     });
     if (!read || read->version != captured)   // (replaced between the stat above and the read)
-        throw std::runtime_error("model source changed after capture: " + source.path().string());
+        throw_model_file_changed(source.path(), "model source changed after capture: " + source.path().string());
     return read->config;
 }
 

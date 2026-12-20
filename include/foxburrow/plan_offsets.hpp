@@ -45,7 +45,7 @@ struct OffsetRule {
     std::size_t stride = 0;
     std::int64_t copies = 1;
     std::int64_t rotation_base = 0;
-    // (Rotating) each copy's offset in its loop's block (then `offset` stays 0)
+    // (Rotating) each copy's offset in the region (then `offset` stays 0)
     std::vector<std::size_t> copy_offset;
     bool matches(std::span<const std::int64_t> passes_now) const;
     // The instance's index among the class's (mixed radix over the levels below `depth`).

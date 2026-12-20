@@ -35,10 +35,16 @@ struct Item {
     std::uint32_t birth = 0;  // (pack's: its earliest span, set once before the sort)
 };
 
+// (both items' spans sorted and merged: pack's first step) a merge walk, linear in the spans
 bool meet(const Item& a, const Item& b) {
-    for (const auto& [a0, a1] : a.spans)
-        for (const auto& [b0, b1] : b.spans)
-            if (a0 <= b1 && b0 <= a1) return true;
+    std::size_t i = 0, j = 0;
+    while (i < a.spans.size() && j < b.spans.size()) {
+        const auto& [a0, a1] = a.spans[i];
+        const auto& [b0, b1] = b.spans[j];
+        if (a0 <= b1 && b0 <= a1) return true;
+        if (a1 < b1) ++i;
+        else ++j;
+    }
     return false;
 }
 
@@ -48,8 +54,18 @@ bool meet(const Item& a, const Item& b) {
 // Returns the extent.
 std::size_t pack(std::vector<Item*>& items) {
     for (auto* item : items) {
-        item->birth = std::numeric_limits<std::uint32_t>::max();
-        for (const auto& [lo, hi] : item->spans) item->birth = std::min(item->birth, lo);
+        // (an image's spans come in time order per placement, not in axis order across them: sorted and merged once)
+        auto& spans = item->spans;
+        std::sort(spans.begin(), spans.end());
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < spans.size(); ++i) {
+            if (kept && spans[i].first <= std::uint64_t{spans[kept - 1].second} + 1)
+                spans[kept - 1].second = std::max(spans[kept - 1].second, spans[i].second);
+            else
+                spans[kept++] = spans[i];
+        }
+        spans.resize(kept);
+        item->birth = spans.empty() ? std::numeric_limits<std::uint32_t>::max() : spans.front().first;
     }
     std::stable_sort(items.begin(), items.end(), [](const Item* a, const Item* b) {
         return a->bytes != b->bytes ? a->bytes > b->bytes : a->birth < b->birth;
@@ -429,13 +445,13 @@ private:
         for (std::uint32_t site = 0; site < p_.sites.size(); ++site) {
             if (site_body_[site] == kNoIndex || !reached_[site_body_[site]] || p_.sites[site].sim != sim_) continue;
             OffsetRule rule;
-            std::uint64_t total = 1;
+            std::size_t total = 1;
             for (const auto node : site_loops_[site]) {
                 // (the site's body is set: checked above)
                 const auto range = passes_running(node, body_on_path(site, node));
                 if (range.first > range.second) { total = 0; break; }
                 rule.passes.push_back(range);
-                total *= static_cast<std::uint64_t>(range.second - range.first + 1);
+                total = checked_product(total, static_cast<std::size_t>(range.second - range.first + 1));
             }
             if (total == 0 || covered_[site] >= total) continue;
             rule.kind = OffsetRule::Kind::Home;
@@ -695,7 +711,12 @@ private:
             }
         }
         const auto region = pack(items);
-        for (auto& h : homes_) plan_.rules[h.site][h.rule].offset = h.item->spans.empty() ? 0 : h.item->offset;
+        for (auto& h : homes_) {
+            // (a home whose body no pass lays has no instance; one with bytes and no image is a defect, said)
+            if (h.item->spans.empty() && h.item->bytes && !laid_of_body_.at(h.body).empty())
+                throw std::logic_error("plan offsets: a home class laid with no image");
+            plan_.rules[h.site][h.rule].offset = h.item->spans.empty() ? 0 : h.item->offset;
+        }
         for (const auto& copies : carried) {
             auto& rule = plan_.rules[copies.cl->c->site][copies.cl->c->rule];
             rule.copies = static_cast<std::int64_t>(copies.arcs.size());

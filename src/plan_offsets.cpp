@@ -510,11 +510,11 @@ private:
     std::size_t pack_loop(std::uint32_t node) {
         const auto& loop = p_.loops[node];
         if (!loop.has_middle) return pack_exact_loop(node);
-        const auto middle = loop.has_middle ? loop.bodies.at(loop.head) : kNoIndex;
+        const auto middle = loop.bodies.at(loop.head);
         // the middle-to-middle carried classes and the window's copies: the largest k + 1
         Window window;
         std::vector<const Carried*> in_window;
-        if (middle != kNoIndex && reached_[middle])
+        if (reached_[middle])
             for (const auto& c : rotating_rules_[node]) {
                 const auto depth = plan_.rules[c.site][c.rule].depth;
                 if (ancestor(site_body_[c.site], depth) != middle || ancestor(c.free_body, depth) != middle) continue;
@@ -572,8 +572,8 @@ private:
 
     // An exact loop (decision 10b): pass p runs bodies[p], each once, so the passes are segments of one timeline:
     // every body's items and child blocks in their segment, each carried class (a site of one pass) the straight
-    // span from its making in segment q to its free in segment q + k, all packed together. A class whose passes
-    // are not one, or whose free is not in its pass q + k's body, keeps a rotation area after the packing.
+    // span from its making in segment q to its free in segment q + k, all packed together; the block is the
+    // packing's extent (no rotation area).
     std::size_t pack_exact_loop(std::uint32_t node) {
         const auto& loop = p_.loops[node];
         const auto n = count(node);
@@ -595,11 +595,15 @@ private:
         for (const auto& c : rotating_rules_[node]) {
             const auto& rule = plan_.rules[c.site][c.rule];
             const auto [first, last] = rule.passes.at(rule.depth - 1);
-            if (first != last || last + c.k >= n) continue;
+            // (by construction a class of an exact loop is one pass's site freed k passes on, inside the loop:
+            //  every pass its own body, resolve_free one target a body; anything else is a defect, said)
+            if (first != last || last + c.k >= n)
+                throw std::logic_error("plan offsets: an exact loop's carried class spans several passes or ends "
+                                       "past the loop");
             const auto made_in = body_of[static_cast<std::size_t>(first)];
             const auto freed_in = body_of[static_cast<std::size_t>(first + c.k)];
             if (ancestor(site_body_[c.site], rule.depth) != made_in || ancestor(c.free_body, rule.depth) != freed_in)
-                continue;
+                throw std::logic_error("plan offsets: an exact loop's carried class outside its passes' bodies");
             const auto start = static_cast<std::uint64_t>(segment[static_cast<std::size_t>(first)]) +
                                position_in(made_in, site_body_[c.site], site_op_[c.site]);
             const auto end = static_cast<std::uint64_t>(segment[static_cast<std::size_t>(first + c.k)]) +
@@ -611,23 +615,13 @@ private:
         }
         const auto region = pack(items);
         for (const auto& b : blocks) b.place(plan_);
-        std::vector<std::uint8_t> on_timeline(rotating_rules_[node].size(), 0);
         for (const auto& [c, arc] : spans) {
             auto& rule = plan_.rules[c->site][c->rule];
             rule.offset = arc->offset;
             rule.copies = 1;
-            on_timeline[static_cast<std::size_t>(c - rotating_rules_[node].data())] = 1;
         }
-        auto at = region;
-        for (std::size_t i = 0; i < rotating_rules_[node].size(); ++i) {
-            if (on_timeline[i]) continue;
-            const auto& c = rotating_rules_[node][i];
-            auto& rule = plan_.rules[c.site][c.rule];
-            rule.offset = at;
-            at = checked_sum(at, checked_product(rule.stride, static_cast<std::size_t>(rule.copies)));
-        }
-        plan_.blocks.push_back({node, at, region, at - region});
-        return at;
+        plan_.blocks.push_back({node, region, region, 0});
+        return region;
     }
 };
 

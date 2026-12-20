@@ -719,12 +719,12 @@ private:
             // (a home whose body no pass lays has no instance; one with bytes and no image is a defect, said)
             if (h.item->spans.empty() && h.item->bytes && !laid_of_body_.at(h.body).empty())
                 throw std::logic_error("plan offsets: a home class laid with no image");
-            const auto& rule = plan_.rules[h.site][h.rule];
+            auto& rule = plan_.rules[h.site][h.rule];
             if (!h.item->spans.empty() && h.item->bytes > rule.unit) {
                 plan_.multiplied = checked_sum(plan_.multiplied, h.item->bytes);
                 ++plan_.multiplied_classes;
             }
-            plan_.rules[h.site][h.rule].offset = h.item->spans.empty() ? 0 : h.item->offset;
+            rule.offset = h.item->spans.empty() ? 0 : h.item->offset;
         }
         for (const auto& copies : carried) {
             auto& rule = plan_.rules[copies.cl->c->site][copies.cl->c->rule];

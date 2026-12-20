@@ -13575,7 +13575,10 @@ RESULTS (12-19, test bot through Arden; test DB user 125 set ADMIN for the tests
   through `throw_model_file_changed` / `throw_model_file_error` (ModelFileChanged / ModelFileUnreadable, the path on
   the unreadable list): content_digest (2), pth_loader (2), the H3 DiT config (2), the shared weights' payload
   check. (Also seen: a LoRA's display title is not a prompt name; `<lora:Ramatou (Titeuf/Tootuff):0.8>` is
-  refused with "Did you mean: RamatouTiteuf", as designed.) Rerun to confirm the class: below.
+  refused with "Did you mean: RamatouTiteuf", as designed.) CONFIRMED 20:21 on 689d9735 (glucose restarted
+  20:20): the running jobs fail `retryable/model_file_changed` (named; retried once by that reason's row, then
+  refused at re-placement since no burrow has the file), the two that had loaded it finish, the waiting one is
+  refused at once.
 - [ ] T8 embedding drop, T11 trainer: owed.
 
 

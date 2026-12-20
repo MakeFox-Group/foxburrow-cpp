@@ -905,6 +905,29 @@ item 6 (the embedder, served only by burrows not yet on this build).
     Open before code: where the run numbers a stage's workspace allocations (the arena's execution pool sees every
     allocation of the stage's owner; the Meta trace numbers them in the same order only if both count the same
     allocations: the trace's uncaptured ones, weights and outputs, are outside the pool on both sides).
+  - **STEP (a) BUILT 12-19 (7a1c9fe4, audit fixes 02e450ac..ddf6af92): the run's own trace.** With `plan_trace_dir`
+    set, each execution pool writes its allocations and frees in the plan trace's format at retirement
+    (`<owner>.cuda<N>.run.trace`, appended, one header a retirement); `tools/testset/plan_paths/plan_vs_run.py`
+    compares it with the same stage's plan trace. **FIRST READING (glucose, prod traffic, 12-19 20:5x):**
+    - Non-loop stages: the run's sequence is the plan's, nearly. moss_text_encode 99.8-99.9% of the run's
+      allocations in common (longest common subsequence) over 10 runs: 4,903 planned against 4,905-4,910 run, the
+      differences 2-9 small allocations (512 B to 16 KiB) the run makes and the trace does not, and two equal sizes
+      in swapped order (1,290,240 and 1,536 at #2-#3). moss_init_latent: equal (1 allocation, 8 runs).
+    - Loop stages: not comparable by trace. moss_dit_sample's plan trace has 8,700-10,400 allocations against
+      57,000-71,000 in the run (the template extrapolates the denoise passes; 13-16% in common): decision 2's
+      periodic model is required for them, as designed.
+    - Most stages had no plan trace at all: a stored template answered them. So the offsets cannot come from the
+      trace alone: the template evaluator's replayed sequence (which it walks to answer) is the source, and it
+      must give the same sequence the trace gives.
+    **CONSEQUENCES FOR THE DESIGN (replacing decision 6):** (i) the run matches allocations to the plan by size in
+    order with resynchronisation: an allocation equal to the next planned size takes that planned offset; one that
+    is not (a run-only allocation) is served from the fallback span and the matching continues with the next; a
+    planned allocation the run never makes leaves its range unused. Measured above, this keeps 99.8%+ of a
+    non-loop stage's allocations at their planned offsets; (ii) the fallback span must hold the run-only small
+    allocations: sized by measurement (their sum per op, from these run traces), not a guess; (iii) two equal-size
+    allocations in swapped order match each other harmlessly (same size, same lifetime class), but two of
+    different sizes in swapped order break the match for one: counted per op (GET /plan) so a family whose order
+    drifts is seen.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records
     a minute with a 40-frame backtrace each during MOSS job 35634669's dit_sample (21 minutes, 72,459
     records). The trace is off again (conf restored from the copy taken before it); glucose restarted at

@@ -33,11 +33,12 @@ public:
         fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) throw_model_file_error(errno, path_, "open");
         try {
-            const auto version = FileVersion::read_descriptor(fd_);
-            if (!version || !std::in_range<std::size_t>(version->size) ||
-                (expected && version != expected))
+            const auto version = descriptor_version_now(fd_, path_);
+            if (!std::in_range<std::size_t>(version.size))
+                throw JobFailure(ErrorReason::ModelUnusable, "pth source size out of range: " + path_.string());
+            if (expected && version != *expected)
                 throw_model_file_changed(path_, "pth source differs from resolved content: " + path_.string());
-            version_ = *version;
+            version_ = version;
         } catch (...) {
             ::close(fd_);
             fd_ = -1;

@@ -567,18 +567,21 @@ SafetensorsReadSession::SafetensorsReadSession(std::filesystem::path path,
     if (!header_) throw std::invalid_argument("bounded source reader requires verified metadata");
     fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd_ < 0) throw_model_file_error(errno, path_, "open");
-    const auto version = FileVersion::read_descriptor(fd_);
-    if (!version || *version != header_->source_version()) {
+    // (a failed fstat is its typed failure, never "changed"; the descriptor closed either way)
+    try {
+        if (descriptor_version_now(fd_, path_) != header_->source_version())
+            throw_model_file_changed(path_, "bounded source reader version changed: " + path_.string());
+    } catch (...) {
         ::close(fd_); fd_ = -1;
-        throw_model_file_changed(path_, "bounded source reader version changed: " + path_.string());
+        throw;
     }
 }
 SafetensorsReadSession::~SafetensorsReadSession() { if (fd_ >= 0) ::close(fd_); }
 
 void SafetensorsReadSession::verify_complete() const {
-    const auto descriptor = FileVersion::read_descriptor(fd_);
+    const auto descriptor = descriptor_version_now(fd_, path_);
     const auto path = model_file_version_now(path_);
-    if (!descriptor || !path || *descriptor != header_->source_version() || *path != *descriptor)
+    if (descriptor != header_->source_version() || *path != descriptor)
         throw_model_file_changed(path_, "source changed during bounded preparation: " + path_.string());
 }
 
@@ -682,11 +685,11 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         ~FdCloser() { if (fd >= 0) ::close(fd); }
     } fd_closer{fd};
 
-    const auto version = FileVersion::read_descriptor(fd);
-    if (!version || (expected_version && version != expected_version))
+    const auto version = descriptor_version_now(fd, path);
+    if (expected_version && version != *expected_version)
         throw_model_file_changed(path, "safetensors source differs from resolved content: " + path.string());
-    self->source_version_ = *version;
-    self->map_size_ = static_cast<std::size_t>(version->size);
+    self->source_version_ = version;
+    self->map_size_ = static_cast<std::size_t>(version.size);
 
     if (self->map_size_ < 8) {
         throw JobFailure(ErrorReason::ModelUnusable, "File too small to be a safetensors archive: " + path.string());

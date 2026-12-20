@@ -1369,8 +1369,7 @@ void PlanStructureScope::log(const std::string& stage, const std::string& op, in
         spdlog::warn("[plan-structure] stage={} op={}: the whole trace lost a record and is not written", stage, op);
     } else if (trace_) {
         // One file a build: <directory>/<stage with / as _>.<op>.trace
-        std::string name = stage + "." + op + ".cuda" + std::to_string(cuda) + (ahead ? ".ahead" : "") + ".trace";
-        for (auto& letter : name) if (letter == '/' || letter == ' ') letter = '_';
+        const auto name = trace_file_name(stage + "." + op + ".cuda" + std::to_string(cuda) + (ahead ? ".ahead" : "") + ".trace");
         std::ofstream file(std::filesystem::path(plan_trace_directory) / name, std::ios::binary | std::ios::app);
         file << "H stage=" << stage << " op=" << op << " cuda=" << cuda << " job=" << job << " inputs=[" << shapes
              << "]\n" << trace_->body;

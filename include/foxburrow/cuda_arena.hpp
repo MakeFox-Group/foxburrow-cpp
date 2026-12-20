@@ -1695,6 +1695,8 @@ private:
     // (E23's run trace: one allocation or free of an execution pool, recorded when the trace is on)
     void note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span) noexcept;
     void note_run_free_locked_(PrivatePool& pool, std::uintptr_t base) noexcept;
+    // An allocation recorded and then unwound before any tensor had it: its line and index entry taken back.
+    void unnote_run_allocation_locked_(PrivatePool& pool, std::uintptr_t base) noexcept;
     struct PoolBlock {
         PoolId pool;
         Span span;

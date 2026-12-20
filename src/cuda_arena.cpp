@@ -2802,27 +2802,45 @@ void Arena::retire_execution_pool(const std::string& owner) noexcept {
     }
     if (run_trace.empty()) return;
     try {
-        auto name = owner;
-        for (auto& c : name) if (c == '/') c = '_';
-        std::ofstream out(std::filesystem::path(foxburrow::stage_run_trace_directory) /
-                          (name + ".cuda" + std::to_string(device_) + ".run.trace"));
+        // (appended, a header a retirement: an owner retired twice, a stage run again, keeps both, as the plan
+        //  trace keeps each build)
+        const auto path = std::filesystem::path(foxburrow::stage_run_trace_directory) /
+                          foxburrow::trace_file_name(owner + ".cuda" + std::to_string(device_) + ".run.trace");
+        std::ofstream out(path, std::ios::binary | std::ios::app);
         out << "H stage=" << owner << " cuda=" << device_ << " side=run\nT\n";
         for (const auto& line : run_trace) out << line << '\n';
         out << "E 0 0\n";
+        if (!out) spdlog::warn("[run-trace] {} could not be written", path.string());
     } catch (...) {}   // (a diagnostic: a file that cannot be written is lost, never the retirement)
 }
 
 void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span) noexcept {
     if (!pool.execution_workspace || foxburrow::stage_run_trace_directory.empty()) return;
     try {
+        if (pool.run_trace.size() >= foxburrow::kRunTraceMaxLines) {
+            if (pool.run_trace.size() == foxburrow::kRunTraceMaxLines) pool.run_trace.push_back("truncated");
+            return;
+        }
         pool.run_index[span.base] = ++pool.run_count;
         pool.run_trace.push_back("a" + std::to_string(asked) + "/" + std::to_string(span.bytes));
     } catch (...) {}
 }
 
+void Arena::unnote_run_allocation_locked_(PrivatePool& pool, std::uintptr_t base) noexcept {
+    const auto it = pool.run_index.find(base);
+    if (it == pool.run_index.end()) return;
+    // (recorded last, nothing after it: this block's own allocation is the last line)
+    if (it->second == pool.run_count && !pool.run_trace.empty()) {
+        pool.run_trace.pop_back();
+        --pool.run_count;
+    }
+    pool.run_index.erase(it);
+}
+
 void Arena::note_run_free_locked_(PrivatePool& pool, std::uintptr_t base) noexcept {
     if (!pool.execution_workspace || foxburrow::stage_run_trace_directory.empty()) return;
     try {
+        if (pool.run_trace.size() >= foxburrow::kRunTraceMaxLines) return;
         if (const auto it = pool.run_index.find(base); it != pool.run_index.end()) {
             pool.run_trace.push_back("f" + std::to_string(it->second));
             pool.run_index.erase(it);
@@ -3477,6 +3495,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             // address can be issued again by the VMM allocator.
             if (auto block = pool_blocks_.find(s.base); block != pool_blocks_.end()) {
                 auto& pool = private_pools_.at(block->second.pool);
+                unnote_run_allocation_locked_(pool, s.base);
                 pool.blocks.erase(s.base);
                 --pool.live_blocks;
                 pool_blocks_.erase(block);
@@ -3986,7 +4005,13 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
 
     if (abandoned_.load(std::memory_order_relaxed)) return space_.owns(base);
-    if (quarantined_locked_(base)) return true;
+    if (quarantined_locked_(base)) {
+        // (the run trace still records the free: the block left its user, whatever happens to its span)
+        if (const auto block = pool_blocks_.find(base); block != pool_blocks_.end())
+            if (const auto pool = private_pools_.find(block->second.pool); pool != private_pools_.end())
+                note_run_free_locked_(pool->second, base);
+        return true;
+    }
     if (free_pool_block_locked_(base)) return true;
 
     // SLOT BYTES ARE NEVER RETURNED TO A BAND. This check must come first, and

@@ -16,6 +16,14 @@ inline std::atomic<std::size_t> pool_growth_trace_bytes{0};
 // retires, as <dir>/<owner>.cuda<N>.run.trace beside the plan's trace of the same stage, so plan and run can be
 // compared allocation by allocation. Set once at startup, before any stage runs; read-only after.
 inline std::string stage_run_trace_directory;
+// A trace file's name for a stage, an op or an owner: '/' and ' ' as '_' (the plan's and the run's traces, one rule).
+inline std::string trace_file_name(std::string name) {
+    for (auto& letter : name) if (letter == '/' || letter == ' ') letter = '_';
+    return name;
+}
+// The run trace a never-retiring pool (the seated tagger's) keeps in memory at most, in lines; past it, one
+// "truncated" line and nothing more (a diagnostic bounded, never the arena).
+inline constexpr std::size_t kRunTraceMaxLines = std::size_t(1) << 20;
 struct MetaPoolState {
     std::size_t capacity = 0;
     std::size_t live = 0;

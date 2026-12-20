@@ -65,7 +65,8 @@ std::vector<std::pair<std::string, foxburrow::nn::LinearImpl*>> decoder_linears(
 }
 
 nlohmann::json read_config(const std::filesystem::path& dir) {
-    // (read at its version, as the tokenizer beside it: a missing, unreadable or changed file is typed)
+    // (read at the version it has now, checked through the read: a missing, unreadable or changed file is typed;
+    // config.json is not part of the job's resolved content, so this is its version at the read, not at resolution)
     const auto path = dir / "config.json";
     return nlohmann::json::parse(read_versioned_text(path, *model_file_version_now(path)));
 }
@@ -161,6 +162,10 @@ DirClass classify(const std::filesystem::path& dir) {
             for (const auto& a : parsed.at("architectures"))
                 architecture = architecture || (a.is_string() && (a == "Qwen3ForCausalLM" || a == "Qwen3Model"));
         result.embedder = result.qwen3 && architecture && (st_marker || pooling);
+    } catch (const std::system_error&) {
+        return {};   // (the file could not be read now: not this directory's class, so not remembered as it)
+    } catch (const JobFailure&) {
+        return {};   // (changed while read: the same)
     } catch (...) {
         result = {};
     }

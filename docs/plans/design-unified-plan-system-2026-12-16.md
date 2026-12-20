@@ -828,6 +828,24 @@ item 6 (the embedder, served only by burrows not yet on this build).
     at trace time; the run then takes the stored offsets. The open questions recorded above (allocations the
     run makes that the trace did not, library workspaces sized at run time, loop bodies the template
     extrapolates) are what the design must answer before code.
+  - **CODE READ 12-19 20:10 (what E23 changes; the design follows from these).**
+    - The plan side: `PoolSimulation` (`pool_simulation.hpp`) is THE allocation model of the Meta trace
+      (MetaAllocationTraceScope), ResourceLiveness and the template evaluator. It records sizes only (slots as
+      runs of equal sizes), no offsets and no lifetimes. The template evaluator does not replay every pass of a
+      loop: `extrapolate` adds a growing body's slots and `apply_transition` applies a recorded pass's free list.
+      So an offset plan must be PERIODIC across a loop's passes (a pass's offsets the same, or shifted by a fixed
+      stride), or the evaluator must learn offsets per pass; a flat per-trace packing alone does not serve a
+      template.
+    - The run side: the arena's private pools (`cuda_arena.hpp:1690-1709`, `PrivatePool`, `PoolBlock`,
+      `pool_blocks_`, the index of cached blocks by size) do best fit with no split under `pool_block_serves`.
+      E23 replaces that, for a stage that has an offset plan, with one region of the plan's size and the plan's
+      offsets handed out in allocation order (the allocation's sequence number in the stage), checked against the
+      plan's size at each request.
+    - Therefore the design has three parts, decided in this order: (1) the offset model in the trace (each
+      allocation's size, birth and death in the stage's sequence, and its loop pass); (2) the packer (greedy by
+      size first; an exact pass only where it pays, measured on the 195 traces E21 kept); (3) the run's mismatch
+      rule (an allocation the plan did not have, or of another size: the fallback region of item E21's analysis,
+      bounded and counted, never a silent overdraft).
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records
     a minute with a 40-frame backtrace each during MOSS job 35634669's dit_sample (21 minutes, 72,459
     records). The trace is off again (conf restored from the copy taken before it); glucose restarted at

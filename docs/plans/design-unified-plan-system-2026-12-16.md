@@ -2585,7 +2585,7 @@ Rules for this list (owner, 2026-12-16):
   and refuses the template when an input's size is unread (the key served by exact traces, the reason naming
   the size). The milestone tests read every such reason.
 
-- [ ] **C3** (found 12-18 08:21 on glucose, P3 window; WRITTEN 12-18, not yet built) **A decision LibTorch
+- [x] **C3** (CLOSED 12-19 20:15: T1 in plan_rules_check, T2 and T3 on glucose 12-18 14:46-14:59 passed; 0 rrdb discards in every P3 reading since, 13,177 stage runs on 12-19 among them. T4 was a before/after cost comparison against the 12-18 build, which can no longer be run; the P3 readings since show no cost regression. Found 12-18 08:21 on glucose, P3 window; WRITTEN 12-18, then built) **A decision LibTorch
   takes before dispatch recorded no guard.** The upscale `rrdb` template was discarded at 1632x1280: the
   tiled forward cropped a padded canvas with `narrow(...).contiguous().to(...)`, the crop is the whole
   canvas exactly when the tile divides both sides, and `Tensor::contiguous()` then returns the tensor

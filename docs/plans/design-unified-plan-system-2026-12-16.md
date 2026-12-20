@@ -1258,8 +1258,13 @@ item 6 (the embedder, served only by burrows not yet on this build).
         and run_only_peak_bytes is measured per op; (B) then workspace_reuse_bytes = region + the op's measured
         run-only bound (a new atom, AtomKind::Region, beside Pool), and workspace_prewarm is not used for a
         stage with offsets (the region is one span). (B) is where the -24..-42% of READING 6 reaches admission.
-      - 9g OPEN before code: which stages run under CUDA graph capture with an execution pool (capture forbids
-        recording events: such a stage keeps the pool path until read), and the plan_chunks/tile loops' hooks.
+      - 9g READ 12-20 17:5x: a captured forward (LTX's ltx-dit-cuda-graph alternative, cuda_graph_session.cpp's
+        graph_pool_handle) allocates with the graph's own pool id, so it never reaches the execution pool (the path
+        runs only for pool_id == {}): offsets serve the stage's eager allocations, and the captured ones are the
+        graph's storage as today (graph_storage_bytes). The traced program holds the forward's allocations, which a
+        graph replay does not make in the pool: the window skips them as planned-but-unmade. plan_chunks and
+        plan_tiles both run through plan_repeat, so plan_repeat is the cursor's one hook; at run time every pass
+        runs (pass skipping is a Meta-trace rule only).
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records

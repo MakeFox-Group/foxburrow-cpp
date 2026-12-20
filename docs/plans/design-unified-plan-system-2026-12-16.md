@@ -1110,6 +1110,18 @@ item 6 (the embedder, served only by burrows not yet on this build).
       greedy by size, ties by birth, against every item whose spans meet theirs. Carried classes made or freed
       outside the middle body (a head or tail site, a free in a tail pass) keep the separate area. Measured
       against reading 2 before it is kept.
+      **READING 3 (12-19 23:4x, glucose on 2972cdfc, decision 10a; the targeted sets passed, 8/8 and 2/2):** 226
+      checks, 0 overlaps, settle 208/0/0/0. moss_vae_decode now +0.2% over the true peak (1108 vs 1106 MiB, pool
+      1701), but the worst lines are unchanged: anima_vae_decode 2.06x and sdxl vae_decode 1.57x are EXACT loops
+      (no middle: every pass its own head body; the worst anima line has 311 instances, one loop, block 4,893 =
+      bodies 1,733 + rotation 3,160): a value carried from pass p to p + 1 is a head site's class, laid in the
+      rotation area alive the whole loop. The window only serves a middle body.
+    - **DECISION 10b: an exact loop is packed on a linear timeline.** Its passes run its bodies in order, each
+      once, so pass p's body is segment p of one timeline; every body item and child block keeps its span
+      shifted into its segment, a carried class (one pass's site) is the straight span from its making in
+      segment q to its free in segment q + k, and all are packed together (the loop's block is that packing's
+      extent, no rotation area). This is decision 1's greedy over the loop's own flat order, which offset_pack.py
+      measured within 0.7% of the live peak.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.

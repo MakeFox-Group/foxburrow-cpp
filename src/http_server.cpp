@@ -6901,10 +6901,8 @@ void handle_one_request(
                             ownership.write_shared(welcome);
                             welcome["attempts"] = ownership.attempts(session->ns());
                         }
-                        // Error-class catalog advertisement per PLAN.md
-                        // §8 Q3 — bot asserts its hand-maintained
-                        // ErrorClass.cs matches this list at startup;
-                        // mismatch logs a loud warning.
+                        // Error-class catalog advertisement per PLAN.md §8 Q3: the bot checks its own words
+                        // against this list (FoxBurrowWords.CheckVocabularies) and warns of any difference.
                         nlohmann::json ec_list = nlohmann::json::array();
                         for (const auto& row : foxburrow::kErrorClassWords) ec_list.push_back(std::string(row.word));
                         // EVERY VOCABULARY THIS DAEMON WRITES, each from its own word table (plan DESIGN 9.2 §7):
@@ -6919,7 +6917,8 @@ void handle_one_request(
                                                    {"job_states", foxburrow::words_of(foxburrow::kJobStateWords)},
                                                    {"hint_states", foxburrow::words_of(foxburrow::kHintStateWords)},
                                                    {"gpu_health", foxburrow::words_of(foxburrow::kGpuHealthWords)},
-                                                   {"features", foxburrow::words_of(foxburrow::kBurrowFeatureWords)}};
+                                                   {"features", foxburrow::words_of(foxburrow::kBurrowFeatureWords)},
+                                                   {"stage_kinds", foxburrow::stage_kind_words()}};
                         welcome["error_classes"] = std::move(ec_list);
                         // FEATURE ADVERT: the additive frames/fields this
                         // daemon speaks, so a bot gates each new behaviour on

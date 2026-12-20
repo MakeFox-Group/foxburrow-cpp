@@ -2,6 +2,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace foxburrow {
 
@@ -54,5 +55,8 @@ enum class StageKind {
 
 // ALL_CAPS name matching the queue_stages ENUM. Never throws; total over the enum.
 const char* to_string(StageKind k);
+// Every kind's word, in member order (the welcome's `vocabularies.stage_kinds`: the bot's StageKind is checked
+// against it).
+std::vector<std::string> stage_kind_words();
 
 }  // namespace foxburrow

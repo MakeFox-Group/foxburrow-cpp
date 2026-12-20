@@ -697,6 +697,13 @@ const char* to_string(StageKind k) {
     return "UNKNOWN";
 }
 
+std::vector<std::string> stage_kind_words() {
+    std::vector<std::string> words;
+    for (int k = 0; k <= static_cast<int>(StageKind::UNKNOWN); ++k)
+        words.emplace_back(to_string(static_cast<StageKind>(k)));
+    return words;
+}
+
 
 namespace {
 // A slot's tensor is about to be freed on the calling thread, which may never

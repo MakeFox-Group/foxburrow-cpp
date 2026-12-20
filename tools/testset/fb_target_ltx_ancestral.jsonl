@@ -1,0 +1,2 @@
+{"_case": "ltx-ancestral-a", "kind": "generate", "model": "sulphur-2-ltx-2.3-distill-nvfp4", "prompt": "a fox walking beside a quiet stream, continuous cinematic motion", "cfg": 1, "fps": 24, "frames": 25, "sampler": "Euler A", "seed": 978201, "steps": 8, "width": 416, "height": 512}
+{"_case": "ltx-ancestral-b", "kind": "generate", "model": "sulphur-2-ltx-2.3-distill-nvfp4", "prompt": "waves rolling onto a beach at sunset", "cfg": 1, "fps": 24, "frames": 49, "sampler": "Euler A", "seed": 978202, "steps": 8, "width": 512, "height": 384}

@@ -846,26 +846,50 @@ item 6 (the embedder, served only by burrows not yet on this build).
       size first; an exact pass only where it pays, measured on the 195 traces E21 kept); (3) the run's mismatch
       rule (an allocation the plan did not have, or of another size: the fallback region of item E21's analysis,
       bounded and counted, never a silent overdraft).
-  - **MEASURED 12-19 20:30: greedy offsets on the 195 E21 traces** (`tools/testset/plan_paths/offset_pack.py`, the
-    same structure traces E21 replayed; each op's largest trace; MiB): live peak (the floor) / today's never-split
-    pool at the 4x bound / greedy-by-size offsets (largest first, lowest offset clear of every allocation alive at
-    the same time):
+  - **MEASURED 12-19 20:50: greedy offsets on the E21 traces, every op** (`tools/testset/plan_paths/offset_pack.py`:
+    the structure traces E21 replayed, uncaptured traces (pool 0, the weights' own) left out as E21's replay does;
+    each op's largest trace; greedy by size, ties by birth, each at the lowest offset clear of every allocation
+    alive at the same time; placed allocations indexed by time buckets). The 4x pool total equals E21's measured
+    20,663 MiB, so the replay is the daemon's. MiB:
 
-    | op | allocations | live peak | 4x pool | greedy |
+    | op | allocations | live peak | 4x pool (today) | greedy offsets |
     |---|---|---|---|---|
-    | sdxl_vae_decode_final | 238 | 3697 | 6406 | 4313 |
-    | anima_vae_decode | 311 | 1965 | 5113 | 2144 |
-    | sdxl_vae_encode_hires | 394 | 2616 | 3537 | 3128 |
-    | ltx_vae_decode | 208 | 835 | 1470 | 953 |
+    | sdxl_vae_decode_final | 238 | 3697 | 6406 | 3697 |
+    | anima_vae_decode | 311 | 1965 | 5113 | 1965 |
+    | sdxl_vae_encode_hires | 394 | 2616 | 3537 | 2617 |
+    | ltx_vae_decode | 208 | 835 | 1470 | 835 |
+    | sdxl_denoise_hires | 28606 | 665 | 1102 | 689 |
     | sdxl_esrgan | 986 | 620 | 1050 | 620 |
+    | h3_vae_decode | 45350 | 342 | 692 | 349 |
+    | ltx_dit_sample | 167176 | 181 | 323 | 201 |
+    | anima_dit_sample | 30755 | 202 | 294 | 216 |
+    | sdxl_denoise_base | 51933 | 167 | 271 | 173 |
+    | ltx_text_encode | 6954 | 164 | 229 | 170 |
+    | ltx_connect | 412 | 112 | 170 | 112 |
     | sdxl_text_encode | 1832 | 2 | 5 | 3 |
+    | **total** | | **11569** | **20663** | **11648** |
 
-    On these, the pools fall from 17,581 to 11,161 MiB (-36%), against 9,735 live: greedy is 0-17% over the live
-    peak where the pool is 26-160% over. Not packed by this script (over 20,000 allocations, the loop traces:
-    sdxl_denoise_base 51,933, h3_vae_decode 45,350, anima_dit_sample 30,755, sdxl_denoise_hires 28,606): they are
-    the loops the template extrapolates, so they wait for the periodic model (part 1). To read before relying on
-    them: the ltx rows (text_encode, dit_sample, connect) come out equal in all three columns, so their traces may
-    carry allocations never freed (weights) or none freed in the trace's window.
+    Greedy offsets are 0.7% over the live peak in total (0% on the VAE stages, 1-11% on the loop stages), where
+    the never-split pool is 79% over. E23 is worth its cost: -44% of every stage's workspace on these traces, and
+    the plan equal to the run by construction. (An earlier run of this script, without the birth tie-break and
+    without dropping the uncaptured traces, read 0-17% over: the tie-break matters, the order of equal sizes.)
+  - **DESIGN DECISIONS (12-19 21:00), from the measurement and the code read:**
+    1. The packer is greedy by size with ties by birth (measured above). No exact packer: it is within 0.7%.
+    2. Offsets are a property of an EXACT allocation sequence. A template answer for new bindings replays a
+       different sequence (other sizes, other pass counts), and packing it per answer breaks the evaluation's 2 ms
+       bar on a 50,000-allocation loop. So offsets are computed per loop STRUCTURE, not per sequence: a loop pass's
+       allocations that live and die inside the pass are packed once for the pass (its offsets relative to the
+       pass's base, the same every pass, since the passes of a body are alike); allocations that cross passes
+       (carried state) and the head and tail are packed around them. The template then evaluates a pool size as
+       head + max(pass) + tail with the cross-pass terms, in O(1) per loop as today's extrapolation does.
+    3. The run takes the stage's offset plan: one mapped region of the plan's size; each allocation gets the
+       offset of its sequence number in the stage (its pass and its index in the pass for a loop). An allocation
+       the plan did not have (a different size at that number, or one more than planned) is served from a
+       fallback span outside the region, counted and logged, never an overdraft of the plan and never a silent
+       one (the reuse bound of E21 stays as the fallback's rule).
+    4. Order of work: (a) the offset model on exact traces first (sequence numbers, the packer in C++, the run
+       side, the fallback), proven on the VAE stages, which are not loops and are where most of the saving is
+       (3,697 vs 6,406; 1,965 vs 5,113); (b) loops after, on the periodic model of decision 2.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records
     a minute with a 40-frame backtrace each during MOSS job 35634669's dit_sample (21 minutes, 72,459
     records). The trace is off again (conf restored from the copy taken before it); glucose restarted at

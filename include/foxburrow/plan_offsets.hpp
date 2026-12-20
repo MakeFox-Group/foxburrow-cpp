@@ -6,13 +6,14 @@
 // where the never-split pool is up to 2.4x over it.
 //
 // Computed on a variant's PROGRAM for one evaluation's numbers (the site bytes and loop counts), in time linear in
-// the program and its carry distances (an exact loop's passes are its bodies; the window and the peeled passes
-// are bounded by the largest k of its references), never in a middle's pass count: a body is packed greedy by
-// size, ties by birth; a loop is one block in its parent body, its passes laid on one axis (decision 10c: head and
-// tail passes and a peeled prologue and epilogue of middle passes each a slot, the steady middle folded onto u
-// window slots, Rau, Schlansker and Tirumalai 1992), its middle-to-middle carried state rotating through u copies
-// (modulo variable expansion, Lam 1988), and an instance freed outside its own body is placed in the body of its
-// free, times the passes it stands for.
+// the program times the slots of the loops above each body (a loop's slots: its head and tail passes, a peeled
+// prologue and epilogue of middle passes bounded by its references' k, u window slots), never in a middle's pass
+// count. The stage is laid as ONE axis (decision 10d): the root's ops in order, each loop op expanded into its
+// slots, each slot its body laid the same way (decision 10c: the steady middle folded onto u window slots, Rau,
+// Schlansker and Tirumalai 1992); each item gets its image on the axis (every position of every time it is alive,
+// in every placement of its body), and all are packed once, greedy by size, ties by birth (decision 1). A
+// middle-to-middle carried class rotates through u copies (modulo variable expansion, Lam 1988); an instance freed
+// outside its own body is placed in the body of its free, times the passes it stands for.
 
 #include "foxburrow/plan_template.hpp"
 
@@ -33,11 +34,11 @@ struct OffsetRule {
     std::vector<std::pair<std::int64_t, std::int64_t>> passes;
     enum class Kind : std::uint8_t { Home, Rotating };
     Kind kind = Kind::Home;
-    // Home: placed in the body at depth `depth` (0: the root) at `offset` of that body's packing; the loop levels
-    // below `depth` multiply it (one `unit` each, mixed radix of the passes in their ranges).
-    // Rotating: a carried class laid on the axis of the loop at depth `depth` (1-based): copy (pass at that depth -
-    // rotation_base) mod `copies` at copy_offset[copy] of the loop's block, each copy `stride` bytes (unit x the
-    // levels below); a middle-to-middle class has u copies, any other one.
+    // Home: at `offset` of the region, alive within one pass of the loops above `depth` (0: the root); the loop
+    // levels below `depth` multiply it (one `unit` each, mixed radix of the passes in their ranges).
+    // Rotating: a class carried across passes of the loop at depth `depth` (1-based): copy (pass at that depth -
+    // rotation_base) mod `copies` at copy_offset[copy] of the region, each copy `stride` bytes (unit x the levels
+    // below); a middle-to-middle class has u copies, any other one.
     std::uint32_t depth = 0;
     std::size_t offset = 0;
     std::size_t unit = 0;
@@ -53,20 +54,19 @@ struct OffsetRule {
 
 struct OffsetPlan {
     std::uint32_t sim = 0;                     // the simulation (TraceBody) it plans
-    std::size_t region = 0;                    // the root body's extent: the stage's region
-    std::vector<std::size_t> loop_offset;      // per loop node: its block's offset in its parent body's packing
-    std::vector<std::vector<std::uint32_t>> site_loops;   // per site: its enclosing loop nodes, outermost first
-    std::vector<std::vector<OffsetRule>> rules;           // per site of this simulation: the first match wins
-    // (diagnostics, E23's measurement: where the region goes) per packed loop: its block and the slots of its axis;
-    // and the instances no free covers, placed at the root for the whole stage
-    struct LoopBlock {
+    std::size_t region = 0;                    // the packing's extent: the stage's region
+    std::vector<std::vector<OffsetRule>> rules;   // per site of this simulation: the first match wins
+    // (diagnostics, E23's measurement) the axis's positions; per laid loop its slots and its placements (one per
+    // placement of the body holding it); the instances no free covers, alive to the stage's end
+    struct LoopLaid {
         std::uint32_t node = 0;
-        std::size_t block = 0, slots = 0;
+        std::size_t slots = 0, placements = 0;
     };
-    std::vector<LoopBlock> blocks;
+    std::size_t axis = 0;
+    std::vector<LoopLaid> loops;
     std::size_t never_freed = 0;
-    // One line of the above: the never-freed bytes, then the largest blocks first, ties by loop node (at most
-    // `limit` of them). (The region itself is the caller's to print.)
+    // One line of the above: the never-freed bytes, the axis, then the loops with the most positions first, ties by
+    // loop node (at most `limit` of them). (The region itself is the caller's to print.)
     std::string describe(std::size_t limit) const;
     // An instance of `site` at the open loops' passes (outermost first): its offset in the region. Throws when
     // no rule matches (a defect of the plan: never a silent fallback).

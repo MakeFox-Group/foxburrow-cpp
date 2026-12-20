@@ -25,9 +25,8 @@ std::size_t checked_sum(std::size_t a, std::size_t b) {
     return a + b;
 }
 
-// One item a body or a loop's axis packs: a home instance class (times its multiplicity), a child loop's block, or
-// one copy of a carried class (decision 10c). Its lifetime is one or more spans of op positions (inclusive): one in
-// a body; on a loop's axis one per slot of its body, or a carried copy's instance images.
+// One item the stage's axis packs (decision 10d): a home instance class (times its multiplicity) or one copy of a
+// carried class. Its lifetime is its image: spans of axis positions (inclusive), in every placement of its body.
 struct Item {
     std::size_t bytes = 0;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
@@ -35,13 +34,6 @@ struct Item {
     std::uint64_t seen = 0;   // (pack's visit mark)
     std::uint32_t birth = 0;  // (pack's: its earliest span, set once before the sort)
 };
-
-std::unique_ptr<Item> item_of(std::size_t bytes, std::uint32_t birth, std::uint32_t death) {
-    auto item = std::make_unique<Item>();
-    item->bytes = bytes;
-    item->spans.emplace_back(birth, death);
-    return item;
-}
 
 bool meet(const Item& a, const Item& b) {
     for (const auto& [a0, a1] : a.spans)
@@ -107,11 +99,9 @@ public:
         walk(kRoot);   // the reached bodies, their frees resolved into rules and items
         if (!any_) return std::nullopt;
         plan_.sim = sim_;
-        plan_.loop_offset.assign(p_.loops.size(), 0);
         complete_rules();
-        plan_.region = pack_body(kRoot);
-        // (the items' offsets are final now: written into their rules)
-        for (auto& [rule, item] : home_items_) rule_at(rule).offset = item->offset;
+        lay(kRoot);    // the stage's one axis (decision 10d)
+        plan_.region = place();
         return std::move(plan_);
     }
 
@@ -129,12 +119,24 @@ private:
     std::vector<std::uint32_t> loop_body_, loop_op_;      // per loop node: its parent body, its op position there
     std::vector<std::uint32_t> site_body_, site_op_;      // per site
     std::vector<std::vector<std::uint32_t>> body_sites_;  // per body: its sites by ordinal
-    std::vector<std::uint8_t> reached_, packed_;
+    std::vector<std::vector<std::uint32_t>> site_loops_;  // per site: its enclosing loop nodes, outermost first
+    std::vector<std::uint8_t> reached_;
     std::map<std::uint32_t, std::int64_t> counts_;
 
-    // per body: the home items packed in it
-    std::vector<std::vector<std::unique_ptr<Item>>> body_items_;
-    std::vector<std::pair<std::pair<std::uint32_t, std::size_t>, Item*>> home_items_;   // (site, rule) -> item
+    // A time inside a body, from that body down: per loop on the way, its op and the pass; the op last (pass -1).
+    struct Step {
+        std::uint32_t op = 0;
+        std::int64_t pass = -1;
+    };
+    // The home classes: the body they live in, their earliest making and latest free from that body down.
+    struct Home {
+        std::uint32_t site = 0;
+        std::size_t rule = 0;
+        std::uint32_t body = 0;
+        std::vector<Step> made, freed;
+        std::unique_ptr<Item> item;
+    };
+    std::vector<Home> homes_;
     // per loop: its carried classes (the site, its rule, the free that ends them, k)
     struct Carried {
         std::uint32_t site = 0;
@@ -144,8 +146,6 @@ private:
     };
     std::vector<std::vector<Carried>> rotating_rules_;
     std::vector<std::uint64_t> covered_;   // per site: instances its rules cover
-
-    OffsetRule& rule_at(const std::pair<std::uint32_t, std::size_t>& at) { return plan_.rules[at.first][at.second]; }
 
     std::int64_t count(std::uint32_t node) {
         const auto it = counts_.find(node);
@@ -173,11 +173,12 @@ private:
         site_op_.assign(p_.sites.size(), 0);
         body_sites_.assign(bodies, {});
         reached_.assign(bodies, 0);
-        packed_.assign(bodies, 0);
-        body_items_.resize(bodies);
+        laid_of_body_.assign(bodies, {});
         rotating_rules_.resize(p_.loops.size());
+        geometry_.resize(p_.loops.size());
+        laid_of_loop_.assign(p_.loops.size(), {});
         plan_.rules.assign(p_.sites.size(), {});
-        plan_.site_loops.assign(p_.sites.size(), {});
+        site_loops_.assign(p_.sites.size(), {});
         covered_.assign(p_.sites.size(), 0);
         for (std::uint32_t b = 0; b < bodies; ++b) {
             const auto& ops = p_.bodies[b];
@@ -201,7 +202,7 @@ private:
         }
         for (std::uint32_t s = 0; s < p_.sites.size(); ++s) {
             if (site_body_[s] == kNoIndex) continue;
-            auto& chain = plan_.site_loops[s];
+            auto& chain = site_loops_[s];
             for (auto at = site_body_[s]; body_loop_[at] != kNoIndex; at = loop_body_[body_loop_[at]])
                 chain.push_back(body_loop_[at]);
             std::reverse(chain.begin(), chain.end());
@@ -216,14 +217,35 @@ private:
         while (body_depth_[body] > depth) body = loop_body_.at(body_loop_.at(body));
         return body;
     }
-    std::uint32_t position_in(std::uint32_t ancestor_body, std::uint32_t body, std::uint32_t op) const {
-        while (body != ancestor_body) {
-            const auto loop = body_loop_.at(body);
+    // The time of op `op` of `body` seen from `from` (an ancestor body): per loop on the way down, its op in the
+    // body above and the pass `pass(loop, the loop's body on the way)` asks; the op last.
+    template <class Pass>
+    std::vector<Step> path(std::uint32_t from, std::uint32_t body, std::uint32_t op, Pass pass) {
+        std::vector<Step> out{{op, -1}};
+        for (auto at = body; at != from;) {
+            const auto loop = body_loop_.at(at);
             if (loop == kNoIndex) throw std::logic_error("plan offsets: a body outside the ancestor asked");
-            op = loop_op_.at(loop);
-            body = loop_body_.at(loop);
+            out.push_back({loop_op_.at(loop), pass(loop, at)});
+            at = loop_body_.at(loop);
         }
-        return op;
+        std::reverse(out.begin(), out.end());
+        return out;
+    }
+    // A free's latest time from `from`: the last pass running its body at each loop on the way.
+    std::vector<Step> last_free(std::uint32_t from, std::uint32_t body, std::uint32_t op) {
+        return path(from, body, op, [&](std::uint32_t loop, std::uint32_t at) {
+            const auto range = passes_running(loop, at);
+            if (range.first > range.second) throw std::logic_error("plan offsets: a free in a body no pass runs");
+            return range.second;
+        });
+    }
+    // A class's earliest making from `from`: the first pass of its range at each loop on the way (`passes` per
+    // loop of the site, outermost first).
+    std::vector<Step> first_making(std::uint32_t from, std::uint32_t site,
+                                   const std::vector<std::pair<std::int64_t, std::int64_t>>& passes) {
+        return path(from, site_body_[site], site_op_[site], [&](std::uint32_t, std::uint32_t at) {
+            return passes.at(body_depth_[at] - 1).first;
+        });
     }
 
     // The passes of loop `node` that run `body` (one of its bodies), as a range [first, last] (empty: first > last).
@@ -379,19 +401,21 @@ private:
             const auto home = ancestor(free_body, shared);
             rule.kind = OffsetRule::Kind::Home;
             rule.depth = shared;
-            const auto m = multiplicity(t.passes, shared);
-            const auto birth = position_in(home, site_body_[site], site_op_[site]);
-            const auto death = position_in(home, free_body, op);
-            if (death < birth) throw std::logic_error("plan offsets: a free before its allocation");
-            auto item = item_of(checked_product(rule.unit, m), birth, death);
+            Home h;
+            h.site = site;
+            h.body = home;
+            h.made = first_making(home, site, t.passes);
+            h.freed = last_free(home, free_body, op);
+            h.item = std::make_unique<Item>();
+            h.item->bytes = checked_product(rule.unit, multiplicity(t.passes, shared));
             rules.push_back(std::move(rule));
-            home_items_.push_back({{site, rules.size() - 1}, item.get()});
-            body_items_[home].push_back(std::move(item));
+            h.rule = rules.size() - 1;
+            homes_.push_back(std::move(h));
             return;
         }
-        // carried k passes: laid on the axis of the loop at depth `shared` (pack_loop: its copies and their offsets;
-        // one item set per class, since two classes of one site alive in one pass number each from its own range)
-        const auto node = plan_.site_loops[site].at(shared - 1);
+        // carried k passes: laid on the axis by place() (its copies and their offsets; one item set per class,
+        // since two classes of one site alive in one pass number each from its own range)
+        const auto node = site_loops_[site].at(shared - 1);
         rule.kind = OffsetRule::Kind::Rotating;
         rule.depth = shared;
         rule.stride = checked_product(rule.unit, multiplicity(t.passes, shared));
@@ -406,7 +430,7 @@ private:
             if (site_body_[site] == kNoIndex || !reached_[site_body_[site]] || p_.sites[site].sim != sim_) continue;
             OffsetRule rule;
             std::uint64_t total = 1;
-            for (const auto node : plan_.site_loops[site]) {
+            for (const auto node : site_loops_[site]) {
                 // (the site's body is set: checked above)
                 const auto range = passes_running(node, body_on_path(site, node));
                 if (range.first > range.second) { total = 0; break; }
@@ -417,14 +441,19 @@ private:
             rule.kind = OffsetRule::Kind::Home;
             rule.depth = 0;
             rule.unit = bytes_(site);
-            auto item = item_of(checked_product(rule.unit, multiplicity(rule.passes, 0)),
-                                position_in(kRoot, site_body_[site], site_op_[site]),
-                                static_cast<std::uint32_t>(p_.bodies[kRoot].size()));
-            plan_.never_freed = checked_sum(plan_.never_freed, item->bytes);
+            // (alive from its earliest making to the root's end position)
+            Home h;
+            h.site = site;
+            h.body = kRoot;
+            h.made = first_making(kRoot, site, rule.passes);
+            h.freed = {{static_cast<std::uint32_t>(p_.bodies[kRoot].size()), -1}};
+            h.item = std::make_unique<Item>();
+            h.item->bytes = checked_product(rule.unit, multiplicity(rule.passes, 0));
+            plan_.never_freed = checked_sum(plan_.never_freed, h.item->bytes);
             auto& rules = plan_.rules[site];
             rules.push_back(std::move(rule));
-            home_items_.push_back({{site, rules.size() - 1}, item.get()});
-            body_items_[kRoot].push_back(std::move(item));
+            h.rule = rules.size() - 1;
+            homes_.push_back(std::move(h));
         }
     }
     // The body of loop `node` on the path from the root to `site` (the site's ancestor in that loop).
@@ -434,192 +463,254 @@ private:
         return body;
     }
 
-    // A body's child blocks (its loops packed first) and home items, appended to `items` with their spans in the
-    // body's own positions; the blocks kept in `blocks` with their loop nodes.
-    struct Blocks {
-        std::vector<std::unique_ptr<Item>> items;
-        std::vector<std::uint32_t> nodes;
-        void place(OffsetPlan& plan) const {
-            for (std::size_t i = 0; i < items.size(); ++i) plan.loop_offset[nodes[i]] = items[i]->offset;
+    // ---- the stage's one axis (decision 10d) ----
+    // A loop's geometry (decision 10c): pass p's slot. A head or tail pass, and the first E and last X middle passes
+    // (the prologue and epilogue: as far as a class made in a head pass or freed in a tail pass reaches into the
+    // middle), each its own slot; the steady middle passes between them fold onto u window slots, pass p on
+    // (p - head) mod u (u: the largest k + 1 of the middle-to-middle classes).
+    struct Class {
+        const Carried* c = nullptr;
+        std::uint32_t made_in = 0, freed_in = 0;   // the loop's bodies holding the making and the free
+        std::int64_t first = 0, last = 0;          // the passes it is made in
+        bool window = false;
+    };
+    struct Geometry {
+        bool laid = false, steady = false;
+        std::int64_t n = 0, head = 0, steady_first = 0, steady_end = 0, u = 1;
+        std::vector<Class> classes;
+        std::size_t slot(std::int64_t pass) const {
+            if (pass < steady_first) return static_cast<std::size_t>(pass);
+            if (pass < steady_end) return static_cast<std::size_t>(steady_first + (pass - head) % u);
+            return static_cast<std::size_t>(steady_first + (steady ? u : 0) + (pass - steady_end));
         }
     };
-    void gather(std::uint32_t body, std::vector<Item*>& items, Blocks& blocks) {
-        // (each body once: its items' spans are rewritten onto a loop's axis, and their visit marks restart a pack)
-        if (packed_.at(body)) throw std::logic_error("plan offsets: a body packed twice");
-        packed_[body] = 1;
+    // One placement of a body on the axis: per op its first position (a loop op holds its slots' positions up to
+    // the next op's), then the body's end position; per op, its laid loop (kNone: not a loop, or no pass).
+    static constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+    struct Laid {
+        std::vector<std::uint32_t> at;
+        std::vector<std::size_t> loop;
+    };
+    struct LaidLoop {
+        std::uint32_t node = 0;
+        std::vector<std::size_t> slots;   // per slot, its laid body
+    };
+    std::vector<Laid> laid_;
+    std::vector<LaidLoop> laid_loops_;
+    std::vector<std::vector<std::size_t>> laid_of_body_, laid_of_loop_;
+    std::vector<Geometry> geometry_;
+    std::uint64_t axis_ = 0;
+
+    std::uint32_t take_position() {
+        // (below the type's last value: pack reads a span's end + 1)
+        if (axis_ + 1 >= std::numeric_limits<std::uint32_t>::max())
+            throw std::range_error("plan offsets: the stage's axis too long");
+        return static_cast<std::uint32_t>(axis_++);
+    }
+
+    std::size_t lay(std::uint32_t body) {
+        if (!reached_.at(body)) throw std::logic_error("plan offsets: a pass runs a body the walk did not reach");
         const auto& ops = p_.bodies[body];
+        Laid laid;
+        laid.loop.assign(ops.size(), kNone);
         for (std::uint32_t j = 0; j < ops.size(); ++j) {
-            if (ops[j].kind != ProgramOp::Kind::Loop || count(ops[j].a) == 0) continue;
-            blocks.items.push_back(item_of(pack_loop(ops[j].a), j, j));
-            blocks.nodes.push_back(ops[j].a);
-            items.push_back(blocks.items.back().get());
+            if (ops[j].kind == ProgramOp::Kind::Loop && count(ops[j].a) > 0) {
+                laid.at.push_back(static_cast<std::uint32_t>(axis_));
+                laid.loop[j] = lay_loop(ops[j].a);
+            } else {
+                laid.at.push_back(take_position());
+            }
         }
-        for (auto& item : body_items_[body]) items.push_back(item.get());
+        laid.at.push_back(take_position());
+        const auto id = laid_.size();
+        laid_.push_back(std::move(laid));
+        laid_of_body_.at(body).push_back(id);
+        return id;
     }
 
-    std::size_t pack_body(std::uint32_t body) {
-        std::vector<Item*> items;
-        Blocks blocks;
-        gather(body, items, blocks);
-        const auto extent = pack(items);
-        blocks.place(plan_);
-        return extent;
-    }
-
-    // A loop's block (decisions 10b and 10c): every pass on ONE axis of slots, packed together. A head or tail pass,
-    // and the first E and last X middle passes (the prologue and epilogue: as far as a class made in a head pass or
-    // freed in a tail pass reaches into the middle), each its own slot; the steady middle passes between them fold
-    // onto u window slots, pass p on (p - head) mod u (u: the largest k + 1 of the middle-to-middle classes). Each
-    // body's items and child blocks are one item with a span in every slot of that body (one offset every pass);
-    // each carried class is laid by its instances' images (the rest of the making pass's slot, the whole slots
-    // between, its free's slot up to the free), a middle-to-middle class in u copies, any other in one. The folding
-    // only unions what a slot stands for, so two instances alive at once in the run always meet on the axis.
-    std::size_t pack_loop(std::uint32_t node) {
+    const Geometry& geometry(std::uint32_t node) {
+        auto& g = geometry_.at(node);
+        if (g.laid) return g;
         const auto& loop = p_.loops[node];
-        const auto n = count(node);
-        const auto head = static_cast<std::int64_t>(loop.head), tail = static_cast<std::int64_t>(loop.tail);
+        g.n = count(node);
+        g.head = static_cast<std::int64_t>(loop.head);
+        const auto tail = static_cast<std::int64_t>(loop.tail);
         const auto middle = loop.has_middle ? loop.bodies.at(loop.head) : kNoIndex;
-        const std::int64_t mid_first = std::min(head, n);
-        const std::int64_t mid_end = loop.has_middle ? std::max(mid_first, n - tail) : mid_first;
-        // the classes: which are on the window, how far the others reach into the middle
-        struct Class {
-            const Carried* c;
-            std::uint32_t made_in, freed_in;
-            std::int64_t first, last;
-            bool window;
-        };
-        std::vector<Class> classes;
-        std::int64_t u = 1, prologue = 0, epilogue = 0;
+        const std::int64_t mid_first = std::min(g.head, g.n);
+        const std::int64_t mid_end = loop.has_middle ? std::max(mid_first, g.n - tail) : mid_first;
+        std::int64_t prologue = 0, epilogue = 0;
         for (const auto& c : rotating_rules_[node]) {
             const auto& rule = plan_.rules[c.site][c.rule];
             const auto [first, last] = rule.passes.at(rule.depth - 1);
-            const auto made_in = ancestor(site_body_[c.site], rule.depth);
-            const auto freed_in = ancestor(c.free_body, rule.depth);
-            const bool window = middle != kNoIndex && made_in == middle && freed_in == middle;
+            Class cl{&c, ancestor(site_body_[c.site], rule.depth), ancestor(c.free_body, rule.depth), first, last,
+                     false};
+            cl.window = middle != kNoIndex && cl.made_in == middle && cl.freed_in == middle;
             // (by construction any other class is one pass's site freed k passes on, inside the loop: a head or
             //  tail body runs one pass, and a tail body's free reaches one pass back; anything else is a defect)
-            if (first > last || last + c.k >= n || (!window && first != last))
+            if (first > last || last + c.k >= g.n || (!cl.window && first != last))
                 throw std::logic_error("plan offsets: a carried class outside its loop's passes, or spanning several "
                                        "outside the middle");
-            if (window) u = std::max(u, c.k + 1);
+            if (cl.window) g.u = std::max(g.u, c.k + 1);
             else if (first < mid_first && first + c.k >= mid_first && first + c.k < mid_end)
                 prologue = std::max(prologue, first + c.k - mid_first + 1);
             else if (first >= mid_first && first < mid_end && first + c.k >= mid_end)
                 epilogue = std::max(epilogue, mid_end - first);
-            classes.push_back({&c, made_in, freed_in, first, last, window});
+            g.classes.push_back(cl);
         }
         if (mid_end - mid_first <= prologue + epilogue) { prologue = mid_end - mid_first; epilogue = 0; }
-        const auto steady_first = mid_first + prologue, steady_end = mid_end - epilogue;
-        const bool steady = steady_end > steady_first;
-        // the slots in pass order: the passes before the steady part, the window, the passes after it
-        struct Slot {
-            std::uint32_t body = 0, base = 0, length = 0;
-        };
-        std::vector<Slot> slots;
-        std::uint64_t axis = 0;
-        const auto add_slot = [&](std::uint32_t body) {
-            const auto length = static_cast<std::uint64_t>(p_.bodies[body].size()) + 1;
-            // (below the type's last value: pack reads a span's end + 1)
-            if (axis + length >= std::numeric_limits<std::uint32_t>::max())
-                throw std::range_error("plan offsets: a loop's axis too long");
-            slots.push_back({body, static_cast<std::uint32_t>(axis), static_cast<std::uint32_t>(length)});
-            axis += length;
-        };
-        for (std::int64_t pass = 0; pass < steady_first; ++pass) add_slot(loop_body_for(loop, pass, n));
-        const auto window_slot = slots.size();
-        if (steady)
-            for (std::int64_t copy = 0; copy < u; ++copy) add_slot(middle);
-        for (std::int64_t pass = steady_end; pass < n; ++pass) add_slot(loop_body_for(loop, pass, n));
-        const auto slot_of = [&](std::int64_t pass) -> const Slot& {
-            if (pass < steady_first) return slots.at(static_cast<std::size_t>(pass));
-            if (pass < steady_end) return slots.at(window_slot + static_cast<std::size_t>((pass - head) % u));
-            return slots.at(window_slot + static_cast<std::size_t>(steady ? u : 0) +
-                            static_cast<std::size_t>(pass - steady_end));
-        };
-        // every body's items and child blocks, with a span in each of its slots
+        g.steady_first = mid_first + prologue;
+        g.steady_end = mid_end - epilogue;
+        g.steady = g.steady_end > g.steady_first;
+        g.laid = true;
+        return g;
+    }
+
+    // A loop laid: its slots in pass order, the passes before the steady part, the window, the passes after it.
+    std::size_t lay_loop(std::uint32_t node) {
+        const auto& g = geometry(node);
+        const auto& loop = p_.loops[node];
+        LaidLoop laid;
+        laid.node = node;
+        for (std::int64_t pass = 0; pass < g.steady_first; ++pass)
+            laid.slots.push_back(lay(loop_body_for(loop, pass, g.n)));
+        if (g.steady)
+            for (std::int64_t copy = 0; copy < g.u; ++copy) laid.slots.push_back(lay(loop.bodies.at(loop.head)));
+        for (std::int64_t pass = g.steady_end; pass < g.n; ++pass)
+            laid.slots.push_back(lay(loop_body_for(loop, pass, g.n)));
+        const auto id = laid_loops_.size();
+        laid_loops_.push_back(std::move(laid));
+        laid_of_loop_.at(node).push_back(id);
+        return id;
+    }
+
+    static void add_span(Item& item, std::uint32_t lo, std::uint32_t hi) {
+        if (!item.spans.empty() && item.spans.back().first <= lo && lo <= item.spans.back().second + 1) {
+            item.spans.back().second = std::max(item.spans.back().second, hi);
+            return;
+        }
+        item.spans.emplace_back(lo, hi);
+    }
+
+    // The image on the axis of the time from `a` to `b` in laid body `id` (each a path from that body down; null:
+    // the body's start, its end): every position of every time between them. A loop's whole steady passes stop
+    // after u, which cover the window; a slot unions the passes it stands for (never optimistic).
+    void image_body(std::size_t id, const Step* a, const Step* b, Item& item) {
+        const auto& laid = laid_[id];
+        const auto ops = static_cast<std::uint32_t>(laid.loop.size());
+        if ((a && a->op >= ops) || (b && b->op > ops) || (a && b && a->op > b->op))
+            throw std::logic_error("plan offsets: an image's ends outside their body, or a free before its making");
+        const auto in_loop = [&](const Step* s) { return s && s->op < ops && laid.loop[s->op] != kNone; };
+        if (a && b && a->op == b->op) {
+            if (in_loop(a)) image_loop(laid.loop[a->op], a, b, item);
+            else add_span(item, laid.at[a->op], laid.at[a->op]);
+            return;
+        }
+        std::uint64_t from = a ? laid.at[a->op] : laid.at.front();
+        if (in_loop(a)) {
+            image_loop(laid.loop[a->op], a, nullptr, item);
+            from = laid.at[a->op + 1];
+        }
+        std::uint64_t to_end = b ? std::uint64_t{laid.at[b->op]} + 1 : std::uint64_t{laid.at.back()} + 1;
+        if (in_loop(b)) to_end = laid.at[b->op];
+        if (from < to_end) add_span(item, static_cast<std::uint32_t>(from), static_cast<std::uint32_t>(to_end - 1));
+        if (in_loop(b)) image_loop(laid.loop[b->op], nullptr, b, item);
+    }
+    void image_loop(std::size_t id, const Step* a, const Step* b, Item& item) {
+        const auto& g = geometry_.at(laid_loops_[id].node);
+        const auto pa = a ? a->pass : 0, pb = b ? b->pass : g.n - 1;
+        if (pa < 0 || pb >= g.n || pa > pb) throw std::logic_error("plan offsets: an image outside its loop's passes");
+        const auto slot = [&](std::int64_t pass) { return laid_loops_[id].slots.at(g.slot(pass)); };
+        if (pa == pb) {
+            image_body(slot(pa), a ? a + 1 : nullptr, b ? b + 1 : nullptr, item);
+            return;
+        }
+        image_body(slot(pa), a ? a + 1 : nullptr, nullptr, item);
+        std::int64_t whole_steady = 0;
+        for (auto pass = pa + 1; pass < pb; ++pass) {
+            if (pass >= g.steady_first && pass < g.steady_end && whole_steady++ == g.u) {
+                pass = std::min(pb, g.steady_end) - 1;
+                continue;
+            }
+            const auto& laid = laid_[slot(pass)];
+            add_span(item, laid.at.front(), laid.at.back());
+        }
+        image_body(slot(pb), nullptr, b ? b + 1 : nullptr, item);
+    }
+
+    // Every item's image, one packing (greedy by size, ties by birth), the offsets into the rules. Returns the
+    // region. A home class in each placement of its body; a carried class's copies in each placement of its loop,
+    // by its instances' images: steady instances by representatives (an image whose ends are both steady depends
+    // only on its phase: the first u steady instances of the class and the last k, whose free leaves the steady
+    // part, cover every one).
+    std::size_t place() {
         std::vector<Item*> items;
-        Blocks blocks;
-        // (each body's slots listed once, the bodies in the order of their first slot: linear in the slots)
-        std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> slots_of;
-        std::map<std::uint32_t, std::size_t> body_entry;
-        for (const auto& slot : slots) {
-            const auto [at, fresh] = body_entry.try_emplace(slot.body, slots_of.size());
-            if (fresh) slots_of.emplace_back(slot.body, std::vector<std::uint32_t>{});
-            slots_of[at->second].second.push_back(slot.base);
+        for (auto& h : homes_) {
+            for (const auto id : laid_of_body_.at(h.body)) image_body(id, h.made.data(), h.freed.data(), *h.item);
+            if (!h.item->spans.empty()) items.push_back(h.item.get());
         }
-        for (const auto& [body, bases] : slots_of) {
-            if (!reached_[body]) throw std::logic_error("plan offsets: a pass runs a body the walk did not reach");
-            const auto first_new = items.size();
-            gather(body, items, blocks);
-            for (auto i = first_new; i < items.size(); ++i) {
-                const auto [birth, death] = items[i]->spans.front();
-                items[i]->spans.clear();
-                for (const auto base : bases) items[i]->spans.emplace_back(base + birth, base + death);
-            }
-        }
-        // the carried classes' items: each instance's image, steady instances by representatives (an image whose
-        // ends are both steady depends only on its phase: the first u steady instances of the class and the last
-        // k, whose free leaves the steady part, cover every one; inside an image the whole steady passes stop
-        // after u, which cover the window)
-        const auto image = [&](Item& item, std::int64_t a, std::uint32_t op_a, std::int64_t b, std::uint32_t op_b) {
-            const auto& sa = slot_of(a);
-            if (a == b) { item.spans.emplace_back(sa.base + op_a, sa.base + op_b); return; }
-            item.spans.emplace_back(sa.base + op_a, sa.base + sa.length - 1);
-            std::int64_t whole_steady = 0;
-            for (auto pass = a + 1; pass < b; ++pass) {
-                if (pass >= steady_first && pass < steady_end && whole_steady++ == u) {
-                    pass = std::min(b, steady_end) - 1;
-                    continue;
-                }
-                const auto& s = slot_of(pass);
-                item.spans.emplace_back(s.base, s.base + s.length - 1);
-            }
-            const auto& sb = slot_of(b);
-            item.spans.emplace_back(sb.base, sb.base + op_b);
+        struct Copies {
+            const Class* cl = nullptr;
+            std::int64_t head = 0;
+            std::vector<std::unique_ptr<Item>> arcs;
         };
-        std::vector<std::unique_ptr<Item>> arcs;
-        std::vector<std::vector<Item*>> arcs_of(classes.size());
-        for (std::size_t i = 0; i < classes.size(); ++i) {
-            const auto& cl = classes[i];
-            const auto& c = *cl.c;
-            const auto copies = cl.window ? u : 1;
-            for (std::int64_t copy = 0; copy < copies; ++copy) {
-                arcs.push_back(std::make_unique<Item>());
-                arcs.back()->bytes = plan_.rules[c.site][c.rule].stride;
-                arcs_of[i].push_back(arcs.back().get());
+        std::vector<Copies> carried;
+        for (std::uint32_t node = 0; node < p_.loops.size(); ++node) {
+            if (laid_of_loop_[node].empty()) continue;
+            const auto& g = geometry_[node];
+            const auto op = loop_op_.at(node);
+            for (const auto& cl : g.classes) {
+                const auto& c = *cl.c;
+                const auto& rule = plan_.rules[c.site][c.rule];
+                Copies copies;
+                copies.cl = &cl;
+                copies.head = g.head;
+                for (std::int64_t copy = 0; copy < (cl.window ? g.u : 1); ++copy) {
+                    copies.arcs.push_back(std::make_unique<Item>());
+                    copies.arcs.back()->bytes = rule.stride;
+                }
+                // (the loop's step, then the inner times: from the pass body down)
+                auto made = first_making(cl.made_in, c.site, rule.passes);
+                auto freed = last_free(cl.freed_in, c.free_body, c.free_op);
+                made.insert(made.begin(), Step{op, 0});
+                freed.insert(freed.begin(), Step{op, 0});
+                const auto instance = [&](std::int64_t pass) {
+                    made.front().pass = pass;
+                    freed.front().pass = pass + c.k;
+                    auto& arc = *copies.arcs[static_cast<std::size_t>(cl.window ? (pass - g.head) % g.u : 0)];
+                    for (const auto id : laid_of_loop_[node]) image_loop(id, made.data(), freed.data(), arc);
+                };
+                const auto passes = [&](std::int64_t lo, std::int64_t hi) {
+                    for (auto pass = std::max(lo, cl.first); pass <= std::min(hi, cl.last); ++pass) instance(pass);
+                };
+                passes(cl.first, g.steady_first - 1);
+                passes(g.steady_end, cl.last);
+                const auto lo = std::max(cl.first, g.steady_first), hi = std::min(cl.last, g.steady_end - 1);
+                if (lo <= hi) {
+                    passes(lo, std::min(hi, lo + g.u - 1));
+                    passes(std::max(lo + g.u, g.steady_end - c.k), hi);
+                }
+                for (auto& arc : copies.arcs)
+                    if (!arc->spans.empty()) items.push_back(arc.get());
+                carried.push_back(std::move(copies));
             }
-            const auto made = position_in(cl.made_in, site_body_[c.site], site_op_[c.site]);
-            const auto freed = position_in(cl.freed_in, c.free_body, c.free_op);
-            const auto instance = [&](std::int64_t pass) {
-                auto& arc = *arcs_of[i][static_cast<std::size_t>(cl.window ? (pass - head) % u : 0)];
-                image(arc, pass, made, pass + c.k, freed);
-            };
-            const auto passes = [&](std::int64_t lo, std::int64_t hi) {
-                for (auto pass = std::max(lo, cl.first); pass <= std::min(hi, cl.last); ++pass) instance(pass);
-            };
-            passes(cl.first, steady_first - 1);
-            passes(steady_end, cl.last);
-            const auto lo = std::max(cl.first, steady_first), hi = std::min(cl.last, steady_end - 1);
-            if (lo <= hi) {
-                passes(lo, std::min(hi, lo + u - 1));
-                passes(std::max(lo + u, steady_end - c.k), hi);
-            }
-            for (auto* arc : arcs_of[i])
-                if (!arc->spans.empty()) items.push_back(arc);
         }
-        const auto block = pack(items);
-        blocks.place(plan_);
-        for (std::size_t i = 0; i < classes.size(); ++i) {
-            auto& rule = plan_.rules[classes[i].c->site][classes[i].c->rule];
-            rule.copies = static_cast<std::int64_t>(arcs_of[i].size());
-            rule.rotation_base = head;
+        const auto region = pack(items);
+        for (auto& h : homes_) plan_.rules[h.site][h.rule].offset = h.item->spans.empty() ? 0 : h.item->offset;
+        for (const auto& copies : carried) {
+            auto& rule = plan_.rules[copies.cl->c->site][copies.cl->c->rule];
+            rule.copies = static_cast<std::int64_t>(copies.arcs.size());
+            rule.rotation_base = copies.head;
             rule.offset = 0;
             rule.copy_offset.clear();
             // (a copy no instance takes keeps offset 0: nothing asks for it)
-            for (const auto* arc : arcs_of[i]) rule.copy_offset.push_back(arc->spans.empty() ? 0 : arc->offset);
+            for (const auto& arc : copies.arcs) rule.copy_offset.push_back(arc->spans.empty() ? 0 : arc->offset);
         }
-        plan_.blocks.push_back({node, block, slots.size()});
-        return block;
+        plan_.axis = static_cast<std::size_t>(axis_);
+        for (std::uint32_t node = 0; node < p_.loops.size(); ++node)
+            if (!laid_of_loop_[node].empty())
+                plan_.loops.push_back({node, laid_loops_[laid_of_loop_[node].front()].slots.size(),
+                                       laid_of_loop_[node].size()});
+        return region;
     }
 };
 
@@ -641,13 +732,9 @@ std::size_t OffsetRule::index(std::span<const std::int64_t> passes_now) const {
 }
 
 std::size_t OffsetPlan::offset(std::uint32_t site, std::span<const std::int64_t> passes) const {
-    const auto& site_rules = rules.at(site);
-    const auto& loops = site_loops.at(site);
-    for (const auto& rule : site_rules) {
+    for (const auto& rule : rules.at(site)) {
         if (!rule.matches(passes)) continue;
-        std::size_t at = 0;
-        for (std::uint32_t d = 0; d < rule.depth; ++d) at += loop_offset.at(loops.at(d));
-        at += rule.offset;
+        auto at = rule.offset;
         if (rule.kind == OffsetRule::Kind::Rotating) {
             const auto pass = passes[rule.depth - 1] - rule.rotation_base;
             const auto copy = ((pass % rule.copies) + rule.copies) % rule.copies;
@@ -659,17 +746,16 @@ std::size_t OffsetPlan::offset(std::uint32_t site, std::span<const std::int64_t>
 }
 
 std::string OffsetPlan::describe(std::size_t limit) const {
-    constexpr double mib = 1048576.0;
-    auto sorted = blocks;
-    // (largest first, ties by loop node: two checks of one variant list the same loops)
-    std::sort(sorted.begin(), sorted.end(), [](const LoopBlock& a, const LoopBlock& b) {
-        return a.block != b.block ? a.block > b.block : a.node < b.node;
+    auto sorted = loops;
+    // (most positions first, ties by loop node: two checks of one variant list the same loops)
+    const auto weight = [](const LoopLaid& l) { return l.slots * l.placements; };
+    std::sort(sorted.begin(), sorted.end(), [&](const LoopLaid& a, const LoopLaid& b) {
+        return weight(a) != weight(b) ? weight(a) > weight(b) : a.node < b.node;
     });
-    const auto in_mib = [](std::size_t bytes) { return fmt::format("{:.1f}", static_cast<double>(bytes) / mib); };
-    std::string out = "never_freed_mib=" + in_mib(never_freed) + " loops=" + std::to_string(blocks.size());
+    std::string out = fmt::format("never_freed_mib={:.1f} axis={} loops={}",
+                                  static_cast<double>(never_freed) / 1048576.0, axis, loops.size());
     for (std::size_t i = 0; i < sorted.size() && i < limit; ++i)
-        out += " [loop " + std::to_string(sorted[i].node) + " block=" + in_mib(sorted[i].block) + " slots=" +
-               std::to_string(sorted[i].slots) + "]";
+        out += fmt::format(" [loop {} slots={} placements={}]", sorted[i].node, sorted[i].slots, sorted[i].placements);
     return out;
 }
 

@@ -1210,6 +1210,15 @@ item 6 (the embedder, served only by burrows not yet on this build).
       replay runs anyway (the axis is at most the replay's own length), so its cost is bounded by work the check
       already does. Built and glucose restarted 15:49. AUDIT 2 (6f743d24): LOW only; fixed in c3c50cda (a
       carried class of a laid loop with no instance imaged throws, as a home does; next build).
+      **READING 6 (12-20 16:2x, glucose on 6f743d24, 10d, 35 min of prod traffic and probes):** 4,670 offset
+      checks, 0 errors, 0 failed; settle 4,637/0/0/0; 0 `[plan]` warning or error lines. Region over the TRUE live
+      peak: moss_dit_sample +10.5% (779 vs 705 MiB, 4,041 checks; READING 5 +43.9%), moss_vae_decode +0.2%,
+      moss_text_encode +0.5%, moss_init_latent, sdxl vae_decode, vae_encode and the tagger 0.0%. Against the
+      never-split pool: moss_dit_sample -42%, moss_vae_decode -35%, moss_text_encode -38%, vae_decode -38%,
+      vae_encode -24%. Decision 10d is kept. Mean check time (the every-pass replay with the layout, on the plan
+      workers, never on the answering path): vae_decode 106 ms, the rest 0.03-16 ms. moss_dit_sample's remaining
+      10.5% is the folding's conservativeness (a window slot unions its passes) and greedy's own loss; read next
+      from its `[plan-offsets]` lines before step 9.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.

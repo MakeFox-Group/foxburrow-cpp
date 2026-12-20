@@ -1242,7 +1242,11 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   passed the budget (this load's own edge granules, or the band's granule floor over every resident model) the
   code cannot say and the live map does not carry (it shows committed and idle, not funded bytes against
   funded granules per band). The figures are what (1) records; the root cause is decided from them, and part
-  (2) is designed from the cause, not guessed; (2) research and design how a weight load's granule cost enters its plan and
+  (2) is designed from the cause, not guessed; (1) AUDITED 12-20 (80199460): no critical or high; fixed in ec1f8bc7:
+  `last_refusal_cause()` is noexcept (falls back to the bare cause, so the PlanOverdraft throw and raw_alloc's null
+  return are never replaced by bad_alloc), and fund_span_locked_ records an unmeasured cause only on its own
+  failures (a funded span no longer wipes the measured record); kept: the claims walk on every refusal (one claim
+  per stage on the card), commented; ErrorReason::PlanOverdraft's comment names both causes; (2) research and design how a weight load's granule cost enters its plan and
   its admission (candidates: the load takes one contiguous VA run for the whole model, so its cost is ceil(bytes)
   plus at most two edge granules, which the plan states; or admission forecasts the granule floor the load will
   reach from the band's free runs); (3) a targeted test that loads a many-tensor model into a fragmented durable

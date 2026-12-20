@@ -1204,6 +1204,11 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   has it; no path pauses inside a use (ResourceLiveness, the Meta scope, reduction, topk, convolution, attention
   all run unpaused), and such a mismatch would show as a workspace-count split reason on every geometry, never a
   wrong plan. Stale design text (Build progress, audit 2) reconciled.
+  **Audit 2 (12-20, 649eb231): no critical, high or medium.** Every conditional reserve left in prepare_attention
+  follows a flag (dtype, causal, mask, boolean mask, gqa, deterministic, query tile) or the backend (the choice);
+  normalize_inputs is constant there. LOW checked: entry 2's Math invocation count still counts the grouped
+  expansions only when heads != kv_heads, but the evaluation reads invocations as a value
+  (plan_template.cpp 2521-2552, the uses' part replaced by the evaluated uses'), never compares it: no split.
 
 - [ ] **E29** (FOUND 12-20 11:22 by the prod monitor, glucose, daemon 6cf3587f) **A cold MOSS text-encoder load
   failed on cuda:1 (the 5080) with a budget refusal in the weights lifetime; the job retried and finished 25 s
@@ -1223,8 +1228,14 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   execution-plan refusal), and the first since E21/E22 closed.
   Not yet proven: the standing refusal's own breakdown (funded durable/workspace, granule durable/workspace,
   unspent claims) was not logged, because every ask in the ladder runs quiet and cuda_allocator.cpp 482 prints only
-  the summary. **Work:** (1) the standing refusal logs `log_execution_refusal_locked_`'s breakdown, so the next
-  one names its cause in one line; (2) research and design how a weight load's granule cost enters its plan and
+  the summary. **Work:** (1) DONE (written 12-20): every execution refusal, quiet or not, is recorded per thread
+  with what held was made of at that moment (`refuse_execution_locked_`: held, budget, funded durable/workspace,
+  external, granule durable/workspace, unspent claims, claims, failed releases; the edge-granule refusal records
+  it before refunding the span, so the figures include the span that passed the budget), and
+  `VmmSpace::last_refusal_cause()` returns the cause with that breakdown, so the ladder's standing refusal line
+  and the job's error both carry it. The job's error no longer says the stage exceeded its plan when the stage
+  was inside it: "stage allocation refused by the execution plan on device N (requested B bytes) after reclaim:
+  <cause and breakdown>" (run_testset.py's failure pattern follows); (2) research and design how a weight load's granule cost enters its plan and
   its admission (candidates: the load takes one contiguous VA run for the whole model, so its cost is ceil(bytes)
   plus at most two edge granules, which the plan states; or admission forecasts the granule floor the load will
   reach from the band's free runs); (3) a targeted test that loads a many-tensor model into a fragmented durable

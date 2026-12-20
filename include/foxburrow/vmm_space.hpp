@@ -422,8 +422,10 @@ public:
     // `quiet`: a refusal is not logged here -- an attempt the caller's reclaim
     // ladder will retry; the ladder's final refusal is the one reported.
     AllocResult alloc(std::size_t bytes, Band band, const std::string& resource = {}, bool quiet = false) noexcept;
-    // Why this thread's latest execution-plan refusal was refused ("" if none).
-    static const char* last_refusal_cause() noexcept;
+    // Why this thread's latest execution-plan refusal was refused ("" if none), with what the card's commitment was
+    // made of at that moment when the refusal was measured against it (E29: the ladder's attempts are quiet, so
+    // the standing refusal's own report has to carry the breakdown).
+    static std::string last_refusal_cause();
 
     // Return a span's bytes to the VA free list and drop each overlapped
     // granule's refcount. CALLED AT EVENT-SETTLE TIME by the arena's parked-
@@ -1048,16 +1050,17 @@ private:
                                             bool quiet = false) const noexcept;
     bool fund_span_locked_(Span span, const std::string& resource,
                            std::optional<ExecutionKind> kind = std::nullopt, bool quiet = false) noexcept;
-    // Says why execution_fits_locked_ or fund_span_locked_ refused `bytes` to
-    // `owner`, with the card-wide commitment `held` it was refused against.
-    void log_execution_refusal_locked_(const char* why, const std::shared_ptr<const std::string>& owner,
-                                       std::size_t kind, std::size_t bytes, std::size_t held) const noexcept;
+    // Records why execution_fits_locked_ or fund_span_locked_ refused `bytes` to `owner`, with the card-wide
+    // commitment `held` it was refused against and what held is made of (last_refusal_cause reads it), and
+    // logs it unless `quiet`.
+    void refuse_execution_locked_(const char* why, const std::shared_ptr<const std::string>& owner,
+                                  std::size_t kind, std::size_t bytes, std::size_t held, bool quiet) const noexcept;
     // Records `bytes` charged against `planned` remaining plan (bytes > planned).
     void note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, std::size_t bytes,
                                 std::size_t planned) noexcept;
     void refund_span_locked_(std::uintptr_t base) noexcept;
     void refund_settled_span_locked_(Span span) noexcept;
-    // log_execution_refusal_locked_'s pace (guarded by mu_): a card committed
+    // refuse_execution_locked_'s log pace (guarded by mu_): a card committed
     // past its budget refuses every allocation, so one line a second, with
     // the count of refusals since the last.
     mutable std::chrono::steady_clock::time_point last_refusal_log_{};

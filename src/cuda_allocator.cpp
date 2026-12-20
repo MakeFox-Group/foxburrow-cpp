@@ -480,15 +480,17 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     // never short of memory (round-9 audit).
     if (reason == VmmSpace::Reason::execution_plan) {
         // (the attempts before were quiet: this is the refusal that stands)
+        // (the cause names which test refused: the stage past its plan, or the card's commitment past its budget
+        // with the stage inside its plan, E29; the job's error carries it too)
         const auto st = a->space_stats();
+        const auto cause = VmmSpace::last_refusal_cause();
         spdlog::error("[execution-plan] dev={} lane={} lifetime={} ask={} MiB REFUSED after reclaim ({}): "
                       "budget={} MiB committed={} MiB (idle {} MiB) external={} MiB", dev, current_lane(),
-                      lifetime_name(lt), n >> 20, VmmSpace::last_refusal_cause(),
+                      lifetime_name(lt), n >> 20, cause,
                       st.budget >> 20, st.committed >> 20, st.committed_idle >> 20, st.external >> 20);
         FB_CHECK_REASON(false, ::foxburrow::ErrorReason::PlanOverdraft,
-                        "stage allocation exceeds its committed resource plan on device ",
-                    dev, " (requested ", n, " bytes) and the card cannot fund the overdraft "
-                    "after reclaim; execution must be replanned");
+                        "stage allocation refused by the execution plan on device ", dev, " (requested ", n,
+                        " bytes) after reclaim: ", cause, "; execution must be replanned");
     }
     oom_counter.fetch_add(1, std::memory_order_relaxed);
     std::size_t fr = 0, tot = 0;

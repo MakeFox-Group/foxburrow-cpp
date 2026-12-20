@@ -52,9 +52,17 @@ void set_reclaim_hook(std::size_t (*fn)(int, std::size_t)) noexcept {
     g_reclaim_hook = fn;
 }
 static thread_local bool t_in_reclaim = false;
-// The reason of this thread's latest execution-plan refusal, quiet or not
-// (VmmSpace::last_refusal_cause): the ladder's final report names it.
-static thread_local const char* t_last_refusal = "";
+// This thread's latest execution-plan refusal, quiet or not (VmmSpace::last_refusal_cause): the ladder's final
+// report names it, with what the card's commitment was made of when it was measured (E29).
+struct RefusalRecord {
+    const char* cause = "";
+    bool measured = false;   // (false: refused before held was measured against: the figures are not this refusal's)
+    std::size_t held = 0, budget = 0, funded_durable = 0, funded_workspace = 0, external = 0, granule_durable = 0,
+                granule_workspace = 0, unspent = 0, claims = 0, failed_release = 0;
+};
+static thread_local RefusalRecord t_last_refusal;
+// A refusal with no measurement (the card abandoned, a span that could not be recorded).
+static void refuse_unmeasured(const char* cause) noexcept { t_last_refusal = RefusalRecord{cause}; }
 
 // Round-6 fence-sweep hook (see the header): lifts the vacate fences whose
 // events have fired so the rung terminals' fence census is current BEFORE
@@ -2536,8 +2544,22 @@ std::size_t VmmSpace::execution_held_locked_(const ExecutionClaim* candidate,
     return add(demand.total(), failed_release_bytes_.load(std::memory_order_relaxed));
 }
 
-void VmmSpace::log_execution_refusal_locked_(const char* why, const std::shared_ptr<const std::string>& owner,
-                                             std::size_t kind, std::size_t bytes, std::size_t held) const noexcept {
+void VmmSpace::refuse_execution_locked_(const char* why, const std::shared_ptr<const std::string>& owner,
+                                        std::size_t kind, std::size_t bytes, std::size_t held,
+                                        bool quiet) const noexcept {
+    // What held is made of (execution_held_locked_): per kind, the larger of its funded spans plus every claim's
+    // unspent commitment (external charges with kind 2) and its granule floor, rounded up to a granule; plus
+    // frees the driver failed. Not a sum of the figures recorded.
+    std::size_t unspent = 0;
+    for (const auto& [name, claim] : execution_claims_) {
+        (void)name;
+        unspent += execution_remaining_locked_(claim).total();
+    }
+    t_last_refusal = RefusalRecord{why, true, held, budget(), funded_span_bytes_.bytes[0], funded_span_bytes_.bytes[1],
+                                   external_bytes_.load(std::memory_order_relaxed), funded_granule_bytes_[0],
+                                   funded_granule_bytes_[1], unspent, execution_claims_.size(),
+                                   failed_release_bytes_.load(std::memory_order_relaxed)};
+    if (quiet) return;
     const auto now = std::chrono::steady_clock::now();
     if (now - last_refusal_log_ < std::chrono::seconds(1)) {
         ++refusals_unlogged_;
@@ -2548,51 +2570,39 @@ void VmmSpace::log_execution_refusal_locked_(const char* why, const std::shared_
     refusals_unlogged_ = 0;
     // (One pace for every reason: the count is of refusals of any of them.)
     try {
-        // What held is made of (execution_held_locked_): per kind, the larger
-        // of its funded spans plus every claim's unspent commitment (external
-        // charges with kind 2) and its granule floor, rounded up to a granule;
-        // plus frees the driver failed. Not a sum of the figures printed.
-        std::size_t unspent = 0;
-        for (const auto& [name, claim] : execution_claims_) {
-            (void)name;
-            const auto remaining = execution_remaining_locked_(claim);
-            unspent += remaining.total();
-        }
-        spdlog::error("[execution-plan] dev={} owner={} kind={} requested={} REFUSED ({}): bytes: held={} budget={} "
-                      "funded durable={} workspace={} external={} granule durable={} workspace={} "
-                      "unspent_claims={} across {} claim(s) failed_release={} (+{} refusal(s) unlogged)",
-            device_, owner ? *owner : std::string("-"), kind, bytes, why, held, budget(),
-            funded_span_bytes_.bytes[0], funded_span_bytes_.bytes[1],
-            external_bytes_.load(std::memory_order_relaxed), funded_granule_bytes_[0], funded_granule_bytes_[1],
-            unspent, execution_claims_.size(), failed_release_bytes_.load(std::memory_order_relaxed), unlogged);
+        spdlog::error("[execution-plan] dev={} owner={} kind={} requested={} REFUSED ({}) (+{} refusal(s) unlogged)",
+            device_, owner ? *owner : std::string("-"), kind, bytes, last_refusal_cause(), unlogged);
     } catch (...) {}
 }
 
-const char* VmmSpace::last_refusal_cause() noexcept { return t_last_refusal; }
+std::string VmmSpace::last_refusal_cause() {
+    const auto& r = t_last_refusal;
+    if (!r.measured) return r.cause;
+    return fmt::format("{}; bytes: held={} budget={} funded durable={} workspace={} external={} granule durable={} "
+                       "workspace={} unspent_claims={} across {} claim(s) failed_release={}",
+                       r.cause, r.held, r.budget, r.funded_durable, r.funded_workspace, r.external, r.granule_durable,
+                       r.granule_workspace, r.unspent, r.claims, r.failed_release);
+}
 
 bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
                                       ExecutionKind kind, std::size_t bytes, bool quiet) const noexcept {
     const auto held = execution_held_locked_();
     if (abandoned()) {
-        t_last_refusal = "the card's memory is abandoned";
+        refuse_unmeasured("the card's memory is abandoned");
         return false;
     }
     if (held > budget()) {
         // The card is committed past its budget already: nothing more is
         // funded, inside a plan or not.
-        t_last_refusal = "card already committed past its budget";
-        if (!quiet)
-            log_execution_refusal_locked_("card already committed past its budget", owner,
-                                          static_cast<std::size_t>(kind), bytes, held);
+        refuse_execution_locked_("card already committed past its budget", owner, static_cast<std::size_t>(kind),
+                                 bytes, held, quiet);
         return false;
     }
     if (!owner) return true; // The selected span is checked before its mapping can begin.
     const auto found = execution_claims_.find(*owner);
     if (found == execution_claims_.end() || found->second.owner != owner) {
-        t_last_refusal = "owner holds no execution claim on this card";
-        if (!quiet)
-            log_execution_refusal_locked_("owner holds no execution claim on this card", owner,
-                                          static_cast<std::size_t>(kind), bytes, held);
+        refuse_execution_locked_("owner holds no execution claim on this card", owner,
+                                 static_cast<std::size_t>(kind), bytes, held, quiet);
         return false;
     }
     const auto remaining = execution_remaining_locked_(found->second);
@@ -2615,7 +2625,9 @@ bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& 
     // failed allocation (the first form grew the budget here and leaked it
     // into admission whenever the caller failed afterwards).
     if (bytes - remaining.bytes[index] <= budget() - held) return true;
-    t_last_refusal = "the allocation passes its plan and the card cannot fund the overdraft";
+    // (recorded quietly: the line below is this refusal's own, with the claim's figures)
+    refuse_execution_locked_("the allocation passes its plan and the card cannot fund the overdraft", owner, index,
+                             bytes, held, true);
     if (quiet) return false;
     try {
         const auto usage = execution_usage_.find(*owner);
@@ -2630,7 +2642,7 @@ bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& 
 bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
                                  std::optional<ExecutionKind> requested_kind, bool quiet) noexcept {
     // (whatever refuses below, the cause reported is this call's own)
-    t_last_refusal = "the span could not be recorded";
+    refuse_unmeasured("the span could not be recorded");
     if (next_span_id_ == UINT64_MAX) return false;
     const auto kind = requested_kind.value_or(band_of_locked_(span.base) == Band::durable
         ? ExecutionKind::durable : ExecutionKind::workspace);
@@ -2664,10 +2676,8 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
         if (const auto held = execution_held_locked_(); held > budget()) {
             // Refused after the charge: this span's edge granules, or another
             // population's granule floor, took held past the budget.
-            t_last_refusal = "funding the span and its edge granules passes the budget";
-            if (!quiet)
-                log_execution_refusal_locked_("funding the span and its edge granules passes the budget", owner,
-                                              index, span.bytes, held);
+            refuse_execution_locked_("funding the span and its edge granules passes the budget", owner, index,
+                                     span.bytes, held, quiet);
             refund_span_locked_(span.base);
             return false;
         }

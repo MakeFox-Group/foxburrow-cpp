@@ -38,7 +38,7 @@ TRIPWIRE = re.compile(
     r"MemUnmap FAILED|illegal memory access|device-side assert|"
     r"(?:CUBLAS|CUDNN)_STATUS_(?:INTERNAL_ERROR|ALLOC_FAILED)|"
     r"CUDA error: unknown error|\[fb-ring\].*ENTRY EXHAUSTED|"
-    r"\[execution-plan\].*requested=|allocation exceeds its committed resource plan|"
+    r"\[execution-plan\].*requested=|stage allocation refused by the execution plan|"
     r"workspace is absent from committed stage plan", re.IGNORECASE)
 
 def fixture(w, h, image_format="png"):

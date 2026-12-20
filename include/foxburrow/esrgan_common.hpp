@@ -58,6 +58,10 @@ torch::Tensor upscale_picture(RRDBNet& net, const torch::Tensor& picture, torch:
                               const UpscaleIo& io, const RrdbnetTiledOptions& tiling,
                               const std::optional<UpscaleRunCopy>& run);
 
+// The standalone upscale's picture ([0,1] float32 on its execution device): checked by its run before the upscaler
+// is loaded and by upscale_picture, one rule.
+void require_unit_picture(const torch::Tensor& picture, torch::Device device);
+
 // The run: upscale_picture on the stage's card copy, its target settled against the picture and the net, its
 // tiling the committed stage plan's (an upscale runs only under its plan). `self_pin`: the caller's own pin on
 // the copy, if it holds one.

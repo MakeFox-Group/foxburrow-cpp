@@ -78,6 +78,12 @@ RrdbnetTiledOptions planned_tiling(const UpscaleIo& io) {
 
 }  // namespace
 
+void require_unit_picture(const torch::Tensor& picture, torch::Device device) {
+    if (!picture.defined() || fb::rank(picture) != 4 || fb::raw_size(picture, 0) != 1 || fb::raw_size(picture, 1) != 3 ||
+        picture.device() != device || picture.scalar_type() != torch::kFloat32)
+        throw std::invalid_argument("upscale needs its [1,3,H,W] float32 picture in [0,1] on its execution device");
+}
+
 torch::Tensor upscale_picture(RRDBNet& net, const torch::Tensor& picture, torch::Device device,
                               const UpscaleIo& io, const RrdbnetTiledOptions& tiling,
                               const std::optional<UpscaleRunCopy>& run) {
@@ -88,8 +94,7 @@ torch::Tensor upscale_picture(RRDBNet& net, const torch::Tensor& picture, torch:
     case PictureEncoding::HostRgb: unit = host_rgb_to_unit(picture, device, io.compute_dtype, format); break;
     case PictureEncoding::Signed: unit = signed_to_unit(picture, device, format); break;
     case PictureEncoding::Unit:
-        if (picture.device() != device || picture.scalar_type() != torch::kFloat32)
-            throw std::invalid_argument("upscale's [0,1] picture must be float32 on its execution device");
+        require_unit_picture(picture, device);
         unit = picture;
         break;
     case PictureEncoding::Bytes: throw std::invalid_argument("upscale input cannot be device bytes");

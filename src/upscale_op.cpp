@@ -16,9 +16,7 @@
 namespace foxburrow {
 
 std::vector<std::uint8_t> run_upscale(const UpscaleParams& params, torch::Device device, const torch::Tensor& image01) {
-    if (!image01.defined() || image01.dim() != 4 || image01.size(0) != 1 || image01.size(1) != 3 ||
-        image01.device() != device || image01.scalar_type() != torch::kFloat32)
-        throw std::invalid_argument("upscale requires its prepared [1,3,H,W] float32 picture on its device");
+    require_unit_picture(image01, device);   // (before the upscaler is loaded and pinned)
     const auto slot = upscaler_on(device, params.upscaler_name);
     // (the copy held for the forward; the non-finite check releases it before it retires a corrupt copy)
     TenancyPins pin;

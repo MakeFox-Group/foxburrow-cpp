@@ -1099,6 +1099,12 @@ R3 traces each served by a further variant. (The reading's per-hour deltas acros
 counters restart with the daemon; it now reads one daemon's window at a time.) No item closed: items 3, 4, 5, 8, 9,
 11, 12 need hours of 0 discards with the trace rate settled on serving traffic, and E21/E22 are open defects.
 
+- [ ] **E25** (FOUND 12-19 22:39 on glucose, build d08fc15b; FIX 078e1231, built with step 8): every SDXL
+  vae_decode template was discarded ("operator aten::round_ has no shape rule", 116 lines in the first minutes),
+  so the keys fell back to exact traces. `unit_to_bytes` (E23 7a) rounds in place, and plan_rules.cpp listed
+  `aten::round` but not `aten::round_`. Fixed by adding it to the elementwise rules (every other in-place op
+  7a uses, clamp_/add_/mul_/sub_, was already there). It closes when glucose shows 0 such discards on the
+  fixed build.
 - [x] ~~**E24** (12-19 19:15 local)~~ **WITHDRAWN 12-19 19:40: not a defect; my reading was wrong.** I read the
   template store's fixed 2,048-entry bound (`plan_cache.cpp:843`, at its bound all day) as evicting keys that then
   traced again, from `h3_vae_decode`'s answered count falling. Both parts were wrong. (1) My script summed every

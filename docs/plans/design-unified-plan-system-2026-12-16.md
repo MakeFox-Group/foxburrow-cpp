@@ -979,9 +979,15 @@ item 6 (the embedder, served only by burrows not yet on this build).
     - [x] ~~7a `upscale_picture`: one body for the four upscale stages, traced whole; the hand formulas deleted.~~
       d08fc15b (written; built with the next round). Also, by the duplication rule: `pixel_encoding` holds THE
       picture conversions, now used by the SDXL decode and hires encode, the four finalize stages (Anima, MOSS,
-      Z-Image, Flux2: their pack plan is one float copy, exact, where it was 1 or 3), birefnet and hydra35; host
+      Z-Image, Flux2: their pack plan is one float copy, its bytes exact, where it was 1 or 3; Z-Image's pixels
+      may move one level on an exact .5 tie, clamp-then-scale against its old scale-then-clamp, the same
+      conversion the others ship), the Anima trainer preview's hand copy of it, birefnet and hydra35; host
       pictures upload as bytes and convert on the card (a third of the PCIe bytes). jtp3's x255 conversion
       truncates where the others round (the reference's preprocessing): left as it is, not the same conversion.
+      AUDIT of d08fc15b (12-19): no plan/run mismatch in any of the four stages; fixed: the trainer preview's
+      hand copy, run_upscale's device/dtype check before the upscaler is loaded, [[noreturn]], includes. Read, no
+      change: vae_decode_x_final's new size check cannot reject a trainer sample (samples are on the 64 grid,
+      train_dataset.cpp), so it only catches a defect it used to hide.
     - [x] ~~7b the tagger's and the generic input copies.~~ READ 12-19 23:1x: both are uploads of a stage's inputs
       at two known points (`copy_stage_tensor`, reached from `take_or_cached` inside the run; the tagger's
       `tagger_kind.cpp:67-69`), and the plan already budgets them apart from the workspace (`input_copy_bytes`,

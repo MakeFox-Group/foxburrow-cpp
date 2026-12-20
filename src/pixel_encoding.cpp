@@ -4,6 +4,9 @@
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/weights.hpp"
 
+#include <cstdint>
+#include <stdexcept>
+
 namespace foxburrow {
 
 torch::Tensor unit_to_bytes(const torch::Tensor& unit) {

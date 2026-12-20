@@ -1,6 +1,7 @@
 // Training job stages. See train_job.hpp for how a training job relates to a
 // generation job, and train_state.hpp for the trainable state.
 
+#include "foxburrow/pixel_encoding.hpp"
 #include "foxburrow/safetensors.hpp"   // master_from_file
 #include "foxburrow/failure.hpp"
 #include "foxburrow/model_file_unreadable.hpp"
@@ -5240,11 +5241,10 @@ public:
             components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, AnimaPipeline::InpaintConditioning&) {
                 output = pipeline.stage_vae_decode(request, latent);
                 // This stage also packs the image (generation does that in a
-                // stage of its own): stage_pack_image's clamped copy and its
-                // bytes. With the smallest tiles the decode leaves no free block
-                // that large, and the copy was 12 MiB the plan did not have.
-                const auto normalized = output.clamp(-1.0, 1.0);
-                [[maybe_unused]] const auto bytes = normalized.to(torch::kByte);
+                // stage of its own): stage_pack_image's own conversion, traced.
+                // With the smallest tiles the decode leaves no free block that
+                // large, and the copy was 12 MiB the plan did not have.
+                [[maybe_unused]] const auto bytes = signed_to_bytes(output);
             };
             return AnimaPipeline::component_plans(*this, card, request, sample.width, sample.height, components);
         });

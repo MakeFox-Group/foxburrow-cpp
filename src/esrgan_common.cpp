@@ -11,6 +11,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <climits>
 #include <stdexcept>
 
@@ -60,7 +61,7 @@ RrdbnetTiledOptions planned_tiling(const UpscaleIo& io) {
     return tiling;
 }
 
-void retire_corrupt_copy_and_throw(const UpscaleRunCopy& run) {
+[[noreturn]] void retire_corrupt_copy_and_throw(const UpscaleRunCopy& run) {
     bool evicted = false;
     if (!run.slot.tenant.empty() && run.card.has_residency()) {
         // (our own pin blocks the retire: dropped first; the tensors stay alive through slot.net)

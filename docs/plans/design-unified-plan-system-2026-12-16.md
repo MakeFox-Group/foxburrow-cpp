@@ -1172,7 +1172,9 @@ item 6 (the embedder, served only by burrows not yet on this build).
       body's slots listed once); (LOW) pack's bucket width in 32 bits could wrap near the axis guard (64 bits);
       an item's birth is its earliest span (tie order only); comments; a dead ternary. Kept, with the reason: no
       cap on u, since u, E and X are bounded by the program's own carry distances (a reference's k is a constant of
-      the program), so the axis is linear in the program; AUDIT 2 of the fixes running.
+      the program), so the axis is linear in the program. AUDIT 2 (d6bfe0b1): LOW only, fixed in 2ab1d90a (an
+      item's birth computed once before pack's sort, not per comparison; bodies gathered in their first slot's
+      order); AUDIT 3 (2ab1d90a): clean.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.

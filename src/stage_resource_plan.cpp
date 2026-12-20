@@ -524,7 +524,9 @@ std::size_t streaming_ring_bytes(const std::vector<StreamingLayoutPlan>& layouts
     for (const auto& layout : layouts) {
         const auto span = checked_resource_mul(aligned_device_tensor_bytes(layout.entry_bytes),
                                                static_cast<std::size_t>(depth + 1));
-        const auto whole = checked_resource_mul((span + granule - 1) / granule, granule);
+        const auto whole = checked_resource_mul(checked_resource_add(span, granule - 1) / granule, granule);
+        // (and one granule more where the card funds granules: a span that does not start on a granule covers one
+        //  beyond its bytes; a card funding bytes, granule 1, has no edge)
         bytes = checked_resource_add(bytes, granule > 1 ? checked_resource_add(whole, granule) : whole);
     }
     return bytes;

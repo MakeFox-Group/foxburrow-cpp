@@ -1054,7 +1054,7 @@ std::vector<plan::PlanDraft> ZImagePipeline::resource_plans(const Stage& stage, 
                 auto streamed_draft = draft;
                 auto& streamed = streamed_draft.plan;
                 streamed.representation += ":streamed:" + std::to_string(depth);
-                stream_blocks(streamed, depth, block_layouts, block_storage, block_upload);
+                stream_blocks(streamed, depth, depths.ring_granule, block_layouts, block_storage, block_upload);
                 alternatives.push_back(std::move(streamed_draft));
             }
         } else {

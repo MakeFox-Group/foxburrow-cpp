@@ -1981,7 +1981,7 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_p
                 streamed.representation += ":streamed:" + std::to_string(depth);
                 // (a data-dependent FBCache skip may save uploads; admission and transfer pricing include every
                 //  block for every actual CFG or composable sampler invocation before that result is known)
-                stream_blocks(streamed, depth, block_layouts, block_storage, block_upload);
+                stream_blocks(streamed, depth, depths.ring_granule, block_layouts, block_storage, block_upload);
                 alternatives.push_back(std::move(streamed_draft));
             }
         }

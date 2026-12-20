@@ -1540,7 +1540,8 @@ Bot:
   card, is made on Yes). 11 holds (`BurrowLlm.cs:414`: an estimate past a limit that the card could not count is
   sent, the card decides). ALL ELEVEN CHECKED: the question list goes to the owner as they stand (2 as changed).
 
-- 7.8 OPEN (found 12-18 at the build): **check targets that no longer compile.** The check tools are outside
+- 7.8 DONE 12-19 19:3x: every check, test and bench target (`ninja -k 0` over the targets CMake lists) builds,
+  EXIT 0. Was OPEN (found 12-18 at the build): **check targets that no longer compile.** The check tools are outside
   the ordinary build (EXCLUDE_FROM_ALL), so they rot unseen: `video_encoder_check` had not linked since
   f291c75a (12-07; fixed 12-18, the native residency source is the core library's, 68a7783f);
   `job_lifetime_check` does not compile (`tests/job_lifetime_test.cpp`: `JobResult` has a field more, and
@@ -11128,6 +11129,14 @@ built, because it rewrites the same functions.
     the four sites that wrote `{"gen", ...}, {"seq", ...}` by hand assign the epoch. The bot's three ignored
     credit cases go with B4.
 - E9. Code audit (the owner's rule: audit at stopping points), fixes, then the one build.
+  **DONE 12-19.** Built 15:50 (EXIT 0, no warnings); config_check, failure_check (532 checks, 0 failed),
+  wait_clock_check, log_sink_check, job_lifetime_check: pass. Rebuilt 19:3x with the day's later engine fixes
+  (9700a2f3 the MOSS reference probe, b6c3c864 `stage_kinds`, 6a111d0f their audit's fixes: a stage that has run is
+  not probed; an ordinary build planned before its preparation is classed and said); glucose restarted on it 19:38
+  (an idle-window deploy: no active job and no busy card for 3 s). `model_ownership_check` failed there: "Invalid
+  device argument: did you call init?" (PyTorch's caching allocator), because the check installed the daemon's
+  allocator only for its last phase, after earlier phases had allocated through PyTorch's. Fixed 9f62b3e1 (installed
+  and carved before any CUDA work, as every GPU check does); its rerun waits for the next idle window.
 
 **Bot**
 - B0. Read each burrow's welcome (test DB / logs, read-only) to confirm every live engine sends `of` on

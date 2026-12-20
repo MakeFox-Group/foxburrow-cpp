@@ -705,8 +705,12 @@ private:
                     passes(lo, std::min(hi, lo + g.u - 1));
                     passes(std::max(lo + g.u, g.steady_end - c.k), hi);
                 }
+                bool imaged = false;
                 for (auto& arc : copies.arcs)
-                    if (!arc->spans.empty()) items.push_back(arc.get());
+                    if (!arc->spans.empty()) { items.push_back(arc.get()); imaged = true; }
+                // (a class of a laid loop has instances: one with none imaged is a defect, said, never offset 0)
+                if (!imaged && copies.arcs.front()->bytes)
+                    throw std::logic_error("plan offsets: a carried class laid with no image");
                 carried.push_back(std::move(copies));
             }
         }

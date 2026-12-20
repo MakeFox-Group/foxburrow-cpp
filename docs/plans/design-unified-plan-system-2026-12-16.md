@@ -1166,6 +1166,13 @@ item 6 (the embedder, served only by burrows not yet on this build).
       WRITTEN b4d41937 (12-20 15:4x): `pack_loop` is the one axis builder (pack_exact_loop, the Window and the
       rotation area removed; `[plan-offsets]` lines now list each loop's block and slots); audit running; built
       with E28, E29 (1) and E30 for glucose, then measured against READING 4.
+      AUDIT 1 (b4d41937): no critical or high; the representative-instance argument, the image's steady
+      collapse, slot_of over every loop shape (n < head, n < head + tail, no middle, no steady part) and the
+      non-window assertions read sound. Fixed in d6bfe0b1/1aad5a13: (MEDIUM) a slots x bodies scan per loop (each
+      body's slots listed once); (LOW) pack's bucket width in 32 bits could wrap near the axis guard (64 bits);
+      an item's birth is its earliest span (tie order only); comments; a dead ternary. Kept, with the reason: no
+      cap on u, since u, E and X are bounded by the program's own carry distances (a reference's k is a constant of
+      the program), so the axis is linear in the program; AUDIT 2 of the fixes running.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.

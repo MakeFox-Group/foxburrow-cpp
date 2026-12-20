@@ -1196,6 +1196,14 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   a view's legality). At most 2 x 2 x the view guard's sides, inside the limit of 8. **To prove on the build:** a
   targeted LTX set of short clips across both thresholds (49, 73, 97 frames at 512x384, 720x400, 720x1080) shows 0
   discards and no workspace-count split reasons.
+  **Audit (12-20, 06374347): no critical or high.** MEDIUM fixed: entry 2's storage list (prepare_attention, the
+  hand-written plans' simulated_attention) still listed the efficient accumulator only when the kernel needs it;
+  now always, 0 bytes otherwise. LOW fixed: the grouped K/V expansions were listed only when heads != kv_heads,
+  geometry rather than a choice or flag; now always two entries, 0 bytes with equal counts. LOW checked, no
+  trigger: a workspace made while the trace is paused inside an open use is not noted while the prepared list
+  has it; no path pauses inside a use (ResourceLiveness, the Meta scope, reduction, topk, convolution, attention
+  all run unpaused), and such a mismatch would show as a workspace-count split reason on every geometry, never a
+  wrong plan. Stale design text (Build progress, audit 2) reconciled.
 
 - [ ] **E29** (FOUND 12-20 11:22 by the prod monitor, glucose, daemon 6cf3587f) **A cold MOSS text-encoder load
   failed on cuda:1 (the 5080) with a budget refusal in the weights lifetime; the job retried and finished 25 s
@@ -3810,7 +3818,7 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
 - DONE `plan_operator.hpp/.cpp` (§5.5): register_operator_kind, the 4,096-per-kind LRU, `OperatorUseScope`
   (the use stays open while the operator's own Meta execution makes its workspaces in native order) and
   `trace_use` (its short form). `PreparedUse::choice` is the kernel choice; a variant declines a geometry
-  whose prepared operator chooses otherwise, or makes another number of (nonzero) workspaces.
+  whose prepared operator chooses otherwise, or makes another number of workspaces (zero-byte ones counted in their place since E30).
 - DONE `plan_cache.hpp/.cpp` (§5.6): PlanKey, memo with generations, R3 entries and coverage, R4 one-sided
   comparison, periodic checks through DeferredPlanChecks, R5 discards to the exact tier, one build per key.
 - DONE `plan_store.hpp/.cpp` (§8): build hash, flocked per-build directory, FBPL frames, background writes,
@@ -3844,7 +3852,7 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   `trace` and `finish` are the two hooks, and `templated` is `templated()`. A virtual class beside it would
   be a second copy of the same contract, so no plan_family.hpp is written. A family's site builds a
   PlanRequest and calls plan_stage.
-- DONE audit 2 fixes (12-16): CUDA C++20; zero-byte workspaces are constant 0 and not in a use's list; per-kind
+- DONE audit 2 fixes (12-16): CUDA C++20; zero-byte workspaces are constant 0 and not in a use's list (SUPERSEDED by E30: inside a use they keep their place); per-kind
   `UseContext` in the operator cache key (convolution: kernel_tuning measuring); `PreparedUse::funding` as
   the `Funding` atom (attention's lse entry funds its own workspace); aten::unflatten transparent; free
   ranges bound per free on one loop; an R3 throw ends its check; `PlanDraft::get` (retained input adds to the

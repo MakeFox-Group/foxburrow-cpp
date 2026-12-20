@@ -334,8 +334,9 @@ std::shared_ptr<const AttentionPlan> prepare_attention(int device,
     if (!query_tile && !g.deterministic && native.supported
         && sdp::can_use_mem_efficient_attention(parameters, false)) {
         plan->backend_ = AttentionBackend::Efficient;
-        if (native.accumulator)
-            reserve_buffer(bytes({g.batch, g.heads, g.query_tokens, g.value_width}, sizeof(float)));
+        // (0 bytes where the kernel writes the output directly: listed in its place, E30)
+        reserve_buffer(native.accumulator
+                           ? bytes({g.batch, g.heads, g.query_tokens, g.value_width}, sizeof(float)) : 0);
         reserve_buffer(sizeof(std::int64_t));
         reserve_buffer(sizeof(std::int64_t));
     } else {
@@ -353,11 +354,14 @@ std::shared_ptr<const AttentionPlan> prepare_attention(int device,
             reserve_buffer(bytes({plan->query_tile_}, sizeof(std::int64_t)));
         }
     }
-    if (g.heads != g.kv_heads) {
+    {
+        // The grouped expansions of K and V, 0 bytes with equal head counts: listed in their place either way, since
+        // the head counts are geometry, not a choice or a flag (E30).
+        const bool grouped = g.heads != g.kv_heads;
         const auto width = plan->backend_ == AttentionBackend::Math
             ? (g.dtype == c10::ScalarType::Double ? sizeof(double) : sizeof(float)) : item;
-        reserve_buffer(bytes({g.batch, g.heads, g.key_tokens, g.query_width}, width));
-        reserve_buffer(bytes({g.batch, g.heads, g.key_tokens, g.value_width}, width));
+        reserve_buffer(grouped ? bytes({g.batch, g.heads, g.key_tokens, g.query_width}, width) : 0);
+        reserve_buffer(grouped ? bytes({g.batch, g.heads, g.key_tokens, g.value_width}, width) : 0);
     }
     if (g.has_mask) {
         const auto shape = mask_shape(g);

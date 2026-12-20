@@ -344,7 +344,8 @@ struct PlanEvaluationQuantiles {
 // periodic check), and why templates were discarded (the variant limit among them; a key exact by design is
 // not a discard and is not counted): how many traces real traffic still brings, and why (Remaining work 10).
 // E23's measurement, per op: the static offset plans of its fresh answers, each checked by an every-pass replay
-// (plan_offsets.hpp): checked, found defective, and their regions, never-split pools and live peaks summed
+// (plan_offsets.hpp): checked, found defective, and their regions, never-split pools and true live peaks (bytes
+// asked, OffsetChecker::live_peak) summed
 // (bytes, over the checked simulations).
 struct PlanOffsetStats {
     std::uint64_t checks = 0, errors = 0;

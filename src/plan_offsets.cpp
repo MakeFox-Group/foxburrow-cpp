@@ -393,6 +393,7 @@ private:
             item->bytes = checked_product(rule.unit, multiplicity(rule.passes, 0));
             item->birth = position_in(kRoot, site_body_[site], site_op_[site]);
             item->death = static_cast<std::uint32_t>(p_.bodies[kRoot].size());
+            plan_.never_freed = checked_sum(plan_.never_freed, item->bytes);
             auto& rules = plan_.rules[site];
             rules.push_back(std::move(rule));
             home_items_.push_back({{site, rules.size() - 1}, item.get()});
@@ -438,6 +439,7 @@ private:
             rule.offset = at;
             at = checked_sum(at, checked_product(rule.stride, static_cast<std::size_t>(rule.copies)));
         }
+        plan_.blocks.push_back({node, at, region, at - region});
         return at;
     }
 };
@@ -477,6 +479,21 @@ std::size_t OffsetPlan::offset(std::uint32_t site, std::span<const std::int64_t>
     throw std::logic_error("plan offsets: no rule places site " + std::to_string(site) + " at these passes");
 }
 
+std::string OffsetPlan::describe(std::size_t limit) const {
+    constexpr double mib = 1048576.0;
+    auto sorted = blocks;
+    std::sort(sorted.begin(), sorted.end(), [](const LoopBlock& a, const LoopBlock& b) { return a.block > b.block; });
+    std::string out = "region=" + std::to_string(static_cast<double>(region) / mib) + "MiB never_freed=" +
+                      std::to_string(static_cast<double>(never_freed) / mib) + "MiB loops=" +
+                      std::to_string(blocks.size());
+    for (std::size_t i = 0; i < sorted.size() && i < limit; ++i)
+        out += " [loop " + std::to_string(sorted[i].node) + " block=" +
+               std::to_string(static_cast<double>(sorted[i].block) / mib) + " bodies=" +
+               std::to_string(static_cast<double>(sorted[i].bodies) / mib) + " rotation=" +
+               std::to_string(static_cast<double>(sorted[i].rotation) / mib) + "]";
+    return out;
+}
+
 std::optional<OffsetPlan> plan_offsets(const PlanVariant& variant, std::uint32_t sim,
                                        const std::function<std::size_t(std::uint32_t)>& bytes,
                                        const std::function<std::int64_t(std::uint32_t)>& count) {
@@ -502,6 +519,8 @@ std::size_t OffsetChecker::allocate(std::uint32_t site, std::size_t bytes,
         if (it != live_.begin() && std::prev(it)->first + std::prev(it)->second > at)
             return fail("overlaps a live instance at " + std::to_string(std::prev(it)->first));
         live_.emplace_hint(it, at, bytes);
+        live_bytes_ += bytes;
+        live_peak_ = std::max(live_peak_, live_bytes_);
         return at;
     } catch (const std::exception& e) {
         error_ = e.what();
@@ -516,6 +535,7 @@ void OffsetChecker::release(std::size_t offset, std::size_t bytes) noexcept {
         error_ = "a free of no live instance at " + std::to_string(offset);
         return;
     }
+    live_bytes_ -= bytes;
     live_.erase(it);
 }
 

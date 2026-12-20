@@ -51,6 +51,16 @@ struct OffsetPlan {
     std::vector<std::size_t> loop_offset;      // per loop node: its block's offset in its parent body's packing
     std::vector<std::vector<std::uint32_t>> site_loops;   // per site: its enclosing loop nodes, outermost first
     std::vector<std::vector<OffsetRule>> rules;           // per site of this simulation: the first match wins
+    // (diagnostics, E23's measurement: where the region goes) per packed loop: its block, its largest pass body,
+    // its rotation areas; and the instances no free covers, placed at the root for the whole stage
+    struct LoopBlock {
+        std::uint32_t node = 0;
+        std::size_t block = 0, bodies = 0, rotation = 0;
+    };
+    std::vector<LoopBlock> blocks;
+    std::size_t never_freed = 0;
+    // One line of the above, largest blocks first (at most `limit` of them).
+    std::string describe(std::size_t limit) const;
     // An instance of `site` at the open loops' passes (outermost first): its offset in the region. Throws when
     // no rule matches (a defect of the plan: never a silent fallback).
     std::size_t offset(std::uint32_t site, std::span<const std::int64_t> passes) const;
@@ -75,9 +85,13 @@ public:
     const OffsetPlan& plan() const noexcept { return plan_; }
     std::uint64_t checked() const noexcept { return checked_; }
     const std::string& error() const noexcept { return error_; }
+    // The most bytes the replay's instances held at once, as asked (aligned): the true live peak the region is
+    // measured against (the simulation's own peak counts the blocks charged, a reused block's whole size).
+    std::size_t live_peak() const noexcept { return live_peak_; }
 private:
     const OffsetPlan& plan_;
     std::map<std::size_t, std::size_t> live_;   // offset -> bytes
+    std::size_t live_bytes_ = 0, live_peak_ = 0;
     std::uint64_t checked_ = 0;
     std::string error_;
 };

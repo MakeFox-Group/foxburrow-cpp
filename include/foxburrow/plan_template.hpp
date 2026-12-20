@@ -368,11 +368,13 @@ inline constexpr std::uint8_t kClassNotReached = 11;
 inline constexpr std::uint8_t kDivisionNotEvaluated = 4;
 
 // One simulation's static offset plan as an evaluation checked it (E23): its region against the simulation's
-// never-split pool and its live peak, and the instances the every-pass replay placed without an overlap.
+// never-split pool and the replay's true live peak (bytes asked, OffsetChecker::live_peak), and the instances the
+// every-pass replay placed without an overlap.
 struct OffsetReading {
     std::uint32_t sim = 0;
     std::size_t region = 0, pool = 0, peak = 0;
     std::uint64_t checked = 0;
+    std::string layout;   // (OffsetPlan::describe: where the region goes)
 };
 
 struct EvaluationResult {

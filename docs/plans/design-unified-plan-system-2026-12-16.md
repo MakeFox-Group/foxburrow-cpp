@@ -1079,6 +1079,16 @@ item 6 (the embedder, served only by burrows not yet on this build).
       was paid on every answer (given back once only, counted as `failed`, said at each doubling); the timing
       held the settle comparison (the replay alone now); a settle check now takes the claim (its replay is the
       variant's check).
+      **READING 1 (12-19 23:1x, glucose on e6b32079, minutes of prod + the targeted upscale set):** 217 checks,
+      0 overlaps, 0 failed; settle 197/0/0/0. Region against the never-split pool, mean MiB: moss_vae_decode 824
+      vs 1308 (-37%), moss_dit_sample_hires 6009 vs 7995 (-25%), moss_dit_sample 827 vs 1114 (-26%),
+      moss_text_encode 104 vs 175, sdxl vae_encode 727 vs 873 (-17%), sdxl vae_decode 708 vs 793 (-11%),
+      tagger 454 vs 516; but anima_vae_decode 406 vs 393 and anima_dit_sample 306 vs 294 (+3-4%). The "peak"
+      read then was the simulation's, which counts CHARGED blocks (a reused block's whole size), so regions below
+      it were no defect; the checker now records the true live peak (bytes asked) and every check logs one
+      `[plan-offsets]` line with the layout (largest loop blocks: block, largest pass body, rotation; the
+      never-freed bytes), to find where the hierarchy loses to flat greedy (0.7% over the live peak in
+      offset_pack.py) before step 9.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.

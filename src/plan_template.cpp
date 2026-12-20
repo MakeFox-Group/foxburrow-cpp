@@ -2438,8 +2438,8 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     replay.run();
     for (const auto& check : offset_checkers) {
         const auto sim = check->plan().sim;
-        result.offsets.push_back({sim, check->plan().region, replay.sims_.at(sim).pool(), replay.sims_.at(sim).peak(),
-                                  check->checked()});
+        result.offsets.push_back({sim, check->plan().region, replay.sims_.at(sim).pool(), check->live_peak(),
+                                  check->checked(), check->plan().describe(4)});
         if (result.offset_error.empty() && !check->error().empty())
             result.offset_error = "sim " + std::to_string(sim) + ": " + check->error();
     }

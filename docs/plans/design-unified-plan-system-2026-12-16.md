@@ -1396,6 +1396,15 @@ large op; the periodic check dominates SDXL and RRDB, which this measure counts 
 "template+check"). Shares unchanged within a point of 05:13. No item closed: the measure is still E28's, so items 3,
 4, 5, 8, 9, 11, 12 wait for the build carrying E28.
 
+**P3 READING 12-20 09:13 local (same daemon, 8 h 47 min).** settle_checks 37,959, differences 0, refusals 0, errors
+0; offset checks 38,248, errors 0; 0 discards on every op; 0 `[plan]` warning, error or critical lines in the log.
+Last hour (14:10-15:13Z), daytime traffic: vae_decode 996/h (766 periodic checks), vae_encode 246/h (212 periodic),
+rrdb 125/h (105 periodic), moss_vae_decode 393/h (215 R3 symbol range, 51 no variant applies, 40 no variant yet),
+moss_dit_sample 180/h (99 R3 symbol range, 62 division entry), denoise_base 121/h (50 no variant yet, 26 no variant
+applies). Shares: moss_dit_sample 91%, moss_text_encode 85%, moss_vae_decode 62%, vae_decode 58%, vae_encode 57%,
+rrdb 52%, denoise_base 31%. MOSS's R3 symbol-range traces keep arriving as daytime sizes widen the seen range; they
+are coverage, settled by E28's split measure, not judgeable on this one. No item closed; same reason as 07:13.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

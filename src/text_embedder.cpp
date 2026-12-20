@@ -164,8 +164,10 @@ DirClass classify(const std::filesystem::path& dir) {
         result.embedder = result.qwen3 && architecture && (st_marker || pooling);
     } catch (const std::system_error&) {
         return {};   // (the file could not be read now: not this directory's class, so not remembered as it)
-    } catch (const JobFailure&) {
-        return {};   // (changed while read: the same)
+    } catch (const JobFailure& failure) {
+        // (changed while read: the same; content that cannot be used is this version's, remembered as such)
+        if (failure.reason() != ErrorReason::ModelUnusable) return {};
+        result = {};
     } catch (...) {
         result = {};
     }

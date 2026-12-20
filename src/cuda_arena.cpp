@@ -2810,7 +2810,10 @@ void Arena::retire_execution_pool(const std::string& owner) noexcept {
         out << "H stage=" << owner << " cuda=" << device_ << " side=run\nT\n";
         for (const auto& line : run_trace) out << line << '\n';
         out << "E 0 0\n";
-        if (!out) spdlog::warn("[run-trace] {} could not be written", path.string());
+        out.close();   // (flushed here, so a full disk is seen by the check below)
+        static std::atomic<bool> warned{false};
+        if (!out && !warned.exchange(true))
+            spdlog::warn("[run-trace] {} could not be written (said once)", path.string());
     } catch (...) {}   // (a diagnostic: a file that cannot be written is lost, never the retirement)
 }
 
@@ -2821,16 +2824,17 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
             if (pool.run_trace.size() == foxburrow::kRunTraceMaxLines) pool.run_trace.push_back("truncated");
             return;
         }
-        pool.run_index[span.base] = ++pool.run_count;
+        // (the line first: a line that could not be added indexes nothing)
         pool.run_trace.push_back("a" + std::to_string(asked) + "/" + std::to_string(span.bytes));
+        pool.run_index[span.base] = {++pool.run_count, pool.run_trace.size() - 1};
     } catch (...) {}
 }
 
 void Arena::unnote_run_allocation_locked_(PrivatePool& pool, std::uintptr_t base) noexcept {
     const auto it = pool.run_index.find(base);
     if (it == pool.run_index.end()) return;
-    // (recorded last, nothing after it: this block's own allocation is the last line)
-    if (it->second == pool.run_count && !pool.run_trace.empty()) {
+    // (its own line, and only while it is still the last: under the same lock, nothing came after it)
+    if (it->second.second + 1 == pool.run_trace.size() && it->second.first == pool.run_count) {
         pool.run_trace.pop_back();
         --pool.run_count;
     }
@@ -2840,9 +2844,10 @@ void Arena::unnote_run_allocation_locked_(PrivatePool& pool, std::uintptr_t base
 void Arena::note_run_free_locked_(PrivatePool& pool, std::uintptr_t base) noexcept {
     if (!pool.execution_workspace || foxburrow::stage_run_trace_directory.empty()) return;
     try {
-        if (pool.run_trace.size() >= foxburrow::kRunTraceMaxLines) return;
         if (const auto it = pool.run_index.find(base); it != pool.run_index.end()) {
-            pool.run_trace.push_back("f" + std::to_string(it->second));
+            // (past the cap the index still lets go of the block; no line is added)
+            if (pool.run_trace.size() < foxburrow::kRunTraceMaxLines)
+                pool.run_trace.push_back("f" + std::to_string(it->second.first));
             pool.run_index.erase(it);
         }
     } catch (...) {}

@@ -1689,7 +1689,8 @@ private:
         // (stage_run_trace_directory, E23: an execution pool's allocations and frees in the plan trace's format,
         //  each block's allocation number by its base; written at retirement)
         std::vector<std::string> run_trace;
-        std::unordered_map<std::uintptr_t, std::size_t> run_index;
+        // (base -> its allocation number and its own line, so an unwind takes back exactly that line)
+        std::unordered_map<std::uintptr_t, std::pair<std::size_t, std::size_t>> run_index;
         std::size_t run_count = 0;
     };
     // (E23's run trace: one allocation or free of an execution pool, recorded when the trace is on)

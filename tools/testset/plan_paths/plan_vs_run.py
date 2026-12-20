@@ -22,7 +22,9 @@ stats = collections.Counter()
 for r in sorted(runs):
     m = re.match(r'(.+)\.cuda(\d+)\.run\.trace$', r)
     owner, cuda = m.group(1), m.group(2)
-    run = next(blocks(os.path.join(d, r)), None)
+    # (the file keeps one block a retirement: the latest run is compared)
+    run = None
+    for run in blocks(os.path.join(d, r)): pass
     if not run or not run['a']: stats['run empty'] += 1; continue
     plans = [f for f in files if f.startswith(owner + '.') and f.endswith('.cuda' + cuda + '.trace') and not f.endswith('.run.trace') and '.ahead.' not in f]
     best = None

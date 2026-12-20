@@ -1173,7 +1173,7 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   passes the budget", held 32,270,974,976 > budget 32,266,780,672: 4 MiB = two 2 MiB granules), then the ring's
   designed recovery evicted 5,217 MiB (a 320 MiB MOSS VAE and a 4,897 MiB SDXL UNet) and was served; the job
   passed. Two defects:
-  1. OVER-EVICTION (OPEN: diagnosed next occurrence). My first reading (44bf29d9: the reclaim's target on the ledger's
+  1. OVER-EVICTION (CAUSE FOUND 12-20 00:0x, FIX in the next build). My first reading (44bf29d9: the reclaim's target on the ledger's
      free bytes, the stop on the arena's) had the direction backwards, the audit showed: available_bytes() is the
      arena's admissible bytes LESS the fenced idle backing, so the old target was the lower one; 44bf29d9 made the
      reclaim evict more and is reverted. The cause: `evict_unpinned_for` counted only the arena's
@@ -1196,6 +1196,17 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
      ltx_pipeline.cpp 711, 730, 1201). NEXT: where an LTX component's device copy lives (slot vs band) and what
      its unload leaves (harvest in flight, pending blocks behind stream events, a reference the unload hook does
      not drop), by reading component_on's placement and the unload hook for LTX subkinds.
+     **CAUSE (glucose 12-20 00:0x, ab907418's log of the space after each eviction):** every evicted LTX
+     component's bytes went to the arena's PENDING frees (cuda:0: pending 11,050 -> 25,755 MiB across Gemma3, both
+     connectors and the DiT, committed and idle unchanged, covered 1,736 of 6,112 needed); SDXL's slot-backed CLIPs
+     raised idle and covered at once. LTX components load through the band path (per-tensor allocations); their
+     blocks are freed behind the stream events of their last use and count as idle only once drained, and nothing
+     drained them between evictions (the components were idle, heat 0.08-0.09: their events had long fired).
+     settle_pending's note (51 reclaims, 0 MiB recovered) came from evictions that were not band-backed.
+     **FIX:** after each eviction, the arena's pending frees are settled NON-BLOCKING (a fired event is a query,
+     none is waited on), so the cover shows what the eviction released and the loop stops there; nothing is
+     credited that was not released and passed its fences. Verified by the LTX targeted set (the evictions stop
+     at the first component that covers the need).
   2. THE GRANULE SHORTFALL (FIXED in the next build): the plan's ring bytes (streaming_ring_bytes:
      tensor-aligned entries) were admitted as bytes, but the card funds whole granules: a ring span of S bytes
      covers up to ceil(S / g) + 1 granules. The ring's own comment records the same on maltose (12-08, 4 MiB

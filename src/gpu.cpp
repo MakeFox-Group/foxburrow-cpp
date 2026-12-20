@@ -718,7 +718,15 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         const auto bytes = card.unload_model(resident.token, &granted);
         if (!granted) return;
         freed += bytes;
-        if (auto* arena = card.arena()) (void)arena->reap_free_slots();
+        // A slot tenant's release is counted once its slot is reaped; a band tenant's blocks are freed behind the
+        // stream events of their last use and counted only once those are drained: settle them, NON-BLOCKING (an
+        // event already fired is a query; none is waited on), so the cover shows what this eviction released and
+        // the loop stops there. Without it every warm LTX component (band-loaded) was retired for one ask, its
+        // bytes all parked in pending: 25,755 MiB on glucose 12-20 for a 6,112 MiB need (E27).
+        if (auto* arena = card.arena()) {
+            (void)arena->reap_free_slots();
+            (void)arena->settle_pending();
+        }
         // (with what it covers after, against the need, and where the card's bytes are: an eviction whose release
         //  the cover does not show is what takes every warm LTX component for one ask, E27, open)
         if (bytes) {

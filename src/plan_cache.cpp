@@ -1391,24 +1391,28 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     std::size_t evaluated_variant = 0, evaluated_of = 0;   // (the answering variant, of those tried in order)
     // (why a full trace ran: its kind, with R3's missing entry or the variants' refusals; on the outcome line)
     std::string trace_reason;
-    // (a request that ends in an exception -- a trace that failed, a build not made (PlanNotBuilt), an error -- is
-    //  counted "threw" by who asked, so the outcomes sum to the requests past the probe's checks: E28 audit)
+    // (a request that ends in an exception is counted by who asked under the word its throw site set: "unbuilt"
+    //  (PlanNotBuilt under PlanNoTraceScope, a normal miss its caller rebuilds), else "threw" (a trace that
+    //  failed, an error); none for a probe refused here, which `probes` counts. So the outcomes sum to the
+    //  requests past the probe's checks: E28 audit.)
     bool logged = false;
-    struct ThrewCount {
+    std::string_view ended = "threw";
+    struct EndCount {
         const bool& logged;
+        const std::string_view& ended;
         const PlanRequest& request;
         bool probe;
         int exceptions = std::uncaught_exceptions();
-        ~ThrewCount() {
-            if (logged || std::uncaught_exceptions() <= exceptions) return;
+        ~EndCount() {
+            if (logged || ended.empty() || std::uncaught_exceptions() <= exceptions) return;
             // (run while the request's exception unwinds: a count that cannot be made (out of memory) is lost,
             //  never a second exception out of a destructor)
             try {
-                Cache::instance().count_outcome(request, "threw", probe);
+                Cache::instance().count_outcome(request, ended, probe);
             } catch (...) {
             }
         }
-    } threw_count{logged, request, probe != nullptr};
+    } end_count{logged, ended, request, probe != nullptr};
     const auto log = [&](std::string_view outcome) {
         logged = true;
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
@@ -1458,14 +1462,19 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         exact = exact || entry->exact_only;
     }
     // (a probe covers templates: an exact trace it would throw away covers nothing)
-    if (probe && exact) throw PlanProbeRefused("exact_tier");
+    if (probe && exact) {
+        ended = {};   // (a refusal: `probes` counts it)
+        throw PlanProbeRefused("exact_tier");
+    }
     if (exact) {
         if (PlanNoTraceScope::active()) {
             // (no trace here and no check: a remembered exact plan, or none yet)
             const bool unshared = cache.unshared(memo_key);
             const auto memo = unshared ? std::nullopt : cache.memo(memo_key, kind);
-            if (!memo || !(memo->generation == 0 || memo->traced))
+            if (!memo || !(memo->generation == 0 || memo->traced)) {
+                ended = "unbuilt";   // (its throw; a book's answer logs "book")
                 return unbuilt(request, memo_key, log, std::nullopt, unshared);
+            }
             log("exact-memo");
             return finished(request, memo->plans);
         }
@@ -1601,7 +1610,10 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     if (PlanNoTraceScope::active()) {
         // (the memo only: a variant's evaluation prepares operators, slow, and its answer may want
         // verification; a plan worker's build is what answers otherwise, Stage::resource_plans_for_inputs)
-        if (!answer) return unbuilt(request, memo_key, log, generation, cache.unshared(memo_key));
+        if (!answer) {
+            ended = "unbuilt";   // (its throw; a book's answer logs "book")
+            return unbuilt(request, memo_key, log, generation, cache.unshared(memo_key));
+        }
         log("memo");
         return finished(request, std::move(*answer), AnswerKind{generation, answer_traced});
     }

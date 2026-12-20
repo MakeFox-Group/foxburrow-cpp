@@ -1194,6 +1194,11 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   (4) the outcome words are listed exactly (answered with no trace / answered and verified / traced, the exact
   tier's "exact", "exact-memo+check", "exact-memo+mismatch" among them); a job's stage planned ahead of its inputs
   (PlanAheadScope) counts as a job's, by design; (5) lock order (entry, then the cache's mutex) unchanged.
+  AUDIT 2 (of 19a4a812 at bea133ff; all fixed): the catch-all "threw" also counted (MEDIUM) a probe's `exact_tier`
+  refusal, thrown after the guard, and (MEDIUM) every PlanNotBuilt, a normal miss under PlanNoTraceScope that
+  its caller rebuilds. Now the throw site names the word: none for the refusal (`probes` counts it), "unbuilt"
+  for PlanNotBuilt, "threw" for the rest; the answer share's denominator leaves "unbuilt" out (the miss is asked
+  again once built). The count runs in a destructor that cannot throw (bea133ff).
 
 - [x] **E27** (CLOSED 12-20 00:3x: both parts fixed and verified on glucose, 6cf3587f + 5497497b) (FOUND 12-19 23:32 on glucose, the LTX ancestral targeted set, a tripwire): an LTX text encode's
   45 MiB streaming ring was REFUSED on a card packed to its budget ("funding the span and its edge granules

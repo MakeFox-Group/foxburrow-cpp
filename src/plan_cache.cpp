@@ -1700,6 +1700,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         std::vector<OffsetReading> offsets;
         std::string offset_error;
         bool replay_applied = false;
+        bool evaluated = false;   // (the replay returned: its offsets stand whatever the settle comparison does)
         double replay_ms = 0;   // (the every-pass replay alone, operator preparation apart: the offsets' cost)
         try {
             auto full = used->evaluate(request.bindings, request.key.cuda_index(), nullptr, nullptr, false, false,
@@ -1709,6 +1710,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             offsets = std::move(full.offsets);
             offset_error = std::move(full.offset_error);
             replay_applied = full.applies;
+            evaluated = true;
             if (settle_due) {
                 refused = !full.applies;
                 auto diff = refused ? "the unskipped replay does not apply: " + full.reason
@@ -1739,11 +1741,11 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             //  simulation checked nothing and is not counted)
             // (an offsets-only replay that threw or did not apply where the answer did: a failed check, counted and
             //  said at the op's first and each doubling)
-            if ((!settle_due || offset_claimed) && (!threw.empty() || !replay_applied)) {
+            if ((!settle_due || offset_claimed) && (!evaluated || !replay_applied)) {
                 const auto n = ++record.offsets.failed;
                 failed_said = (n & (n - 1)) == 0;
             }
-            if (threw.empty() && replay_applied && (!offsets.empty() || !offset_error.empty())) {
+            if (evaluated && replay_applied && (!offsets.empty() || !offset_error.empty())) {
                 ++cache.stats_.offset_checks;
                 ++record.offsets.checks;
                 record.offsets.ms += std::max(0.0, replay_ms);
@@ -1762,7 +1764,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
         // (a variant's one check whose replay threw or did not apply is given back: its next fresh answer checks;
         //  a variant with no capturing simulation has nothing to check, and keeps its claim)
-        if (offset_claimed && (!threw.empty() || !replay_applied)) used->release_offset_check();
+        if (offset_claimed && (!evaluated || !replay_applied)) used->release_offset_check();
         if (offset_said)
             spdlog::warn("[plan] family={} op={} cuda={} {}: the static offset plan is defective (E23, measured, not "
                          "used): {}", request.key.family(), request.key.op(), request.key.cuda_index(),

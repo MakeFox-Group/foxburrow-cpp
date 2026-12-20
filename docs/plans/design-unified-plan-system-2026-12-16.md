@@ -4988,6 +4988,14 @@ Record each result in "Open questions" when it is measured. An op that fails any
 tier until the failure is understood and fixed.
 
 ## Sources
+
+E23 (static offset planning, 12-19):
+- Pisarchyk & Lee, "Efficient Memory Management for Deep Neural Net Inference", arXiv:2001.03288 (2020): https://arxiv.org/abs/2001.03288
+- "Futureproof Static Memory Planning" (idealloc), arXiv:2504.04874 (2025): https://arxiv.org/pdf/2504.04874
+- MiniMalloc: A Lightweight Memory Allocator for Hardware-Accelerated Machine Learning, ASPLOS 2023: https://dl.acm.org/doi/pdf/10.1145/3623278.3624752
+- TelaMalloc: Efficient On-Chip Memory Allocation for Production Machine Learning Accelerators (2022): https://www.researchgate.net/publication/366487683_TelaMalloc_Efficient_On-Chip_Memory_Allocation_for_Production_Machine_Learning_Accelerators
+- "Memory Planning for Deep Neural Networks", University of Chicago, arXiv:2203.00448: https://arxiv.org/pdf/2203.00448
+- DATE 2026 paper adopting idealloc: https://past.date-conference.com/proceedings-archive/2026/DATA/8009.pdf
 1. PyTorch dynamic shapes (ShapeEnv, guards, ValueRanges, 0/1 specialisation):
    https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_dynamic_shapes.html
 2. TVM Relax: Composable Abstractions for End-to-End Dynamic Machine Learning (2023): https://arxiv.org/abs/2311.02103

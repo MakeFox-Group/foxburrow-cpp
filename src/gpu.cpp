@@ -719,12 +719,18 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         if (!granted) return;
         freed += bytes;
         if (auto* arena = card.arena()) (void)arena->reap_free_slots();
-        // (with what it covers after, against the need: an eviction whose release the cover does not show yet is
-        //  what took a 4,897 MiB UNet after a 320 MiB VAE for a 45 MiB ring, E27, open)
-        if (bytes)
-            spdlog::info("[{}] reserve evict: dropped {} ({} MiB, heat={:.3f}) covered={} MiB need={} MiB",
+        // (with what it covers after, against the need, and where the card's bytes are: an eviction whose release
+        //  the cover does not show is what takes every warm LTX component for one ask, E27, open)
+        if (bytes) {
+            const auto* arena = card.arena();
+            const auto space = arena ? arena->space_stats() : fb::VmmSpace::Stats{};
+            spdlog::info("[{}] reserve evict: dropped {} ({} MiB, heat={:.3f}) covered={} MiB need={} MiB "
+                         "[committed={} idle={} pool={} harvest={} in_flight={} pending={} budget={}] MiB",
                          card.device().str(), resident.tenant, bytes >> 20, candidates[index].heat,
-                         covered() >> 20, need >> 20);
+                         covered() >> 20, need >> 20, space.committed >> 20, space.committed_idle >> 20,
+                         space.pool_held >> 20, space.harvest_inflight >> 20, space.in_flight >> 20,
+                         (arena ? arena->pending_bytes() : 0) >> 20, space.budget >> 20);
+        }
     };
     std::vector<bool> visited(candidates.size(), false);
     for (const auto index : quote.picks) {

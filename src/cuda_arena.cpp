@@ -4225,6 +4225,11 @@ std::size_t Arena::admissible_bytes() const noexcept {
     return carved() ? space_.stats().available_bytes() : 0;
 }
 
+std::size_t Arena::pending_bytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pending_bytes_;
+}
+
 std::size_t Arena::admissible_after_fences() const noexcept {
     return carved() ? space_.stats().available_after_fences() : 0;
 }

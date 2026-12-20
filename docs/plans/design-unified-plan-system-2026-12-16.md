@@ -1228,7 +1228,18 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   execution-plan refusal), and the first since E21/E22 closed.
   Not yet proven: the standing refusal's own breakdown (funded durable/workspace, granule durable/workspace,
   unspent claims) was not logged, because every ask in the ladder runs quiet and cuda_allocator.cpp 482 prints only
-  the summary. **Work:** (1) DONE (written 12-20): every execution refusal, quiet or not, is recorded per thread
+  the summary. SECOND READING 12-20 13:52:13 (prod monitor, glucose cuda:1, same daemon; this path was not quiet, so
+  its breakdown was logged): job 35675530 attempt 10136, ltx_text_encode (streamed, planned weights 9,326,034,944 B),
+  a 48,169,984 B durable ask refused, `funding the span and its edge granules passes the budget`: held
+  15,848,177,664, budget 15,808,331,776 (39.8 MB over); funded durable 14,491,886,592 vs granule durable
+  14,539,554,816 (floor 47,668,224 B = 22.7 granules over funded bytes, band-wide, every resident plus this load);
+  funded workspace 1,288,096,768 vs granule 1,289,748,480 (1.6 MB); unspent claims 21,380,608 (one claim). Funded
+  bytes plus unspent claims (15,801,363,968) were inside the budget; the durable granule floor alone passed it.
+  The stage recovered in place (execution-fit 13:52:13.218: peak 9,323,345,408 inside its plan) and the job
+  finished (rtt 13.8 s). Both refusals: cuda:1, a per-tensor durable load (MOSS Qwen3, LTX text encoder) into a
+  band at its budget. The breakdown is band-wide, so it does not yet say how much of the 47.7 MB this load's own
+  spans added; part (2)'s design needs that split (per-owner edge granules) and is written from it.
+  **Work:** (1) DONE (written 12-20): every execution refusal, quiet or not, is recorded per thread
   with what held was made of at that moment (`refuse_execution_locked_`: held, budget, funded durable/workspace,
   external, granule durable/workspace, unspent claims, claims, failed releases; the edge-granule refusal records
   it before refunding the span, so the figures include the span that passed the budget), and

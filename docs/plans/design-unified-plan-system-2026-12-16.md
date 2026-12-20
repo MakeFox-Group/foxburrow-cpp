@@ -844,6 +844,37 @@ R3 traces each served by a further variant. (The reading's per-hour deltas acros
 counters restart with the daemon; it now reads one daemon's window at a time.) No item closed: items 3, 4, 5, 8, 9,
 11, 12 need hours of 0 discards with the trace rate settled on serving traffic, and E21/E22 are open defects.
 
+- [ ] **E23** (FOUND 12-19 19:15 local, P3 reading; OPEN, fix after the prod issues of the day) **The template
+  store is full: its fixed 2,048-entry bound evicts keys, and their next jobs trace again.** `plan_cache.cpp:843`
+  `kTemplateEntries = 2048` (beside `kMemoEntries = 4096`), a hand-set count against the rule "no fixed values".
+  GET /plan reads `keys: 2048` at every snapshot since 12-19 morning, and `h3_vae_decode`'s answered count FELL
+  over the 3-hour window (-1.1/h): an entry was evicted and its counters with it. So part of every op's "no
+  variant yet" traces is the same key traced again after eviction, not coverage filling, and the trace rates
+  cannot settle while the store churns. To read before the fix: entries' real bytes (variants, R3 tables) to
+  bound the store by the host memory it may use instead of a count; how many live keys serving traffic needs.
+  Items 3, 4, 5, 8, 9, 11 and 12 cannot close while this is open.
+
+**P3 READING 12-19 19:10 local (glucose daemon of 13:15 local on build f5c43eb3; rates over the last 3.0 h,
+16:09-19:09 local, serving traffic).** GET /plan at 01:09:52Z: settle_checks 70,134, differences 0, refusals 0,
+errors 0; failures 0; forecasts 0 misses; traces 34,855, evaluations 127,841, keys 2,048 (the bound: E23),
+variants 3,003. 0 discards on every op (the daemon's whole window, and the log's `[plan]` lines). Probe outcome
+`failed`: moss_ref_encode0 14, the probe that met its stage's released picture (fixed in 9700a2f3, not yet built:
+a missing prepared picture is PlannedBeforePreparation, counted `not_prepared`). Full traces per hour and template
+answer share, by op (last 3 h):
+- MOSS: dit_sample 355/h, 89% answered (R3 range 608, division 314, no variant applies 67, no variant yet 68);
+  hires_encode 326/h, 91%; init_latent 149/h, 94%; text_encode 186/h, 86%; vae_decode 1,072/h, 78% (R3 range
+  1,967, no variant yet 474, no variant applies 221, loop class 216); dit_sample_hires 22/h, 89%; ref_encode0
+  30/h, 54%; enhance_source 3/h, 38%.
+- SDXL: vae_decode 1,479/h, 72% (3,616 of the 4,436 are periodic checks); vae_encode 451/h, 68% (1,170
+  periodic); denoise_base 131/h, 44% (no variant yet 162, division 83, no variant applies 58); denoise_hires
+  33/h, 43% (no variant yet 85); text_encode 54/h, 48% (no variant yet 110); cohort_hires 8/h, cohort_base 2/h.
+- upscale/rrdb 254/h, 67% (620 periodic). Anima: vae_decode 47/h, 76%; dit_sample 4/h, 74%; init_latent and
+  text_encode under 5/h, mostly first traces. LTX and H3: under 5/h each except ltx_vae_decode 19/h (56%);
+  embed 3/h (periodic checks only); bgremove 100% answered.
+No item closed: 0 discards hold, but the trace rates have not settled, and with the store at its bound (E23)
+they cannot; E21, E22 and E23 are open. The day's engine fixes (9700a2f3, b6c3c864 and the E-series) are not yet
+on glucose: the build waits for the prod issues of 12-19 (the bot's upload hang and Telegram client fixes).
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

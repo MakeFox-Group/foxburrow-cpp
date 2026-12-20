@@ -1238,8 +1238,6 @@ public:
     void release_standing(std::uint64_t id) noexcept { space_.release_standing(id); }
     [[nodiscard]] std::size_t native_charged() const { return space_.native_charged(); }
     [[nodiscard]] std::size_t driver_held_bytes() const noexcept { return space_.driver_held_bytes(); }
-    // Bytes freed but parked behind stream events (drain_pending), for diagnostics (E27).
-    [[nodiscard]] std::size_t pending_bytes() const noexcept;
     // The driver granule this card's space funds in (a span of S bytes covers up to ceil(S / g) + 1 of them).
     [[nodiscard]] std::size_t granule() const noexcept { return space_.granule(); }
     [[nodiscard]] VmmSpace::Stats space_stats() const noexcept {

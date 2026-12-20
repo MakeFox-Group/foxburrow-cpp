@@ -729,7 +729,7 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
                          card.device().str(), resident.tenant, bytes >> 20, candidates[index].heat,
                          covered() >> 20, need >> 20, space.committed >> 20, space.committed_idle >> 20,
                          space.pool_held >> 20, space.harvest_inflight >> 20, space.in_flight >> 20,
-                         (arena ? arena->pending_bytes() : 0) >> 20, space.budget >> 20);
+                         (arena ? arena->pending_free_bytes() : 0) >> 20, space.budget >> 20);
         }
     };
     std::vector<bool> visited(candidates.size(), false);

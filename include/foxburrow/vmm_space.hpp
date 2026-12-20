@@ -425,7 +425,7 @@ public:
     // Why this thread's latest execution-plan refusal was refused ("" if none), with what the card's commitment was
     // made of at that moment when the refusal was measured against it (E29: the ladder's attempts are quiet, so
     // the standing refusal's own report has to carry the breakdown).
-    static std::string last_refusal_cause();
+    static std::string last_refusal_cause() noexcept;
 
     // Return a span's bytes to the VA free list and drop each overlapped
     // granule's refcount. CALLED AT EVENT-SETTLE TIME by the arena's parked-

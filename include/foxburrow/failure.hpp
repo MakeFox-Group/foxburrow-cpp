@@ -46,7 +46,7 @@ enum class ErrorReason : std::uint8_t {
     CardFull,                // the runner's ladder could not seat the stage
     HostFull,                // HostCapacityUnavailable, std::bad_alloc
     DiskWriteFailed,         // this burrow's disk refused a write (full, read-only, an I/O error): file_publish
-    PlanOverdraft,           // a stage outgrew its committed resource plan
+    PlanOverdraft,           // the card refused a stage allocation after reclaim: past its plan, or its granules past the budget
     StreamRingUnfunded,      // a committed streaming ring could not be materialised
     CardContextDead,         // poisoned / abandoned arena: the card is going offline
     CardUnavailable,         // the stage's device claim failed (card going offline or capturing)

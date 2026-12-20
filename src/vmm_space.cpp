@@ -2550,6 +2550,7 @@ void VmmSpace::refuse_execution_locked_(const char* why, const std::shared_ptr<c
     // What held is made of (execution_held_locked_): per kind, the larger of its funded spans plus every claim's
     // unspent commitment (external charges with kind 2) and its granule floor, rounded up to a granule; plus
     // frees the driver failed. Not a sum of the figures recorded.
+    // (recorded quiet or not, and paced or not: a walk over this card's open claims, one per stage running on it)
     std::size_t unspent = 0;
     for (const auto& [name, claim] : execution_claims_) {
         (void)name;
@@ -2575,13 +2576,17 @@ void VmmSpace::refuse_execution_locked_(const char* why, const std::shared_ptr<c
     } catch (...) {}
 }
 
-std::string VmmSpace::last_refusal_cause() {
+std::string VmmSpace::last_refusal_cause() noexcept {
     const auto& r = t_last_refusal;
-    if (!r.measured) return r.cause;
-    return fmt::format("{}; bytes: held={} budget={} funded durable={} workspace={} external={} granule durable={} "
-                       "workspace={} unspent_claims={} across {} claim(s) failed_release={}",
-                       r.cause, r.held, r.budget, r.funded_durable, r.funded_workspace, r.external, r.granule_durable,
-                       r.granule_workspace, r.unspent, r.claims, r.failed_release);
+    try {
+        if (!r.measured) return r.cause;
+        return fmt::format("{}; bytes: held={} budget={} funded durable={} workspace={} external={} "
+                           "granule durable={} workspace={} unspent_claims={} across {} claim(s) failed_release={}",
+                           r.cause, r.held, r.budget, r.funded_durable, r.funded_workspace, r.external,
+                           r.granule_durable, r.granule_workspace, r.unspent, r.claims, r.failed_release);
+    } catch (...) {}
+    // (out of host memory: the cause alone, or nothing if even that cannot be made)
+    try { return r.cause; } catch (...) { return {}; }
 }
 
 bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
@@ -2641,9 +2646,13 @@ bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& 
 
 bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
                                  std::optional<ExecutionKind> requested_kind, bool quiet) noexcept {
-    // (whatever refuses below, the cause reported is this call's own)
-    refuse_unmeasured("the span could not be recorded");
-    if (next_span_id_ == UINT64_MAX) return false;
+    // (whatever refuses below, the cause reported is this call's own; a funded span leaves the thread's last
+    // refusal as it was)
+    const auto unrecorded = [] {
+        refuse_unmeasured("the span could not be recorded");
+        return false;
+    };
+    if (next_span_id_ == UINT64_MAX) return unrecorded();
     const auto kind = requested_kind.value_or(band_of_locked_(span.base) == Band::durable
         ? ExecutionKind::durable : ExecutionKind::workspace);
     const auto index = static_cast<std::size_t>(kind);
@@ -2663,7 +2672,7 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
         const auto [entry, inserted] = funded_spans_.emplace(span.base,
             FundedSpan{++next_span_id_, span.bytes, owner, resource, kind});
         (void)entry;
-        if (!inserted) return false;
+        if (!inserted) return unrecorded();
         usage.bytes[index] += span.bytes;
         note_usage_peak_locked_(owner ? *owner : std::string{});
         funded_span_bytes_.bytes[index] += span.bytes;
@@ -2684,7 +2693,7 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
         // Recorded only now that it is charged.
         if (claim && span.bytes > planned) note_overdraft_locked_(*claim, index, span.bytes, planned);
         return true;
-    } catch (...) { return false; }
+    } catch (...) { return unrecorded(); }
 }
 
 void VmmSpace::note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, std::size_t bytes,

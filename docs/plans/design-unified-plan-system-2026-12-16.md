@@ -1265,6 +1265,21 @@ item 6 (the embedder, served only by burrows not yet on this build).
         graph replay does not make in the pool: the window skips them as planned-but-unmade. plan_chunks and
         plan_tiles both run through plan_repeat, so plan_repeat is the cursor's one hook; at run time every pass
         runs (pass skipping is a Meta-trace rule only).
+      - 9 CODE, in order (each crossed off as written):
+        - [ ] 9.1 a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
+          so an answer's plan gets its own simulation's offsets.
+        - [ ] 9.2 `RunProgram` (plan_offsets.hpp): per body the simulation's Alloc ops (site, aligned bytes) and
+          Loop ops (node), per loop its name and geometry; `StageOffsets` = OffsetPlan + RunProgram; made with the
+          answer's numbers for every fresh memo key, checked by its every-pass replay (OffsetChecker), carried as
+          StageResourcePlan::offsets; a failed check refuses them for that key (counted, said).
+        - [ ] 9.3 `StageCursor` (plan_offsets.cpp): begin_loop(name) / begin_pass(p) / end_loop() / match(bytes)
+          -> offset or none; lost state; counters. plan_repeat calls the thread-local cursor's hooks.
+        - [ ] 9.4 the arena: the execution pool with offsets takes one region span at its first allocation;
+          matched allocations are sub-spans; frees return ranges; stream_uses_ of a sub-span; events on free for
+          other streams, waits on overlap (decision 5); run-only to the pool path; the region retires with the pool.
+        - [ ] 9.5 GET /plan `offsets.run` per op; `[plan-offsets-run]` line per stage at retirement (matched,
+          run-only, peak run-only bytes, lost).
+        - [ ] 9.6 targeted test on glucose (MOSS, SDXL, LTX, upscale sets), read 9.5; then 9f (B).
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records

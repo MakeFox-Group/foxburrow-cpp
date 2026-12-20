@@ -688,21 +688,11 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
                                       std::size_t* held_bytes = nullptr,
                                       const UpcomingComponentUses* upcoming = nullptr) {
     if (held_bytes) *held_bytes = 0;
-    // What is covered: the arena's admissible bytes with backing awaiting fences (the ledger's free bytes without
-    // an arena), and never less than what was covered at the start plus what this eviction has released: an
-    // evicted tenant's backing reaches the arena's count only once its harvest and stream fences complete, so
-    // counting the arena alone took a 320 MiB VAE's release for nothing and evicted a 4,897 MiB UNet after it,
-    // for a 45 MiB ring (glucose 12-19 23:32, E27). Released backing becomes usable when its fences clear; the
-    // callers wait for that (the ring's wait for parked storage, make_room).
-    const auto arena_covered = [&] {
+    const auto covered = [&] {
         const auto* arena = card.arena();
         return arena ? arena->admissible_after_fences() : card.available_bytes();
     };
-    const auto covered_at_start = arena_covered();
     std::size_t freed = 0;
-    const auto covered = [&] {
-        return std::max(arena_covered(), freed > SIZE_MAX - covered_at_start ? SIZE_MAX : covered_at_start + freed);
-    };
     if (covered() >= need) return 0;
     const auto snap = card.residency_snapshot();
     auto& demand = DemandTracker::instance();
@@ -734,9 +724,12 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         }
         freed += bytes;
         if (auto* arena = card.arena()) (void)arena->reap_free_slots();
+        // (with what it covers after, against the need: an eviction whose release the cover does not show yet is
+        //  what took a 4,897 MiB UNet after a 320 MiB VAE for a 45 MiB ring, E27, open)
         if (bytes)
-            spdlog::info("[{}] reserve evict: dropped {} ({} MiB, heat={:.3f})",
-                         card.device().str(), resident.tenant, bytes >> 20, candidates[index].heat);
+            spdlog::info("[{}] reserve evict: dropped {} ({} MiB, heat={:.3f}) covered={} MiB need={} MiB",
+                         card.device().str(), resident.tenant, bytes >> 20, candidates[index].heat,
+                         covered() >> 20, need >> 20);
     };
     std::vector<bool> visited(candidates.size(), false);
     for (const auto index : quote.picks) {

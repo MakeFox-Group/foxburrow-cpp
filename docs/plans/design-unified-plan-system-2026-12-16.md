@@ -1173,15 +1173,18 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   passes the budget", held 32,270,974,976 > budget 32,266,780,672: 4 MiB = two 2 MiB granules), then the ring's
   designed recovery evicted 5,217 MiB (a 320 MiB MOSS VAE and a 4,897 MiB SDXL UNet) and was served; the job
   passed. Two defects:
-  1. OVER-EVICTION (FIXED in the next build). My first reading (44bf29d9: the reclaim's target on the ledger's
+  1. OVER-EVICTION (OPEN: diagnosed next occurrence). My first reading (44bf29d9: the reclaim's target on the ledger's
      free bytes, the stop on the arena's) had the direction backwards, the audit showed: available_bytes() is the
      arena's admissible bytes LESS the fenced idle backing, so the old target was the lower one; 44bf29d9 made the
      reclaim evict more and is reverted. The cause: `evict_unpinned_for` counted only the arena's
      admissible_after_fences(), which an evicted tenant's backing reaches only once its harvest and stream fences
-     complete, so the 320 MiB VAE's release counted for nothing and the loop went on to the 4,897 MiB UNet. Now
-     what an eviction covers is never less than what was covered at its start plus what it has released
-     (released backing becomes usable when its fences clear, and the callers wait for that: the ring's wait for
-     parked storage, make_room).
+     complete, so the 320 MiB VAE's release counted for nothing and the loop went on to the 4,897 MiB UNet. A
+     credit of the released rows' bytes (3360d034) was audited unsound and reverted: a row's bytes are credited
+     when its slot release is skipped or vetoed, the start snapshot goes stale under other lanes, and the hook's
+     callers do not wait (a credit-only stop becomes a fence_blocked re-queue). A vacated slot span is already
+     counted as fenced idle, so which release the cover did not show (a band tenant's blocks behind stream events,
+     a vetoed slot release) is not known from the log: each eviction now logs its cover against the need, so the
+     next occurrence says where the bytes were. Part 2 removes the trigger for planned rings.
   2. THE GRANULE SHORTFALL (FIXED in the next build): the plan's ring bytes (streaming_ring_bytes:
      tensor-aligned entries) were admitted as bytes, but the card funds whole granules: a ring span of S bytes
      covers up to ceil(S / g) + 1 granules. The ring's own comment records the same on maltose (12-08, 4 MiB

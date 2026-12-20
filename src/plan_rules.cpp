@@ -1130,7 +1130,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::copy_"}, copy_into);
         ruled({"aten::empty", "aten::zeros", "aten::ones", "aten::randn", "aten::full"}, factory_sized);
         ruled({"aten::empty_strided"}, empty_strided);
-        ruled({"aten::empty_like", "aten::zeros_like", "aten::ones_like"}, like_factory);
+        ruled({"aten::empty_like", "aten::zeros_like", "aten::ones_like", "aten::randn_like"}, like_factory);
         ruled({"aten::scalar_tensor"}, scalar_tensor);
         ruled({"aten::arange"}, arange);
         ruled({"aten::linspace"}, linspace);

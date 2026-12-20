@@ -1127,6 +1127,11 @@ R3 traces each served by a further variant. (The reading's per-hour deltas acros
 counters restart with the daemon; it now reads one daemon's window at a time.) No item closed: items 3, 4, 5, 8, 9,
 11, 12 need hours of 0 discards with the trace rate settled on serving traffic, and E21/E22 are open defects.
 
+- [ ] **E26** (FOUND 12-19 23:12 on glucose, the P3 reading of 23:3x; FIX in the next build): ltx_dit_sample's
+  template discarded twice ("operator aten::randn_like has no shape rule"): the LTX sampler's stochastic steps
+  (ltx_pipeline.cpp:1133, 1185) call torch::randn_like, which plan_rules.cpp did not list. A fresh tensor of its
+  input's sizes, as empty_like: added to like_factory's list. (The other samplers draw through sampler.cpp's
+  randn_like_gen, which calls randn with the sizes.) Closes on 0 such discards on the fixed build.
 - [ ] **E25** (FOUND 12-19 22:39 on glucose, build d08fc15b; FIX 078e1231, built with step 8): every SDXL
   vae_decode template was discarded ("operator aten::round_ has no shape rule", 116 lines in the first minutes),
   so the keys fell back to exact traces. `unit_to_bytes` (E23 7a) rounds in place, and plan_rules.cpp listed
@@ -1170,6 +1175,16 @@ settle_checks 41, differences 0, refusals 0, errors 0; failures 0; forecasts 0 m
 with 9700a2f3, confirmed). keys 117, variants 117, traces 64 (vae_decode 62 first traces, no template answers yet:
 the store is new with the build). No rate is judgeable in this window; no item closed. Items 3, 4, 5, 8, 9, 11, 12
 stay open; the next window is read once glucose has run hours without a restart.
+
+**P3 READING 12-19 23:3x local (glucose restarted 23:03 on e6b32079: E23 step 8's measurement and E25's fix; the
+window is half an hour, prod traffic plus the targeted upscale set).** GET /plan: settle_checks 351, differences 0,
+refusals 0, errors 0; offset_checks 376, offset_errors 0; failures 2 = the two discards of E26 (ltx_dit_sample,
+`aten::randn_like` without a shape rule: fixed, next build). E25 holds: 0 `round_` discards. No probe failures, no
+forecast misses. keys 645, variants 724, traces 1,208. Template answer shares (answers over answers and traces) in
+this first half hour, the store new with the build: moss_init_latent 83%, moss_text_encode 78%, moss_dit_sample 76%,
+sdxl vae_encode 47%, sdxl vae_decode 43%, anima_vae_decode 42%, moss_vae_decode 34%, sdxl denoise_base 17%, upscale
+rrdb 6% (172 of its 183 traces "no variant yet": the upscale keys are new with E23 7a's encodings and target). No
+rate is judgeable in half an hour; no item closed. Items 3, 4, 5, 8, 9, 11, 12 stay open.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

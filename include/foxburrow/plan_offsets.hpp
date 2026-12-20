@@ -59,7 +59,8 @@ struct OffsetPlan {
     };
     std::vector<LoopBlock> blocks;
     std::size_t never_freed = 0;
-    // One line of the above, largest blocks first (at most `limit` of them).
+    // One line of the above: the never-freed bytes, then the largest blocks first, ties by loop node (at most
+    // `limit` of them). (The region itself is the caller's to print.)
     std::string describe(std::size_t limit) const;
     // An instance of `site` at the open loops' passes (outermost first): its offset in the region. Throws when
     // no rule matches (a defect of the plan: never a silent fallback).

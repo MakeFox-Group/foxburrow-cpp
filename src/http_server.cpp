@@ -8402,6 +8402,11 @@ void handle_one_request(
                                         {"preparation", quantiles(t.preparation)},
                                         {"settle", quantiles(t.settle)},
                                         {"full_traces", counts(t.full_traces)}, {"discards", counts(t.discards)},
+                                        // (E28: a coverage probe's traces apart from jobs'; every request's
+                                        //  outcome by who asked)
+                                        {"probe_traces", counts(t.probe_traces)},
+                                        {"outcomes", {{"job", counts(t.job_outcomes)},
+                                                      {"probe", counts(t.probe_outcomes)}}},
                                         {"fanout_tasks", t.fanout_tasks}, {"fanout_inline", t.fanout_inline},
                                         {"keys", t.keys}, {"variants", t.variants},
                                         {"phase_mean_ms", {{"values_guards", t.phase_mean_ms[0]},

@@ -722,7 +722,9 @@ public:
     };
     struct OpRecord {
         EvaluationHistogram answered, unanswered, preparation, settle;
-        std::map<std::string, std::uint64_t> full_traces, discards;   // (reason, count)
+        std::map<std::string, std::uint64_t> full_traces, discards;   // (reason, count; full_traces: jobs')
+        std::map<std::string, std::uint64_t> probe_traces;             // (a coverage probe's, E28)
+        std::map<std::string, std::uint64_t> job_outcomes, probe_outcomes;   // (outcome word, count)
         std::uint64_t fanout_tasks = 0, fanout_inline = 0;   // (plan_each: answered by a pool thread, by the asker)
         std::array<double, 4> phase_total{};   // (the answering variant's evaluation by phase, summed)
         std::uint64_t phase_count = 0;
@@ -741,11 +743,18 @@ public:
         return out;
     }
     // A full trace about to run (counted as it starts, inside the single flight: one count a trace run, the
-    // failed ones included), by its reason's kind.
+    // failed ones included), by its reason's kind; a coverage probe's apart (E28).
     void count_trace(const PlanRequest& request, TraceReason kind) {
         std::lock_guard lock(mu_);
         auto& record = op_records_[{request.key.family(), request.key.op()}];
-        ++record.full_traces[std::string(word_of(kTraceReasonWords, kind))];
+        auto& counts = PlanProbeScope::current() ? record.probe_traces : record.full_traces;
+        ++counts[std::string(word_of(kTraceReasonWords, kind))];
+    }
+    // A request's outcome (its [plan] line's word), by who asked (E28).
+    void count_outcome(const PlanRequest& request, std::string_view outcome, bool probe) {
+        std::lock_guard lock(mu_);
+        auto& record = op_records_[{request.key.family(), request.key.op()}];
+        ++(probe ? record.probe_outcomes : record.job_outcomes)[std::string(outcome)];
     }
     // A published output checked against its plan's forecast; true when this miss is to be logged (the
     // first of its op, then each time the count doubles: a wrong mapping misses on every job).
@@ -802,7 +811,10 @@ public:
                                  mean(record.replay_ops, record.phase_count),
                                  mean(record.replay_skipped, record.phase_count),
                                  mean(record.replay_reused, record.phase_count),
-                                 mean(record.replay_cycled, record.phase_count), record.offsets});
+                                 mean(record.replay_cycled, record.phase_count), record.offsets,
+                                 {record.probe_traces.begin(), record.probe_traces.end()},
+                                 {record.job_outcomes.begin(), record.job_outcomes.end()},
+                                 {record.probe_outcomes.begin(), record.probe_outcomes.end()}});
             for (const auto& [op, counts] : forecasts_) s.forecasts.push_back({op, counts.first, counts.second});
             for (const auto& [op, counts] : ahead_) s.ahead.push_back({op, {counts.begin(), counts.end()}});
             for (const auto& [op, counts] : probes_) s.probes.push_back({op, {counts.begin(), counts.end()}});
@@ -1381,6 +1393,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                                                           evaluated_variant + 1, evaluated_of)
                                             : std::string();
         if (!trace_reason.empty()) evaluated += fmt::format(" reason=\"{}\"", trace_reason);
+        // (a coverage probe's request is said as one, and counted apart from jobs': E28)
+        if (probe) evaluated += " probe=1";
+        cache.count_outcome(request, outcome, probe != nullptr);
         // (a sweep's answers, never remembered, are its caller's to summarise: the tagger seat's thousands)
         // (a template evaluation over the 2 ms bar is said, whatever the stage's whole time)
         if ((outcome == "memo" || outcome == "template" || outcome == "exact-memo" || outcome == "book" ||

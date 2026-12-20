@@ -377,6 +377,12 @@ struct PlanOpStats {
     double replay_bodies_mean = 0, replay_ops_mean = 0, replay_skipped_mean = 0, replay_reused_mean = 0,
            replay_cycled_mean = 0;
     PlanOffsetStats offsets{};
+    // (E28: `full_traces` counts jobs' traces only; a coverage probe's (PlanProbeScope) are counted here, as a
+    //  probe is sent to sizes no template covers yet and its traces are not traffic's. Every request's outcome,
+    //  by who asked: "template" (answered with no trace), "template+verify", "template+check", "trace",
+    //  "memo", ... (the [plan] line's outcome word): the P3 reading's answer share is jobs' "template" and "memo"
+    //  over jobs' requests.)
+    std::vector<std::pair<std::string, std::uint64_t>> probe_traces, job_outcomes, probe_outcomes;
 };
 // For tests and the log: the cache's counts.
 // Published outputs checked against their plans' forecasts, per stage op tag: `misses` differed (or were

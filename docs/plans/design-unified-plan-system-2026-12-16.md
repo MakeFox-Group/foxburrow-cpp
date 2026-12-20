@@ -1168,6 +1168,24 @@ R3 traces each served by a further variant. (The reading's per-hour deltas acros
 counters restart with the daemon; it now reads one daemon's window at a time.) No item closed: items 3, 4, 5, 8, 9,
 11, 12 need hours of 0 discards with the trace rate settled on serving traffic, and E21/E22 are open defects.
 
+- [ ] **E28** (FOUND 12-20 05:13 on glucose, the P3 reading; FIX WRITTEN 12-20, built with E23's next build) **P3's
+  measure mixed coverage probes' traces with jobs', so "traces settled" could not be read.** Evidence: the [plan]
+  lines of one moss_dit_sample "992x800" job at 05:11:21-26 trace "symbol moss.latent_h outside its verified range"
+  eight times in five seconds, and the `[plan-offsets]` regions beside them run 503 to 1,836 MiB: different sizes,
+  the job's coverage probes (plan 2.4 C), which plan_stage runs as ordinary requests (PlanProbeScope) and which are
+  SENT to sizes no template covers. GET /plan's per-op `full_traces` and `answered` counted them as traffic, and
+  nothing on the [plan] line said which request was a probe. A second error in the same measure: `answered` counts
+  every template evaluation that applied, the ones R3 then verified with a full trace included, so "answers over
+  answers and traces" counted a verified answer twice. Corrected reading of the hour-by-hour shares (05:13 reading
+  below): the share is flat hour on hour (moss_vae_decode 60% -> 60%, vae_decode 57% -> 56%, moss_dit_sample 92% ->
+  93%) while the trace RATE fell with prod's night traffic, so neither number said whether jobs' coverage had
+  filled. FIX (plan_cache.hpp/.cpp, http_server.cpp): count_trace files a probe's trace under `probe_traces`, so
+  `full_traces` is jobs' alone; every request's outcome (its [plan] line's word: template, memo, template+verify,
+  template+check, trace, trace-shared, exact-memo, book, ...) is counted per op by who asked (`outcomes.job`,
+  `outcomes.probe`); a probe's [plan] line carries `probe=1`. The P3 measure from the next build: per op, jobs'
+  full traces per hour by kind, and jobs' answer share = (template + memo + exact-memo + book) over jobs' requests.
+  P3's closing test is unchanged: 0 discards, and jobs' full traces per hour settled to the periodic-check floor.
+
 - [x] **E27** (CLOSED 12-20 00:3x: both parts fixed and verified on glucose, 6cf3587f + 5497497b) (FOUND 12-19 23:32 on glucose, the LTX ancestral targeted set, a tripwire): an LTX text encode's
   45 MiB streaming ring was REFUSED on a card packed to its budget ("funding the span and its edge granules
   passes the budget", held 32,270,974,976 > budget 32,266,780,672: 4 MiB = two 2 MiB granules), then the ring's
@@ -1321,6 +1339,17 @@ is NOT settled: the high-traffic ops' rates fall only 5-15% hour on hour (moss_d
 986 -> 924, vae_decode 762 -> 746), and R3 range and division entries plus "no variant yet" still dominate, so new
 sizes are still arriving faster than R3 covers them. No item closed; items 3, 4, 5, 8, 9, 11, 12 stay open. The next
 reading continues on this daemon; the closing test is the per-op rate falling to its periodic-check floor.
+
+**P3 READING 12-20 05:13 local (same daemon, 4 h 47 min since 00:26).** GET /api/v1/plan: settle_checks 24,212,
+differences 0, refusals 0, errors 0; offset_checks 24,374, offset_errors 0; failures 0; 0 discards on all 33 ops;
+0 `[plan]` warning, error or critical lines; forecast misses 0. keys 2,048, variants 2,749, traces 12,464. Last
+hour's full traces (10:09-11:13Z) against the window mean: moss_dit_sample 280/h (437), moss_vae_decode 458/h (798),
+vae_decode 77/h (474), moss_text_encode 144/h (215), moss_init_latent 68/h (95), rrdb 21/h (85). The fall is prod's
+night traffic, not coverage: the per-hour share (answers over answers and traces, 08-09Z against 10-11Z) is flat,
+moss_dit_sample 92% -> 93%, moss_vae_decode 60% -> 60%, vae_decode 57% -> 56%, moss_text_encode 87% -> 87%. Reading
+the [plan] lines behind it found **E28**: the measure counts coverage probes' traces (sent to uncovered sizes by
+design) as jobs', and counts a verified answer twice. No item closed; items 3, 4, 5, 8, 9, 11, 12 stay open. The
+closing readings are taken on the next build, with jobs' traces apart (E28).
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

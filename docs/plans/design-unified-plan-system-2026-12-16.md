@@ -521,7 +521,7 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   with no variant yet, 5 periodic checks, 4 no variant applies. sdxl/vae_decode: 1,525, 429, 450 traces, share
   50%, 73%, 73%. Those remaining kinds fall as a key's sizes are seen: P3's readings, on prod-shaped traffic.
 
-- [ ] **E20** (FOUND 12-18 09:21 local, P3 reading on build 1ef234eb, up since 06:50; OPEN, cause not yet
+- [x] **E20** (CLOSED 12-19 19:50: T1 and T2 passed in plan_rules_check, T4 and T5 on glucose 12-18 14:46-14:59, plan-missed-items lines 1838-1855; 0 h3_dit_sample discards in every P3 reading since, 13,177 stage runs on 12-19 among them. FOUND 12-18 09:21 local, P3 reading on build 1ef234eb, up since 06:50; was OPEN, cause not yet
   read) **h3/h3_dit_sample: template discarded at its ninth variant.** Log, 09:06:04, cuda:0, 576x576, job
   35597875: "template discarded, the key is served by exact traces: a ninth variant (the limit is 8): a size is
   pinned to a value"; the trace's reason "no variant applies: variant 1: guard 40 does not hold at

@@ -928,6 +928,25 @@ item 6 (the embedder, served only by burrows not yet on this build).
     allocations in swapped order match each other harmlessly (same size, same lifetime class), but two of
     different sizes in swapped order break the match for one: counted per op (GET /plan) so a family whose order
     drifts is seen.
+  - **SECOND READING (12-19 21:2x, 46d98f13, SDXL jobs of prod and of the test bot; the run's resynchronising rule,
+    `tools/testset/plan_paths/plan_vs_run_resync.py`: an allocation equal to the next planned size, or one up to 64
+    ahead, takes it; else it is run-only):**
+
+    | op | runs | run allocations at their planned place | run-only |
+    |---|---|---|---|
+    | sdxl_vae_decode_final | 6 | 100% (plan 238 / run 199; plan 1190 / run 998) | 0 |
+    | sdxl_vae_encode | 1 | 100% (plan 180 / run 148) | 0 |
+    | sdxl_text_encode | 13 | 100% (1,824 to 29,136 allocations) | 0 |
+    | sdxl_esrgan | 3 | 99.2% (plan 986 / run 640) | 5, 56-75 MB in all |
+    | moss_text_encode | 10 | 99.8-99.9% | 2-9, 512 B to 16 KiB |
+
+    So for every non-loop stage measured, the plan's sequence holds the run's in order; the plan has allocations
+    the run does not make (238 vs 199: they leave unused ranges, never a shortfall). TO READ before the fallback is
+    sized: ESRGAN's five run-only allocations are large (11-15 MB each): a library workspace the run sizes at run
+    time (cuDNN's), which the plan does not trace; the design must either trace it (the operator's prepared
+    workspace, plan_operator.hpp's `funding`) or keep it out of the offset region. ALSO: sdxl_text_encode's 29,136
+    allocations are a loop over layers (the template extrapolates it too), so the per-pass model of decision 2 is
+    needed for the text encoders as well as the denoise loops.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records
     a minute with a 40-frame backtrace each during MOSS job 35634669's dit_sample (21 minutes, 72,459
     records). The trace is off again (conf restored from the copy taken before it); glucose restarted at

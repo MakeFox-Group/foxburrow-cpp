@@ -1,4 +1,5 @@
 #include "foxburrow/qwen3_tokenizer.hpp"
+#include "foxburrow/model_file_unreadable.hpp"   // model_file_version_now and the typed throws of a model file
 #include "foxburrow/content_digest.hpp"
 
 #include <nlohmann/json.hpp>
@@ -108,8 +109,7 @@ static std::string utf8_encode(std::uint32_t cp) {
 
 Qwen3Tokenizer Qwen3Tokenizer::load(const std::filesystem::path& tokenizer_json_path,
                                   std::optional<FileVersion> expected_version) {
-    const auto version = expected_version ? expected_version : FileVersion::read(tokenizer_json_path);
-    if (!version) throw std::runtime_error("can't open tokenizer.json: " + tokenizer_json_path.string());
+    const auto version = expected_version ? expected_version : model_file_version_now(tokenizer_json_path);
     const auto j = nlohmann::json::parse(read_versioned_text(tokenizer_json_path, *version));
 
     Qwen3Tokenizer t;

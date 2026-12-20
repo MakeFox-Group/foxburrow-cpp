@@ -1,4 +1,5 @@
 #include "foxburrow/plan_cache.hpp"
+#include "foxburrow/model_file_unreadable.hpp"   // model_file_version_now and the typed throws of a model file
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
@@ -242,8 +243,8 @@ std::shared_ptr<ModelBase> produce_tagger(const ModelEntry& unit, const ContentK
                 facts.blueprint = std::make_shared<JTP3Tagger>(prepare_jtp3_tagger(*file, c10::kBFloat16));
         }
     }
-    if (labels && FileVersion::read(*labels_path) != labels->version)
-        throw std::runtime_error("tagger source changed during CPU preparation");
+    if (labels && *model_file_version_now(*labels_path) != labels->version)
+        throw_model_file_changed(*labels_path, "tagger source changed during CPU preparation: " + labels_path->string());
     // The master: the blueprint's own tensors, retained in the file's storage (no copy).
     auto& module = facts.blueprint->module();
     auto master = std::make_shared<Weights>(unit.name, "", module.parameters().front().scalar_type(), -1);

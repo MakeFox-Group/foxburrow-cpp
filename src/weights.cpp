@@ -912,6 +912,8 @@ void WeightPreparation::publish(std::shared_ptr<Weights> weights, ComponentPaylo
     if (!producer_ || !state_ || !weights || !payload.valid())
         throw std::logic_error("invalid shared weight publication");
     if (state_->expected.valid() && state_->expected != payload)
+        // (the prepared bytes are not the content the job resolved: its source changed under it. No path here, so
+        // the registry is not told; the job's retry resolves the content again)
         throw JobFailure(ErrorReason::ModelFileChanged, "prepared weight payload differs from resolved content");
     auto& index = State::index();
     std::lock_guard lock(index.mutex);

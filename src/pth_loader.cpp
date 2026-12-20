@@ -64,7 +64,7 @@ public:
                 throw_model_file_error(errno, path_, "pread");
             }
             if (count == 0)
-                throw std::runtime_error("pth source truncated while reading: " + path_.string());
+                throw_model_file_changed(path_, "pth source truncated while reading: " + path_.string());
             done += static_cast<std::size_t>(count);
         }
         return done;

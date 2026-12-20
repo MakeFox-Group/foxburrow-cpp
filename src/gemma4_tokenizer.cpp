@@ -1,4 +1,5 @@
 #include "foxburrow/gemma4_tokenizer.hpp"
+#include "foxburrow/model_file_unreadable.hpp"   // model_file_version_now and the typed throws of a model file
 
 #include "foxburrow/content_digest.hpp"
 
@@ -84,8 +85,7 @@ std::string replace_marker(std::string_view piece) {
 
 Gemma4Tokenizer Gemma4Tokenizer::load(const std::filesystem::path& tokenizer_json,
                                       std::optional<FileVersion> expected_version) {
-    const auto version = expected_version ? expected_version : FileVersion::read(tokenizer_json);
-    if (!version) throw std::runtime_error("gemma4 tokenizer: cannot open " + tokenizer_json.string());
+    const auto version = expected_version ? expected_version : model_file_version_now(tokenizer_json);
     const auto j = nlohmann::json::parse(read_versioned_text(tokenizer_json, *version));
 
     // Refuse anything but the pipeline this class implements: a silently

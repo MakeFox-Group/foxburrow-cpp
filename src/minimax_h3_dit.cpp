@@ -960,11 +960,7 @@ MinimaxH3Config MinimaxH3DiTImpl::config_from_source(const ModelSource& source) 
     const FileVersion& captured = header.source_version();
     // (checked before the cache, so a stale job neither evicts the current
     // version's entry nor reports differently depending on what is kept)
-    std::error_code stat_error;
-    const auto now = FileVersion::read(source.path(), stat_error);
-    if (!now)
-        throw_model_file_error(stat_error.value(), source.path(), "stat");
-    if (*now != captured)
+    if (*model_file_version_now(source.path()) != captured)
         throw_model_file_changed(source.path(), "model source changed after capture: " + source.path().string());
     const auto read = cache.get(source.path(), [&](const std::filesystem::path& path) {
         const auto file = SafetensorsFile::open_selected(path, {blob}, captured, {});

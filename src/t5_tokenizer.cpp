@@ -1,4 +1,5 @@
 #include "foxburrow/t5_tokenizer.hpp"
+#include "foxburrow/model_file_unreadable.hpp"   // model_file_version_now and the typed throws of a model file
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -114,9 +115,7 @@ std::string T5Tokenizer::normalize_and_metaspace(const std::string& raw) {
 
 T5Tokenizer T5Tokenizer::load(const std::filesystem::path& tokenizer_json_path) {
     std::ifstream f(tokenizer_json_path);
-    if (!f)
-        throw std::runtime_error("can't open t5 tokenizer.json: " +
-                                 tokenizer_json_path.string());
+    if (!f) throw_model_file_error(errno ? errno : ENOENT, tokenizer_json_path, "open");
 
     nlohmann::json j;
     f >> j;

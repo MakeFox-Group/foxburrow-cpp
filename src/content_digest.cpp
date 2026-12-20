@@ -58,22 +58,25 @@ std::string ContentDigest::finish() {
 }
 
 void FileContentIdentity::require_current() const {
-    if (FileVersion::read(path) != version)
+    // (a stat that fails is its own typed failure, with its errno: never read as "changed")
+    if (*model_file_version_now(path) != version)
         throw_model_file_changed(path, "model source changed after content resolution: " + path.string());
 }
 
 std::string read_versioned_text(const std::filesystem::path& path, const FileVersion& version) {
     constexpr off_t kMaxTextBytes = 256 * 1024 * 1024;
     if (version.size < 0 || version.size > kMaxTextBytes)
-        throw std::runtime_error("model text file exceeds size limit: " + path.string());
+        throw JobFailure(ErrorReason::ModelUnusable, "model text file exceeds size limit: " + path.string());
     UniqueFile file(std::fopen(path.c_str(), "rb"));
-    if (!file || FileVersion::read_descriptor(::fileno(file.get())) != version)
+    if (!file) throw_model_file_error(errno, path, "open");
+    if (FileVersion::read_descriptor(::fileno(file.get())) != version)
         throw_model_file_changed(path, "model text differs from resolved content: " + path.string());
     std::string text(static_cast<std::size_t>(version.size), '\0');
-    if (std::fread(text.data(), 1, text.size(), file.get()) != text.size() ||
-        std::ferror(file.get()) || FileVersion::read_descriptor(::fileno(file.get())) != version ||
-        FileVersion::read(path) != version)
-        throw std::runtime_error("model text changed or failed while reading: " + path.string());
+    const auto read = std::fread(text.data(), 1, text.size(), file.get());
+    if (std::ferror(file.get())) throw_model_file_error(errno ? errno : EIO, path, "pread");
+    if (read != text.size() || FileVersion::read_descriptor(::fileno(file.get())) != version ||
+        *model_file_version_now(path) != version)
+        throw_model_file_changed(path, "model text changed while reading: " + path.string());
     return text;
 }
 

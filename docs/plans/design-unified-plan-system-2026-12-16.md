@@ -1253,7 +1253,8 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   it throws; AUDIT 3 (dec0ffcf): no critical, high or medium; LOW fixed: the try now ends before the charge (the
   structure enforces "nothing after the charge throws", not a comment), and a usage row made for a span that was
   not inserted is erased with it (try_emplace); AUDIT 4 (12d47dd4): LOW fixed: the row is erased on a throw too
-  (the record's insertion out of host memory), not only when the span was not inserted; PlanOverdraft's comment is one trailing line that points to
+  (the record's insertion out of host memory), not only when the span was not inserted (9d80ef72, audited: no
+  findings); PlanOverdraft's comment is one trailing line that points to
   last_refusal_cause for the cause (past its plan, held past the budget, no claim, a span not recorded; an
   abandoned card is CardContextDead before it gets there); (2) research and design how a weight load's granule cost enters its plan and
   its admission (candidates: the load takes one contiguous VA run for the whole model, so its cost is ceil(bytes)

@@ -1405,6 +1405,18 @@ applies). Shares: moss_dit_sample 91%, moss_text_encode 85%, moss_vae_decode 62%
 rrdb 52%, denoise_base 31%. MOSS's R3 symbol-range traces keep arriving as daytime sizes widen the seen range; they
 are coverage, settled by E28's split measure, not judgeable on this one. No item closed; same reason as 07:13.
 
+**P3 READING 12-20 11:13 local (same daemon, 10 h 47 min).** settle_checks 53,801, differences 0, refusals 0, errors
+0; offset checks 54,225, errors 0; 0 discards on every op; 0 `[plan]` warning, error or critical lines. Last hour
+(16:10-17:13Z): moss_vae_decode 654/h (440 "R3: a symbol's range", 110 periodic, 68 no variant yet), moss_dit_sample
+285/h (164 symbol range, 100 division entry), moss_text_encode 169/h (128 symbol range), vae_decode 765/h (541
+periodic, 141 division entry, 109 symbol range), rrdb 128/h (81 periodic), vae_encode 160/h (126 periodic),
+denoise_base 91/h. Shares: moss_dit_sample 91%, moss_text_encode 85%, moss_vae_decode 66% (62% at 09:13),
+vae_decode 63% (58%), vae_encode 60%, rrdb 56%, denoise_base 35%. The shares rise; the "symbol's range" traces do
+not fall on MOSS after 10 h. Whether those are jobs' or coverage probes' (which aim at uncovered sizes, so they are
+symbol-range traces by design) is what E28 separates; this measure cannot tell. **To check on E28's build: if jobs'
+own symbol-range traces on moss_vae_decode do not fall, the range rule is too narrow for MOSS's size spread and is a
+defect to open.** No item closed.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

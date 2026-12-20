@@ -2668,22 +2668,25 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
             planned = execution_remaining_locked_(*claim).bytes[index];
         }
     // Everything that can throw is in this block and comes before the charge (the owner's key, the usage row,
-    // the record's insertion): a failure here has charged nothing. The charge below throws nothing.
+    // the record's insertion): a failure here has charged nothing and leaves no row it made. The charge below
+    // throws nothing.
     std::string key;
     ExecutionBudget* usage = nullptr;
+    auto made = execution_usage_.end();   // (the usage row this call made, if any)
+    const auto failed = [&] {
+        if (made != execution_usage_.end()) execution_usage_.erase(made);
+        return unrecorded();
+    };
     try {
         key = owner ? *owner : std::string{};
         const auto row = execution_usage_.try_emplace(key);
+        if (row.second) made = row.first;
         usage = &row.first->second;
         const auto [entry, inserted] = funded_spans_.emplace(span.base,
             FundedSpan{++next_span_id_, span.bytes, owner, resource, kind});
         (void)entry;
-        if (!inserted) {
-            // (a row made for this call and left empty goes with it)
-            if (row.second) execution_usage_.erase(row.first);
-            return unrecorded();
-        }
-    } catch (...) { return unrecorded(); }
+        if (!inserted) return failed();
+    } catch (...) { return failed(); }
     usage->bytes[index] += span.bytes;
     note_usage_peak_locked_(key);
     funded_span_bytes_.bytes[index] += span.bytes;

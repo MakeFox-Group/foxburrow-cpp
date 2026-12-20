@@ -1199,6 +1199,10 @@ item 6 (the embedder, served only by burrows not yet on this build).
       and freed at the last pass that runs its free's body at each level (conservative: the class's instances
       are alive between); a carried copy's instance from its making pass's inner first time to its free pass's
       inner last time. Measured against READING 5 before it is kept; the OffsetChecker proves each variant.
+      WRITTEN 9e406cb3 (12-20 16:xx): `lay`/`lay_loop` build the axis (a loop's Geometry is 10c's), `image_body`/
+      `image_loop` give each time interval's positions, `place` packs every home class and carried copy once; the
+      per-loop blocks, `loop_offset` and the gather/pack_body/pack_loop code are gone; `[plan-offsets]` lines list
+      the axis and each loop's slots and placements. Audit running.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.

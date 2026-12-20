@@ -25,15 +25,19 @@ std::size_t checked_sum(std::size_t a, std::size_t b) {
     return a + b;
 }
 
-// One item a body packs: a home instance class (times its multiplicity), a child loop's block, or one copy of a
-// carried class on a loop's cyclic window (decision 10a). Its lifetime is one or more spans of op positions
-// (inclusive): one in a body; one a copy in a window, where a carried arc that wraps is two.
+// One item a body or a loop's axis packs: a home instance class (times its multiplicity), a child loop's block, or
+// one copy of a carried class (decision 10c). Its lifetime is one or more spans of op positions (inclusive): one in
+// a body; on a loop's axis one per slot of its body, or a carried copy's instance images.
 struct Item {
     std::size_t bytes = 0;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
     std::size_t offset = 0;
     std::uint64_t seen = 0;   // (pack's visit mark)
-    std::uint32_t birth() const { return spans.front().first; }
+    std::uint32_t birth() const {
+        std::uint32_t first = std::numeric_limits<std::uint32_t>::max();
+        for (const auto& [lo, hi] : spans) first = std::min(first, lo);
+        return first;
+    }
 };
 
 std::unique_ptr<Item> item_of(std::size_t bytes, std::uint32_t birth, std::uint32_t death) {
@@ -58,11 +62,11 @@ std::size_t pack(std::vector<Item*>& items) {
     std::stable_sort(items.begin(), items.end(), [](const Item* a, const Item* b) {
         return a->bytes != b->bytes ? a->bytes > b->bytes : a->birth() < b->birth();
     });
-    std::uint32_t span = 1;
+    std::uint64_t span = 1;
     for (const auto* item : items)
-        for (const auto& [lo, hi] : item->spans) span = std::max(span, hi + 1);
-    const std::uint32_t width = std::max<std::uint32_t>(1, (span + 255) / 256);
-    std::vector<std::vector<Item*>> buckets((span + width - 1) / width);
+        for (const auto& [lo, hi] : item->spans) span = std::max<std::uint64_t>(span, std::uint64_t{hi} + 1);
+    const auto width = std::max<std::uint64_t>(1, (span + 255) / 256);
+    std::vector<std::vector<Item*>> buckets(static_cast<std::size_t>((span + width - 1) / width));
     std::vector<std::pair<std::size_t, std::size_t>> busy;
     std::size_t extent = 0;
     std::uint64_t round = 0;
@@ -403,7 +407,7 @@ private:
             OffsetRule rule;
             std::uint64_t total = 1;
             for (const auto node : plan_.site_loops[site]) {
-                const auto range = passes_running(node, site_body_[site] == kNoIndex ? 0 : body_on_path(site, node));
+                const auto range = passes_running(node, body_on_path(site, node));
                 if (range.first > range.second) { total = 0; break; }
                 rule.passes.push_back(range);
                 total *= static_cast<std::uint64_t>(range.second - range.first + 1);
@@ -534,18 +538,17 @@ private:
         // every body's items and child blocks, with a span in each of its slots
         std::vector<Item*> items;
         Blocks blocks;
-        std::vector<std::uint32_t> bodies;
-        for (const auto& slot : slots)
-            if (std::find(bodies.begin(), bodies.end(), slot.body) == bodies.end()) bodies.push_back(slot.body);
-        for (const auto body : bodies) {
+        // (each body's slots listed once, in the slots' order: linear in the slots)
+        std::map<std::uint32_t, std::vector<std::uint32_t>> slots_of;
+        for (const auto& slot : slots) slots_of[slot.body].push_back(slot.base);
+        for (const auto& [body, bases] : slots_of) {
             if (!reached_[body]) throw std::logic_error("plan offsets: a pass runs a body the walk did not reach");
             const auto first_new = items.size();
             gather(body, items, blocks);
             for (auto i = first_new; i < items.size(); ++i) {
                 const auto [birth, death] = items[i]->spans.front();
                 items[i]->spans.clear();
-                for (const auto& slot : slots)
-                    if (slot.body == body) items[i]->spans.emplace_back(slot.base + birth, slot.base + death);
+                for (const auto base : bases) items[i]->spans.emplace_back(base + birth, base + death);
             }
         }
         // the carried classes' items: each instance's image, steady instances by representatives (an image whose

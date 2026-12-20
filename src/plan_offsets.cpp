@@ -43,17 +43,16 @@ std::size_t pack(std::vector<Item*>& items) {
     const std::uint32_t width = std::max<std::uint32_t>(1, (span + 255) / 256);
     std::vector<std::vector<const Item*>> buckets((span + width - 1) / width);
     std::vector<std::pair<std::size_t, std::size_t>> busy;
-    std::vector<const Item*> seen;
     std::size_t extent = 0;
     for (auto* item : items) {
         busy.clear();
-        seen.clear();
+        // (a pair of overlapping lifetimes is met once: in the bucket where the later of the two births falls,
+        //  which both cover; a long-lived item listed in every bucket is not met once a bucket)
         for (auto bucket = item->birth / width; bucket <= item->death / width; ++bucket)
             for (const auto* other : buckets[bucket])
-                if (other->birth <= item->death && item->birth <= other->death) seen.push_back(other);
-        std::sort(seen.begin(), seen.end());
-        seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
-        for (const auto* other : seen) busy.emplace_back(other->offset, other->offset + other->bytes);
+                if (other->birth <= item->death && item->birth <= other->death &&
+                    std::max(other->birth, item->birth) / width == bucket)
+                    busy.emplace_back(other->offset, other->offset + other->bytes);
         std::sort(busy.begin(), busy.end());
         std::size_t at = 0;
         for (const auto& [lo, hi] : busy) {
@@ -104,7 +103,7 @@ private:
     std::vector<std::uint8_t> reached_;
     std::map<std::uint32_t, std::int64_t> counts_;
 
-    // per body: the home items packed in it; per loop node: its rotation areas (site -> bytes)
+    // per body: the home items packed in it
     std::vector<std::vector<std::unique_ptr<Item>>> body_items_;
     std::vector<std::pair<std::pair<std::uint32_t, std::size_t>, Item*>> home_items_;   // (site, rule) -> item
     std::vector<std::vector<std::pair<std::uint32_t, std::size_t>>> rotating_rules_;   // per loop: (site, rule)
@@ -214,7 +213,7 @@ private:
             const auto& op = ops[j];
             switch (op.kind) {
                 case ProgramOp::Kind::Alloc:
-                    if (p_.sites[op.a].sim == sim_) any_ = true;
+                    if (p_.sites.at(op.a).sim == sim_) any_ = true;
                     break;
                 case ProgramOp::Kind::Free:
                 case ProgramOp::Kind::FreeRange:
@@ -312,7 +311,7 @@ private:
             targets = std::move(next);
         }
         for (const auto& t : targets) {
-            const auto& sites = body_sites_[t.body];
+            const auto& sites = body_sites_.at(t.body);
             if (ref.ordinal >= sites.size()) throw std::logic_error("plan offsets: a reference past its body's allocations");
             const auto site = sites[ref.ordinal];
             if (p_.sites[site].sim != sim_) continue;
@@ -364,7 +363,9 @@ private:
         const bool middle = loop.has_middle && ancestor(site_body_[site], shared) == loop.bodies.at(loop.head);
         rule.rotation_base = static_cast<std::int64_t>(loop.head);
         // (a middle site's instances of k + 1 consecutive passes are alive at once; a head or tail site's once)
-        rule.copies = middle ? carried + 1 : 1;
+        // (never more copies than the class has passes at that depth: k + 1 consecutive passes, or all of them)
+        const auto passes_here = t.passes.at(shared - 1).second - t.passes.at(shared - 1).first + 1;
+        rule.copies = middle ? std::min<std::int64_t>(carried + 1, passes_here) : 1;
         // (one area per class: two classes of one site alive in one pass are numbered each from its own range,
         //  so a shared area would give both index 0)
         rules.push_back(std::move(rule));

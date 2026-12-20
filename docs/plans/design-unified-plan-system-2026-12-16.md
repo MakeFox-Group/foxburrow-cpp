@@ -1058,7 +1058,7 @@ item 6 (the embedder, served only by burrows not yet on this build).
       WRITTEN 2af1ac16 (12-20 00:2x), as a MEASUREMENT first: `plan_offsets` (ALGORITHM 8) on the evaluation's
       numbers, `OffsetChecker` on the every-pass replay the plan cache now runs for every fresh answer (the
       settle check's replay, also for answers that skipped nothing); GET /plan per op `offsets` {checks, errors,
-      region_mib, pool_mib, peak_mib} and `offset_checks` / `offset_errors`. The run does not take the offsets
+      mean_region_mib, mean_pool_mib, mean_peak_mib, mean_ms} and `offset_checks` / `offset_errors`. The run does not take the offsets
       until 0 errors and the region against the pool are read on glucose's traffic (closes 8; then 9).
       AUDIT of 2af1ac16 (12-20), all fixed before any build: (HIGH) a site in a loop below the rotating loop's
       middle body got 1 copy (its own body is not the middle: the test is now the site's ancestor at that depth);
@@ -1071,7 +1071,10 @@ item 6 (the embedder, served only by burrows not yet on this build).
       GET /plan gives means and the measurement's own ms; (LOW) the packing scanned every placed item: indexed by
       time buckets; (LOW) the program's invariants are checked (throws), not indexed past. BEFORE STEP 9 the
       offsets the run takes must be checked for the bindings it runs (per memo key, as the settle check is), not
-      once a variant.
+      once a variant. SECOND AUDIT (b0b51773), fixed: the bucketed packing met a long-lived item once per shared
+      bucket (a pair is now met in the bucket of the later birth only); mean_ms divided a non-settle sum by every
+      check (every check timed now); the once-a-variant claim was spent by a check that checked nothing (given
+      back); a rotation's copies are at most its class's passes. No overlap path was found.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.

@@ -349,8 +349,8 @@ struct PlanEvaluationQuantiles {
 struct PlanOffsetStats {
     std::uint64_t checks = 0, errors = 0;
     double region = 0, pool = 0, peak = 0;
-    double ms = 0;   // (the checks' every-pass replays outside a settle check, summed: what the measurement costs;
-                     //  a settle check's own time, `settle`, includes its checking)
+    double ms = 0;   // (every check's every-pass replay, summed: a settle check's too, which `settle` also
+                     //  times; GET /plan's mean is per check)
 };
 struct PlanOpStats {
     std::string family, op;

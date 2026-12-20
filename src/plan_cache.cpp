@@ -1688,7 +1688,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     // so an answer that skipped nothing pays it once a variant, not once a size. A measurement until the run takes
     // the offsets (E23 step 9): its defect is counted and said, never a reason to trace or discard.
     const bool settle_due = answer_skipped > 0;
-    if (answer && used && verify.empty() && !check_due && (settle_due || used->claim_offset_check())) {
+    bool offset_claimed = false;
+    if (answer && used && verify.empty() && !check_due &&
+        (settle_due || (offset_claimed = used->claim_offset_check()))) {
         const auto settling = std::chrono::steady_clock::now();
         const auto prepared_before = operator_preparation_ms();
         std::string threw;
@@ -1736,7 +1738,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             if (threw.empty() && (!offsets.empty() || !offset_error.empty())) {
                 ++cache.stats_.offset_checks;
                 ++record.offsets.checks;
-                if (!settle_due) record.offsets.ms += std::max(0.0, ms);
+                record.offsets.ms += std::max(0.0, ms);
                 for (const auto& o : offsets) {
                     record.offsets.region += static_cast<double>(o.region);
                     record.offsets.pool += static_cast<double>(o.pool);
@@ -1750,6 +1752,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 }
             }
         }
+        // (a variant's one check that checked nothing is given back: its next fresh answer checks)
+        if (offset_claimed && (!threw.empty() || (offsets.empty() && offset_error.empty()))) used->release_offset_check();
         if (offset_said)
             spdlog::warn("[plan] family={} op={} cuda={} {}: the static offset plan is defective (E23, measured, not "
                          "used): {}", request.key.family(), request.key.op(), request.key.cuda_index(),

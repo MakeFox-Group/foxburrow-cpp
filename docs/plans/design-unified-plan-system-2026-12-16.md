@@ -1089,6 +1089,27 @@ item 6 (the embedder, served only by burrows not yet on this build).
       `[plan-offsets]` line with the layout (largest loop blocks: block, largest pass body, rotation; the
       never-freed bytes), to find where the hierarchy loses to flat greedy (0.7% over the live peak in
       offset_pack.py) before step 9.
+      **READING 2 (12-19 23:2x, glucose on 6ff6fe7d, the true live peak; E26 confirmed: two LTX ancestral jobs
+      passed, 0 `[plan]` errors, failures 0):** 173 checks, 0 overlaps. Region over the TRUE live peak, summed
+      over the checks' lines: tagger 0% (no loop), moss_text_encode +5%, sdxl vae_encode +12%, moss_dit_sample
+      and _hires +24%, sdxl vae_decode +44%, anima_vae_decode +94% (worst line 2.06x). Many lines are exact
+      (sdxl vae_decode 90.2 / 90.2; anima 33.2 / 33.1); the overhead is ROTATION: the worst anima line's loop
+      block is 4,893 MiB = pass bodies 1,733 + rotation 3,160, lines at 1.8-2.0x likewise (rotation 88-176 MiB
+      beside bodies of 49-97). The rotation areas are laid AFTER the pass bodies' region, so a carried value,
+      alive only from its making in pass p to its free in pass p + k, can never share the space the pass body's
+      items leave free outside that span.
+    - **DECISION 10a (12-19 23:3x): the middle body and its carried values are packed together on a cyclic
+      timeline.** The register-allocation literature for software-pipelined loops does exactly this: lifetimes
+      across successive iterations are cyclic intervals (Hendren, Gao, Altman, Mukerji, "A Register Allocation
+      Framework Based on Hierarchical Cyclic Interval Graphs", CC 1992; Mukerji's thesis, McGill 1994), with the
+      kernel unrolled by the modulo-variable-expansion factor u (Lam 1988). Here: u = the largest k + 1 among
+      the loop's middle-to-middle carried classes; the window is u copies of the middle body (T = u x its op
+      count); each body item and child loop block occupies its span in every copy at ONE offset (the same every
+      pass, so nested loops and body rules are unchanged); each carried class's copy c is an arc from its making
+      in copy c to its free in copy c + k, modulo T, with its own offset (OffsetRule::copy_offset). All are packed
+      greedy by size, ties by birth, against every item whose spans meet theirs. Carried classes made or freed
+      outside the middle body (a head or tail site, a free in a tail pass) keep the separate area. Measured
+      against reading 2 before it is kept.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.
@@ -5294,6 +5315,9 @@ E23 (static offset planning, 12-19):
 - TelaMalloc: Efficient On-Chip Memory Allocation for Production Machine Learning Accelerators (2022): https://www.researchgate.net/publication/366487683_TelaMalloc_Efficient_On-Chip_Memory_Allocation_for_Production_Machine_Learning_Accelerators
 - "Memory Planning for Deep Neural Networks", University of Chicago, arXiv:2203.00448: https://arxiv.org/pdf/2203.00448
 - DATE 2026 paper adopting idealloc: https://past.date-conference.com/proceedings-archive/2026/DATA/8009.pdf
+- Hendren, Gao, Altman, Mukerji, A Register Allocation Framework Based on Hierarchical Cyclic Interval Graphs,
+  CC 1992 (LNCS 641): https://link.springer.com/doi/10.1007/3-540-55984-1_17 ; Mukerji, M.Sc. thesis, McGill
+  1994: https://escholarship.mcgill.ca/downloads/cv43nz37n
 - Lam, Software Pipelining: An Effective Scheduling Technique for VLIW Machines, PLDI 1988 (modulo variable
   expansion): https://fg-kastens.cs.uni-paderborn.de/lehre/pgrekonf/seminar/Lam1988.pdf
 - Rau, Iterative Modulo Scheduling, MICRO 1994: https://dx.doi.org/10.1145/192724.192731

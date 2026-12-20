@@ -1361,8 +1361,10 @@ struct PlanEnd {
 std::string_view end_word(const std::exception& e) {
     if (dynamic_cast<const PlanProbeRefused*>(&e)) return {};   // (a refusal: `probes` counts it)
     if (dynamic_cast<const PlanNotBuilt*>(&e)) return "unbuilt";   // (PlanNoTraceScope: rebuilt by its caller)
-    // (a stage planned ahead of its weights or its allocation: planned again when ready)
-    if (dynamic_cast<const PlannedBeforePreparation*>(&e) || dynamic_cast<const AheadAllocationRefused*>(&e))
+    // (a stage planned ahead of its weights or its allocation: planned again when ready; an ordinary build that
+    //  meets unprepared weights is a defect, scheduler_driver says so, and is "threw")
+    if (PlanAheadScope::active() && (dynamic_cast<const PlannedBeforePreparation*>(&e) ||
+                                     dynamic_cast<const AheadAllocationRefused*>(&e)))
         return "unprepared";
     return "threw";
 }
@@ -1442,7 +1444,6 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
     // (past the probe's checks: from here a request that ends in an exception is counted by plan_stage, E28)
     end.counted = true;
     const auto log = [&](std::string_view outcome) {
-        end.logged = true;
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
         auto evaluated = evaluation_ms >= 0 ? fmt::format(" eval_ms={:.3f} variant={}/{}", evaluation_ms,
                                                           evaluated_variant + 1, evaluated_of)
@@ -1451,6 +1452,7 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
         // (a coverage probe's request is said as one, and counted apart from jobs': E28)
         if (probe) evaluated += " probe=1";
         cache.count_outcome(request, outcome, probe != nullptr);
+        end.logged = true;   // (after the count: a throw before it is counted by plan_stage, one after it is not)
         // (a sweep's answers, never remembered, are its caller's to summarise: the tagger seat's thousands)
         // (a template evaluation over the 2 ms bar is said, whatever the stage's whole time)
         if ((outcome == "memo" || outcome == "template" || outcome == "exact-memo" || outcome == "book" ||

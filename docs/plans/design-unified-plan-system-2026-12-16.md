@@ -1207,6 +1207,10 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   "unprepared", else "threw"), counts it when the request was past the probe's checks and had not logged, and
   rethrows; plan_stage_counted is the old body. The count cannot replace the request's own exception (a failed
   count is dropped). The answer share's denominator leaves "unbuilt" and "unprepared" out.
+  AUDIT 4 (of 9646f801; all fixed): (MEDIUM) "unprepared" is a miss only under PlanAheadScope; an ordinary build
+  meeting unprepared weights is a defect (scheduler_driver classes and says it), so it is "threw" now; (LOW) the
+  log lambda set `logged` before its count, so a throw between them lost the outcome: `logged` is set right after
+  the count.
 
 - [x] **E27** (CLOSED 12-20 00:3x: both parts fixed and verified on glucose, 6cf3587f + 5497497b) (FOUND 12-19 23:32 on glucose, the LTX ancestral targeted set, a tripwire): an LTX text encode's
   45 MiB streaming ring was REFUSED on a card packed to its budget ("funding the span and its edge granules

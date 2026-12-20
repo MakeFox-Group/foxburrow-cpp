@@ -345,7 +345,8 @@ private:
         }
         for (const auto& t : targets) {
             const auto& sites = body_sites_.at(t.body);
-            if (ref.ordinal >= sites.size()) throw std::logic_error("plan offsets: a reference past its body's allocations");
+            if (ref.ordinal >= sites.size())
+                throw std::logic_error("plan offsets: a reference past its body's allocations");
             const auto site = sites[ref.ordinal];
             if (p_.sites[site].sim != sim_) continue;
             add_rule(site, t, free_body, op, shared, carried ? ref.levels[shared - 1].k : 0);
@@ -384,22 +385,12 @@ private:
             body_items_[home].push_back(std::move(item));
             return;
         }
-        // carried k passes: the rotation area of the loop at depth `shared`
+        // carried k passes: laid on the axis of the loop at depth `shared` (pack_loop: its copies and their offsets;
+        // one item set per class, since two classes of one site alive in one pass number each from its own range)
         const auto node = plan_.site_loops[site].at(shared - 1);
-        const auto& loop = p_.loops[node];
         rule.kind = OffsetRule::Kind::Rotating;
         rule.depth = shared;
         rule.stride = checked_product(rule.unit, multiplicity(t.passes, shared));
-        // (the pass body of the rotating loop the instance was made in: the site's own body or, for a site in a
-        //  loop below it, its ancestor at that depth)
-        const bool middle = loop.has_middle && ancestor(site_body_[site], shared) == loop.bodies.at(loop.head);
-        rule.rotation_base = static_cast<std::int64_t>(loop.head);
-        // (a middle site's instances of k + 1 consecutive passes are alive at once; a head or tail site's once)
-        // (never more copies than the class has passes at that depth: k + 1 consecutive passes, or all of them)
-        const auto passes_here = t.passes.at(shared - 1).second - t.passes.at(shared - 1).first + 1;
-        rule.copies = middle ? std::min<std::int64_t>(carried + 1, passes_here) : 1;
-        // (one area per class: two classes of one site alive in one pass are numbered each from its own range,
-        //  so a shared area would give both index 0)
         rules.push_back(std::move(rule));
         rotating_rules_[node].push_back({site, rules.size() - 1, free_body, op, carried});
     }
@@ -438,15 +429,8 @@ private:
         return body;
     }
 
-    // A body's region: its child loops' blocks and its home items, packed together. With `window` (decision 10a,
-    // the loop's middle body and u = window->copies), every block and item occupies its span in each of the u
-    // copies of the body at one offset, and the window's carried arcs are packed with them.
-    struct Window {
-        std::int64_t copies = 1;
-        std::vector<std::unique_ptr<Item>> arcs;
-    };
-    // A body's child blocks (its loops packed first) and home items, their spans shifted by `shift` (an exact
-    // loop's segment, decision 10b), appended to `items`; the blocks kept in `blocks` with their loop nodes.
+    // A body's child blocks (its loops packed first) and home items, appended to `items` with their spans in the
+    // body's own positions; the blocks kept in `blocks` with their loop nodes.
     struct Blocks {
         std::vector<std::unique_ptr<Item>> items;
         std::vector<std::uint32_t> nodes;
@@ -454,12 +438,10 @@ private:
             for (std::size_t i = 0; i < items.size(); ++i) plan.loop_offset[nodes[i]] = items[i]->offset;
         }
     };
-    void gather(std::uint32_t body, std::uint32_t shift, std::vector<Item*>& items, Blocks& blocks) {
-        // (each body once: its items' spans are rewritten for a window or a segment, and their visit marks
-        //  restart a pack)
+    void gather(std::uint32_t body, std::vector<Item*>& items, Blocks& blocks) {
+        // (each body once: its items' spans are rewritten onto a loop's axis, and their visit marks restart a pack)
         if (packed_.at(body)) throw std::logic_error("plan offsets: a body packed twice");
         packed_[body] = 1;
-        const auto first_new = items.size();   // (only this body's items are shifted: `items` may hold others')
         const auto& ops = p_.bodies[body];
         for (std::uint32_t j = 0; j < ops.size(); ++j) {
             if (ops[j].kind != ProgramOp::Kind::Loop || count(ops[j].a) == 0) continue;
@@ -468,160 +450,167 @@ private:
             items.push_back(blocks.items.back().get());
         }
         for (auto& item : body_items_[body]) items.push_back(item.get());
-        if (shift)
-            for (auto i = first_new; i < items.size(); ++i)
-                for (auto& [lo, hi] : items[i]->spans) {
-                    if (static_cast<std::uint64_t>(hi) + shift >= std::numeric_limits<std::uint32_t>::max())
-                        throw std::range_error("plan offsets: a timeline too long");
-                    lo += shift;
-                    hi += shift;
-                }
     }
 
-    std::size_t pack_body(std::uint32_t body, Window* window = nullptr) {
+    std::size_t pack_body(std::uint32_t body) {
         std::vector<Item*> items;
         Blocks blocks;
-        gather(body, 0, items, blocks);
-        const auto& ops = p_.bodies[body];
-        if (window) {
-            const auto length = static_cast<std::uint64_t>(ops.size()) + 1;
-            for (auto* item : items) {
-                const auto [birth, death] = item->spans.front();
-                item->spans.clear();
-                for (std::int64_t c = 0; c < window->copies; ++c)
-                    item->spans.emplace_back(window_position(length, c, birth), window_position(length, c, death));
-            }
-            for (auto& arc : window->arcs) items.push_back(arc.get());
-        }
+        gather(body, items, blocks);
         const auto extent = pack(items);
         blocks.place(plan_);
         return extent;
     }
-    static std::uint32_t window_position(std::uint64_t length, std::int64_t copy, std::uint64_t position) {
-        const auto at = static_cast<std::uint64_t>(copy) * length + position;
-        // (below the type's last value: pack reads a span's end + 1)
-        if (at >= std::numeric_limits<std::uint32_t>::max()) throw std::range_error("plan offsets: a window too long");
-        return static_cast<std::uint32_t>(at);
-    }
 
-    // A loop's block: the largest of its reached pass bodies' regions (the middle body packed with its carried
-    // classes on its cyclic window, decision 10a), then the rotation areas of the carried classes made or ended
-    // outside the middle body.
+    // A loop's block (decisions 10b and 10c): every pass on ONE axis of slots, packed together. A head or tail pass,
+    // and the first E and last X middle passes (the prologue and epilogue: as far as a class made in a head pass or
+    // freed in a tail pass reaches into the middle), each its own slot; the steady middle passes between them fold
+    // onto u window slots, pass p on (p - head) mod u (u: the largest k + 1 of the middle-to-middle classes). Each
+    // body's items and child blocks are one item with a span in every slot of that body (one offset every pass);
+    // each carried class is laid by its instances' images (the rest of the making pass's slot, the whole slots
+    // between, its free's slot up to the free), a middle-to-middle class in u copies, any other in one. The folding
+    // only unions what a slot stands for, so two instances alive at once in the run always meet on the axis.
     std::size_t pack_loop(std::uint32_t node) {
         const auto& loop = p_.loops[node];
-        if (!loop.has_middle) return pack_exact_loop(node);
-        const auto middle = loop.bodies.at(loop.head);
-        // the middle-to-middle carried classes and the window's copies: the largest k + 1
-        Window window;
-        std::vector<const Carried*> in_window;
-        if (reached_[middle])
-            for (const auto& c : rotating_rules_[node]) {
-                const auto depth = plan_.rules[c.site][c.rule].depth;
-                if (ancestor(site_body_[c.site], depth) != middle || ancestor(c.free_body, depth) != middle) continue;
-                in_window.push_back(&c);
-                window.copies = std::max(window.copies, c.k + 1);
-            }
-        std::vector<std::vector<Item*>> arcs_of(in_window.size());
-        if (!in_window.empty()) {
-            const auto length = static_cast<std::uint64_t>(p_.bodies[middle].size()) + 1;
-            const auto total = static_cast<std::uint64_t>(window.copies) * length;
-            // (every arc's spans lie below `total`: checked once for the narrowings below)
-            if (total >= std::numeric_limits<std::uint32_t>::max())
-                throw std::range_error("plan offsets: a window too long");
-            for (std::size_t i = 0; i < in_window.size(); ++i) {
-                const auto& c = *in_window[i];
-                const auto& rule = plan_.rules[c.site][c.rule];
-                const auto made = position_in(middle, site_body_[c.site], site_op_[c.site]);
-                const auto freed = position_in(middle, c.free_body, c.free_op);
-                for (std::int64_t copy = 0; copy < window.copies; ++copy) {
-                    auto arc = std::make_unique<Item>();
-                    arc->bytes = rule.stride;
-                    const auto start = static_cast<std::uint64_t>(window_position(length, copy, made));
-                    const auto end = static_cast<std::uint64_t>(copy + c.k) * length + freed;
-                    if (end < total) {
-                        arc->spans.emplace_back(static_cast<std::uint32_t>(start), static_cast<std::uint32_t>(end));
-                    } else {
-                        arc->spans.emplace_back(static_cast<std::uint32_t>(start), static_cast<std::uint32_t>(total - 1));
-                        arc->spans.emplace_back(0u, static_cast<std::uint32_t>(end - total));
-                    }
-                    arcs_of[i].push_back(arc.get());
-                    window.arcs.push_back(std::move(arc));
-                }
-            }
-        }
-        std::size_t region = 0;
-        for (const auto body : loop.bodies)
-            if (reached_[body])
-                region = std::max(region, pack_body(body, body == middle && !in_window.empty() ? &window : nullptr));
-        for (std::size_t i = 0; i < in_window.size(); ++i) {
-            auto& rule = plan_.rules[in_window[i]->site][in_window[i]->rule];
-            rule.copies = window.copies;
-            rule.copy_offset.clear();
-            for (const auto* arc : arcs_of[i]) rule.copy_offset.push_back(arc->offset);
-        }
-        auto at = region;
-        for (const auto& c : rotating_rules_[node]) {
-            auto& rule = plan_.rules[c.site][c.rule];
-            if (!rule.copy_offset.empty()) continue;   // (on the window)
-            rule.offset = at;
-            at = checked_sum(at, checked_product(rule.stride, static_cast<std::size_t>(rule.copies)));
-        }
-        plan_.blocks.push_back({node, at, region, at - region});
-        return at;
-    }
-
-    // An exact loop (decision 10b): pass p runs bodies[p], each once, so the passes are segments of one timeline:
-    // every body's items and child blocks in their segment, each carried class (a site of one pass) the straight
-    // span from its making in segment q to its free in segment q + k, all packed together; the block is the
-    // packing's extent (no rotation area).
-    std::size_t pack_exact_loop(std::uint32_t node) {
-        const auto& loop = p_.loops[node];
         const auto n = count(node);
-        std::vector<std::uint32_t> body_of, segment;   // per pass
-        std::uint64_t at_time = 0;
-        for (std::int64_t pass = 0; pass < n; ++pass) {
-            body_of.push_back(loop_body_for(loop, pass, n));
-            if (at_time >= std::numeric_limits<std::uint32_t>::max())
-                throw std::range_error("plan offsets: a timeline too long");
-            segment.push_back(static_cast<std::uint32_t>(at_time));
-            at_time += static_cast<std::uint64_t>(p_.bodies[body_of.back()].size()) + 1;
-        }
-        std::vector<Item*> items;
-        std::vector<Blocks> blocks(body_of.size());
-        for (std::size_t pass = 0; pass < body_of.size(); ++pass)
-            if (reached_[body_of[pass]]) gather(body_of[pass], segment[pass], items, blocks[pass]);
-        std::vector<std::pair<const Carried*, Item*>> spans;
-        std::vector<std::unique_ptr<Item>> arcs;
+        const auto head = static_cast<std::int64_t>(loop.head), tail = static_cast<std::int64_t>(loop.tail);
+        const auto middle = loop.has_middle ? loop.bodies.at(loop.head) : kNoIndex;
+        const std::int64_t mid_first = std::min(head, n);
+        const std::int64_t mid_end = loop.has_middle ? std::max(mid_first, n - tail) : mid_first;
+        // the classes: which are on the window, how far the others reach into the middle
+        struct Class {
+            const Carried* c;
+            std::uint32_t made_in, freed_in;
+            std::int64_t first, last;
+            bool window;
+        };
+        std::vector<Class> classes;
+        std::int64_t u = 1, prologue = 0, epilogue = 0;
         for (const auto& c : rotating_rules_[node]) {
             const auto& rule = plan_.rules[c.site][c.rule];
             const auto [first, last] = rule.passes.at(rule.depth - 1);
-            // (by construction a class of an exact loop is one pass's site freed k passes on, inside the loop:
-            //  every pass its own body, resolve_free one target a body; anything else is a defect, said)
-            if (first != last || last + c.k >= n)
-                throw std::logic_error("plan offsets: an exact loop's carried class spans several passes or ends "
-                                       "past the loop");
-            const auto made_in = body_of[static_cast<std::size_t>(first)];
-            const auto freed_in = body_of[static_cast<std::size_t>(first + c.k)];
-            if (ancestor(site_body_[c.site], rule.depth) != made_in || ancestor(c.free_body, rule.depth) != freed_in)
-                throw std::logic_error("plan offsets: an exact loop's carried class outside its passes' bodies");
-            const auto start = static_cast<std::uint64_t>(segment[static_cast<std::size_t>(first)]) +
-                               position_in(made_in, site_body_[c.site], site_op_[c.site]);
-            const auto end = static_cast<std::uint64_t>(segment[static_cast<std::size_t>(first + c.k)]) +
-                             position_in(freed_in, c.free_body, c.free_op);
-            if (end >= std::numeric_limits<std::uint32_t>::max()) throw std::range_error("plan offsets: a timeline too long");
-            arcs.push_back(item_of(rule.stride, static_cast<std::uint32_t>(start), static_cast<std::uint32_t>(end)));
-            spans.emplace_back(&c, arcs.back().get());
-            items.push_back(arcs.back().get());
+            const auto made_in = ancestor(site_body_[c.site], rule.depth);
+            const auto freed_in = ancestor(c.free_body, rule.depth);
+            const bool window = middle != kNoIndex && made_in == middle && freed_in == middle;
+            // (by construction any other class is one pass's site freed k passes on, inside the loop: a head or
+            //  tail body runs one pass, and a tail body's free reaches one pass back; anything else is a defect)
+            if (first > last || last + c.k >= n || (!window && first != last))
+                throw std::logic_error("plan offsets: a carried class outside its loop's passes, or spanning several "
+                                       "outside the middle");
+            if (window) u = std::max(u, c.k + 1);
+            else if (first < mid_first && first + c.k >= mid_first && first + c.k < mid_end)
+                prologue = std::max(prologue, first + c.k - mid_first + 1);
+            else if (first >= mid_first && first < mid_end && first + c.k >= mid_end)
+                epilogue = std::max(epilogue, mid_end - first);
+            classes.push_back({&c, made_in, freed_in, first, last, window});
         }
-        const auto region = pack(items);
-        for (const auto& b : blocks) b.place(plan_);
-        for (const auto& [c, arc] : spans) {
-            auto& rule = plan_.rules[c->site][c->rule];
-            rule.offset = arc->offset;
-            rule.copies = 1;
+        if (mid_end - mid_first <= prologue + epilogue) { prologue = mid_end - mid_first; epilogue = 0; }
+        const auto steady_first = mid_first + prologue, steady_end = mid_end - epilogue;
+        const bool steady = steady_end > steady_first;
+        // the slots in pass order: the passes before the steady part, the window, the passes after it
+        struct Slot {
+            std::uint32_t body = 0, base = 0, length = 0;
+        };
+        std::vector<Slot> slots;
+        std::uint64_t axis = 0;
+        const auto add_slot = [&](std::uint32_t body) {
+            const auto length = static_cast<std::uint64_t>(p_.bodies[body].size()) + 1;
+            // (below the type's last value: pack reads a span's end + 1)
+            if (axis + length >= std::numeric_limits<std::uint32_t>::max())
+                throw std::range_error("plan offsets: a loop's axis too long");
+            slots.push_back({body, static_cast<std::uint32_t>(axis), static_cast<std::uint32_t>(length)});
+            axis += length;
+        };
+        for (std::int64_t pass = 0; pass < steady_first; ++pass) add_slot(loop_body_for(loop, pass, n));
+        const auto window_slot = slots.size();
+        if (steady)
+            for (std::int64_t copy = 0; copy < u; ++copy) add_slot(middle);
+        for (std::int64_t pass = steady_end; pass < n; ++pass) add_slot(loop_body_for(loop, pass, n));
+        const auto slot_of = [&](std::int64_t pass) -> const Slot& {
+            if (pass < steady_first) return slots.at(static_cast<std::size_t>(pass));
+            if (pass < steady_end) return slots.at(window_slot + static_cast<std::size_t>((pass - head) % u));
+            return slots.at(window_slot + static_cast<std::size_t>(steady ? u : 0) +
+                            static_cast<std::size_t>(pass - steady_end));
+        };
+        // every body's items and child blocks, with a span in each of its slots
+        std::vector<Item*> items;
+        Blocks blocks;
+        std::vector<std::uint32_t> bodies;
+        for (const auto& slot : slots)
+            if (std::find(bodies.begin(), bodies.end(), slot.body) == bodies.end()) bodies.push_back(slot.body);
+        for (const auto body : bodies) {
+            if (!reached_[body]) throw std::logic_error("plan offsets: a pass runs a body the walk did not reach");
+            const auto first_new = items.size();
+            gather(body, items, blocks);
+            for (auto i = first_new; i < items.size(); ++i) {
+                const auto [birth, death] = items[i]->spans.front();
+                items[i]->spans.clear();
+                for (const auto& slot : slots)
+                    if (slot.body == body) items[i]->spans.emplace_back(slot.base + birth, slot.base + death);
+            }
         }
-        plan_.blocks.push_back({node, region, region, 0});
-        return region;
+        // the carried classes' items: each instance's image, steady instances by representatives (an image whose
+        // ends are both steady depends only on its phase: the first u steady instances of the class and the last
+        // k, whose free leaves the steady part, cover every one; inside an image the whole steady passes stop
+        // after u, which cover the window)
+        const auto image = [&](Item& item, std::int64_t a, std::uint32_t op_a, std::int64_t b, std::uint32_t op_b) {
+            const auto& sa = slot_of(a);
+            if (a == b) { item.spans.emplace_back(sa.base + op_a, sa.base + op_b); return; }
+            item.spans.emplace_back(sa.base + op_a, sa.base + sa.length - 1);
+            std::int64_t whole_steady = 0;
+            for (auto pass = a + 1; pass < b; ++pass) {
+                if (pass >= steady_first && pass < steady_end && whole_steady++ == u) {
+                    pass = std::min(b, steady_end) - 1;
+                    continue;
+                }
+                const auto& s = slot_of(pass);
+                item.spans.emplace_back(s.base, s.base + s.length - 1);
+            }
+            const auto& sb = slot_of(b);
+            item.spans.emplace_back(sb.base, sb.base + op_b);
+        };
+        std::vector<std::unique_ptr<Item>> arcs;
+        std::vector<std::vector<Item*>> arcs_of(classes.size());
+        for (std::size_t i = 0; i < classes.size(); ++i) {
+            const auto& cl = classes[i];
+            const auto& c = *cl.c;
+            const auto copies = cl.window ? u : 1;
+            for (std::int64_t copy = 0; copy < copies; ++copy) {
+                arcs.push_back(std::make_unique<Item>());
+                arcs.back()->bytes = plan_.rules[c.site][c.rule].stride;
+                arcs_of[i].push_back(arcs.back().get());
+            }
+            const auto made = position_in(cl.made_in, site_body_[c.site], site_op_[c.site]);
+            const auto freed = position_in(cl.freed_in, c.free_body, c.free_op);
+            const auto instance = [&](std::int64_t pass) {
+                auto& arc = *arcs_of[i][static_cast<std::size_t>(cl.window ? (pass - head) % u : 0)];
+                image(arc, pass, made, pass + c.k, freed);
+            };
+            const auto passes = [&](std::int64_t lo, std::int64_t hi) {
+                for (auto pass = std::max(lo, cl.first); pass <= std::min(hi, cl.last); ++pass) instance(pass);
+            };
+            passes(cl.first, steady_first - 1);
+            passes(steady_end, cl.last);
+            const auto lo = std::max(cl.first, steady_first), hi = std::min(cl.last, steady_end - 1);
+            if (lo <= hi) {
+                passes(lo, std::min(hi, lo + u - 1));
+                passes(std::max(lo + u, steady_end - c.k), hi);
+            }
+            for (auto* arc : arcs_of[i])
+                if (!arc->spans.empty()) items.push_back(arc);
+        }
+        const auto block = pack(items);
+        blocks.place(plan_);
+        for (std::size_t i = 0; i < classes.size(); ++i) {
+            auto& rule = plan_.rules[classes[i].c->site][classes[i].c->rule];
+            rule.copies = static_cast<std::int64_t>(arcs_of[i].size());
+            rule.rotation_base = head;
+            rule.offset = 0;
+            rule.copy_offset.clear();
+            // (a copy no instance takes keeps offset 0: nothing asks for it)
+            for (const auto* arc : arcs_of[i]) rule.copy_offset.push_back(arc->spans.empty() ? 0 : arc->offset);
+        }
+        plan_.blocks.push_back({node, block, slots.size()});
+        return block;
     }
 };
 
@@ -653,10 +642,7 @@ std::size_t OffsetPlan::offset(std::uint32_t site, std::span<const std::int64_t>
         if (rule.kind == OffsetRule::Kind::Rotating) {
             const auto pass = passes[rule.depth - 1] - rule.rotation_base;
             const auto copy = ((pass % rule.copies) + rule.copies) % rule.copies;
-            // (on a cyclic window each copy has its own offset, block-relative, and the rule's `offset` is 0; in a
-            //  rotation area the copies follow one another from `offset`)
-            if (!rule.copy_offset.empty()) at += rule.copy_offset.at(static_cast<std::size_t>(copy));
-            else at += static_cast<std::size_t>(copy) * rule.stride;
+            at += rule.copy_offset.at(static_cast<std::size_t>(copy));
         }
         return at + rule.index(passes) * rule.unit;
     }
@@ -673,8 +659,8 @@ std::string OffsetPlan::describe(std::size_t limit) const {
     const auto in_mib = [](std::size_t bytes) { return fmt::format("{:.1f}", static_cast<double>(bytes) / mib); };
     std::string out = "never_freed_mib=" + in_mib(never_freed) + " loops=" + std::to_string(blocks.size());
     for (std::size_t i = 0; i < sorted.size() && i < limit; ++i)
-        out += " [loop " + std::to_string(sorted[i].node) + " block=" + in_mib(sorted[i].block) + " bodies=" +
-               in_mib(sorted[i].bodies) + " rotation=" + in_mib(sorted[i].rotation) + "]";
+        out += " [loop " + std::to_string(sorted[i].node) + " block=" + in_mib(sorted[i].block) + " slots=" +
+               std::to_string(sorted[i].slots) + "]";
     return out;
 }
 
@@ -692,7 +678,8 @@ std::size_t OffsetChecker::allocate(std::uint32_t site, std::size_t bytes,
         ++checked_;
         if (!bytes) return at;
         const auto fail = [&](const std::string& why) {
-            error_ = "site " + std::to_string(site) + " at " + std::to_string(at) + " +" + std::to_string(bytes) + ": " + why;
+            error_ = "site " + std::to_string(site) + " at " + std::to_string(at) + " +" + std::to_string(bytes) +
+                     ": " + why;
             return at;
         };
         if (at > plan_.region || bytes > plan_.region - at)

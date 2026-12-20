@@ -7,9 +7,10 @@
 //
 // Computed on a variant's PROGRAM for one evaluation's numbers (the site bytes and loop counts), in time linear in
 // the program, never in the passes: a body is packed greedy by size, ties by birth; a loop is one block in its
-// parent body whose pass bodies are packed once each, its carried state rotating through k + 1 copies (modulo
-// variable expansion, Lam 1988), and an instance freed outside its own body is placed in the body of its free,
-// times the passes it stands for.
+// parent body, its passes laid on one axis (decision 10c: head and tail passes and a peeled prologue and epilogue
+// of middle passes each a slot, the steady middle folded onto u window slots, Rau, Schlansker and Tirumalai 1992),
+// its middle-to-middle carried state rotating through u copies (modulo variable expansion, Lam 1988), and an
+// instance freed outside its own body is placed in the body of its free, times the passes it stands for.
 
 #include "foxburrow/plan_template.hpp"
 
@@ -32,16 +33,16 @@ struct OffsetRule {
     Kind kind = Kind::Home;
     // Home: placed in the body at depth `depth` (0: the root) at `offset` of that body's packing; the loop levels
     // below `depth` multiply it (one `unit` each, mixed radix of the passes in their ranges).
-    // Rotating: in the rotation area of the loop at depth `depth` (1-based), at `offset` of its block: copy
-    // (pass at that depth - rotation_base) mod `copies`, each copy `stride` bytes (unit x the levels below).
+    // Rotating: a carried class laid on the axis of the loop at depth `depth` (1-based): copy (pass at that depth -
+    // rotation_base) mod `copies` at copy_offset[copy] of the loop's block, each copy `stride` bytes (unit x the
+    // levels below); a middle-to-middle class has u copies, any other one.
     std::uint32_t depth = 0;
     std::size_t offset = 0;
     std::size_t unit = 0;
     std::size_t stride = 0;
     std::int64_t copies = 1;
     std::int64_t rotation_base = 0;
-    // A carried class of the loop's middle body packed on its cyclic window (decision 10a): each copy's own offset
-    // in the block (then `offset` stays 0); empty in a rotation area, where copies follow one another.
+    // (Rotating) each copy's offset in its loop's block (then `offset` stays 0)
     std::vector<std::size_t> copy_offset;
     bool matches(std::span<const std::int64_t> passes_now) const;
     // The instance's index among the class's (mixed radix over the levels below `depth`).
@@ -54,11 +55,11 @@ struct OffsetPlan {
     std::vector<std::size_t> loop_offset;      // per loop node: its block's offset in its parent body's packing
     std::vector<std::vector<std::uint32_t>> site_loops;   // per site: its enclosing loop nodes, outermost first
     std::vector<std::vector<OffsetRule>> rules;           // per site of this simulation: the first match wins
-    // (diagnostics, E23's measurement: where the region goes) per packed loop: its block, its largest pass body,
-    // its rotation areas; and the instances no free covers, placed at the root for the whole stage
+    // (diagnostics, E23's measurement: where the region goes) per packed loop: its block and the slots of its axis;
+    // and the instances no free covers, placed at the root for the whole stage
     struct LoopBlock {
         std::uint32_t node = 0;
-        std::size_t block = 0, bodies = 0, rotation = 0;
+        std::size_t block = 0, slots = 0;
     };
     std::vector<LoopBlock> blocks;
     std::size_t never_freed = 0;

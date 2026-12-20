@@ -13,6 +13,7 @@
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/image_family_resource_plan.hpp"
 #include "foxburrow/upscaler_kind.hpp"
+#include "foxburrow/esrgan_common.hpp"
 #include "foxburrow/image_io.hpp"     // decode_image_bytes (Enhance source stage)
 #include "foxburrow/flux2_pipeline.hpp"
 #include "foxburrow/stage_decomposer.hpp"
@@ -174,8 +175,9 @@ StageResourcePlan noise_resource_plan(const Stage& stage, const Gpu& card,
     return plan;
 }
 
-StageResourcePlan image_pack_resource_plan(const std::vector<torch::Tensor>& inputs,
-                                          std::size_t simultaneous_float_buffers) {
+// A finalize stage's plan: signed_to_bytes (its one clamped copy in the picture's dtype, written in place) and the
+// bytes it makes, live until pack_rgb_bytes' blocking host transfer completes.
+StageResourcePlan image_pack_resource_plan(const std::vector<torch::Tensor>& inputs) {
     if (inputs.size() != 1 || !inputs.front().defined())
         throw std::logic_error("image packing plan has no source image");
     const auto& image = inputs.front();
@@ -183,10 +185,9 @@ StageResourcePlan image_pack_resource_plan(const std::vector<torch::Tensor>& inp
         throw std::logic_error("image packing requires floating point image input");
     StageResourcePlan plan;
     plan.representation = "rgb-u8-pack";
-    // Pointwise transforms preserve input dtype. The converted byte image
-    // remains live until its blocking host transfer has completed.
-    plan.activation_bytes = checked_resource_mul(image.nbytes(), simultaneous_float_buffers);
-    plan.output_bytes = static_cast<std::size_t>(image.numel());
+    // (each as the allocator rounds it: the other plans' rule)
+    plan.activation_bytes = aligned_device_tensor_bytes(image.nbytes());
+    plan.output_bytes = aligned_device_tensor_bytes(static_cast<std::size_t>(image.numel()));
     plan.complete = true;
     return plan;
 }
@@ -1380,21 +1381,18 @@ public:
     }
 };
 
-// The upscale of a pipeline that hands its base picture over on the card (Anima, MOSS): the upscaler's plans
-// for the picture's own sizes, with the float copies around it (the input's three, the resized picture's
-// three).
+// The upscale of a pipeline that hands its base picture over on the card in [-1,1] (Anima, MOSS): upscale_picture
+// traced whole for the picture's own sizes and dtype (the conversions, the net, the resize to the hires size).
 std::vector<StageResourcePlan> device_image_upscale_plans(const Stage& stage, const Gpu& card,
                                                           const std::vector<torch::Tensor>& inputs,
                                                           int hires_width, int hires_height) {
     if (inputs.size() != 1 || !inputs.front().defined()) return {};
-    auto alternatives = upscaler_resource_plans(prepared_upscaler_for(stage), card,
-        inputs.front().sizes().vec(), c10::kFloat, 10, 1, 0, false);
-    const auto input = tensor_storage_bytes(inputs.front().sizes().vec(), c10::kFloat);
-    const auto resized = tensor_storage_bytes({1, 3, hires_height, hires_width}, c10::kFloat);
-    for (auto& plan : alternatives)
-        plan.workspace_reuse_bytes = checked_resource_add(plan.workspace_reuse_bytes,
-            checked_resource_add(checked_resource_mul(input, 3), checked_resource_mul(resized, 3)));
-    return alternatives;
+    const auto& picture = inputs.front();
+    const auto sizes = fb::weight_sizes(picture);   // (the stage input's: plan inputs are concrete)
+    if (sizes.size() != 4 || sizes[0] != 1 || sizes[1] != 3)
+        throw std::invalid_argument("hires upscale needs one [1,3,H,W] picture");
+    return upscaler_resource_plans(prepared_upscaler_for(stage), card, sizes[2], sizes[3], picture.scalar_type(),
+        signed_picture_upscale_io(hires_width, hires_height), 1);
 }
 
 // EXPECTATIONS.md §1.3 names this SdxlEsrganStage — it runs the
@@ -1434,20 +1432,11 @@ public:
         const auto& req = job->params();
         const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
         if (!prepared) return {};
-        auto alternatives = upscaler_resource_plans(prepared_upscaler_for(*this), card,
-            {1, 3, req.height, req.width}, prepared->inference_dtype,
-            10, std::max(1, req.upscale_tile_batch), 0, true);
-        const auto input = aligned_device_tensor_bytes(tensor_storage_bytes({1, 3, req.height, req.width}, prepared->inference_dtype));
-        const auto resized = aligned_device_tensor_bytes(tensor_storage_bytes({1, 3, height_, width_}, prepared->inference_dtype));
-        for (auto& plan : alternatives) {
-            // uint8 upload cast/divide/clamp; later bicubic, clamp, scale,
-            // round and byte conversion coexist with the RRDB result.
-            plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, input);
-            plan.workspace_reuse_bytes = checked_resource_add(plan.workspace_reuse_bytes,
-                checked_resource_add(checked_resource_mul(input, 2),
-                    checked_resource_add(checked_resource_mul(resized, 4),
-                        aligned_device_tensor_bytes(tensor_storage_bytes({1, 3, height_, width_}, c10::kByte)))));
-        }
+        // (the stage's whole device work traced: the host picture's upload and conversion, the net, the resize to
+        // the hires size, the bytes; generate_hires_pre runs the same body)
+        auto alternatives = upscaler_resource_plans(prepared_upscaler_for(*this), card, req.height, req.width,
+            c10::kByte, host_picture_upscale_io(prepared->inference_dtype, width_, height_),
+            std::max(1, req.upscale_tile_batch));
         declare_image_output(alternatives, kSlotImageBytes, width_, height_);
         return alternatives;
     }
@@ -2119,7 +2108,7 @@ public:
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>& inputs) const override {
-        return {image_pack_resource_plan(inputs, 3)};
+        return {image_pack_resource_plan(inputs)};
     }
 
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
@@ -2354,7 +2343,7 @@ public:
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>& inputs) const override {
-        return {image_pack_resource_plan(inputs, 3)};
+        return {image_pack_resource_plan(inputs)};
     }
 
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
@@ -2706,7 +2695,7 @@ public:
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu&,
         const std::vector<torch::Tensor>& inputs) const override {
-        return {image_pack_resource_plan(inputs, 1)};
+        return {image_pack_resource_plan(inputs)};
     }
 
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
@@ -3335,7 +3324,7 @@ public:
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>& inputs) const override {
-        return {image_pack_resource_plan(inputs, 1)};
+        return {image_pack_resource_plan(inputs)};
     }
     void run(Lane& lane, StageBus& bus) override {
         auto job = generate_job_for(*this);

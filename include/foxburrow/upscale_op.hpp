@@ -1,13 +1,8 @@
 #pragma once
 
-// run_upscale — pure helper that performs a single image upscale on the
-// given device, returning the encoded PNG plus per-stage timing + engine
-// metadata. Used by:
-//   - POST /upscale         (legacy sync endpoint)
-//   - POST /jobs/upscale    (async job runner)
-//   - The hires-fix path in the SDXL pipeline calls into rrdbnet_tiled_forward
-//     directly with its already-on-device tensor, so it does NOT route through
-//     here. This helper owns the byte → tensor → byte boundary.
+// run_upscale: the standalone upscale's run (the async /jobs/upscale runner's UpscaleStage): upscale_picture
+// (esrgan_common.hpp) on the prepared [1,3,H,W] float32 [0,1] picture, then the PNG. UpscaleStage's plan traces the
+// same body with unit_picture_upscale_io's settings.
 
 #include "foxburrow/config.hpp"
 #include "foxburrow/job.hpp"
@@ -20,24 +15,7 @@
 
 namespace foxburrow {
 
-struct UpscaleResult {
-    std::vector<std::uint8_t> png;
-    long forward_ms     = 0;
-    long decode_ms      = 0;
-    long encode_ms      = 0;
-    int  input_w        = 0;
-    int  input_h        = 0;
-    int  output_w       = 0;
-    int  output_h       = 0;
-    int  model_scale    = 0;
-    int  tile_size      = 0;
-    int  tile_batch     = 0;
-    bool channels_last  = false;
-    std::string resolved_upscaler;  // empty input → resolved to actual name
-};
-
-// Execute the committed GPU alternative on a prepared [1,3,H,W] float image.
-UpscaleResult run_upscale(const UpscaleParams& params, torch::Device device,
-                          const torch::Tensor& image01);
+// Execute the committed GPU alternative on a prepared [1,3,H,W] float32 picture in [0,1]: the PNG of the result.
+std::vector<std::uint8_t> run_upscale(const UpscaleParams& params, torch::Device device, const torch::Tensor& image01);
 
 }  // namespace foxburrow

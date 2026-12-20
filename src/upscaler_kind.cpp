@@ -5,6 +5,7 @@
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
 #include "foxburrow/residency.hpp"
 #include "foxburrow/upscaler_kind.hpp"
+#include "foxburrow/esrgan_common.hpp"
 #include "foxburrow/model_loader.hpp"
 
 #include "foxburrow/content_digest.hpp"
@@ -156,14 +157,15 @@ UpscalerSlot upscaler_on(torch::Device device, const std::string& name) {
 
 std::vector<StageResourcePlan> upscaler_resource_plans(
     const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
-    const std::vector<std::int64_t>& shape, c10::ScalarType caller_dtype,
-    int tile_pad, int max_tile_batch, int tile_override, bool channels_last) {
+    std::int64_t h, std::int64_t w, c10::ScalarType input_dtype, const UpscaleIo& requested,
+    int max_tile_batch, int tile_override) {
+    UpscaleIo io = requested;
+    const int tile_pad = io.tile_pad;
     const auto model = std::dynamic_pointer_cast<Model<RRDBNet>>(prepared);
     const auto weights = model ? model->master() : nullptr;
     if (!weights) throw std::logic_error("RRDB planning requires its prepared host master");
-    if (shape.size() != 4 || shape[1] != 3 || tile_pad < 0 || max_tile_batch < 1)
-        throw std::invalid_argument("invalid RRDB stage geometry");
-    for (const auto dimension : shape)
+    if (tile_pad < 0 || max_tile_batch < 1) throw std::invalid_argument("invalid RRDB stage geometry");
+    for (const auto dimension : {h, w})
         if (dimension <= 0 || dimension > INT_MAX)
             throw std::invalid_argument("RRDB dimension outside native geometry range");
     const auto* first = weights->get("conv_first.weight");
@@ -176,7 +178,7 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
     const int unshuffle = first_sizes[1] == 3 ? 1 : first_sizes[1] == 12 ? 2 : first_sizes[1] == 48 ? 4 : 0;
     if (!unshuffle) throw std::invalid_argument("unsupported RRDB input channel geometry");
     const int scale = 4 / unshuffle;
-    const auto b = shape[0], h = shape[2], w = shape[3];
+    settle_upscale_target(io, h, w, scale);   // (the run's rule: resized, and keyed so, only when it will be)
     // The alternatives: each tile candidate (the override, else untiled then tile_ladder's edges) with its
     // tile-batch halvings. Structure, from the request's sizes: each candidate is its own request (its tile,
     // its batch and its grid structure -- tiled; each axis one tile or many -- in its key, which the forward's
@@ -254,19 +256,31 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
     for (std::size_t alternative = 0; alternative < candidates.size(); ++alternative) {
       const auto [tile, tile_batch] = candidates[alternative];
       const bool tiled = structure[alternative] & 1;   // (keyed: the grid's structure, never a guard in the trace)
-      const ModelPlanShape sizes{{"batch", b}, {"height", h, unshuffle}, {"width", w, unshuffle},
-                                 {"dtype", static_cast<std::int64_t>(caller_dtype)}, {"tile_pad", tile_pad},
-                                 {"channels_last", channels_last}, {"tile", tile}, {"tile_batch", tile_batch},
-                                 {"grid", structure[alternative]}};
+      // (dims: these entries' order; the target's sides last, symbols of their own, when the picture is resized)
+      ModelPlanShape sizes{{"height", h, unshuffle}, {"width", w, unshuffle},
+                           {"dtype", static_cast<std::int64_t>(input_dtype)},
+                           {"compute", static_cast<std::int64_t>(io.compute_dtype)},
+                           {"input", static_cast<std::int64_t>(io.input)},
+                           {"output", static_cast<std::int64_t>(io.output)}, {"tile_pad", tile_pad},
+                           {"channels_last", io.channels_last}, {"tile", tile}, {"tile_batch", tile_batch},
+                           {"grid", structure[alternative]}, {"resized", io.target.has_value()}};
+      const auto target_at = sizes.size();
+      if (io.target) {
+          sizes.push_back({"target_height", io.target->first.value(), 1});
+          sizes.push_back({"target_width", io.target->second.value(), 1});
+      }
       requests.push_back(shared_model_request("upscale", "rrdb", prepared, card, sizes,
         [=, &card](std::size_t limit, std::span<const plan::Dim> dims, std::deque<StageResourcePlan>& traced) {
         torch::NoGradGuard no_grad;
         const auto& made = model_shape();
         auto shape_model = made.first;   // (the holder: one module, read by every candidate's forward)
         const auto resident = made.second;
-        // The caller retains/transfers its input separately from this pool.
-        const auto input = fb::empty({dims[0], 3, dims[1], dims[2]},
-                                     at::TensorOptions().dtype(caller_dtype).device(at::kMeta));
+        // The stage's picture as it arrives (a host picture: uint8 HWC; else [1,3,H,W] on the card).
+        const auto options = at::TensorOptions().dtype(input_dtype).device(at::kMeta);
+        const auto input = io.input == PictureEncoding::HostRgb ? fb::empty({dims[0], dims[1], 3}, options)
+                                                                 : fb::empty({1, 3, dims[0], dims[1]}, options);
+        UpscaleIo traced_io = io;
+        if (io.target) traced_io.target = std::pair{dims[target_at], dims[target_at + 1]};
         std::vector<plan::PlanDraft> alternatives;
         {
             auto& plan = traced.emplace_back();
@@ -279,19 +293,14 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
             plan.forward_count = 0;   // (the forward counts its own: fb::count_forwards)
             MetaAllocationTraceScope trace(512, true);
             MetaOperatorPlanningScope operators(card.cuda_index(), plan, limit);
-            // The forward itself (its tile groups a repeat; its forwards counted), then esrgan_tiled_upscale's
-            // clamp, its non-finite flag and the encoder's contiguous copy.
-            RrdbnetTiledOptions options;
-            options.tile_size = tile;
-            options.tile_pad = tile_pad;
-            options.tile_batch = tile_batch;
-            options.channels_last = channels_last;
-            auto output = rrdbnet_tiled_forward(shape_model, input, options).clamp(0.0f, 1.0f);
-            {
-                const auto flag = fb::empty({1}, input.options().dtype(at::kInt));
-                const auto contiguous = output.contiguous();
-                (void)flag; (void)contiguous;
-            }
+            // The stage's whole device work: upscale_picture, the run's own body (its tile groups a repeat; its
+            // forwards counted).
+            RrdbnetTiledOptions tiling;
+            tiling.tile_size = tile;
+            tiling.tile_pad = tile_pad;
+            tiling.tile_batch = tile_batch;
+            tiling.channels_last = io.channels_last;
+            auto output = upscale_picture(shape_model, input, at::kMeta, traced_io, tiling, std::nullopt);
             auto draft = fb::draft_of(plan);
             fb::finish_trace(draft, trace, {output});
             alternatives.push_back(std::move(draft));

@@ -1,4 +1,5 @@
 #include "foxburrow/failure.hpp"
+#include "foxburrow/pixel_encoding.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
@@ -1518,30 +1519,12 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
 // latent, re-noise at the hires_denoise start sigma, and denoise at hires res.
 // Anima pixel tensors are uniformly [1,3,H,W] fp32 in [-1,1] (matching
 // stage_vae_decode / stage_pack_image); the RRDBNet wants [0,1], converted here.
-torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
-                                                  const torch::Tensor& base_pm1) {
-    torch::NoGradGuard ng;
-    const auto dev = impl_->device;
+torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req, const torch::Tensor& base_pm1) {
     const auto [hr_w, hr_h] = hires_size(req);
-
-    // [-1,1] → [0,1] for the RRDBNet.
-    auto img01 = ((base_pm1.to(dev, torch::kFloat32).clamp(-1.0f, 1.0f) + 1.0f) * 0.5f).contiguous();
-
-    // (this stage is built only for a job that names its upscaler)
-    auto slot = upscaler_on(dev, req.hires_upscaler);
-    auto& net = slot.net;
-
-    auto up_res = esrgan_tiled_upscale(
-        dev, (dev.is_cuda() ? &Gpus::instance().card(dev.index()) : nullptr), slot, net,
-        img01, /*keep=*/{}, /*unused_budget=*/0,
-        /*tile_batch=*/1, /*tile_pad=*/10, /*channels_last=*/false);
-    torch::Tensor up01 = up_res.img01;
-
-    // Resize the ESRGAN result (scale·in) to the exact hires target, then back to [-1,1].
-    if (fb::dim(up01, 2) != hr_h || fb::dim(up01, 3) != hr_w) {
-        up01 = fb::interpolate(up01, {hr_h, hr_w}, "bicubic").clamp(0.0f, 1.0f);
-    }
-    return up01.mul(2.0f).sub(1.0f);   // [1,3,hr_h,hr_w] in [-1,1]
+    // (this stage is built only for a job that names its upscaler; its plan, device_image_upscale_plans, traces
+    // this same body with the same settings)
+    return run_upscale_picture(upscaler_on(impl_->device, req.hires_upscaler), base_pm1, impl_->device,
+                               signed_picture_upscale_io(hr_w, hr_h));
 }
 
 // Hires encode + re-noise: VAE-encode the upscaled image (already [-1,1]) into the DiT
@@ -1731,20 +1714,8 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     return decoded;   // [1,3,H,W] ~[-1,1]
 }
 
-GeneratedImage AnimaPipeline::stage_pack_image(const GenerateParams& /*req*/,
-                                               const torch::Tensor& img) {
-    // .round() before the cast — to(kByte) truncates, costing a systematic
-    // ~0.5/255 downward bias the SDXL paths avoid.
-    auto normalized = img.clamp(-1.0, 1.0);
-    normalized.add_(1.0).mul_(127.5).round_().clamp_(0.0, 255.0);
-    auto t = transfer_prepared_tensor(normalized.to(torch::kByte), torch::kCPU);
-    t = t.squeeze(0).permute({1, 2, 0}).contiguous();   // [H, W, 3]
-    GeneratedImage out;
-    const auto sizes = fb::weight_sizes(t);   // (the host picture's)
-    out.height = static_cast<int>(sizes.at(0));
-    out.width  = static_cast<int>(sizes.at(1));
-    out.rgb.assign(t.data_ptr<uint8_t>(), t.data_ptr<uint8_t>() + fb::weight_numel(t));
-    return out;
+GeneratedImage AnimaPipeline::stage_pack_image(const GenerateParams&, const torch::Tensor& image) {
+    return pack_rgb_bytes(signed_to_bytes(image));
 }
 
 std::vector<plan::PlanDraft> AnimaPipeline::resource_plans(const Stage& stage, const Gpu& card,

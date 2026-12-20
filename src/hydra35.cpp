@@ -1,3 +1,4 @@
+#include "foxburrow/pixel_encoding.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/block_prefetcher.hpp"   // run_blocks: the layer stack as a plan repeat
 #include "foxburrow/shape_module_construction.hpp"
@@ -371,9 +372,7 @@ JTP3Patches hydra35_preprocess(const torch::Tensor& rgba_or_rgb_u8_hwc,
     // cols: [th, 3, Wi] @ [Wi, tw]
     t = fb::matmul(t.permute({0, 2, 1}), ww.t());        // [th, 3, tw]
     t = t.permute({0, 2, 1}).contiguous();                  // [th, tw, 3]
-    auto rgb = linear_to_srgb(t.clamp(0.0f, 1.0f))
-                   .mul(255.0f).round().clamp(0.0f, 255.0f)
-                   .to(torch::kUInt8);
+    auto rgb = unit_to_bytes(linear_to_srgb(t.clamp(0.0f, 1.0f)));
 
     // 3. Patchify + pad + coords + valid — identical to JTP-3.
     auto packed = rgb.view({Hp, patch_size, Wp, patch_size, 3})

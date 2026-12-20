@@ -35,10 +35,14 @@ bool upscaler_is_warm(const std::string& name);
 // This stage's prepared upscaler, on `device` (loaded when absent). Inside a GPU stage whose preparation owned it.
 UpscalerSlot upscaler_on(torch::Device device, const std::string& name);
 
+struct UpscaleIo;
+// An upscale stage's plans: upscale_picture (esrgan_common.hpp) traced whole, its input conversion to its output's,
+// for a picture of `height` x `width` whose own dtype is `input_dtype` (uint8 for a host picture), with `io`'s
+// encodings, target and tiling settings. One alternative per tile candidate and tile-batch halving
+// (`tile_override` > 0: that tile alone).
 std::vector<StageResourcePlan> upscaler_resource_plans(
     const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
-    const std::vector<std::int64_t>& input_shape, c10::ScalarType input_dtype,
-    int tile_pad, int max_tile_batch, int tile_override = 0,
-    bool channels_last = true);
+    std::int64_t height, std::int64_t width, c10::ScalarType input_dtype, const UpscaleIo& io,
+    int max_tile_batch, int tile_override = 0);
 
 }  // namespace foxburrow

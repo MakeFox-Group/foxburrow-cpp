@@ -20,6 +20,8 @@
 #include "foxburrow/stage_decomposer.hpp"    // legacy GenerateParams + GeneratedImage
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/upscale_op.hpp"
+#include "foxburrow/esrgan_common.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/upscaler_kind.hpp"
 #include "foxburrow/tagger_kind.hpp"
 #include "foxburrow/bgremover_kind.hpp"
@@ -990,25 +992,23 @@ public:
         if (!dispatcher) throw std::logic_error("upscale planning has no device configuration");
         const int batch = tile_batch_ > 0 ? tile_batch_ : std::max(1,
             eff_upscale_tile_batch(card_gpu_config(card), dispatcher->defaults()));
-        auto plans = upscaler_resource_plans(prepared_model(), card, inputs.front().sizes().vec(),
-            inputs.front().scalar_type(), tile_pad_, batch, tile_size_, true);
-        for (auto& plan : plans) {
-            // Output encoding keeps the clamped float image, one float scaling
-            // result and a byte image through its blocking host transfer.
-            plan.workspace_reuse_bytes = checked_resource_add(plan.workspace_reuse_bytes,
-                checked_resource_add(plan.output_bytes, plan.output_bytes / sizeof(float)));
-        }
-        return plans;
+        const auto sizes = fb::weight_sizes(inputs.front());   // (the stage input's: plan inputs are concrete)
+        if (sizes.size() != 4 || sizes[0] != 1 || sizes[1] != 3)
+            throw std::invalid_argument("upscale needs one [1,3,H,W] picture");
+        // (the stage's whole device work traced, the bytes conversion too: run_upscale runs the same body with the
+        // same settings)
+        UpscaleParams defaults;
+        return upscaler_resource_plans(prepared_model(), card, sizes[2], sizes[3], inputs.front().scalar_type(),
+            unit_picture_upscale_io(tile_pad_, defaults.channels_last), batch, tile_size_);
     }
     void run(Lane& lane, StageBus& bus) override {
         UpscaleParams params;
         params.upscaler_name = prepared_model()->key().ref.label;
         params.tile_pad = tile_pad_;
         const auto input = take_or_cached(bus, 0, lane.card().device());
-        auto result = run_upscale(params, lane.card().device(), input);
         JobResult output;
         output.content_type = "image/png";
-        output.bytes = std::move(result.png);
+        output.bytes = run_upscale(params, lane.card().device(), input);
         set_job_result(std::move(output));
     }
 private:

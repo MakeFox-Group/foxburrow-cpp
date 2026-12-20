@@ -16,12 +16,7 @@ namespace foxburrow {
 
 struct UpscaleParams {
     std::string upscaler_name;          // e.g. "RealESRGAN_x2plus"
-    std::vector<std::uint8_t> input;    // PNG/JPEG bytes
-    // Optional engine override for benchmarking ("" → auto-pick).
-    std::string forced_engine;
-    int tile_size_override = 0;         // 0 = auto
     int tile_pad = 10;
-    int tile_batch_override = 0;        // 0 = use default
     bool channels_last = true;
 };
 

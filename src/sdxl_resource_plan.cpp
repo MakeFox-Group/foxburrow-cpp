@@ -1,5 +1,6 @@
 #include "foxburrow/vae_kind.hpp"
 #include "foxburrow/sdxl_resource_plan.hpp"
+#include "foxburrow/pixel_encoding.hpp"
 
 #include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/attention_plan.hpp"
@@ -308,6 +309,11 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 plan.initial_h2d_bytes = vae.upload;
                 plan.forward_count = 0;
                 MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
+                // (the host picture a hires encode uploads: made before the trace, as the run's is made on the host)
+                const auto host_picture = encode && !source_prepared_pixels
+                    ? fb::empty({height_size.in(symbols), width_size.in(symbols), 3},
+                                at::TensorOptions().device(at::kMeta).dtype(at::kByte))
+                    : torch::Tensor{};
                 MetaAllocationTraceScope trace(512, true);
                 torch::Tensor output;
                 // (the inputs at the job's symbols: fb::meta_input checks them against the job's tensor)
@@ -315,8 +321,8 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 if (encode) {
                     const auto input = source_prepared_pixels
                         ? source_meta().to(prepared.inference_dtype)
-                        : sdxl_hires_encode_pixels(fb::empty({height_size.in(symbols), width_size.in(symbols), 3},
-                              at::TensorOptions().device(at::kMeta).dtype(at::kByte)), at::kMeta, prepared.inference_dtype);
+                        : host_rgb_to_unit(host_picture, at::kMeta, prepared.inference_dtype,
+                                           c10::MemoryFormat::Contiguous);
                     output = sdxl_vae_encode_tensor(model, input, prepared.inference_dtype, tile, overlap, batch);
                 } else {
                     const auto external = source_meta();

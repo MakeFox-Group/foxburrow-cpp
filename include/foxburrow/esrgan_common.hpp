@@ -1,60 +1,67 @@
 #pragma once
 
-#include "foxburrow/residency.hpp"
+#include "foxburrow/plan_dim.hpp"
 #include "foxburrow/realesrgan.hpp"
+#include "foxburrow/residency.hpp"
 #include "foxburrow/upscaler_kind.hpp"
 
 #include <torch/torch.h>
 
-#include <cstddef>
-#include <unordered_set>
+#include <cstdint>
+#include <optional>
+#include <utility>
 
 namespace foxburrow {
 
-class Gpu;   // admission/eviction is reached through the card, not the ledger
+class Gpu;
 
-struct EsrganTiledResult {
-    torch::Tensor img01;        // upscaled, clamped to [0,1], on `dev`
-    int           tile_size = 0;  // the tile size actually used (auto-picked unless overridden)
+// How a picture enters and leaves an upscale stage. In: HostRgb (a host uint8 HWC picture: SDXL hires), Unit
+// ([1,3,H,W] float32 in [0,1] on the card: the standalone upscale), Signed ([1,3,H,W] in [-1,1] on the card: Anima
+// and MOSS hires). Out: Bytes ([1,3,H,W] uint8 on the card: SDXL hires, the standalone upscale) or Signed.
+enum class PictureEncoding : std::uint8_t { HostRgb = 0, Unit = 1, Signed = 2, Bytes = 3 };
+
+struct UpscaleIo {
+    PictureEncoding input = PictureEncoding::Unit;
+    PictureEncoding output = PictureEncoding::Bytes;
+    // The RRDB's dtype: HostRgb is converted to it; Unit and Signed are float32.
+    c10::ScalarType compute_dtype = c10::kFloat;
+    // (height, width) the net's output is resized to (bicubic, clamped), or none: settle_upscale_target.
+    std::optional<std::pair<plan::Dim, plan::Dim>> target;
+    int tile_pad = 10;
+    bool channels_last = false;
 };
 
-// The ESRGAN tile-select + OOM-recovered forward core, shared by every caller
-// (SDXL hires, Anima hires, and the standalone upscale op). It is ONLY the core:
-//
-//     pick tile → RrdbnetTiledOptions → (rrdbnet_tiled_forward(...).clamp(0,1))()
-//
-// Everything policy-shaped stays with the caller ON PURPOSE, because the three
-// callers genuinely disagree and those differences are deliberate:
-//   * budget   — SDXL reads available_bytes()/cudaMemGetInfo*0.85 directly and does NOT
-//                evict; Anima uses (avail+evictable)*0.90 behind a reserve_aux RAII hold.
-//                Pass a RESOLVED budget (not a callback) so the caller keeps that hold
-//                alive across the forward.
-//   * keep     — SDXL keeps every resident family=="sdxl" component so a backstop OOM
-//                evicts only stale models, never the components its hires denoise still
-//                needs; the others keep nothing but the upscaler.
-//   * channels_last — SDXL passes true, Anima leaves it FALSE, the upscale op takes it
-//                from request params. There is deliberately NO default here: defaulting
-//                it (either way) would silently flip a caller.
-//
-// `keep` is copied and the upscaler's own registry token is added, so the weights can
-// never be evicted out from under the forward. `reg` may be null / `dev` non-CUDA, in
-// which case the forward runs without OOM recovery (same as every caller did inline).
-// `self_pin`: the caller's OWN pin on slot.registry_token, if it holds one
-// (upscale op and Anima do; SDXL hires does not). The output sanity check
-// must release it before retiring a corrupt copy — CardResidency::forget()
-// declines while pins > 0, so retiring under the caller's own pin was a
-// guaranteed no-op and the "copy evicted" claim in the throw was false.
-EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
-                                       Gpu* card,
-                                       const UpscalerSlot& slot,
-                                       RRDBNet& net,
-                                       const torch::Tensor& img01,
-                                       const std::unordered_set<TenantId>& keep,
-                                       std::size_t budget,
-                                       int tile_batch,
-                                       int tile_pad,
-                                       bool channels_last,
-                                       int tile_size_override = 0,
-                                       TenancyPins* self_pin = nullptr);
+// The upscales' settings, one definition each for the run and its plan: a host picture in and bytes out in the
+// pipeline's dtype, channels-last (SDXL hires); a [-1,1] picture in and out in float32 (Anima and MOSS hires); a
+// [0,1] float32 picture in and bytes out (the standalone upscale). `target_*`: the picture's final size.
+UpscaleIo host_picture_upscale_io(c10::ScalarType dtype, int target_width, int target_height);
+UpscaleIo signed_picture_upscale_io(int target_width, int target_height);
+UpscaleIo unit_picture_upscale_io(int tile_pad, bool channels_last);
+
+// Drops io's target when the net's output (scale x the picture) is that size already: one rule for the run and
+// its plan's key (the plan resizes, and keys the resize, only when the run will).
+void settle_upscale_target(UpscaleIo& io, std::int64_t height, std::int64_t width, int scale);
+
+// The run's card copy, for the non-finite check: a corrupt copy is retired (under the caller's own pin, released
+// first: CardResidency::forget declines while pins > 0) so the retry reloads it. Absent in a plan's trace.
+struct UpscaleRunCopy {
+    const UpscalerSlot& slot;
+    Gpu& card;
+    TenancyPins* self_pin = nullptr;
+};
+
+// THE upscale body of every upscale stage, and its plan's trace (meta tensors, `run` absent): the input
+// conversion (pixel_encoding.hpp), the tiled RRDB forward clamped to [0,1], its non-finite check (a JobFailure
+// OutputNonFinite), the resize to io.target, the output conversion. `tiling`: the run's planned_tiling, or the
+// plan's candidate.
+torch::Tensor upscale_picture(RRDBNet& net, const torch::Tensor& picture, torch::Device device,
+                              const UpscaleIo& io, const RrdbnetTiledOptions& tiling,
+                              const std::optional<UpscaleRunCopy>& run);
+
+// The run: upscale_picture on the stage's card copy, its target settled against the picture and the net, its
+// tiling the committed stage plan's (an upscale runs only under its plan). `self_pin`: the caller's own pin on
+// the copy, if it holds one.
+torch::Tensor run_upscale_picture(const UpscalerSlot& slot, const torch::Tensor& picture, torch::Device device,
+                                  UpscaleIo io, TenancyPins* self_pin = nullptr);
 
 }  // namespace foxburrow

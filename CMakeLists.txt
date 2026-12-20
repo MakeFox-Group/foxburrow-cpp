@@ -488,6 +488,7 @@ add_library(foxburrow_core STATIC
     src/text_embedder.cpp
     src/embed_local.cpp
     src/image_ops.cpp
+    src/pixel_encoding.cpp
     src/inpaint_common.cpp
     src/fbcache.cpp
     src/runtime_tuning.cpp
@@ -750,6 +751,8 @@ set(FB_PLAN_CHECKED_SOURCES
     src/anima_pipeline.cpp
     src/realesrgan.cpp
     src/upscaler_kind.cpp
+    src/esrgan_common.cpp
+    src/pixel_encoding.cpp
     src/inpaint_common.cpp
     src/regional.cpp
     src/h3_veda_plan.cpp

@@ -7,6 +7,7 @@
 // plans that are an exact Meta replay of those methods.
 
 #include "foxburrow/failure.hpp"
+#include "foxburrow/pixel_encoding.hpp"
 #include "foxburrow/ascii_case.hpp"
 #include "foxburrow/moss_pipeline.hpp"
 #include "foxburrow/model_registry.hpp"
@@ -2280,16 +2281,7 @@ torch::Tensor MossPipeline::stage_vae_decode(const GenerateParams& req, const to
 }
 
 GeneratedImage MossPipeline::stage_pack_image(const GenerateParams&, const torch::Tensor& image) {
-    auto normalized = image.clamp(-1.0, 1.0);
-    normalized.add_(1.0).mul_(127.5).round_().clamp_(0.0, 255.0);
-    auto bytes = transfer_prepared_tensor(normalized.to(torch::kByte), torch::kCPU);
-    bytes = bytes.squeeze(0).permute({1, 2, 0}).contiguous();
-    GeneratedImage out;
-    const auto sizes = fb::weight_sizes(bytes);   // (the host picture's)
-    out.height = static_cast<int>(sizes.at(0));
-    out.width = static_cast<int>(sizes.at(1));
-    out.rgb.assign(bytes.data_ptr<uint8_t>(), bytes.data_ptr<uint8_t>() + fb::weight_numel(bytes));
-    return out;
+    return pack_rgb_bytes(signed_to_bytes(image));
 }
 
 torch::Tensor MossPipeline::stage_decode_init_pixels(const GenerateParams& req) {
@@ -2299,20 +2291,11 @@ torch::Tensor MossPipeline::stage_decode_init_pixels(const GenerateParams& req) 
 }
 
 torch::Tensor MossPipeline::stage_esrgan_upscale(const GenerateParams& req, const torch::Tensor& base) {
-    torch::NoGradGuard no_grad;
-    const auto device = impl_->device;
     const auto [hr_w, hr_h] = hires_size(req);
-    auto image01 = ((base.to(device, torch::kFloat32).clamp(-1.0f, 1.0f) + 1.0f) * 0.5f).contiguous();
-    // (this stage is built only for a job that names its upscaler)
-    auto slot = upscaler_on(device, req.hires_upscaler);
-    auto& net = slot.net;
-    auto result = esrgan_tiled_upscale(device, device.is_cuda() ? &Gpus::instance().card(device.index()) : nullptr,
-        slot, net, image01, {}, 0, 1, 10, false);
-    auto up = result.img01;
-    if (fb::dim(up, 2) != hr_h || fb::dim(up, 3) != hr_w) {
-        up = fb::interpolate(up, {hr_h, hr_w}, "bicubic").clamp(0.0f, 1.0f);
-    }
-    return up.mul(2.0f).sub(1.0f);
+    // (this stage is built only for a job that names its upscaler; its plan, device_image_upscale_plans, traces
+    // this same body with the same settings)
+    return run_upscale_picture(upscaler_on(impl_->device, req.hires_upscaler), base, impl_->device,
+                               signed_picture_upscale_io(hr_w, hr_h));
 }
 
 torch::Tensor MossPipeline::stage_hires_encode(const GenerateParams& req, const torch::Tensor& upscaled) {

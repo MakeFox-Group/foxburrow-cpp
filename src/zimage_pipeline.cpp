@@ -1,3 +1,4 @@
+#include "foxburrow/pixel_encoding.hpp"
 #include "foxburrow/failure.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
@@ -917,21 +918,8 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
     return img;
 }
 
-GeneratedImage ZImagePipeline::stage_pack_image(const GenerateParams& req,
-                                                const torch::Tensor& img)
-{
-    // ---- 5) Pack to uint8 RGB ----
-    auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
-    auto img_u8 = (img_01 * 255.0f).round().to(torch::kUInt8).cpu();
-    auto img_chw = img_u8.squeeze(0).contiguous();
-    auto img_hwc = img_chw.permute({1, 2, 0}).contiguous();
-
-    GeneratedImage out;
-    out.width  = req.width;
-    out.height = req.height;
-    out.rgb.assign(img_hwc.data_ptr<uint8_t>(),
-                   img_hwc.data_ptr<uint8_t>() + (req.width * req.height * 3));
-    return out;
+GeneratedImage ZImagePipeline::stage_pack_image(const GenerateParams&, const torch::Tensor& image) {
+    return pack_rgb_bytes(signed_to_bytes(image));
 }
 
 std::vector<ContentKey> ZImagePipeline::plan_components(const Stage& stage, const GenerateParams& request,

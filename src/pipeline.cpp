@@ -29,6 +29,8 @@
 #include "foxburrow/lora.hpp"
 #include "foxburrow/noise_blend.hpp"
 #include "foxburrow/realesrgan.hpp"
+#include "foxburrow/pixel_encoding.hpp"
+#include "foxburrow/esrgan_common.hpp"
 #include "foxburrow/regional.hpp"
 #include "foxburrow/sampler.hpp"
 #include "foxburrow/tiled_vae.hpp"
@@ -2446,13 +2448,7 @@ torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GeneratePar
         }
     }
 
-    return (img_01 * 255.0f).round().to(torch::kUInt8);
-}
-
-torch::Tensor sdxl_hires_encode_pixels(const torch::Tensor& host, torch::Device device,
-    c10::ScalarType dtype) {
-    return transfer_prepared_tensor(host.to(dtype), device).permute({2, 0, 1})
-        .unsqueeze(0).contiguous().div(255.0f).clamp(0.0f, 1.0f);
+    return unit_to_bytes(img_01);
 }
 
 GeneratedImage
@@ -2484,14 +2480,9 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
     // even though that card's true free is lower than reported).
     auto img = sdxl_vae_decode_to_image(
         (*this), x_final, req.vae_tile_overlap);
-    auto img_u8 = sdxl_vae_decode_pixels(img, req).cpu();
-    auto img_chw = img_u8.squeeze(0).contiguous();
-    auto img_hwc = img_chw.permute({1, 2, 0}).contiguous();
-    GeneratedImage out;
-    out.width  = width;
-    out.height = height;
-    out.rgb.assign(img_hwc.data_ptr<uint8_t>(),
-                   img_hwc.data_ptr<uint8_t>() + (width * height * 3));
+    auto out = pack_rgb_bytes(sdxl_vae_decode_pixels(img, req));
+    if (out.width != width || out.height != height)
+        throw std::logic_error("SDXL decode produced a picture of another size than its request's");
     return out;
 }
 
@@ -2513,40 +2504,25 @@ GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
             "generate_hires_pre requires a pixel-space upscaler (req.hires_upscaler)");
     }
     const auto device = (*this).device();
-    const auto dtype  = (*this).inference_dtype();
     // /64, matching the decomposer + hires denoise (latent must be /8 through
     // the UNet's 3 downsamples). Must agree with stage_decomposers.cpp's hw/hh
     // or the vae_encode_hires "resume image dimensions" check mismatches.
     const auto [hr_width, hr_height] = hires_ratio_size(req, 64);
-
-    // base image (uint8 H×W×3) → device tensor [1,3,H,W] in [0,1] in dtype.
     if (base.height != req.height || base.width != req.width) {
         throw std::invalid_argument(
             "generate_hires_pre: base image dimensions do not match req");
     }
-    auto cpu_u8 = torch::from_blob(
-        const_cast<uint8_t*>(base.rgb.data()),
-        {base.height, base.width, 3},
-        torch::TensorOptions().dtype(torch::kUInt8)).clone();
-    auto img01 = transfer_prepared_tensor(cpu_u8.to(dtype), device)
-                       .permute({2, 0, 1})
-                       .unsqueeze(0)
-                       .div(255.0f)
-                       .clamp(0.0f, 1.0f);
-
-    auto up = sdxl_esrgan_upscale(
-        (*this), img01, req.hires_upscaler, req.upscale_tile_batch);
-    up = sdxl_bicubic_to_target(up, hr_height, hr_width);
-
-    // Convert back to GeneratedImage (uint8 row-major H×W×3).
-    auto up_u8 = (up * 255.0f).round().to(torch::kUInt8).cpu();   // [1, 3, H, W]
-    auto chw = up_u8.squeeze(0).contiguous();
-    auto hwc = chw.permute({1, 2, 0}).contiguous();
-    GeneratedImage out;
-    out.height = hr_height;
-    out.width  = hr_width;
-    out.rgb.assign(hwc.data_ptr<uint8_t>(),
-                   hwc.data_ptr<uint8_t>() + (hr_width * hr_height * 3));
+    report_active_stage(device, PipelineStage::Upscaling);
+    const auto slot = upscaler_on(device, req.hires_upscaler);
+    const auto host = torch::from_blob(const_cast<uint8_t*>(base.rgb.data()), {base.height, base.width, 3},
+                                       torch::TensorOptions().dtype(torch::kUInt8));
+    // (SdxlEsrganStage::resource_plans traces this same body with the same settings)
+    auto out = pack_rgb_bytes(run_upscale_picture(slot, host, device,
+        host_picture_upscale_io(inference_dtype(), hr_width, hr_height)));
+    if (out.width != hr_width || out.height != hr_height)
+        throw std::logic_error("hires upscale produced a picture of another size than the hires size");
+    spdlog::info("hires-fix ESRGAN: '{}' {}x{} -> {}x{} on {}", req.hires_upscaler, base.width, base.height,
+                 hr_width, hr_height, device.str());
     return out;
 }
 
@@ -2567,7 +2543,7 @@ SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
         throw std::invalid_argument("hires VAE encode image byte count does not match geometry");
     const auto host = torch::from_blob(const_cast<std::uint8_t*>(upscaled.rgb.data()),
         {height, width, 3}, torch::TensorOptions().dtype(torch::kUInt8));
-    const auto image = sdxl_hires_encode_pixels(host, device(), inference_dtype());
+    const auto image = host_rgb_to_unit(host, device(), inference_dtype(), c10::MemoryFormat::Contiguous);
     const auto latent = sdxl_vae_encode_to_latent(*this, image, inference_dtype(),
         req.vae_tile_overlap, {ComponentKind::VAE});
     HiresEncodeResult result;

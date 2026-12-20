@@ -947,6 +947,41 @@ item 6 (the embedder, served only by burrows not yet on this build).
     workspace, plan_operator.hpp's `funding`) or keep it out of the offset region. ALSO: sdxl_text_encode's 29,136
     allocations are a loop over layers (the template extrapolates it too), so the per-pass model of decision 2 is
     needed for the text encoders as well as the denoise loops.
+  - **READ 12-19 22:3x: ESRGAN's run-only allocations are NOT a library workspace.** Matched per position
+    (`esr_extra.py` over the three sdxl_esrgan runs, against each run's best plan block): two input-sized at #3-#4
+    (6,291,456 = 3x1024x1024 fp16: the upload's divide and clamp) and three after the plan's last allocation
+    (25,165,824 twice = the bicubic and the x255 round at the 2048x2048 target, 12,582,912 = its uint8). They are
+    the stage's own pre- and post-conversion in `SDXLPipeline::generate_hires_pre`, which the plan does not trace:
+    `upscaler_resource_plans` traces the RRDB forward only and each caller adds a HAND FORMULA for its conversions
+    (`SdxlEsrganStage::resource_plans` input_copy + workspace_reuse; `device_image_upscale_plans` input*3 +
+    resized*3 for Anima and MOSS; `UpscaleStage::resource_plans` in job.cpp, output + output/4). So the plan's
+    sequence lacks them and the formula's bytes are a sum, not a layout. The same read found the four run bodies
+    duplicated: `AnimaPipeline::stage_esrgan_upscale` and `MossPipeline::stage_esrgan_upscale` are the same code;
+    `generate_hires_pre` repeats `sdxl_hires_encode_pixels`' upload and `sdxl_vae_decode_pixels`' x255 round;
+    `run_upscale` repeats the round; `esrgan_tiled_upscale` takes `keep` and `budget` and reads neither (and
+    `sdxl_esrgan_upscale` computes both only to pass them).
+  - **DECISION 7 (12-19 22:4x): the plan traces a stage's whole device work; no hand formula beside a trace.**
+    Static planners plan the whole computation's buffers, never a sub-graph plus an estimate (XLA's buffer
+    assignment over the whole HLO module; TFLite's arena over every tensor of the subgraph; Pisarchyk & Lee plan
+    every intermediate): an allocation outside the planned sequence cannot have an offset, and a formula's sum
+    cannot say where its tensors live or when they die. The upscale family gets ONE body,
+    `upscale_picture` (esrgan_common): the input conversion by encoding (host uint8 HWC; [0,1] float; [-1,1]
+    float), the RRDB forward with its clamp and non-finite check, the resize to the target when it differs, and
+    the output conversion by encoding (uint8; [-1,1] float). The run calls it with the net; `upscaler_resource_plans`
+    traces the same function on meta tensors, keyed by the encodings, the input's dtype, whether it resizes, and
+    the target's sides as symbols. The four hand formulas are deleted; the four run bodies call the one function;
+    the shared conversions (`host_rgb_to_unit`, `unit_to_bytes`) are the ones the VAE paths use too; the dead
+    `keep`/`budget` parameters go. Every other stage measured (VAE, text encoders) already traces its whole work
+    (0 run-only allocations in the second reading); the remaining hand terms in plans are the generic input
+    copies (`stage_resource_plan.cpp`, the framework's transfer of a stage's inputs, outside the stage's code)
+    and the tagger's input copies, read next.
+  - E23 work, in order:
+    - [ ] 7a `upscale_picture`: one body for the four upscale stages, traced whole; the hand formulas deleted.
+    - [ ] 7b the tagger's and the generic input copies: traced, or shown to lie outside the execution pool.
+    - [ ] 8 the offset plan in C++: sequence numbers, greedy by size with ties by birth, stored per variant.
+    - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
+    - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
+    - [ ] 11 measured on glucose against the 4x pool; audited.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records
     a minute with a 40-frame backtrace each during MOSS job 35634669's dit_sample (21 minutes, 72,459
     records). The trace is off again (conf restored from the copy taken before it); glucose restarted at
@@ -5123,6 +5158,8 @@ E23 (static offset planning, 12-19):
 - TelaMalloc: Efficient On-Chip Memory Allocation for Production Machine Learning Accelerators (2022): https://www.researchgate.net/publication/366487683_TelaMalloc_Efficient_On-Chip_Memory_Allocation_for_Production_Machine_Learning_Accelerators
 - "Memory Planning for Deep Neural Networks", University of Chicago, arXiv:2203.00448: https://arxiv.org/pdf/2203.00448
 - DATE 2026 paper adopting idealloc: https://past.date-conference.com/proceedings-archive/2026/DATA/8009.pdf
+- XLA buffer assignment (whole-module liveness and offsets): https://openxla.org/xla/architecture ;
+  TFLite arena planner (every subgraph tensor): https://github.com/tensorflow/tensorflow/blob/master/tensorflow/lite/arena_planner.cc
 1. PyTorch dynamic shapes (ShapeEnv, guards, ValueRanges, 0/1 specialisation):
    https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_dynamic_shapes.html
 2. TVM Relax: Composable Abstractions for End-to-End Dynamic Machine Learning (2023): https://arxiv.org/abs/2311.02103

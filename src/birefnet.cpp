@@ -1,5 +1,6 @@
 #include <ATen/ops/native_batch_norm.h>
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
+#include "foxburrow/pixel_encoding.hpp"
 #include "foxburrow/birefnet.hpp"
 
 #include "foxburrow/image_io.hpp"
@@ -473,7 +474,7 @@ torch::Tensor birefnet_postprocess_alpha(const torch::Tensor& logit_2d,
     auto p = logit_2d.to(torch::kFloat32).sigmoid().clamp(0.0f, 1.0f);
     if (p.dim() == 2) p = p.unsqueeze(0).unsqueeze(0);   // [1, 1, H, W]
     auto up = fb::interpolate(p, {orig_h, orig_w}, "bilinear");
-    auto u8 = (up * 255.0f).round().clamp(0.0f, 255.0f).to(torch::kUInt8).cpu();
+    auto u8 = unit_to_bytes(up).cpu();
     return u8.squeeze(0).squeeze(0).contiguous();   // [orig_h, orig_w]
 }
 

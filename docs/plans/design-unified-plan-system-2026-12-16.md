@@ -1168,7 +1168,7 @@ R3 traces each served by a further variant. (The reading's per-hour deltas acros
 counters restart with the daemon; it now reads one daemon's window at a time.) No item closed: items 3, 4, 5, 8, 9,
 11, 12 need hours of 0 discards with the trace rate settled on serving traffic, and E21/E22 are open defects.
 
-- [ ] **E27** (FOUND 12-19 23:32 on glucose, the LTX ancestral targeted set, a tripwire): an LTX text encode's
+- [x] **E27** (CLOSED 12-20 00:3x: both parts fixed and verified on glucose, 6cf3587f + 5497497b) (FOUND 12-19 23:32 on glucose, the LTX ancestral targeted set, a tripwire): an LTX text encode's
   45 MiB streaming ring was REFUSED on a card packed to its budget ("funding the span and its edge granules
   passes the budget", held 32,270,974,976 > budget 32,266,780,672: 4 MiB = two 2 MiB granules), then the ring's
   designed recovery evicted 5,217 MiB (a 320 MiB MOSS VAE and a 4,897 MiB SDXL UNet) and was served; the job
@@ -1209,8 +1209,10 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
      note): a block whose event has not fired yet (a component still in use on its stream) is not counted, so an
      eviction during such use can still take one tenant more than it needs; mitigated, not closed for that case.
      AUDIT of 6cf3587f: never blocks, only fired events release, settled blocks are admissible at once, lock
-     order unchanged. TO VERIFY on glucose: the LTX targeted set's evictions stop at the first component that
-     covers the need (running).
+     order unchanged. VERIFIED 12-20 00:3x (glucose on 6cf3587f; LTX set 2/2, upscale 8/8, 0 tripwires, 0
+     `[error]` lines): every eviction now takes one component and stops (cuda:1 Gemma3 alone: covered 11,264 of
+     11,152 MiB needed; cuda:0 Gemma3: 12,816 of 6,110), pending 0 after each, where one ask took ~25 GB before.
+     Part 2 verified by the same runs: no ring refusal.
   2. THE GRANULE SHORTFALL (FIXED in the next build): the plan's ring bytes (streaming_ring_bytes:
      tensor-aligned entries) were admitted as bytes, but the card funds whole granules: a ring span of S bytes
      covers up to ceil(S / g) + 1 granules. The ring's own comment records the same on maltose (12-08, 4 MiB

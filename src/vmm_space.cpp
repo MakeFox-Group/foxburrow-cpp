@@ -2668,13 +2668,16 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
                 claim = &found->second;
                 planned = execution_remaining_locked_(*claim).bytes[index];
             }
-        auto& usage = execution_usage_[owner ? *owner : std::string{}];
+        // Everything that can throw comes before the charge (the owner's key, the usage row, the record's
+        // insertion); from the emplace on nothing throws, so a failure here has charged nothing.
+        const std::string key = owner ? *owner : std::string{};
+        auto& usage = execution_usage_[key];
         const auto [entry, inserted] = funded_spans_.emplace(span.base,
             FundedSpan{++next_span_id_, span.bytes, owner, resource, kind});
         (void)entry;
         if (!inserted) return unrecorded();
         usage.bytes[index] += span.bytes;
-        note_usage_peak_locked_(owner ? *owner : std::string{});
+        note_usage_peak_locked_(key);
         funded_span_bytes_.bytes[index] += span.bytes;
         for (auto va = span.base & ~(gran_ - 1); va < align_up_(span.end(), gran_); va += gran_) {
             auto& granule = granules_[static_cast<std::size_t>(gindex_(va))];

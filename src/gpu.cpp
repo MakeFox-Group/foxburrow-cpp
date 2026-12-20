@@ -685,9 +685,7 @@ std::vector<std::string> vram_map_lines(int device) {
 // preference.
 static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
                                       const std::unordered_set<TenantId>& keep,
-                                      std::size_t* held_bytes = nullptr,
                                       const UpcomingComponentUses* upcoming = nullptr) {
-    if (held_bytes) *held_bytes = 0;
     const auto covered = [&] {
         const auto* arena = card.arena();
         return arena ? arena->admissible_after_fences() : card.available_bytes();
@@ -718,10 +716,7 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         const auto& resident = *eligible[index];
         bool granted = false;
         const auto bytes = card.unload_model(resident.token, &granted);
-        if (!granted) {
-            if (held_bytes) *held_bytes += resident.bytes;
-            return;
-        }
+        if (!granted) return;
         freed += bytes;
         if (auto* arena = card.arena()) (void)arena->reap_free_slots();
         // (with what it covers after, against the need: an eviction whose release the cover does not show yet is
@@ -749,7 +744,6 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         if (covered() >= need) break;
         retire(index);
     }
-    if (held_bytes && covered() >= need) *held_bytes = 0;
     return freed;
 }
 

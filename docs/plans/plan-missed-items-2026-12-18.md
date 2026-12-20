@@ -13567,7 +13567,16 @@ RESULTS (12-19, test bot through Arden; test DB user 125 set ADMIN for the tests
   and not without the header; prod's lora_info has no row of any of the 5 hashes (read-only, narrow);
   `/generate <lora:cartoon_style:0.8> ...` made a picture on glucose (8.6 s). Found on the way: the manager
   counted uploads awaiting approval as pending downloads (14 shown, 5 taken): fixed 5a3a6dbd.
-- [ ] T6 claim race (mv out while queued), T8 embedding drop, T11 trainer: owed.
+- [x] T6 PASSED 12-19 20:17 (test bot, Arden: five jobs naming `RamatouTiteuf`, glucose's four SDXL lanes busy, the
+  LoRA moved out while the fifth waited): the waiting job 990011834 was refused at once, never sent to a burrow,
+  `Generate.LoraMissing`, retry count 0. FOUND, FIXED 689d9735: the four jobs RUNNING when the file went failed
+  "model source changed after content resolution" classed `retryable/unclassified` (content_digest threw a plain
+  runtime_error), so each was retried once before the refusal. Every job-path site of that meaning now throws
+  through `throw_model_file_changed` / `throw_model_file_error` (ModelFileChanged / ModelFileUnreadable, the path on
+  the unreadable list): content_digest (2), pth_loader (2), the H3 DiT config (2), the shared weights' payload
+  check. (Also seen: a LoRA's display title is not a prompt name; `<lora:Ramatou (Titeuf/Tootuff):0.8>` is
+  refused with "Did you mean: RamatouTiteuf", as designed.) Rerun to confirm the class: below.
+- [ ] T8 embedding drop, T11 trainer: owed.
 
 
 ## Tier 3 decisions (mine, 12-19 00:25; the owner may overrule any; none stops the work)

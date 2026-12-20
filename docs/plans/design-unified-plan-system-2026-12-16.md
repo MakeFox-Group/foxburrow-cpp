@@ -809,6 +809,25 @@ item 6 (the embedder, served only by burrows not yet on this build).
     allocations E21 met: a fallback region, or a refusal that names them), library workspaces sized at run
     time, and loop bodies the template extrapolates (offsets must repeat a period). Recorded as the next
     item after the P3 readings; it is a change of the arena's pool, not of the plan's model.
+  - **RESEARCH 12-19 20:00 (E23's design pass; sources in Sources).** Assigning each traced tensor an offset in one
+    region, given its lifetime, is the dynamic storage allocation problem (rectangle packing: lifetime on one axis,
+    bytes on the other), NP-hard in general, with good approximations and fast heuristics:
+    - Greedy by size (TFLite; Pisarchyk & Lee, arXiv:2001.03288): sort by size, place each at the lowest offset
+      that fits beside the already placed tensors alive at once. Within a few percent of the live peak on CNNs.
+    - TelaMalloc (Google, Pixel 6 TPU, 2022): search with constraint pruning, for on-chip memory where a
+      failure to fit is fatal.
+    - MiniMalloc (ACM ASPLOS 2023): exact-or-near, orders of magnitude faster than TelaMalloc on the same
+      benchmarks; offsets are the only variables, lifetimes fixed.
+    - idealloc ("Futureproof Static Memory Planning", arXiv:2504.04874, 2025): a (2+epsilon)-approximation
+      built for about a million buffers, first against four production allocators on hard instances; a DATE 2026
+      paper reports it fitting more often than MiniMalloc.
+    - The University of Chicago thesis "Memory Planning for Deep Neural Networks" (arXiv:2203.00448) compares the
+      greedy families (by size, by breadth) on real networks.
+    For E23 the instances are small (a stage's trace: hundreds to tens of thousands of allocations) and the plan
+    is computed once per variant and stored, so an exact or near-exact packer (MiniMalloc's style) is affordable
+    at trace time; the run then takes the stored offsets. The open questions recorded above (allocations the
+    run makes that the trace did not, library workspaces sized at run time, loop bodies the template
+    extrapolates) are what the design must answer before code.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records
     a minute with a 40-frame backtrace each during MOSS job 35634669's dit_sample (21 minutes, 72,459
     records). The trace is off again (conf restored from the copy taken before it); glucose restarted at

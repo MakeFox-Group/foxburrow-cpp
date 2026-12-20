@@ -1177,6 +1177,28 @@ item 6 (the embedder, served only by burrows not yet on this build).
       order); AUDIT 3 (2ab1d90a): clean.
       BUILT 12-20 15:30 (70a2c86c, carrying E28, E29 (1), E30); glucose restarted 15:31. GET /plan carries
       E28's per-op `outcomes` {job, probe} and `probes` (read at 15:3x).
+      **READING 5 (12-20 15:4x, glucose on 70a2c86c, decision 10c; E30's LTX set 9/9 ok, 0 `[plan]` lines):** 413
+      offset checks, 0 errors; settle 403/0/0/0. moss_dit_sample +43.9% over the true live peak (952 vs 662 MiB,
+      400 checks): 10c changed nothing here. The layout lines say where: region 1836.5, live peak 1273.3, loop 2's
+      block 1265.1 (slots 4) -- the block alone is the stage's live peak, so the 571 MiB the root adds beside it are
+      root items the root sees alive across the WHOLE loop op (made before it and freed in an early pass, or made in
+      a late pass and freed after), dead in the run when the loop peaks. It is 10c's edge loss one level up: a
+      loop is opaque to its parent body.
+    - **DECISION 10d (12-20 15:5x): one axis for the whole stage, packed once.** The hierarchy (a loop one block
+      in its parent) was chosen to keep offsets periodic (decision 2), but periodicity needs only that an item has
+      ONE offset in every pass, not that a loop's items share a block: an item can carry a span in every place its
+      body is laid. So the stage is laid as one axis: the root body's ops in order, each loop op expanded into its
+      slots (10c: head, prologue, folded window, epilogue, tail), each slot its body laid the same way,
+      recursively; every item (a home class, a carried copy) gets its IMAGE on that axis -- the positions of every
+      time it is alive, from its earliest making to its latest free, through partial and whole slots, steady
+      passes collapsing after u as in 10c -- and all items are packed once, greedy by size, ties by birth. This is
+      decision 1's flat greedy (offset_pack.py: 0.7% over the live peak) on the folded program; it keeps the
+      evaluation linear in the program (the axis is the program times the slots of the loops above each body),
+      and every loop's offset is 0 (the per-loop block offsets go: items' offsets are absolute in the region).
+      Times: an item homed in body H made by a site below H is born at the first pass of each level of its class
+      and freed at the last pass that runs its free's body at each level (conservative: the class's instances
+      are alive between); a carried copy's instance from its making pass's inner first time to its free pass's
+      inner last time. Measured against READING 5 before it is kept; the OffsetChecker proves each variant.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.

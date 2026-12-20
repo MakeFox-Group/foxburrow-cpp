@@ -7,6 +7,7 @@
 #include "foxburrow/cuda_arena.hpp"
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/stage.hpp"
+#include <ATen/Context.h>
 #include <c10/cuda/CUDAGuard.h>
 
 #include <boost/property_tree/ini_parser.hpp>
@@ -302,10 +303,12 @@ int main(int argc, char** argv) {
             foxburrow::hold_card_for_tool(card);   // (a card held elsewhere: said, exit 2, as every tool)
             cards.push_back(card);
         }
-        // The daemon's allocator, installed before any CUDA work, as every GPU check does: the checks below allocate
-        // through it (installed only for the transfers, the earlier checks' tensors went through PyTorch's own
-        // allocator, which then refused them: "Invalid device argument: did you call init?"). The cards are carved
-        // only for the transfers: the ownership checks run on uncarved cards on purpose.
+        // PyTorch's CUDA state, initialised as the daemon's first CUDA use does (lazily, through its usual entry points;
+        // this tool reaches the caching allocator before any of them, which refused it: "Invalid device argument: did
+        // you call init?"), after the cards are held. Then the daemon's allocator, before any CUDA work, as every GPU
+        // check does. The cards are carved only for the transfers: the ownership checks run on uncarved cards on
+        // purpose.
+        at::globalContext().lazyInitDevice(at::kCUDA);
         fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
         fb::FbCudaAllocator::set_serve_weights(true);
         for (const int index : cards) {

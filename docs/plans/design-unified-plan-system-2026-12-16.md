@@ -1208,7 +1208,8 @@ item 6 (the embedder, served only by burrows not yet on this build).
       before); a laid home with no image throws (it took offset 0 silently); complete_rules' pass product checked.
       Kept, with the reason: no cap on the axis below the uint32 guard, since every slot is a pass the every-pass
       replay runs anyway (the axis is at most the replay's own length), so its cost is bounded by work the check
-      already does. Built and glucose restarted 15:49; AUDIT 2 of the fixes running.
+      already does. Built and glucose restarted 15:49. AUDIT 2 (6f743d24): LOW only; fixed in c3c50cda (a
+      carried class of a laid loop with no instance imaged throws, as a home does; next build).
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.

@@ -11212,6 +11212,9 @@ built, because it rewrites the same functions.
   - Built in the background; a code audit of B1-B4 is running.
 - B5. (after the fleet rollout, on the owner's order) delete `LegacyReasonFromText` and every
   "burrow lacks error_reason_v1" branch.
+  Also `BurrowFrameType.ModelRemoved` (bot 6741f91c, 12-19): the fleet at 4787983c still sends the unread
+  `model_removed` frame (removed from the engine in 1208bcc9), which B4's typed switch logged as an unknown frame
+  type once per session on prod; it is ignored by name until the rollout.
 
 #### Tests
 

@@ -1012,6 +1012,14 @@ No work item closed: 0 discards and 0 overdrafts hold, but the R3 and first-trac
 level (MOSS vae_decode and SDXL denoise_base still add new variants every hour). E21 and E22 are CLOSED by this
 reading. The day's engine fixes (9700a2f3, b6c3c864 and the E-series) are not yet on glucose.
 
+**P3 READING 12-19 21:3x local (glucose restarted 21:20 on 46d98f13; the day's E23 diagnostics and the model-file
+typing restarted it six times since 19:38, each with a fresh plan store, so this window is minutes long).** GET /plan:
+settle_checks 41, differences 0, refusals 0, errors 0; failures 0; forecasts 0 misses; 0 discards on every op; 0
+`[plan]` warning or error lines; probe outcome `failed` none (moss_ref_encode0's 14 of the earlier windows are gone
+with 9700a2f3, confirmed). keys 117, variants 117, traces 64 (vae_decode 62 first traces, no template answers yet:
+the store is new with the build). No rate is judgeable in this window; no item closed. Items 3, 4, 5, 8, 9, 11, 12
+stay open; the next window is read once glucose has run hours without a restart.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

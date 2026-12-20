@@ -1531,6 +1531,17 @@ vae_decode 1448/h (1259 periodic), vae_encode 351/h (273 periodic), rrdb 146/h (
 Shares: moss_dit_sample 91%, moss_text_encode 85%, moss_vae_decode 66%, vae_decode 64%, vae_encode 61%, rrdb 57%,
 denoise_base 37%. No item closed; item 8's LTX ops reopen against E30 until the build proves it.
 
+**P3 READING 12-20 14:10 local (same daemon, 13 h 44 min).** settle_checks 66,254, differences 0, refusals 0, errors
+0; offset checks 66,790, errors 0. Discards: none new (the two at 13:08:15 are E30's, fixed in code, awaiting the
+build). One more execution-plan refusal in the log (13:52:13, LTX text encoder), recorded under E29. Last hour
+(19:10-20:10Z): vae_decode 1375 traces/h (1017 periodic), vae_encode 321/h (268 periodic), moss_vae_decode 212/h
+(131 symbol-range, 70 periodic), rrdb 113/h (91 periodic), denoise_base 111/h (55 no variant yet), text_encode
+69/h (56 no variant yet), moss_init_latent 68/h, moss_dit_sample 53/h, moss_text_encode 42/h (29 symbol-range).
+Jobs' own MOSS symbol-range traces still appear; whether they are probes or jobs waits for E28's split. Shares:
+moss_dit_sample 91%, moss_text_encode 85%, moss_init_latent 77%, moss_vae_decode 67%, vae_decode 66%, vae_encode
+63%, rrdb 58%, ltx_vae_decode 42%, denoise_base 39%, text_encode 31%. No item closed (E28's probe/job split and
+E30's proof are both in the next build).
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

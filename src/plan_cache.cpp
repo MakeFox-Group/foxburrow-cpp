@@ -1688,9 +1688,11 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     // so an answer that skipped nothing pays it once a variant, not once a size. A measurement until the run takes
     // the offsets (E23 step 9): its defect is counted and said, never a reason to trace or discard.
     const bool settle_due = answer_skipped > 0;
-    bool offset_claimed = false;
-    if (answer && used && verify.empty() && !check_due &&
-        (settle_due || (offset_claimed = used->claim_offset_check()))) {
+    const bool may_check = answer && used && verify.empty() && !check_due;
+    // (a settle check takes the claim too: its replay is the variant's check, not one more before its first
+    //  answer that skipped nothing)
+    const bool offset_claimed = may_check && used->claim_offset_check();
+    if (may_check && (settle_due || offset_claimed)) {
         const auto settling = std::chrono::steady_clock::now();
         const auto prepared_before = operator_preparation_ms();
         std::string threw;
@@ -1698,17 +1700,15 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         std::vector<OffsetReading> offsets;
         std::string offset_error;
         bool replay_applied = false;
+        double replay_ms = 0;   // (the every-pass replay alone, operator preparation apart: the offsets' cost)
         try {
             auto full = used->evaluate(request.bindings, request.key.cuda_index(), nullptr, nullptr, false, false,
                                        true);
+            replay_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - settling).count() -
+                        (operator_preparation_ms() - prepared_before);
             offsets = std::move(full.offsets);
             offset_error = std::move(full.offset_error);
             replay_applied = full.applies;
-            if (!settle_due && !full.applies)
-                // (the answer applied: an every-pass replay of the same bindings that does not is a defect, said)
-                spdlog::warn("[plan] family={} op={} cuda={} {}: the offsets' every-pass replay does not apply where "
-                             "the answer did: {}", request.key.family(), request.key.op(), request.key.cuda_index(),
-                             request.detail, bounded_text(full.reason, 400));
             if (settle_due) {
                 refused = !full.applies;
                 auto diff = refused ? "the unskipped replay does not apply: " + full.reason
@@ -1724,7 +1724,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         // (the replay's own time: operator preparation apart, as `answered` has it)
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - settling).count() -
                         (operator_preparation_ms() - prepared_before);
-        bool offset_said = false;
+        bool offset_said = false, failed_said = false;
         {
             std::lock_guard lock(cache.mu_);
             auto& record = cache.op_records_[{request.key.family(), request.key.op()}];
@@ -1737,10 +1737,16 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             }
             // (a check: an evaluation that placed instances or found the offsets defective; one that planned no
             //  simulation checked nothing and is not counted)
+            // (an offsets-only replay that threw or did not apply where the answer did: a failed check, counted and
+            //  said at the op's first and each doubling)
+            if (!settle_due && (!threw.empty() || !replay_applied)) {
+                const auto n = ++record.offsets.failed;
+                failed_said = (n & (n - 1)) == 0;
+            }
             if (threw.empty() && (!offsets.empty() || !offset_error.empty())) {
                 ++cache.stats_.offset_checks;
                 ++record.offsets.checks;
-                record.offsets.ms += std::max(0.0, ms);
+                record.offsets.ms += std::max(0.0, replay_ms);
                 for (const auto& o : offsets) {
                     record.offsets.region += static_cast<double>(o.region);
                     record.offsets.pool += static_cast<double>(o.pool);
@@ -1761,13 +1767,13 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             spdlog::warn("[plan] family={} op={} cuda={} {}: the static offset plan is defective (E23, measured, not "
                          "used): {}", request.key.family(), request.key.op(), request.key.cuda_index(),
                          request.detail, bounded_text(offset_error, 400));
-        if (!settle_due && !threw.empty()) {
-            // (no settle verdict was asked: the answer stands; the offsets could not be checked, said)
-            spdlog::warn("[plan] family={} op={} cuda={} {}: the offsets' every-pass replay threw ({}): not checked",
+        if (failed_said)
+            // (no settle verdict was asked: the answer stands; the offsets could not be checked)
+            spdlog::warn("[plan] family={} op={} cuda={} {}: the offsets' every-pass replay {}: not checked",
                          request.key.family(), request.key.op(), request.key.cuda_index(), request.detail,
-                         bounded_text(threw, 400));
-            threw.clear();
-        }
+                         !threw.empty() ? "threw (" + bounded_text(threw, 400) + ")"
+                                        : std::string("does not apply where the answer did"));
+        if (!settle_due) threw.clear();
         if (!settle_diff.empty()) {
             settle_diff += " (" + std::to_string(answer_skipped) + " passes skipped)";
             verify = {TraceReason::SettleCheck, settle_diff};   // (said once, by the discard that follows)

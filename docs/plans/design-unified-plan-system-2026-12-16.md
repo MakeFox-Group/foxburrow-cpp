@@ -1073,8 +1073,12 @@ item 6 (the embedder, served only by burrows not yet on this build).
       offsets the run takes must be checked for the bindings it runs (per memo key, as the settle check is), not
       once a variant. SECOND AUDIT (b0b51773), fixed: the bucketed packing met a long-lived item once per shared
       bucket (a pair is now met in the bucket of the later birth only); mean_ms divided a non-settle sum by every
-      check (every check timed now); the once-a-variant claim was spent by a check that checked nothing (given
-      back); a rotation's copies are at most its class's passes. No overlap path was found.
+      check (every check timed now); the once-a-variant claim was spent by a check whose replay threw or did not
+      apply (given back once; a variant with nothing to check keeps it); a rotation's copies are at most its
+      class's passes. No overlap path was found. THIRD AUDIT (41d68732, 8b4f2602), fixed: a failure that repeats
+      was paid on every answer (given back once only, counted as `failed`, said at each doubling); the timing
+      held the settle comparison (the replay alone now); a settle check now takes the claim (its replay is the
+      variant's check).
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.

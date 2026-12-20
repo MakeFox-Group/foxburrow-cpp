@@ -8414,7 +8414,7 @@ void handle_one_request(
                                                          {"reused_passes", t.replay_reused_mean},
                                                          {"cycled_passes", t.replay_cycled_mean}}},
                                         // (per check, over its checked simulations: means)
-                                        {"offsets", {{"checks", t.offsets.checks}, {"errors", t.offsets.errors},
+                                        {"offsets", {{"checks", t.offsets.checks}, {"errors", t.offsets.errors}, {"failed", t.offsets.failed},
                                                      {"mean_region_mib", per_check(t.offsets, t.offsets.region) / 1048576.0},
                                                      {"mean_pool_mib", per_check(t.offsets, t.offsets.pool) / 1048576.0},
                                                      {"mean_peak_mib", per_check(t.offsets, t.offsets.peak) / 1048576.0},

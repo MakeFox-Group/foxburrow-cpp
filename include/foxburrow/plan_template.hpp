@@ -269,9 +269,14 @@ public:
     // E23's measurement: true for the first caller only, so a variant's static offsets are checked by one
     // every-pass replay (its first fresh answer), besides the settle checks that replay every pass anyway.
     bool claim_offset_check() const noexcept { return !offsets_claimed_.exchange(true, std::memory_order_relaxed); }
-    // A claimed check that checked nothing (its replay threw or did not apply): the next fresh answer checks.
-    void release_offset_check() const noexcept { offsets_claimed_.store(false, std::memory_order_relaxed); }
-    mutable std::atomic<bool> offsets_claimed_{false};
+    // A claimed check that checked nothing (its replay threw or did not apply): given back once, so the next fresh
+    // answer checks; a second such failure keeps the claim (a failure that repeats is counted, never paid for on
+    // every answer).
+    void release_offset_check() const noexcept {
+        if (!offsets_released_.exchange(true, std::memory_order_relaxed))
+            offsets_claimed_.store(false, std::memory_order_relaxed);
+    }
+    mutable std::atomic<bool> offsets_claimed_{false}, offsets_released_{false};
 
     // Serialisation support (plan_store.hpp).
     PlanVariant() = default;

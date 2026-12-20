@@ -1132,6 +1132,11 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   (ltx_pipeline.cpp:1133, 1185) call torch::randn_like, which plan_rules.cpp did not list. A fresh tensor of its
   input's sizes, as empty_like: added to like_factory's list. (The other samplers draw through sampler.cpp's
   randn_like_gen, which calls randn with the sizes.) Closes on 0 such discards on the fixed build.
+  AUDIT of 6ff6fe7d: both overloads (with and without a generator) reach the rule as aten::randn_like, which
+  reads input 0 only; to confirm on glucose: the generator overload on a meta tensor traces (no rule failure, no
+  R1 mismatch). Its sweep for other unruled random operators found only at::randint in train_autograd.cpp's
+  kernel self-test and uniform_ in train_state.cpp's adapter initialisation: neither runs under a plan trace
+  (real tensors), so neither needs a rule.
 - [ ] **E25** (FOUND 12-19 22:39 on glucose, build d08fc15b; FIX 078e1231, built with step 8): every SDXL
   vae_decode template was discarded ("operator aten::round_ has no shape rule", 116 lines in the first minutes),
   so the keys fell back to exact traces. `unit_to_bytes` (E23 7a) rounds in place, and plan_rules.cpp listed

@@ -846,6 +846,26 @@ item 6 (the embedder, served only by burrows not yet on this build).
       size first; an exact pass only where it pays, measured on the 195 traces E21 kept); (3) the run's mismatch
       rule (an allocation the plan did not have, or of another size: the fallback region of item E21's analysis,
       bounded and counted, never a silent overdraft).
+  - **MEASURED 12-19 20:30: greedy offsets on the 195 E21 traces** (`tools/testset/plan_paths/offset_pack.py`, the
+    same structure traces E21 replayed; each op's largest trace; MiB): live peak (the floor) / today's never-split
+    pool at the 4x bound / greedy-by-size offsets (largest first, lowest offset clear of every allocation alive at
+    the same time):
+
+    | op | allocations | live peak | 4x pool | greedy |
+    |---|---|---|---|---|
+    | sdxl_vae_decode_final | 238 | 3697 | 6406 | 4313 |
+    | anima_vae_decode | 311 | 1965 | 5113 | 2144 |
+    | sdxl_vae_encode_hires | 394 | 2616 | 3537 | 3128 |
+    | ltx_vae_decode | 208 | 835 | 1470 | 953 |
+    | sdxl_esrgan | 986 | 620 | 1050 | 620 |
+    | sdxl_text_encode | 1832 | 2 | 5 | 3 |
+
+    On these, the pools fall from 17,581 to 11,161 MiB (-36%), against 9,735 live: greedy is 0-17% over the live
+    peak where the pool is 26-160% over. Not packed by this script (over 20,000 allocations, the loop traces:
+    sdxl_denoise_base 51,933, h3_vae_decode 45,350, anima_dit_sample 30,755, sdxl_denoise_hires 28,606): they are
+    the loops the template extrapolates, so they wait for the periodic model (part 1). To read before relying on
+    them: the ltx rows (text_encode, dit_sample, connect) come out equal in all three columns, so their traces may
+    carry allocations never freed (weights) or none freed in the trace's window.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records
     a minute with a 40-frame backtrace each during MOSS job 35634669's dit_sample (21 minutes, 72,459
     records). The trace is off again (conf restored from the copy taken before it); glucose restarted at

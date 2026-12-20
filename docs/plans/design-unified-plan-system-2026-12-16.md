@@ -976,8 +976,51 @@ item 6 (the embedder, served only by burrows not yet on this build).
     copies (`stage_resource_plan.cpp`, the framework's transfer of a stage's inputs, outside the stage's code)
     and the tagger's input copies, read next.
   - E23 work, in order:
-    - [ ] 7a `upscale_picture`: one body for the four upscale stages, traced whole; the hand formulas deleted.
-    - [ ] 7b the tagger's and the generic input copies: traced, or shown to lie outside the execution pool.
+    - [x] ~~7a `upscale_picture`: one body for the four upscale stages, traced whole; the hand formulas deleted.~~
+      d08fc15b (written; built with the next round). Also, by the duplication rule: `pixel_encoding` holds THE
+      picture conversions, now used by the SDXL decode and hires encode, the four finalize stages (Anima, MOSS,
+      Z-Image, Flux2: their pack plan is one float copy, exact, where it was 1 or 3), birefnet and hydra35; host
+      pictures upload as bytes and convert on the card (a third of the PCIe bytes). jtp3's x255 conversion
+      truncates where the others round (the reference's preprocessing): left as it is, not the same conversion.
+    - [x] ~~7b the tagger's and the generic input copies.~~ READ 12-19 23:1x: both are uploads of a stage's inputs
+      at two known points (`copy_stage_tensor`, reached from `take_or_cached` inside the run; the tagger's
+      `tagger_kind.cpp:67-69`), and the plan already budgets them apart from the workspace (`input_copy_bytes`,
+      per input, aligned). DECISION: they stay outside the offset region; step 9 serves them from the plan's
+      input-copy span, marked at those two points by a scope the arena reads, so they neither enter the region
+      nor count as run-only. The finalize stages' pack plan (`image_pack_resource_plan`) is computed, not
+      traced: its sequence is two allocations (the clamped copy, the bytes), declared with it for step 8.
+    - **DESIGN 8-10 (12-19 23:3x; code read: plan_template.hpp's Program, plan_access.cpp's plan_repeat).**
+      The offsets are computed on the PROGRAM a variant compiles, not on a trace: the program already holds
+      what an offset model needs, per body its allocations and frees in order (ProgramOp), each free's
+      allocation located by a ProgramRef (the same pass, k passes back, a pass from the start or the end), and
+      per loop its head bodies, one middle body, its tail bodies and `kept` (middle allocations never freed in
+      the loop). An evaluation already evaluates each site's bytes; the offsets follow from those numbers and
+      the structure, in time linear in the program (never in the passes):
+      - A body without loops: greedy by size, ties by birth (decision 1), over its allocations' lifetimes in
+        the body's order.
+      - A loop is one block in its parent body, alive from its first pass's first allocation to its last
+        pass's last free; inside it, the middle body is packed ONCE and its offsets serve every middle pass,
+        by the lifetime class of each allocation: (a) freed in the same pass: packed into the pass's
+        region; (b) freed k passes later (carried state): k + 1 copies used in rotation, copy p mod (k + 1) in
+        pass p -- modulo variable expansion (Lam, PLDI 1988), the software form of the rotating register
+        file of the polycyclic machine and Rau's modulo scheduling: a value alive across k iterations needs
+        k + 1 distinct homes, no more; (c) kept (never freed in the loop): a span of count x size after the
+        rotation, pass p's at base + p x size (the evaluator's `extrapolate` is this growth). Head and tail
+        passes are bodies of their own, packed as straight line around the middle's block.
+      - Nesting: a loop inside a middle body is a block of that body, packed the same way, recursively.
+      This hierarchy costs some of flat greedy's sharing across a loop's edge; measured before it is kept
+      (step 11 compares it with offset_pack.py's flat greedy on the same traces).
+      - Run side (9): `fb::plan_repeat` runs in the run as a plain loop; it tells the arena's stage cursor
+        where a loop begins, where each pass ends and where the loop ends (a thread-local hook, read only
+        when the stage has an offset plan), so the run walks the same program: within a body an allocation
+        equal in size to the next planned one, or one within a short window ahead, takes it (the
+        resynchronising rule measured at 99.2-100%); any other is run-only and goes to the fallback span; a
+        free returns its range to the stream-event rule of decision 5.
+      Sources: Lam, "Software Pipelining: An Effective Scheduling Technique for VLIW Machines", PLDI 1988
+      (modulo variable expansion); Rau, "Iterative Modulo Scheduling", MICRO 1994 (doi 10.1145/192724.192731);
+      Relax (arXiv:2311.02103) for symbolic-size planning; the 2023 MLSys "Safe Optimized Static Memory
+      Allocation for Parallel Deep Learning" for fixed offsets with concurrency (no-overlap constraints only
+      where streams can race, decision 5's rule).
     - [ ] 8 the offset plan in C++: sequence numbers, greedy by size with ties by birth, stored per variant.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
@@ -5158,6 +5201,11 @@ E23 (static offset planning, 12-19):
 - TelaMalloc: Efficient On-Chip Memory Allocation for Production Machine Learning Accelerators (2022): https://www.researchgate.net/publication/366487683_TelaMalloc_Efficient_On-Chip_Memory_Allocation_for_Production_Machine_Learning_Accelerators
 - "Memory Planning for Deep Neural Networks", University of Chicago, arXiv:2203.00448: https://arxiv.org/pdf/2203.00448
 - DATE 2026 paper adopting idealloc: https://past.date-conference.com/proceedings-archive/2026/DATA/8009.pdf
+- Lam, Software Pipelining: An Effective Scheduling Technique for VLIW Machines, PLDI 1988 (modulo variable
+  expansion): https://fg-kastens.cs.uni-paderborn.de/lehre/pgrekonf/seminar/Lam1988.pdf
+- Rau, Iterative Modulo Scheduling, MICRO 1994: https://dx.doi.org/10.1145/192724.192731
+- Safe Optimized Static Memory Allocation for Parallel Deep Learning, MLSys 2023:
+  https://proceedings.mlsys.org/paper_files/paper/2023/file/676d8419c61f299feb88c28b40edd3b1-Paper-mlsys2023.pdf
 - XLA buffer assignment (whole-module liveness and offsets): https://openxla.org/xla/architecture ;
   TFLite arena planner (every subgraph tensor): https://github.com/tensorflow/tensorflow/blob/master/tensorflow/lite/arena_planner.cc
 1. PyTorch dynamic shapes (ShapeEnv, guards, ValueRanges, 0/1 specialisation):

@@ -240,6 +240,15 @@ void bus_transfer(int source, int destination, bool strided, std::chrono::millis
 
 void transfers(const std::vector<int>& devices, std::chrono::milliseconds timeout) {
     if (devices.size() < 2) throw std::runtime_error("transfer coverage requires two configured devices");
+    fb::Arena::CarveRequest request;
+    request.capacity = std::size_t(256) << 20;
+    request.lanes = 1;
+    request.lane_band = std::size_t(16) << 20;
+    request.job_band = std::size_t(16) << 20;
+    request.workspace = std::size_t(16) << 20;
+    request.pool_reserve = std::size_t(16) << 20;
+    for (const auto& outcome : fb::FbCudaAllocator::carve_all(request, devices))
+        if (!outcome.ok) throw std::runtime_error("transfer arena carve failed: " + outcome.detail);
     const auto expected = torch::arange(1048583, torch::TensorOptions().dtype(torch::kInt32));
     fb::AllocOwnerScope owner("transfer_check");
     fb::LifetimeScope lifetime(fb::Lifetime::Job);
@@ -293,20 +302,12 @@ int main(int argc, char** argv) {
             foxburrow::hold_card_for_tool(card);   // (a card held elsewhere: said, exit 2, as every tool)
             cards.push_back(card);
         }
-        // The daemon's allocator, installed and carved before any CUDA work, as every GPU check does: the checks
-        // below allocate through it (installed only for the transfers, the earlier checks' tensors went through
-        // PyTorch's own allocator, which then refused them: "Invalid device argument: did you call init?").
+        // The daemon's allocator, installed before any CUDA work, as every GPU check does: the checks below allocate
+        // through it (installed only for the transfers, the earlier checks' tensors went through PyTorch's own
+        // allocator, which then refused them: "Invalid device argument: did you call init?"). The cards are carved
+        // only for the transfers: the ownership checks run on uncarved cards on purpose.
         fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
         fb::FbCudaAllocator::set_serve_weights(true);
-        fb::Arena::CarveRequest request;
-        request.capacity = std::size_t(256) << 20;
-        request.lanes = 1;
-        request.lane_band = std::size_t(16) << 20;
-        request.job_band = std::size_t(16) << 20;
-        request.workspace = std::size_t(16) << 20;
-        request.pool_reserve = std::size_t(16) << 20;
-        for (const auto& outcome : fb::FbCudaAllocator::carve_all(request, cards))
-            if (!outcome.ok) throw std::runtime_error("arena carve failed: " + outcome.detail);
         for (const int index : cards) {
             dev = index;
             cudaDeviceProp props{};

@@ -25,36 +25,57 @@ std::size_t checked_sum(std::size_t a, std::size_t b) {
     return a + b;
 }
 
-// One item a body packs: a home instance class (times its multiplicity) or a child loop's block.
+// One item a body packs: a home instance class (times its multiplicity), a child loop's block, or one copy of a
+// carried class on a loop's cyclic window (decision 10a). Its lifetime is one or more spans of op positions
+// (inclusive): one in a body; one a copy in a window, where a carried arc that wraps is two.
 struct Item {
     std::size_t bytes = 0;
-    std::uint32_t birth = 0, death = 0;   // op positions in the body, inclusive
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
     std::size_t offset = 0;
+    std::uint64_t seen = 0;   // (pack's visit mark)
+    std::uint32_t birth() const { return spans.front().first; }
 };
 
-// Greedy by size, ties by birth (E23 decision 1): each item at the lowest offset clear of every placed item
-// alive at the same time. Placed items are indexed by time buckets (a body's op positions split into at most 256),
-// so an item scans only the items whose lifetimes can meet its own (the measurement script's index,
-// offset_pack.py), not every item placed. Returns the extent.
+std::unique_ptr<Item> item_of(std::size_t bytes, std::uint32_t birth, std::uint32_t death) {
+    auto item = std::make_unique<Item>();
+    item->bytes = bytes;
+    item->spans.emplace_back(birth, death);
+    return item;
+}
+
+bool meet(const Item& a, const Item& b) {
+    for (const auto& [a0, a1] : a.spans)
+        for (const auto& [b0, b1] : b.spans)
+            if (a0 <= b1 && b0 <= a1) return true;
+    return false;
+}
+
+// Greedy by size, ties by birth (E23 decision 1): each item at the lowest offset clear of every placed item whose
+// spans meet its own. Placed items are indexed by time buckets (the positions split into at most 256), so an item
+// scans only the items that can meet it (the measurement script's index, offset_pack.py), each once (a visit mark).
+// Returns the extent.
 std::size_t pack(std::vector<Item*>& items) {
     std::stable_sort(items.begin(), items.end(), [](const Item* a, const Item* b) {
-        return a->bytes != b->bytes ? a->bytes > b->bytes : a->birth < b->birth;
+        return a->bytes != b->bytes ? a->bytes > b->bytes : a->birth() < b->birth();
     });
     std::uint32_t span = 1;
-    for (const auto* item : items) span = std::max(span, item->death + 1);
+    for (const auto* item : items)
+        for (const auto& [lo, hi] : item->spans) span = std::max(span, hi + 1);
     const std::uint32_t width = std::max<std::uint32_t>(1, (span + 255) / 256);
-    std::vector<std::vector<const Item*>> buckets((span + width - 1) / width);
+    std::vector<std::vector<Item*>> buckets((span + width - 1) / width);
     std::vector<std::pair<std::size_t, std::size_t>> busy;
     std::size_t extent = 0;
+    std::uint64_t round = 0;
     for (auto* item : items) {
         busy.clear();
-        // (a pair of overlapping lifetimes is met once: in the bucket where the later of the two births falls,
-        //  which both cover; a long-lived item listed in every bucket is not met once a bucket)
-        for (auto bucket = item->birth / width; bucket <= item->death / width; ++bucket)
-            for (const auto* other : buckets[bucket])
-                if (other->birth <= item->death && item->birth <= other->death &&
-                    std::max(other->birth, item->birth) / width == bucket)
-                    busy.emplace_back(other->offset, other->offset + other->bytes);
+        ++round;
+        for (const auto& [lo, hi] : item->spans)
+            for (auto bucket = lo / width; bucket <= hi / width; ++bucket)
+                for (auto* other : buckets[bucket]) {
+                    if (other->seen == round) continue;
+                    other->seen = round;
+                    if (meet(*item, *other)) busy.emplace_back(other->offset, other->offset + other->bytes);
+                }
         std::sort(busy.begin(), busy.end());
         std::size_t at = 0;
         for (const auto& [lo, hi] : busy) {
@@ -64,7 +85,9 @@ std::size_t pack(std::vector<Item*>& items) {
         item->offset = at;
         extent = std::max(extent, checked_sum(at, item->bytes));
         if (!item->bytes) continue;
-        for (auto bucket = item->birth / width; bucket <= item->death / width; ++bucket) buckets[bucket].push_back(item);
+        for (const auto& [lo, hi] : item->spans)
+            for (auto bucket = lo / width; bucket <= hi / width; ++bucket)
+                if (buckets[bucket].empty() || buckets[bucket].back() != item) buckets[bucket].push_back(item);
     }
     return extent;
 }
@@ -108,7 +131,14 @@ private:
     // per body: the home items packed in it
     std::vector<std::vector<std::unique_ptr<Item>>> body_items_;
     std::vector<std::pair<std::pair<std::uint32_t, std::size_t>, Item*>> home_items_;   // (site, rule) -> item
-    std::vector<std::vector<std::pair<std::uint32_t, std::size_t>>> rotating_rules_;   // per loop: (site, rule)
+    // per loop: its carried classes (the site, its rule, the free that ends them, k)
+    struct Carried {
+        std::uint32_t site = 0;
+        std::size_t rule = 0;
+        std::uint32_t free_body = 0, free_op = 0;
+        std::int64_t k = 0;
+    };
+    std::vector<std::vector<Carried>> rotating_rules_;
     std::vector<std::uint64_t> covered_;   // per site: instances its rules cover
 
     OffsetRule& rule_at(const std::pair<std::uint32_t, std::size_t>& at) { return plan_.rules[at.first][at.second]; }
@@ -344,11 +374,10 @@ private:
             rule.kind = OffsetRule::Kind::Home;
             rule.depth = shared;
             const auto m = multiplicity(t.passes, shared);
-            auto item = std::make_unique<Item>();
-            item->bytes = checked_product(rule.unit, m);
-            item->birth = position_in(home, site_body_[site], site_op_[site]);
-            item->death = position_in(home, free_body, op);
-            if (item->death < item->birth) throw std::logic_error("plan offsets: a free before its allocation");
+            const auto birth = position_in(home, site_body_[site], site_op_[site]);
+            const auto death = position_in(home, free_body, op);
+            if (death < birth) throw std::logic_error("plan offsets: a free before its allocation");
+            auto item = item_of(checked_product(rule.unit, m), birth, death);
             rules.push_back(std::move(rule));
             home_items_.push_back({{site, rules.size() - 1}, item.get()});
             body_items_[home].push_back(std::move(item));
@@ -371,7 +400,7 @@ private:
         // (one area per class: two classes of one site alive in one pass are numbered each from its own range,
         //  so a shared area would give both index 0)
         rules.push_back(std::move(rule));
-        rotating_rules_[node].push_back({site, rules.size() - 1});
+        rotating_rules_[node].push_back({site, rules.size() - 1, free_body, op, carried});
     }
 
     // Sites with instances no free covers (never freed: outputs, or kept to the stage's end) get a home at the
@@ -391,10 +420,9 @@ private:
             rule.kind = OffsetRule::Kind::Home;
             rule.depth = 0;
             rule.unit = bytes_(site);
-            auto item = std::make_unique<Item>();
-            item->bytes = checked_product(rule.unit, multiplicity(rule.passes, 0));
-            item->birth = position_in(kRoot, site_body_[site], site_op_[site]);
-            item->death = static_cast<std::uint32_t>(p_.bodies[kRoot].size());
+            auto item = item_of(checked_product(rule.unit, multiplicity(rule.passes, 0)),
+                                position_in(kRoot, site_body_[site], site_op_[site]),
+                                static_cast<std::uint32_t>(p_.bodies[kRoot].size()));
             plan_.never_freed = checked_sum(plan_.never_freed, item->bytes);
             auto& rules = plan_.rules[site];
             rules.push_back(std::move(rule));
@@ -409,35 +437,100 @@ private:
         return body;
     }
 
-    // A body's region: its child loops' blocks and its home items, packed together.
-    std::size_t pack_body(std::uint32_t body) {
+    // A body's region: its child loops' blocks and its home items, packed together. With `window` (decision 10a,
+    // the loop's middle body and u = window->copies), every block and item occupies its span in each of the u
+    // copies of the body at one offset, and the window's carried arcs are packed with them.
+    struct Window {
+        std::int64_t copies = 1;
+        std::vector<std::unique_ptr<Item>> arcs;
+    };
+    std::size_t pack_body(std::uint32_t body, Window* window = nullptr) {
         std::vector<Item*> items;
         std::vector<std::unique_ptr<Item>> blocks;
         std::vector<std::uint32_t> block_nodes;
         const auto& ops = p_.bodies[body];
         for (std::uint32_t j = 0; j < ops.size(); ++j) {
             if (ops[j].kind != ProgramOp::Kind::Loop || count(ops[j].a) == 0) continue;
-            auto block = std::make_unique<Item>();
-            block->bytes = pack_loop(ops[j].a);
-            block->birth = block->death = j;
+            blocks.push_back(item_of(pack_loop(ops[j].a), j, j));
             block_nodes.push_back(ops[j].a);
-            blocks.push_back(std::move(block));
         }
         for (auto& b : blocks) items.push_back(b.get());
         for (auto& item : body_items_[body]) items.push_back(item.get());
+        if (window) {
+            const auto length = static_cast<std::uint64_t>(ops.size()) + 1;
+            for (auto* item : items) {
+                const auto [birth, death] = item->spans.front();
+                item->spans.clear();
+                for (std::int64_t c = 0; c < window->copies; ++c)
+                    item->spans.emplace_back(window_position(length, c, birth), window_position(length, c, death));
+            }
+            for (auto& arc : window->arcs) items.push_back(arc.get());
+        }
         const auto extent = pack(items);
         for (std::size_t i = 0; i < blocks.size(); ++i) plan_.loop_offset[block_nodes[i]] = blocks[i]->offset;
         return extent;
     }
+    static std::uint32_t window_position(std::uint64_t length, std::int64_t copy, std::uint64_t position) {
+        const auto at = static_cast<std::uint64_t>(copy) * length + position;
+        if (at > std::numeric_limits<std::uint32_t>::max()) throw std::range_error("plan offsets: a window too long");
+        return static_cast<std::uint32_t>(at);
+    }
 
-    // A loop's block: the largest of its reached pass bodies' regions, then its rotation areas.
+    // A loop's block: the largest of its reached pass bodies' regions (the middle body packed with its carried
+    // classes on its cyclic window, decision 10a), then the rotation areas of the carried classes made or ended
+    // outside the middle body.
     std::size_t pack_loop(std::uint32_t node) {
+        const auto& loop = p_.loops[node];
+        const auto middle = loop.has_middle ? loop.bodies.at(loop.head) : kNoIndex;
+        // the middle-to-middle carried classes and the window's copies: the largest k + 1
+        Window window;
+        std::vector<const Carried*> in_window;
+        if (middle != kNoIndex && reached_[middle])
+            for (const auto& c : rotating_rules_[node]) {
+                const auto depth = plan_.rules[c.site][c.rule].depth;
+                if (ancestor(site_body_[c.site], depth) != middle || ancestor(c.free_body, depth) != middle) continue;
+                in_window.push_back(&c);
+                window.copies = std::max(window.copies, c.k + 1);
+            }
+        std::vector<std::vector<Item*>> arcs_of(in_window.size());
+        if (!in_window.empty()) {
+            const auto length = static_cast<std::uint64_t>(p_.bodies[middle].size()) + 1;
+            const auto total = static_cast<std::uint64_t>(window.copies) * length;
+            for (std::size_t i = 0; i < in_window.size(); ++i) {
+                const auto& c = *in_window[i];
+                const auto& rule = plan_.rules[c.site][c.rule];
+                const auto made = position_in(middle, site_body_[c.site], site_op_[c.site]);
+                const auto freed = position_in(middle, c.free_body, c.free_op);
+                for (std::int64_t copy = 0; copy < window.copies; ++copy) {
+                    auto arc = std::make_unique<Item>();
+                    arc->bytes = rule.stride;
+                    const auto start = static_cast<std::uint64_t>(window_position(length, copy, made));
+                    const auto end = static_cast<std::uint64_t>(copy + c.k) * length + freed;
+                    if (end < total) {
+                        arc->spans.emplace_back(static_cast<std::uint32_t>(start), static_cast<std::uint32_t>(end));
+                    } else {
+                        arc->spans.emplace_back(static_cast<std::uint32_t>(start), static_cast<std::uint32_t>(total - 1));
+                        arc->spans.emplace_back(0u, static_cast<std::uint32_t>(end - total));
+                    }
+                    arcs_of[i].push_back(arc.get());
+                    window.arcs.push_back(std::move(arc));
+                }
+            }
+        }
         std::size_t region = 0;
-        for (const auto body : p_.loops[node].bodies)
-            if (reached_[body]) region = std::max(region, pack_body(body));
+        for (const auto body : loop.bodies)
+            if (reached_[body])
+                region = std::max(region, pack_body(body, body == middle && !in_window.empty() ? &window : nullptr));
+        for (std::size_t i = 0; i < in_window.size(); ++i) {
+            auto& rule = plan_.rules[in_window[i]->site][in_window[i]->rule];
+            rule.copies = window.copies;
+            rule.copy_offset.clear();
+            for (const auto* arc : arcs_of[i]) rule.copy_offset.push_back(arc->offset);
+        }
         auto at = region;
-        for (const auto& [site, index] : rotating_rules_[node]) {
-            auto& rule = plan_.rules[site][index];
+        for (const auto& c : rotating_rules_[node]) {
+            auto& rule = plan_.rules[c.site][c.rule];
+            if (!rule.copy_offset.empty()) continue;   // (on the window)
             rule.offset = at;
             at = checked_sum(at, checked_product(rule.stride, static_cast<std::size_t>(rule.copies)));
         }
@@ -474,7 +567,9 @@ std::size_t OffsetPlan::offset(std::uint32_t site, std::span<const std::int64_t>
         if (rule.kind == OffsetRule::Kind::Rotating) {
             const auto pass = passes[rule.depth - 1] - rule.rotation_base;
             const auto copy = ((pass % rule.copies) + rule.copies) % rule.copies;
-            at += static_cast<std::size_t>(copy) * rule.stride;
+            // (on a cyclic window each copy has its own offset; in a rotation area they follow one another)
+            if (!rule.copy_offset.empty()) at += rule.copy_offset.at(static_cast<std::size_t>(copy)) - rule.offset;
+            else at += static_cast<std::size_t>(copy) * rule.stride;
         }
         return at + rule.index(passes) * rule.unit;
     }

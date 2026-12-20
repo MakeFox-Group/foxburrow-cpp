@@ -40,6 +40,9 @@ struct OffsetRule {
     std::size_t stride = 0;
     std::int64_t copies = 1;
     std::int64_t rotation_base = 0;
+    // A carried class of the loop's middle body packed on its cyclic window (decision 10a): each copy's own offset
+    // in the block (then `offset` is unused); empty in a rotation area, where copies follow one another.
+    std::vector<std::size_t> copy_offset;
     bool matches(std::span<const std::int64_t> passes_now) const;
     // The instance's index among the class's (mixed radix over the levels below `depth`).
     std::size_t index(std::span<const std::int64_t> passes_now) const;

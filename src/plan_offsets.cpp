@@ -33,11 +33,7 @@ struct Item {
     std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
     std::size_t offset = 0;
     std::uint64_t seen = 0;   // (pack's visit mark)
-    std::uint32_t birth() const {
-        std::uint32_t first = std::numeric_limits<std::uint32_t>::max();
-        for (const auto& [lo, hi] : spans) first = std::min(first, lo);
-        return first;
-    }
+    std::uint32_t birth = 0;  // (pack's: its earliest span, set once before the sort)
 };
 
 std::unique_ptr<Item> item_of(std::size_t bytes, std::uint32_t birth, std::uint32_t death) {
@@ -59,8 +55,12 @@ bool meet(const Item& a, const Item& b) {
 // scans only the items that can meet it (the measurement script's index, offset_pack.py), each once (a visit mark).
 // Returns the extent.
 std::size_t pack(std::vector<Item*>& items) {
+    for (auto* item : items) {
+        item->birth = std::numeric_limits<std::uint32_t>::max();
+        for (const auto& [lo, hi] : item->spans) item->birth = std::min(item->birth, lo);
+    }
     std::stable_sort(items.begin(), items.end(), [](const Item* a, const Item* b) {
-        return a->bytes != b->bytes ? a->bytes > b->bytes : a->birth() < b->birth();
+        return a->bytes != b->bytes ? a->bytes > b->bytes : a->birth < b->birth;
     });
     std::uint64_t span = 1;
     for (const auto* item : items)
@@ -407,6 +407,7 @@ private:
             OffsetRule rule;
             std::uint64_t total = 1;
             for (const auto node : plan_.site_loops[site]) {
+                // (the site's body is set: checked above)
                 const auto range = passes_running(node, body_on_path(site, node));
                 if (range.first > range.second) { total = 0; break; }
                 rule.passes.push_back(range);
@@ -538,9 +539,14 @@ private:
         // every body's items and child blocks, with a span in each of its slots
         std::vector<Item*> items;
         Blocks blocks;
-        // (each body's slots listed once, in the slots' order: linear in the slots)
-        std::map<std::uint32_t, std::vector<std::uint32_t>> slots_of;
-        for (const auto& slot : slots) slots_of[slot.body].push_back(slot.base);
+        // (each body's slots listed once, the bodies in the order of their first slot: linear in the slots)
+        std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> slots_of;
+        std::map<std::uint32_t, std::size_t> body_entry;
+        for (const auto& slot : slots) {
+            const auto [at, fresh] = body_entry.try_emplace(slot.body, slots_of.size());
+            if (fresh) slots_of.emplace_back(slot.body, std::vector<std::uint32_t>{});
+            slots_of[at->second].second.push_back(slot.base);
+        }
         for (const auto& [body, bases] : slots_of) {
             if (!reached_[body]) throw std::logic_error("plan offsets: a pass runs a body the walk did not reach");
             const auto first_new = items.size();

@@ -7,12 +7,12 @@
 //
 // Computed on a variant's PROGRAM for one evaluation's numbers (the site bytes and loop counts), in time linear in
 // the program and its carry distances (an exact loop's passes are its bodies; the window and the peeled passes
-// are bounded by the largest k of its references), never in a middle's pass count:
-// a body is packed greedy by size, ties by birth; a loop is one block in its
-// parent body, its passes laid on one axis (decision 10c: head and tail passes and a peeled prologue and epilogue
-// of middle passes each a slot, the steady middle folded onto u window slots, Rau, Schlansker and Tirumalai 1992),
-// its middle-to-middle carried state rotating through u copies (modulo variable expansion, Lam 1988), and an
-// instance freed outside its own body is placed in the body of its free, times the passes it stands for.
+// are bounded by the largest k of its references), never in a middle's pass count: a body is packed greedy by
+// size, ties by birth; a loop is one block in its parent body, its passes laid on one axis (decision 10c: head and
+// tail passes and a peeled prologue and epilogue of middle passes each a slot, the steady middle folded onto u
+// window slots, Rau, Schlansker and Tirumalai 1992), its middle-to-middle carried state rotating through u copies
+// (modulo variable expansion, Lam 1988), and an instance freed outside its own body is placed in the body of its
+// free, times the passes it stands for.
 
 #include "foxburrow/plan_template.hpp"
 

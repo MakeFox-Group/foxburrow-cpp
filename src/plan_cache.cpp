@@ -1358,10 +1358,10 @@ struct PlanEnd {
 
 // The word a request that ended in `e` is counted under (E28 audits 2-5): what its caller recovers from is
 // named apart from errors, so "threw" is a failure and the answer share's denominator can leave the rest out.
-// "unprepared" is a stage planned before its weights or allocation where its caller asks again: planned ahead of
-// its inputs (PlanAheadScope; AheadAllocationRefused is only thrown there), or a coverage probe that came before
-// the stage's preparation or after it was released (scheduler_driver's `not_prepared`). A stage that is never
-// prepared would repeat it: GET /plan's `probes` and `ahead` count `not_prepared` per op, where it shows. An ordinary job's build
+// "unprepared" is a stage planned before its weights or allocation where its caller asks again: planned ahead
+// of its inputs (PlanAheadScope; AheadAllocationRefused is only thrown there), or a coverage probe that came
+// before the stage's preparation or after it was released (scheduler_driver's `not_prepared`). A stage that is
+// never prepared would repeat it: GET /plan's `probes` and `ahead` count `not_prepared` per op, where it shows. An ordinary job's build
 // that meets unprepared weights is a defect (scheduler_driver classes and says it): "threw".
 std::string_view end_word(const std::exception& e) {
     if (dynamic_cast<const PlanProbeRefused*>(&e)) return {};   // (a refusal: `probes` counts it)
@@ -1948,8 +1948,9 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
             else if (!settle_diff.empty()) answer.reset();
             if (!answer) throw;
             // (a build made ahead, or a coverage probe, whose trace met unprepared weights: nothing unverified is
-            //  answered or remembered for it, and no warning; the stage is planned, the probe's sizes asked, when
-            //  it is ready (end_word's "unprepared"))
+            //  answered or remembered for it, and no warning; its caller asks again (scheduler_driver: the ahead
+            //  build when the stage is ready, the probe's sizes as `not_prepared`; end_word's "unprepared"). A
+            //  periodic check due on it is released (end_check above) and runs on a later request.)
             if ((PlanAheadScope::active() || PlanProbeScope::current()) &&
                 dynamic_cast<const PlannedBeforePreparation*>(&e))
                 throw;

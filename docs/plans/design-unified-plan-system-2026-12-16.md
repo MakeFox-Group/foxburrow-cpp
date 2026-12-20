@@ -1235,7 +1235,14 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   `VmmSpace::last_refusal_cause()` returns the cause with that breakdown, so the ladder's standing refusal line
   and the job's error both carry it. The job's error no longer says the stage exceeded its plan when the stage
   was inside it: "stage allocation refused by the execution plan on device N (requested B bytes) after reclaim:
-  <cause and breakdown>" (run_testset.py's failure pattern follows); (2) research and design how a weight load's granule cost enters its plan and
+  <cause and breakdown>" (run_testset.py's failure pattern follows); (1b) READ 12-20 14:xx: the MOSS text encoder's
+  layers are materialised one tensor at a time under Lifetime::Weights (qwen3_encoder.cpp
+  `materialize_diffusion_layers` -> `stream_load_qwen_layer`), each its own durable span from `va_take_locked_`;
+  GET /api/v1/vram/map shows the durable band in many live/unmapped runs on each card. Which part of the floor
+  passed the budget (this load's own edge granules, or the band's granule floor over every resident model) the
+  code cannot say and the live map does not carry (it shows committed and idle, not funded bytes against
+  funded granules per band). The figures are what (1) records; the root cause is decided from them, and part
+  (2) is designed from the cause, not guessed; (2) research and design how a weight load's granule cost enters its plan and
   its admission (candidates: the load takes one contiguous VA run for the whole model, so its cost is ceil(bytes)
   plus at most two edge granules, which the plan states; or admission forecasts the granule floor the load will
   reach from the band's free runs); (3) a targeted test that loads a many-tensor model into a fragmented durable

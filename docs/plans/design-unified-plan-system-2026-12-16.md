@@ -1288,6 +1288,17 @@ sdxl vae_encode 47%, sdxl vae_decode 43%, anima_vae_decode 42%, moss_vae_decode 
 rrdb 6% (172 of its 183 traces "no variant yet": the upscale keys are new with E23 7a's encodings and target). No
 rate is judgeable in half an hour; no item closed. Items 3, 4, 5, 8, 9, 11, 12 stay open.
 
+**P3 READING 12-20 01:13 local (glucose restarted 00:26 on 6cf3587f, the E27 build: a 47-minute window of prod
+traffic and the targeted sets).** GET /plan: settle_checks 5,006, differences 0, refusals 0, errors 0; offset_checks
+5,044, offset_errors 0; failures 0; 0 discards on every op; 0 `[plan]` warning or error lines; no probe failures, no
+forecast misses. keys 1,208, variants 1,405, traces 3,546. Template answer shares (answers over answers and traces),
+the store new with the build: tagger 100%, moss_dit_sample 90% (580 traces), moss_text_encode 77%, moss_dit_sample_hires
+73%, ltx_text_encode 64%, moss_vae_decode 48% (954 traces), moss_init_latent 44%, anima_vae_decode 42%, ltx_connect
+42%, sdxl vae_decode 40% (701), sdxl vae_encode 40%, upscale rrdb 26%, moss_hires_encode 23%, sdxl denoise_base 23%,
+denoise_hires 14%, ltx_vae_decode 12%, ltx_dit_sample 8%. No rate is judgeable in 47 minutes; no item closed. Items 3,
+4, 5, 8, 9, 11, 12 stay open; the next window is read after glucose runs hours unrestarted (no glucose restart is
+planned until E23's next build).
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

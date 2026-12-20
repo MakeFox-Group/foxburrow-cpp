@@ -1265,6 +1265,13 @@ item 6 (the embedder, served only by burrows not yet on this build).
         graph replay does not make in the pool: the window skips them as planned-but-unmade. plan_chunks and
         plan_tiles both run through plan_repeat, so plan_repeat is the cursor's one hook; at run time every pass
         runs (pass skipping is a Meta-trace rule only).
+      - 9a's MEMORY (found 12-20 18:0x writing 9.2): the memo holds 4,096 answers (GET /plan memo_entries at its
+        bound) and an OffsetPlan is O(sites) (moss_dit_sample: 10,501 instances), so offsets kept with every memo
+        answer could reach GBs. The two choices: (i) made per key at answer time and kept with the memo (memory),
+        or (ii) made when the stage starts from the answer's variant and numbers (time on the stage's path), the
+        check (the proof) done once per key and remembered as a proven key. The figures that decide it are
+        measured first: `mean_plan_ms` (plan_offsets alone) and `mean_rules` per op (1f084526), and moss_dit's
+        `multiplied_mib` for its remaining 10.5% (0922076a); built with c3c50cda.
       - 9 CODE, in order (each crossed off as written):
         - [ ] 9.1 a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.

@@ -696,7 +696,7 @@ item 6 (the embedder, served only by burrows not yet on this build).
   over). Every overdraft is a defect, as a discard is. Tabulated by boot over 12-17 13:32 to 12-19 10:00 (glucose):
   h3_text_encode (E22), moss_text_encode (E21), h3_dit_sample (1-16 MiB, 1-4 stages a boot on 12-17/18 builds;
   none on the 12-19 builds: re-read in the next window before it is closed as fixed).
-- [ ] **E21** (FOUND 12-19, OPEN) **moss_text_encode: the first run per card after a boot carves one 48 MiB
+- [x] **E21** (FOUND 12-19; CLOSED 12-19 19:40 by the P3 reading: 0 overdrafts in 13,177 stage runs on the 4x build) **moss_text_encode: the first run per card after a boot carves one 48 MiB
   workspace block more than its plan** (plan 274,726,912, peak 322,909,696; every later run fits at 272,913,408).
   Reading so far is in plan-missed-items 9.1's T2 findings: every large span is a W4A8 weight expanded to int8
   and its transposed copy; the extra block is the MLP's second projection's transposed copy, so a freed 48 MiB
@@ -826,7 +826,7 @@ item 6 (the embedder, served only by burrows not yet on this build).
   reading it came from was on a long-running daemon, where the unbounded reuse that caused E21 makes any
   stage's layout depend on what the run happened to allocate. E22 stays open until the P3 readings on the
   E21 build show no H3 overdraft.
-- [ ] **E22** (FOUND 12-19, OPEN) **h3_text_encode text-only: plans of 750-762 MiB are 170.2 MiB short, every
+- [x] **E22** (FOUND 12-19; CLOSED 12-19 19:40: 0 overdrafts in 13,177 stage runs, 48 H3 text encodes, on the 4x build) **h3_text_encode text-only: plans of 750-762 MiB are 170.2 MiB short, every
   time** (17 stages 12-18 10:28 to 12-19 09:34, cuda:0, peak 920-932 MiB). The stage holds three 250 MiB spans
   (262,144,000) and plans counting three (906-972 MiB) fit; those miss by 0.1-0.4 MiB, also a defect (a second,
   small term). Vision-path plans (800-1040) fit exactly, apart from one 189.5 MiB at plan 1012.8 (12-18 00:30). A
@@ -844,36 +844,35 @@ R3 traces each served by a further variant. (The reading's per-hour deltas acros
 counters restart with the daemon; it now reads one daemon's window at a time.) No item closed: items 3, 4, 5, 8, 9,
 11, 12 need hours of 0 discards with the trace rate settled on serving traffic, and E21/E22 are open defects.
 
-- [ ] **E23** (FOUND 12-19 19:15 local, P3 reading; OPEN, fix after the prod issues of the day) **The template
-  store is full: its fixed 2,048-entry bound evicts keys, and their next jobs trace again.** `plan_cache.cpp:843`
-  `kTemplateEntries = 2048` (beside `kMemoEntries = 4096`), a hand-set count against the rule "no fixed values".
-  GET /plan reads `keys: 2048` at every snapshot since 12-19 morning, and `h3_vae_decode`'s answered count FELL
-  over the 3-hour window (-1.1/h): an entry was evicted and its counters with it. So part of every op's "no
-  variant yet" traces is the same key traced again after eviction, not coverage filling, and the trace rates
-  cannot settle while the store churns. To read before the fix: entries' real bytes (variants, R3 tables) to
-  bound the store by the host memory it may use instead of a count; how many live keys serving traffic needs.
-  Items 3, 4, 5, 8, 9, 11 and 12 cannot close while this is open.
-
-**P3 READING 12-19 19:10 local (glucose daemon of 13:15 local on build f5c43eb3; rates over the last 3.0 h,
-16:09-19:09 local, serving traffic).** GET /plan at 01:09:52Z: settle_checks 70,134, differences 0, refusals 0,
-errors 0; failures 0; forecasts 0 misses; traces 34,855, evaluations 127,841, keys 2,048 (the bound: E23),
-variants 3,003. 0 discards on every op (the daemon's whole window, and the log's `[plan]` lines). Probe outcome
-`failed`: moss_ref_encode0 14, the probe that met its stage's released picture (fixed in 9700a2f3, not yet built:
-a missing prepared picture is PlannedBeforePreparation, counted `not_prepared`). Full traces per hour and template
-answer share, by op (last 3 h):
-- MOSS: dit_sample 355/h, 89% answered (R3 range 608, division 314, no variant applies 67, no variant yet 68);
-  hires_encode 326/h, 91%; init_latent 149/h, 94%; text_encode 186/h, 86%; vae_decode 1,072/h, 78% (R3 range
-  1,967, no variant yet 474, no variant applies 221, loop class 216); dit_sample_hires 22/h, 89%; ref_encode0
-  30/h, 54%; enhance_source 3/h, 38%.
-- SDXL: vae_decode 1,479/h, 72% (3,616 of the 4,436 are periodic checks); vae_encode 451/h, 68% (1,170
-  periodic); denoise_base 131/h, 44% (no variant yet 162, division 83, no variant applies 58); denoise_hires
-  33/h, 43% (no variant yet 85); text_encode 54/h, 48% (no variant yet 110); cohort_hires 8/h, cohort_base 2/h.
-- upscale/rrdb 254/h, 67% (620 periodic). Anima: vae_decode 47/h, 76%; dit_sample 4/h, 74%; init_latent and
-  text_encode under 5/h, mostly first traces. LTX and H3: under 5/h each except ltx_vae_decode 19/h (56%);
-  embed 3/h (periodic checks only); bgremove 100% answered.
-No item closed: 0 discards hold, but the trace rates have not settled, and with the store at its bound (E23)
-they cannot; E21, E22 and E23 are open. The day's engine fixes (9700a2f3, b6c3c864 and the E-series) are not yet
-on glucose: the build waits for the prod issues of 12-19 (the bot's upload hang and Telegram client fixes).
+- [x] ~~**E24** (12-19 19:15 local)~~ **WITHDRAWN 12-19 19:40: not a defect; my reading was wrong.** I read the
+  template store's fixed 2,048-entry bound (`plan_cache.cpp:843`, at its bound all day) as evicting keys that then
+  traced again, from `h3_vae_decode`'s answered count falling. Both parts were wrong. (1) My script summed every
+  field of `answered` (count, p50, p99 and max in ms) instead of `count`; read by count, no op's counters fall. (2)
+  An evicted key is read back from the disk store (`[caches] plan_disk_cache_gib`, on at 4 GiB on glucose) with its
+  variants and verification state (`Cache::entry`, `store::load`), so eviction costs a disk read, not a trace; and
+  the per-op counters (`op_records_`) are kept apart from the entries, so eviction never lowers them. The 2,048
+  bound is a memory cache over the disk store.
+**P3 READING 12-19 19:10 local, CORRECTED 19:40 (glucose daemon of 13:15 local, a build carrying E21's 4x
+reuse bound (e7c66a3c); rates over the last 2.8 h, 16:30-19:20 local, serving traffic; answers by `answered.count`).**
+GET /plan at 01:19:53Z: settle_checks 70,134, differences 0, refusals 0, errors 0; failures 0; forecasts 0 misses;
+traces 34,855, evaluations 127,841, keys 2,048 (a memory cache over the disk store: E24, withdrawn), variants
+3,003. 0 discards on every op (the daemon's whole window, and the log's `[plan]` lines). **Overdrafts: 0 in 13,177
+stage runs** since the 13:15 boot (`[execution-fit]` planned >= peak on every line), 48 of them H3 text encodes:
+E21 and E22 close on this. Probe outcome `failed`: moss_ref_encode0 14, the probe that met its stage's released
+picture (fixed in 9700a2f3, not yet built: counted `not_prepared` now). Full traces per hour, template answer share
+(answers over answers and traces), and the largest trace kinds:
+- MOSS: dit_sample 307/h, 89% (R3 range 501, division 248, no variant applies 58); init_latent 133/h, 94%;
+  text_encode 164/h, 86%; hires_encode 143/h, 87%; vae_decode 643/h, 74% (R3 range 980, no variant yet 346,
+  division 171); dit_sample_hires 11/h, 83%; ref_encode0 29/h, 52%; enhance_source 6/h, 31%.
+- SDXL: vae_decode 1,463/h, 70% (3,144 of its 4,096 traces are periodic checks); vae_encode 463/h, 66% (1,060
+  periodic); denoise_base 121/h, 45% (no variant yet 145, division 70, no variant applies 50); denoise_hires 28/h,
+  44% (no variant yet 63); text_encode 47/h, 50% (no variant yet 88, periodic 45); cohort_hires 6/h, cohort_base 2/h.
+- upscale/rrdb 225/h, 66% (520 periodic). Anima: vae_decode 41/h, 77%; dit_sample 4/h, 78%; init_latent and
+  text_encode under 5/h, first traces. LTX and H3 under 5/h each, except ltx_vae_decode 20/h (55%); embed 3/h
+  (periodic only); bgremove all answered.
+No work item closed: 0 discards and 0 overdrafts hold, but the R3 and first-trace rates have not fallen to a settled
+level (MOSS vae_decode and SDXL denoise_base still add new variants every hour). E21 and E22 are CLOSED by this
+reading. The day's engine fixes (9700a2f3, b6c3c864 and the E-series) are not yet on glucose.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

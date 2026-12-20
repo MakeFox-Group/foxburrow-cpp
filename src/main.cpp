@@ -2548,6 +2548,7 @@ int main(int argc, char** argv) {
     foxburrow::set_stage_bus_event_bus(&bus);
     foxburrow::set_bake_backend(foxburrow::parse_bake_backend(ini.scheduler.bake_backend));
     foxburrow::PlanStructureScope::set_trace_directory(ini.scheduler.plan_trace_dir);
+    foxburrow::stage_run_trace_directory = ini.scheduler.plan_trace_dir;   // (E23's run trace, beside the plan's)
     spdlog::info("[lora] bake backend: {}", foxburrow::bake_backend() == foxburrow::BakeBackend::Gpu
         ? "GPU (rows merged on an admitted card, baked master kept in host RAM)"
         : "CPU (host bake on the cpu_bake lane)");

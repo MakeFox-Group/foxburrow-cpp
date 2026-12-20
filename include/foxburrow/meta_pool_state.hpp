@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstddef>
 #include <set>
+#include <string>
 #include <vector>
 namespace foxburrow {
 // Diagnostic ([training] pool_trace): when non-zero, every growth of at least
@@ -10,6 +11,11 @@ namespace foxburrow {
 // ([pool-growth] side=plan|stage), so a plan that came up short can be
 // matched allocation by allocation against the stage.
 inline std::atomic<std::size_t> pool_growth_trace_bytes{0};
+// Diagnostic ([scheduler] plan_trace_dir; E23): when set, every stage's execution workspace pool records its
+// allocations and frees in the plan trace's own format (a<asked>/<charged>, f<n>) and writes them when the pool
+// retires, as <dir>/<owner>.cuda<N>.run.trace beside the plan's trace of the same stage, so plan and run can be
+// compared allocation by allocation. Set once at startup, before any stage runs; read-only after.
+inline std::string stage_run_trace_directory;
 struct MetaPoolState {
     std::size_t capacity = 0;
     std::size_t live = 0;

@@ -18,6 +18,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <filesystem>
+#include <fstream>
 #include <unordered_map>
 #include <vector>
 
@@ -2780,11 +2782,15 @@ bool Arena::release_pool(PoolId id) noexcept {
 }
 
 void Arena::retire_execution_pool(const std::string& owner) noexcept {
+    std::vector<std::string> run_trace;   // (written after the lock: no file work under it)
+    {
     std::lock_guard<std::mutex> lk(mu_);
     if (auto execution = execution_pools_.find(owner);
         execution != execution_pools_.end()) {
         if (auto pool = private_pools_.find(execution->second);
             pool != private_pools_.end()) {
+            run_trace.swap(pool->second.run_trace);
+            pool->second.run_index.clear();
             pool->second.use_count = 0;
             pool->second.release_cache = true;
             pool_retirement_pending_ = true;
@@ -2793,6 +2799,35 @@ void Arena::retire_execution_pool(const std::string& owner) noexcept {
         if (!abandoned_.load(std::memory_order_relaxed) && !completion_failed())
             drain_pool_caches_locked_();
     }
+    }
+    if (run_trace.empty()) return;
+    try {
+        auto name = owner;
+        for (auto& c : name) if (c == '/') c = '_';
+        std::ofstream out(std::filesystem::path(foxburrow::stage_run_trace_directory) /
+                          (name + ".cuda" + std::to_string(device_) + ".run.trace"));
+        out << "H stage=" << owner << " cuda=" << device_ << " side=run\nT\n";
+        for (const auto& line : run_trace) out << line << '\n';
+        out << "E 0 0\n";
+    } catch (...) {}   // (a diagnostic: a file that cannot be written is lost, never the retirement)
+}
+
+void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span) noexcept {
+    if (!pool.execution_workspace || foxburrow::stage_run_trace_directory.empty()) return;
+    try {
+        pool.run_index[span.base] = ++pool.run_count;
+        pool.run_trace.push_back("a" + std::to_string(asked) + "/" + std::to_string(span.bytes));
+    } catch (...) {}
+}
+
+void Arena::note_run_free_locked_(PrivatePool& pool, std::uintptr_t base) noexcept {
+    if (!pool.execution_workspace || foxburrow::stage_run_trace_directory.empty()) return;
+    try {
+        if (const auto it = pool.run_index.find(base); it != pool.run_index.end()) {
+            pool.run_trace.push_back("f" + std::to_string(it->second));
+            pool.run_index.erase(it);
+        }
+    } catch (...) {}
 }
 
 void Arena::release_execution(const std::string& owner) noexcept {
@@ -3018,6 +3053,7 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
     auto& pool = private_pools_.at(block.pool);
     block.live = false;
     --pool.live_blocks;
+    note_run_free_locked_(pool, base);
     const auto uses = stream_uses_.find(base);
     if (uses != stream_uses_.end() && uses->second.streams.size() == 1 &&
         uses->second.streams.front() == block.stream) {
@@ -3134,6 +3170,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             block.cached = false;
             block.stream = stream;
             ++pool.live_blocks;
+            note_run_allocation_locked_(pool, reuse_asked, block.span);
             out.fail = VmmSpace::Fail::ok;
             out.span = block.span;
             // (the pool trace's other half: a smaller request taking a block of the traced size is invisible to
@@ -3386,6 +3423,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 PoolBlock{pool_id, s, stream, true, false, false, false, false});
             pool.blocks.insert(s.base);
             ++pool.live_blocks;
+            note_run_allocation_locked_(pool, align_up(bytes), s);
         } catch (...) {
             pool_blocks_.erase(s.base);
             pool.blocks.erase(s.base);

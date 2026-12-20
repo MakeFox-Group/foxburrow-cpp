@@ -1686,7 +1686,15 @@ private:
         std::multimap<std::size_t, std::uintptr_t> cached_by_size;
         std::vector<cudaStream_t> streams;
         PoolResource* resources = nullptr;
+        // (stage_run_trace_directory, E23: an execution pool's allocations and frees in the plan trace's format,
+        //  each block's allocation number by its base; written at retirement)
+        std::vector<std::string> run_trace;
+        std::unordered_map<std::uintptr_t, std::size_t> run_index;
+        std::size_t run_count = 0;
     };
+    // (E23's run trace: one allocation or free of an execution pool, recorded when the trace is on)
+    void note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span) noexcept;
+    void note_run_free_locked_(PrivatePool& pool, std::uintptr_t base) noexcept;
     struct PoolBlock {
         PoolId pool;
         Span span;

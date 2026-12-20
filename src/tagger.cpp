@@ -1,4 +1,5 @@
 #include "foxburrow/plan_access.hpp"
+#include "foxburrow/content_digest.hpp"   // read_versioned_text
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/tagger.hpp"
@@ -213,14 +214,11 @@ static std::optional<std::string> jtp_key_mapper(const std::string& name) {
 
 LoadedTagger prepare_jtp_tagger(SafetensorsFile& weights,
                               const std::filesystem::path& tags_json_path,
+                              const FileVersion& tags_version,
                               c10::ScalarType dtype)
 {
-    // ---- Load tags.json: {tag_name: class_index} ----
-    std::ifstream tf(tags_json_path);
-    if (!tf) {
-        throw std::runtime_error("tagger: cannot open tags file " + tags_json_path.string());
-    }
-    nlohmann::json tags_json = nlohmann::json::parse(tf);
+    // ---- Load tags.json: {tag_name: class_index}, at the version the job resolved ----
+    nlohmann::json tags_json = nlohmann::json::parse(read_versioned_text(tags_json_path, tags_version));
     if (!tags_json.is_object()) {
         throw std::runtime_error("tagger: tags.json is not an object");
     }

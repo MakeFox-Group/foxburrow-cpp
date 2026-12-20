@@ -71,7 +71,7 @@ public:
     }
     void require_unchanged() const {
         const auto now = model_file_version_now(path_);   // (gone from its path while read: typed)
-        if (FileVersion::read_descriptor(fd_) != version_ || *now != version_)
+        if (descriptor_version_now(fd_, path_) != version_ || *now != version_)
             throw_model_file_changed(path_, "pth source changed while reading: " + path_.string());
     }
 

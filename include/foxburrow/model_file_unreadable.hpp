@@ -65,6 +65,9 @@ std::vector<UnreadableFile> take_model_files_unreadable();
 // THE ONE VERSION CHECK of a model file being read: its version now at its path, or, when it cannot be had (gone
 // from its path, no permission), the typed failure (throw_model_file_error "stat") with the stat's own errno.
 std::optional<FileVersion> model_file_version_now(const std::filesystem::path& path);
+// The same of a file already open (`fd`, opened from `path`): its version now, or, when its fstat fails or it is
+// not a regular file, the typed failure ("stat", the errno; EIO where none is set), never read as "changed".
+FileVersion descriptor_version_now(int fd, const std::filesystem::path& path);
 
 // READS OR WRITES ONE OF THE BURROW'S OWN FILES (a training's committed state, its checkpoints and export)
 // through the model-file readers and the writer: a failure is that work's, OwnFileFailed. Where it reaches the

@@ -2,6 +2,7 @@
 // See h3_veda.hpp for the rules; every function here names the reference
 // routine it mirrors (veda-sparse/Veda-on-ComfyUI, veda_comfy/core/*.py).
 #include "foxburrow/failure.hpp"
+#include "foxburrow/model_file_unreadable.hpp"   // model_file_version_now
 #include "foxburrow/h3_veda.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
 #include "foxburrow/plan_access.hpp"
@@ -821,9 +822,7 @@ VedaNumbers veda_numbers(const std::filesystem::path& predictor, const H3VedaGeo
                          int64_t head_dim, int layers) {
     // Memoised per predictor file version and geometry: a plan request (a plan-cache hit included) asks again
     // for every job, and the answer rebuilds every used shape's layout on the CPU.
-    std::error_code error;
-    const auto version = FileVersion::read(predictor, error);
-    if (!version) throw std::system_error(error, "veda: the predictor " + predictor.string());
+    const auto version = model_file_version_now(predictor);   // (a stat that fails: its typed failure)
     const auto memo_key = predictor.string() + "|" + version->token() + "|" +
         std::to_string(geometry.seq_len) + ":" + std::to_string(geometry.text_len) + ":" +
         std::to_string(geometry.cond_rows) + ":" + std::to_string(geometry.video_start) + ":" +

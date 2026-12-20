@@ -151,6 +151,13 @@ std::vector<UnreadableFile> take_model_files_unreadable() {
     return files;
 }
 
+FileVersion descriptor_version_now(int fd, const std::filesystem::path& path) {
+    errno = 0;
+    auto version = FileVersion::read_descriptor(fd);
+    if (!version) throw_model_file_error(errno ? errno : EIO, path, "stat");
+    return *version;
+}
+
 std::optional<FileVersion> model_file_version_now(const std::filesystem::path& path) {
     std::error_code error;
     auto version = FileVersion::read(path, error);
@@ -1039,7 +1046,7 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
 
     // DONE WITH THE FILE. Closed here rather than at scope exit so the handle is
     // not held across index construction below.
-    if (FileVersion::read_descriptor(fd) != version || model_file_version_now(path) != version)
+    if (descriptor_version_now(fd, path) != version || model_file_version_now(path) != version)
         throw_model_file_changed(path, "safetensors source changed while reading: " + path.string());
     ::close(fd);
     fd_closer.fd = -1;

@@ -1,4 +1,5 @@
 #include "foxburrow/failure.hpp"
+#include "foxburrow/model_file_unreadable.hpp"   // model_file_version_now
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/text_embedder.hpp"
@@ -64,9 +65,9 @@ std::vector<std::pair<std::string, foxburrow::nn::LinearImpl*>> decoder_linears(
 }
 
 nlohmann::json read_config(const std::filesystem::path& dir) {
-    std::ifstream in(dir / "config.json");
-    if (!in) throw std::runtime_error("text embedder: no config.json in " + dir.string());
-    return nlohmann::json::parse(in);
+    // (read at its version, as the tokenizer beside it: a missing, unreadable or changed file is typed)
+    const auto path = dir / "config.json";
+    return nlohmann::json::parse(read_versioned_text(path, *model_file_version_now(path)));
 }
 
 TextEmbedderShape shape_of(const std::filesystem::path& dir) {

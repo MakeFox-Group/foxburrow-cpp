@@ -69,12 +69,13 @@ std::string read_versioned_text(const std::filesystem::path& path, const FileVer
         throw JobFailure(ErrorReason::ModelUnusable, "model text file exceeds size limit: " + path.string());
     UniqueFile file(std::fopen(path.c_str(), "rb"));
     if (!file) throw_model_file_error(errno, path, "open");
-    if (FileVersion::read_descriptor(::fileno(file.get())) != version)
+    if (descriptor_version_now(::fileno(file.get()), path) != version)
         throw_model_file_changed(path, "model text differs from resolved content: " + path.string());
     std::string text(static_cast<std::size_t>(version.size), '\0');
     const auto read = std::fread(text.data(), 1, text.size(), file.get());
+    // ("pread": the failed READ of the file, as the unreadable list records it; stdio reads it here)
     if (std::ferror(file.get())) throw_model_file_error(errno ? errno : EIO, path, "pread");
-    if (read != text.size() || FileVersion::read_descriptor(::fileno(file.get())) != version ||
+    if (read != text.size() || descriptor_version_now(::fileno(file.get()), path) != version ||
         *model_file_version_now(path) != version)
         throw_model_file_changed(path, "model text changed while reading: " + path.string());
     return text;

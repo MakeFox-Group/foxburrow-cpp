@@ -115,7 +115,7 @@ std::string T5Tokenizer::normalize_and_metaspace(const std::string& raw) {
 
 T5Tokenizer T5Tokenizer::load(const std::filesystem::path& tokenizer_json_path) {
     std::ifstream f(tokenizer_json_path);
-    if (!f) throw_model_file_error(errno ? errno : ENOENT, tokenizer_json_path, "open");
+    if (!f) throw_model_file_error(errno ? errno : EIO, tokenizer_json_path, "open");
 
     nlohmann::json j;
     f >> j;

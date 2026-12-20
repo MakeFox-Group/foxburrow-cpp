@@ -22,6 +22,7 @@
 //     4. Center crop to 384x384
 
 #include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/versioned_file_cache.hpp"   // FileVersion
 #include "foxburrow/safetensors.hpp"
 
 #include <torch/torch.h>
@@ -109,9 +110,11 @@ struct LoadedTagger {
     std::vector<std::string> tags;   // indexed by class id
 };
 
+// `tags_version`: the labels file's version the job resolved (read at it: a changed file is typed).
 LoadedTagger prepare_jtp_tagger(
     SafetensorsFile& weights,
     const std::filesystem::path& tags_json_path,
+    const FileVersion& tags_version,
     c10::ScalarType dtype = c10::kHalf);
 
 // Preprocess a CPU RGBA tensor (uint8, shape [H, W, 4]) into the model's

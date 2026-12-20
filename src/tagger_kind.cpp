@@ -234,7 +234,7 @@ std::shared_ptr<ModelBase> produce_tagger(const ModelEntry& unit, const ContentK
     {
         ShapeModuleConstructionScope construction;
         if (labels_path) {
-            facts.blueprint = std::make_shared<PILOT2Tagger>(prepare_jtp_tagger(*file, *labels_path, c10::kHalf));
+            facts.blueprint = std::make_shared<PILOT2Tagger>(prepare_jtp_tagger(*file, *labels_path, labels->version, c10::kHalf));
         } else {
             const auto found = file->metadata().find("modelspec.architecture");
             if (found != file->metadata().end() && found->second == "naflexvit_so400m_patch16_siglip+rr_hydra2")

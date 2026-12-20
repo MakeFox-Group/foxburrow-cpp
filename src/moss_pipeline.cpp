@@ -2734,7 +2734,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
                 auto& p = streamed.plan;
                 p.compute_reference = draft.plan.representation;
                 p.representation += ":streamed:" + std::to_string(depth);
-                stream_blocks(p, depth, block_layouts, dit_blocks, dit_block_upload);
+                stream_blocks(p, depth, depths.ring_granule, block_layouts, dit_blocks, dit_block_upload);
                 // (the reference pass walks the blocks once before the first forward)
                 if (!request.ref_images.empty())
                     p.initial_h2d_bytes = checked_resource_add(p.initial_h2d_bytes, dit_block_upload);

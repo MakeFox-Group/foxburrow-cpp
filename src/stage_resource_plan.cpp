@@ -497,11 +497,18 @@ int card_vae_tile_batch(const Gpu& card) {
     return eff_vae_tile_batch(card_gpu_config(card), planning_dispatcher().defaults());
 }
 
+std::size_t card_ring_granule(const Gpu& card) {
+    const auto* arena = card.arena();
+    return arena ? std::max<std::size_t>(1, arena->granule()) : 1;
+}
+
 StreamingDepths card_streaming_depths(const Gpu& card, int family_ceiling) {
-    if (const int forced = runtime_tuning().prefetch_depth_override; forced > 0) return {forced, true};
+    const auto granule = card_ring_granule(card);
+    if (const int forced = runtime_tuning().prefetch_depth_override; forced > 0) return {forced, true, granule};
     // (a card's 0, the old "auto", names no ceiling: the family's or [defaults]' then)
-    if (const auto own = card_gpu_config(card).prefetch_depth; own && *own > 0) return {*own, false};
-    return {std::max(1, family_ceiling > 0 ? family_ceiling : planning_dispatcher().defaults().prefetch_depth), false};
+    if (const auto own = card_gpu_config(card).prefetch_depth; own && *own > 0) return {*own, false, granule};
+    return {std::max(1, family_ceiling > 0 ? family_ceiling : planning_dispatcher().defaults().prefetch_depth), false,
+            granule};
 }
 
 int vae_tile_batch_limit(const GenerateParams& request, const Gpu& card, bool encode) {
@@ -510,17 +517,21 @@ int vae_tile_batch_limit(const GenerateParams& request, const Gpu& card, bool en
     return card_vae_tile_batch(card);
 }
 
-std::size_t streaming_ring_bytes(const std::vector<StreamingLayoutPlan>& layouts, int depth) {
+std::size_t streaming_ring_bytes(const std::vector<StreamingLayoutPlan>& layouts, int depth, std::size_t granule) {
     if (depth < 1) throw std::logic_error("a streaming ring needs a prefetch depth");
+    if (granule == 0) throw std::logic_error("a streaming ring needs its card's granule");
     std::size_t bytes = 0;
-    for (const auto& layout : layouts)
-        bytes = checked_resource_add(bytes, checked_resource_mul(aligned_device_tensor_bytes(layout.entry_bytes),
-                                                                 static_cast<std::size_t>(depth + 1)));
+    for (const auto& layout : layouts) {
+        const auto span = checked_resource_mul(aligned_device_tensor_bytes(layout.entry_bytes),
+                                               static_cast<std::size_t>(depth + 1));
+        const auto whole = checked_resource_mul((span + granule - 1) / granule, granule);
+        bytes = checked_resource_add(bytes, granule > 1 ? checked_resource_add(whole, granule) : whole);
+    }
     return bytes;
 }
 
-void stream_blocks(StageResourcePlan& plan, int depth, std::vector<StreamingLayoutPlan> layouts,
-                   std::size_t block_storage, std::size_t block_upload) {
+void stream_blocks(StageResourcePlan& plan, int depth, std::size_t ring_granule,
+                   std::vector<StreamingLayoutPlan> layouts, std::size_t block_storage, std::size_t block_upload) {
     if (block_storage > plan.resident_weights_bytes || block_upload > plan.initial_h2d_bytes)
         throw std::logic_error("streamed blocks exceed the resident representation of " + plan.representation);
     plan.streamed = true;
@@ -528,7 +539,7 @@ void stream_blocks(StageResourcePlan& plan, int depth, std::vector<StreamingLayo
     plan.resident_weights_bytes -= block_storage;
     plan.initial_h2d_bytes -= block_upload;
     plan.h2d_bytes_per_forward = block_upload;
-    plan.streaming_ring_bytes = streaming_ring_bytes(layouts, depth);
+    plan.streaming_ring_bytes = streaming_ring_bytes(layouts, depth, ring_granule);
     plan.streaming_layouts = std::move(layouts);
 }
 

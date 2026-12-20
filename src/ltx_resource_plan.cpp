@@ -79,7 +79,8 @@ std::vector<plan::PlanDraft> text_drafts(const Gpu& card, const PreparedGenerate
             const auto columns = fb::weight_sizes(model->video_aggregate_embed->weight)[1];
             const auto layout = tensor_layout({{"weight", dtype, {rows, columns}}, {"bias", dtype, {rows}}});
             plan.streaming_layouts.push_back({"ltx-projection", layout.hash, layout.bytes});
-            plan.streaming_ring_bytes = streaming_ring_bytes(plan.streaming_layouts, plan.prefetch_depth);
+            plan.streaming_ring_bytes = streaming_ring_bytes(plan.streaming_layouts, plan.prefetch_depth,
+                                                             card_ring_granule(card));
             for (const auto& head : {model->video_aggregate_embed, model->audio_aggregate_embed})
                 plan.h2d_bytes_per_forward = checked_resource_add(plan.h2d_bytes_per_forward,
                     checked_resource_add(fb::weight_bytes(head->weight), fb::weight_bytes(head->bias)));
@@ -243,7 +244,7 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
         p.representation = "ltx-dit-stream-" + std::to_string(depth);
         p.resident_weights_bytes -= block_live;
         p.streaming_layouts = {{"ltx-block", layout.hash, maximum_entry}};
-        p.streaming_ring_bytes = streaming_ring_bytes(p.streaming_layouts, depth);
+        p.streaming_ring_bytes = streaming_ring_bytes(p.streaming_layouts, depth, choices.depths.ring_granule);
         p.h2d_bytes_per_forward = block_h2d;
         p.forward_count = request.steps +
             (geometry.two_stage() ? static_cast<int>(ltx_refine_sigmas().size()) - 1 : 0);

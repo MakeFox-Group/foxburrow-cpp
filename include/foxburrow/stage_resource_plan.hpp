@@ -431,17 +431,23 @@ GpuConfig card_gpu_config(const Gpu& card);
 struct StreamingDepths {
     int maximum = 1;
     bool forced = false;
+    // The card's funding granule (card_ring_granule): what streaming_ring_bytes rounds each ring to.
+    std::size_t ring_granule = 1;
     int first() const noexcept { return forced ? maximum : 1; }
 };
 StreamingDepths card_streaming_depths(const Gpu& card, int family_ceiling = 0);
-// The bytes `layouts`' rings take at prefetch `depth`: each layout's depth + 1 entries, each aligned as
-// Arena::ensure_ring carves them. One arithmetic for every streamed residency.
-std::size_t streaming_ring_bytes(const std::vector<StreamingLayoutPlan>& layouts, int depth);
+// The granule `card` funds its spans in (its arena's; a card without the managed arena funds bytes: 1).
+std::size_t card_ring_granule(const Gpu& card);
+// The bytes `layouts`' rings cost at prefetch `depth` on a card funding in `granule`: each layout's depth + 1
+// entries, each aligned as Arena::ensure_ring carves them, in ONE span: rounded up to whole granules, and one
+// granule more, since a span not granule-aligned covers one granule beyond its bytes (E27: a ring admitted at
+// its bytes came up 4 MiB short on a card packed to its budget). One arithmetic for every streamed residency.
+std::size_t streaming_ring_bytes(const std::vector<StreamingLayoutPlan>& layouts, int depth, std::size_t granule);
 // A traced resident plan made a streamed residency at `depth`: `block_storage` and `block_upload` leave its
 // resident counts for the rings of `layouts` and a per-forward upload (the representation is the caller's to
 // name). Throws when the blocks exceed the resident representation: the planner's own error.
-void stream_blocks(StageResourcePlan& plan, int depth, std::vector<StreamingLayoutPlan> layouts,
-                   std::size_t block_storage, std::size_t block_upload);
+void stream_blocks(StageResourcePlan& plan, int depth, std::size_t ring_granule,
+                   std::vector<StreamingLayoutPlan> layouts, std::size_t block_storage, std::size_t block_upload);
 class ModelBase;
 namespace plan { struct PlanDraft; struct PlanRequest; }
 // A standalone model's size: a template's symbol when `modulus` > 0 (PlanRequest::size: its residue mod

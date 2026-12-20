@@ -565,7 +565,7 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
                 plan.initial_h2d_bytes = storage.initial_upload;
                 if (plan.streamed) {
                     plan.streaming_layouts.push_back({"qwen3-layer", storage.block.hash, storage.block.bytes});
-                    plan.streaming_ring_bytes = streaming_ring_bytes(plan.streaming_layouts, depth);
+                    plan.streaming_ring_bytes = streaming_ring_bytes(plan.streaming_layouts, depth, depths.ring_granule);
                     plan.h2d_bytes_per_forward = storage.layer_upload;
                 } else {
                     plan.resident_weights_bytes = checked_resource_add(storage.resident,

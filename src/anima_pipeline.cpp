@@ -1968,7 +1968,7 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_p
                 streamed.initial_h2d_bytes = 0;
                 streamed.h2d_bytes_per_forward = vae_branch_upload;
                 streamed.streaming_layouts = {{"anima-vae-block", layout.hash, vae_maximum_block}};
-                streamed.streaming_ring_bytes = streaming_ring_bytes(streamed.streaming_layouts, depth);
+                streamed.streaming_ring_bytes = streaming_ring_bytes(streamed.streaming_layouts, depth, depths.ring_granule);
                 alternatives.push_back(std::move(streamed_draft));
             }
         }

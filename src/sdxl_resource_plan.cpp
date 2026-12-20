@@ -363,7 +363,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                     // plan count describes actual execution groups; counting the
                     // model calls made during replay would underprice streaming.
                     p.streaming_layouts = {{"sdxl-vae-block", block_layout.hash, maximum_block}};
-                    p.streaming_ring_bytes = streaming_ring_bytes(p.streaming_layouts, depth);
+                    p.streaming_ring_bytes = streaming_ring_bytes(p.streaming_layouts, depth, depths.ring_granule);
                     drafts.push_back(std::move(copy));
                 }
                 return drafts;
@@ -507,8 +507,7 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
             p.h2d_bytes_per_forward = checked_resource_mul(chunk_upload, chunks);
             p.streaming_layouts = {{"clip-l-layer", left_layer.hash, left_layer.bytes},
                                    {"clip-g-layer", right_layer.hash, right_layer.bytes}};
-            p.streaming_ring_bytes = checked_resource_mul(
-                checked_resource_add(left_layer.bytes, right_layer.bytes), static_cast<std::size_t>(depth + 1));
+            p.streaming_ring_bytes = streaming_ring_bytes(p.streaming_layouts, depth, depths.ring_granule);
             alternatives.push_back(std::move(copy));
         }
         return alternatives;
@@ -737,7 +736,7 @@ std::vector<plan::PlanDraft> sdxl_unet_alternative(const PreparedSdxlWeights& pr
                 p.h2d_bytes_per_forward = model->planned_upload_bytes;
                 p.forward_count = 1;
                 p.streaming_layouts = {{"sdxl-unet-block", block_layout.hash, maximum_block}};
-                p.streaming_ring_bytes = checked_resource_mul(maximum_block, static_cast<std::size_t>(depth + 1));
+                p.streaming_ring_bytes = streaming_ring_bytes(p.streaming_layouts, depth, options.depths.ring_granule);
                 alternatives.push_back(std::move(streamed));
             }
         }

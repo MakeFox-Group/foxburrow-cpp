@@ -1177,12 +1177,16 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
      `available_bytes() + need` (the ledger's free bytes) while the eviction stops on the arena's
      `admissible_after_fences()`: the gap between the two measures was evicted as well. Now one measure for the
      target and the stop (`eviction_covered`), so a 45 MiB ring evicts what covers 45 MiB.
-  2. THE GRANULE SHORTFALL (OPEN, next): the plan's ring bytes (streaming_ring_bytes: tensor-aligned entries)
-     are admitted as bytes, but the card funds whole granules: a ring span of S bytes covers up to
-     ceil(S / g) + 1 granules. The ring's own comment records the same on maltose (12-08, 4 MiB short, five jobs
-     failed before the recovery existed). Fix to design: the ring's charge in the plan at its granule cost
-     (the card's granule, known where resource_plans has its card), so admission never commits a ring the card
-     cannot fund; the recovery then never runs on a planned ring.
+  2. THE GRANULE SHORTFALL (FIXED in the next build): the plan's ring bytes (streaming_ring_bytes:
+     tensor-aligned entries) were admitted as bytes, but the card funds whole granules: a ring span of S bytes
+     covers up to ceil(S / g) + 1 granules. The ring's own comment records the same on maltose (12-08, 4 MiB
+     short, five jobs failed before the recovery existed). Now streaming_ring_bytes(layouts, depth, granule)
+     charges each layout's ring as one span, rounded to whole granules plus one: the card's granule
+     (card_ring_granule: its arena's) travels in StreamingDepths from card_streaming_depths, which every
+     streamed plan already asks; the LTX text encoder asks card_ring_granule directly. Every ring site goes
+     through it, the two SDXL text and UNet sites that had their own unaligned formula included (duplication
+     removed). Admission now commits a ring at what the card funds, so the recovery does not run on a planned
+     ring; one granule more per ring is the cost.
 - [ ] **E26** (FOUND 12-19 23:12 on glucose, the P3 reading of 23:3x; FIX in the next build): ltx_dit_sample's
   template discarded twice ("operator aten::randn_like has no shape rule"): the LTX sampler's stochastic steps
   (ltx_pipeline.cpp:1133, 1185) call torch::randn_like, which plan_rules.cpp did not list. A fresh tensor of its

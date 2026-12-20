@@ -2656,47 +2656,54 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
     const auto kind = requested_kind.value_or(band_of_locked_(span.base) == Band::durable
         ? ExecutionKind::durable : ExecutionKind::workspace);
     const auto index = static_cast<std::size_t>(kind);
+    const auto& owner = ExecutionScope::current();
+    // The owner's plan headroom before this charge, for the overdraft
+    // record (execution_fits_locked_ admits the excess).
+    ExecutionClaim* claim = nullptr;
+    std::size_t planned = SIZE_MAX;
+    if (owner)
+        if (const auto found = execution_claims_.find(*owner);
+            found != execution_claims_.end() && found->second.owner == owner) {
+            claim = &found->second;
+            planned = execution_remaining_locked_(*claim).bytes[index];
+        }
+    // Everything that can throw is in this block and comes before the charge (the owner's key, the usage row,
+    // the record's insertion): a failure here has charged nothing. The charge below throws nothing.
+    std::string key;
+    ExecutionBudget* usage = nullptr;
     try {
-        const auto& owner = ExecutionScope::current();
-        // The owner's plan headroom before this charge, for the overdraft
-        // record (execution_fits_locked_ admits the excess).
-        ExecutionClaim* claim = nullptr;
-        std::size_t planned = SIZE_MAX;
-        if (owner)
-            if (const auto found = execution_claims_.find(*owner);
-                found != execution_claims_.end() && found->second.owner == owner) {
-                claim = &found->second;
-                planned = execution_remaining_locked_(*claim).bytes[index];
-            }
-        // Everything that can throw comes before the charge (the owner's key, the usage row, the record's
-        // insertion); from the emplace on nothing throws, so a failure here has charged nothing.
-        const std::string key = owner ? *owner : std::string{};
-        auto& usage = execution_usage_[key];
+        key = owner ? *owner : std::string{};
+        const auto row = execution_usage_.try_emplace(key);
+        usage = &row.first->second;
         const auto [entry, inserted] = funded_spans_.emplace(span.base,
             FundedSpan{++next_span_id_, span.bytes, owner, resource, kind});
         (void)entry;
-        if (!inserted) return unrecorded();
-        usage.bytes[index] += span.bytes;
-        note_usage_peak_locked_(key);
-        funded_span_bytes_.bytes[index] += span.bytes;
-        for (auto va = span.base & ~(gran_ - 1); va < align_up_(span.end(), gran_); va += gran_) {
-            auto& granule = granules_[static_cast<std::size_t>(gindex_(va))];
-            if (granule.funding_refs++ == 0) funded_granule_bytes_[index] += gran_;
+        if (!inserted) {
+            // (a row made for this call and left empty goes with it)
+            if (row.second) execution_usage_.erase(row.first);
+            return unrecorded();
         }
-        // Recheck the actual selected VA, including its edge granules, while
-        // the same mutex still excludes every other admission/allocation.
-        if (const auto held = execution_held_locked_(); held > budget()) {
-            // Refused after the charge: this span's edge granules, or another
-            // population's granule floor, took held past the budget.
-            refuse_execution_locked_("funding the span and its edge granules passes the budget", owner, index,
-                                     span.bytes, held, quiet);
-            refund_span_locked_(span.base);
-            return false;
-        }
-        // Recorded only now that it is charged.
-        if (claim && span.bytes > planned) note_overdraft_locked_(*claim, index, span.bytes, planned);
-        return true;
     } catch (...) { return unrecorded(); }
+    usage->bytes[index] += span.bytes;
+    note_usage_peak_locked_(key);
+    funded_span_bytes_.bytes[index] += span.bytes;
+    for (auto va = span.base & ~(gran_ - 1); va < align_up_(span.end(), gran_); va += gran_) {
+        auto& granule = granules_[static_cast<std::size_t>(gindex_(va))];
+        if (granule.funding_refs++ == 0) funded_granule_bytes_[index] += gran_;
+    }
+    // Recheck the actual selected VA, including its edge granules, while
+    // the same mutex still excludes every other admission/allocation.
+    if (const auto held = execution_held_locked_(); held > budget()) {
+        // Refused after the charge: this span's edge granules, or another
+        // population's granule floor, took held past the budget.
+        refuse_execution_locked_("funding the span and its edge granules passes the budget", owner, index,
+                                 span.bytes, held, quiet);
+        refund_span_locked_(span.base);
+        return false;
+    }
+    // Recorded only now that it is charged.
+    if (claim && span.bytes > planned) note_overdraft_locked_(*claim, index, span.bytes, planned);
+    return true;
 }
 
 void VmmSpace::note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, std::size_t bytes,

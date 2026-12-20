@@ -1250,7 +1250,11 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   E29, found by it): fund_span_locked_ could throw after the charge (the owner's key copied for
   note_usage_peak_locked_), and its catch returned "not recorded" with the span still charged, held inflated
   until teardown; now the key, the usage row and the record's insertion come before the charge and nothing after
-  it throws; PlanOverdraft's comment lists every cause that maps to it; (2) research and design how a weight load's granule cost enters its plan and
+  it throws; AUDIT 3 (dec0ffcf): no critical, high or medium; LOW fixed: the try now ends before the charge (the
+  structure enforces "nothing after the charge throws", not a comment), and a usage row made for a span that was
+  not inserted is erased with it (try_emplace); PlanOverdraft's comment is one trailing line that points to
+  last_refusal_cause for the cause (past its plan, held past the budget, no claim, a span not recorded; an
+  abandoned card is CardContextDead before it gets there); (2) research and design how a weight load's granule cost enters its plan and
   its admission (candidates: the load takes one contiguous VA run for the whole model, so its cost is ceil(bytes)
   plus at most two edge granules, which the plan states; or admission forecasts the granule floor the load will
   reach from the band's free runs); (3) a targeted test that loads a many-tensor model into a fragmented durable

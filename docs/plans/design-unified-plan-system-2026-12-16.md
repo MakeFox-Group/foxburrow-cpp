@@ -1168,6 +1168,31 @@ R3 traces each served by a further variant. (The reading's per-hour deltas acros
 counters restart with the daemon; it now reads one daemon's window at a time.) No item closed: items 3, 4, 5, 8, 9,
 11, 12 need hours of 0 discards with the trace rate settled on serving traffic, and E21/E22 are open defects.
 
+- [ ] **E29** (FOUND 12-20 11:22 by the prod monitor, glucose, daemon 6cf3587f) **A cold MOSS text-encoder load
+  failed on cuda:1 (the 5080) with a budget refusal in the weights lifetime; the job retried and finished 25 s
+  later.** Evidence (logs/foxburrowd.log 324956-324990): job 35670770 attempt 7664, moss_text_encode planned
+  weights 3,909,091,328 B (3728 MiB, one granule rounding of 3727.5 MiB of tensors); admission evicted LTX-Connector
+  ("reserve evict ... covered=3952 MiB need=3952 MiB ... committed=15078 budget=15078"); during the per-layer
+  stream load (`Qwen3ModelImpl::materialize_diffusion_layers`, one span per tensor) a first 24 MiB ask needed a
+  reclaim (11:00:49.363: 1 tenant evicted, 32 MiB settled), and a later 24 MiB ask (a Qwen3 MLP int8 weight, 2560 x
+  9728 B = 23.75 MiB) was refused: `funding the span and its edge granules passes the budget`, budget 15078 MiB,
+  committed 15078 MiB (idle 268 MiB), external 0, with weights used 3,905,494,528 B, 3.4 MiB under the plan. So the
+  stage was inside its plan; what passed the budget is `execution_held_locked_`'s durable granule floor
+  (`funded_granule_bytes_[durable]`, vmm_space.cpp 2527-2535), which counts every driver granule a durable span
+  touches. A load of 300+ separate tensor spans into a durable band whose free VA is fragmented by other resident
+  models touches more granules than ceil(bytes / granule): each span whose ends land in granules no other live
+  span shares costs up to two edge granules. The plan and the admission forecast bytes rounded once; the physical
+  cost is the granule floor. The only such refusal in 11 h (12,374 stage runs; `grep REFUSED` shows no other
+  execution-plan refusal), and the first since E21/E22 closed.
+  Not yet proven: the standing refusal's own breakdown (funded durable/workspace, granule durable/workspace,
+  unspent claims) was not logged, because every ask in the ladder runs quiet and cuda_allocator.cpp 482 prints only
+  the summary. **Work:** (1) the standing refusal logs `log_execution_refusal_locked_`'s breakdown, so the next
+  one names its cause in one line; (2) research and design how a weight load's granule cost enters its plan and
+  its admission (candidates: the load takes one contiguous VA run for the whole model, so its cost is ceil(bytes)
+  plus at most two edge granules, which the plan states; or admission forecasts the granule floor the load will
+  reach from the band's free runs); (3) a targeted test that loads a many-tensor model into a fragmented durable
+  band at the budget's edge. Fixed before the next build.
+
 - [ ] **E28** (FOUND 12-20 05:13 on glucose, the P3 reading; FIX WRITTEN 12-20, built with E23's next build) **P3's
   measure mixed coverage probes' traces with jobs', so "traces settled" could not be read.** Evidence: the [plan]
   lines of one moss_dit_sample "992x800" job at 05:11:21-26 trace "symbol moss.latent_h outside its verified range"

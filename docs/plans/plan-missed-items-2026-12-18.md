@@ -2115,7 +2115,9 @@ Each is answered with a recommendation where there is one; none holds any work t
   VaeModel answers 1.0 for an embedded VAE), the pool's lookup callback removed, a section without the key
   no longer resets a type, the figure a named constant. Second audit owed with the next batch.
 - 6.5 DONE (built into glucose's 12-19 binary; 6.5b is DESIGN 9.2's): gemma3_encoder's argument check throws
-  std::invalid_argument. 6.5b OPEN, the same defect everywhere (fix-all rule): 208 other TORCH_CHECK calls in
+  std::invalid_argument. 6.5b DONE (12-19, DESIGN 9.2 rule 7 and E1-E8: every TORCH_CHECK read and classed; a plain
+  c10::Error is `invariant` by its type, never a card fault; device and library reports carry their reason). Was
+  OPEN, the same defect everywhere (fix-all rule): 208 other TORCH_CHECK calls in
   src/ (cuda_allocator 29, nvfp4_native 24, meta_operator_plan 24, video_encoder 18, ltx_pipeline 14,
   qwen3_encoder 10, flux2_dit 10, ltx_text 9, ...), each to be read: one that checks a caller's argument or
   an invariant becomes a plain exception; one that reports the device or the library stays. Best done
@@ -13775,7 +13777,8 @@ Each step: written whole, committed, then ONE build per two or three steps, audi
 - New set `tier3_families.ini`: Anima and MOSS jobs ran with their parts taken from `resolve_bundle`; an
   SDXL job naming an embedding ran; an unknown embedding and an unknown hires upscaler were refused at
   intake with `model_not_ready` and the expected texts.
-- FOUND, not of this change (OPEN, to fix): the set's Z-Image job was ACCEPTED and then failed with
+- FOUND, not of this change (FIXED 12-19: `refused_no_lane` at the three intakes, "FIXED 12-19 (in the next build): a job
+  no lane may run" below): the set's Z-Image job was ACCEPTED and then failed with
   "lane 4 (cuda:1) denies op zimage_init_latent". A job whose ops no lane of the burrow allows must be
   refused at intake, not after acceptance. Goes with 2.5: the one readiness snapshot lists a model only
   where a lane may run its family, and intake refuses a model that is not listed.

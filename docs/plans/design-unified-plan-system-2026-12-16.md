@@ -1471,6 +1471,15 @@ symbol-range traces by design) is what E28 separates; this measure cannot tell. 
 own symbol-range traces on moss_vae_decode do not fall, the range rule is too narrow for MOSS's size spread and is a
 defect to open.** No item closed.
 
+**P3 READING 12-20 13:13 local (same daemon, 12 h 47 min).** settle_checks 59,472, differences 0, refusals 0, errors
+0; offset checks 59,952, errors 0. **DISCARDS: 2**, ltx_dit_sample at 720x1080x73 on both cards at 13:08:15, the
+variant limit: **E30**, fixed in 06374347 (zero-byte operator workspaces), audit running. One execution-plan refusal
+in the log, E29's (11:00:51). Last hour (18:10-19:13Z): MOSS traffic fell (moss_text_encode 4.8 traces/h,
+moss_dit_sample 39/h, moss_vae_decode 88/h), so the MOSS symbol-range question of 11:13 is not readable here;
+vae_decode 1448/h (1259 periodic), vae_encode 351/h (273 periodic), rrdb 146/h (102 periodic), denoise_base 121/h.
+Shares: moss_dit_sample 91%, moss_text_encode 85%, moss_vae_decode 66%, vae_decode 64%, vae_encode 61%, rrdb 57%,
+denoise_base 37%. No item closed; item 8's LTX ops reopen against E30 until the build proves it.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

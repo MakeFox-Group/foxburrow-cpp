@@ -445,21 +445,44 @@ private:
         std::int64_t copies = 1;
         std::vector<std::unique_ptr<Item>> arcs;
     };
-    std::size_t pack_body(std::uint32_t body, Window* window = nullptr) {
-        // (each body once: its items' spans are rewritten for a window and their visit marks restart a pack)
+    // A body's child blocks (its loops packed first) and home items, their spans shifted by `shift` (an exact
+    // loop's segment, decision 10b), appended to `items`; the blocks kept in `blocks` with their loop nodes.
+    struct Blocks {
+        std::vector<std::unique_ptr<Item>> items;
+        std::vector<std::uint32_t> nodes;
+        void place(OffsetPlan& plan) const {
+            for (std::size_t i = 0; i < items.size(); ++i) plan.loop_offset[nodes[i]] = items[i]->offset;
+        }
+    };
+    void gather(std::uint32_t body, std::uint32_t shift, std::vector<Item*>& items, Blocks& blocks) {
+        // (each body once: its items' spans are rewritten for a window or a segment, and their visit marks
+        //  restart a pack)
         if (packed_.at(body)) throw std::logic_error("plan offsets: a body packed twice");
         packed_[body] = 1;
-        std::vector<Item*> items;
-        std::vector<std::unique_ptr<Item>> blocks;
-        std::vector<std::uint32_t> block_nodes;
+        const auto first_new = items.size();   // (only this body's items are shifted: `items` may hold others')
         const auto& ops = p_.bodies[body];
         for (std::uint32_t j = 0; j < ops.size(); ++j) {
             if (ops[j].kind != ProgramOp::Kind::Loop || count(ops[j].a) == 0) continue;
-            blocks.push_back(item_of(pack_loop(ops[j].a), j, j));
-            block_nodes.push_back(ops[j].a);
+            blocks.items.push_back(item_of(pack_loop(ops[j].a), j, j));
+            blocks.nodes.push_back(ops[j].a);
+            items.push_back(blocks.items.back().get());
         }
-        for (auto& b : blocks) items.push_back(b.get());
         for (auto& item : body_items_[body]) items.push_back(item.get());
+        if (shift)
+            for (auto i = first_new; i < items.size(); ++i)
+                for (auto& [lo, hi] : items[i]->spans) {
+                    if (static_cast<std::uint64_t>(hi) + shift >= std::numeric_limits<std::uint32_t>::max())
+                        throw std::range_error("plan offsets: a timeline too long");
+                    lo += shift;
+                    hi += shift;
+                }
+    }
+
+    std::size_t pack_body(std::uint32_t body, Window* window = nullptr) {
+        std::vector<Item*> items;
+        Blocks blocks;
+        gather(body, 0, items, blocks);
+        const auto& ops = p_.bodies[body];
         if (window) {
             const auto length = static_cast<std::uint64_t>(ops.size()) + 1;
             for (auto* item : items) {
@@ -471,7 +494,7 @@ private:
             for (auto& arc : window->arcs) items.push_back(arc.get());
         }
         const auto extent = pack(items);
-        for (std::size_t i = 0; i < blocks.size(); ++i) plan_.loop_offset[block_nodes[i]] = blocks[i]->offset;
+        blocks.place(plan_);
         return extent;
     }
     static std::uint32_t window_position(std::uint64_t length, std::int64_t copy, std::uint64_t position) {
@@ -486,6 +509,7 @@ private:
     // outside the middle body.
     std::size_t pack_loop(std::uint32_t node) {
         const auto& loop = p_.loops[node];
+        if (!loop.has_middle) return pack_exact_loop(node);
         const auto middle = loop.has_middle ? loop.bodies.at(loop.head) : kNoIndex;
         // the middle-to-middle carried classes and the window's copies: the largest k + 1
         Window window;
@@ -539,6 +563,66 @@ private:
         for (const auto& c : rotating_rules_[node]) {
             auto& rule = plan_.rules[c.site][c.rule];
             if (!rule.copy_offset.empty()) continue;   // (on the window)
+            rule.offset = at;
+            at = checked_sum(at, checked_product(rule.stride, static_cast<std::size_t>(rule.copies)));
+        }
+        plan_.blocks.push_back({node, at, region, at - region});
+        return at;
+    }
+
+    // An exact loop (decision 10b): pass p runs bodies[p], each once, so the passes are segments of one timeline:
+    // every body's items and child blocks in their segment, each carried class (a site of one pass) the straight
+    // span from its making in segment q to its free in segment q + k, all packed together. A class whose passes
+    // are not one, or whose free is not in its pass q + k's body, keeps a rotation area after the packing.
+    std::size_t pack_exact_loop(std::uint32_t node) {
+        const auto& loop = p_.loops[node];
+        const auto n = count(node);
+        std::vector<std::uint32_t> body_of, segment;   // per pass
+        std::uint64_t at_time = 0;
+        for (std::int64_t pass = 0; pass < n; ++pass) {
+            body_of.push_back(loop_body_for(loop, pass, n));
+            if (at_time >= std::numeric_limits<std::uint32_t>::max())
+                throw std::range_error("plan offsets: a timeline too long");
+            segment.push_back(static_cast<std::uint32_t>(at_time));
+            at_time += static_cast<std::uint64_t>(p_.bodies[body_of.back()].size()) + 1;
+        }
+        std::vector<Item*> items;
+        std::vector<Blocks> blocks(body_of.size());
+        for (std::size_t pass = 0; pass < body_of.size(); ++pass)
+            if (reached_[body_of[pass]]) gather(body_of[pass], segment[pass], items, blocks[pass]);
+        std::vector<std::pair<const Carried*, Item*>> spans;
+        std::vector<std::unique_ptr<Item>> arcs;
+        for (const auto& c : rotating_rules_[node]) {
+            const auto& rule = plan_.rules[c.site][c.rule];
+            const auto [first, last] = rule.passes.at(rule.depth - 1);
+            if (first != last || last + c.k >= n) continue;
+            const auto made_in = body_of[static_cast<std::size_t>(first)];
+            const auto freed_in = body_of[static_cast<std::size_t>(first + c.k)];
+            if (ancestor(site_body_[c.site], rule.depth) != made_in || ancestor(c.free_body, rule.depth) != freed_in)
+                continue;
+            const auto start = static_cast<std::uint64_t>(segment[static_cast<std::size_t>(first)]) +
+                               position_in(made_in, site_body_[c.site], site_op_[c.site]);
+            const auto end = static_cast<std::uint64_t>(segment[static_cast<std::size_t>(first + c.k)]) +
+                             position_in(freed_in, c.free_body, c.free_op);
+            if (end >= std::numeric_limits<std::uint32_t>::max()) throw std::range_error("plan offsets: a timeline too long");
+            arcs.push_back(item_of(rule.stride, static_cast<std::uint32_t>(start), static_cast<std::uint32_t>(end)));
+            spans.emplace_back(&c, arcs.back().get());
+            items.push_back(arcs.back().get());
+        }
+        const auto region = pack(items);
+        for (const auto& b : blocks) b.place(plan_);
+        std::vector<std::uint8_t> on_timeline(rotating_rules_[node].size(), 0);
+        for (const auto& [c, arc] : spans) {
+            auto& rule = plan_.rules[c->site][c->rule];
+            rule.offset = arc->offset;
+            rule.copies = 1;
+            on_timeline[static_cast<std::size_t>(c - rotating_rules_[node].data())] = 1;
+        }
+        auto at = region;
+        for (std::size_t i = 0; i < rotating_rules_[node].size(); ++i) {
+            if (on_timeline[i]) continue;
+            const auto& c = rotating_rules_[node][i];
+            auto& rule = plan_.rules[c.site][c.rule];
             rule.offset = at;
             at = checked_sum(at, checked_product(rule.stride, static_cast<std::size_t>(rule.copies)));
         }

@@ -1739,11 +1739,11 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             //  simulation checked nothing and is not counted)
             // (an offsets-only replay that threw or did not apply where the answer did: a failed check, counted and
             //  said at the op's first and each doubling)
-            if (!settle_due && (!threw.empty() || !replay_applied)) {
+            if ((!settle_due || offset_claimed) && (!threw.empty() || !replay_applied)) {
                 const auto n = ++record.offsets.failed;
                 failed_said = (n & (n - 1)) == 0;
             }
-            if (threw.empty() && (!offsets.empty() || !offset_error.empty())) {
+            if (threw.empty() && replay_applied && (!offsets.empty() || !offset_error.empty())) {
                 ++cache.stats_.offset_checks;
                 ++record.offsets.checks;
                 record.offsets.ms += std::max(0.0, replay_ms);

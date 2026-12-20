@@ -348,7 +348,8 @@ struct PlanEvaluationQuantiles {
 // (bytes, over the checked simulations).
 struct PlanOffsetStats {
     std::uint64_t checks = 0, errors = 0;
-    std::uint64_t failed = 0;   // (offsets-only replays that threw or did not apply: nothing checked)
+    std::uint64_t failed = 0;   // (checks whose replay threw or did not apply: nothing checked; a variant whose
+                                //  check fails twice keeps its claim and is checked again only by settle checks)
     double region = 0, pool = 0, peak = 0;
     double ms = 0;   // (every check's every-pass replay alone, summed, a settle check's too (whose `settle` time
                      //  also holds its comparison); GET /plan's mean is per check)

@@ -1130,6 +1130,39 @@ item 6 (the embedder, served only by burrows not yet on this build).
       passes keep rotation areas: next). Against the never-split pool: -21.1% in total (sdxl vae_decode -40%,
       moss_text_encode -43%, moss_hires_encode -37%, moss_vae_decode -30%, sdxl vae_encode -25%, moss_dit_sample
       -16%).
+    - **DECISION 10c (12-20 15:3x): a loop with a middle is packed on ONE axis: its head passes, a peeled
+      prologue and epilogue of middle passes, the steady middle folded into the cyclic window, its tail
+      passes.** READING 4's last overhead (moss_dit_sample +42.5%) is the rotation area `pack_loop` lays after
+      the largest pass body for every carried class that is not middle-to-middle (made in a head pass, or freed
+      in a tail pass): alive the whole loop, sharing nothing. Software pipelining meets the same edges: the
+      kernel (the steady state, modulo variable expansion over u copies) runs between a PROLOGUE and an
+      EPILOGUE of partial iterations generated explicitly, so the kernel's register rotation holds only in the
+      steady state and values entering or leaving it are allocated in the edge code (Rau, Schlansker,
+      Tirumalai, "Code Generation Schema for Modulo Scheduled Loops", MICRO-25 1992, pp. 158-169; Lam 1988;
+      Hendren et al. CC 1992 for the cyclic interval graph of the kernel). The layout:
+      - Every pass p maps to a SLOT of the axis: a head or tail pass its own slot (its body once); the first E
+        middle passes (prologue) and the last X (epilogue) their own slots; the steady middle passes between them
+        to window slot (p - head) mod u. E = the furthest middle pass a head-made class reaches (its free's pass
+        - head + 1), X = the furthest back a tail-freed class is made (n - tail - its pass); both bounded by the
+        largest k, so the axis is linear in the program (never in the passes). With no steady pass left (m <= E
+        + X, m the middle count) every middle pass is its own slot: the loop is laid exactly (decision 10b is
+        this case with no middle, the same code).
+      - Each body's items and child blocks are ONE item with a span in every slot of that body (the same offset
+        every pass: the middle's rules and nested blocks are unchanged).
+      - Each carried class is laid by its INSTANCES' images: an instance made in pass a and freed in pass a + k
+        covers the rest of a's slot, the whole slots of the passes between, and the start of a + k's slot up to
+        its free. A middle-to-middle class keeps u copies ((pass - head) mod u, its copy_offset); every other
+        class is one pass's site (a head body or the pass k before a tail body: asserted, as the exact loop's
+        classes are) and gets one item. Steady instances are represented, not enumerated: an image depends only
+        on the instance's phase when both ends are steady, so the first u steady instances of a class plus the
+        last k (whose free leaves the steady part) cover every one; full steady passes inside an image collapse
+        after u (they cover the whole window). The folding is conservative (a slot unions the passes it stands
+        for), never optimistic: two instances alive at once in the run always meet on the axis.
+      - All items are packed greedy by size, ties by birth (decision 1); the loop's block is the extent. No
+        rotation area remains; the window of decision 10a is the steady part of this axis, and pack_exact_loop and
+        the window code become this one function (the duplication rule).
+      - Proof: the OffsetChecker's every-pass replay (ALGORITHM 8 step 5) checks every variant as before; the
+        measurement is the region over the true live peak per op, against READING 4.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.
@@ -5651,6 +5684,8 @@ E23 (static offset planning, 12-19):
 - Lam, Software Pipelining: An Effective Scheduling Technique for VLIW Machines, PLDI 1988 (modulo variable
   expansion): https://fg-kastens.cs.uni-paderborn.de/lehre/pgrekonf/seminar/Lam1988.pdf
 - Rau, Iterative Modulo Scheduling, MICRO 1994: https://dx.doi.org/10.1145/192724.192731
+- Rau, Schlansker, Tirumalai, Code Generation Schema for Modulo Scheduled Loops, MICRO-25 1992, pp. 158-169
+  (prologue, kernel, epilogue; decision 10c): https://researchr.org/publication/RauST92
 - Safe Optimized Static Memory Allocation for Parallel Deep Learning, MLSys 2023:
   https://proceedings.mlsys.org/paper_files/paper/2023/file/676d8419c61f299feb88c28b40edd3b1-Paper-mlsys2023.pdf
 - XLA buffer assignment (whole-module liveness and offsets): https://openxla.org/xla/architecture ;

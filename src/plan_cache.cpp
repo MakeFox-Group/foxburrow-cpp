@@ -724,7 +724,8 @@ public:
         EvaluationHistogram answered, unanswered, preparation, settle;
         std::map<std::string, std::uint64_t> full_traces, discards;   // (reason, count; full_traces: jobs')
         std::map<std::string, std::uint64_t> probe_traces;             // (a coverage probe's, E28)
-        std::map<std::string, std::uint64_t> job_outcomes, probe_outcomes;   // (outcome word, count)
+        // (outcome word, count; looked up by the word's view, so a counted outcome allocates nothing)
+        std::map<std::string, std::uint64_t, std::less<>> job_outcomes, probe_outcomes;
         std::uint64_t fanout_tasks = 0, fanout_inline = 0;   // (plan_each: answered by a pool thread, by the asker)
         std::array<double, 4> phase_total{};   // (the answering variant's evaluation by phase, summed)
         std::uint64_t phase_count = 0;
@@ -750,11 +751,14 @@ public:
         auto& counts = PlanProbeScope::current() ? record.probe_traces : record.full_traces;
         ++counts[std::string(word_of(kTraceReasonWords, kind))];
     }
-    // A request's outcome (its [plan] line's word), by who asked (E28).
+    // A request's outcome (its [plan] line's word, or "threw"), by who asked (E28). Called with an entry's lock
+    // held at most (entry first, then mu_, as everywhere).
     void count_outcome(const PlanRequest& request, std::string_view outcome, bool probe) {
         std::lock_guard lock(mu_);
         auto& record = op_records_[{request.key.family(), request.key.op()}];
-        ++(probe ? record.probe_outcomes : record.job_outcomes)[std::string(outcome)];
+        auto& counts = probe ? record.probe_outcomes : record.job_outcomes;
+        if (const auto it = counts.find(outcome); it != counts.end()) ++it->second;
+        else counts.emplace(std::string(outcome), 1);
     }
     // A published output checked against its plan's forecast; true when this miss is to be logged (the
     // first of its op, then each time the count doubles: a wrong mapping misses on every job).
@@ -1387,7 +1391,21 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     std::size_t evaluated_variant = 0, evaluated_of = 0;   // (the answering variant, of those tried in order)
     // (why a full trace ran: its kind, with R3's missing entry or the variants' refusals; on the outcome line)
     std::string trace_reason;
+    // (a request that ends in an exception -- a trace that failed, a build not made (PlanNotBuilt), an error -- is
+    //  counted "threw" by who asked, so the outcomes sum to the requests past the probe's checks: E28 audit)
+    bool logged = false;
+    struct ThrewCount {
+        const bool& logged;
+        const PlanRequest& request;
+        bool probe;
+        int exceptions = std::uncaught_exceptions();
+        ~ThrewCount() {
+            if (!logged && std::uncaught_exceptions() > exceptions)
+                Cache::instance().count_outcome(request, "threw", probe);
+        }
+    } threw_count{logged, request, probe != nullptr};
     const auto log = [&](std::string_view outcome) {
+        logged = true;
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
         auto evaluated = evaluation_ms >= 0 ? fmt::format(" eval_ms={:.3f} variant={}/{}", evaluation_ms,
                                                           evaluated_variant + 1, evaluated_of)

@@ -1183,8 +1183,17 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   `full_traces` is jobs' alone; every request's outcome (its [plan] line's word: template, memo, template+verify,
   template+check, trace, trace-shared, exact-memo, book, ...) is counted per op by who asked (`outcomes.job`,
   `outcomes.probe`); a probe's [plan] line carries `probe=1`. The P3 measure from the next build: per op, jobs'
-  full traces per hour by kind, and jobs' answer share = (template + memo + exact-memo + book) over jobs' requests.
+  full traces per hour by kind, and jobs' answer share = (template + memo + exact-memo + book) over jobs' outcomes.
   P3's closing test is unchanged: 0 discards, and jobs' full traces per hour settled to the periodic-check floor.
+  AUDIT (12-20, no finding above LOW; all fixed): (1) a trace is counted once, by its single flight's leader, so a
+  job that waited on a probe-led flight shows the trace under `probe_traces` and its own need as outcome
+  "trace-shared": documented (plan_cache.hpp), the P3 measure reads jobs' needs from `outcomes.job`; (2) a request
+  ending in an exception counted a trace but no outcome: now counted "threw" (a scope guard in plan_stage), so
+  outcomes sum to the requests past a probe's checks (a probe refused before planning stays in `probes`); (3) the
+  outcome count allocated a string per request under the cache's mutex: the maps look the word up by its view;
+  (4) the outcome words are listed exactly (answered with no trace / answered and verified / traced, the exact
+  tier's "exact", "exact-memo+check", "exact-memo+mismatch" among them); a job's stage planned ahead of its inputs
+  (PlanAheadScope) counts as a job's, by design; (5) lock order (entry, then the cache's mutex) unchanged.
 
 - [x] **E27** (CLOSED 12-20 00:3x: both parts fixed and verified on glucose, 6cf3587f + 5497497b) (FOUND 12-19 23:32 on glucose, the LTX ancestral targeted set, a tripwire): an LTX text encode's
   45 MiB streaming ring was REFUSED on a card packed to its budget ("funding the span and its edge granules

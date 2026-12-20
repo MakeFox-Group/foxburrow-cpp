@@ -1021,6 +1021,33 @@ item 6 (the embedder, served only by burrows not yet on this build).
       Relax (arXiv:2311.02103) for symbolic-size planning; the 2023 MLSys "Safe Optimized Static Memory
       Allocation for Parallel Deep Learning" for fixed offsets with concurrency (no-overlap constraints only
       where streams can race, decision 5's rule).
+    - **ALGORITHM 8 (12-19 23:5x), from the Replay's code read (plan_template.cpp Replay: run_body, free,
+      resolve, step; refs' levels index the enclosing loops outermost first; `shared` levels are the loops whose
+      pass the free shares, Same or Rel k).** A separate pass over the Program (Replay's skipping and
+      transition reuse stay as they are), given the evaluation's site bytes and loop counts:
+      1. Each allocation INSTANCE gets a HOME: for its free's ref with c = shared, (i) all shared levels Same:
+         home is the body at depth c holding both (the item lives inside one pass of loops 1..c); (ii) the
+         last shared level Rel k: home is loop c's block, CARRIED k (k + 1 rotating copies, modulo variable
+         expansion); (iii) never freed: home is the root, alive to the stage's end. Levels below c (the
+         allocation deeper than its home) multiply the item: FromStart/FromEnd one instance, a Range its
+         passes (lo .. n-1-k2), a Rel/Same below can not occur by construction.
+         A site freed by several refs (the last pass's instance escapes, the others are carried) has one home
+         per instance class; the class of an instance is decided by its passes (FromStart k: pass k; FromEnd
+         k: pass n-1-k; Range: lo..n-1-k2; otherwise the in-loop rule), the same test at the run.
+      2. A body's items: its home allocations, alive from the op that makes them (or the child loop op that
+         holds the making) to the op that frees them (or the child loop op that holds the freeing), times
+         their multiplicity; and each child loop's BLOCK, alive during that loop op. Packed greedy by size,
+         ties by birth (decision 1). Its region = the packing's extent.
+      3. A loop's block = max over its pass bodies (head, middle, tail) of their regions + its rotation area
+         (each carried site: (k + 1) x bytes x multiplicity, for the middle body's sites; one copy for a head
+         or tail site, alive the whole loop). Recursion from the innermost loops out; the root's region is
+         the stage's offset region, the plan's workspace when offsets are used.
+      4. The run asks offset(site, the open loops' passes): the enclosing blocks' bases (each loop block's
+         base in its home body's packing) + the item's offset + instance index x bytes (multiplicity) or
+         (pass mod (k + 1)) x bytes (rotation).
+      5. Proof, not trust: a checker replays the whole flattened program (every pass, settle off) and fails
+         the variant's offsets if two live instances' ranges overlap or one passes the region: run with the
+         settle check (E19's place), so every offset plan the run takes has been checked once for its key.
     - [ ] 8 the offset plan in C++: sequence numbers, greedy by size with ties by birth, stored per variant.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).

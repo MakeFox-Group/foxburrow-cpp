@@ -141,12 +141,13 @@ std::vector<std::size_t> flash_allocations(const AttentionGeometry& g, int devic
                 break;
             }
     }
-    std::vector<std::size_t> buffers{bytes({g.batch, heads, queries}, sizeof(float))};
-    if (splits > 1) {
-        const auto width = rounded(g.query_width, g.query_width <= 128 ? 32 : 64);
-        buffers.push_back(bytes({splits, g.batch, heads, queries}, sizeof(float)));
-        buffers.push_back(bytes({splits, g.batch, heads, queries, width}, sizeof(float)));
-    }
+    // The split-KV accumulators exist only with two or more splits; with one they are listed as 0 bytes, so
+    // the list is the same length at every geometry and a template's workspace sites follow the split count
+    // (E30: a key that crossed the split threshold made a variant per side).
+    const auto width = rounded(g.query_width, g.query_width <= 128 ? 32 : 64);
+    std::vector<std::size_t> buffers{bytes({g.batch, heads, queries}, sizeof(float)),
+                                     splits > 1 ? bytes({splits, g.batch, heads, queries}, sizeof(float)) : 0,
+                                     splits > 1 ? bytes({splits, g.batch, heads, queries, width}, sizeof(float)) : 0};
     buffers.push_back(2 * sizeof(std::uint64_t));
     buffers.push_back(sizeof(std::uint64_t));
     return buffers;
@@ -298,9 +299,9 @@ std::shared_ptr<const AttentionPlan> prepare_attention(int device,
         plan->backend_ = AttentionBackend::Empty;
         return plan;
     }
+    // (a zero-byte buffer keeps its place in the storage list: the operator use's workspaces are positional, E30)
     const auto reserve_buffer = [&](std::size_t count) {
         count = aligned_device_tensor_bytes(count);
-        if (!count) return;
         plan->allocations_.push_back(count);
         plan->workspace_ = checked_resource_add(plan->workspace_, count);
     };
@@ -638,8 +639,9 @@ plan::PreparedUse prepare_attention_use(int cuda_index, std::span<const std::int
     } else if (native->backend() == AttentionBackend::Efficient) {
         const auto storage = efficient_attention_storage(cuda_index, g.dtype, g.query_width, g.value_width,
                                                          g.query_tokens, g.key_tokens, g.has_mask);
-        if (storage.accumulator)
-            use.workspaces = {bytes({g.batch, g.query_tokens, g.heads, g.value_width}, sizeof(float))};
+        // (the Meta execution always makes the accumulator, 0 bytes where the kernel writes the output directly)
+        use.workspaces = {storage.accumulator ? bytes({g.batch, g.query_tokens, g.heads, g.value_width}, sizeof(float))
+                                              : 0};
     }
     // The choice: the backend, the swapped single-token Flash layout, and which inputs execute copies.
     const std::array<std::int64_t, 3> rows{g.heads, g.kv_heads, g.kv_heads};

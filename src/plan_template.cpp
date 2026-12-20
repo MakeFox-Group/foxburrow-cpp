@@ -2392,9 +2392,8 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
             }
             prepared[u] = prepare_use(use.kind, cuda_index, std::span<const std::int64_t>(geometry.data(), geometry.size()),
                                       use.flags);
-            // (a use's nonzero workspaces only: the trace leaves a zero-byte one out of the use, note_workspace)
-            for (const auto bytes : prepared[u]->workspaces)
-                if (bytes) workspaces[u].push_back(bytes);
+            // (every workspace, a zero-byte one in its place: the trace's list, note_workspace, E30)
+            workspaces[u].assign(prepared[u]->workspaces.begin(), prepared[u]->workspaces.end());
         }
         if (prepared[u]->choice != use.choice) {
             result.reason = "operator " + use.kind + " chooses kernel " + std::to_string(prepared[u]->choice) +

@@ -1168,6 +1168,35 @@ R3 traces each served by a further variant. (The reading's per-hour deltas acros
 counters restart with the daemon; it now reads one daemon's window at a time.) No item closed: items 3, 4, 5, 8, 9,
 11, 12 need hours of 0 discards with the trace rate settled on serving traffic, and E21/E22 are open defects.
 
+- [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
+  720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
+  variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;
+  (b) `operator nvfp4_linear makes 1 workspaces at this geometry, 0 at the trace` and the reverse; (c) a guard at
+  ltx_dit.cpp:223 (Sage FP8 attention from 4096 query tokens, `kSageMinTokens`) and one at foxburrowd+0x106ce6b;
+  (d) `loop ltx_feed_forward_tokens runs 1 passes; its bodies serve 2` (feed_forward_by_tokens slices from 8192
+  tokens); (e) a guard at rule aten::view. A short clip sits near every threshold, so the splits multiply.
+  **Cause of (a) and (b): a zero-byte workspace was left out of its operator use's list** (PlanTrace::note_workspace
+  explained it as a constant 0; the evaluation counted only nonzero workspaces). The NVFP4 GEMM's one workspace is
+  0 bytes at some m, n, k (CUTLASS needs none), and Flash's split-KV accumulators exist only with two or more splits
+  (flash_allocations: the 0.85-of-best occupancy rule picks splits from the batch x heads x query blocks against
+  2 x SMs, so a short clip is split and a long one is not). The same operator with the same kernel choice then
+  had a list of a different length, so every such pair was a different variant. Neither is a kernel choice
+  that changes anything but those buffers' bytes, so they are one template's sites whose bytes the evaluation reads.
+  **FIX (written 12-20):** note_workspace keeps a zero-byte workspace inside an open use as a workspace atom in its
+  place (a zero-byte one outside a use is still a constant 0); the evaluation reads every workspace of the prepared
+  list, zero ones included; flash_allocations always lists the two split-KV buffers (0 bytes with one split); the
+  attention plan's storage list keeps zero-byte entries (entry 2, simulated_attention); efficient attention's
+  prepared list always has its accumulator (0 bytes when the kernel writes the output directly), as its Meta
+  execution always makes it. A 0-byte site costs nothing in the replay (PoolSimulation::allocate: no pool change,
+  charged 0), as the explained-zero allocations it replaces did. Swept: every registered operator kind
+  (convolution, topk, work, reduction, sage, attention, nvfp4_linear). Topk's list changes length only with its
+  multiblock choice and reduction's with its sub-iterator count; those are algorithm choices, so a split there
+  is right (they are not E30's zero-byte case).
+  **Left after the fix, (c)-(e):** real branches (Sage below/above 4096 tokens, the feed-forward whole or sliced,
+  a view's legality). At most 2 x 2 x the view guard's sides, inside the limit of 8. **To prove on the build:** a
+  targeted LTX set of short clips across both thresholds (49, 73, 97 frames at 512x384, 720x400, 720x1080) shows 0
+  discards and no workspace-count split reasons.
+
 - [ ] **E29** (FOUND 12-20 11:22 by the prod monitor, glucose, daemon 6cf3587f) **A cold MOSS text-encoder load
   failed on cuda:1 (the 5080) with a budget refusal in the weights lifetime; the job retried and finished 25 s
   later.** Evidence (logs/foxburrowd.log 324956-324990): job 35670770 attempt 7664, moss_text_encode planned

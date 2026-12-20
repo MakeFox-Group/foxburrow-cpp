@@ -751,10 +751,11 @@ void PlanTrace::note_input(const at::Tensor& input) {
 
 void PlanTrace::note_workspace(std::uint32_t id) {
     auto& a = state_->allocations.at(id);
-    // A zero-byte workspace is an allocation of 0 bytes (the Meta allocator records it) but no workspace of
-    // the use: the evaluator counts and indexes a use's NONZERO workspaces (plan_template.cpp evaluate), so
-    // it is explained as a constant 0 and left out of the list.
-    if (a.asked == 0) {
+    // A zero-byte workspace is a workspace of the use like any other (E30): the operator's list keeps its
+    // place, so a buffer that is empty at one geometry and not at another (the NVFP4 GEMM's, Flash's split-KV
+    // accumulators) is one site whose bytes the evaluation reads, not a different list. Outside a use it holds
+    // nothing and is explained as a constant 0.
+    if (a.asked == 0 && state_->open_uses.empty()) {
         explain_zero(*state_, pool_, id);
         return;
     }

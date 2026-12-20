@@ -1358,9 +1358,10 @@ struct PlanEnd {
 
 // The word a request that ended in `e` is counted under (E28 audits 2-5): what its caller recovers from is
 // named apart from errors, so "threw" is a failure and the answer share's denominator can leave the rest out.
-// "unprepared" is a stage planned before its weights or allocation where that is expected: planned ahead of its
-// inputs (PlanAheadScope; AheadAllocationRefused is only thrown there), or a coverage probe that came after the
-// stage's preparation was released (scheduler_driver's `not_prepared`, asked again). An ordinary job's build
+// "unprepared" is a stage planned before its weights or allocation where its caller asks again: planned ahead of
+// its inputs (PlanAheadScope; AheadAllocationRefused is only thrown there), or a coverage probe that came before
+// the stage's preparation or after it was released (scheduler_driver's `not_prepared`). A stage that is never
+// prepared would repeat it: GET /plan's `probes` and `ahead` count `not_prepared` per op, where it shows. An ordinary job's build
 // that meets unprepared weights is a defect (scheduler_driver classes and says it): "threw".
 std::string_view end_word(const std::exception& e) {
     if (dynamic_cast<const PlanProbeRefused*>(&e)) return {};   // (a refusal: `probes` counts it)
@@ -1946,9 +1947,12 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
             if (unskipped) answer = std::move(unskipped);
             else if (!settle_diff.empty()) answer.reset();
             if (!answer) throw;
-            // (a build made ahead whose trace met unprepared weights: nothing unverified is answered or
-            //  remembered for it; the stage is planned when it is ready)
-            if (PlanAheadScope::active() && dynamic_cast<const PlannedBeforePreparation*>(&e)) throw;
+            // (a build made ahead, or a coverage probe, whose trace met unprepared weights: nothing unverified is
+            //  answered or remembered for it, and no warning; the stage is planned, the probe's sizes asked, when
+            //  it is ready (end_word's "unprepared"))
+            if ((PlanAheadScope::active() || PlanProbeScope::current()) &&
+                dynamic_cast<const PlannedBeforePreparation*>(&e))
+                throw;
             spdlog::warn("[plan] family={} op={} cuda={} {}: the full trace for {} failed: {}", request.key.family(),
                          request.key.op(), request.key.cuda_index(), request.detail,
                          check_due ? "the periodic check" : "verification", e.what());

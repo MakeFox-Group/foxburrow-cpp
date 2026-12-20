@@ -1215,6 +1215,11 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   and may meet a preparation released after the stage ran (moss_pipeline's note; scheduler_driver counts it
   `not_prepared` and asks again): "unprepared" now covers PlanAheadScope OR a probe; an ordinary job's build that
   meets unprepared weights stays "threw". (LOW) end_word's comment updated; (NIT) the AUDIT 3 line points here.
+  AUDIT 6 (of 00583fc7; no defect): (NIT, fixed) the verification-trace handler rethrew PlannedBeforePreparation
+  quietly only under PlanAheadScope, so a probe's verification that met a released preparation logged a `[plan]`
+  warning (which the P3 reading counts as a defect): it now rethrows for a probe too, as end_word names it; (LOW,
+  fixed) the wording: "unprepared" means its caller asks again, and a stage never prepared would show as repeated
+  `not_prepared` in GET /plan's `probes` and `ahead` per op.
 
 - [x] **E27** (CLOSED 12-20 00:3x: both parts fixed and verified on glucose, 6cf3587f + 5497497b) (FOUND 12-19 23:32 on glucose, the LTX ancestral targeted set, a tripwire): an LTX text encode's
   45 MiB streaming ring was REFUSED on a card packed to its budget ("funding the span and its edge granules

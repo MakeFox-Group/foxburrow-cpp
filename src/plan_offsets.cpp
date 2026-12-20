@@ -125,7 +125,7 @@ private:
     std::vector<std::uint32_t> loop_body_, loop_op_;      // per loop node: its parent body, its op position there
     std::vector<std::uint32_t> site_body_, site_op_;      // per site
     std::vector<std::vector<std::uint32_t>> body_sites_;  // per body: its sites by ordinal
-    std::vector<std::uint8_t> reached_;
+    std::vector<std::uint8_t> reached_, packed_;
     std::map<std::uint32_t, std::int64_t> counts_;
 
     // per body: the home items packed in it
@@ -169,6 +169,7 @@ private:
         site_op_.assign(p_.sites.size(), 0);
         body_sites_.assign(bodies, {});
         reached_.assign(bodies, 0);
+        packed_.assign(bodies, 0);
         body_items_.resize(bodies);
         rotating_rules_.resize(p_.loops.size());
         plan_.rules.assign(p_.sites.size(), {});
@@ -445,6 +446,9 @@ private:
         std::vector<std::unique_ptr<Item>> arcs;
     };
     std::size_t pack_body(std::uint32_t body, Window* window = nullptr) {
+        // (each body once: its items' spans are rewritten for a window and their visit marks restart a pack)
+        if (packed_.at(body)) throw std::logic_error("plan offsets: a body packed twice");
+        packed_[body] = 1;
         std::vector<Item*> items;
         std::vector<std::unique_ptr<Item>> blocks;
         std::vector<std::uint32_t> block_nodes;
@@ -472,7 +476,8 @@ private:
     }
     static std::uint32_t window_position(std::uint64_t length, std::int64_t copy, std::uint64_t position) {
         const auto at = static_cast<std::uint64_t>(copy) * length + position;
-        if (at > std::numeric_limits<std::uint32_t>::max()) throw std::range_error("plan offsets: a window too long");
+        // (below the type's last value: pack reads a span's end + 1)
+        if (at >= std::numeric_limits<std::uint32_t>::max()) throw std::range_error("plan offsets: a window too long");
         return static_cast<std::uint32_t>(at);
     }
 
@@ -496,6 +501,9 @@ private:
         if (!in_window.empty()) {
             const auto length = static_cast<std::uint64_t>(p_.bodies[middle].size()) + 1;
             const auto total = static_cast<std::uint64_t>(window.copies) * length;
+            // (every arc's spans lie below `total`: checked once for the narrowings below)
+            if (total >= std::numeric_limits<std::uint32_t>::max())
+                throw std::range_error("plan offsets: a window too long");
             for (std::size_t i = 0; i < in_window.size(); ++i) {
                 const auto& c = *in_window[i];
                 const auto& rule = plan_.rules[c.site][c.rule];
@@ -567,8 +575,9 @@ std::size_t OffsetPlan::offset(std::uint32_t site, std::span<const std::int64_t>
         if (rule.kind == OffsetRule::Kind::Rotating) {
             const auto pass = passes[rule.depth - 1] - rule.rotation_base;
             const auto copy = ((pass % rule.copies) + rule.copies) % rule.copies;
-            // (on a cyclic window each copy has its own offset; in a rotation area they follow one another)
-            if (!rule.copy_offset.empty()) at += rule.copy_offset.at(static_cast<std::size_t>(copy)) - rule.offset;
+            // (on a cyclic window each copy has its own offset, block-relative, and the rule's `offset` is 0; in a
+            //  rotation area the copies follow one another from `offset`)
+            if (!rule.copy_offset.empty()) at += rule.copy_offset.at(static_cast<std::size_t>(copy));
             else at += static_cast<std::size_t>(copy) * rule.stride;
         }
         return at + rule.index(passes) * rule.unit;

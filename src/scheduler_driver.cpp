@@ -2202,9 +2202,10 @@ void SchedulerDriver::plan_worker() {
             const auto stage_id = task.stage->id();
             const auto owner = WorkQueue::instance().get_job_for_stage(stage_id);
             const auto state = task.stage->state();
+            // (a stage that has run has let its preparation go: its probes can plan nothing, and are dropped)
             bool wanted = card.power_status() == Gpu::Power::Online && owner && !terminal_job(owner) &&
-                          state != StageState::Failed && state != StageState::Cancelled &&
-                          !captures_settling_.load(std::memory_order_relaxed);
+                          state != StageState::Done && state != StageState::Failed &&
+                          state != StageState::Cancelled && !captures_settling_.load(std::memory_order_relaxed);
             if (wanted) {
                 std::lock_guard refused(plan_mu_);
                 wanted = !probe_refused_.count(stage_id);
@@ -2583,6 +2584,13 @@ void SchedulerDriver::plan_worker() {
                 failed = true;
                 failure = error.what();
                 forecast_outcome = "not_prepared";
+                // (planned ahead of its inputs, quiet by design: asked again when ready. An ordinary build that
+                // meets it is a stage planned without what it plans from: classed, and said)
+                if (!task_forecast) {
+                    failure_reason = failure_of(error).reason;
+                    spdlog::warn("[plan-build] stage={} op={} cuda={} planned before its preparation: {}",
+                                 task.stage->id(), op, cuda, failure);
+                }
             } catch (const std::exception& error) {
                 auto typed = failure_of(error);
                 failed = true;

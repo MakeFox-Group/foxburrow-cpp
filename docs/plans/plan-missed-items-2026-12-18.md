@@ -8458,7 +8458,7 @@ This design includes searching every bit of code for duplication and correcting 
   default budget only if the run writes more than 256 MiB. That is not required; T2 proved the crossing.
 
 #### Test results and findings (2026-12-19)
-- [ ] **T6 FIRST ATTEMPT FOUND THREE DEFECTS AND CAUSED AN INCIDENT (12:19-12:22).** The scratchpad INI copy
+- [x] (all three defects FIXED a1efeae0; ticked 12-19) **T6 FIRST ATTEMPT FOUND THREE DEFECTS AND CAUSED AN INCIDENT (12:19-12:22).** The scratchpad INI copy
   had `log_dir`/`log_keep_gib = notanumber` inserted above the first `[section]`. Nothing reads keys there, so they
   were dropped without a word, and the copy was otherwise the live INI. Five hand runs each started a full daemon
   beside the live one: logs went to `<cwd>/logs`, contexts were made on both cards, and the 12:20:06 run found
@@ -13709,8 +13709,8 @@ STAGE 1 state: written, audited (21), fixed, built, on glucose. Next: stage 2.
       always has its bundle).
 - [ ] 2.5 (a, b, c WRITTEN 12-19, in build 80; T6 the snapshot's cost is to be measured) `ready_inventory()`: one snapshot for the ops advertisement, the card gates, `ws_push_inventory`,
       REST lists, welcome and status; delta dependants (E5).
-- [ ] 2.6 (WRITTEN 12-19, built 83; TEST 8 passed) Job-path hashing removed (C1/C2): `ModelSource` from an entry; `content_digest` cache deleted.
-- [ ] 2.7 (WRITTEN 12-19, built 83; TEST 8 passed) E8: `find_known`, `/loras/detail?include_unhashed=1`; `list_all` folded in.
+- [x] 2.6 (WRITTEN 12-19, built 83; TEST 8 passed; DONE) Job-path hashing removed (C1/C2): `ModelSource` from an entry; `content_digest` cache deleted.
+- [x] 2.7 (WRITTEN 12-19, built 83; TEST 8 passed; DONE) E8: `find_known`, `/loras/detail?include_unhashed=1`; `list_all` folded in.
 Each step: written whole, committed, then ONE build per two or three steps, audit, targeted test on glucose.
 
 ### Tier 3 stage 2, TEST 1 (build 72 = steps 2.1-2.3; glucose restarted 12-19 00:20:39)

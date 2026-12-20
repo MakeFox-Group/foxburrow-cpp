@@ -890,6 +890,21 @@ item 6 (the embedder, served only by burrows not yet on this build).
     4. Order of work: (a) the offset model on exact traces first (sequence numbers, the packer in C++, the run
        side, the fallback), proven on the VAE stages, which are not loops and are where most of the saving is
        (3,697 vs 6,406; 1,965 vs 5,113); (b) loops after, on the periodic model of decision 2.
+    5. **Stream safety (found reading the run side, 12-19 21:10).** Today's pool reuses a freed block only once the
+       streams that used it are done (`PoolBlock::ready`, `stream_uses_`, the block's stream; cuda_arena.cpp near
+       3108). Static offsets reuse ADDRESS RANGES, not blocks: an allocation placed over a range a freed tensor
+       held must not be handed out while a kernel on another stream may still read that tensor. The offset plan
+       therefore keeps today's rule at range granularity: each planned range records the stream and completion
+       event of its last occupant; an allocation whose range overlaps one not yet complete for its own stream
+       waits on that event (cudaStreamWaitEvent: no host block, the order the GPU already needs) when the occupant
+       was another stream, and needs nothing on the same stream (stream order is the guarantee, as today). This is
+       what CUDA graphs' own memory planning does for captured graphs (nodes' memory reused only along
+       dependencies). Never a silent reuse: a range whose occupant's event cannot be recorded goes to the fallback.
+    6. Where the plan's sequence and the run's part (decision 3's mismatch), the rest of the stage takes the
+       fallback, counted per op (GET /plan `offsets_fallback`), so a family whose runs drift is seen at once.
+    Open before code: where the run numbers a stage's workspace allocations (the arena's execution pool sees every
+    allocation of the stage's owner; the Meta trace numbers them in the same order only if both count the same
+    allocations: the trace's uncaptured ones, weights and outputs, are outside the pool on both sides).
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records
     a minute with a 40-frame backtrace each during MOSS job 35634669's dit_sample (21 minutes, 72,459
     records). The trace is off again (conf restored from the copy taken before it); glucose restarted at

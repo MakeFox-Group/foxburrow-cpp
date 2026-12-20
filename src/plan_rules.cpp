@@ -1073,7 +1073,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             for (const auto* n : names) m[n] = Entry{RuleKind::Transparent, nullptr};
         };
         ruled({"aten::silu", "aten::gelu", "aten::sigmoid", "aten::tanh", "aten::sin", "aten::cos", "aten::acos", "aten::exp",
-               "aten::log", "aten::sqrt", "aten::rsqrt", "aten::softplus", "aten::abs", "aten::neg", "aten::floor", "aten::round",
+               "aten::log", "aten::sqrt", "aten::rsqrt", "aten::softplus", "aten::abs", "aten::neg", "aten::floor", "aten::round", "aten::round_",
                "aten::reciprocal", "aten::square", "aten::relu", "aten::leaky_relu", "aten::nan_to_num",
                "aten::clamp", "aten::clamp_min", "aten::clamp_max", "aten::pow", "aten::add", "aten::sub",
                "aten::mul", "aten::div", "aten::where", "aten::addcmul", "aten::masked_fill", "aten::ne",

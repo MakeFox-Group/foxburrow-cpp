@@ -375,6 +375,8 @@ struct OffsetReading {
     std::size_t region = 0, pool = 0, peak = 0;
     std::uint64_t checked = 0;
     std::string layout;   // (OffsetPlan::describe: where the region goes)
+    double plan_ms = 0;      // (E23 step 9's question: plan_offsets alone, without the check's replay)
+    std::size_t rules = 0;   // (and the plan's size: its rules over every site)
 };
 
 struct EvaluationResult {

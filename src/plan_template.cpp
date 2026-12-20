@@ -2410,6 +2410,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     // E23: each capturing simulation's offset plan, checked by this replay (check_offsets only). A plan that can
     // not be made is a defect reported in the result, never a failure of the answer.
     std::vector<OffsetPlan> offset_plans;
+    std::vector<double> offset_plan_ms;
     std::vector<std::unique_ptr<OffsetChecker>> offset_checkers;
     std::vector<OffsetChecker*> checkers;
     if (check_offsets) {
@@ -2417,10 +2418,14 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
             offset_plans.reserve(program_.sims.size());
             for (std::uint32_t sim = 0; sim < program_.sims.size(); ++sim) {
                 if (!program_.sims[sim].capture) continue;
+                const auto planning = std::chrono::steady_clock::now();
                 auto planned = plan_offsets(*this, sim,
                     [&](std::uint32_t site) { return site_aligned_bytes(program_, program_.sites.at(site), values, workspaces); },
                     [&](std::uint32_t loop) { return values.at(program_.loops.at(loop).count); });
-                if (planned) offset_plans.push_back(std::move(*planned));
+                if (!planned) continue;
+                offset_plans.push_back(std::move(*planned));
+                offset_plan_ms.push_back(
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planning).count());
             }
             checkers.assign(program_.sims.size(), nullptr);
             for (const auto& planned : offset_plans) {
@@ -2435,10 +2440,13 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     }
     Replay replay(*this, values, workspaces, record, settle, checkers);
     replay.run();
-    for (const auto& check : offset_checkers) {
+    for (std::size_t i = 0; i < offset_checkers.size(); ++i) {
+        const auto& check = offset_checkers[i];
         const auto sim = check->plan().sim;
+        std::size_t rules = 0;
+        for (const auto& site : check->plan().rules) rules += site.size();
         result.offsets.push_back({sim, check->plan().region, replay.sims_.at(sim).pool(), check->live_peak(),
-                                  check->checked(), check->plan().describe(4)});
+                                  check->checked(), check->plan().describe(4), offset_plan_ms.at(i), rules});
         if (result.offset_error.empty() && !check->error().empty())
             result.offset_error = "sim " + std::to_string(sim) + ": " + check->error();
     }

@@ -8423,7 +8423,9 @@ void handle_one_request(
                                                      {"mean_region_mib", per_check(t.offsets, t.offsets.region) / 1048576.0},
                                                      {"mean_pool_mib", per_check(t.offsets, t.offsets.pool) / 1048576.0},
                                                      {"mean_peak_mib", per_check(t.offsets, t.offsets.peak) / 1048576.0},
-                                                     {"mean_ms", per_check(t.offsets, t.offsets.ms)}}}});
+                                                     {"mean_ms", per_check(t.offsets, t.offsets.ms)},
+                                                     {"mean_plan_ms", per_check(t.offsets, t.offsets.plan_ms)},
+                                                     {"mean_rules", per_check(t.offsets, t.offsets.rules)}}}});
                 // (published outputs against their plans' forecasts, per stage op: a miss is a defect of the
                 //  planner's output mapping or layout formulas, never of the job)
                 // (stages planned ahead of their inputs, per stage op: what became of each)

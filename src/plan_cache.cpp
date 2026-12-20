@@ -1829,6 +1829,8 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
                     record.offsets.region += static_cast<double>(o.region);
                     record.offsets.pool += static_cast<double>(o.pool);
                     record.offsets.peak += static_cast<double>(o.peak);
+                    record.offsets.plan_ms += o.plan_ms;
+                    record.offsets.rules += static_cast<double>(o.rules);
                 }
                 if (!offset_error.empty()) {
                     ++cache.stats_.offset_errors;
@@ -1848,10 +1850,11 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
         if (evaluated && replay_applied)
             for (const auto& o : offsets)
                 spdlog::info("[plan-offsets] family={} op={} cuda={} sim={} region_mib={:.1f} live_peak_mib={:.1f} "
-                             "pool_mib={:.1f} instances={}{} {}", request.key.family(), request.key.op(),
-                             request.key.cuda_index(), o.sim, static_cast<double>(o.region) / 1048576.0,
-                             static_cast<double>(o.peak) / 1048576.0, static_cast<double>(o.pool) / 1048576.0,
-                             o.checked, offset_error.empty() ? "" : " defective", o.layout);
+                             "pool_mib={:.1f} instances={} plan_ms={:.2f} rules={}{} {}", request.key.family(),
+                             request.key.op(), request.key.cuda_index(), o.sim,
+                             static_cast<double>(o.region) / 1048576.0, static_cast<double>(o.peak) / 1048576.0,
+                             static_cast<double>(o.pool) / 1048576.0, o.checked, o.plan_ms, o.rules,
+                             offset_error.empty() ? "" : " defective", o.layout);
         if (offset_said)
             spdlog::warn("[plan] family={} op={} cuda={} {}: the static offset plan is defective (E23, measured, not "
                          "used): {}", request.key.family(), request.key.op(), request.key.cuda_index(),

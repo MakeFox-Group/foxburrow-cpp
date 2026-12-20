@@ -1631,6 +1631,17 @@ moss_dit_sample 91%, moss_text_encode 85%, moss_init_latent 77%, moss_vae_decode
 63%, rrdb 58%, ltx_vae_decode 42%, denoise_base 39%, text_encode 31%. No item closed (E28's probe/job split and
 E30's proof are both in the next build).
 
+**P3 READING 12-20 16:2x local (glucose restarted 15:31 on 70a2c86c and 15:49 on 6f743d24: E23 10c/10d, E28, E29 (1),
+E30; the plan store starts again with each new build id).** settle_checks 8,225, differences 0, refusals 0, errors 0;
+offset checks 8,301, errors 0. **Discards: 0** on every op, and 0 `[plan]` warning or error lines since 15:31; E30's
+LTX set passed 9/9 with ltx_dit_sample at 0 discards. E28's split is live (GET /plan per op `outcomes` {job, probe}):
+JOBS' own outcomes in the 35 minutes, as traces of all answers: vae_decode 691 of 48,586 (memo 45,473), vae_encode 134
+of 18,403, moss_vae_decode 250 of 8,085, rrdb 130 of 5,513, text_encode 104 of 1,420, denoise_base 128 of 1,139,
+ltx_vae_decode 162 of 1,356, moss_dit_sample 36 of 1,142, moss_text_encode 30 of 1,655; probes carry the rest
+(moss_dit_sample's 6,364 probe answers, 28 traces). The trace rates of this window are the store refilling after a
+new build id (most kinds "no variant yet" and "R3"), not a settled rate. No item closed; the next readings on this
+daemon decide them, read on JOB outcomes now that probes are apart.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

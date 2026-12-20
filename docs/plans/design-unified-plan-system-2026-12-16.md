@@ -1163,6 +1163,9 @@ item 6 (the embedder, served only by burrows not yet on this build).
         the window code become this one function (the duplication rule).
       - Proof: the OffsetChecker's every-pass replay (ALGORITHM 8 step 5) checks every variant as before; the
         measurement is the region over the true live peak per op, against READING 4.
+      WRITTEN b4d41937 (12-20 15:4x): `pack_loop` is the one axis builder (pack_exact_loop, the Window and the
+      rotation area removed; `[plan-offsets]` lines now list each loop's block and slots); audit running; built
+      with E28, E29 (1) and E30 for glucose, then measured against READING 4.
     - [ ] 9 the run side: one region per stage, the resynchronising match, the fallback span, range events.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.

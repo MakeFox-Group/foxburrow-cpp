@@ -1185,6 +1185,17 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
      counted as fenced idle, so which release the cover did not show (a band tenant's blocks behind stream events,
      a vetoed slot release) is not known from the log: each eviction now logs its cover against the need, so the
      next occurrence says where the bytes were. Part 2 removes the trigger for planned rings.
+     **EVIDENCE 12-19 23:49 (glucose on 14cc8f58, the LTX set: 2/2, 0 tripwires, no ring refusal: part 2 holds):**
+     the new log line shows the over-eviction is general and LTX-specific: on cuda:1 evicting LTX-Gemma3
+     (10,315 MiB), the audio connector (769) and the connector (3,075) left `covered` at 214 MiB (need 11,152);
+     on cuda:0 Gemma3, both connectors and LTX-DiT (10,826 MiB) left it at 1,770 (need 6,006), and it rose only
+     when SDXL's clip_l (+220) and clip_g (+1,326) were dropped. So an evicted LTX component's backing is not
+     counted by `admissible_after_fences()` when the eviction loop reads it, while an SDXL component's is: every
+     eviction on a card holding LTX components retires every warm LTX component before it reaches one that
+     counts. Not the pipeline's handles (LtxPipeline releases text, connectors and DiT at each stage's end:
+     ltx_pipeline.cpp 711, 730, 1201). NEXT: where an LTX component's device copy lives (slot vs band) and what
+     its unload leaves (harvest in flight, pending blocks behind stream events, a reference the unload hook does
+     not drop), by reading component_on's placement and the unload hook for LTX subkinds.
   2. THE GRANULE SHORTFALL (FIXED in the next build): the plan's ring bytes (streaming_ring_bytes:
      tensor-aligned entries) were admitted as bytes, but the card funds whole granules: a ring span of S bytes
      covers up to ceil(S / g) + 1 granules. The ring's own comment records the same on maltose (12-08, 4 MiB

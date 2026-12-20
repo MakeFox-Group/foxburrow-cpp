@@ -343,6 +343,13 @@ struct PlanEvaluationQuantiles {
 // applied, which R3 coverage was missing, the periodic check; exact keys: a new binding, an unshared key, the
 // periodic check), and why templates were discarded (the variant limit among them; a key exact by design is
 // not a discard and is not counted): how many traces real traffic still brings, and why (Remaining work 10).
+// E23's measurement, per op: the static offset plans of its fresh answers, each checked by an every-pass replay
+// (plan_offsets.hpp): checked, found defective, and their regions, never-split pools and live peaks summed
+// (bytes, over the checked simulations).
+struct PlanOffsetStats {
+    std::uint64_t checks = 0, errors = 0;
+    double region = 0, pool = 0, peak = 0;
+};
 struct PlanOpStats {
     std::string family, op;
     PlanEvaluationQuantiles answered, unanswered;
@@ -362,6 +369,7 @@ struct PlanOpStats {
     //  whose recorded transition was applied; of the skipped, those skipped by whole cycles of 2-4 passes)
     double replay_bodies_mean = 0, replay_ops_mean = 0, replay_skipped_mean = 0, replay_reused_mean = 0,
            replay_cycled_mean = 0;
+    PlanOffsetStats offsets{};
 };
 // For tests and the log: the cache's counts.
 // Published outputs checked against their plans' forecasts, per stage op tag: `misses` differed (or were
@@ -383,6 +391,9 @@ struct PlanCacheStats {
     // replay differed and those whose unskipped replay did not apply (either discards the variant); and those
     // whose unskipped replay threw (no verdict: the full trace's R4 decides).
     std::uint64_t settle_checks = 0, settle_differences = 0, settle_refusals = 0, settle_errors = 0;
+    // E23: fresh answers whose static offsets were checked by an every-pass replay, and those found defective
+    // (an overlap, an instance past its region, one no rule placed, or a plan that could not be made).
+    std::uint64_t offset_checks = 0, offset_errors = 0;
     std::vector<PlanOpStats> ops;   // (GET /plan)
     std::vector<PlanForecastStats> forecasts;   // (per stage op that published under a plan with planned outputs)
     std::vector<PlanAheadStats> ahead;           // (per stage op considered for planning ahead of its inputs)

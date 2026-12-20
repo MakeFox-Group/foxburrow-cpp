@@ -8379,6 +8379,8 @@ void handle_one_request(
                 j["settle_differences"] = stats.settle_differences;
                 j["settle_refusals"] = stats.settle_refusals;
                 j["settle_errors"] = stats.settle_errors;
+                j["offset_checks"] = stats.offset_checks;
+                j["offset_errors"] = stats.offset_errors;
                 j["exact_hits"] = stats.exact_hits;
                 j["failures"] = stats.failures;
                 const auto quantiles = [](const foxburrow::plan::PlanEvaluationQuantiles& q) {
@@ -8407,7 +8409,11 @@ void handle_one_request(
                                                          {"operations", t.replay_ops_mean},
                                                          {"skipped_passes", t.replay_skipped_mean},
                                                          {"reused_passes", t.replay_reused_mean},
-                                                         {"cycled_passes", t.replay_cycled_mean}}}});
+                                                         {"cycled_passes", t.replay_cycled_mean}}},
+                                        {"offsets", {{"checks", t.offsets.checks}, {"errors", t.offsets.errors},
+                                                     {"region_mib", t.offsets.region / 1048576.0},
+                                                     {"pool_mib", t.offsets.pool / 1048576.0},
+                                                     {"peak_mib", t.offsets.peak / 1048576.0}}}});
                 // (published outputs against their plans' forecasts, per stage op: a miss is a defect of the
                 //  planner's output mapping or layout formulas, never of the job)
                 // (stages planned ahead of their inputs, per stage op: what became of each)

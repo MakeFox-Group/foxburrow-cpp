@@ -1,4 +1,5 @@
 #include "foxburrow/plan_template.hpp"
+#include "foxburrow/plan_offsets.hpp"
 
 #include "foxburrow/plan_operator.hpp"
 #include "foxburrow/size_class.hpp"
@@ -216,6 +217,14 @@ Dim PlanDraft::get(PlanField field) const {
 }
 
 // ---- compiling a trace -------------------------------------------------------------------------------------
+
+std::uint32_t loop_body_for(const ProgramLoop& loop, std::int64_t pass, std::int64_t n) {
+    if (pass < static_cast<std::int64_t>(loop.head)) return loop.bodies.at(static_cast<std::size_t>(pass));
+    if (!loop.has_middle) throw std::logic_error("plan: a pass beyond an exact loop's bodies");
+    if (pass >= n - static_cast<std::int64_t>(loop.tail))
+        return loop.bodies.at(loop.head + 1 + static_cast<std::size_t>(pass - (n - loop.tail)));
+    return loop.bodies.at(loop.head);
+}
 
 namespace {
 
@@ -1014,11 +1023,7 @@ private:
 
 public:
     static std::uint32_t body_for(const ProgramLoop& loop, std::int64_t pass, std::int64_t n) {
-        if (pass < static_cast<std::int64_t>(loop.head)) return loop.bodies.at(static_cast<std::size_t>(pass));
-        if (!loop.has_middle) throw std::logic_error("plan: a pass beyond an exact loop's bodies");
-        if (pass >= n - static_cast<std::int64_t>(loop.tail))
-            return loop.bodies.at(loop.head + 1 + static_cast<std::size_t>(pass - (n - loop.tail)));
-        return loop.bodies.at(loop.head);
+        return loop_body_for(loop, pass, n);
     }
 };
 
@@ -1315,10 +1320,27 @@ struct InstanceKeyHash {
         return static_cast<std::size_t>(h ^ (h >> 29));
     }
 };
+// A site's aligned bytes at an evaluation's values (its workspace's, for an operator's): the replay's and the offset
+// plan's one rule.
+std::size_t site_aligned_bytes(const Program& p, const ProgramSite& site, const std::vector<std::int64_t>& values,
+                               const std::vector<std::vector<std::size_t>>& workspaces) {
+    const auto alignment = static_cast<std::int64_t>(p.sims.at(site.sim).alignment);
+    std::int64_t bytes;
+    if (site.use != kNoIndex) {
+        const auto raw = workspaces.at(site.use).at(site.workspace);
+        bytes = static_cast<std::int64_t>(aligned_device_tensor_bytes(raw));
+    } else {
+        bytes = values.at(site.bytes);
+    }
+    if (bytes < 0) throw std::range_error("plan: an allocation evaluated negative");
+    return static_cast<std::size_t>(checked_mul(floor_div(checked_add(bytes, alignment - 1), alignment), alignment));
+}
+
 struct Instance {
     std::size_t charged = 0;
     std::uint32_t sim = 0;
     std::uint32_t site = 0;
+    std::size_t offset = 0;   // (its place in its simulation's offset plan, when one is checked: E23)
     // (the replay's allocation serial: an instance was made inside an open pass iff born >= the pass's first)
     std::uint64_t born = 0;
 };
@@ -1410,8 +1432,9 @@ class Replay {
 public:
     Replay(const PlanVariant& v, const std::vector<std::int64_t>& values,
            const std::vector<std::vector<std::size_t>>& workspaces, std::vector<ReplayAllocation>* record,
-           bool settle)
+           bool settle, std::vector<OffsetChecker*> checkers = {})
         : p_(v.program()), values_(values), workspaces_(workspaces), record_(record), settle_(settle),
+          checkers_(std::move(checkers)),
           body_loops_(v.body_loops()),
           loop_start_(v.loop_start()), body_allocs_(v.body_allocs()), local_ref_(v.local_refs()),
           loop_reach_(v.loop_reach()) {
@@ -1433,6 +1456,19 @@ private:
     const std::vector<std::vector<std::size_t>>& workspaces_;
     std::vector<ReplayAllocation>* record_;   // (diagnostics: every allocation, when given)
     bool settle_;                             // false: no pass skipped by the settle extrapolation (skip)
+    // Per simulation: its offset plan's checker (E23 ALGORITHM 8 step 5), or null. Any: every pass's every
+    // allocation runs (no skip, no transition reused), as with the record.
+    std::vector<OffsetChecker*> checkers_;
+    bool checking() const noexcept {
+        return std::any_of(checkers_.begin(), checkers_.end(), [](const OffsetChecker* c) { return c != nullptr; });
+    }
+    OffsetChecker* checker(std::uint32_t sim) const noexcept { return sim < checkers_.size() ? checkers_[sim] : nullptr; }
+    std::vector<std::int64_t> open_passes() const {
+        std::vector<std::int64_t> passes;
+        passes.reserve(frames_.size());
+        for (const auto& f : frames_) passes.push_back(f.pass);
+        return passes;
+    }
     std::vector<Frame> frames_;
     LevelPasses cur_;   // the open frames' passes (an allocation's key)
     boost::unordered_flat_map<InstanceKey, Instance, InstanceKeyHash> live_;
@@ -1484,16 +1520,7 @@ private:
     }
 
     std::size_t compute_site_bytes(const ProgramSite& site) const {
-        const auto alignment = static_cast<std::int64_t>(p_.sims.at(site.sim).alignment);
-        std::int64_t bytes;
-        if (site.use != kNoIndex) {
-            const auto raw = workspaces_.at(site.use).at(site.workspace);
-            bytes = static_cast<std::int64_t>(aligned_device_tensor_bytes(raw));
-        } else {
-            bytes = values_.at(site.bytes);
-        }
-        if (bytes < 0) throw std::range_error("plan: an allocation evaluated negative");
-        return static_cast<std::size_t>(checked_mul(floor_div(checked_add(bytes, alignment - 1), alignment), alignment));
+        return site_aligned_bytes(p_, site, values_, workspaces_);
     }
 
     void run_body(std::uint32_t body) {
@@ -1514,7 +1541,9 @@ private:
                     if (record_) record_->push_back({op.a, bytes, sims_[site.sim].pool()});
                     auto& slot = locals_[level][ordinal++];   // (indexed afresh: a nested body may grow locals_)
                     if (slot.live) throw std::logic_error("plan: an allocation replayed twice");
-                    slot = {Instance{charged, site.sim, op.a, born_++}, true};
+                    const auto* check = checker(site.sim);
+                    const auto offset = check ? checker(site.sim)->allocate(op.a, bytes, open_passes()) : 0;
+                    slot = {Instance{charged, site.sim, op.a, offset, born_++}, true};
                     break;
                 }
                 case ProgramOp::Kind::Free:
@@ -1563,6 +1592,7 @@ private:
             if (!slot.live) throw std::logic_error("plan: a replayed free names no live allocation");
             note_outside(ref, range, slot.inst, frames_);
             sims_[slot.inst.sim].release(slot.inst.charged);
+            release_offset(slot.inst);
             slot.live = false;
             return;
         }
@@ -1570,7 +1600,12 @@ private:
         if (it == live_.end()) throw std::logic_error("plan: a replayed free names no live allocation");
         note_outside(ref, range, it->second, frames_);
         sims_[it->second.sim].release(it->second.charged);
+        release_offset(it->second);
         live_.erase(it);
+    }
+
+    void release_offset(const Instance& inst) {
+        if (auto* check = checker(inst.sim)) check->release(inst.offset, site_bytes(inst.site));
     }
 
     // The live instance reference `ref` resolved to `key` names (an open pass's local, or a keyed one), if any.
@@ -1837,7 +1872,7 @@ private:
     // recorded (DECISION PASS TRANSITION REUSE). Not with the diagnostics' record, which wants every allocation.
     void run_pass(std::uint32_t node, std::size_t depth) {
         const auto body = frames_.back().body;
-        if (record_) {
+        if (record_ || checking()) {
             run_body(body);
             return;
         }
@@ -2155,7 +2190,9 @@ std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAlloc
 
 EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, int cuda_index,
                                        std::vector<ReplayAllocation>* record, std::vector<UseWork>* uses,
-                                       bool settle, bool coverage_only) const {
+                                       bool settle, bool coverage_only, bool check_offsets) const {
+    if (check_offsets && settle)
+        throw std::logic_error("plan: offsets are checked on the every-pass replay (settle off)");
     EvaluationResult result;
     auto phase_start = std::chrono::steady_clock::now();
     const auto phase_end = [&](std::size_t phase) {
@@ -2370,8 +2407,41 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         }
     }
     phase_end(1);
-    Replay replay(*this, values, workspaces, record, settle);
+    // E23: each capturing simulation's offset plan, checked by this replay (check_offsets only). A plan that can
+    // not be made is a defect reported in the result, never a failure of the answer.
+    std::vector<OffsetPlan> offset_plans;
+    std::vector<std::unique_ptr<OffsetChecker>> offset_checkers;
+    std::vector<OffsetChecker*> checkers;
+    if (check_offsets) {
+        try {
+            offset_plans.reserve(program_.sims.size());
+            for (std::uint32_t sim = 0; sim < program_.sims.size(); ++sim) {
+                if (!program_.sims[sim].capture) continue;
+                auto planned = plan_offsets(*this, sim,
+                    [&](std::uint32_t site) { return site_aligned_bytes(program_, program_.sites.at(site), values, workspaces); },
+                    [&](std::uint32_t loop) { return values.at(program_.loops.at(loop).count); });
+                if (planned) offset_plans.push_back(std::move(*planned));
+            }
+            checkers.assign(program_.sims.size(), nullptr);
+            for (const auto& planned : offset_plans) {
+                offset_checkers.push_back(std::make_unique<OffsetChecker>(planned));
+                checkers[planned.sim] = offset_checkers.back().get();
+            }
+        } catch (const std::exception& e) {
+            result.offset_error = std::string("the offset plan could not be made: ") + e.what();
+            checkers.clear();
+            offset_checkers.clear();
+        }
+    }
+    Replay replay(*this, values, workspaces, record, settle, checkers);
     replay.run();
+    for (const auto& check : offset_checkers) {
+        const auto sim = check->plan().sim;
+        result.offsets.push_back({sim, check->plan().region, replay.sims_.at(sim).pool(), replay.sims_.at(sim).peak(),
+                                  check->checked()});
+        if (result.offset_error.empty() && !check->error().empty())
+            result.offset_error = "sim " + std::to_string(sim) + ": " + check->error();
+    }
     result.nonzero_allocations = replay.nonzero;
     result.replay_bodies = replay.bodies_run;
     result.replay_ops = replay.ops_run;

@@ -728,6 +728,7 @@ public:
         std::uint64_t phase_count = 0;
         // (summed over phase_count)
         std::uint64_t replay_bodies = 0, replay_ops = 0, replay_skipped = 0, replay_reused = 0, replay_cycled = 0;
+        PlanOffsetStats offsets{};
     };
     std::map<std::pair<std::string, std::string>, OpRecord> op_records_;   // (family, op)
     static double mean(std::uint64_t total, std::uint64_t count) {
@@ -801,7 +802,7 @@ public:
                                  mean(record.replay_ops, record.phase_count),
                                  mean(record.replay_skipped, record.phase_count),
                                  mean(record.replay_reused, record.phase_count),
-                                 mean(record.replay_cycled, record.phase_count)});
+                                 mean(record.replay_cycled, record.phase_count), record.offsets});
             for (const auto& [op, counts] : forecasts_) s.forecasts.push_back({op, counts.first, counts.second});
             for (const auto& [op, counts] : ahead_) s.ahead.push_back({op, {counts.begin(), counts.end()}});
             for (const auto& [op, counts] : probes_) s.probes.push_back({op, {counts.begin(), counts.end()}});
@@ -1682,33 +1683,74 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     // can fail for the card's reasons): it asks for the trace, whose R4 decides, and is said and counted.
     std::optional<std::vector<StageResourcePlan>> unskipped;   // (a differing settle check's every-pass answer)
     std::string settle_diff;   // (a proven disagreement: discards the variant)
-    if (answer && used && verify.empty() && !check_due && answer_skipped > 0) {
+    // The same every-pass replay checks the answer's static offsets (E23 ALGORITHM 8 step 5) on every fresh answer,
+    // a skipping one or not: a measurement until the run takes the offsets (E23 step 9), so its defect is counted
+    // and said, never a reason to trace or discard.
+    if (answer && used && verify.empty() && !check_due) {
+        const bool settle_due = answer_skipped > 0;
         const auto settling = std::chrono::steady_clock::now();
         const auto prepared_before = operator_preparation_ms();
         std::string threw;
         bool refused = false;
+        std::vector<OffsetReading> offsets;
+        std::string offset_error;
         try {
-            const auto full = used->evaluate(request.bindings, request.key.cuda_index(), nullptr, nullptr, false);
-            refused = !full.applies;
-            auto diff = refused ? "the unskipped replay does not apply: " + full.reason
-                                : compare_plans(*answer, full.plans, answer_nonzero, full.nonzero_allocations,
-                                                PlanComparison{"skipping replay", "unskipped replay",
-                                                               kTemplateToleranceBytes});
-            if (!refused && !diff.empty()) unskipped = full.plans;
-            settle_diff = std::move(diff);   // (set last: a throw above leaves no verdict, only `threw`)
+            auto full = used->evaluate(request.bindings, request.key.cuda_index(), nullptr, nullptr, false, false,
+                                       true);
+            offsets = std::move(full.offsets);
+            offset_error = std::move(full.offset_error);
+            if (settle_due) {
+                refused = !full.applies;
+                auto diff = refused ? "the unskipped replay does not apply: " + full.reason
+                                    : compare_plans(*answer, full.plans, answer_nonzero, full.nonzero_allocations,
+                                                    PlanComparison{"skipping replay", "unskipped replay",
+                                                                   kTemplateToleranceBytes});
+                if (!refused && !diff.empty()) unskipped = full.plans;
+                settle_diff = std::move(diff);   // (set last: a throw above leaves no verdict, only `threw`)
+            }
         } catch (const std::exception& e) {
             threw = e.what();
         }
         // (the replay's own time: operator preparation apart, as `answered` has it)
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - settling).count() -
                         (operator_preparation_ms() - prepared_before);
+        bool offset_said = false;
         {
             std::lock_guard lock(cache.mu_);
-            ++cache.stats_.settle_checks;
-            if (!threw.empty()) ++cache.stats_.settle_errors;
-            else if (refused) ++cache.stats_.settle_refusals;
-            else if (!settle_diff.empty()) ++cache.stats_.settle_differences;
-            cache.op_records_[{request.key.family(), request.key.op()}].settle.add(std::max(0.0, ms));
+            auto& record = cache.op_records_[{request.key.family(), request.key.op()}];
+            if (settle_due) {
+                ++cache.stats_.settle_checks;
+                if (!threw.empty()) ++cache.stats_.settle_errors;
+                else if (refused) ++cache.stats_.settle_refusals;
+                else if (!settle_diff.empty()) ++cache.stats_.settle_differences;
+                record.settle.add(std::max(0.0, ms));
+            }
+            if (threw.empty()) {
+                ++cache.stats_.offset_checks;
+                ++record.offsets.checks;
+                for (const auto& o : offsets) {
+                    record.offsets.region += static_cast<double>(o.region);
+                    record.offsets.pool += static_cast<double>(o.pool);
+                    record.offsets.peak += static_cast<double>(o.peak);
+                }
+                if (!offset_error.empty()) {
+                    ++cache.stats_.offset_errors;
+                    // (said at the op's first defect, then each time its count doubles)
+                    const auto n = ++record.offsets.errors;
+                    offset_said = (n & (n - 1)) == 0;
+                }
+            }
+        }
+        if (offset_said)
+            spdlog::warn("[plan] family={} op={} cuda={} {}: the static offset plan is defective (E23, measured, not "
+                         "used): {}", request.key.family(), request.key.op(), request.key.cuda_index(),
+                         request.detail, bounded_text(offset_error, 400));
+        if (!settle_due && !threw.empty()) {
+            // (no settle verdict was asked: the answer stands; the offsets could not be checked, said)
+            spdlog::warn("[plan] family={} op={} cuda={} {}: the offsets' every-pass replay threw ({}): not checked",
+                         request.key.family(), request.key.op(), request.key.cuda_index(), request.detail,
+                         bounded_text(threw, 400));
+            threw.clear();
         }
         if (!settle_diff.empty()) {
             settle_diff += " (" + std::to_string(answer_skipped) + " passes skipped)";

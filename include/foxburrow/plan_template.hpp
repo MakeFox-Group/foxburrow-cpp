@@ -178,6 +178,9 @@ struct ProgramUse {
     bool once = false;   // made in a plan::OnceWorkScope: its work evaluates into the plan's once_ fields
 };
 
+// The body pass `pass` of a loop of `n` passes runs: a head body, the middle body, or a tail body.
+std::uint32_t loop_body_for(const ProgramLoop& loop, std::int64_t pass, std::int64_t n);
+
 struct Program {
     std::vector<std::vector<ProgramOp>> bodies;   // body 0 is the root
     std::vector<ProgramSite> sites;
@@ -237,10 +240,13 @@ public:
     // `coverage_only`: stops before any operator is prepared: `applies` (its guards and loop counts hold) and
     // the signature (R3's entries) only, no plans; `cuda_index` is not read. What PlanCache asks to learn
     // whether a job of these bindings would be traced (plan::would_trace).
+    // `check_offsets` (with `settle` false): also plans each capturing simulation's static offsets (E23,
+    // plan_offsets.hpp) and checks them against this every-pass replay (EvaluationResult::offsets); a defect of the
+    // offsets is reported there (offset_error), never thrown: the plan's answer stands on its own.
     EvaluationResult evaluate(std::span<const std::int64_t> bindings, int cuda_index,
                               std::vector<ReplayAllocation>* record = nullptr,
                               std::vector<UseWork>* uses = nullptr, bool settle = true,
-                              bool coverage_only = false) const;
+                              bool coverage_only = false, bool check_offsets = false) const;
 
     const ExprPool& pool() const noexcept { return pool_; }
     const Program& program() const noexcept { return program_; }
@@ -349,8 +355,18 @@ inline constexpr std::uint8_t kClassNotReached = 11;
 // (a division class, Signature: beside the four its two bits make)
 inline constexpr std::uint8_t kDivisionNotEvaluated = 4;
 
+// One simulation's static offset plan as an evaluation checked it (E23): its region against the simulation's
+// never-split pool and its live peak, and the instances the every-pass replay placed without an overlap.
+struct OffsetReading {
+    std::uint32_t sim = 0;
+    std::size_t region = 0, pool = 0, peak = 0;
+    std::uint64_t checked = 0;
+};
+
 struct EvaluationResult {
     bool applies = false;
+    std::vector<OffsetReading> offsets;        // (check_offsets: per capturing simulation that allocates)
+    std::string offset_error;                  // (check_offsets: the offsets' defect, when one was found)
     std::string reason;                        // why not, when it does not
     // the guard that failed, when one did (its text: PlanVariant::guard_text; written out only when wanted)
     std::optional<std::size_t> failed_guard;

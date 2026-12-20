@@ -1204,13 +1204,17 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   again (scheduler_driver's ahead builds and probes), and (LOW) a PlanProbeRefused thrown by a builder inside the
   request. Naming words at throw sites kept missing cases, so the count moved to one place: plan_stage is now a
   wrapper that catches, names the exception by its type (end_word: none for PlanProbeRefused, "unbuilt",
-  "unprepared", else "threw"), counts it when the request was past the probe's checks and had not logged, and
+  "unprepared" (narrowed by audits 4 and 5 below), else "threw"), counts it when the request was past the probe's checks and had not logged, and
   rethrows; plan_stage_counted is the old body. The count cannot replace the request's own exception (a failed
   count is dropped). The answer share's denominator leaves "unbuilt" and "unprepared" out.
   AUDIT 4 (of 9646f801; all fixed): (MEDIUM) "unprepared" is a miss only under PlanAheadScope; an ordinary build
   meeting unprepared weights is a defect (scheduler_driver classes and says it), so it is "threw" now; (LOW) the
   log lambda set `logged` before its count, so a throw between them lost the outcome: `logged` is set right after
   the count.
+  AUDIT 5 (of e598554e; all fixed): (MEDIUM) a coverage probe of an input-less stage runs without PlanAheadScope
+  and may meet a preparation released after the stage ran (moss_pipeline's note; scheduler_driver counts it
+  `not_prepared` and asks again): "unprepared" now covers PlanAheadScope OR a probe; an ordinary job's build that
+  meets unprepared weights stays "threw". (LOW) end_word's comment updated; (NIT) the AUDIT 3 line points here.
 
 - [x] **E27** (CLOSED 12-20 00:3x: both parts fixed and verified on glucose, 6cf3587f + 5497497b) (FOUND 12-19 23:32 on glucose, the LTX ancestral targeted set, a tripwire): an LTX text encode's
   45 MiB streaming ring was REFUSED on a card packed to its budget ("funding the span and its edge granules

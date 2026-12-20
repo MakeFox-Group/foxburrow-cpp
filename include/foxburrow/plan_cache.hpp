@@ -383,8 +383,8 @@ struct PlanOpStats {
     //  outcome ("trace-shared"). A job's stage planned ahead of its inputs (PlanAheadScope) is a job's.
     //  Every request's outcome, by who asked, is its [plan] line's word, or, when it ended in an exception, the
     //  word plan_stage names it by (end_word): "unbuilt" (PlanNotBuilt under PlanNoTraceScope), "unprepared"
-    //  (PlannedBeforePreparation, AheadAllocationRefused under PlanAheadScope: planned ahead of its weights or
-    //  allocation), each a miss its caller plans again, else "threw" (a failure, an ordinary build's unprepared
+    //  (PlannedBeforePreparation, AheadAllocationRefused under PlanAheadScope or a coverage probe: planned
+    //  before its weights or allocation where that is expected), each a miss its caller plans again, else "threw" (a failure, an ordinary build's unprepared
     //  weights among them):
     //  answered with no trace: "template", "memo", "exact-memo", "book"; answered and verified by a trace:
     //  "template+verify", "template+check", "exact-memo+check", "exact-memo+mismatch"; traced: "trace",

@@ -1356,15 +1356,17 @@ struct PlanEnd {
     bool counted = false, logged = false;
 };
 
-// The word a request that ended in `e` is counted under (E28 audits 2-3): what its caller recovers from is
+// The word a request that ended in `e` is counted under (E28 audits 2-5): what its caller recovers from is
 // named apart from errors, so "threw" is a failure and the answer share's denominator can leave the rest out.
+// "unprepared" is a stage planned before its weights or allocation where that is expected: planned ahead of its
+// inputs (PlanAheadScope; AheadAllocationRefused is only thrown there), or a coverage probe that came after the
+// stage's preparation was released (scheduler_driver's `not_prepared`, asked again). An ordinary job's build
+// that meets unprepared weights is a defect (scheduler_driver classes and says it): "threw".
 std::string_view end_word(const std::exception& e) {
     if (dynamic_cast<const PlanProbeRefused*>(&e)) return {};   // (a refusal: `probes` counts it)
     if (dynamic_cast<const PlanNotBuilt*>(&e)) return "unbuilt";   // (PlanNoTraceScope: rebuilt by its caller)
-    // (a stage planned ahead of its weights or its allocation: planned again when ready; an ordinary build that
-    //  meets unprepared weights is a defect, scheduler_driver says so, and is "threw")
-    if (PlanAheadScope::active() && (dynamic_cast<const PlannedBeforePreparation*>(&e) ||
-                                     dynamic_cast<const AheadAllocationRefused*>(&e)))
+    if ((PlanAheadScope::active() || PlanProbeScope::current()) &&
+        (dynamic_cast<const PlannedBeforePreparation*>(&e) || dynamic_cast<const AheadAllocationRefused*>(&e)))
         return "unprepared";
     return "threw";
 }

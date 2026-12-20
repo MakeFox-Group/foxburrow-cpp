@@ -1400,8 +1400,13 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         bool probe;
         int exceptions = std::uncaught_exceptions();
         ~ThrewCount() {
-            if (!logged && std::uncaught_exceptions() > exceptions)
+            if (logged || std::uncaught_exceptions() <= exceptions) return;
+            // (run while the request's exception unwinds: a count that cannot be made (out of memory) is lost,
+            //  never a second exception out of a destructor)
+            try {
                 Cache::instance().count_outcome(request, "threw", probe);
+            } catch (...) {
+            }
         }
     } threw_count{logged, request, probe != nullptr};
     const auto log = [&](std::string_view outcome) {

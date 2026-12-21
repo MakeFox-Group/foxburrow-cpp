@@ -1774,6 +1774,13 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   overflowed its ring declaration, so it never ran (no reading exists). FIX: the streamed plan's load term -- the
   largest linear's dequant scratch -- declared beside the ring (sucrose / maltose are the Ada cards that would run it;
   read whether any LTX NVFP4 job is routed to an Ada card at all before sizing).
+  READ (12-21 16:4x, prod queue's last 150,000 jobs by worker and type, read-only; GET /api/v1/status per burrow):
+  VIDEO ran only on worker 43 (glucose: 5090 + 5080) and 45 (2,295 -- by elimination sucrose, three 5090s); maltose
+  (41: 4070 / 4070 Ti / 4070 S, Ada) ran no VIDEO; carbohydrate's one 4070 and worker 42 run EMBED. So the Ada
+  NVFP4 LTX branch has no route in the fleet today: (c5i) cannot be read, and a load term sized blind would be a
+  guess (owner rule: no guessed sizes). Held OPEN with its trigger: the first VIDEO routed to an Ada card (a
+  routing change, or an Ada card added to video) is planned with the term first -- the routing change carries
+  (c5i)'s fix and its reading. Burrow id 45 resolved: sucrose.
 
 - [ ] **E28** (FOUND 12-20 05:13 on glucose, the P3 reading; FIX WRITTEN 12-20, built with E23's next build) **P3's
   measure mixed coverage probes' traces with jobs', so "traces settled" could not be read.** Evidence: the [plan]

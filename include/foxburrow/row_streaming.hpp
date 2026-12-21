@@ -90,7 +90,7 @@ GroupStats group_stats(const Dim& B, const Dim& C, const Dim& H, const Dim& W, c
         // (fp64 from the start, made here: a reduction asked for another dtype than its input's copies the whole
         //  input inside its kernel -- ATen make_reduction's self.to(in_dtype), an allocation the Meta trace never
         //  makes, twice a strip before, which put the plan's walk out of step (9.6 (c5)) -- one copy here, the
-        //  deviations exact; a new tensor, so the in-place ops below never touch the caller's strip)
+        //  deviations taken in fp64; a new tensor, so the in-place ops below never touch the caller's strip)
         auto deviation = grouped.to(at::kDouble);
         if (!shift.defined()) {
             shift = deviation.mean({2, 3, 4}, /*keepdim=*/true);

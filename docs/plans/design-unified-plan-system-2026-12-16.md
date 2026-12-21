@@ -2341,7 +2341,14 @@ the run never makes); LOW -- the distilled replay listed entries past its clampe
 fallback, walked, full, uses)` is embed_walk's set less the replay's -- the full walk's steps (`full`), of them the
 ones `uses` names (every step for a branch, `guided_step` for the negative) -- one rule for embedding and replay.
 NIT (a sampler evaluating at the last, zero sigma would ask for a step not walked): none does (Euler/Heun/DPM++
-guard sigma_next == 0, UniPC the terminal step, ER-SDE returns the denoised), noted at walk_steps.
+guard sigma_next == 0, UniPC the terminal step, ER-SDE returns the denoised), noted at walk_steps. AUDIT (3f36550b,
+sonnet): MEDIUM -- the replay runs the negative on every pass it walks (to hold its peak) and picked its prompt by
+the PASS's index: under a narrowed interval with a scheduled negative, a prompt of an unguided step -- one the run
+never forwards, not embedded -- embedded inside the loop. FIXED with one representation: a branch's walk is the
+LIST of the full walk's steps it runs at (`every(n)` for the branches, `negative_walk` = the guided steps); the
+replay's pass i stands for step `at(walk, i)` of it (its last past its end), so the replay's negative uses the
+prompts of steps the run guides; embed_walk(walk, negative_walk), the replay's picks and unreached(entries,
+fallback, walked, walk) all read the same lists; any_guided_step is `!negative_walk.empty()`.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

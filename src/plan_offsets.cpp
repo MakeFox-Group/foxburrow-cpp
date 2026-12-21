@@ -1208,6 +1208,20 @@ std::string StageCursor::site_text(std::uint32_t site) const {
     return fmt::format("site {} {}", site, p.sites[site].maker);
 }
 
+std::string StageCursor::position_text() const {
+    const auto& p = variant_->program();
+    std::string text;
+    for (std::size_t i = 1; i < frames_.size(); ++i) {
+        const auto& f = frames_[i];
+        text += fmt::format("{}{} {}/{}->{}", i > 1 ? " " : "", p.loops.at(f.loop).name, f.pass, f.run,
+                            passes_.at(i - 1));
+    }
+    const auto& f = frames_.back();
+    text += fmt::format("{}body {} op {}", text.empty() ? "" : " ", f.body, f.op);
+    if (nest_ > 0) text += " (in a loop of the run's own)";
+    return text;
+}
+
 std::uint64_t StageCursor::planned_from(const Frame& f, bool to_loop) const {
     if (f.body == kNoIndex) return 0;
     const auto& p = variant_->program();
@@ -1326,6 +1340,7 @@ void StageCursor::walk_pass(std::int64_t pass) {
     if (planned != pass) folded_.fetch_add(1, std::memory_order_relaxed);
     skipped_.fetch_add(planned_from(f, false), std::memory_order_relaxed);
     f.body = loop_body_for(loop, planned, n);
+    f.pass = pass;
     f.op = 0;
     passes_.back() = planned;
 }

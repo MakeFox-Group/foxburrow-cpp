@@ -2257,6 +2257,17 @@ reference; three rvalue views): FIXED d648d996. LOW F3 (MOSS held block 0's inpu
 scoped to the decision. LOW F4 (a branch's later forward of another size threw a raw view error): FIXED, an explicit
 logic_error naming both. LOW F2 (up to three roundings into a bf16 target): ACCEPTED, recorded in fbcache.hpp. NIT
 F5 (H3's stale budget comment): FIXED. NIT docs/cuda_allocator_design.md: historical, left.
+**(c5b) READING 2 (12-21 06:38-06:40, glucose on 004e5430, three runs of one 30-step MOSS job, its own log):**
+moss_dit_sample matched 73,103 (was ~49k), run_only 2,551 (was ~26k), conflicts 5 (was ~23k) per run, identical in all
+three; the 6,300-run-only no-plan_repeat path unchanged (a separate run of the op). moss_vae_decode's 7,439 shape:
+run_only 231 (was 2,127), 0 conflicts. FIXED in substance; 5 conflicts left, item (c5b'): first
+`site 1464 aten::empty (11.8 MB, body 5 op 94: after the uncond forward's blocks walk, the final norm's output by
+size: 1,920 image tokens x 3,072 x bf16) meets site 178 aten::sub (27.5 MB, body 5 op 37: the cond forward's first
+residual, residual - before, [2,236 tokens x 3,072] fp32; the program frees it at op 39)`. Each run makes one skip
+(the uncond forward at step 14; step 15's uncond is railed by max_consec_skips 1). The report did not say WHERE the
+walk stood, so it now does: first_conflict ends with the cursor's position (each open loop's name, run pass / run
+count -> planned pass, then body and op) and the holder's distance in placements (cuda_arena note_met,
+StageCursor::position_text, Frame::pass). NEXT: the reading with the position names the step and op; fix there.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

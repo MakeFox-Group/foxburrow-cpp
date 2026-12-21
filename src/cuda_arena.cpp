@@ -2853,11 +2853,15 @@ struct Arena::StageRegion {
         auto& count = unplanned ? counts.unplanned : counts.conflicts;
         if (count++ != 0 || (unplanned && !first_conflict.empty())) return;
         try {
-            const auto holder_text = !holder ? std::string("the region's end")
-                                     : fmt::format("{} at {} +{}", cursor->site_text(holder->second.site),
-                                                   holder->first, holder->second.bytes);
-            first_conflict = fmt::format(" first_{}=[{} at {} +{} meets {}]", unplanned ? "unplanned" : "conflict",
-                                         cursor->site_text(placed), at, bytes, holder_text);
+            // (where the walk stood, and how many placements before this one -- the next, placements + 1 -- the
+            //  holder was made)
+            const auto holder_text =
+                !holder ? std::string("the region's end")
+                        : fmt::format("{} at {} +{}, placed {} before", cursor->site_text(holder->second.site),
+                                      holder->first, holder->second.bytes, placements + 1 - holder->second.placement);
+            first_conflict = fmt::format(" first_{}=[{} at {} +{} meets {}; at {}]",
+                                         unplanned ? "unplanned" : "conflict", cursor->site_text(placed), at, bytes,
+                                         holder_text, cursor->position_text());
         } catch (...) {}
     }
     void note_run_only(std::size_t bytes) noexcept {

@@ -197,6 +197,9 @@ public:
     // variant was compiled in this process).
     std::uint32_t last_site() const noexcept { return last_site_; }
     std::string site_text(std::uint32_t site) const;
+    // Where the walk stands, for a report: each open loop's name and run pass (of its run count, and the planned
+    // pass it is walked on), then the body and op; on the stage's thread (it reads the walk's own state).
+    std::string position_text() const;
     // (the stage's thread writes these; another thread -- an arena reporting a region released by a late free --
     //  may read them: atomics, and the reason written once, before the flag is set)
     bool lost() const noexcept { return lost_.load(std::memory_order_acquire); }
@@ -222,6 +225,7 @@ private:
         std::uint32_t op = 0;     // the next op of it
         std::uint32_t loop = 0;   // (a pass's frame) its loop node
         std::int64_t run = 0;     // (a pass's frame) the passes the run's loop makes (its planned count may differ)
+        std::int64_t pass = -1;   // (a pass's frame) the run's pass of it now
     };
     // The planned pass run pass `pass` of `run` passes follows in a loop planned for `n` (9.6 (c2)): the same pass
     // when the counts agree; else the head's passes alike, the tail's aligned from the end, a middle's folded onto

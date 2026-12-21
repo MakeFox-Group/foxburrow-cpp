@@ -2817,7 +2817,11 @@ struct Arena::StageRegion {
         std::uint32_t site = 0;   // (the program site whose instance holds it)
         // (9h''': a match it held was put back once -- a workspace's moment; a second it holds is the run keeping
         //  it past its program, a conflict, so a long-lived instance never holds the cursor; freed, it goes)
-        bool put_back = false;
+        enum class PutBack : std::uint8_t {
+            none,
+            once,   // (a match it held put back: a workspace, or its first sight of a kept instance)
+            owed,   // (a second held: the put-back was the planned instance after all, its site now passed)
+        } put_back = PutBack::none;
     };
     std::pmr::map<std::size_t, LiveRange> live{&nodes};       // offset -> its live sub-span
     std::pmr::map<std::size_t, std::size_t> fenced{&nodes};   // offset -> bytes: another stream used them
@@ -2840,6 +2844,21 @@ struct Arena::StageRegion {
     template <typename Ranges>
     static bool meets(const Ranges& ranges, std::size_t at, std::size_t bytes) {
         return met(ranges, at, bytes) != ranges.end();
+    }
+    // A placement met: counted (unplanned, or a conflict), the first of each kind said in the run's report -- which
+    // instance the cursor placed, and which live one holds its range (none: the region's end); a conflict's over an
+    // unplanned one's.
+    void note_met(bool unplanned, std::uint32_t placed, std::size_t at, std::size_t bytes,
+                  const std::pair<const std::size_t, LiveRange>* holder) noexcept {
+        auto& count = unplanned ? counts.unplanned : counts.conflicts;
+        if (count++ != 0 || (unplanned && !first_conflict.empty())) return;
+        try {
+            const auto met = !holder ? std::string("the region's end")
+                                     : fmt::format("{} at {} +{}", cursor->site_text(holder->second.site),
+                                                   holder->first, holder->second.bytes);
+            first_conflict = fmt::format(" first_{}=[{} at {} +{} meets {}]", unplanned ? "unplanned" : "conflict",
+                                         cursor->site_text(placed), at, bytes, met);
+        } catch (...) {}
     }
     void note_run_only(std::size_t bytes) noexcept {
         run_only_live += bytes;
@@ -2975,6 +2994,21 @@ void Arena::shadow_forget_locked_(std::uintptr_t base, bool fence, bool unmade) 
     }
     shadow_spans_.erase(shadowed);
     release_if_done_locked_(r);
+}
+
+std::optional<std::size_t> Arena::match_region_locked_(StageRegion& r, std::size_t aligned) noexcept {
+    const auto at = r.cursor->match(aligned);
+    if (!at) return at;
+    const auto region_bytes = r.cursor->offsets().plan.region;
+    if (*at > region_bytes || aligned > region_bytes - *at) return at;
+    const auto holder = StageRegion::met(r.live, *at, aligned);
+    const auto placed = r.cursor->last_site();
+    if (holder == r.live.end() || holder->second.put_back != StageRegion::LiveRange::PutBack::once ||
+        holder->second.site == placed)
+        return at;
+    holder->second.put_back = StageRegion::LiveRange::PutBack::owed;
+    r.note_met(false, placed, *at, aligned, &*holder);
+    return r.cursor->match(aligned);
 }
 
 bool Arena::shadow_place_locked_(StageRegion& r, const std::shared_ptr<StageRegion>& region,
@@ -3512,7 +3546,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             } else if (r.unserved == aligned) {
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
                 shadowed = r.shadow_pending;   // (a shadow placement's retry: still that placement)
-            } else if (const auto at = r.cursor->match(aligned); !at) {
+            } else if (const auto at = match_region_locked_(r, aligned); !at) {
                 // (an op kept to the stage's end was consumed: its retry must not take the next op)
                 if (r.cursor->to_end() != to_end_before) r.unserved = aligned;
             } else {
@@ -3531,23 +3565,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     const auto placed = r.cursor->last_site();
                     // (an unmatch the cursor cannot make -- no match to undo, lost, nested, its frame moved --
                     //  leaves it gone on: a conflict)
-                    const bool unplanned = !past_end && holder->second.site != placed && !holder->second.put_back &&
+                    const bool unplanned = !past_end && holder->second.site != placed &&
+                                           holder->second.put_back == StageRegion::LiveRange::PutBack::none &&
                                            r.cursor->unmatch();
-                    if (unplanned) holder->second.put_back = true;
-                    auto& count = unplanned ? r.counts.unplanned : r.counts.conflicts;
-                    // (the first of each kind said in the run's report; a conflict's over an unplanned one's)
-                    //  (which instance the cursor placed, and which live one holds its range)
-                    if (count++ == 0 && (!unplanned || r.first_conflict.empty())) {
-                        try {
-                            const auto met = past_end ? std::string("the region's end")
-                                                      : fmt::format("{} at {} +{}",
-                                                                    r.cursor->site_text(holder->second.site),
-                                                                    holder->first, holder->second.bytes);
-                            r.first_conflict = fmt::format(" first_{}=[{} at {} +{} meets {}]",
-                                                           unplanned ? "unplanned" : "conflict",
-                                                           r.cursor->site_text(placed), *at, aligned, met);
-                        } catch (...) {}
-                    }
+                    if (unplanned) holder->second.put_back = StageRegion::LiveRange::PutBack::once;
+                    r.note_met(unplanned, placed, *at, aligned, past_end ? nullptr : &*holder);
                 } else if (StageRegion::meets(r.fenced, *at, aligned)) {
                     ++r.counts.fenced;
                 } else if (r.stream_set && stream != r.stream) {

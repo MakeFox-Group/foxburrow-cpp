@@ -2112,6 +2112,20 @@ holds ws -> put back, marked; out1 freed; out2 kept) unplanned once; a carried t
 across any interleaving: the first unplanned, every later one a conflict and the cursor on -- the pre-9h' count
 for that case, the defect said; back-to-back same-size workspaces under one output: one unplanned, one conflict
 (accepted, as recorded). LOW 3 (a same-site conflict cleared the hold) and the NITs: gone with held_back_.
+AUDIT 50e3fe9f (Sonnet, 12-21 04:3x; GCC 16.1.1 checked: an aggregate's trailing member with a default
+initializer raises no -Wmissing-field-initializers): FOUND (MEDIUM, confirmed by trace) the counts right but the
+WALK one site late -- a carried tensor H's first block is put back (it cannot yet be told from a workspace), so the
+planned instance S it really was leaves the cursor before S; the second allocation (really S') takes S, meets H
+(marked) and the cursor steps on to S': every later one of the size a site late until a walk. FIXED: the mark is
+three-state (LiveRange::PutBack none/once/owed); Arena::match_region_locked_ takes the cursor's match, and when an
+instance put back ONCE holds it, the put-back is known to have been the planned instance: a conflict (said), the
+mark OWED, and the cursor matched again -- this allocation takes the next site, the one it is, so the walk is back
+in step; an OWED instance holding a later match is a plain conflict (the cursor on), never re-matched again. The
+count/report text is one helper (StageRegion::note_met) for both paths (duplication removed). LOW (one holder of
+several a range straddles marked): accepted -- bounded to one extra unplanned per overlapped range. LOW (a second
+workspace under one output, of either size, reads as a conflict and now re-matches one site on): accepted as
+recorded for back-to-back workspaces; the measured bodies show none. NIT (unmatch()'s header comment): it says
+what unmatch() does; the put-back rule is the arena's (match_region_locked_'s comment).
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

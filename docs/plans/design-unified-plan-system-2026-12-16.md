@@ -1437,6 +1437,13 @@ item 6 (the embedder, served only by burrows not yet on this build).
         takes them out of the region (total demand unchanged); `to_end` counts them per run. LOWs: the conflict
         text's default, the loop resync's choice -- fixed; skipped instances inside a skipped loop not counted,
         never_freed/multiplied now exclude trailing to_end homes (reporting only) -- noted.
+        (c2) OPEN (12-20 22:2x, glucose on 8f453ca7): moss_dit_sample lost `sampler_steps runs 30 passes, the
+        offsets' 4` -- MOSS's step loop is not a symbol (flow_match_sampler.cpp: plan_repeat("sampler_steps",
+        Dim(n)), no PlanRepeatCount as sdxl_resource_plan.cpp binds), and its plan's program has 4 passes: the
+        offsets are made for 4. To read: how MOSS's plan stands for N steps with a 4-pass trace (its compute scaled?)
+        -- then either the step count becomes the symbol it is (SDXL's way), or the cursor maps a longer run's middle
+        passes onto the plan's steady window (decision 10c's folding makes the middle periodic). Safe meanwhile: a
+        lost cursor's allocations are the pool's.
       - 9 CODE, in order (each crossed off as written):
         - [x] 9.1 (WRITTEN 9e3648a3: PlanVariant::draft_sim reads it from the workspace field's Pool atom) a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.

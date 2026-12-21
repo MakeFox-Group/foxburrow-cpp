@@ -2562,6 +2562,9 @@ store walk and the H3 readings (a regression shows as a matched drop / run_only 
 flags read with .at (a stored variant's loop op out of range: an exception, refused, not UB); the bench catches a
 throw making the offsets (counted a defect, said); exit 2 also when --offsets walked nothing; NITs (a comment's
 place, include order).
+**CURSOR TEST, RUN 2 (b22c93d1, 12-21 16:0x): every stored key (1,122; the store had grown since run 1) exits 0:
+2,444 perfect-run walks, 716,553,225 allocations walked, 0 cursor defects, 0 walks with no allocation.** Glucose
+restarted on b22c93d1 at the end of the run (1f971764's flags-with-.at go with the next build: no reachable change).
 READ (plan_eval_bench --offsets/--sites on the stored key c2732ef9..., 12-21 15:0x): draft 0 (resident) serves
 sim 1 -- the load AND the forward (2,726 rules, 6,145 instances; h3_resource_plan.cpp's `trace` scope), so the
 load's scratch IS planned in the cursor's simulation; draft 1/2 (streamed) serve sim 2 (forward_trace: 1,326 rules,

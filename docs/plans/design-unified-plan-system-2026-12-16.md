@@ -2288,6 +2288,17 @@ next-op, the cursor's unplanned op the matched one): FIXED 0c786fd0, the holder'
 accepted. NEXT (running): the designed run-vs-plan capture (13.1: plan_trace_dir for one boot on glucose, marker line,
 trap cleanup) -- the plan trace walks step 0 whole, so the run's step-0 free order is compared with the trace's
 (plan_vs_run.py and the sites' frees), naming what keeps each tensor alive.
+**(c5b') READING 5 (12-21 07:04-07:06, the capture: plan_trace_dir for one boot, cleaned up; 0c786fd0; traces kept in
+logs/plan_traces_c5b):** the run does NOT keep the tensor. Plan trace against run trace at step 0, both jobs (2,142
+and 4,411 tokens): the cond's first residual (aten::sub [T,3072] fp32) is made, then the FBCache state ([3, T*3072]),
+then freed -- 2 events later on both sides, and the step-0 sequence is the plan's size for size and free for free
+(scratchpad stepzero.py: the n-th allocation of a size, aligned by the plan's maker). So the conflict is the CURSOR's:
+the 46-conflict job's first says the run was inside block 0's walk (`blocks 0/1->0 body 10 next op 16`) two
+placements after a match at op 37, which the program reaches only after that walk -- an earlier allocation of the
+residual's size (the `before` clone, op 35, or the residual itself) took op 37's slot. To see every match, the run
+trace now carries one line per matched allocation after its a-line: `m<kind> <site> <pass>.<body>.<op>` (kind p
+placed, c conflict, u unplanned, f fenced, s another stream; StageRegion::trace_*; unnote drops it with its
+allocation; the trace readers skip it). NEXT: a capture with m-lines; the first misplaced match names the cause.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

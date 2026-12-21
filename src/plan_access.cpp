@@ -947,6 +947,10 @@ void record_outputs(foxburrow::plan::PlanDraft& draft, const std::vector<at::Ten
         const auto& t = outputs[i];
         // (a slot below 0: finished with, not published; no tensor: nothing is published at its slot)
         if (slots[i] < 0 || !t.defined()) continue;
+        // (E23: a published output outlives the stage; its storage's allocation is kept to the stage's end in the
+        //  program, so the run serves it from the pool, not from a region that would be held past the stage)
+        if (trace)
+            if (const auto id = foxburrow::plan::detail::traced_allocation_id(t)) trace->keep_allocation(*id);
         auto layout = trace ? trace->layout_of(t) : foxburrow::plan::constant_layout(t);
         // (the traced layout is the tensor's own at the traced sizes, or the trace explains another tensor:
         //  no template then, as for any layout the trace got wrong, and this plan's numbers are the tensor's)

@@ -2385,6 +2385,22 @@ still held: the conflict. The greedy first-same-size rule is fragile where one s
 dominates. NEXT: what made the FIRST 512 match ahead (the op the run made that the trace did not, or vice versa,
 just before 4451), then the rule: a match that skips planned instances of other sizes whose own run allocations
 follow could prefer... -- to be designed from the first divergence, not guessed.
+**(c7) READING 3 -- CAUSE FOUND AND FIXED (12-21 08:3x, the same traces):** a sequence diff of the run's
+allocation sizes against the plan trace's (difflib over the 512-aligned sizes, zero-byte trace allocations dropped:
+the cursor skips those too) -- 5,224 allocations EQUAL, in order, and the run's 7 extra: three 512-byte ones at the
+text pieces' embeddings (run allocations 1878, 1884, 1890) and 3,072 / 16,896 / 8,192 / 11,264 bytes -- every one an
+upload of prepared host data (`transfer_prepared_tensor`: the pieces' ids, the positions, the mask, the tags). In a
+plan's trace those sources are Meta tensors already there (`source.device() == device` returns it): the trace makes
+no allocation; the run uploads into the stage's execution pool. Each 512-byte id upload took a LATER 512-byte planned
+instance (the m-lines' `mp 3205 / 3215 / 3229`), passing the planned instances between -- the cascade of reading 2.
+FIX (one rule at the source, not per call site -- 200 transfer_prepared_tensor uses): a stage input arriving is not
+the program's allocation. `plan::StageInputScope` (RAII, thread-local) around the upload's destination allocation in
+transfer_prepared_tensor; the arena's region branch never matches an allocation made inside one: counted `inputs`
+(StageRunCounts, the run line, GET /plan offsets.run), the pool's, not run-only. An upload the trace DOES make --
+fb::prepared_input, whose trace side is meta_input -- goes through `transfer_planned_input` (no scope): the
+program's own, matched as before. Files: plan_offsets.hpp/.cpp, cuda_arena.cpp, weights.hpp/.cpp, plan_access.cpp,
+http_server.cpp. Expected: h3_text_encode conflicts 0 and run-only/skipped from ~1,159/1,150 to ~0/0 (the same class
+in every stage that uploads: moss_init_latent's run_only 1 becomes inputs 1).
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

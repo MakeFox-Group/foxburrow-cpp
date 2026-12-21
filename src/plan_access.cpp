@@ -460,7 +460,8 @@ at::Tensor prepared_input(const at::Tensor& host, const at::Device& device, cons
     if (device.is_meta()) return meta_input(host, sizes);
     if (traced_values(sizes) != host.sizes().vec())
         throw std::logic_error("a prepared input's declared sizes do not match the host tensor");
-    return foxburrow::transfer_prepared_tensor(host, device);
+    // (the trace makes this upload, meta_input: the program's own allocation, which the cursor matches)
+    return foxburrow::transfer_planned_input(host, device);
 }
 
 at::Tensor meta_like(const at::Tensor& tensor) {

@@ -38,8 +38,14 @@ inline bool h3_host_fp32_weight(std::string_view key, c10::ScalarType dtype) {
 
 // Copy a prepared CPU tensor through the boot-owned staging ring. Dense inputs
 // preserve strides; sliced/expanded inputs compact directly through the ring,
-// matching native Preserve format without a whole-input host temporary.
+// matching native Preserve format without a whole-input host temporary. A
+// host-to-device upload is a stage input arriving (plan::StageInputScope): a
+// plan's trace holds it as a Meta tensor already there, so the stage's offsets
+// cursor never takes its allocation.
 torch::Tensor transfer_prepared_tensor(const torch::Tensor& source, torch::Device device);
+// The same upload as an allocation of the stage's program: a trace makes it too
+// (fb::prepared_input's meta_input), so the cursor matches it.
+torch::Tensor transfer_planned_input(const torch::Tensor& source, torch::Device device);
 
 // Read a scalar without entering LibTorch's lazy pinned-host scalar cache.
 // CUDA values use the boot-owned staging ring; CPU values keep the native path.

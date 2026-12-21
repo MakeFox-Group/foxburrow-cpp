@@ -278,6 +278,20 @@ private:
 // end; weak, so a cursor no pool holds is never walked) and plan_repeat's hooks into it (each does nothing when none
 // is set).
 void set_stage_cursor(std::weak_ptr<StageCursor> cursor) noexcept;
+// A stage's input arriving: the allocations made inside (a prepared host tensor's upload, transfer_prepared_tensor)
+// are data the stage receives, not its program's -- a plan's trace holds its inputs as Meta tensors already there
+// and makes no allocation for them -- so the cursor never takes one: each is counted `inputs`, the pool's (9.6 (c7):
+// H3's text pieces' id uploads, 512 bytes each, took later 512-byte planned instances and the walk ran ahead). An
+// upload the trace does make (fb::prepared_input: its meta_input) is outside any scope, the program's own. RAII,
+// nesting, on the allocating thread.
+class StageInputScope {
+public:
+    StageInputScope() noexcept;
+    ~StageInputScope();
+    StageInputScope(const StageInputScope&) = delete;
+    StageInputScope& operator=(const StageInputScope&) = delete;
+    static bool active() noexcept;
+};
 void stage_cursor_begin_loop(const std::string& name, std::int64_t passes) noexcept;
 void stage_cursor_begin_pass(std::int64_t pass) noexcept;
 void stage_cursor_end_loop() noexcept;
@@ -298,6 +312,7 @@ struct StageRunCounts {
     // (matched ranges the region's latest placement, another site's, held (9h'''): a kernel's workspace the
     //  program does not make, unmatched, served from the pool, the cursor kept)
     std::uint64_t unplanned = 0;
+    std::uint64_t inputs = 0;        // a stage input's uploads (StageInputScope: the program's inputs, the pool's)
     std::uint64_t other_stream = 0;  // allocations on another stream than the region's (the pool's)
     std::uint64_t other_thread = 0;  // allocations by another thread than the stage's (the cursor is its thread's)
     std::uint64_t fenced = 0;        // matched ranges over one another stream used (the pool's for the stage)

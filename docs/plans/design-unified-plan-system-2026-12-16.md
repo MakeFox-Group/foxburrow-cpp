@@ -2348,7 +2348,12 @@ never forwards, not embedded -- embedded inside the loop. FIXED with one represe
 LIST of the full walk's steps it runs at (`every(n)` for the branches, `negative_walk` = the guided steps); the
 replay's pass i stands for step `at(walk, i)` of it (its last past its end), so the replay's negative uses the
 prompts of steps the run guides; embed_walk(walk, negative_walk), the replay's picks and unreached(entries,
-fallback, walked, walk) all read the same lists; any_guided_step is `!negative_walk.empty()`.
+fallback, walked, walk) all read the same lists; any_guided_step is `!negative_walk.empty()`. AUDIT (a40da804, sonnet): no finding
+above LOW; every conditioning() after embed_walk proven to hit an embedded slot, in run and replay, both samplers.
+LOW (at() on an empty walk threw out_of_range, guarded only by its callers): FIXED, an explicit logic_error naming
+it. LOW (the embedding order is now the branches' then the negative's): run and trace share it; a new build id empties
+the plan store, so no older program is matched against it -- no action. NIT (stale comment at composed_schedule):
+FIXED. NIT (moss_pipeline.cpp lines over 120 columns): pre-existing, not this work's lines -- left.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

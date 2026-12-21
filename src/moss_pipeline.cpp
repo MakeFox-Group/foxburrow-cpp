@@ -1965,7 +1965,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         const std::size_t fixed = prepared.composable_prompts.at(part).second;
         return part < schedule.composed.size() ? pick(schedule.composed[part], fixed, step) : fixed;
     };
-    // The prompts of a composed part that a walk of `walked` steps does not reach.
+    // A composed part's schedule (none: its one prompt, `pick`'s fallback).
     static const std::vector<std::pair<int, std::size_t>> kNoSchedule;
     const auto composed_schedule = [&](std::size_t part) -> const std::vector<std::pair<int, std::size_t>>& {
         return part < schedule.composed.size() ? schedule.composed[part] : kNoSchedule;
@@ -1983,7 +1983,10 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     // -- never a prompt the run does not forward. These lists are the one rule of the embedding, the replay's
     // prompts and the unreached ones below.
     const auto at = [](const std::vector<int>& walk, int pass) {
-        return walk.at(static_cast<std::size_t>(std::min<int>(pass, static_cast<int>(walk.size()) - 1)));
+        // (a branch with no step is never replayed: its callers ask only when it runs -- the negative when a step
+        //  guides, unreached when the walk has steps)
+        if (walk.empty() || pass < 0) throw std::logic_error("MOSS replay: a pass of a branch that walks no step");
+        return walk[static_cast<std::size_t>(std::min<int>(pass, static_cast<int>(walk.size()) - 1))];
     };
     const auto every = [](int steps) {
         std::vector<int> walk(static_cast<std::size_t>(std::max(steps, 0)));

@@ -2493,6 +2493,13 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-21 13:15 local (glucose on 5476f190 since 12:29; the capture boot for (c5g) about to start).**
+settle_checks 6,029, differences 0, refusals 0, errors 0. Discards 0 in every op and in all twelve boot logs of
+today since 09:18; 0 `[plan]` warning or error lines. Template share: moss_dit_sample 98%, moss_text_encode 83%,
+moss_init_latent 79%, moss_vae_decode 77%, SDXL vae_decode 45%, vae_encode 43%, denoise_base 40%, denoise_hires 26%,
+text_encode / ltx_vae_decode / moss_hires_encode 0% ("no variant yet"). The per-hour trace rates are not readable
+today: glucose restarted twelve times (the (c5e)/(c5f) builds), each restart resetting the daemon's counters, so the
+snapshot differences go negative. No item closed; items 3, 4, 5, 8, 9, 11, 12 wait for a boot that stays up.
 **(c5d) CLOSED for the 7,733 shape (5cc9b613, 12-21 09:18-11:10, 1,305 run lines):** 120 moss_vae_decode runs at 0
 conflicts, the 7,733-shape conflict gone. Clean at 0 conflicts / 0 unplanned: every H3, anima, SDXL text/vae, rrdb,
 gemma4, moss text/init/dit op. Left: moss_vae_decode 15 runs (below, (c5e)), ltx_image_encode 2 ((c5c)), denoise_base

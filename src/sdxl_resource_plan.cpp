@@ -262,7 +262,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             // it is planned from it while the encode runs. A decode's picture leaves through the host and is
             // declared by its stage, declare_image_output; a training caller publishes nothing of it.)
             key.count("published_slot", published_slot);
-            key.flag("repeated_" + repeat, !repeat.empty());
+            if (!repeat.empty()) key.flag("repeated_" + repeat, true);   // (every other key as it was)
             if (published_slot >= 0) plan_request.output_slots = {published_slot};
             const auto width_size = plan_request.size("width", width, 8);
             const auto height_size = plan_request.size("height", height, 8);

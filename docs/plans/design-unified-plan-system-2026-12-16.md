@@ -2647,6 +2647,12 @@ SDXL vae_encode 1 (1 of 6 runs) -- the sweep's first two sites. (c5e) and (c5f) 
   after the image's last pass, as before: never all held). Peak unchanged: a pass frees all but its latent, which it
   downloads. Expected at a LoRA training job's cache: matched about N x one encode's, run_only one encode's few,
   `inputs` N, 0 conflicts.
+  AUDIT (728f0edb, sonnet): no HIGH; equivalence with the old loop verified (skips, flips, validation, progress,
+  exceptions, N == 0; plan_repeat in a run is the body plus the cursor hooks; a count-1 loop compiles exact and
+  planned_pass folds every pass onto pass 0). LOW -- a wholly cached bucket no longer checked a cancel: FIXED (one
+  check before the list). LOW -- every non-repeating SDXL VAE key gained a `repeated_` false flag: FIXED (keyed only
+  when set). LOW (PLAUSIBLE) -- the encode's tile loops now nest one level down (replay records their transitions):
+  the training cache's plan_ms read at its next reading. NIT (truncated comment): FIXED.
 - [ ] **(c5g) denoise_base unplanned 20 (5476f190, one run in 26):** kernel workspaces put back by 9h''' -- an
   allocation the trace never makes (as the reductions were before 1eb676fd); read the run's first unplanned
   (first_unplanned in its run line) and give the plan that kernel's workspace.

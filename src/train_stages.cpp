@@ -2182,7 +2182,7 @@ public:
 // VAE encode replay a generation job's image encode uses.
 // ---------------------------------------------------------------------------
 // (the loop of the cache's encodes, one image or flipped copy a pass: the plan traces one pass, which every pass folds
-//  onto, so the shadow offsets walk each encode on the plan's -- 9.6 (c5h))
+//  onto, so the shadow offsets walk each encode on the plan's one traced encode: 9.6 (c5h))
 const std::string kCacheEncodes = "train_cache_encodes";
 class SdxlTrainCacheLatentsStage final : public Stage {
 public:
@@ -2243,6 +2243,7 @@ public:
             bool flipped;
         };
         std::vector<Encode> encodes;
+        throw_if_cancelled();   // (a bucket wholly cached -- an in-place retry -- still answers a cancel)
         for (const int index : images) {
             {
                 std::lock_guard lock(run->mu);

@@ -8404,7 +8404,8 @@ void handle_one_request(
                                           {"refused", r.refused}, {"matched", r.matched}, {"run_only", r.run_only},
                                           {"run_only_peak_mib", static_cast<double>(r.run_only_peak_bytes) / 1048576.0},
                                           {"lost", r.lost}, {"conflicts", r.conflicts},
-                                          {"other_stream", r.other_stream}, {"fenced", r.fenced}, {"held", r.held},
+                                          {"other_stream", r.other_stream}, {"other_thread", r.other_thread},
+                                          {"fenced", r.fenced}, {"held", r.held},
                                           {"skipped", r.skipped}};
                 };
                 const auto run_of = [&](const std::string& family, const std::string& op) {

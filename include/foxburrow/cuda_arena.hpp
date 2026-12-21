@@ -1301,6 +1301,9 @@ public:
     // whose reservation is never given up between tag jobs): the next
     // allocation under it opens a fresh pool.
     void retire_execution_pool(const std::string& owner) noexcept;
+    // (`final`: the owner's release, its stage over; otherwise the owner goes on, and a stage run's offsets the pool
+    //  held are offered again for its next pool: the cursor walks the whole stage)
+    void retire_execution_pool_(const std::string& owner, bool final) noexcept;
     // E23 step 9: a stage's static offsets for `owner`'s execution pool, made by the runner before the stage's first
     // allocation (outside this arena's lock: making them can take ~150 ms); the pool takes them when it is made, and
     // its retirement reports the run (per op: plan::record_stage_run, a [plan-offsets-run] line). An offer no pool

@@ -2787,6 +2787,7 @@ bool Arena::release_pool(PoolId id) noexcept {
 struct Arena::StageRegion {
     std::shared_ptr<foxburrow::plan::StageCursor> cursor;
     std::string family, op;
+    std::thread::id thread;          // the stage's: the cursor is walked by its plan_repeat, unlocked
     Span span{};                     // the region block (empty: not made yet)
     cudaStream_t stream = nullptr;   // its stream: the first matched allocation's
     bool failed = false;             // no further sub-spans (the block could not be made, or a fence not kept)
@@ -2817,6 +2818,7 @@ void Arena::offer_stage_offsets(const std::string& owner, std::shared_ptr<foxbur
         region->cursor = std::move(cursor);
         region->family = std::move(family);
         region->op = std::move(op);
+        region->thread = std::this_thread::get_id();
         std::lock_guard<std::mutex> lk(mu_);
         offered_regions_[owner] = std::move(region);
     } catch (...) {
@@ -2863,23 +2865,26 @@ std::string Arena::release_region_locked_(StageRegion& r) noexcept {
     try {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         return fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
-                           "run_only={} run_only_peak_mib={:.1f} skipped={} other_stream={} fenced={} conflicts={} "
-                           "held={} failed={} lost={}{}", device_, r.family, r.op,
+                           "run_only={} run_only_peak_mib={:.1f} skipped={} other_stream={} other_thread={} fenced={} "
+                           "conflicts={} held={} failed={} lost={}{}", device_, r.family, r.op,
                            static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
                            r.cursor->to_end(), c.run_only, static_cast<double>(c.run_only_peak_bytes) / 1048576.0,
-                           c.skipped, c.other_stream, c.fenced, c.conflicts, c.held, r.failed ? 1 : 0, c.lost,
+                           c.skipped, c.other_stream, c.other_thread, c.fenced, c.conflicts, c.held,
+                           r.failed ? 1 : 0, c.lost,
                            r.cursor->lost() ? " (" + r.cursor->lost_why() + ")" : std::string());
     } catch (...) {
         return {};
     }
 }
 
-void Arena::retire_execution_pool(const std::string& owner) noexcept {
+void Arena::retire_execution_pool(const std::string& owner) noexcept { retire_execution_pool_(owner, false); }
+
+void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcept {
     std::vector<std::string> run_trace;   // (written after the lock: no file work under it)
     std::vector<std::string> region_reports;   // (E23 step 9's run lines, logged after the lock)
     {
     std::lock_guard<std::mutex> lk(mu_);
-    offered_regions_.erase(owner);   // (an offer no pool took: the stage made no execution allocation)
+    if (final) offered_regions_.erase(owner);   // (an offer no pool took: the stage made no execution allocation)
     region_reports.swap(region_reports_);
     if (auto execution = execution_pools_.find(owner);
         execution != execution_pools_.end()) {
@@ -2894,6 +2899,19 @@ void Arena::retire_execution_pool(const std::string& owner) noexcept {
                 } else {
                     region->retired = true;
                     region->counts.held = 1;
+                }
+                // (an owner that goes on -- MOSS closes its pool between the merge and the sampling -- offers its
+                //  cursor to its next pool, which makes a region of its own; one that cannot be offered leaves the
+                //  rest of the stage on the pool, as an offer that could not be made does)
+                if (!final && !region->failed) {
+                    try {
+                        auto next = std::make_shared<StageRegion>();
+                        next->cursor = region->cursor;
+                        next->family = region->family;
+                        next->op = region->op;
+                        next->thread = region->thread;
+                        offered_regions_[owner] = std::move(next);
+                    } catch (...) {}
                 }
             }
             run_trace.swap(pool->second.run_trace);
@@ -2972,7 +2990,7 @@ void Arena::note_run_free_locked_(PrivatePool& pool, std::uintptr_t base) noexce
 }
 
 void Arena::release_execution(const std::string& owner) noexcept {
-    retire_execution_pool(owner);
+    retire_execution_pool_(owner, true);
     // Every surviving allocation retains its execution identity and physical
     // charge after the reservation ends, through its final completion fence.
     space_.release_execution(owner);
@@ -3299,7 +3317,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             auto& r = *pit->second.region;
             const std::size_t aligned = align_up(bytes);
             bool served = false;
-            if (r.unserved == aligned) {
+            if (std::this_thread::get_id() != r.thread) {
+                ++r.counts.other_thread;   // (the cursor is the stage thread's: another thread's is the pool's)
+            } else if (r.unserved == aligned) {
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
             } else if (const auto at = r.cursor->match(aligned)) {
                 const auto region_bytes = r.cursor->offsets().plan.region;
@@ -4424,6 +4444,19 @@ DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
         // physical pool accounting intact and inspect its actual live flag.
         const auto pooled = pool_blocks_.find(base);
         if (pooled != pool_blocks_.end() && !pooled->second.live) continue;
+        // (E23 step 9: a stage's region block is the pool's capacity, live until the pool retires: what it retains
+        //  is its live sub-spans, tensors of the stage still held)
+        if (pooled != pool_blocks_.end()) {
+            const auto pool = private_pools_.find(pooled->second.pool);
+            if (pool != private_pools_.end() && pool->second.region && pool->second.region->span.base == base) {
+                for (const auto& [offset, bytes] : pool->second.region->live) {
+                    (void)offset;
+                    r.residual_bytes += bytes;
+                    r.residual_blocks += 1;
+                }
+                continue;
+            }
+        }
         // Ordinary freed-but-unsettled blocks are already on their way out.
         if (info.logical_freed) continue;
         // Library scratch is not a residual either — see LaneLive::workspace.

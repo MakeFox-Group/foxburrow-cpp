@@ -1368,6 +1368,21 @@ item 6 (the embedder, served only by burrows not yet on this build).
         sub-span's free if one is still held then (a tensor kept past the stage: counted `held`).
         (6) Run-only bytes: the pool's live blocks other than the region, their peak per run (`run_only_peak_bytes`,
         9f's B term).
+        (7) Read writing it: MOSS closes its execution pool between the merge and the sampling (moss_pipeline.cpp
+        retire_execution_pool, "the first forward opens a fresh one"): a retirement that is not the owner's release
+        offers the same cursor to its next pool (a region of its own); only release_execution ends the stage's offer.
+        (8) The cursor is walked by the stage thread's plan_repeat, unlocked: a region serves only that thread's
+        allocations (another thread's: the pool, `other_thread`).
+        (9) drain_lane's stage-boundary report counts a region block as the pool's capacity: its live sub-spans are
+        what it retains (else every stage would report its region as a residual).
+        AUDIT (9e3648a3, plan side): HIGH text embed's repeated forwards of one shape kept their source (fixed: any
+        stage of several forwards takes none); MEDIUM a trace's plans got a source with their own workspace figure
+        instead of the variant evaluation's (fixed: the source keeps the evaluation's, so 9h's check sees R4's
+        tolerance), the cursor never compared a loop's run count with the program's (fixed: begin_loop takes it),
+        refusals were made again at every start (fixed: kept as refusals); LOW variants pinned by memo answers and
+        kept entries (fixed: held weakly, a kept hit checked against the source's variant), a training segment's
+        rewritten plan kept its source (fixed), the skipped-instance loop three times (one helper); NIT evaluate_core
+        made private, a no-op clear removed, `served` moved. All in fca147e9.
       - 9 CODE, in order (each crossed off as written):
         - [ ] 9.1 a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.

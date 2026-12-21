@@ -1298,6 +1298,7 @@ void record_stage_run(const std::string& family, const std::string& op, const St
     into.lost += c.lost;
     into.conflicts += c.conflicts;
     into.other_stream += c.other_stream;
+    into.other_thread += c.other_thread;
     into.fenced += c.fenced;
     into.held += c.held;
     into.skipped += c.skipped;

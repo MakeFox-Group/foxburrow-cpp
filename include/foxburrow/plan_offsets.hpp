@@ -227,6 +227,7 @@ struct StageRunCounts {
     std::uint64_t lost = 0;          // runs whose cursor was lost
     std::uint64_t conflicts = 0;     // matched ranges that met a live one (9h: a defect, served from the pool)
     std::uint64_t other_stream = 0;  // allocations on another stream than the region's (the pool's)
+    std::uint64_t other_thread = 0;  // allocations by another thread than the stage's (the cursor is its thread's)
     std::uint64_t fenced = 0;        // matched ranges over one another stream used (the pool's for the stage)
     std::uint64_t held = 0;          // runs whose region outlived the pool's retirement (a sub-span kept past it)
     std::uint64_t skipped = 0;       // planned instances the runs did not make

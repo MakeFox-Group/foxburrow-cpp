@@ -3525,8 +3525,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     //  Reduce.cuh's buffer and semaphores), which the Meta trace never makes -- so the cursor is put
                     //  back for the instance still to come, and the pool serves this one)
                     const auto placed = r.cursor->last_site();
-                    // (an unmatch the cursor cannot make -- no match to undo, lost, nested, or its frame moved --
-                    //  leaves it gone on: a conflict)
+                    // (an unmatch the cursor cannot make -- no match to undo, lost, nested, its frame moved, or the
+                    //  site put back before and live again: a kept instance -- leaves it gone on: a conflict)
                     const bool unplanned = !past_end && holder->second.site != placed && r.cursor->unmatch();
                     auto& count = unplanned ? r.counts.unplanned : r.counts.conflicts;
                     // (the first of each kind said in the run's report; a conflict's over an unplanned one's)

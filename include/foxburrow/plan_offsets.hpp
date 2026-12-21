@@ -187,7 +187,11 @@ public:
     // site's instance holds the range: one the placed site's own earlier instance holds is the run keeping that
     // instance past its program, a conflict, and the cursor goes on -- else every later allocation of the size
     // would wait on that site.)
-    // False when there is no match to undo (none just made, or the cursor lost since).
+    // False, nothing undone, when there is no match to undo (none just made, or the cursor lost since), or when
+    // the matched site is the one last put back and no instance of it was kept since: a site live again is held by
+    // an instance the run keeps past its program, not by a workspace's moment, and the cursor goes on (the
+    // caller's conflict) rather than hold every later allocation of the size on it (9.6, d7ce7ab2's reading:
+    // moss_dit_sample's 24,000 unplanned).
     bool unmatch() noexcept;
     // (never throw: a failure of the walk itself makes the cursor lost, never the stage's run)
     void begin_loop(const std::string& name, std::int64_t passes) noexcept;
@@ -258,6 +262,9 @@ private:
         std::uint32_t site = 0;
         bool valid = false;
     } undo_;
+    // (the site the last unmatch() put back: cleared when an instance of it is kept, or by a walk -- a match of
+    //  another site does not clear it, so a site blocked between other sizes' matches is still seen again)
+    std::optional<std::uint32_t> held_back_;
 };
 
 // The stage's thread's cursor (the runner sets it before the stage's first plan_repeat and clears it at the stage's

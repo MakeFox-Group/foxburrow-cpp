@@ -2086,6 +2086,20 @@ kept instance AND a workspace of exactly its size matched to it), and the confli
 instance); keying "own earlier instance" on the walk's pass instead would not tell them apart either. LOW 2
 (unmatch() could do nothing yet the allocation counted unplanned): FIXED, unmatch() returns whether it undid, and
 false counts a conflict. NITs (two loose comments; a ternary mixing iterator and const_iterator): FIXED.
+**9h'' SHADOW READING (12-21 03:38-04:0x, glucose on d7ce7ab2):** moss_vae_decode 5 runs (7,439 and 19,789
+matched): 0 conflicts, 0 unplanned, 0 lost -- but none of the 7,709-matched shape that conflicted 834 times ran in
+the window: (c5) NOT yet proven. moss_text_encode, moss_init_latent, gemma4_vision: 0/0. REGRESSION, moss_dit_sample
+(5 runs): matched ~46k (was ~65k), unplanned 16-24k, conflicts 8-17 (first: site 1571 sub held by its own earlier
+instance). Cause: a site held by ANOTHER site's instance the run keeps past its program (the 9.6 sub/mul pair,
+1469/1472: the sampler's carried tensor) is unmatched for every later allocation of its size -- the cursor held
+there for the stage; the matches of other sizes between them never let a "twice running" test see it. FIX (9h'''):
+the cursor keeps the site last put back (held_back_) until an instance OF THAT SITE is kept or a walk (loop, pass,
+end) -- not cleared by other sites' matches; that site met live again is a kept instance: unmatch() refuses, a
+conflict, the cursor goes on (the pre-9h' behaviour, right for this case). A workspace (put back once, then its
+planned instance kept on that site) is unplanned as before. Back-to-back same-size workspaces before the planned
+instance would read as one conflict and the cursor one site late (audit 247ff6a0's case): accepted, as it needs two
+reductions between an output and its planned neighbour, which no measured body shows, while the opposite costs
+24,000 pool allocations per run. WRITTEN 12-21 04:1x.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

@@ -1194,6 +1194,12 @@ void StageCursor::end_loop() noexcept {
 
 bool StageCursor::unmatch() noexcept {
     if (!undo_.valid || lost() || nest_ > 0 || undo_.frame + 1 != frames_.size()) return false;
+    if (held_back_ == last_site_) {
+        held_back_.reset();
+        undo_.valid = false;
+        return false;
+    }
+    held_back_ = last_site_;
     frames_.back().op = undo_.op;
     skipped_.fetch_sub(undo_.passed, std::memory_order_relaxed);
     matched_.fetch_sub(1, std::memory_order_relaxed);
@@ -1225,6 +1231,7 @@ std::uint64_t StageCursor::planned_from(const Frame& f, bool to_loop) const {
 }
 
 std::optional<std::size_t> StageCursor::match(std::size_t aligned) noexcept {
+    if (undo_.valid && held_back_ == last_site_) held_back_.reset();   // (the held-back site's instance kept)
     undo_.valid = false;
     if (lost() || nest_ > 0) return std::nullopt;
     try {
@@ -1268,6 +1275,7 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned) noexcept {
 
 void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
     undo_.valid = false;
+    held_back_.reset();
     if (lost()) return;
     if (nest_ > 0) {
         ++nest_;
@@ -1314,6 +1322,7 @@ void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
 
 void StageCursor::walk_pass(std::int64_t pass) {
     undo_.valid = false;
+    held_back_.reset();
     if (lost() || nest_ > 0) return;   // (a pass of a loop of the run's own)
     if (frames_.size() < 2) return lose("a pass begun with no loop open");
     auto& f = frames_.back();
@@ -1359,6 +1368,7 @@ std::int64_t StageCursor::planned_pass(const ProgramLoop& loop, std::int64_t pas
 
 void StageCursor::walk_end() {
     undo_.valid = false;
+    held_back_.reset();
     if (lost()) return;
     if (nest_ > 0) {
         --nest_;   // (a loop of the run's own ends: at 0 the walk resumes where it was)

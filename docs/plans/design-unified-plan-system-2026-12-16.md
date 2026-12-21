@@ -2542,6 +2542,35 @@ region live) and passes it to every writer call (7dc27648; the region-served spa
 too, by audit 6's NIT, the same value there). AUDIT 6 (7dc27648, sonnet): no functional finding; NITs (the wording
 "for its retry", the literal) FIXED. NIT (an input's pool block counted in run_only_live, not run_only): as documented
 (the peak).
+**(c5e) READING (7dc27648, glucose 11:39-11:54 local):** moss_vae_decode cross-card runs `inputs=1` at 0 conflicts
+(10151 matched, as the same-card runs); every moss_vae_decode run clean; ltx_image_encode's two runs at 0 conflicts
+(`inputs=1`: its image DOES arrive by the bus -- audit 1's F1 was wrong on that point; (c5c) cleared with it);
+ltx_dit / ltx_vae_decode / denoise_base `inputs` 1-2 at 0; discards 0. NEW DEFECT, this fix's: gemma4_vision 5 runs
+at 312 conflicts (`inputs=4`), first `site 7 aten::mm meets site 4 aten::sub, placed 1 before at body 0 op 4` --
+its plan made its four inputs with fb::empty INSIDE the trace (gemma4_vision.cpp plan_vision_encode: program
+allocations of the served simulation), which the run's host copies (job.cpp take_or_cached x4) had matched; excluded
+now, the input sites were left to later same-size program allocations (audit 1's F6, live).
+**(c5f) THE INPUT RULE, DESIGNED WHOLE (12-21 12:0x):** a plan's stage input is fb::meta_input's (ProgramSite::input,
+stored with the variant); its run side is an input ARRIVING -- copy_stage_tensor (bus take, input-cache re-copy) and
+fb::prepared_input's upload, both inside plan::StageInputScope. The cursor matches an arriving input to the
+program's INPUT SITES ONLY (StageCursor::match(aligned, input): a program site is passed); with none of its size in
+the cursor's simulation (the MOSS decode's inputs are simulation 0's) it is the pool's, not run-only. Every arrival
+is counted `inputs`. The other direction -- a program allocation never taking an input site -- is the end state but
+needs every run-side upload of a meta_input site inside a scope first: 187 transfer_prepared_tensor calls, of which
+those whose trace hands a meta_input phantom (SDXL's inpaint mask_proc at pipeline.cpp:1239/1319, the trace's
+traced_request carrying sdxl_resource_plan.cpp:932's meta_input; LTX prompt tensors; H3 plan_input consumers) are
+the sweep's. So a program allocation may still take an input site, and each such match is COUNTED
+(`unscoped_inputs`, the run line and GET /plan offsets.run): the readings list the sites, the sweep converts them
+(fb::prepared_input where the trace builds the input itself, a scope where the request carries the phantom), then
+the rule closes both ways. gemma4_vision's plan declares its inputs with fb::meta_input from the job's prepared
+tensors (embedder_resource_plan takes them; plan_vision_encode(..., job)). Reverted from (c5e): the arena's
+input-exclusion branch and the pool paths' input special cases (an arriving input is walked like any allocation of
+the stage's thread; its match is the input site's). Files: plan_offsets.hpp/.cpp, cuda_arena.cpp/.hpp,
+http_server.cpp, plan_access.cpp (prepared_input's scope), gemma4_vision.cpp/.hpp, embedder_kind.cpp/.hpp, job.cpp.
+Expected: gemma4_vision 0 conflicts, `inputs=4`, matched as before (c5e); moss_vae_decode cross-card 0;
+`unscoped_inputs` > 0 on SDXL inpaint and wherever else the sweep owes.
+- [ ] **(c5f) SWEEP:** every op with `unscoped_inputs` > 0 in a reading: its upload site to fb::prepared_input or a
+  StageInputScope; then StageCursor::match never gives a program allocation an input site.
 NIT F3 (the peak counts inputs, run_only does not): as documented.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

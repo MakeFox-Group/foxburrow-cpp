@@ -178,8 +178,13 @@ public:
     StageCursor(std::shared_ptr<const PlanVariant> variant, std::shared_ptr<const StageOffsets> offsets);
     // The region offset of the next allocation of `aligned` bytes; none: run-only (no planned op matches, the
     // cursor is lost, or the op's instances live to the stage's end: those are the pool's, so the region never
-    // outlives its stage).
-    std::optional<std::size_t> match(std::size_t aligned) noexcept;
+    // outlives its stage). `input`: the allocation is a stage input arriving (StageInputScope), matched to the
+    // program's input sites only (fb::meta_input's, ProgramSite::input); an input site a run does not allocate (an
+    // input already on the card) is passed as any other. A program allocation may still take an input site: an
+    // upload outside a scope whose trace is meta_input (counted `unscoped_inputs`, the sweep's list: 9.6 (c5f)).
+    std::optional<std::size_t> match(std::size_t aligned, bool input) noexcept;
+    // Whether the last match() took an input site.
+    bool last_site_input() const;
     // Undoes the last match(), when nothing walked since: the arena found its range live, so the allocation is
     // one the program does not make (a CUDA kernel's own workspace -- a reduction's buffer and semaphores, which
     // the Meta trace never allocates -- made while the op's output lives), and the planned instance is still to
@@ -281,14 +286,14 @@ void set_stage_cursor(std::weak_ptr<StageCursor> cursor) noexcept;
 void stage_cursor_begin_loop(const std::string& name, std::int64_t passes) noexcept;
 void stage_cursor_begin_pass(std::int64_t pass) noexcept;
 void stage_cursor_end_loop() noexcept;
-// A stage's input arriving from another card or the host: copy_stage_tensor's destination (the bus's take and the
-// input cache's re-copy). No plan trace calls copy_stage_tensor: the trace's input is the harness's own tensor, made
-// before the stage's program (T 0) -- a site the cursor walks past in a same-card run, where the take makes no
-// allocation -- so the run's copy has no counterpart in the program: the cursor never takes one made inside a scope,
-// counted `inputs` (allocation calls, a retry counted again), the pool's (9.6 (c5e): a MOSS decode whose DiT ran on
-// the other card took the mul's planned range with its latent's copy, 775-3,947 conflicts a run). Only that site: an
-// upload a trace makes itself (fb::prepared_input's meta_input, a CPU tensor's traced .to) is the program's (the
-// withdrawn global scope of da822025). RAII, nesting, on the allocating thread.
+// A stage's input arriving: the run side of a plan's fb::meta_input -- copy_stage_tensor's destination (the bus's
+// take, the input cache's re-copy) and fb::prepared_input's upload. The cursor matches an allocation made inside a
+// scope to the program's input sites only (StageCursor::match); an input with no input site in the cursor's
+// simulation (a trace whose inputs are another simulation's, the MOSS decode's) is the pool's. Each is counted
+// `inputs` (allocation calls, a retry counted again) (9.6 (c5e)/(c5f): a MOSS decode whose DiT ran on the other
+// card took the mul's planned range with its latent's copy, 775-3,947 conflicts a run).
+// An upload a trace makes itself outside meta_input (a CPU tensor's traced .to) is a program allocation, never in
+// a scope (the withdrawn global scope of da822025). RAII, nesting, on the allocating thread.
 class StageInputScope {
 public:
     StageInputScope() noexcept;
@@ -316,7 +321,10 @@ struct StageRunCounts {
     // (matched ranges the region's latest placement, another site's, held (9h'''): a kernel's workspace the
     //  program does not make, unmatched, served from the pool, the cursor kept)
     std::uint64_t unplanned = 0;
-    std::uint64_t inputs = 0;        // a stage input's copies (StageInputScope: data the stage receives, the pool's)
+    std::uint64_t inputs = 0;        // a stage input's copies (StageInputScope: matched to input sites only)
+    // (program allocations matched to an input site: an upload outside a StageInputScope whose trace makes it with
+    //  fb::meta_input -- a site to move to fb::prepared_input / an input scope, 9.6 (c5f)'s sweep)
+    std::uint64_t unscoped_inputs = 0;
     std::uint64_t other_stream = 0;  // allocations on another stream than the region's (the pool's)
     std::uint64_t other_thread = 0;  // allocations by another thread than the stage's (the cursor is its thread's)
     std::uint64_t fenced = 0;        // matched ranges over one another stream used (the pool's for the stage)

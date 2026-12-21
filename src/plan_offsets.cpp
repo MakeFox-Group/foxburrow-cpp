@@ -1202,6 +1202,11 @@ bool StageCursor::unmatch() noexcept {
     return true;
 }
 
+bool StageCursor::last_site_input() const {
+    const auto& p = variant_->program();
+    return last_site_ < p.sites.size() && p.sites[last_site_].input;
+}
+
 std::string StageCursor::site_text(std::uint32_t site) const {
     const auto& p = variant_->program();
     if (site >= p.sites.size() || p.sites[site].maker.empty()) return "site " + std::to_string(site);
@@ -1239,7 +1244,7 @@ std::uint64_t StageCursor::planned_from(const Frame& f, bool to_loop) const {
     return n;
 }
 
-std::optional<std::size_t> StageCursor::match(std::size_t aligned) noexcept {
+std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) noexcept {
     undo_.valid = false;
     if (lost() || nest_ > 0) return std::nullopt;
     try {
@@ -1258,7 +1263,8 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned) noexcept {
             if (op.kind != ProgramOp::Kind::Alloc || p.sites.at(op.a).sim != offsets_->plan.sim) continue;
             const auto bytes = offsets_->site_bytes.at(op.a);
             if (bytes == 0) continue;
-            if (bytes != aligned) {
+            // (an input arriving takes an input site only: a program site passed)
+            if (bytes != aligned || (input && !p.sites[op.a].input)) {
                 ++passed;
                 continue;
             }
@@ -1420,6 +1426,7 @@ void record_stage_run(const std::string& family, const std::string& op, const St
     into.conflicts += c.conflicts;
     into.unplanned += c.unplanned;
     into.inputs += c.inputs;
+    into.unscoped_inputs += c.unscoped_inputs;
     into.other_stream += c.other_stream;
     into.other_thread += c.other_thread;
     into.fenced += c.fenced;

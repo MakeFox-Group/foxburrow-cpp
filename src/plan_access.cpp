@@ -460,6 +460,8 @@ at::Tensor prepared_input(const at::Tensor& host, const at::Device& device, cons
     if (device.is_meta()) return meta_input(host, sizes);
     if (traced_values(sizes) != host.sizes().vec())
         throw std::logic_error("a prepared input's declared sizes do not match the host tensor");
+    // (the run side of meta_input: an input arriving, matched to the program's input site)
+    const foxburrow::plan::StageInputScope arriving;
     return foxburrow::transfer_prepared_tensor(host, device);
 }
 

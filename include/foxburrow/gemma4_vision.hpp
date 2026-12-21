@@ -141,8 +141,10 @@ torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input,
 // The draft of encoding a grid of patches on `cuda_index` (its activation, workspace, output and attention
 // plans, traced into `plan`, which must outlive the draft's plan_stage: draft_of), by replaying the encode over
 // shape-only weights (`meta`, from a tower built under ShapeModuleConstructionScope) on the meta device. The
-// grid's sides may be a template's symbols. Weight bytes are the caller's: they come from the host master.
+// grid's sides may be a template's symbols. Weight bytes are the caller's: they come from the host master. `job`:
+// the job's prepared input tensors (their dtypes and layouts; the trace's inputs are fb::meta_input's).
 plan::PlanDraft plan_vision_encode(StageResourcePlan& plan, const VisionWeights& meta, int cuda_index,
-                        const plan::Dim& patches_high, const plan::Dim& patches_wide, std::size_t workspace_limit);
+                        const plan::Dim& patches_high, const plan::Dim& patches_wide, std::size_t workspace_limit,
+                        const VisionInput& job);
 
 }  // namespace foxburrow::gemma4

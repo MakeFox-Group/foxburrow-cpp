@@ -502,7 +502,7 @@ public:
         if (inputs.size() != 4 || !inputs.front().defined())
             throw PlannedBeforePreparation("embed planning has no prepared patches");
         const auto [rows, columns] = gemma4::vision_patch_grid(resized_height_, resized_width_);
-        return {embedder_resource_plan(prepared_model(), card, rows, columns)};
+        return {embedder_resource_plan(prepared_model(), card, rows, columns, inputs)};
     }
     void run(Lane& lane, StageBus& bus) override {
         const auto device = lane.card().device();

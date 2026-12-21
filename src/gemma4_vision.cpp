@@ -615,20 +615,21 @@ std::string vision_encoder_identity_of_checkpoint(const std::filesystem::path& d
 }
 
 plan::PlanDraft plan_vision_encode(StageResourcePlan& plan, const VisionWeights& meta, int cuda_index,
-                        const plan::Dim& patches_high, const plan::Dim& patches_wide, std::size_t workspace_limit) {
+                        const plan::Dim& patches_high, const plan::Dim& patches_wide, std::size_t workspace_limit,
+                        const VisionInput& job) {
     torch::NoGradGuard no_grad;
     const auto P = patches_high * patches_wide;
-    const auto f32 = torch::TensorOptions().device(torch::kMeta).dtype(torch::kFloat32);
     MetaOperatorPlanningScope operators(cuda_index, plan, workspace_limit);
     MetaAllocationTraceScope trace(512, true);
-    // The stage's inputs are on the card for the whole encode.
+    // The stage's inputs, on the card for the whole encode: fb::meta_input's (the program's input sites, which the
+    // run's arriving copies take), at the grid's symbols in the job's tensors' dtypes and layouts.
     VisionInput input;
     input.patches_high = patches_high;
     input.patches_wide = patches_wide;
-    input.patches = fb::empty({P, 3 * kVisionPatch * kVisionPatch}, f32);
-    input.positions = fb::empty({P, 2}, f32.dtype(torch::kInt64));
-    input.rope_cos = fb::empty({P, 1, kVisionHeadDim}, f32);
-    input.rope_sin = fb::empty({P, 1, kVisionHeadDim}, f32);
+    input.patches = fb::meta_input(job.patches, {P, plan::Dim(3 * kVisionPatch * kVisionPatch)});
+    input.positions = fb::meta_input(job.positions, {P, plan::Dim(2)});
+    input.rope_cos = fb::meta_input(job.rope_cos, {P, plan::Dim(1), plan::Dim(kVisionHeadDim)});
+    input.rope_sin = fb::meta_input(job.rope_sin, {P, plan::Dim(1), plan::Dim(kVisionHeadDim)});
     const auto output = encode_image(meta, input);
     auto draft = fb::draft_of(plan);
     fb::finish_trace(draft, trace, {output});

@@ -24,8 +24,10 @@ class ModelBase;
 class Gpu;
 struct StageResourcePlan;
 
+// `inputs`: the stage's prepared inputs (patches, positions, rope cos, rope sin), the trace's input layouts.
 StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
-                                         std::int64_t patches_high, std::int64_t patches_wide);
+                                         std::int64_t patches_high, std::int64_t patches_wide,
+                                         const std::vector<torch::Tensor>& inputs);
 // The encoder identity the prepared tower's encodings carry.
 const std::string& embedder_identity(const std::shared_ptr<ModelBase>& prepared);
 

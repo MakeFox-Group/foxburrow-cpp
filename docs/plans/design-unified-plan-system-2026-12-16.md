@@ -1272,6 +1272,24 @@ item 6 (the embedder, served only by burrows not yet on this build).
         check (the proof) done once per key and remembered as a proven key. The figures that decide it are
         measured first: `mean_plan_ms` (plan_offsets alone) and `mean_rules` per op (1f084526), and moss_dit's
         `multiplied_mib` for its remaining 10.5% (0922076a); built with c3c50cda.
+      **READING 7 (12-20 18:2x, glucose on 0f..1f084526, 12,012 offset checks, 0 errors; settle 11,964/0/0/0):**
+        plan_offsets' own time (mean_plan_ms) against the check's replay (mean_ms) and the plan's rules (mean_rules):
+        moss_dit_sample 7.1 / 8.6 ms, 5,364 rules (now +7.8% over the live peak); moss_vae_decode 4.5 / 10.2 ms,
+        1,533; moss_text_encode 6.2 / 7.3 ms, 4,903; vae_decode 1.3 / 44 ms, 346; vae_encode 1.1 / 7.2 ms, 266;
+        h3_dit_sample 60 / 73 ms, 13,868; h3_text_encode 78 / 81 ms, 4,871; denoise_base 500 / 510 ms (one
+        simulation of 3,360 items nearly all alive at once, region 9,806 MiB: pack sorted every placed item for
+        each item, n^2 log n). moss_dit_sample's `multiplied_mib` is 0: its remaining overhead is the folding and
+        greedy's own, not multiplied classes. FIXED (this reading): pack walks the placed items in offset order when
+        sorting the met ones would cost more (b log b > placed), the same gap (the walk and the sort meet the same
+        intervals in offset order; ties do not change it: `at` only grows).
+        **DECISION 9a (12-20 18:3x): offsets are made when the stage starts, not kept with the memo.** A plan of
+        1,000-14,000 rules (each a pass vector and its offsets) kept with 4,096 memo answers is gigabytes of host
+        memory the plan system has no use for between runs; made from the answer's variant and numbers it costs
+        plan_offsets' time (moss 4-7 ms, the rest to be re-read after the pack fix) once per stage RUN, in a
+        stage of seconds. The proof (the every-pass check) is done once per memo key and remembered (a proven
+        key: a small set beside the memo); a key not yet proven checks first, then runs. The answer keeps what makes
+        the offsets (its variant, the bindings, the card): StageResourcePlan::offsets becomes a maker, materialised
+        at the execution pool's creation (9c) on the stage's thread.
       - 9 CODE, in order (each crossed off as written):
         - [ ] 9.1 a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.

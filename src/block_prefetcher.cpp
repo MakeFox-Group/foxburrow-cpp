@@ -453,4 +453,8 @@ void run_blocks(StreamedBlockSequence* session, std::size_t begin, std::size_t e
                     [&](std::int64_t pass) { forward(begin + static_cast<std::size_t>(pass)); });
 }
 
+void skip_blocks() {
+    fb::plan_repeat("blocks", std::int64_t{0}, [](std::int64_t) {});
+}
+
 }  // namespace foxburrow

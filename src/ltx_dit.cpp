@@ -1461,19 +1461,23 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
     };
     const auto first = fb_on ? std::size_t{1} : std::size_t{0};
     if (fb_on) run_blocks(session, 0, 1, run_block);
-    if (!fb_skipped) run_blocks(session, first, blocks_.size(), run_block);
-    if (fb_on) {
-        if (fb_skipped) {
-            auto fc = fbc->cur().forecast(fbc->step, fbc->taylor_order)
-                          .to(x.scalar_type());
-            const auto nv = fb::numel(x);
-            x  = x  + fb::narrow(fc, 0, 0, nv).view_as(x);
-            ax = ax + fb::narrow(fc, 0, nv, fb::numel(ax)).view_as(ax);
-        } else {
-            fbc->cur().push_computed(
-                at::cat({(x - after0_x).flatten(), (ax - after0_ax).flatten()}, 0),
-                fbc->step, fbc->taylor_order);
-        }
+    if (fb_skipped) {
+        // (in place: x and ax are block 0's outputs, after0_x and after0_ax the same tensors, read no more;
+        //  the history is [video || audio], flattened)
+        auto& branch = fbc->cur();
+        branch.add_forecast(x, Dim(0), fbc->step, fbc->taylor_order);
+        branch.add_forecast(ax, fb::numel(x), fbc->step, fbc->taylor_order);
+        skip_blocks();
+    } else {
+        run_blocks(session, first, blocks_.size(), run_block);
+    }
+    if (fb_on && !fb_skipped) {
+        auto& branch = fbc->cur();
+        const auto slot = branch.next_slot();
+        const auto nv = fb::numel(x);
+        at::sub_out(fb::view(fb::narrow(slot, 0, Dim(0), nv), fb::shape(x)), x, after0_x);
+        at::sub_out(fb::view(fb::narrow(slot, 0, nv, fb::numel(ax)), fb::shape(ax)), ax, after0_ax);
+        branch.commit(fbc->step);
     }
 
     // Output modulation (video), as forward().

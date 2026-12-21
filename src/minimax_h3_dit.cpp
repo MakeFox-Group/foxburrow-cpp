@@ -1678,12 +1678,16 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
         const auto after0 = h;
         const bool skip = fb->decide_skip(first_residual);
         first_residual = torch::Tensor{};
+        auto& branch = fb->cur();
         if (skip) {
-            h = after0 + fb->cur().forecast(fb->step, fb->taylor_order);
+            // (in place: h is block 0's output, after0 the same tensor, read no more)
+            branch.add_forecast(h, Dim(0), fb->step, fb->taylor_order);
+            skip_blocks();
         } else {
             // (block 1's input is after0, which the cache keeps)
             run_blocks(session, 1, n_blocks, [&](std::size_t i) { run_block(i, /*consume_input=*/i > 1); });
-            fb->cur().push_computed(h - after0, fb->step, fb->taylor_order);
+            at::sub_out(fb::view(branch.next_slot(), fb::shape(h)), h, after0);
+            branch.commit(fb->step);
         }
     } else {
         run_blocks(session, 0, n_blocks, [&](std::size_t i) { run_block(i, /*consume_input=*/true); });

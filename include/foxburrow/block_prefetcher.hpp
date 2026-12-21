@@ -256,4 +256,10 @@ std::shared_ptr<HostBlockSource> keyed_block_source(const std::shared_ptr<const 
 void run_blocks(StreamedBlockSequence* session, std::size_t begin, std::size_t end,
                 const std::function<void(std::size_t)>& forward);
 
+// The blocks a step does not walk (a First-Block-Cache skip: blocks 1..N-1 forecast, not run): the walk's plan
+// repeat with no passes, so the stage's offsets cursor steps past the planned walk -- the trace takes the compute
+// path -- to the step's later allocations, rather than stopping before it and leaving them the pool's
+// (9.6 (c5b)). Never inside a plan trace (a trace never skips: FBCache::decide_skip).
+void skip_blocks();
+
 }  // namespace foxburrow

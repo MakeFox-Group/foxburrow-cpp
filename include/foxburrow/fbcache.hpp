@@ -17,60 +17,43 @@
 // compute the first `warmup_steps` (high-noise, fast-changing) and the final step, and never
 // skip more than `max_consec_skips` in a row (bounds frozen-residual drift accumulation).
 
-#include <torch/torch.h>
+#include "foxburrow/plan_dim.hpp"
 
-#include <algorithm>
+#include <torch/torch.h>
 
 namespace foxburrow {
 
 struct FBCacheBranch {
-    torch::Tensor prev_first_residual;   // block-0 residual [B,L,D] of the last COMPUTED step (skip indicator)
+    // The branch's state, one tensor [1 + kept, n] (n: the elements of a forward's residual), made at the branch's
+    // first forward and written in place ever after: row 0 the block-0 residual of the last COMPUTED step (the
+    // skip baseline), rows 1.. a ring of the last `kept` computed steps' blocks-1..N-1 residuals, for the
+    // TaylorSeer forecast (kept = order + 1, at most 3: up to 2nd order). Fixed buffers, not a list of tensors
+    // rotated per computed step (TaylorSeer's and FORA's reference code keep a list): a skipped step makes no
+    // residual, so a rotated list lives as long as the skip pattern says -- a lifetime the plan's trace, which
+    // takes every step's compute path, cannot know (9.6 (c5b)); the ring lives the sampling whatever the pattern,
+    // as a compiled loop's carried state does (XLA aliases a while loop's state in place).
+    torch::Tensor state;
+    int kept = 0;                        // ring rows
+    int newest = 0;                      // ring row of the newest residual
+    int hist_s[3] = {-1, -1, -1};        // the step each ring residual was computed at, newest first
+    int hist_n = 0;                      // ring rows filled
+    int consec_skips = 0;
 
-    // History of the last computed blocks-1..N-1 residuals (most-recent-first) + the step index each
-    // was computed at, for the TaylorSeer forecast. Depth 3 supports up to 2nd-order extrapolation.
-    // Steps are non-uniform (skips leave gaps) — Newton divided differences handle that.
-    torch::Tensor hist_r[3];
-    int  hist_s[3] = {-1, -1, -1};
-    int  hist_n    = 0;
-    int  consec_skips = 0;
-    bool has_full  = false;              // ≥1 real compute happened (hist populated)
+    // The skip baseline (row 0), flat; undefined before the branch's first forward.
+    torch::Tensor baseline() const;
+    // The ring row the next computed step's residual goes in (the oldest), flat: the caller writes it whole
+    // (at::sub_out of the stack's output and its input), then commit()s it.
+    torch::Tensor next_slot() const;
+    void commit(int step);
 
-    // `order`: the forecast order the run uses. A forecast of that order reads
-    // order+1 residuals, so no more than that are kept: each is a whole
-    // activation of the model, held through every block of every later step.
-    void push_computed(const torch::Tensor& r, int step, int order = 2) {
-        // Histories belong to the active stage and remain covered by its
-        // transient claim until every sampling operation has completed.
-        return push_computed_homed(r, step, order);
-    }
-    void push_computed_homed(const torch::Tensor& r, int step, int order = 2) {
-        hist_r[2] = hist_r[1]; hist_s[2] = hist_s[1];
-        hist_r[1] = hist_r[0]; hist_s[1] = hist_s[0];
-        hist_r[0] = r;         hist_s[0] = step;
-        if (hist_n < 3) ++hist_n;
-        const int kept = std::min(std::max(order, 0), 2) + 1;
-        for (int i = kept; i < 3; ++i) { hist_r[i] = torch::Tensor{}; hist_s[i] = -1; }
-        hist_n = std::min(hist_n, kept);
-        has_full = true;
-    }
-
-    // Forecast the blocks-1..N-1 residual at `step` via a Taylor/Newton extrapolation of `order`
-    // (0 = freeze the last value = plain FBCache; 1 = linear; 2 = quadratic). Falls back to a lower
-    // order when history is too short. The skip horizon is 1-2 steps (capped by max_consec_skips),
-    // so low-order extrapolation stays accurate and can't run away.
-    torch::Tensor forecast(int step, int order) const {
-        if (order < 1 || hist_n < 2) return hist_r[0];
-        const double s0 = hist_s[0], s1 = hist_s[1], t = step;
-        auto d01 = (hist_r[0] - hist_r[1]) / (s0 - s1);              // 1st divided difference
-        auto f   = hist_r[0] + d01 * (t - s0);                       // linear forecast
-        if (order >= 2 && hist_n >= 3) {
-            const double s2 = hist_s[2];
-            auto d12  = (hist_r[1] - hist_r[2]) / (s1 - s2);
-            auto d012 = (d01 - d12) / (s0 - s2);                     // 2nd divided difference
-            f = f + d012 * ((t - s0) * (t - s1));                    // + quadratic term
-        }
-        return f;
-    }
+    // target += the forecast of the blocks-1..N-1 residual at `step` (elements [offset, offset + numel(target))
+    // of it, in target's shape), by Taylor/Newton extrapolation of `order` (0 = the last value, plain FBCache;
+    // 1 linear; 2 quadratic), a lower order while the history is short. Steps are non-uniform (skips leave
+    // gaps): the Newton polynomial through the kept steps, applied in its Lagrange form, sum_i L_i(step) * r_i,
+    // so the forecast is one in-place add per kept residual with a scalar weight and allocates nothing (the
+    // Newton form's divided differences were three temporaries of the whole activation). The skip horizon is 1-2
+    // steps (max_consec_skips), so low-order extrapolation stays accurate and cannot run away.
+    void add_forecast(const torch::Tensor& target, const plan::Dim& offset, int step, int order) const;
 };
 
 class FBCache {
@@ -102,8 +85,10 @@ public:
     // Decide whether to SKIP blocks 1..N-1 this forward. Compares first_residual_now to the
     // branch's first-residual of the last computed step (relative L1), applies the
     // warmup/last/cap rails, and moves that baseline to this step only when this step is
-    // computed. Updates consec_skips.
-    // Returns true ⇒ caller reuses cur().full_residual; false ⇒ caller computes + refreshes it.
+    // computed (made, with the ring, at the branch's first forward). Updates consec_skips.
+    // Returns true ⇒ the caller adds cur().add_forecast and walks no blocks (skip_blocks); false ⇒
+    // it computes them and writes their residual into cur().next_slot(), then commit()s. On Meta
+    // never true: a plan traces every step's compute path, and the skip path allocates nothing.
     bool decide_skip(const torch::Tensor& first_residual_now);
 
     void reset() { branches_[0] = {}; branches_[1] = {}; skipped = 0; }

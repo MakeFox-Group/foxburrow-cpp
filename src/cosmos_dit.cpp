@@ -792,13 +792,18 @@ torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
         auto first_residual = tokens - in0;         // block-0 residual (change indicator)
         auto after0 = tokens;
         const bool skip = fb->decide_skip(first_residual);
+        auto& branch = fb->cur();
         if (skip) {
             // TaylorSeer: forecast the rest-of-stack residual at this step from recent computed
             // steps (order 0 = freeze = plain FBCache). Tracks the trajectory instead of holding.
-            tokens = after0 + fb->cur().forecast(fb->step, fb->taylor_order);
+            // (in place: tokens is block 0's output, after0 the same tensor, read no more)
+            branch.add_forecast(tokens, plan::Dim(0), fb->step, fb->taylor_order);
+            skip_blocks();
         } else {
             forward_blocks(1, n_blocks);
-            fb->cur().push_computed(tokens - after0, fb->step, fb->taylor_order);   // record blocks-1..N-1 contribution
+            // (the blocks-1..N-1 contribution, into the ring)
+            at::sub_out(fb::view(branch.next_slot(), fb::shape(tokens)), tokens, after0);
+            branch.commit(fb->step);
         }
     } else {
         forward_blocks(0, n_blocks);

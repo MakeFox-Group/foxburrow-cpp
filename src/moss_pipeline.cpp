@@ -2144,9 +2144,10 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
                      !skips_first_block ? "" : references.empty() ? ", [moss] uncond_skip_layers holds block 0"
                                                                     : ", [moss] edit_uncond_skip_layers holds block 0");
     if (meta) {
-        // Every step allocates alike. With the cache, the replay walks far
-        // enough to hold what a run holds at its peak (each branch's whole
-        // history and one forecast): four steps, none of them a warm-up.
+        // Every step allocates alike. With the cache, the replay walks four
+        // steps, none of them a warm-up: the first (each branch's cache state
+        // made, no comparison) and three that compare, so the step loop has
+        // the first, middle and last passes the cursor walks a run's on.
         const std::size_t walked = fbc.active ? 4 : 2;
         if (sig.size() > walked + 1) { sig.resize(walked); sig.push_back(0.0); }
         fbc.warmup_steps = 0;

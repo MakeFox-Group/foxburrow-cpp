@@ -7,6 +7,10 @@
 #include "foxburrow/weights.hpp"
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+
 namespace foxburrow {
 
 namespace {
@@ -47,40 +51,77 @@ torch::Tensor mean_abs(const torch::Tensor& a, const torch::Tensor& b) {
 
 }  // namespace
 
+torch::Tensor FBCacheBranch::baseline() const {
+    return state.defined() ? state.select(0, 0) : torch::Tensor{};
+}
+
+torch::Tensor FBCacheBranch::next_slot() const {
+    if (!state.defined()) throw std::logic_error("FBCache: a computed step before the branch's first forward");
+    // (the oldest row: the one after the newest, round the ring; the first row before any is filled)
+    return state.select(0, 1 + (hist_n == 0 ? 0 : (newest + 1) % kept));
+}
+
+void FBCacheBranch::commit(int step) {
+    newest = hist_n == 0 ? 0 : (newest + 1) % kept;
+    hist_s[2] = hist_s[1];
+    hist_s[1] = hist_s[0];
+    hist_s[0] = step;
+    hist_n = std::min(hist_n + 1, kept);
+}
+
+void FBCacheBranch::add_forecast(const torch::Tensor& target, const plan::Dim& offset, int step, int order) const {
+    if (hist_n == 0) throw std::logic_error("FBCache: a forecast with no computed step");
+    if (target.scalar_type() != state.scalar_type())
+        throw std::logic_error(std::string("FBCache: a forecast into ") + c10::toString(target.scalar_type()) +
+                               " from a " + c10::toString(state.scalar_type()) + " history");
+    // (the nodes: the kept steps, newest first, as many as the order reads and the history holds)
+    const int nodes = std::min(std::clamp(order, 0, 2) + 1, hist_n);
+    const auto row = [&](int age) {
+        const auto r = state.select(0, 1 + ((newest - age) % kept + kept) % kept);
+        return fb::view(fb::narrow(r, 0, offset, fb::numel(target)), fb::shape(target));
+    };
+    const double t = step;
+    for (int i = 0; i < nodes; ++i) {
+        // L_i(t) = prod_{j != i} (t - s_j) / (s_i - s_j): the Lagrange basis over the nodes (1 for one node)
+        double weight = 1.0;
+        for (int j = 0; j < nodes; ++j)
+            if (j != i) weight *= (t - hist_s[j]) / static_cast<double>(hist_s[i] - hist_s[j]);
+        target.add_(row(i), weight);
+    }
+}
+
 bool FBCache::decide_skip(const torch::Tensor& first_now) {
     auto& b = cur();
+    if (!b.state.defined()) {
+        // (the branch's first forward: its baseline and ring, one tensor for the sampling)
+        b.kept = std::clamp(taylor_order, 0, 2) + 1;
+        b.state = fb::empty({plan::Dim(1 + b.kept), fb::numel(first_now)}, first_now.options());
+    }
 
     // Rails: never skip during warmup, on the final step, before any full compute exists, or
-    // once we've skipped max_consec in a row. Each guarantees a fresh full_residual is available
+    // once we've skipped max_consec in a row. Each guarantees a fresh computed residual is available
     // / the trajectory endpoints stay exact.
     const bool rail_block = (step < warmup_steps)
                          || (step >= total_steps - 1)
-                         || !b.has_full
-                         || !b.prev_first_residual.defined()
+                         || b.hist_n == 0
                          || (b.consec_skips >= max_consec_skips);
 
     bool skip = false;
+    const auto baseline = fb::view(b.baseline(), fb::shape(first_now));
     if (!rail_block) {
         // Relative L1 against the last computed step: mean|block0 residual now - then| /
         // mean|block0 residual then|, accumulated in fp32.
-        auto diff = mean_abs(first_now, b.prev_first_residual);
-        auto mag  = mean_abs(b.prev_first_residual, torch::Tensor{}).clamp_min(1e-8);
+        auto diff = mean_abs(first_now, baseline);
+        auto mag  = mean_abs(baseline, torch::Tensor{}).clamp_min(1e-8);
         auto relative = diff / mag;
-        if (first_now.is_meta()) {
-            // Both paths are represented: a computed step is executed after
-            // tracing the retained-history forecast at its actual lifetime.
-            auto forecast = b.forecast(step, taylor_order);
-            auto skipped_output = first_now + forecast;
-            (void)skipped_output;
-            b.prev_first_residual = first_now;
-            b.consec_skips = 0;
-            return false;
+        // (a plan traces the compute path: the skip path allocates nothing)
+        if (!first_now.is_meta()) {
+            const float rel = transfer_prepared_scalar<float>(relative);
+            skip = (rel < threshold);
+            spdlog::info("[fbcache] step {}/{} rel={:.4f} thr={:.3f} -> {}",
+                         step, total_steps, rel, threshold,
+                         skip ? "SKIP" : "compute");
         }
-        const float rel = transfer_prepared_scalar<float>(relative);
-        skip = (rel < threshold);
-        spdlog::info("[fbcache] step {}/{} rel={:.4f} thr={:.3f} -> {}",
-                     step, total_steps, rel, threshold,
-                     skip ? "SKIP" : "compute");
     }
 
     // The baseline is the block-0 residual of the last step that was COMPUTED:
@@ -91,7 +132,7 @@ bool FBCache::decide_skip(const torch::Tensor& first_now) {
     // baseline on every step measured one step's change only: on a smooth
     // trajectory that is under the threshold at every step, and the cache then
     // skipped every step max_consec_skips allowed, whatever the picture did.)
-    if (!skip) b.prev_first_residual = first_now;
+    if (!skip) baseline.copy_(first_now);
     b.consec_skips = skip ? (b.consec_skips + 1) : 0;
     if (skip) ++skipped;
     return skip;

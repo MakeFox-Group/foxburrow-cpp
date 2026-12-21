@@ -2227,6 +2227,31 @@ the cursor: the history as a fixed ring (three [L, D] buffers made at the first 
 so its lifetime is the sampling's whatever the skip pattern -- the program then plans it as one long-lived
 instance each, and every skip pattern is the same program; research the ring against TaylorSeer/FORA reference
 implementations (they keep the history as a list of tensors) before writing it.
+**(c5b) FIX WRITTEN (12-21 06:5x, one shared design for all four First-Block-Cache users: MOSS, H3, LTX, Anima/Cosmos;
+research: TaylorSeer, Liu et al., ICCV 2025, arXiv 2503.06923 / github.com/Shenyi-Z/TaylorSeer -- forecasting by
+finite differences of cached features, its reference keeps them as a per-step list; HiCache arXiv 2508.16984, a
+Hermite basis for the same forecast, noted, not taken: a quality change, not this item's; XLA's buffer assignment
+aliases a while loop's carried state in place and lets mutually exclusive conditional branches share buffers --
+openxla.org/xla/aliasing and the TensorFlow copy-insertion commit on conditional branches -- the model followed):**
+the step's data-dependent branch is made allocation-identical up to the stack, and the stack's absence is said to
+the cursor. (1) Each branch's state is ONE tensor [1 + kept, n], made at the branch's first forward (step 0, a
+computed step in plan and run alike), written in place ever after: row 0 the skip baseline (was a retained
+first-residual tensor, swapped per computed step), rows 1.. a ring of the last kept = order+1 computed residuals
+(was hist_r[3], a list rotated per computed step -- the instances the conflicts named, kept past their planned
+free on every skipped step). (2) The forecast is the Newton polynomial through the kept steps in its Lagrange form,
+target.add_(r_i, L_i(step)) per kept residual: no allocation (the Newton form's d01, f, d12, d012 were whole
+activations; the meta branch that traced them inside decide_skip is gone). Same polynomial, same nodes; fewer
+roundings in fp32 (MOSS), comparable in bf16. (3) A computed step writes its residual straight into the ring's
+oldest row (at::sub_out; MOSS holds the stack's input in that row instead of a clone, its after_first copy gone),
+then commit() rotates an index. (4) A skipped step calls skip_blocks() (block_prefetcher: the "blocks" plan repeat
+with 0 passes): the cursor enters the planned [1,N) walk with no passes and steps past it to the step's later
+allocations (final norm, projection, the uncond forward), which it used to leave run-only because its scan stops
+at a Loop op. Files: fbcache.hpp/.cpp, block_prefetcher.hpp/.cpp, moss_dit.cpp, minimax_h3_dit.cpp, ltx_dit.cpp,
+cosmos_dit.cpp, moss_pipeline.cpp (comment). A shape that changes within a branch throws (view/narrow), a dtype
+mismatch between forecast target and history throws: no silent path. Known, accepted: a run whose uncond branch
+starts mid-sampling (MOSS's cfg interval) makes that branch's state at a middle pass, run-only (the pool's) --
+never a conflict. NEXT: audit (background), build, glucose restart, shadow reading of moss_dit_sample: conflicts
+expected ~0, run_only to fall by the skipped steps' tail allocations.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

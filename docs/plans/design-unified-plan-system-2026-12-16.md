@@ -1973,6 +1973,23 @@ fb1b8492, the last at 23:05).** Since 23:05: settle_checks 169, differences 0, r
 on every op; 0 `[plan]` warning or error lines in any of the twelve logs of tonight's restarts. No item closed: 9.6's
 rounds keep each window minutes long; items 3-12 are read once 9.6's shadow measurement runs on one daemon for hours.
 
+**P3 READING 12-21 01:1x local (glucose on 4feb545b since 12-20 23:35, 1 h 38 min).** settle_checks 21,228,
+differences 0, refusals 0, errors 0; offset checks 21,266, errors 0; evaluations 33,461, memo hits 43,689, traces
+8,123. **Discards: 0** on every op; 0 `[plan]` warning or error lines. Traces still filling: moss_vae_decode 1,399,
+moss_hires_encode 722, vae_decode 713, rrdb 249, moss_init_latent 237 since the build (store refill after tonight's
+restarts, R3 coverage). Template share: tagger 100%, moss_dit_sample 98%, moss_dit_sample_hires 97%, moss_text_encode
+92%, moss_vae_decode 90%, moss_hires_encode 88%, ltx 42-70%, h3 12-49%, SDXL 26-45%. No item closed: traces are not
+settled within this window; the next readings on this build decide.
+**9.6 SHADOW READING (same window, GET /plan offsets.run per op):** FOLLOWING THEIR PLANS (0 conflicts, 0 lost):
+h3_vae_decode (18 stages, 11,829,924 matched, 72 run-only), h3_dit_sample (1,743,467 / 193), ltx_dit_sample
+(4,446,184 / 141), denoise_base (703,337 / 941), denoise_hires, text_encode, vae_decode, vae_encode, rrdb (64,643 /
+230), ltx_connect, gemma4_vision, h3_image_encode, anima dit/init/vae, moss_text_encode (390,848 / 1,210).
+CONFLICTS (served from the pool in shadow): moss_dit_sample 1,007,484 of 5,314,938 (19%), moss_dit_sample_hires 27%,
+moss_vae_decode 4.6%, moss_init_latent 3.9%, moss_hires_encode 1.6%, ltx_image_encode, ltx_vae_decode, h3_text_encode
+(8). HELD: ltx_text_encode 10 of 23 stages, h3_text_encode 1, anima_text_encode 1 (text encoders keep a tensor past
+the stage: read which, (c6)). NO MATCH: h3_audio_decode (39,960 run-only, 0 matched: its run makes no plan_repeat
+the program has, as MOSS dit_sample's short path). Every lost count 0: the cursor walks all of them.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

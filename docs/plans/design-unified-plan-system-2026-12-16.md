@@ -2486,6 +2486,13 @@ differences 0, refusals 0, errors 0. Discards 0 on this boot and in every boot l
 error lines. One info line, the trace above: a defect (a template that should have answered), fixed in the next
 build. No item closed: the settling window starts when glucose stays on one build.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
+**P3 READING 12-21 10:2x local (glucose on 5cc9b613 since 09:18, the sixteenth boot today).** settle_checks 9,585,
+differences 0, refusals 0, errors 0. Discards 0 on every op since 12-20 06:29Z; 0 `[plan]` warning or error lines.
+Template share since boot: moss_dit_sample 98%, moss_text_encode 92%, moss_init_latent 88%, moss_vae_decode 79%,
+anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, denoise_hires 24%, text_encode 0%
+(58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
+(counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
+for a boot that stays up long enough for their trace rates to fall.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

@@ -47,6 +47,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace foxburrow::plan {
+class StageCursor;   // (plan_offsets.hpp: E23 step 9's walk of a stage's program)
+}  // namespace foxburrow::plan
+
 namespace fb {
 
 // ---------------------------------------------------------------------------
@@ -1297,6 +1301,12 @@ public:
     // whose reservation is never given up between tag jobs): the next
     // allocation under it opens a fresh pool.
     void retire_execution_pool(const std::string& owner) noexcept;
+    // E23 step 9: a stage's static offsets for `owner`'s execution pool, made by the runner before the stage's first
+    // allocation (outside this arena's lock: making them can take ~150 ms); the pool takes them when it is made, and
+    // its retirement reports the run (per op: plan::record_stage_run, a [plan-offsets-run] line). An offer no pool
+    // took is dropped at the owner's retirement.
+    void offer_stage_offsets(const std::string& owner, std::shared_ptr<foxburrow::plan::StageCursor> cursor,
+                             std::string family, std::string op) noexcept;
     [[nodiscard]] std::size_t execution_headroom() const {
         return failed_completion() ? 0 : space_.execution_headroom();
     }
@@ -1657,6 +1667,7 @@ private:
     std::uintptr_t capture_deferred_head_ = 0;
     bool deferred_ring_retirement_ = false;
     bool pool_retirement_pending_ = false;
+    struct StageRegion;   // (E23 step 9, below and cuda_arena.cpp)
     struct PrivatePool {
         PrivatePool() = default;
         PrivatePool(const PrivatePool&) = delete;
@@ -1694,6 +1705,8 @@ private:
         // (base -> its allocation number and its own line, so an unwind takes back exactly that line)
         std::unordered_map<std::uintptr_t, std::pair<std::size_t, std::size_t>> run_index;
         std::size_t run_count = 0;
+        // (E23 step 9) the stage run's static offsets, when the runner offered them (StageRegion, cuda_arena.cpp)
+        std::shared_ptr<StageRegion> region;
     };
     // (E23's run trace: one allocation or free of an execution pool, recorded when the trace is on)
     void note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span) noexcept;
@@ -1715,6 +1728,23 @@ private:
     std::map<PoolId, PrivatePool> private_pools_;
     std::map<std::string, PoolId> execution_pools_;
     std::unordered_map<std::uintptr_t, PoolBlock> pool_blocks_;
+    // E23 step 9: one stage run's static offsets in its execution pool (its cursor, the region block, the live and
+    // fenced sub-spans, its counters), and each issued sub-span by its address (checked before the pool blocks: a
+    // sub-span at offset 0 has the region block's own address).
+    struct RegionSpan {
+        std::shared_ptr<StageRegion> region;
+        std::size_t offset = 0, bytes = 0;
+        bool other_stream = false;   // (record_use saw another stream: its range is fenced at its free)
+    };
+    std::map<std::string, std::shared_ptr<StageRegion>> offered_regions_;
+    std::unordered_map<std::uintptr_t, RegionSpan> region_spans_;
+    std::vector<std::string> region_reports_;   // (runs reported under the lock, logged at the next retirement)
+    // A sub-span's free (false: `base` is none); the region released when its pool has retired and this was its
+    // last live sub-span.
+    bool free_region_span_locked_(std::uintptr_t base) noexcept;
+    // The region block given back (to its pool's cache or behind its streams' events) and its run reported (the
+    // report's line returned, for the caller to log after the lock).
+    std::string release_region_locked_(StageRegion& region) noexcept;
     void drain_pool_caches_locked_() noexcept;
     bool free_pool_block_locked_(std::uintptr_t base) noexcept;
     // Call before setting block.cached: enters the block in its pool's reuse

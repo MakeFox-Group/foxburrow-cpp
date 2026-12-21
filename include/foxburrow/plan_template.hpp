@@ -258,12 +258,6 @@ public:
     // workspace_reuse_bytes is (finish_body sets it so; a copy from another draft, as H3's streamed alternative
     // takes the streamed forward's, names that one's); none when the field is anything else.
     std::optional<std::uint32_t> draft_sim(std::size_t draft) const;
-    // (evaluate's and offsets_for's one body: `offsets_sim` set, it stops after the operators and plans that
-    //  simulation's offsets)
-    EvaluationResult evaluate_core(std::span<const std::int64_t> bindings, int cuda_index,
-                                   std::vector<ReplayAllocation>* record, std::vector<UseWork>* uses, bool settle,
-                                   bool coverage_only, bool check_offsets,
-                                   std::optional<std::uint32_t> offsets_sim) const;
 
     const ExprPool& pool() const noexcept { return pool_; }
     const Program& program() const noexcept { return program_; }
@@ -294,6 +288,16 @@ public:
             offsets_claimed_.store(false, std::memory_order_relaxed);
     }
     mutable std::atomic<bool> offsets_claimed_{false}, offsets_released_{false};
+
+private:
+    // (evaluate's and offsets_for's one body: `offsets_sim` set, it stops after the operators and plans that
+    //  simulation's offsets)
+    EvaluationResult evaluate_core(std::span<const std::int64_t> bindings, int cuda_index,
+                                   std::vector<ReplayAllocation>* record, std::vector<UseWork>* uses, bool settle,
+                                   bool coverage_only, bool check_offsets,
+                                   std::optional<std::uint32_t> offsets_sim) const;
+
+public:
 
     // Serialisation support (plan_store.hpp).
     PlanVariant() = default;

@@ -4666,6 +4666,9 @@ public:
                 plan.external_bytes = graph_driver;
                 plan.workspace_prewarm = prewarm;
                 plan.forward_count = static_cast<std::uint64_t>(std::max(1, end_ - begin_));
+                // (a training segment's steps and its workspace are this stage's own, rewritten above: the
+                //  component's simulation does not describe its run, so it takes no static offsets)
+                plan.offsets.reset();
                 alternatives.push_back(std::move(plan));
             }
             }

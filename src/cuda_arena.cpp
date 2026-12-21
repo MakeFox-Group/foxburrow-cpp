@@ -3,6 +3,7 @@
 #include "foxburrow/cuda_arena.hpp"
 
 #include "foxburrow/meta_pool_state.hpp"
+#include "foxburrow/plan_offsets.hpp"
 #include "foxburrow/pool_simulation.hpp"   // pool_block_serves: the reuse rule the plan simulates
 #include "foxburrow/stage_profiler.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
@@ -14,6 +15,7 @@
 #include <array>
 #include <chrono>
 #include <limits>
+#include <memory_resource>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -2781,14 +2783,119 @@ bool Arena::release_pool(PoolId id) noexcept {
     return true;
 }
 
+// E23 step 9 (the design file's 9.4): one stage run's static offsets in its execution pool.
+struct Arena::StageRegion {
+    std::shared_ptr<foxburrow::plan::StageCursor> cursor;
+    std::string family, op;
+    Span span{};                     // the region block (empty: not made yet)
+    cudaStream_t stream = nullptr;   // its stream: the first matched allocation's
+    bool failed = false;             // no further sub-spans (the block could not be made, or a fence not kept)
+    bool retired = false;            // its pool retired with sub-spans live: released at the last one's free
+    std::pmr::unsynchronized_pool_resource nodes;
+    std::pmr::map<std::size_t, std::size_t> live{&nodes};     // offset -> bytes
+    std::pmr::map<std::size_t, std::size_t> fenced{&nodes};   // offset -> bytes: another stream used them
+    std::size_t unserved = 0;        // a match the pool served: the same size's retry goes to the pool directly
+    std::size_t run_only_live = 0;
+    foxburrow::plan::StageRunCounts counts;
+    // Whether [at, at + bytes) meets a range of `ranges`.
+    static bool meets(const std::pmr::map<std::size_t, std::size_t>& ranges, std::size_t at, std::size_t bytes) {
+        const auto it = ranges.lower_bound(at);
+        if (it != ranges.end() && it->first < at + bytes) return true;
+        return it != ranges.begin() && std::prev(it)->first + std::prev(it)->second > at;
+    }
+    void note_run_only(std::size_t bytes) noexcept {
+        run_only_live += bytes;
+        counts.run_only_peak_bytes = std::max<std::uint64_t>(counts.run_only_peak_bytes, run_only_live);
+    }
+};
+
+void Arena::offer_stage_offsets(const std::string& owner, std::shared_ptr<foxburrow::plan::StageCursor> cursor,
+                                std::string family, std::string op) noexcept {
+    if (!cursor) return;
+    try {
+        auto region = std::make_shared<StageRegion>();
+        region->cursor = std::move(cursor);
+        region->family = std::move(family);
+        region->op = std::move(op);
+        std::lock_guard<std::mutex> lk(mu_);
+        offered_regions_[owner] = std::move(region);
+    } catch (...) {
+        try {
+            spdlog::error("[plan-offsets-run] dev={} owner={}: the offsets could not be offered: the stage runs on "
+                          "the pool", device_, owner);
+        } catch (...) {}
+    }
+}
+
+bool Arena::free_region_span_locked_(std::uintptr_t base) noexcept {
+    const auto it = region_spans_.find(base);
+    if (it == region_spans_.end()) return false;
+    const auto region = it->second.region;
+    auto& r = *region;
+    const auto offset = it->second.offset, bytes = it->second.bytes;
+    const bool fence = it->second.other_stream;
+    region_spans_.erase(it);
+    r.live.erase(offset);
+    if (fence) {
+        // (another stream used the range: it is not reused in this stage, the region block's release waits for
+        //  that stream; a fence that cannot be kept ends the region's serving, never a reuse)
+        try {
+            r.fenced.emplace(offset, bytes);
+        } catch (...) {
+            r.failed = true;
+        }
+    }
+    if (r.retired && r.live.empty()) {
+        try {
+            region_reports_.push_back(release_region_locked_(r));
+        } catch (...) {}
+        drain_pool_caches_locked_();
+    }
+    return true;
+}
+
+std::string Arena::release_region_locked_(StageRegion& r) noexcept {
+    if (!r.span.empty()) (void)free_pool_block_locked_(r.span.base);
+    auto& c = r.counts;
+    c.stages = 1;
+    c.skipped = r.cursor->skipped();
+    c.lost = r.cursor->lost() ? 1 : 0;
+    try {
+        foxburrow::plan::record_stage_run(r.family, r.op, c);
+        return fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
+                           "run_only={} run_only_peak_mib={:.1f} skipped={} other_stream={} fenced={} conflicts={} "
+                           "held={} failed={} lost={}{}", device_, r.family, r.op,
+                           static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
+                           r.cursor->to_end(), c.run_only, static_cast<double>(c.run_only_peak_bytes) / 1048576.0,
+                           c.skipped, c.other_stream, c.fenced, c.conflicts, c.held, r.failed ? 1 : 0, c.lost,
+                           r.cursor->lost() ? " (" + r.cursor->lost_why() + ")" : std::string());
+    } catch (...) {
+        return {};
+    }
+}
+
 void Arena::retire_execution_pool(const std::string& owner) noexcept {
     std::vector<std::string> run_trace;   // (written after the lock: no file work under it)
+    std::vector<std::string> region_reports;   // (E23 step 9's run lines, logged after the lock)
     {
     std::lock_guard<std::mutex> lk(mu_);
+    offered_regions_.erase(owner);   // (an offer no pool took: the stage made no execution allocation)
+    region_reports.swap(region_reports_);
     if (auto execution = execution_pools_.find(owner);
         execution != execution_pools_.end()) {
         if (auto pool = private_pools_.find(execution->second);
             pool != private_pools_.end()) {
+            if (auto& region = pool->second.region) {
+                // (released now, before the pool's cache drains, or at its last live sub-span's free)
+                if (region->live.empty()) {
+                    try {
+                        region_reports.push_back(release_region_locked_(*region));
+                    } catch (...) {}
+                } else {
+                    region->retired = true;
+                    region->counts.held = 1;
+                }
+            }
             run_trace.swap(pool->second.run_trace);
             pool->second.run_index.clear();
             pool->second.use_count = 0;
@@ -2799,6 +2906,17 @@ void Arena::retire_execution_pool(const std::string& owner) noexcept {
         if (!abandoned_.load(std::memory_order_relaxed) && !completion_failed())
             drain_pool_caches_locked_();
     }
+    }
+    for (const auto& line : region_reports) {
+        if (line.empty()) continue;
+        try {
+            // (a run that lost its cursor or met a conflict is a defect, read like a discard)
+            if (line.find(" conflicts=0 ") == std::string::npos || line.find(" lost=1") != std::string::npos ||
+                line.find(" failed=1 ") != std::string::npos)
+                spdlog::error("{}", line);
+            else
+                spdlog::info("{}", line);
+        } catch (...) {}
     }
     if (run_trace.empty()) return;
     try {
@@ -3076,6 +3194,8 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
     auto& pool = private_pools_.at(block.pool);
     block.live = false;
     --pool.live_blocks;
+    if (pool.region && base != pool.region->span.base)
+        pool.region->run_only_live -= std::min(pool.region->run_only_live, block.span.bytes);
     note_run_free_locked_(pool, base);
     const auto uses = stream_uses_.find(base);
     if (uses != stream_uses_.end() && uses->second.streams.size() == 1 &&
@@ -3144,12 +3264,78 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                         private_pools_.erase(pool);
                         throw;
                     }
+                    // (E23 step 9: the runner's offer for this stage, taken by its pool)
+                    if (const auto offer = offered_regions_.find(*owner); offer != offered_regions_.end()) {
+                        pool->second.region = std::move(offer->second);
+                        offered_regions_.erase(offer);
+                    }
                 }
                 pool_id = execution->second;
             } catch (...) {
                 out.error = std::current_exception();
                 return out;
             }
+        }
+    }
+
+    // E23 step 9 (9.4): an execution-pool allocation the stage's cursor matches is a sub-span of its region; the
+    // region block itself is made at the first match, through the pool's block path below (`making`). Anything
+    // else -- no match, an instance kept to the stage's end, another stream, a range live or fenced (9h), the cursor
+    // lost -- is the pool's, counted run-only.
+    std::shared_ptr<StageRegion> making;
+    std::size_t making_offset = 0, making_bytes = 0;
+    // (a call that set out to make the region and returns without it -- the VMM refused, the pool closed meanwhile
+    //  -- ends the region's serving for the stage: retried, it would make the cursor match the next op instead)
+    struct MakingEnds {
+        std::shared_ptr<StageRegion>& making;
+        ~MakingEnds() {
+            if (making && making->span.empty()) making->failed = true;
+        }
+    } making_ends{making};
+    if (pool_id != PoolId{} && (lt == Lifetime::Transient || lt == Lifetime::Workspace)) {
+        const auto pit = private_pools_.find(pool_id);
+        if (pit != private_pools_.end() && pit->second.region && !pit->second.region->failed &&
+            !pit->second.region->retired) {
+            auto& r = *pit->second.region;
+            const std::size_t aligned = align_up(bytes);
+            bool served = false;
+            if (r.unserved == aligned) {
+                r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
+            } else if (const auto at = r.cursor->match(aligned)) {
+                const auto region_bytes = r.cursor->offsets().plan.region;
+                if (*at > region_bytes || aligned > region_bytes - *at || StageRegion::meets(r.live, *at, aligned)) {
+                    ++r.counts.conflicts;
+                } else if (StageRegion::meets(r.fenced, *at, aligned)) {
+                    ++r.counts.fenced;
+                } else if (!r.span.empty() && stream != r.stream) {
+                    ++r.counts.other_stream;
+                } else if (r.span.empty()) {
+                    making = pit->second.region;
+                    making_offset = *at;
+                    making_bytes = aligned;
+                    bytes = region_bytes;   // (this call grows the pool by the region; the match is served in it)
+                    served = true;
+                } else {
+                    try {
+                        const auto base = r.span.base + *at;
+                        region_spans_.emplace(base, RegionSpan{pit->second.region, *at, aligned, false});
+                        try {
+                            r.live.emplace(*at, aligned);
+                        } catch (...) {
+                            region_spans_.erase(base);
+                            throw;
+                        }
+                        ++r.counts.matched;
+                        out.fail = VmmSpace::Fail::ok;
+                        out.span = Span{base, aligned};
+                        return out;
+                    } catch (...) {
+                        r.failed = true;   // (a sub-span that cannot be recorded ends the region's serving)
+                    }
+                }
+                if (!served) r.unserved = aligned;
+            }
+            if (!served) ++r.counts.run_only;
         }
     }
 
@@ -3162,7 +3348,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         // The rule is tested on the aligned size, as the plan's Meta allocator asks it (blocks are carved
         // aligned): on the raw size a 100-byte tensor would refuse the 512-byte block the plan reused.
         const std::size_t reuse_asked = align_up(bytes);
-        for (auto it = pool.cached_by_size.lower_bound(reuse_asked); it != pool.cached_by_size.end();) {
+        // (the region is a fresh block of its own, never a cached one: `making` skips the reuse)
+        for (auto it = making ? pool.cached_by_size.end() : pool.cached_by_size.lower_bound(reuse_asked);
+             it != pool.cached_by_size.end();) {
             // (ascending: every block from here on is larger than the rule lets this request take)
             if (!foxburrow::plan::pool_block_serves(it->first, reuse_asked)) break;
             const auto found = pool_blocks_.find(it->second);
@@ -3193,6 +3381,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             block.cached = false;
             block.stream = stream;
             ++pool.live_blocks;
+            if (pool.region) {
+                pool.region->note_run_only(block.span.bytes);
+                pool.region->unserved = 0;   // (served: a later allocation of this size is a new one)
+            }
             note_run_allocation_locked_(pool, reuse_asked, block.span);
             out.fail = VmmSpace::Fail::ok;
             out.span = block.span;
@@ -3446,6 +3638,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 PoolBlock{pool_id, s, stream, true, false, false, false, false});
             pool.blocks.insert(s.base);
             ++pool.live_blocks;
+            if (pool.region && !making) {
+                pool.region->note_run_only(s.bytes);
+                pool.region->unserved = 0;   // (served: a later allocation of this size is a new one)
+            }
             note_run_allocation_locked_(pool, align_up(bytes), s);
         } catch (...) {
             pool_blocks_.erase(s.base);
@@ -3517,6 +3713,31 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     }
     out.fail = VmmSpace::Fail::ok;
     out.span = s;
+    if (making) {
+        // (E23 step 9: the block just made is the stage's region; this call's allocation is its first sub-span.
+        //  The block stays the pool's, live, until the region is released.)
+        making->span = s;
+        making->stream = stream;
+        try {
+            const auto base = s.base + making_offset;
+            region_spans_.emplace(base, RegionSpan{making, making_offset, making_bytes, false});
+            try {
+                making->live.emplace(making_offset, making_bytes);
+            } catch (...) {
+                region_spans_.erase(base);
+                throw;
+            }
+            ++making->counts.matched;
+            out.span = Span{base, making_bytes};
+        } catch (...) {
+            // (the region is made but its first sub-span cannot be recorded: the region serves no more, and this
+            //  allocation fails as an allocation that could not be recorded does; the block is released with it)
+            making->failed = true;
+            out.fail = VmmSpace::Fail::poisoned;
+            out.span.reset();
+            out.error = std::current_exception();
+        }
+    }
     return out;
 }
 
@@ -3525,6 +3746,22 @@ void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     if (abandoned_.load(std::memory_order_relaxed) || quarantined_locked_(base)) return;
     ++sstats_.attempted;
+    // (E23 step 9: a sub-span another stream uses is fenced at its free, and the region block's own release waits
+    //  for that stream; one that cannot be recorded ends the region's serving)
+    if (const auto span = region_spans_.find(base); span != region_spans_.end()) {
+        auto& r = *span->second.region;
+        if (stream != r.stream) {
+            span->second.other_stream = true;
+            try {
+                auto& v = stream_uses_[r.span.base].streams;
+                if (std::find(v.begin(), v.end(), stream) == v.end()) v.push_back(stream);
+            } catch (...) {
+                r.failed = true;
+            }
+        }
+        ++sstats_.recorded;
+        return;
+    }
     // Slot bytes are never handed back block-by-block, so a stream recorded
     // against one has nothing to defer -- the slot's whole span is reclaimed at
     // once, under a pin that already forbids doing so mid-use.
@@ -3956,6 +4193,8 @@ Span Arena::abandon() noexcept {
     }
     private_pools_.clear();
     execution_pools_.clear();
+    region_spans_.clear();
+    offered_regions_.clear();
     quarantined_spans_.clear();
     for (auto& [base, record] : stream_uses_) {
         (void)base;
@@ -4017,6 +4256,9 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
                 note_run_free_locked_(pool->second, base);
         return true;
     }
+    // (E23 step 9: a sub-span of a stage's region, before the pool blocks: the one at offset 0 has the region
+    //  block's own address, which only the arena frees)
+    if (free_region_span_locked_(base)) return true;
     if (free_pool_block_locked_(base)) return true;
 
     // SLOT BYTES ARE NEVER RETURNED TO A BAND. This check must come first, and

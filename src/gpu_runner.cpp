@@ -42,6 +42,7 @@
 #include <spdlog/spdlog.h>
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
+#include "foxburrow/plan_offsets.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/stage_profiler.hpp"
 #include "foxburrow/plan_access.hpp"
@@ -53,6 +54,53 @@
 #include <unordered_map>
 
 namespace foxburrow {
+namespace {
+// E23 step 9 (the design file's 9.4 (1)): a stage run's static offsets from its committed plan's source
+// (plan_offsets.hpp), made on the stage's thread before its first allocation -- never under the arena's lock -- and
+// offered to its execution pool; the thread's cursor while the stage runs. A plan with an execution pool and no
+// source is counted `unnamed`, one whose workspace figure is not its source's `changed`; offsets that cannot be
+// made are the source's to say. Anything thrown here leaves the stage on the pool, said.
+class StageOffsetsRun {
+public:
+    StageOffsetsRun(fb::Arena* arena, const std::string& op_tag) noexcept {
+        try {
+            const auto plan = StageResourcePlanScope::current();
+            const auto& owner = fb::ExecutionScope::current();
+            if (!arena || !plan || plan->workspace_reuse_bytes == 0 || !owner) return;
+            const auto& source = plan->offsets;
+            if (!source) {
+                foxburrow::plan::record_stage_run({}, op_tag, foxburrow::plan::StageRunCounts{.unnamed = 1});
+                return;
+            }
+            if (source->workspace_reuse_bytes != plan->workspace_reuse_bytes) {
+                foxburrow::plan::record_stage_run(source->family, source->op,
+                                                  foxburrow::plan::StageRunCounts{.changed = 1});
+                return;
+            }
+            cursor_ = source->cursor();
+            if (!cursor_) return;
+            foxburrow::plan::set_stage_cursor(cursor_);
+            arena->offer_stage_offsets(*owner, cursor_, source->family, source->op);
+        } catch (const std::exception& e) {
+            cursor_.reset();
+            foxburrow::plan::set_stage_cursor({});
+            try {
+                spdlog::error("[plan-offsets-run] op={}: the stage's offsets could not be taken ({}): it runs on the "
+                              "pool", op_tag, e.what());
+            } catch (...) {}
+        }
+    }
+    ~StageOffsetsRun() {
+        if (cursor_) foxburrow::plan::set_stage_cursor({});
+    }
+    StageOffsetsRun(const StageOffsetsRun&) = delete;
+    StageOffsetsRun& operator=(const StageOffsetsRun&) = delete;
+
+private:
+    std::shared_ptr<foxburrow::plan::StageCursor> cursor_;
+};
+}  // namespace
+
 namespace {
 std::mutex g_test_fault_mu;
 // (job id -> when it was armed)
@@ -479,6 +527,9 @@ void GpuRunner::loop() {
         fb::ExecutionScope execution_scope(lane_.card().stage_execution_owner(w->id()));
         StageResourcePlanScope resource_plan_scope(
             w->committed_resource_plan(lane_.card().cuda_index()), w->op_tag());
+        // E23 step 9: the stage's static offsets, taken now -- before its first allocation, outside the arena's lock
+        // -- offered to its execution pool, the cursor this thread's for the stage's run.
+        const StageOffsetsRun stage_offsets(lane_.card().arena(), w->op_tag());
         lane_.set_busy();
         foxburrow::StageCtx stage_ctx_storage;   // R2: outlives the block below
         // Record the checkpoint this unit of work is on so the status frame can

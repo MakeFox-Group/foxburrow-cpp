@@ -117,58 +117,65 @@ private:
 // ---- E23 step 9: the run side ----------------------------------------------------------------------------------
 
 // One simulation's offsets for a stage's run, made at an answer's numbers (PlanVariant::offsets_for): the plan, and
-// what the run's cursor walks with it -- the variant's program (held here), each site's aligned bytes, each loop's
-// count.
+// what the run's cursor walks with it in the variant's program -- each site's aligned bytes, each loop's count.
 struct StageOffsets {
-    std::shared_ptr<const PlanVariant> variant;
     OffsetPlan plan;
     std::vector<std::size_t> site_bytes;     // per program site (0: another simulation's)
     std::vector<std::int64_t> loop_counts;   // per loop node (-1: not reached at these bindings, or unreadable)
     std::size_t host_bytes() const noexcept; // (its own memory: the kept set's bound)
 };
 
+class StageCursor;
+
 // Where a stage's offsets come from (StageResourcePlan::offsets, decision 9a): the answer's variant at its bindings
-// on its card, for the simulation its plan runs (9.1); made when the stage's execution pool is made, kept for the
-// keys that run (bytes bounded: set_kept_offsets_bytes, the least recent forgotten first). Its op's counters
-// (GET /plan offsets.run) and the answer's workspace_reuse_bytes (a plan changed since takes none: 9h).
+// on its card, for the simulation its plan runs (9.1); made at the stage's start, kept for the keys that run (bytes
+// bounded: set_kept_offsets_bytes, the least recent forgotten first; a key that could not be made is kept as that,
+// so it is not made again at every start). The variant is held weakly: an answer in the memo does not keep a
+// discarded variant alive (its offsets are then not made: `refused`, said). Its op's counters (GET /plan
+// offsets.run) and the workspace_reuse_bytes of the variant's own evaluation (a plan whose figure differs -- changed
+// after its answer, or a trace's plans within R4's tolerance of the variant's -- takes none: 9h).
 struct StageOffsetsSource {
-    std::shared_ptr<const PlanVariant> variant;
+    std::weak_ptr<const PlanVariant> variant;
     std::vector<std::int64_t> bindings;
     int cuda_index = -1;
     std::uint32_t sim = 0;
     std::string key;   // (the kept set's: the answer's memo key, the card, the simulation and the variant)
     std::string family, op;
     std::size_t workspace_reuse_bytes = 0;
-    // The offsets, kept or made now; null when they could not be made (said at error and counted `refused`) or the
-    // simulation allocates nothing at these bindings.
-    std::shared_ptr<const StageOffsets> take() const;
+    // A cursor over the offsets, kept or made now (on the stage's thread, before its first allocation: never under
+    // the arena's lock); null when they could not be made (said at error the first time, counted `refused` each
+    // time) or the simulation allocates nothing at these bindings.
+    std::shared_ptr<StageCursor> cursor() const;
 };
 
-// Every plan of `plans` (one per draft of `variant`, an evaluation of it at `bindings` on `cuda_index`) given its
-// source where its draft names a capturing simulation (9.1); `key` the answer's memo key.
-void attach_stage_offsets(std::vector<StageResourcePlan>& plans, const std::shared_ptr<const PlanVariant>& variant,
-                          std::span<const std::int64_t> bindings, int cuda_index, const std::string& key,
-                          const std::string& family, const std::string& op);
+// Every plan of `plans` (one per draft of `variant`, at `bindings` on `cuda_index`) given its source where its draft
+// names a capturing simulation (9.1); `evaluated` the variant's own evaluation there (the same plans where they are
+// it), whose workspace_reuse_bytes the source keeps; `key` the answer's memo key.
+void attach_stage_offsets(std::vector<StageResourcePlan>& plans, const std::vector<StageResourcePlan>& evaluated,
+                          const std::shared_ptr<const PlanVariant>& variant, std::span<const std::int64_t> bindings,
+                          int cuda_index, const std::string& key, const std::string& family, const std::string& op);
 
-// The kept set's bound in bytes ([caches] plan_offsets_keep_mib; 0: none kept, every run makes its own).
+// The kept set's bound in bytes ([caches] plan_offsets_keep_mib, set at startup; 0, as it is before: none kept, every
+// run makes its own -- a tool that never sets it keeps none).
 void set_kept_offsets_bytes(std::size_t bytes);
 
 // One stage run's walk of its program (9b), on the stage's thread: plan_repeat tells it each loop and pass
 // (stage_cursor_*), the arena asks it for each execution-pool allocation. Allocation instance k of the run takes the
 // first Alloc op of the simulation at or after the cursor, within kWindow ops of the current body, whose site's
 // bytes are the asked ones; ops skipped are planned instances the run did not make. The scan stops at a Loop op (a
-// loop the run has not entered owns what follows). A loop entered that is not the current body's next one, a pass
-// outside its count, or an end with no loop open makes the cursor LOST: every later allocation is the pool's.
+// loop the run has not entered owns what follows). A loop entered that is not the current body's next one or that
+// runs another count than the program's, a pass outside its count, or an end with no loop open makes the cursor
+// LOST: every later allocation is the pool's.
 class StageCursor {
 public:
     static constexpr std::uint32_t kWindow = 64;   // (the resynchronising window measured at 99.2-100%, 12-19)
-    explicit StageCursor(std::shared_ptr<const StageOffsets> offsets);
+    StageCursor(std::shared_ptr<const PlanVariant> variant, std::shared_ptr<const StageOffsets> offsets);
     // The region offset of the next allocation of `aligned` bytes; none: run-only (no planned op matches, the
     // cursor is lost, or the op's instances live to the stage's end: those are the pool's, so the region never
     // outlives its stage).
     std::optional<std::size_t> match(std::size_t aligned) noexcept;
     // (never throw: a failure of the walk itself makes the cursor lost, never the stage's run)
-    void begin_loop(const std::string& name) noexcept;
+    void begin_loop(const std::string& name, std::int64_t passes) noexcept;
     void begin_pass(std::int64_t pass) noexcept;
     void end_loop() noexcept;
     const StageOffsets& offsets() const noexcept { return *offsets_; }
@@ -183,12 +190,15 @@ private:
         std::uint32_t body = 0;   // the body being walked
         std::uint32_t op = 0;     // the next op of it
         std::uint32_t loop = 0;   // (a pass's frame) its loop node
-        std::int64_t pass = -1;
     };
     void lose(std::string_view why) noexcept;
-    void walk_loop(const std::string& name);
+    void walk_loop(const std::string& name, std::int64_t passes);
+    // The planned instances of the frame's body from its next op on (to its next Loop op, or to its end): ones the
+    // run skipped.
+    std::uint64_t planned_from(const Frame& f, bool to_loop) const;
     void walk_pass(std::int64_t pass);
     void walk_end();
+    std::shared_ptr<const PlanVariant> variant_;
     std::shared_ptr<const StageOffsets> offsets_;
     std::vector<Frame> frames_;   // root first
     std::vector<std::int64_t> passes_;
@@ -197,10 +207,11 @@ private:
     std::uint64_t matched_ = 0, skipped_ = 0, to_end_ = 0;
 };
 
-// The stage's thread's cursor (the arena sets it when the stage's execution pool takes offsets; weak, so a pool
-// retired leaves no cursor behind) and plan_repeat's hooks into it (each does nothing when none is set).
+// The stage's thread's cursor (the runner sets it before the stage's first plan_repeat and clears it at the stage's
+// end; weak, so a cursor no pool holds is never walked) and plan_repeat's hooks into it (each does nothing when none
+// is set).
 void set_stage_cursor(std::weak_ptr<StageCursor> cursor) noexcept;
-void stage_cursor_begin_loop(const std::string& name) noexcept;
+void stage_cursor_begin_loop(const std::string& name, std::int64_t passes) noexcept;
 void stage_cursor_begin_pass(std::int64_t pass) noexcept;
 void stage_cursor_end_loop() noexcept;
 
@@ -215,6 +226,9 @@ struct StageRunCounts {
     std::uint64_t run_only_peak_bytes = 0;   // (the largest of any one run)
     std::uint64_t lost = 0;          // runs whose cursor was lost
     std::uint64_t conflicts = 0;     // matched ranges that met a live one (9h: a defect, served from the pool)
+    std::uint64_t other_stream = 0;  // allocations on another stream than the region's (the pool's)
+    std::uint64_t fenced = 0;        // matched ranges over one another stream used (the pool's for the stage)
+    std::uint64_t held = 0;          // runs whose region outlived the pool's retirement (a sub-span kept past it)
     std::uint64_t skipped = 0;       // planned instances the runs did not make
 };
 void record_stage_run(const std::string& family, const std::string& op, const StageRunCounts& counts);

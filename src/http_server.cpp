@@ -4,6 +4,7 @@
 #include "foxburrow/ascii_case.hpp"
 #include "foxburrow/job_wait_clock.hpp"
 #include "foxburrow/plan_cache.hpp"
+#include "foxburrow/plan_offsets.hpp"
 #include "foxburrow/gpu_runner.hpp"   // arm_test_fault (POST /admin/test_fault)
 #include "foxburrow/http_server.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // /vram map_shadow (Tracer→Ledger A/B)
@@ -8395,6 +8396,24 @@ void handle_one_request(
                 const auto per_check = [](const foxburrow::plan::PlanOffsetStats& o, double total) {
                     return o.checks ? total / static_cast<double>(o.checks) : 0.0;
                 };
+                // (E23 step 9: the stage runs that took static offsets, per op; the ops the plan cache does not
+                //  list -- a plan with no source names only its stage's op -- apart)
+                auto runs = foxburrow::plan::stage_run_counts();
+                const auto run_json = [](const foxburrow::plan::StageRunCounts& r) {
+                    return nlohmann::json{{"stages", r.stages}, {"unnamed", r.unnamed}, {"changed", r.changed},
+                                          {"refused", r.refused}, {"matched", r.matched}, {"run_only", r.run_only},
+                                          {"run_only_peak_mib", static_cast<double>(r.run_only_peak_bytes) / 1048576.0},
+                                          {"lost", r.lost}, {"conflicts", r.conflicts},
+                                          {"other_stream", r.other_stream}, {"fenced", r.fenced}, {"held", r.held},
+                                          {"skipped", r.skipped}};
+                };
+                const auto run_of = [&](const std::string& family, const std::string& op) {
+                    const auto it = runs.find({family, op});
+                    if (it == runs.end()) return run_json({});
+                    auto out = run_json(it->second);
+                    runs.erase(it);
+                    return out;
+                };
                 j["ops"] = nlohmann::json::array();
                 for (const auto& t : stats.ops)
                     j["ops"].push_back({{"family", t.family}, {"op", t.op},
@@ -8419,13 +8438,23 @@ void handle_one_request(
                                                          {"reused_passes", t.replay_reused_mean},
                                                          {"cycled_passes", t.replay_cycled_mean}}},
                                         // (per check, over its checked simulations: means)
-                                        {"offsets", {{"checks", t.offsets.checks}, {"errors", t.offsets.errors}, {"failed", t.offsets.failed},
-                                                     {"mean_region_mib", per_check(t.offsets, t.offsets.region) / 1048576.0},
-                                                     {"mean_pool_mib", per_check(t.offsets, t.offsets.pool) / 1048576.0},
-                                                     {"mean_peak_mib", per_check(t.offsets, t.offsets.peak) / 1048576.0},
-                                                     {"mean_ms", per_check(t.offsets, t.offsets.ms)},
-                                                     {"mean_plan_ms", per_check(t.offsets, t.offsets.plan_ms)},
-                                                     {"mean_rules", per_check(t.offsets, t.offsets.rules)}}}});
+                                        {"offsets",
+                                         {{"checks", t.offsets.checks}, {"errors", t.offsets.errors},
+                                          {"failed", t.offsets.failed},
+                                          {"mean_region_mib", per_check(t.offsets, t.offsets.region) / 1048576.0},
+                                          {"mean_pool_mib", per_check(t.offsets, t.offsets.pool) / 1048576.0},
+                                          {"mean_peak_mib", per_check(t.offsets, t.offsets.peak) / 1048576.0},
+                                          {"mean_ms", per_check(t.offsets, t.offsets.ms)},
+                                          {"mean_plan_ms", per_check(t.offsets, t.offsets.plan_ms)},
+                                          {"mean_rules", per_check(t.offsets, t.offsets.rules)},
+                                          {"run", run_of(t.family, t.op)}}}});
+                j["offsets_run_other"] = nlohmann::json::array();
+                for (const auto& [key, r] : runs) {
+                    auto entry = run_json(r);
+                    entry["family"] = key.first;
+                    entry["op"] = key.second;
+                    j["offsets_run_other"].push_back(std::move(entry));
+                }
                 // (published outputs against their plans' forecasts, per stage op: a miss is a defect of the
                 //  planner's output mapping or layout formulas, never of the job)
                 // (stages planned ahead of their inputs, per stage op: what became of each)

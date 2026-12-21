@@ -652,8 +652,6 @@ StageResourcePlan text_embed_plan(const std::shared_ptr<ModelBase>& prepared, co
             continue;
         }
         auto& into = *merged;
-        // (forwards of several shapes in one stage: no one simulation describes its run, so no static offsets)
-        into.offsets.reset();
         into.activation_bytes = std::max(into.activation_bytes, plan.activation_bytes);
         into.output_bytes = std::max(into.output_bytes, plan.output_bytes);
         into.workspace_reuse_bytes = std::max(into.workspace_reuse_bytes, plan.workspace_reuse_bytes);
@@ -677,6 +675,11 @@ StageResourcePlan text_embed_plan(const std::shared_ptr<ModelBase>& prepared, co
         unite(into.sage_plans, plan.sage_plans);
         unite(into.workspace_prewarm, plan.workspace_prewarm);
     }
+    // (several forwards in one stage, of one shape or of several: one forward's simulation does not describe the
+    //  stage's run, so it takes no static offsets)
+    std::uint64_t forwards = 0;
+    for (const auto& [shape, times] : repeats) forwards += times;
+    if (forwards > 1) merged->offsets.reset();
     merged->text_embed_batch_tokens = budget;
     return std::move(*merged);
 }

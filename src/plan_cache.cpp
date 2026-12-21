@@ -1716,7 +1716,7 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
             answer_skipped = r.replay_skipped;
             used = variants[i].variant;
             // (E23 step 9: each plan whose draft names a capturing simulation carries where its offsets come from)
-            attach_stage_offsets(*answer, used, request.bindings, request.key.cuda_index(), answer_key,
+            attach_stage_offsets(*answer, *answer, used, request.bindings, request.key.cuda_index(), answer_key,
                                  std::string(request.key.family()), std::string(request.key.op()));
             used_index = i;
             used_signature = std::move(r.signature);
@@ -2173,12 +2173,25 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
         // (E23 step 9: the variant whose evaluation these plans are, where one is -- this card's evaluation of the
         //  trace's variant, the variant R4 just agreed, or the trace's own new variant that agreed with its trace --
         //  gives their offsets' source; a trace no variant agrees with gives none)
+        //  (the source keeps that evaluation's own workspace figure: a trace's plans within R4's tolerance of it
+        //  differ, and 9h's check then gives them no offsets)
         std::shared_ptr<const PlanVariant> served_variant;
-        if (own_plans) served_variant = traced_ptr->variant;
-        else if (answer && r4_diff.empty()) served_variant = used;
-        else if (traced.variant && fresh.applies && fresh_diff.empty()) served_variant = traced.variant;
-        attach_stage_offsets(served, served_variant, request.bindings, request.key.cuda_index(), memo_key,
-                             std::string(request.key.family()), std::string(request.key.op()));
+        const std::vector<StageResourcePlan>* evaluated = nullptr;
+        if (own_plans) {
+            served_variant = traced_ptr->variant;
+            evaluated = &*own_plans;
+        } else if (answer && r4_diff.empty()) {
+            served_variant = used;
+            evaluated = &*answer;
+        } else if (traced.variant && fresh.applies && fresh_diff.empty()) {
+            served_variant = traced.variant;
+            evaluated = &fresh.plans;
+        }
+        if (evaluated)
+            attach_stage_offsets(served, *evaluated, served_variant, request.bindings, request.key.cuda_index(),
+                                 memo_key, std::string(request.key.family()), std::string(request.key.op()));
+        else
+            for (auto& plan : served) plan.offsets.reset();
         if (request.memoize) {
             cache.remember(memo_key, Memo{entry->generation, served, own_plans ? own_nonzero : traced.nonzero,
                                           served_traced});
@@ -2191,7 +2204,7 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
             }
         }
         log(answer ? (check_due ? "template+check" : "template+verify") : own_plans ? "trace-shared" : "trace");
-        return finished(request, served, AnswerKind{entry->generation, served_traced});
+        return finished(request, std::move(served), AnswerKind{entry->generation, served_traced});
     }
     if (used && request.memoize) cache.remember(answer_key, Memo{generation, *answer, answer_nonzero, false});
     log(used ? "template" : "memo");

@@ -20,6 +20,7 @@
 // per simulation plan_offsets' own time, its rules, its region against the live peak and the never-split pool.
 
 #include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_offsets.hpp"
 #include "foxburrow/plan_operator.hpp"
 #include "foxburrow/plan_store.hpp"
 #include "foxburrow/plan_template.hpp"
@@ -221,6 +222,34 @@ int main(int argc, char** argv) {
                                         static_cast<double>(o.peak) / 1048576.0,
                                         static_cast<double>(o.pool) / 1048576.0,
                                         static_cast<unsigned long long>(o.checked), o.layout.c_str());
+                        // (E23 step 9: each draft's simulation, and its stage offsets made as a run makes them: the
+                        //  region must be the checked plan's for that simulation)
+                        for (std::size_t d = 0; d < sv.variant->drafts().size(); ++d) {
+                            const auto sim = sv.variant->draft_sim(d);
+                            if (!sim) {
+                                std::printf("    draft %zu: names no simulation\n", d);
+                                continue;
+                            }
+                            const auto started = std::chrono::steady_clock::now();
+                            const auto made = sv.variant->offsets_for(bindings, cuda, *sim);
+                            const auto ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - started).count();
+                            const auto checked = std::find_if(result.offsets.begin(), result.offsets.end(),
+                                                              [&](const auto& o) { return o.sim == *sim; });
+                            if (!made.applies || !made.stage_offsets) {
+                                std::printf("    draft %zu sim %u: no stage offsets (%s)\n", d, *sim,
+                                            made.applies ? "nothing allocated" : made.reason.c_str());
+                                continue;
+                            }
+                            const auto region = made.stage_offsets->plan.region;
+                            std::printf("    draft %zu sim %u: stage offsets in %.3f ms, region %.1f MiB (%s the "
+                                        "check's), kept %.2f MiB\n", d, *sim, ms,
+                                        static_cast<double>(region) / 1048576.0,
+                                        checked == result.offsets.end() ? "no plan in"
+                                        : checked->region == region     ? "equal to"
+                                                                        : "DIFFERENT FROM",
+                                        static_cast<double>(made.stage_offsets->host_bytes()) / 1048576.0);
+                        }
                     }
                     for (int p = 0; p < 4; ++p) phase[p].push_back(result.phase_ms[p]);
                     bar.push_back(result.phase_ms[0] + result.phase_ms[2] + result.phase_ms[3]);

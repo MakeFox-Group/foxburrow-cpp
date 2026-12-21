@@ -2458,7 +2458,6 @@ EvaluationResult PlanVariant::evaluate_core(std::span<const std::int64_t> bindin
             if (runs(program_.loops[l].runs_when) == Runs::Yes && (tainted.empty() || !tainted[count]))
                 made->loop_counts[l] = values.at(count);
         }
-        result.reason.clear();   // (runs() above may note an unreadable count: not this result's refusal)
         result.stage_offsets = std::move(made);
         return result;
     }

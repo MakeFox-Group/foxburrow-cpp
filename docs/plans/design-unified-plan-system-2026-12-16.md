@@ -1416,6 +1416,27 @@ item 6 (the embedder, served only by burrows not yet on this build).
         not be made -- fixed: region blocks then read as whole residuals (over, never under).
         AUDIT 4 (7df1af8a): no defect of safety; LOW a quarantine said again at each failing record of the same region
         -- fixed: once a region; a quarantined region's final report is a second error line (its counts), kept.
+      - **9.6 READING 1 (12-20 21:39-22:15 local, glucose on 10c4d875..e09c4685, prod traffic):** the run side works:
+        SDXL text_encode/vae_decode/vae_encode/denoise/rrdb runs matched 150-50,138 allocations each, 0 conflicts, 0
+        lost, 0 failed, run-only peaks 0-69 MiB. DEFECTS found: (a) `held`: every denoise, vae_encode and MOSS/LTX
+        stage ended with one live sub-span -- its published output (held reports by site: moss_vae_decode's
+        aten::clamp 22.5 MiB, ltx_connect's aten::cat 12 MiB ...): the trace records the outputs' frees after it
+        finished, so the plan freed them inside the stage while the run keeps them; the region was pinned past its
+        stage (up to 3.2 GiB). A first fix dropping those frees from the trace (52f4eb68) was REVERTED (99dde79b):
+        its audit found the to_end home sized for every pass of a loop-made output and the compile's loop analysis
+        changed; on glucose regions bloated (moss_init_latent 2,320 MiB from 0.9) and one stage overdrew its plan by
+        84 MB. FIXED 8f453ca7 in plan_offsets alone: instances only the root's trailing frees free are to_end, sized
+        by their own targets, and every to_end instance takes no room in the region (the pool's at run; the checker
+        skips them) -- offline the H3 decode's region 5,477 -> 2,727 MiB, every region within ~0.5% of its live
+        peak. (b) `lost` in MOSS dit_sample: the program's `blocks` loop before `sampler_steps` (a forward the run
+        took from a cache) -- FIXED 8f453ca7: the cursor skips loops of other names (of two of one name, the one of
+        the run's count). (c) `conflicts` in moss_vae_decode (834-28,129), moss_init_latent, moss_hires_encode,
+        ltx_image_encode, h3_text_encode: all served from the pool (9h), cause not yet read -- 8f453ca7 names each
+        run's first conflict. AUDIT (8f453ca7): MEDIUM the trailing frees include root temporaries freed at the
+        stage's end, not only outputs -- KEPT: they are alive to the stage's end either way, the pool serving them
+        takes them out of the region (total demand unchanged); `to_end` counts them per run. LOWs: the conflict
+        text's default, the loop resync's choice -- fixed; skipped instances inside a skipped loop not counted,
+        never_freed/multiplied now exclude trailing to_end homes (reporting only) -- noted.
       - 9 CODE, in order (each crossed off as written):
         - [x] 9.1 (WRITTEN 9e3648a3: PlanVariant::draft_sim reads it from the workspace field's Pool atom) a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.

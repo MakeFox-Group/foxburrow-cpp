@@ -3431,8 +3431,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                         //  holds its range -- an instance the run kept longer than its program, or a match of
                         //  another op of the same size)
                         try {
-                            std::string met = "past the region";
+                            std::string met = "the region's end";
                             if (*at <= region_bytes && aligned <= region_bytes - *at) {
+                                met = "no live sub-span found";
                                 // (the live one under `at`, else the one starting inside the range)
                                 auto it = r.live.upper_bound(*at);
                                 if (it != r.live.begin() && std::prev(it)->first + std::prev(it)->second > *at) --it;

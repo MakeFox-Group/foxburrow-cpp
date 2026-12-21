@@ -1260,8 +1260,16 @@ void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
     const auto& ops = p.bodies.at(f.body);
     // (the body's next loop of this name: a loop of another name before it is one the run did not make -- work
     //  the trace did that the run took elsewhere, a cache -- and its planned instances are skipped)
-    auto j = static_cast<std::size_t>(f.op);
-    while (j < ops.size() && !(ops[j].kind == ProgramOp::Kind::Loop && p.loops.at(ops[j].a).name == name)) ++j;
+    //  (of two of that name, the one whose count is the run's: the other is the one the run did not make)
+    const auto named = [&](std::size_t from, bool counted) {
+        auto j = from;
+        while (j < ops.size() && !(ops[j].kind == ProgramOp::Kind::Loop && p.loops.at(ops[j].a).name == name &&
+                                   (!counted || offsets_->loop_counts.at(ops[j].a) == passes)))
+            ++j;
+        return j;
+    };
+    auto j = named(f.op, true);
+    if (j == ops.size()) j = named(f.op, false);
     if (j == ops.size()) return lose("loop " + name + " entered where its body has no loop of that name left");
     const auto node = ops[j].a;
     if (offsets_->loop_counts.at(node) != passes)

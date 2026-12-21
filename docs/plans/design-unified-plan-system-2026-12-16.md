@@ -1290,6 +1290,35 @@ item 6 (the embedder, served only by burrows not yet on this build).
         key: a small set beside the memo); a key not yet proven checks first, then runs. The answer keeps what makes
         the offsets (its variant, the bindings, the card): StageResourcePlan::offsets becomes a maker, materialised
         at the execution pool's creation (9c) on the stage's thread.
+      **READING 8 (12-20 20:2x, glucose on f58354d6; GET /plan): the pack fix did not reach 9a's figures.**
+        denoise_base mean_plan_ms 358 (1 check), h3_vae_decode 223 (62,052 rules), h3_dit_sample 64, ltx_text_encode
+        43, the rest under 8. 9a puts this on every stage start, so it is measured offline first: plan_eval_bench
+        `--offsets` (f9bf375f) plans and checks each capturing simulation of a stored key, as a daemon check does, and
+        prints plan_offsets' own time. Reproduced: denoise_base sim 0 (3,360 items, one span each, nearly all alive at
+        once) 300 ms; an H3 decode's sim 1 (62,288 items, 239,136 spans, its homes imaged in 8 placements) 720 ms;
+        perf: pack 49-65% of the whole run. Causes, each measured: (1) the 256 time buckets visited an item once per
+        bucket its life covered (x256 for a whole-stage item) and tested every pair a bucket held (a bucket of the H3
+        axis is 2,000 positions); (2) a segment tree's range visit (tried, 510e859f) reported a meeting item once per
+        canonical node: 109M reports for 1.2M meetings, 2.4 s; (3) linked entries and the scattered Item cost two
+        cache misses per report (58 ns); (4) zero-byte items (1,165 of 62,288, E30's kept workspaces) sort last and
+        meet nearly every placed item: 34M of the 38M reports, for an offset nothing reads (the checker returns
+        before testing a zero-byte instance). FIXED 5dae4988: the meeting query is exact and flat -- a placed span
+        meets a query span when it contains the query's start or starts inside it, never both (the interval tree's
+        decomposition: de Berg, Cheong, van Kreveld, Overmars, Computational Geometry 3rd ed. 2008, 10.1 and 10.3),
+        the stabbing half an iterative segment tree over cut indices (each containing span met once on the leaf's
+        way up), the starts per cut with a bitset scanned a word at a time; cut indices from one array over the axis
+        (no sort); CSR lists sized by a counting pass (every span is known before packing); meeting marks a bitset
+        (L1), offsets and sizes dense; zero-byte items not packed (offset 0); the walk's order a sorted array merged
+        lazily; passes_running made once per loop (a loop with no middle cost its count per ask). On frozen copies
+        of three store keys the regions are byte-identical to the old pack and the checker passes every layout:
+        H3 decode 717 -> 151 ms, another H3 key 179 -> 56 ms, SDXL denoise sim 0 304 -> 28 ms, sim 1 10.5 -> 7.6 ms.
+        What is left is spread (meeting 38 ms, sorts 19, the index 15, the walk of the program 23, frees 20 on the
+        H3 decode): constant factors, no term above linear in the reports.
+        **9a REFINED (12-20 21:xx): an SDXL denoise stage pays 36 ms at every start (its two simulations), about 1% of
+        an SDXL job, which is most of the traffic, and its keys repeat; so offsets made for a run are kept for the
+        keys that run, bounded in bytes, beside the proven-key set (the memo's 4,096 answers are not all run: only
+        run keys pay memory).** The bound and its eviction are settled when 9.2 is written (the store's own byte
+        bound, plan_disk_cache_gib, is the convention to follow: no fixed count). AUDIT (5dae4988): running.
       - 9 CODE, in order (each crossed off as written):
         - [ ] 9.1 a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.

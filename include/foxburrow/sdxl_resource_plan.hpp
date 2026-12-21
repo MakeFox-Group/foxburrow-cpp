@@ -19,12 +19,14 @@ SdxlVaeTransferBytes sdxl_vae_transfer_bytes(
     const PreparedSdxlWeights& prepared, bool encode);
 // Replays the actual VAE and its tiled wrapper on metadata tensors, retaining
 // the selected native algorithms and exact workspace-pool allocation sequence.
+// `repeat`: an encode the caller runs once per pass of a loop of that name (fb::plan_repeat: the training latent
+// cache's images) -- traced, its input with it, as that loop's one pass, which every run pass folds onto.
 std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     const PreparedSdxlWeights& prepared, const Gpu& card,
     const std::vector<ContentKey>& components, int width, int height,
     bool encode, int overlap, int max_tile_batch, int requested_tile,
     const GenerateParams& request, bool source_prepared_pixels = false,
-    const torch::Tensor& latent = {}, int published_slot = -1);
+    const torch::Tensor& latent = {}, int published_slot = -1, const std::string& repeat = {});
 std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeights& prepared,
     const PreparedSdxlPrompts& prompts, const Gpu& card, const std::vector<ContentKey>& components);
 

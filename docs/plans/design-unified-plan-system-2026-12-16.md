@@ -2636,6 +2636,17 @@ SDXL vae_encode 1 (1 of 6 runs) -- the sweep's first two sites. (c5e) and (c5f) 
   make) -- read below as its own item. NEXT for the sweep: a full day of readings across every op (anima, LoRA
   training, the LLM card's ops did not run in this window) at `unscoped_inputs` 0, then StageCursor::match closes the
   other direction (a program allocation never takes an input site) and the counter becomes a defect alarm.
+- [x] **(c5h) SDXL training latent cache walked one image of N (found by the audit of 05512725; WRITTEN 12-21 13:2x,
+  built with the next build):** its plan traced ONE encode (sdxl_vae_resource_plans, source_prepared_pixels), its run
+  encoded every image of the bucket and each flipped copy in a plain loop: the cursor walked the first encode on the
+  plan and every later one off its end (run-only, or a stale tail match). FIX, the plan system's own loop mechanism:
+  sdxl_vae_resource_plans takes `repeat` (a loop name; keyed `repeated_<name>`): the encode, its meta_input with it,
+  traced as fb::plan_repeat(name, 1)'s one pass; the stage runs its encodes -- each uncached image, then its flipped
+  copy -- as fb::plan_repeat("train_cache_encodes", N)'s passes, which the cursor folds onto the planned pass
+  (planned_pass: one planned pass, every run pass on it). Each pass reads its image's pixels from the run (released
+  after the image's last pass, as before: never all held). Peak unchanged: a pass frees all but its latent, which it
+  downloads. Expected at a LoRA training job's cache: matched about N x one encode's, run_only one encode's few,
+  `inputs` N, 0 conflicts.
 - [ ] **(c5g) denoise_base unplanned 20 (5476f190, one run in 26):** kernel workspaces put back by 9h''' -- an
   allocation the trace never makes (as the reductions were before 1eb676fd); read the run's first unplanned
   (first_unplanned in its run line) and give the plan that kernel's workspace.

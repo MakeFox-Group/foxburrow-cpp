@@ -160,7 +160,9 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     const PreparedSdxlWeights& prepared, const Gpu& card,
     const std::vector<ContentKey>& components, int width, int height,
     bool encode, int overlap, int max_tile_batch, int requested_tile,
-    const GenerateParams& request, bool source_prepared_pixels, const torch::Tensor& latent, int published_slot) {
+    const GenerateParams& request, bool source_prepared_pixels, const torch::Tensor& latent, int published_slot,
+    const std::string& repeat) {
+    if (!repeat.empty() && !encode) throw std::logic_error("SDXL VAE planning: only an encode repeats");
     if (width <= 0 || height <= 0 || width % 8 || height % 8)
         throw std::invalid_argument("VAE resource plan requires positive pixel dimensions divisible by eight");
     max_tile_batch = std::max(1, max_tile_batch);
@@ -260,6 +262,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             // it is planned from it while the encode runs. A decode's picture leaves through the host and is
             // declared by its stage, declare_image_output; a training caller publishes nothing of it.)
             key.count("published_slot", published_slot);
+            key.flag("repeated_" + repeat, !repeat.empty());
             if (published_slot >= 0) plan_request.output_slots = {published_slot};
             const auto width_size = plan_request.size("width", width, 8);
             const auto height_size = plan_request.size("height", height, 8);
@@ -294,7 +297,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             const auto traced_plan = std::make_shared<StageResourcePlan>();
             plan_request.trace = [&prepared, &card, &request, model_shape, shared, traced_plan, source, source_sizes,
                                   inpaint_box_sizes, width_size, height_size, tile, batch, encode, overlap,
-                                  source_prepared_pixels, workspace, streamed, depths](
+                                  source_prepared_pixels, workspace, streamed, depths, repeat](
                                      std::span<const plan::Dim> symbols) {
                 const auto& vae = model_shape();
                 auto model = vae.model;   // (the holder: the one module, which a forward only reads)
@@ -319,11 +322,17 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 // (the inputs at the job's symbols: fb::meta_input checks them against the job's tensor)
                 const auto source_meta = [&] { return fb::meta_input(source, plan::dims_of(source_sizes, symbols)); };
                 if (encode) {
-                    const auto input = source_prepared_pixels
-                        ? source_meta().to(prepared.inference_dtype)
-                        : host_rgb_to_unit(host_picture, at::kMeta, prepared.inference_dtype,
-                                           c10::MemoryFormat::Contiguous);
-                    output = sdxl_vae_encode_tensor(model, input, prepared.inference_dtype, tile, overlap, batch);
+                    const auto encode_one = [&] {
+                        const auto input = source_prepared_pixels
+                            ? source_meta().to(prepared.inference_dtype)
+                            : host_rgb_to_unit(host_picture, at::kMeta, prepared.inference_dtype,
+                                               c10::MemoryFormat::Contiguous);
+                        output = sdxl_vae_encode_tensor(model, input, prepared.inference_dtype, tile, overlap,
+                                                        batch);
+                    };
+                    // (a caller's loop of encodes: one pass traced, its input arriving in it, as the run's)
+                    if (repeat.empty()) encode_one();
+                    else fb::plan_repeat(repeat, plan::Dim(1), [&](std::int64_t) { encode_one(); });
                 } else {
                     const auto external = source_meta();
                     const auto image = sdxl_vae_decode_tensor(model, external.to(prepared.inference_dtype),

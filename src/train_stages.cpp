@@ -2181,6 +2181,9 @@ public:
 // Latent cache: one stage per bucket geometry, so each is planned by the same
 // VAE encode replay a generation job's image encode uses.
 // ---------------------------------------------------------------------------
+// (the loop of the cache's encodes, one image or flipped copy a pass: the plan traces one pass, which every pass folds
+//  onto, so the shadow offsets walk each encode on the plan's -- 9.6 (c5h))
+const std::string kCacheEncodes = "train_cache_encodes";
 class SdxlTrainCacheLatentsStage final : public Stage {
 public:
     SdxlTrainCacheLatentsStage(JobId job, SchedulingClass scheduling, ModelRef model,
@@ -2217,7 +2220,7 @@ public:
             request.prepared_inpaint = std::move(pixels);
             return least_tiled_plan(card, sdxl_vae_resource_plans(*prepared, card, keep_set(card), width_, height_,
                 /*encode=*/true, request.vae_tile_overlap, max_batch, request.vae_tile_size, request,
-                /*source_prepared_pixels=*/true));
+                /*source_prepared_pixels=*/true, {}, -1, kCacheEncodes));
         });
     }
     void run(Lane& lane, StageBus&) override {
@@ -2231,15 +2234,29 @@ public:
         const auto dtype = pipeline->inference_dtype();
         const auto& images = run->dataset->buckets[static_cast<std::size_t>(bucket_)].images;
         const bool flips = job->train().flip;
-        int done = 0;
+        // The encodes, one pass each of the plan's loop (kCacheEncodes: its one traced pass, which every pass folds
+        // onto): each image still to cache (an in-place retry skips those cached), then its flipped copy (a
+        // held-out image is measured as it is: no flipped latent).
+        // (the pixels are read in each pass, and released after the image's last: never all held at once)
+        struct Encode {
+            int index;
+            bool flipped;
+        };
+        std::vector<Encode> encodes;
         for (const int index : images) {
-            throw_if_cancelled();
-            torch::Tensor pixels;
             {
                 std::lock_guard lock(run->mu);
-                pixels = run->pixels[static_cast<std::size_t>(index)];
+                if (!run->pixels[static_cast<std::size_t>(index)].defined()) continue;
             }
-            if (!pixels.defined()) continue;   // an in-place retry: this image is already cached
+            encodes.push_back({index, false});
+            if (flips && !run->dataset->images[static_cast<std::size_t>(index)].validation)
+                encodes.push_back({index, true});
+        }
+        int done = 0;
+        torch::Tensor own;   // (the image's own latent, held for its flipped pass)
+        fb::plan_repeat(kCacheEncodes, plan::Dim(static_cast<std::int64_t>(encodes.size())), [&](std::int64_t pass) {
+            throw_if_cancelled();
+            const auto& work = encodes[static_cast<std::size_t>(pass)];
             const auto encode = [&](const torch::Tensor& hwc) {
                 const auto host = hwc.to(torch::kFloat32).div_(255.0f).permute({2, 0, 1})
                     .contiguous().unsqueeze(0).to(dtype);
@@ -2250,21 +2267,28 @@ public:
                     request.vae_tile_overlap, {ComponentKind::VAE});
                 return transfer_prepared_tensor(latent, torch::Device(torch::kCPU)).squeeze(0);
             };
-            auto latent = encode(pixels);
-            // (a held-out image is measured as it is: no flipped latent)
+            torch::Tensor pixels;
+            {
+                std::lock_guard lock(run->mu);
+                pixels = run->pixels[static_cast<std::size_t>(work.index)];
+            }
             torch::Tensor flipped;
-            if (flips && !run->dataset->images[static_cast<std::size_t>(index)].validation)
-                flipped = encode(pixels.flip({1}).contiguous());
+            if (work.flipped) flipped = encode(pixels.flip({1}).contiguous());
+            else own = encode(pixels);
+            // (the image is done after its last pass: its flipped one, or its own when it has none)
+            const bool last = static_cast<std::size_t>(pass) + 1 == encodes.size() ||
+                              encodes[static_cast<std::size_t>(pass) + 1].index != work.index;
+            if (!last) return;
             std::lock_guard lock(run->mu);
-            run->latents[static_cast<std::size_t>(index)] = std::move(latent);
+            run->latents[static_cast<std::size_t>(work.index)] = std::move(own);
             if (flips) {
                 if (run->latents_flipped.size() != run->latents.size())
                     run->latents_flipped.assign(run->latents.size(), {});
-                run->latents_flipped[static_cast<std::size_t>(index)] = std::move(flipped);
+                run->latents_flipped[static_cast<std::size_t>(work.index)] = std::move(flipped);
             }
-            run->pixels[static_cast<std::size_t>(index)] = torch::Tensor();
+            run->pixels[static_cast<std::size_t>(work.index)] = torch::Tensor();
             report_step(++done, static_cast<int>(images.size()));
-        }
+        });
         log_latent_cache(*job, images, width_, height_);
         // A tiled encode is not the latent a whole-image encode gives (each
         // tile normalises on its own): said, so a difference between two

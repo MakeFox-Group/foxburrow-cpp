@@ -1169,6 +1169,7 @@ void StageCursor::lose(std::string_view why) noexcept {
 }
 
 void StageCursor::begin_loop(const std::string& name, std::int64_t passes) noexcept {
+    loops_.fetch_add(1, std::memory_order_relaxed);
     try {
         walk_loop(name, passes);
     } catch (...) {
@@ -1176,6 +1177,7 @@ void StageCursor::begin_loop(const std::string& name, std::int64_t passes) noexc
     }
 }
 void StageCursor::begin_pass(std::int64_t pass) noexcept {
+    passes_begun_.fetch_add(1, std::memory_order_relaxed);
     try {
         walk_pass(pass);
     } catch (...) {

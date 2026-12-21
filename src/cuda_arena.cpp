@@ -2965,13 +2965,14 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
                             "run_only={} run_only_peak_mib={:.1f} skipped={} other_stream={} other_thread={} "
-                            "fenced={} conflicts={} held={} region_refused={} folded={} failed={} lost={}{}", device_,
-                            r.family,
+                            "fenced={} conflicts={} held={} region_refused={} folded={} loops={} passes={} failed={} "
+                            "lost={}{}", device_, r.family,
                             r.op, static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
                             r.to_end_at_end - r.to_end_before, c.run_only,
                             static_cast<double>(c.run_only_peak_bytes) / 1048576.0, c.skipped, c.other_stream,
                             c.other_thread, c.fenced, c.conflicts, c.held, c.region_refused,
-                            r.folded_at_end - r.folded_before, r.failed ? 1 : 0, c.lost,
+                            r.folded_at_end - r.folded_before, r.cursor->loops_entered(), r.cursor->passes_begun(),
+                            r.failed ? 1 : 0, c.lost,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict,
                 c.conflicts != 0 || lost || r.failed};
     } catch (...) {

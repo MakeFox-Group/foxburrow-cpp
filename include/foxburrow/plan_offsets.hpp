@@ -200,6 +200,9 @@ public:
     std::uint64_t to_end() const noexcept { return to_end_.load(std::memory_order_relaxed); }
     // (run passes walked on another planned pass: loops whose run count is not the plan's)
     std::uint64_t folded() const noexcept { return folded_.load(std::memory_order_relaxed); }
+    // (the loops and passes plan_repeat told it of: a run whose hooks never reach it walks only the root)
+    std::uint64_t loops_entered() const noexcept { return loops_.load(std::memory_order_relaxed); }
+    std::uint64_t passes_begun() const noexcept { return passes_begun_.load(std::memory_order_relaxed); }
 
 private:
     struct Frame {
@@ -225,7 +228,7 @@ private:
     std::vector<std::int64_t> passes_;
     std::atomic<bool> lost_{false};
     std::string lost_why_;   // (written once, before lost_ is set)
-    std::atomic<std::uint64_t> matched_{0}, skipped_{0}, to_end_{0}, folded_{0};
+    std::atomic<std::uint64_t> matched_{0}, skipped_{0}, to_end_{0}, folded_{0}, loops_{0}, passes_begun_{0};
     std::uint32_t last_site_ = 0;
 };
 

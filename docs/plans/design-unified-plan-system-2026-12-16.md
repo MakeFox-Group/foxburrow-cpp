@@ -1758,6 +1758,15 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   Ada (no fp4 tensor cores) streamed NVFP4 LTX DiT could not have run. LOW -- the rollback's inner sync catch took
   std::exception only: FIXED, any throw. NITs (the two branches' comments: the connector's load, and load_block's
   ring/slot context): FIXED.
+  **E29 READING (2cff7620 on glucose, 16:02-16:27 local, 401 stage runs):** every former per-tensor load now
+  reserves one contiguous slot: MOSS's text encoder (3,727 MiB -- E29's own load, on cuda:1 17 times, every one a
+  slot), VAE (320 MiB), DiT (5,162 MiB per baked payload), gemma4 vision (1,086 MiB), H3's audio VAE (247 MiB);
+  SDXL's UNets and H3's slots as before. Reloads reclaim or recarve their vacant slot with 0 driver calls (the
+  moss_text cold load 358-454 ms). 0 errors, 0 non-finite, 0 edge-granule or execution-plan refusals (the one
+  `REFUSED` line is a capacity claim: 4 SDXL in flight, cap 4), every op at 0 conflicts / 0 unplanned, 0 discards.
+  (3) is the live load itself: E29's exact load, on its exact card, at its budget, now one span; E29 closes after a
+  day of readings with no edge-granule refusal (its rate was two a day). 5e58432a / 23aba476 (the rollback's sync,
+  the LTX Ada branches) go with the next build.
 - [ ] **(c5i) The Ada streamed NVFP4 LTX DiT's per-linear dequant scratch is in no plan (found by E29's audit 4).**
   load_block_streamed_ dequantises each NVFP4 linear (u8 + scale + a [rows, in] bf16 result, ~100-250 MiB for a
   feed-forward linear) on the copy stream, every block, every step, now under Transient (5e58432a); the streamed

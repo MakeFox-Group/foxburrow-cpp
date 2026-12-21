@@ -1477,6 +1477,16 @@ item 6 (the embedder, served only by burrows not yet on this build).
         runs show its runs follow its plan (0 conflicts, 0 lost, 0 held over a measured window) and (b) with
         admission funding the region and the op's measured run-only bound together (9f (B)); MOSS dit_sample's folded
         and cache-skipped steps are read in shadow first.
+        **9.6 READING 3 (12-20 23:0x-23:11, glucose on fb1b8492, SHADOW, 20 runs):** SDXL text_encode (4,543
+        matched), vae_decode (193), denoise_base (50,196, run-only 35-75) and MOSS text_encode (4,874-4,890): 0
+        conflicts, 0 lost, 0 held -- these follow their plans. moss_vae_decode: 834 conflicts in 3 of 4 runs, the
+        first always two 512-byte aten::empty sites (364, 365) planned at one offset: the run keeps 364 longer than
+        its program (a real lifetime difference, (c4)). moss_dit_sample (50 steps): matched 45,669-65,238, conflicts
+        9,803-11,849, folded 37, detached 3, lost 0; first conflict two 3 MiB sampler-update tensors (aten::sub 1469,
+        aten::mul 1472) at offset 0 -- every extra step folds onto the one last planned step, so an instance carried
+        into the next step meets that step's own at the same offset. FIX (next build): a head-only loop's extra
+        passes alternate between its last two planned passes, so instances carried one step forward (the update's
+        k = 1) take distinct offsets; read in shadow.
         AUDIT (3536ec6d): LOW a run loop opened before a planned loop's first pass still lost (fixed: walked
         through); LOW after a planned loop the run did not make, the rest of its body is the pool's (the scan stops
         at a Loop op) -- KEPT: scanning past a planned loop would let one size match skip a loop the run is about to

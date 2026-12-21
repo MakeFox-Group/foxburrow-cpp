@@ -1324,8 +1324,12 @@ std::int64_t StageCursor::planned_pass(const ProgramLoop& loop, std::int64_t pas
     if (pass >= run - tail) return pass - (run - n);          // (the tail, aligned from the end)
     const auto middle = n - head - tail;
     if (loop.has_middle && middle > 0) return head + (pass - head) % middle;
-    // (a head-only loop: its last planned head pass; within the plan's passes whatever the loop's shape)
-    return std::clamp<std::int64_t>(std::max<std::int64_t>(head, n - tail) - 1, 0, n - 1);
+    // (a head-only loop: its extra passes alternate between its last two planned passes, so an instance carried one
+    //  pass forward -- a sampler's update -- takes another offset than the next pass's own, as in the plan; one
+    //  planned pass: that one. Within the plan's passes whatever the loop's shape.)
+    const auto last = std::max<std::int64_t>(head, n - tail) - 1;
+    if (last < 1) return std::clamp<std::int64_t>(last, 0, n - 1);
+    return std::clamp<std::int64_t>(last - 1 + (pass - (last - 1)) % 2, 0, n - 1);
 }
 
 void StageCursor::walk_end() {

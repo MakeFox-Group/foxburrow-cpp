@@ -2803,7 +2803,8 @@ struct Arena::StageRegion {
     std::string held_what;   // (at its end, its live sub-spans: how many, their bytes, the largest by site)
     std::string first_conflict;   // (9h's first: the site placed and the live sub-span its range met)
     Span span{};                     // the region block (empty: not made yet)
-    cudaStream_t stream = nullptr;   // its stream: the first matched allocation's
+    cudaStream_t stream = nullptr;   // its stream: the first matched allocation's (the null stream is one)
+    bool stream_set = false;
     bool failed = false;             // no further sub-spans (a sub-span or a fence that could not be recorded)
     bool retired = false;            // ended: released then, or at its last live sub-span's free
     bool released = false;           // its block given back and its run reported (once)
@@ -2929,16 +2930,48 @@ void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
     }
 }
 
+void Arena::release_if_done_locked_(StageRegion& r) noexcept {
+    if (!r.retired || !r.live.empty() || r.released) return;
+    // (a region held past its end: released with its last sub-span, reported with the next region report)
+    const bool had_block = !r.span.empty();
+    try {
+        region_reports_.push_back(release_region_locked_(r));
+    } catch (...) {}
+    // (a region block given back drains with its pool's cache; a measured region has none -- and is released from
+    //  inside free_pool_block_locked_, mid-update, where no drain may run)
+    if (had_block) drain_pool_caches_locked_();
+}
+
+void Arena::shadow_forget_locked_(std::uintptr_t base) noexcept {
+    const auto shadowed = shadow_spans_.find(base);
+    if (shadowed == shadow_spans_.end()) return;
+    const auto region = shadowed->second.region;
+    auto& r = *region;
+    r.live.erase(shadowed->second.offset);
+    if (shadowed->second.other_stream) {
+        try {
+            r.fenced.emplace(shadowed->second.offset, shadowed->second.bytes);
+        } catch (...) {
+            r.failed = true;
+        }
+    }
+    shadow_spans_.erase(shadowed);
+    release_if_done_locked_(r);
+}
+
 bool Arena::shadow_place_locked_(StageRegion& r, const std::shared_ptr<StageRegion>& region,
                                  std::uintptr_t base) noexcept {
     // (the stage thread's own allocation only: another thread's block is not the placement's)
     if (!r.shadow || !r.shadow_pending || std::this_thread::get_id() != r.thread) return false;
     r.shadow_pending = false;
     try {
-        shadow_spans_.emplace(base, RegionSpan{region, r.shadow_at, r.shadow_bytes, r.cursor->last_site(), false,
-                                               false});
+        // (a block or a range already kept is a defect of the measurement: it ends, never miscounts)
+        if (!shadow_spans_.emplace(base, RegionSpan{region, r.shadow_at, r.shadow_bytes, r.cursor->last_site(),
+                                                    false, false}).second)
+            throw std::logic_error("a measured block kept twice");
         try {
-            r.live.emplace(r.shadow_at, r.shadow_bytes);
+            if (!r.live.emplace(r.shadow_at, r.shadow_bytes).second)
+                throw std::logic_error("a measured range kept twice");
         } catch (...) {
             shadow_spans_.erase(base);
             throw;
@@ -2969,13 +3002,7 @@ bool Arena::free_region_span_locked_(std::uintptr_t base) noexcept {
             r.failed = true;
         }
     }
-    if (r.retired && r.live.empty() && !r.released) {
-        // (a region held past its end: released with its last sub-span, reported with the next region report)
-        try {
-            region_reports_.push_back(release_region_locked_(r));
-        } catch (...) {}
-        drain_pool_caches_locked_();
-    }
+    release_if_done_locked_(r);
     return true;
 }
 
@@ -3337,18 +3364,8 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
     --pool.live_blocks;
     // (a quarantined block -- a region whose other stream could not be recorded -- is never cached for reuse)
     if (quarantined_locked_(base)) block.quarantined = true;
-    if (const auto shadowed = shadow_spans_.find(base); shadowed != shadow_spans_.end()) {
-        // (a measured placement's block freed: its range is free, or fenced if another stream used it)
-        auto& r = *shadowed->second.region;
-        r.live.erase(shadowed->second.offset);
-        if (shadowed->second.other_stream) {
-            try {
-                r.fenced.emplace(shadowed->second.offset, shadowed->second.bytes);
-            } catch (...) {
-                r.failed = true;
-            }
-        }
-        shadow_spans_.erase(shadowed);
+    if (shadow_spans_.count(base)) {
+        shadow_forget_locked_(base);   // (a measured placement's block freed)
     } else if (pool.region && base != pool.region->span.base) {
         pool.region->run_only_live -= std::min(pool.region->run_only_live, block.span.bytes);
     }
@@ -3464,7 +3481,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             if (std::this_thread::get_id() == r.thread && r.unserved != 0 && r.unserved != aligned) r.unserved = 0;
             const auto to_end_before = r.cursor->to_end();
             // (a shadow placement waits for this allocation's own retry only)
-            if (r.unserved != aligned) r.shadow_pending = false;
+            if (std::this_thread::get_id() == r.thread && r.unserved != aligned) r.shadow_pending = false;
             bool shadowed = false;
             if (std::this_thread::get_id() != r.thread) {
                 ++r.counts.other_thread;   // (the cursor is the stage thread's: another thread's is the pool's)
@@ -3489,10 +3506,18 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                 auto it = r.live.upper_bound(*at);
                                 if (it != r.live.begin() && std::prev(it)->first + std::prev(it)->second > *at) --it;
                                 if (it != r.live.end()) {
-                                    const auto span = region_spans_.find(r.span.base + it->first);
-                                    met = fmt::format("{} at {} +{}", span == region_spans_.end() ? std::string("?")
-                                                                      : r.cursor->site_text(span->second.site),
-                                                      it->first, it->second);
+                                    std::string holder = "?";
+                                    if (const auto span = region_spans_.find(r.span.base + it->first);
+                                        !r.shadow && span != region_spans_.end())
+                                        holder = r.cursor->site_text(span->second.site);
+                                    else if (r.shadow)
+                                        for (const auto& [address, shadowed] : shadow_spans_) {
+                                            (void)address;
+                                            if (shadowed.region.get() != &r || shadowed.offset != it->first) continue;
+                                            holder = r.cursor->site_text(shadowed.site);
+                                            break;
+                                        }
+                                    met = fmt::format("{} at {} +{}", holder, it->first, it->second);
                                 }
                             }
                             r.first_conflict = fmt::format(" first_conflict=[{} at {} +{} meets {}]",
@@ -3502,14 +3527,17 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     }
                 } else if (StageRegion::meets(r.fenced, *at, aligned)) {
                     ++r.counts.fenced;
-                } else if (r.stream != nullptr && stream != r.stream) {
+                } else if (r.stream_set && stream != r.stream) {
                     ++r.counts.other_stream;
                 } else if (r.shadow) {
                     // (measured, not served: the pool serves it, and the placement is kept against its block)
                     r.shadow_pending = true;
                     r.shadow_at = *at;
                     r.shadow_bytes = aligned;
-                    if (r.stream == nullptr) r.stream = stream;
+                    if (!r.stream_set) {
+                        r.stream = stream;
+                        r.stream_set = true;
+                    }
                     shadowed = true;
                 } else if (r.span.empty()) {
                     making = pit->second.region;
@@ -3908,6 +3936,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 --pool.live_blocks;
                 pool_blocks_.erase(block);
             }
+            shadow_forget_locked_(s.base);   // (a measurement kept for it goes with it)
             stream_uses_.erase(s.base);
             (void)space_.release_span(s);
             out.error = std::current_exception();
@@ -3925,6 +3954,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         //  The block stays the pool's, live, until the region is released.)
         making->span = s;
         making->stream = stream;
+        making->stream_set = true;
         try {
             const auto base = s.base + making_offset;
             region_spans_.emplace(base, RegionSpan{making, making_offset, making_bytes,
@@ -4480,6 +4510,7 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
         //  which has the block's address, always -- is still let go of, so the region ends and reports; its block,
         //  quarantined, is never reused or freed)
         if (free_region_span_locked_(base)) return true;
+        shadow_forget_locked_(base);   // (a measured placement's block, quarantined: its range is let go of)
         // (the run trace still records the free: the block left its user, whatever happens to its span)
         if (const auto block = pool_blocks_.find(base); block != pool_blocks_.end())
             if (const auto pool = private_pools_.find(block->second.pool); pool != private_pools_.end())

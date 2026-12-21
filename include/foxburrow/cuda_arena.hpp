@@ -1766,6 +1766,11 @@ private:
     // A sub-span's free (false: `base` is none); the region released when its pool has retired and this was its
     // last live sub-span.
     bool free_region_span_locked_(std::uintptr_t base) noexcept;
+    // A region ended with sub-spans live, released when its last one goes (served or measured).
+    void release_if_done_locked_(StageRegion& region) noexcept;
+    // A measured placement's pool block gone (freed, unwound, quarantined): its range freed or fenced, its record
+    // dropped; then the region released if it was its last.
+    void shadow_forget_locked_(std::uintptr_t base) noexcept;
     // A shadow region's pending placement kept against the pool block that served it (true: kept).
     bool shadow_place_locked_(StageRegion& r, const std::shared_ptr<StageRegion>& region,
                               std::uintptr_t base) noexcept;

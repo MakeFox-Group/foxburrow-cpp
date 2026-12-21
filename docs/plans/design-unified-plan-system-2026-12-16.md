@@ -2055,6 +2055,16 @@ is a conflict. `held_back_` is cleared by any walk and by the next match when th
 comments in cuda_arena.hpp/.cpp naming live ranges as conflicts): FIXED. LOW (matched()/skipped() briefly high to
 another thread between match and unmatch): accepted -- the report reads them on the stage thread or under the
 arena lock. NIT (undo record built before the to_end branch, invalid there): kept, it is the one record point.
+AUDIT 247ff6a0 (Sonnet, 12-21 04:0x): FOUND (MEDIUM, confirmed by trace) the fix above wrong -- two workspaces of
+one size back to back (two reductions' semaphores while the first output lives) take the same site twice running,
+and the refusal turned the second into a false conflict and the cursor one site late again, the cascade 9h' ends.
+"Live twice running" cannot tell a workspace from a kept instance. REVERTED to 994ae38c's rule, and the first
+audit's MEDIUM re-read: the "stuck" cursor holds back only allocations of that one size (any other size's match
+moves it past the site, so kWindow is never exhausted by it), each one so held is the pool's AND counted
+(`unplanned`, run_only, run_only_peak -- what 9f(B)'s admission funds), never placed over a live range. So a kept
+instance costs the same as a workspace -- pool bytes, counted -- and no defect is hidden: the measure of a run not
+following its plan is `unplanned` and run_only per op, read in every shadow reading. `conflicts` means only a range
+past the region's end. LOW (stale comments): fixed with the revert.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

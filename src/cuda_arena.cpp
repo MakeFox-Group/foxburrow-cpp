@@ -3504,10 +3504,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     // (a range past the region's end is the plan's defect; a live one says this allocation is not
                     //  the planned instance -- a kernel's own workspace, made while the op's output lives (CUDA's
                     //  reductions: Reduce.cuh's buffer and semaphores), which the Meta trace never makes -- so the
-                    //  cursor is put back for the instance still to come, and the pool serves this one; the same
-                    //  site live twice running is a run keeping an instance past its program: a conflict, a defect)
+                    //  cursor is put back for the instance still to come, and the pool serves this one)
                     const auto placed = r.cursor->last_site();
-                    const bool unplanned = !past_end && r.cursor->unmatch();
+                    const bool unplanned = !past_end;
+                    if (unplanned) r.cursor->unmatch();
                     auto& count = unplanned ? r.counts.unplanned : r.counts.conflicts;
                     // (the first of each kind said in the run's report; a conflict's over an unplanned one's)
                     //  (which instance the cursor placed, and which live one holds its range)

@@ -2951,7 +2951,9 @@ void Arena::shadow_forget_locked_(std::uintptr_t base, bool fence, bool unmade) 
     if (unmade && r.counts.matched) --r.counts.matched;
     if (fence || shadowed->second.other_stream) {
         try {
-            r.fenced.emplace(shadowed->second.offset, shadowed->second.bytes);
+            // (the larger of two fences at one offset)
+            auto& fenced = r.fenced[shadowed->second.offset];
+            fenced = std::max(fenced, shadowed->second.bytes);
         } catch (...) {
             r.failed = true;
         }

@@ -217,7 +217,8 @@ private:
     };
     // The planned pass run pass `pass` of `run` passes follows in a loop planned for `n` (9.6 (c2)): the same pass
     // when the counts agree; else the head's passes alike, the tail's aligned from the end, a middle's folded onto
-    // the planned middle (the program is periodic there), a head-only loop's extra passes on its last planned one.
+    // the planned middle (the program is periodic there), a head-only loop's extra passes alternating between its last two planned ones (one planned: that one, its carried
+    // instances then the pool's by 9h's check).
     static std::int64_t planned_pass(const ProgramLoop& loop, std::int64_t pass, std::int64_t run, std::int64_t n);
     void lose(std::string_view why) noexcept;
     void walk_loop(const std::string& name, std::int64_t passes);

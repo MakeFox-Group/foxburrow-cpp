@@ -1318,6 +1318,7 @@ void StageCursor::walk_pass(std::int64_t pass) {
 
 std::int64_t StageCursor::planned_pass(const ProgramLoop& loop, std::int64_t pass, std::int64_t run, std::int64_t n) {
     if (run == n) return pass;
+    if (n <= 0) return 0;   // (walk_loop takes no such loop; kept off std::clamp's empty range)
     const auto head = std::min<std::int64_t>(loop.head, n);
     const auto tail = std::min<std::int64_t>(loop.tail, n - head);
     if (pass < head) return pass;

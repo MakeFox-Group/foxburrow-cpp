@@ -1,20 +1,23 @@
 // plan_eval_bench — a stored template's evaluation time, alone (design-unified-plan-system-2026-12-16.md
 // §12's 2 ms bar), out of the daemon: no other job's trace on the CPU, the same file a job's evaluation reads.
 //
-//   plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] <k/file.key | store directory>...
+//   plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] [--offsets]
+//                   <k/file.key | store directory>...
 //
 // Each variant of each file is evaluated at bindings drawn from its own verified values (R3's sets: the i-th
 // binding takes each symbol's i-th verified value, the last one when a symbol has fewer), R times each. The
 // library operators are STAND-INS: preparing the real ones (cuDNN, cuBLASLt) needs the daemon's managed arena
 // on the card, which a tool beside a running service must not carve. A stand-in answers each use with the
-// trace's workspace count and kernel choice for its evaluated geometry (so the variant applies) and workspaces sized from the geometry
-// (product of its values x 2 bytes, capped at 512 MiB, halved per further workspace): the replay's
-// operations, reuses and skips are the real program's, the bytes it simulates approximate. The bar's time
-// is the evaluation's CPU work, which this measures; the uses phase is the stand-ins' (not the bar's), and
-// the stand-ins attach nothing, so the plans phase omits the real operators' attach. --flush writes 256 MiB between evaluations, so each starts
-// with cold caches, as a job after idle does; --idle sleeps MS before each (the core's clock falls back
-// as it would between jobs). Prints per variant the phases' medians (values and guards,
-// uses, replay, plans) and the bar's time (all but uses) at its median and worst, and the replay's counts.
+// trace's workspace count and kernel choice for its evaluated geometry (so the variant applies) and workspaces
+// sized from the geometry (product of its values x 2 bytes, capped at 512 MiB, halved per further workspace):
+// the replay's operations, reuses and skips are the real program's, the bytes it simulates approximate. The
+// bar's time is the evaluation's CPU work, which this measures; the uses phase is the stand-ins' (not the bar's),
+// and the stand-ins attach nothing, so the plans phase omits the real operators' attach. --flush writes 256 MiB
+// between evaluations, so each starts with cold caches, as a job after idle does; --idle sleeps MS before each
+// (the core's clock falls back as it would between jobs). Prints per variant the phases' medians (values and
+// guards, uses, replay, plans) and the bar's time (all but uses) at its median and worst, and the replay's counts.
+// --offsets replays every pass and plans and checks each capturing simulation's static offsets (E23), printing
+// per simulation plan_offsets' own time, its rules, its region against the live peak and the never-split pool.
 
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_operator.hpp"
@@ -80,6 +83,9 @@ int main(int argc, char** argv) {
     bool flush = false;
     bool guards = false;  // (--guards: each variant's guards as text and its verified values per symbol; no evaluation)
     bool loops = false;   // (--loops: each variant's loops -- name, traced count, head, middle, tail, reach)
+    // (--offsets: every pass replayed with each capturing simulation's static offsets planned and checked (E23),
+    //  as a check of the daemon's is; per simulation its plan_offsets time, rules, region and live peak)
+    bool offsets = false;
     int idle_ms = 0;
     std::vector<std::filesystem::path> files;
     for (int i = 1; i < argc; ++i) {
@@ -88,12 +94,13 @@ int main(int argc, char** argv) {
         else if (arg == "--repeat" && i + 1 < argc) repeat = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--flush") flush = true;
         else if (arg == "--loops") loops = true;
+        else if (arg == "--offsets") offsets = true;
         else if (arg == "--guards") guards = true;
         else if (arg == "--idle" && i + 1 < argc) idle_ms = std::max(0, std::atoi(argv[++i]));
         else if (std::filesystem::is_directory(arg)) {
             // (a store's build directory, or its k/ directory of key files)
-            const auto keys = std::filesystem::is_directory(std::filesystem::path(arg) / "k") ? std::filesystem::path(arg) / "k"
-                                                                                               : std::filesystem::path(arg);
+            const std::filesystem::path dir(arg);
+            const auto keys = std::filesystem::is_directory(dir / "k") ? dir / "k" : dir;
             for (const auto& entry : std::filesystem::directory_iterator(keys))
                 if (entry.path().extension() == ".key") files.push_back(entry.path());
         } else {
@@ -101,7 +108,8 @@ int main(int argc, char** argv) {
         }
     }
     if (files.empty()) {
-        std::fprintf(stderr, "usage: plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] <k/file.key | store directory>...\n");
+        std::fprintf(stderr, "usage: plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] "
+                             "[--offsets] <k/file.key | store directory>...\n");
         return 2;
     }
     std::sort(files.begin(), files.end());
@@ -131,7 +139,8 @@ int main(int argc, char** argv) {
             for (const auto g : geometry) elements *= static_cast<double>(std::max<std::int64_t>(g, 1));
             auto bytes = static_cast<std::size_t>(std::min(elements * 2.0, 512.0 * 1024 * 1024));
             foxburrow::plan::PreparedUse use;
-            for (std::uint32_t w = 0; w < count; ++w, bytes = std::max<std::size_t>(bytes / 2, 256)) use.workspaces.push_back(bytes);
+            for (std::uint32_t w = 0; w < count; ++w, bytes = std::max<std::size_t>(bytes / 2, 256))
+                use.workspaces.push_back(bytes);
             use.choice = choice;
             return use;
         });
@@ -158,7 +167,8 @@ int main(int argc, char** argv) {
                     std::string values;
                     for (const auto x : verified[sy]) values += (values.empty() ? "" : ",") + std::to_string(x);
                     std::printf("    symbol %zu (%s) verified {%s}\n", sy,
-                                sy < v.pool().symbols().size() ? v.pool().symbols()[sy].name.c_str() : "?", values.c_str());
+                                sy < v.pool().symbols().size() ? v.pool().symbols()[sy].name.c_str() : "?",
+                                values.c_str());
                 }
             }
             continue;
@@ -189,7 +199,8 @@ int main(int argc, char** argv) {
                     if (idle_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(idle_ms));
                     foxburrow::plan::EvaluationResult result;
                     try {
-                        result = sv.variant->evaluate(bindings, cuda);
+                        result = offsets ? sv.variant->evaluate(bindings, cuda, nullptr, nullptr, false, false, true)
+                                         : sv.variant->evaluate(bindings, cuda);
                     } catch (const std::exception& e) {
                         if (refused++ == 0) std::printf("  (variant %zu: %s)\n", vi + 1, e.what());
                         break;
@@ -200,6 +211,17 @@ int main(int argc, char** argv) {
                     }
                     ++evaluations;
                     evaluated = bindings;
+                    if (offsets) {
+                        if (!result.offset_error.empty())
+                            std::printf("    offsets: %s\n", result.offset_error.c_str());
+                        for (const auto& o : result.offsets)
+                            std::printf("    offsets sim %u: plan %.3f ms, %zu rules, region %.1f MiB, peak %.1f MiB, "
+                                        "pool %.1f MiB, %llu checked  %s\n",
+                                        o.sim, o.plan_ms, o.rules, static_cast<double>(o.region) / 1048576.0,
+                                        static_cast<double>(o.peak) / 1048576.0,
+                                        static_cast<double>(o.pool) / 1048576.0,
+                                        static_cast<unsigned long long>(o.checked), o.layout.c_str());
+                    }
                     for (int p = 0; p < 4; ++p) phase[p].push_back(result.phase_ms[p]);
                     bar.push_back(result.phase_ms[0] + result.phase_ms[2] + result.phase_ms[3]);
                     ops = result.replay_ops;
@@ -214,7 +236,8 @@ int main(int argc, char** argv) {
                     std::vector<std::int64_t> values(pool.size(), 0);
                     const auto nodes = pool.closure(std::span<const foxburrow::plan::ExprId>(&loop.count, 1));
                     pool.evaluate(evaluated, values, nodes);
-                    std::printf("    loop %zu %s: count %lld (traced %lld), head %u %s tail %u, reach %lld, bodies %zu\n",
+                    std::printf("    loop %zu %s: count %lld (traced %lld), head %u %s tail %u, reach %lld, "
+                                "bodies %zu\n",
                                 l, loop.name.c_str(), static_cast<long long>(values.at(loop.count)),
                                 static_cast<long long>(loop.traced_count), loop.head,
                                 loop.has_middle ? "middle" : "no middle", loop.tail,
@@ -229,7 +252,8 @@ int main(int argc, char** argv) {
                         median(phase[1]), median(phase[2]), median(phase[3]),
                         static_cast<unsigned long long>(ops), static_cast<unsigned long long>(reused),
                         static_cast<unsigned long long>(skipped), sv.variant->drafts().size(),
-                        sv.variant->program().uses.size(), sv.variant->program().bodies.size(), sv.variant->pool().size());
+                        sv.variant->program().uses.size(), sv.variant->program().bodies.size(),
+                        sv.variant->pool().size());
         }
     }
     return 0;

@@ -134,6 +134,8 @@ struct StageOffsets {
     std::size_t host_bytes() const noexcept; // (its own memory: the kept set's bound)
 };
 // Sets `offsets.loop_served` from `program` and `offsets.site_bytes` (made once with the offsets, never per run).
+// `site_bytes` must hold one entry per program site. Every StageOffsets is made by PlanVariant's evaluation, which
+// calls this right after `site_bytes` (the one maker: a cursor reads loop_served unchecked).
 void mark_served_loops(const Program& program, StageOffsets& offsets);
 
 class StageCursor;

@@ -1158,8 +1158,6 @@ StageCursor::StageCursor(std::shared_ptr<const PlanVariant> variant, std::shared
     : variant_(std::move(variant)), offsets_(std::move(offsets)) {
     if (!variant_ || !offsets_) throw std::logic_error("plan offsets: a cursor with no program or no offsets");
     frames_.push_back(Frame{kRoot, 0, 0, 0});
-    if (offsets_->loop_served.size() != variant_->program().loops.size())
-        throw std::logic_error("plan offsets: the offsets' served loops are not the program's");
 }
 
 void mark_served_loops(const Program& p, StageOffsets& offsets) {

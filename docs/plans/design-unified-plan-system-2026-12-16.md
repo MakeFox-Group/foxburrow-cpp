@@ -2463,8 +2463,12 @@ AUDIT 2 (4b492efa, sonnet): no HIGH. MEDIUM -- the served-loop fixed point ran i
 every stage start, under the kept set's mutex on a kept hit (~0.3-1 ms on a MOSS DiT program): FIXED, computed once
 with the offsets (mark_served_loops, StageOffsets::loop_served, counted in host_bytes); the cursor reads it. LOW --
 the order comment was backwards (a nested loop's node follows its parent's): FIXED, the pass runs from the last
-node, settling nested loops first. LOW -- an own loop of only zero-byte sites is now passed and, entered by a run,
-walked detached: `detached` can count such loops (no allocation planned in them: no match changes). LOW -- an
+node, settling nested loops first. LOW -- an own loop of only zero-byte sites is passed and, entered by a run,
+walked detached, as since 4b492efa: `detached` can count such loops (no allocation planned in them).
+AUDIT 3 (1eeccd87, sonnet): no MEDIUM+. LOW -- the cursor's size check of loop_served could throw past the counted
+`refused` path, the offsets kept: unreachable (one maker, PlanVariant's evaluation, sets it right after site_bytes)
+-- the check removed, the precondition said in the header. LOW -- the doc's "now passed": FIXED (it was so since
+4b492efa). NIT (no cursor unit test): owed, as above. LOW -- an
 unmatched allocation's scan past other simulations' ops is unbounded under the arena's lock: accepted as above.
 NIT (no unit test of the cursor): the arena-free cursor could be unit-tested on a stored program -- owed with the
 plan_eval_bench --offsets replay, which walks the same code.

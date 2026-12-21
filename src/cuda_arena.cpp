@@ -3538,8 +3538,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // E23 step 9 (9.4): an execution-pool allocation the stage's cursor matches is a sub-span of its region; the
     // region block itself is made at the first match, through the pool's block path below (`making`). Anything
     // else -- no match, an instance kept to the stage's end, another stream, a range live (9h''': the latest
-    // placement, another site's, holding it, unmatched once per size; any other holder, a conflict) or fenced, the
-    // cursor lost -- is the pool's, counted run-only.
+    // placement, another site's, holding it, unmatched up to kOpWorkspaces times a size; any other holder, a
+    // conflict) or fenced, the cursor lost -- is the pool's, counted run-only.
     std::shared_ptr<StageRegion> making;
     std::size_t making_offset = 0, making_bytes = 0;
     // (a call that set out to make the region and returns without it -- the card refused it now, the pool closed

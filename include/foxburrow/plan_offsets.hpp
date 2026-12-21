@@ -185,8 +185,8 @@ public:
     // the Meta trace never allocates -- made while the op's output lives), and the planned instance is still to
     // come. The cursor stands where it stood before it; the allocation is the pool's. False when there is no match
     // to undo (none just made, or the cursor lost since). (The arena asks it only when the range's holder is its
-    // latest placement, another site's, once per size -- 9h''': any other holder is the run keeping an instance
-    // past its program, a conflict, and the cursor goes on.)
+    // latest placement, another site's, up to StageRegion::kOpWorkspaces times a size -- 9h''': any other holder
+    // is the run keeping an instance past its program, a conflict, and the cursor goes on.)
     bool unmatch() noexcept;
     // (never throw: a failure of the walk itself makes the cursor lost, never the stage's run)
     void begin_loop(const std::string& name, std::int64_t passes) noexcept;

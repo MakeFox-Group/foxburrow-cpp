@@ -3183,9 +3183,9 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
         pool.run_trace.push_back("a" + std::to_string(asked) + "/" + std::to_string(span.bytes));
         pool.run_index[span.base] = {++pool.run_count, pool.run_trace.size() - 1};
         // (the cursor's match of it, on the stage's thread: `m<kind> <site> <pass>.<body>.<op>`; the trace's
-        //  readers skip lines they do not know)
+        //  readers skip lines they do not know; a stage input's copy is no match: a pending one waits for its retry)
         if (pool.region && pool.region->trace_match && std::this_thread::get_id() == pool.region->thread &&
-            pool.run_trace.size() < foxburrow::kRunTraceMaxLines) {
+            !foxburrow::plan::StageInputScope::active() && pool.run_trace.size() < foxburrow::kRunTraceMaxLines) {
             const auto& r = *pool.region;
             pool.run_trace.push_back(fmt::format("m{} {} {}.{}.{}", r.trace_kind, r.trace_site, r.trace_where.pass,
                                                  r.trace_where.body, r.trace_where.op));
@@ -3571,9 +3571,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             const auto to_end_before = r.cursor->to_end();
             // (a shadow placement waits for this allocation's own retry only)
             if (program && r.unserved != aligned) r.shadow_pending = false;
-            // (an m-line is the program's allocation's: never an input's)
             if (program && r.unserved != aligned) r.trace_match = false;
-            if (input) r.trace_match = false;
             bool shadowed = false;
             if (std::this_thread::get_id() != r.thread) {
                 ++r.counts.other_thread;   // (the cursor is the stage thread's: another thread's is the pool's)

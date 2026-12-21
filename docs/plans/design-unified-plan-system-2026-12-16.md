@@ -2529,6 +2529,10 @@ AUDIT 2 (c0a5217f, sonnet): LOW F1/F2 -- the input copy still reset the cursor's
 `unserved` / `shadow_pending` clears for another size, the pool paths' `unserved = 0`), so a pending retry could be
 lost: FIXED, an input copy leaves the retry state untouched everywhere (`program` = the stage thread outside a scope
 gates every reset; the pool paths skip both the placement and the `unserved` clear), and never carries an m-line.
+AUDIT 3 (982d4a97, sonnet): LOW -- 982d4a97 cleared `trace_match` for every input, dropping a pending program
+match's m-line: FIXED, the input leaves it, and the run trace's m-line writer (note_run_allocation_locked_) skips an
+allocation inside a StageInputScope instead. Verified: non-input behaviour unchanged; no -Wshadow in the flags;
+inputs never match, make or refuse a region.
 NIT F3 (the peak counts inputs, run_only does not): as documented.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

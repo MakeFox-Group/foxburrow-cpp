@@ -977,7 +977,6 @@ std::uint32_t PlanTrace::body_of(const MetaAllocationTraceScope& scope) {
     if (it != state_->body_ids.end()) return it->second;
     return state_->body(scope.serial(), scope.alignment(), scope.graph_pool());
 }
-void PlanTrace::keep_allocation(std::uint32_t id) { state_->allocations.at(id).kept = true; }
 std::uint32_t PlanTrace::body_of_serial(std::uint64_t serial, std::size_t alignment, bool capture) {
     return state_->body(serial, alignment, capture);
 }
@@ -1050,9 +1049,7 @@ void on_meta_free(const AllocationLink& link) noexcept {
         return;
     }
     try {
-        auto& allocation = state->allocations.at(link.id);
-        if (allocation.kept) return;   // (a stage's output: alive to the stage's end, as at run)
-        allocation.freed = true;
+        state->allocations.at(link.id).freed = true;
         state->push(EventKind::Free, link.id);
     } catch (...) {
         state->recording = false;   // (out of memory recording a free: the trace is abandoned)

@@ -124,10 +124,6 @@ struct TraceAllocation {
     std::uint32_t maker = 0;      // the innermost operator open when it was made (name id)
     bool explained = false;
     bool freed = false;
-    // A stage's published output (record_outputs): alive past the stage, so its free after the trace finished is
-    // not the program's -- it stays alive to the stage's end there, as it is at run (E23: its instances are the
-    // pool's, never a region's that would outlive its stage).
-    bool kept = false;
     bool input = false;           // a stage input's own storage (fb::meta_input): its sizes are not read by it
 };
 
@@ -270,8 +266,6 @@ public:
     const std::vector<TraceBody>& bodies() const noexcept;
     // The body of a scope (created when the scope has made no allocation yet).
     std::uint32_t body_of(const MetaAllocationTraceScope& scope);
-    // Marks allocation `id` a stage's output (TraceAllocation::kept): its free is not recorded.
-    void keep_allocation(std::uint32_t id);
     std::uint32_t body_of_serial(std::uint64_t serial, std::size_t alignment, bool capture);
     const std::vector<std::int64_t>& symbol_values() const noexcept;
     std::size_t peak_bytes() const noexcept;

@@ -1990,6 +1990,16 @@ moss_vae_decode 4.6%, moss_init_latent 3.9%, moss_hires_encode 1.6%, ltx_image_e
 the stage: read which, (c6)). NO MATCH: h3_audio_decode (39,960 run-only, 0 matched: its run makes no plan_repeat
 the program has, as MOSS dit_sample's short path). Every lost count 0: the cursor walks all of them.
 
+**(c5) FIRST READING (12-21 01:2x, plan_eval_bench --sites on three stored moss_vae_decode keys):** sites 364 and
+365 sit in one step body (66/67, 18 ops) beside library use 55: `alloc 364; free 364 (ordinal 8, the next op);
+alloc 365; free 365`. The program frees 364 before 365 is made, so their one offset is the plan's right answer to
+its program; the run keeps 364 alive past 365's making. Not a cursor mismatch (the order is within one body, both
+512-byte instances matched in sequence): a free order the Meta trace records differently from the CUDA run. Lead:
+512 bytes fits a GroupNorm's per-group statistics (mean, rstd of N x 32 fp32), made beside an operator use: the
+Meta path and the run's kernel (group_norm_nhwc at run?) release them in another order. Next: name the op that makes
+364 (a fresh trace keeps makers), then compare its Meta and CUDA implementations' tensor lifetimes; a fix there is
+a fix of the trace (the program must be the run's order), never of the offsets.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

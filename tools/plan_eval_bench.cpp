@@ -1,7 +1,7 @@
 // plan_eval_bench — a stored template's evaluation time, alone (design-unified-plan-system-2026-12-16.md
 // §12's 2 ms bar), out of the daemon: no other job's trace on the CPU, the same file a job's evaluation reads.
 //
-//   plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] [--offsets]
+//   plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] [--offsets] [--sites a,b]
 //                   <k/file.key | store directory>...
 //
 // Each variant of each file is evaluated at bindings drawn from its own verified values (R3's sets: the i-th
@@ -87,6 +87,9 @@ int main(int argc, char** argv) {
     // (--offsets: every pass replayed with each capturing simulation's static offsets planned and checked (E23),
     //  as a check of the daemon's is; per simulation its plan_offsets time, rules, region and live peak)
     bool offsets = false;
+    // (--sites a,b,...: each listed program site's body and the ops around it -- allocations by site, frees by the
+    //  site they name where it is the same body's, loops by name -- the program's order to read a run against)
+    std::vector<std::uint32_t> sites;
     int idle_ms = 0;
     std::vector<std::filesystem::path> files;
     for (int i = 1; i < argc; ++i) {
@@ -96,6 +99,14 @@ int main(int argc, char** argv) {
         else if (arg == "--flush") flush = true;
         else if (arg == "--loops") loops = true;
         else if (arg == "--offsets") offsets = true;
+        else if (arg == "--sites" && i + 1 < argc) {
+            std::string list = argv[++i];
+            for (std::size_t at = 0; at < list.size();) {
+                const auto comma = list.find(',', at);
+                sites.push_back(static_cast<std::uint32_t>(std::stoul(list.substr(at, comma - at))));
+                at = comma == std::string::npos ? list.size() : comma + 1;
+            }
+        }
         else if (arg == "--guards") guards = true;
         else if (arg == "--idle" && i + 1 < argc) idle_ms = std::max(0, std::atoi(argv[++i]));
         else if (std::filesystem::is_directory(arg)) {
@@ -110,7 +121,7 @@ int main(int argc, char** argv) {
     }
     if (files.empty()) {
         std::fprintf(stderr, "usage: plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] "
-                             "[--offsets] <k/file.key | store directory>...\n");
+                             "[--offsets] [--sites a,b] <k/file.key | store directory>...\n");
         return 2;
     }
     std::sort(files.begin(), files.end());
@@ -171,6 +182,42 @@ int main(int argc, char** argv) {
                                 sy < v.pool().symbols().size() ? v.pool().symbols()[sy].name.c_str() : "?",
                                 values.c_str());
                 }
+            }
+            continue;
+        }
+        if (!sites.empty()) {
+            for (std::size_t vi = 0; vi < state.variants.size(); ++vi) {
+                const auto& p = state.variants[vi].variant->program();
+                for (const auto site : sites)
+                    for (std::uint32_t b = 0; b < p.bodies.size(); ++b) {
+                        const auto& ops = p.bodies[b];
+                        std::vector<std::uint32_t> body_sites;
+                        std::size_t at = ops.size();
+                        for (std::size_t j = 0; j < ops.size(); ++j)
+                            if (ops[j].kind == foxburrow::plan::ProgramOp::Kind::Alloc) {
+                                if (ops[j].a == site) at = j;
+                                body_sites.push_back(ops[j].a);
+                            }
+                        if (at == ops.size()) continue;
+                        std::printf("  variant %zu site %u: body %u op %zu of %zu\n", vi + 1, site, b, at, ops.size());
+                        const auto from = at > 10 ? at - 10 : 0, to = std::min(ops.size(), at + 14);
+                        for (auto j = from; j < to; ++j) {
+                            const auto& op = ops[j];
+                            using K = foxburrow::plan::ProgramOp::Kind;
+                            std::string text;
+                            if (op.kind == K::Alloc) text = "alloc site " + std::to_string(op.a);
+                            else if (op.kind == K::Loop) text = "loop " + p.loops.at(op.a).name;
+                            else if (op.kind == K::Use) text = "use " + std::to_string(op.a);
+                            else {
+                                const auto& ref = p.refs.at(op.a);
+                                text = std::string(op.kind == K::Free ? "free" : "free-range") + " ordinal " +
+                                       std::to_string(ref.ordinal) + " levels " + std::to_string(ref.levels.size());
+                                if (ref.levels.empty() && ref.ordinal < body_sites.size())
+                                    text += " (site " + std::to_string(body_sites[ref.ordinal]) + ")";
+                            }
+                            std::printf("    %s%zu %s\n", j == at ? "> " : "  ", j, text.c_str());
+                        }
+                    }
             }
             continue;
         }

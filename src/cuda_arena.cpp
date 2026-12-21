@@ -3087,12 +3087,12 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
                             "run_only={} run_only_peak_mib={:.1f} skipped={} other_stream={} other_thread={} "
-                            "fenced={} conflicts={} unplanned={} held={} region_refused={} folded={} detached={} "
-                            "loops={} passes={} failed={} lost={}{}", device_, r.family,
+                            "fenced={} conflicts={} unplanned={} inputs={} held={} region_refused={} folded={} "
+                            "detached={} loops={} passes={} failed={} lost={}{}", device_, r.family,
                             r.op, static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
                             r.to_end_at_end - r.to_end_before, c.run_only,
                             static_cast<double>(c.run_only_peak_bytes) / 1048576.0, c.skipped, c.other_stream,
-                            c.other_thread, c.fenced, c.conflicts, c.unplanned, c.held, c.region_refused,
+                            c.other_thread, c.fenced, c.conflicts, c.unplanned, c.inputs, c.held, c.region_refused,
                             c.folded, r.cursor->detached(), r.cursor->loops_entered(), r.cursor->passes_begun(),
                             r.failed ? 1 : 0, c.lost,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict,
@@ -3568,9 +3568,12 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             // (a shadow placement waits for this allocation's own retry only)
             if (std::this_thread::get_id() == r.thread && r.unserved != aligned) r.shadow_pending = false;
             if (std::this_thread::get_id() == r.thread && r.unserved != aligned) r.trace_match = false;
-            bool shadowed = false;
+            bool shadowed = false, input = false;
             if (std::this_thread::get_id() != r.thread) {
                 ++r.counts.other_thread;   // (the cursor is the stage thread's: another thread's is the pool's)
+            } else if (foxburrow::plan::StageInputScope::active()) {
+                ++r.counts.inputs;   // (a stage input's copy: no program allocation, never matched)
+                input = true;
             } else if (r.unserved == aligned) {
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
                 shadowed = r.shadow_pending;   // (a shadow placement's retry: still that placement)
@@ -3662,7 +3665,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 }
                 if (!served) r.unserved = aligned;
             }
-            if (!served && !shadowed) ++r.counts.run_only;
+            if (!served && !shadowed && !input) ++r.counts.run_only;
         }
     }
 

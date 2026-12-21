@@ -2,6 +2,7 @@
 #include "foxburrow/weights.hpp"
 #include "foxburrow/tensor_transfer.hpp"
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/plan_offsets.hpp"
 #include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/size_class.hpp"
 #include <c10/cuda/CUDAGuard.h>
@@ -34,6 +35,8 @@ torch::Tensor copy_stage_tensor(const torch::Tensor& input, torch::Device destin
         }
         return input;
     }
+    // (a stage input arriving: its copy is no allocation of the stage's program, plan_offsets.hpp)
+    const plan::StageInputScope arriving;
     // A contiguous same-dtype transfer uses the allocator's explicit peer-copy
     // primitive. It cannot select a strided peer-reading kernel against VMM
     // mappings that only grant kernel access to their owning card.

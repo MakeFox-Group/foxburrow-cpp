@@ -278,6 +278,21 @@ private:
 // end; weak, so a cursor no pool holds is never walked) and plan_repeat's hooks into it (each does nothing when none
 // is set).
 void set_stage_cursor(std::weak_ptr<StageCursor> cursor) noexcept;
+// A stage's input arriving from another card or the host: copy_stage_tensor's destination (the bus's take and the
+// input cache's re-copy). A plan's trace holds its inputs as the harness's own allocations (T 0, made before the
+// stage's program and, in a program of several simulations, outside the cursor's), so the run's copy is no program
+// allocation: the cursor never takes one made inside a scope, counted `inputs`, the pool's (9.6 (c5e): a MOSS decode
+// whose DiT ran on the other card took the mul's planned range with its latent's copy, 775-3,947 conflicts a run).
+// Only that site: an upload a trace makes itself (fb::prepared_input's meta_input, a CPU tensor's traced .to) is the
+// program's (the withdrawn global scope of da822025). RAII, nesting, on the allocating thread.
+class StageInputScope {
+public:
+    StageInputScope() noexcept;
+    ~StageInputScope();
+    StageInputScope(const StageInputScope&) = delete;
+    StageInputScope& operator=(const StageInputScope&) = delete;
+    static bool active() noexcept;
+};
 void stage_cursor_begin_loop(const std::string& name, std::int64_t passes) noexcept;
 void stage_cursor_begin_pass(std::int64_t pass) noexcept;
 void stage_cursor_end_loop() noexcept;
@@ -298,6 +313,7 @@ struct StageRunCounts {
     // (matched ranges the region's latest placement, another site's, held (9h'''): a kernel's workspace the
     //  program does not make, unmatched, served from the pool, the cursor kept)
     std::uint64_t unplanned = 0;
+    std::uint64_t inputs = 0;        // a stage input's copies (StageInputScope: data the stage receives, the pool's)
     std::uint64_t other_stream = 0;  // allocations on another stream than the region's (the pool's)
     std::uint64_t other_thread = 0;  // allocations by another thread than the stage's (the cursor is its thread's)
     std::uint64_t fenced = 0;        // matched ranges over one another stream used (the pool's for the stage)

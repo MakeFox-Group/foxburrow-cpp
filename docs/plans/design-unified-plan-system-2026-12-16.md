@@ -2493,6 +2493,26 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**(c5d) CLOSED for the 7,733 shape (5cc9b613, 12-21 09:18-11:10, 1,305 run lines):** 120 moss_vae_decode runs at 0
+conflicts, the 7,733-shape conflict gone. Clean at 0 conflicts / 0 unplanned: every H3, anima, SDXL text/vae, rrdb,
+gemma4, moss text/init/dit op. Left: moss_vae_decode 15 runs (below, (c5e)), ltx_image_encode 2 ((c5c)), denoise_base
+1 (186 conflicts, `site 3479 aten::empty +7372800 meets site 3474 aten::empty_strided`, at sampler_steps 0 blocks 4
+body 10; one run in 164: read when it recurs).
+**(c5e) FOUND AND FIXED (capture 4, 12-21 11:16-11:19, logs/plan_traces_c5e, job 35705902's decode run trace):**
+moss_vae_decode, 775-3,947 conflicts a run at every shape, first `site 10 aten::empty +512|1024 meets site 3 aten::mul
++(the latent's bytes), placed 5 before at body 0 op 4`. The run's FIRST allocation, a3932160 (the latent's size), took
+`mp 3` -- the mul `z * s` in decoder_latent -- before the eps add and sqrt (512 each) the plan makes first; it was
+never freed (the stage's input). Every conflicting run's DiT ran on the OTHER card (35705902: dit cuda1, decode cuda0):
+StageBus::take copies the latent to the stage's card (copy_stage_tensor) inside the stage, under its cursor, and the
+plan's trace holds the input as the harness's T 0 allocation, simulation 0, outside the cursor's (the decode serves
+sim 1): the cursor matched the copy to the first same-size site. A same-card take makes no allocation: clean. FIX
+(the one site where a stage input arrives: copy_stage_tensor, used by the bus's take and the input cache's re-copy):
+`plan::StageInputScope` around the copy; the arena's region never matches an allocation inside one, counted `inputs`
+(StageRunCounts, the run line, GET /plan offsets.run). Not da822025's withdrawn global scope (every host upload,
+which excluded the traced `.to(meta)` uploads): copy_stage_tensor's destination is never a trace's allocation -- a plan
+receives its inputs as harness tensors. Files: plan_offsets.hpp/.cpp, cuda_arena.cpp, http_server.cpp,
+tensor_transfer.cpp. Expected: moss_vae_decode 0 conflicts in cross-card runs, `inputs=1`; every stage whose input
+crosses cards or arrives from the host the same (ltx_image_encode's prepared image among them: (c5c) read again).
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

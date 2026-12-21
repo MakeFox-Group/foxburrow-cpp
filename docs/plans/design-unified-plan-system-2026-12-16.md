@@ -2373,6 +2373,18 @@ not come in its program's order. Same class as h3_text_encode's standing ~1,150 
 Lead: either a second thread allocating in the stage's execution pool (other_thread counts only the region branch's)
 or an order the trace takes differently. NEXT: the run trace's thread (one line kind per thread would show it), and
 the text encoder's stage code between the vision tower and the language model.
+**(c7) READING 2 (same traces, code read):** NOT a second thread, NOT a run-order difference. The encoder is strictly
+sequential (minimax_h3_text.cpp encode(): vision tower -> pieces -> cats -> mrope -> LLM). The run-only allocations
+between `mp 3230` and `mp 3231` are the run's text-piece embeddings and cats -- [6,5120] int8 / fp32 / 512-byte scale
+/ mul / bf16, [1,5120] twice, [359,5120], the 13,987,840-byte cat, three 10,229,760-byte deepstack cats -- which the
+PLAN TRACE MAKES IN THE SAME ORDER (trace allocations 2288-2311, before the mrope's aranges 2312-2325). The run's
+sizes equal the trace's; what differs is the cursor's walk: the run's small 512-byte allocations (each piece's
+[n,1] scale, the aranges) matched LATER 512-byte planned ops within the window (first same-size match), passing the
+pieces' planned instances, which then found nothing ahead -- run-only -- and the next 512s landed on mrope aranges
+still held: the conflict. The greedy first-same-size rule is fragile where one size (512: every scalar-ish tensor)
+dominates. NEXT: what made the FIRST 512 match ahead (the op the run made that the trace did not, or vice versa,
+just before 4451), then the rule: a match that skips planned instances of other sizes whose own run allocations
+follow could prefer... -- to be designed from the first divergence, not guessed.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

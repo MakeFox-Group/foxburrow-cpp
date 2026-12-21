@@ -2942,13 +2942,14 @@ void Arena::release_if_done_locked_(StageRegion& r) noexcept {
     if (had_block) drain_pool_caches_locked_();
 }
 
-void Arena::shadow_forget_locked_(std::uintptr_t base) noexcept {
+void Arena::shadow_forget_locked_(std::uintptr_t base, bool fence, bool unmade) noexcept {
     const auto shadowed = shadow_spans_.find(base);
     if (shadowed == shadow_spans_.end()) return;
     const auto region = shadowed->second.region;
     auto& r = *region;
     r.live.erase(shadowed->second.offset);
-    if (shadowed->second.other_stream) {
+    if (unmade && r.counts.matched) --r.counts.matched;
+    if (fence || shadowed->second.other_stream) {
         try {
             r.fenced.emplace(shadowed->second.offset, shadowed->second.bytes);
         } catch (...) {
@@ -3507,16 +3508,18 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                 if (it != r.live.begin() && std::prev(it)->first + std::prev(it)->second > *at) --it;
                                 if (it != r.live.end()) {
                                     std::string holder = "?";
-                                    if (const auto span = region_spans_.find(r.span.base + it->first);
-                                        !r.shadow && span != region_spans_.end())
-                                        holder = r.cursor->site_text(span->second.site);
-                                    else if (r.shadow)
+                                    if (!r.shadow) {
+                                        if (const auto span = region_spans_.find(r.span.base + it->first);
+                                            span != region_spans_.end())
+                                            holder = r.cursor->site_text(span->second.site);
+                                    } else {
                                         for (const auto& [address, shadowed] : shadow_spans_) {
                                             (void)address;
                                             if (shadowed.region.get() != &r || shadowed.offset != it->first) continue;
                                             holder = r.cursor->site_text(shadowed.site);
                                             break;
                                         }
+                                    }
                                     met = fmt::format("{} at {} +{}", holder, it->first, it->second);
                                 }
                             }
@@ -3936,7 +3939,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 --pool.live_blocks;
                 pool_blocks_.erase(block);
             }
-            shadow_forget_locked_(s.base);   // (a measurement kept for it goes with it)
+            shadow_forget_locked_(s.base, false, true);   // (a measurement kept for it goes with it, uncounted)
             stream_uses_.erase(s.base);
             (void)space_.release_span(s);
             out.error = std::current_exception();
@@ -4510,7 +4513,7 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
         //  which has the block's address, always -- is still let go of, so the region ends and reports; its block,
         //  quarantined, is never reused or freed)
         if (free_region_span_locked_(base)) return true;
-        shadow_forget_locked_(base);   // (a measured placement's block, quarantined: its range is let go of)
+        shadow_forget_locked_(base, true);   // (a measured placement's block, quarantined: its range fenced)
         // (the run trace still records the free: the block left its user, whatever happens to its span)
         if (const auto block = pool_blocks_.find(base); block != pool_blocks_.end())
             if (const auto pool = private_pools_.find(block->second.pool); pool != private_pools_.end())

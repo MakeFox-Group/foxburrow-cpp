@@ -1770,7 +1770,9 @@ private:
     void release_if_done_locked_(StageRegion& region) noexcept;
     // A measured placement's pool block gone (freed, unwound, quarantined): its range freed or fenced, its record
     // dropped; then the region released if it was its last.
-    void shadow_forget_locked_(std::uintptr_t base) noexcept;
+    // (`fence`: the range is fenced whatever the record says -- a quarantined block; `unmade`: the block never
+    //  reached a user -- its placement is taken back out of the counts)
+    void shadow_forget_locked_(std::uintptr_t base, bool fence = false, bool unmade = false) noexcept;
     // A shadow region's pending placement kept against the pool block that served it (true: kept).
     bool shadow_place_locked_(StageRegion& r, const std::shared_ptr<StageRegion>& region,
                               std::uintptr_t base) noexcept;

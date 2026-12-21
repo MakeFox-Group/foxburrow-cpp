@@ -3712,7 +3712,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             block.stream = stream;
             ++pool.live_blocks;
             if (pool.region) {
-                if (!shadow_place_locked_(*pool.region, pool.region, block.span.base))
+                // (a stage input's copy is never a pending measured placement)
+                if (foxburrow::plan::StageInputScope::active() ||
+                    !shadow_place_locked_(*pool.region, pool.region, block.span.base))
                     pool.region->note_run_only(block.span.bytes);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
@@ -3972,7 +3974,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             pool.blocks.insert(s.base);
             ++pool.live_blocks;
             if (pool.region && !making) {
-                if (!shadow_place_locked_(*pool.region, pool.region, s.base)) pool.region->note_run_only(s.bytes);
+                if (foxburrow::plan::StageInputScope::active() ||
+                    !shadow_place_locked_(*pool.region, pool.region, s.base))
+                    pool.region->note_run_only(s.bytes);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }

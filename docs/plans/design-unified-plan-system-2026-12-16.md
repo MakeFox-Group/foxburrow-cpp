@@ -2509,10 +2509,22 @@ sim 1): the cursor matched the copy to the first same-size site. A same-card tak
 (the one site where a stage input arrives: copy_stage_tensor, used by the bus's take and the input cache's re-copy):
 `plan::StageInputScope` around the copy; the arena's region never matches an allocation inside one, counted `inputs`
 (StageRunCounts, the run line, GET /plan offsets.run). Not da822025's withdrawn global scope (every host upload,
-which excluded the traced `.to(meta)` uploads): copy_stage_tensor's destination is never a trace's allocation -- a plan
-receives its inputs as harness tensors. Files: plan_offsets.hpp/.cpp, cuda_arena.cpp, http_server.cpp,
-tensor_transfer.cpp. Expected: moss_vae_decode 0 conflicts in cross-card runs, `inputs=1`; every stage whose input
-crosses cards or arrives from the host the same (ltx_image_encode's prepared image among them: (c5c) read again).
+which excluded the traced `.to(meta)` uploads): no plan trace calls copy_stage_tensor -- the trace's input is the
+harness's tensor (T 0), a site the cursor walks past as in a same-card run, where the take makes no allocation -- so
+the copy has no counterpart in the program. Files: plan_offsets.hpp/.cpp, cuda_arena.cpp, http_server.cpp,
+tensor_transfer.cpp. Expected: moss_vae_decode 0 conflicts in cross-card runs, `inputs` >= 1 (allocation calls: a
+retried copy counts twice). (c5c) ltx_image_encode is NOT this class: its image arrives through fb::prepared_input
+(stage_decomposers.cpp, the request's prepared image), traced by meta_input; read at its next run.
+AUDIT (517beafa, sonnet): no CRITICAL/HIGH; Q1 verified (copy_stage_tensor's only callers: stage.cpp take,
+stage_dag.cpp's input-cache re-copy; no trace calls either). MEDIUM F1 (the ltx_image_encode claim) and F2 (the
+comment's "never a trace's allocation": the input site IS a program site; what holds is that the copy has no
+counterpart): FIXED, wording above and in plan_offsets.hpp. LOW F3 (run_only_peak includes inputs' copies): the peak
+is the pool's live bytes beside the region -- other threads' blocks were in it already -- now said in the field's
+comment. LOW F4 (an input copy of the size of a pending measured placement's retry would be taken as that placement):
+FIXED, the pool paths never shadow-place inside a StageInputScope. LOW F5 (inputs counts calls): documented. LOW F6
+(a single-simulation program's input site, now walked past for a host-sourced bus input, might be matched by a later
+same-size allocation): the same as every same-card run today; a reading names it if it occurs. NIT F7 (the class
+between set_stage_cursor's comment and its hooks; field order): FIXED.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

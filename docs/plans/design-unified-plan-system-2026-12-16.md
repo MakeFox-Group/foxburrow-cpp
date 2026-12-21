@@ -2307,6 +2307,24 @@ residual's size (the `before` clone, op 35, or the residual itself) took op 37's
 trace now carries one line per matched allocation after its a-line: `m<kind> <site> <pass>.<body>.<op>` (kind p
 placed, c conflict, u unplanned, f fenced, s another stream; StageRegion::trace_*; unnote drops it with its
 allocation; the trace readers skip it). NEXT: a capture with m-lines; the first misplaced match names the cause.
+**(c5b') READING 6 -- CAUSE FOUND AND FIXED (12-21 07:13-07:22, capture 2 with m-lines, 7 planned runs; traces in
+logs/plan_traces_c5b):** in every 5- and 46-conflict run the step's FIRST allocation of the residual's size -- the
+residual itself, `fb::empty({tokens, dim})`, made before block 0 -- carries `mp 178 0.5.37`: the cursor gave it op
+37, the slot of the first residual made AFTER block 0's walk, and the step's earlier allocations no match at all.
+So at step 0 the cursor already stood past op 36 (block 0's walk) before the forward began: a "blocks" walk of the
+run's had been taken for it. The walk: MOSS's text embedder (2 blocks, `run_blocks`, moss_dit.cpp embed_text). A
+plan's trace embedded every prompt up front, before the step loop (moss_pipeline.cpp's `if (meta)` block: the
+root's two 2-pass "blocks" loops); a RUN embedded each prompt lazily, at its first use -- inside step 0's forward,
+a walk the step body does not have. walk_loop took the next "blocks" loop (op 36, block 0's) for it, and every
+residual-sized match after slid one instance: the `before` clone on op 37's first residual (alive through block
+0: the 46-conflict signature, `blocks 0/1->0 body 10`), the first residual on the uncond's (the 5-conflict one).
+FIX (moss_pipeline.cpp): ONE rule for run and trace -- every prompt the walk embeds is embedded up front, before
+either sampler (the distilled 8-step one embedded lazily too), each embedding living for the stage as before. The
+set is now the walk's exactly, in both: a scheduled branch embeds its schedule's prompts, never the prompt as
+written (the trace embedded that too: it is never used, `pick`), and the negative only where a step guides
+(any_guided_step; the trace's predicate was cfg != 1, which priced a negative no step uses). The guidance
+computation moved up to serve it (sig, cfg, guided, settings, any_guided_step: unchanged). NEXT: build, glucose,
+moss_dit_sample conflicts expected 0 at both signatures.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

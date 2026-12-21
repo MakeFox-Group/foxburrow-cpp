@@ -1953,24 +1953,6 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         return *slot;
     };
     const auto& schedule = hires ? prepared.hires : prepared.base;
-    if (meta) {
-        // The replay walks two steps only; every prompt the full walk embeds
-        // (each embedding lives for the whole stage) is embedded up front so
-        // the trace prices them all.
-        const bool uses_negative = !distilled_request(req) && std::abs(moss_cfg(req) - 1.0f) > 1e-3f;
-        if (prepared.composable) {
-            for (const auto& entry : prepared.composable_prompts) (void)conditioning(entry.second);
-            for (const auto& part : schedule.composed)
-                for (const auto& entry : part) (void)conditioning(entry.second);
-        } else {
-            (void)conditioning(prepared.positive);
-            for (const auto& entry : schedule.positive) (void)conditioning(entry.second);
-        }
-        if (uses_negative) {
-            (void)conditioning(prepared.negative);
-            for (const auto& entry : schedule.negative) (void)conditioning(entry.second);
-        }
-    }
     // (a schedule's prompt at a step; past its last entry, its last prompt: never
     // the prompt as written, whose brackets are not text. `fallback` is the
     // prompt of a branch that has no schedule.)
@@ -2007,6 +1989,36 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         for (const auto& entry : entries) add(entry.second);
         return rest;
     };
+
+    // The release sampler's schedule and guidance (here: the embeddings below follow them).
+    auto sig = moss_schedule(req, hires);
+    const float cfg = moss_cfg(req);
+    const bool guided = std::abs(cfg - 1.0f) > 1e-3f;
+    const auto settings = moss_settings();
+    // Whether any step of the full walk falls inside the guidance interval: the
+    // two-step replay then runs the negative branch, so its peak holds it.
+    bool any_guided_step = false;
+    for (std::size_t i = 0; guided && i + 1 < sig.size(); ++i) {
+        const double fraction = static_cast<double>(i) / static_cast<double>(sig.size() - 1);
+        if (fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high) any_guided_step = true;
+    }
+    // Every prompt the walk embeds, embedded here, before either sampler, in a run as in a plan's trace: each
+    // embedding lives for the whole stage either way, the replay walks a few steps only (it must price them all),
+    // and a run that embedded them at its first step walked the text blocks inside the step loop, a walk the
+    // program does not have there -- the offsets cursor took it for the step's own first block walk and every
+    // later match of the step slid one instance (9.6 (c5b')). A scheduled branch embeds its schedule's prompts,
+    // never the prompt as written (its brackets are not text: `pick`); the negative only where a step guides.
+    const auto embed_branch = [&](const std::vector<std::pair<int, std::size_t>>& entries, std::size_t fixed) {
+        if (entries.empty()) (void)conditioning(fixed);
+        for (const auto& entry : entries) (void)conditioning(entry.second);
+    };
+    if (prepared.composable) {
+        for (std::size_t k = 0; k < prepared.composable_prompts.size(); ++k)
+            embed_branch(composed_schedule(k), prepared.composable_prompts[k].second);
+    } else {
+        embed_branch(schedule.positive, prepared.positive);
+    }
+    if (any_guided_step && !distilled_request(req)) embed_branch(schedule.negative, prepared.negative);
 
     if (!references.empty() && distilled_request(req))
         throw JobFailure(ErrorReason::RequestInvalid,
@@ -2069,17 +2081,6 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     }
 
     // ---- the release sampler (and the flow sampler menu) ----
-    auto sig = moss_schedule(req, hires);
-    const float cfg = moss_cfg(req);
-    const bool guided = std::abs(cfg - 1.0f) > 1e-3f;
-    const auto settings = moss_settings();
-    // Whether any step of the full walk falls inside the guidance interval: the
-    // two-step replay then runs the negative branch, so its peak holds it.
-    bool any_guided_step = false;
-    for (std::size_t i = 0; guided && i + 1 < sig.size(); ++i) {
-        const double fraction = static_cast<double>(i) / static_cast<double>(sig.size() - 1);
-        if (fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high) any_guided_step = true;
-    }
 
     // The reference pictures: every block's keys and values for them, once
     // (inside the adapter scope: the edit LoRA shapes them as it shapes the rest).

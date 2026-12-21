@@ -1487,6 +1487,15 @@ item 6 (the embedder, served only by burrows not yet on this build).
         into the next step meets that step's own at the same offset. FIX (next build): a head-only loop's extra
         passes alternate between its last two planned passes, so instances carried one step forward (the update's
         k = 1) take distinct offsets; read in shadow.
+        **9.6 READING 4 (12-20 23:1x-23:20, glucose on 997783bc, SHADOW, 64 runs):** every SDXL op (text_encode
+        4,543-6,361 matched, vae_decode 192-1,961, vae_encode 143-1,510, denoise_base 50,136-50,196), rrdb (634-635),
+        MOSS text_encode and MOSS vae_decode (7,439-24,729 matched) at 0 conflicts, 0 lost, 0 held; h3_text_encode
+        1 conflict (two 512-byte aten::resize_, (c4)'s kind); MOSS dit_sample still met the sub/mul pair at offset 0:
+        alternating the extra steps over the last two planned passes still lands on the LAST planned pass, the final
+        step, whose update is not carried (the plan reuses its range). FIXED 89b7a08a: a loop of bodies each its own
+        is walked BY ROLE -- the run's first pass on the first planned, its last on the last, the passes between
+        alternating over the planned middle two and ending on the one before the last (n = 4: 0, 1, 2, 1, 2, ..., 2,
+        3); a measured region's report is logged at info (a served region's defects at error).
         AUDIT (3536ec6d): LOW a run loop opened before a planned loop's first pass still lost (fixed: walked
         through); LOW after a planned loop the run did not make, the rest of its body is the pool's (the scan stops
         at a Loop op) -- KEPT: scanning past a planned loop would let one size match skip a loop the run is about to

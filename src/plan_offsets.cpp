@@ -1272,12 +1272,11 @@ void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
     if (j == ops.size()) j = named(f.op, false);
     if (j == ops.size()) return lose("loop " + name + " entered where its body has no loop of that name left");
     const auto node = ops[j].a;
-    if (offsets_->loop_counts.at(node) != passes)
-        return lose("loop " + name + " runs " + std::to_string(passes) + " passes, the offsets' " +
-                    std::to_string(offsets_->loop_counts[node]));
+    if (offsets_->loop_counts.at(node) <= 0 && passes > 0)
+        return lose("loop " + name + " runs " + std::to_string(passes) + " passes, the offsets' none");
     skipped_.fetch_add(planned_from(f, true), std::memory_order_relaxed);
     f.op = static_cast<std::uint32_t>(j + 1);
-    frames_.push_back(Frame{kNoIndex, 0, node});
+    frames_.push_back(Frame{kNoIndex, 0, node, passes});
     passes_.push_back(-1);
 }
 
@@ -1287,12 +1286,26 @@ void StageCursor::walk_pass(std::int64_t pass) {
     auto& f = frames_.back();
     const auto& loop = variant_->program().loops.at(f.loop);
     const auto n = offsets_->loop_counts.at(f.loop);
-    if (pass < 0 || pass >= n)
-        return lose("loop " + loop.name + " pass " + std::to_string(pass) + " outside its count " + std::to_string(n));
+    if (pass < 0 || pass >= f.run)
+        return lose("loop " + loop.name + " pass " + std::to_string(pass) + " outside its count " +
+                    std::to_string(f.run));
+    const auto planned = planned_pass(loop, pass, f.run, n);
+    if (planned != pass) folded_.fetch_add(1, std::memory_order_relaxed);
     skipped_.fetch_add(planned_from(f, false), std::memory_order_relaxed);
-    f.body = loop_body_for(loop, pass, n);
+    f.body = loop_body_for(loop, planned, n);
     f.op = 0;
-    passes_.back() = pass;
+    passes_.back() = planned;
+}
+
+std::int64_t StageCursor::planned_pass(const ProgramLoop& loop, std::int64_t pass, std::int64_t run, std::int64_t n) {
+    if (run == n) return pass;
+    const auto head = std::min<std::int64_t>(loop.head, n);
+    const auto tail = std::min<std::int64_t>(loop.tail, n - head);
+    if (pass < head) return pass;
+    if (pass >= run - tail) return pass - (run - n);          // (the tail, aligned from the end)
+    const auto middle = n - head - tail;
+    if (loop.has_middle && middle > 0) return head + (pass - head) % middle;
+    return std::max<std::int64_t>(head, n - tail) - 1;       // (a head-only loop: its last planned head pass)
 }
 
 void StageCursor::walk_end() {

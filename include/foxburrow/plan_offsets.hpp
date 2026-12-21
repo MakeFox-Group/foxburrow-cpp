@@ -168,9 +168,10 @@ void set_kept_offsets_bytes(std::size_t bytes);
 // (stage_cursor_*), the arena asks it for each execution-pool allocation. Allocation instance k of the run takes the
 // first Alloc op of the simulation at or after the cursor, within kWindow ops of the current body, whose site's
 // bytes are the asked ones; ops skipped are planned instances the run did not make. The scan stops at a Loop op (a
-// loop the run has not entered owns what follows). A loop entered that is not the current body's next one or that
-// runs another count than the program's, a pass outside its count, or an end with no loop open makes the cursor
-// LOST: every later allocation is the pool's.
+// loop the run has not entered owns what follows). A loop whose run count is not the planned one (MOSS's plan walks
+// a few representative sampler steps, its key holds the real count) is walked on planned_pass; a loop with no
+// planned pass, a pass outside its run count, or an end with no loop open makes the cursor LOST: every later
+// allocation is the pool's. 9h's check at the arena keeps any placement a fold gets wrong out of use.
 class StageCursor {
 public:
     static constexpr std::uint32_t kWindow = 64;   // (the resynchronising window measured at 99.2-100%, 12-19)
@@ -197,13 +198,20 @@ public:
     std::uint64_t skipped() const noexcept { return skipped_.load(std::memory_order_relaxed); }
     // (matched instances kept to the stage's end)
     std::uint64_t to_end() const noexcept { return to_end_.load(std::memory_order_relaxed); }
+    // (run passes walked on another planned pass: loops whose run count is not the plan's)
+    std::uint64_t folded() const noexcept { return folded_.load(std::memory_order_relaxed); }
 
 private:
     struct Frame {
         std::uint32_t body = 0;   // the body being walked
         std::uint32_t op = 0;     // the next op of it
         std::uint32_t loop = 0;   // (a pass's frame) its loop node
+        std::int64_t run = 0;     // (a pass's frame) the passes the run's loop makes (its planned count may differ)
     };
+    // The planned pass run pass `pass` of `run` passes follows in a loop planned for `n` (9.6 (c2)): the same pass
+    // when the counts agree; else the head's passes alike, the tail's aligned from the end, a middle's folded onto
+    // the planned middle (the program is periodic there), a head-only loop's extra passes on its last planned one.
+    static std::int64_t planned_pass(const ProgramLoop& loop, std::int64_t pass, std::int64_t run, std::int64_t n);
     void lose(std::string_view why) noexcept;
     void walk_loop(const std::string& name, std::int64_t passes);
     // The planned instances of the frame's body from its next op on (to its next Loop op, or to its end): ones the
@@ -217,7 +225,7 @@ private:
     std::vector<std::int64_t> passes_;
     std::atomic<bool> lost_{false};
     std::string lost_why_;   // (written once, before lost_ is set)
-    std::atomic<std::uint64_t> matched_{0}, skipped_{0}, to_end_{0};
+    std::atomic<std::uint64_t> matched_{0}, skipped_{0}, to_end_{0}, folded_{0};
     std::uint32_t last_site_ = 0;
 };
 

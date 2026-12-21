@@ -2794,7 +2794,7 @@ struct Arena::StageRegion {
     std::uint64_t skipped_before = 0, to_end_before = 0;
     bool lost_before = false;
     // (and when it ended: a region held past its end is reported later, the cursor gone on with the next one)
-    std::uint64_t skipped_at_end = 0, to_end_at_end = 0;
+    std::uint64_t skipped_at_end = 0, to_end_at_end = 0, folded_before = 0, folded_at_end = 0;
     bool lost_at_end = false;
     std::string lost_why;
     std::string held_what;   // (at its end, its live sub-spans: how many, their bytes, the largest by site)
@@ -2830,6 +2830,7 @@ struct Arena::StageRegion {
         auto region = std::make_shared<StageRegion>();
         region->skipped_before = cursor->skipped();
         region->to_end_before = cursor->to_end();
+        region->folded_before = cursor->folded();
         region->lost_before = cursor->lost();
         region->cursor = std::move(cursor);
         region->family = std::move(family);
@@ -2879,6 +2880,7 @@ void Arena::end_region_locked_(StageRegion& r) noexcept {
     r.retired = true;
     r.skipped_at_end = r.cursor->skipped();
     r.to_end_at_end = r.cursor->to_end();
+    r.folded_at_end = r.cursor->folded();
     r.lost_at_end = r.cursor->lost() && !r.lost_before;
     if (r.lost_at_end) {
         try {
@@ -2963,11 +2965,13 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
                             "run_only={} run_only_peak_mib={:.1f} skipped={} other_stream={} other_thread={} "
-                            "fenced={} conflicts={} held={} region_refused={} failed={} lost={}{}", device_, r.family,
+                            "fenced={} conflicts={} held={} region_refused={} folded={} failed={} lost={}{}", device_,
+                            r.family,
                             r.op, static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
                             r.to_end_at_end - r.to_end_before, c.run_only,
                             static_cast<double>(c.run_only_peak_bytes) / 1048576.0, c.skipped, c.other_stream,
-                            c.other_thread, c.fenced, c.conflicts, c.held, c.region_refused, r.failed ? 1 : 0, c.lost,
+                            c.other_thread, c.fenced, c.conflicts, c.held, c.region_refused,
+                            r.folded_at_end - r.folded_before, r.failed ? 1 : 0, c.lost,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict,
                 c.conflicts != 0 || lost || r.failed};
     } catch (...) {

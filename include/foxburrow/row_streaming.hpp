@@ -69,9 +69,12 @@ struct GroupStats {
 // GroupNorm's statistics of a [B, C, H, W] fp32 tensor that `rows(strip)`
 // hands over strip by strip (rows [r0, r1)), so the tensor need never be held
 // whole. One pass, through operators with Meta kernels (at::var_mean has
-// none): each strip's deviations from a per-group shift (the first strip's
-// mean, near the true one, so the subtraction below cancels nothing) are
-// summed, and squared and summed, in fp64. Only strip-sized temporaries.
+// none): each strip, made fp64 once, gives its deviations from a per-group
+// shift (the first strip's mean, near the true one, so the subtraction below
+// cancels nothing), summed, and squared and summed -- all in fp64, every op on
+// one dtype (an op asked to mix or change dtypes copies inside its kernel,
+// where the plan's Meta trace never sees it: 9.6 (c5)). Only strip-sized
+// temporaries.
 template <typename Rows>
 GroupStats group_stats(const Dim& B, const Dim& C, const Dim& H, const Dim& W, const nn::GroupNormImpl& norm,
                        Rows&& rows) {
@@ -84,16 +87,17 @@ GroupStats group_stats(const Dim& B, const Dim& C, const Dim& H, const Dim& W, c
             throw std::logic_error("row_streaming::group_stats: fp32 activations only");
         // (a view: it only splits the channels, so a strip of a held tensor is not copied)
         auto grouped = fb::reshape(strip, {B, G, per_group, s.r1 - s.r0, W});
-        if (!shift.defined()) {
-            shift = grouped.mean({2, 3, 4}, /*keepdim=*/true);
-            sum = fb::zeros({B, G}, strip.options().dtype(at::kDouble));
-            squares = fb::zeros({B, G}, strip.options().dtype(at::kDouble));
-        }
         // (fp64 from the start, made here: a reduction asked for another dtype than its input's copies the whole
         //  input inside its kernel -- ATen make_reduction's self.to(in_dtype), an allocation the Meta trace never
-        //  makes, twice a strip before, which put the plan's walk out of step (9.6 (c5)) -- and one copy here, not
-        //  two, with the deviations exact in fp64)
-        auto deviation = grouped.to(at::kDouble).sub_(shift);
+        //  makes, twice a strip before, which put the plan's walk out of step (9.6 (c5)) -- one copy here, the
+        //  deviations exact; a new tensor, so the in-place ops below never touch the caller's strip)
+        auto deviation = grouped.to(at::kDouble);
+        if (!shift.defined()) {
+            shift = deviation.mean({2, 3, 4}, /*keepdim=*/true);
+            sum = fb::zeros({B, G}, deviation.options());
+            squares = fb::zeros({B, G}, deviation.options());
+        }
+        deviation.sub_(shift);
         sum.add_(deviation.sum({2, 3, 4}, /*keepdim=*/false));
         squares.add_(deviation.square_().sum({2, 3, 4}, /*keepdim=*/false));
     });
@@ -101,7 +105,7 @@ GroupStats group_stats(const Dim& B, const Dim& C, const Dim& H, const Dim& W, c
     const double count = (per_group * H * W).scalar().as_double();
     auto offset = sum.div_(count);                        // E[x - shift]
     auto variance = squares.div_(count).sub_(offset.square()).clamp_min_(0.0);
-    auto mean = fb::view(offset.to(at::kFloat), {B, G, 1, 1, 1}).add_(fb::view(shift, {B, G, 1, 1, 1}));
+    auto mean = fb::view(offset.add_(fb::view(shift, {B, G})).to(at::kFloat), {B, G, 1, 1, 1});
     return {mean, fb::view(variance.add_(norm.eps_).rsqrt_().to(at::kFloat), {B, G, 1, 1, 1})};
 }
 

@@ -2189,6 +2189,14 @@ reduction with a dtype argument in src/ and include/: row_streaming.hpp's two we
 traced stage code (gemma4_model.cpp:198's int32 sum is load-time packing, not traced; train_optimizer sums then
 casts a scalar). WRITTEN 12-21 05:0x; the next reading must show moss_vae_decode's 7,709 shape, moss_init_latent's
 372 and moss_hires_encode's 335 (all 512-byte site-pair conflicts: group_stats) at 0 conflicts.
+AUDIT 26d04365 (Sonnet, 12-21 05:1x): no CRITICAL/HIGH/MEDIUM; the make_reduction claim verified in the header;
+no aliasing (the strip is fp32 by the function's check, so .to(kDouble) always makes a new tensor). LOW (sub_ of
+the fp32 shift from the fp64 deviations: a mixed-dtype op, a possible promote copy of the shift per strip): FIXED --
+the shift is now the first fp64 strip's mean, sum/squares take the deviation's options, every op in the loop on one
+dtype, and the final mean adds the shift in fp64 before the one cast to fp32 (exact where it was rounded). NITs
+(the doc comment still described fp32 deviations; the design text's "one copy instead of two" omitted the fp32
+deviation also removed -- per strip before: an fp32 deviation plus two hidden fp64 copies, three allocations and
+~3 fp32-units peak; now one fp64 copy, ~2 units): FIXED.
 **(c5b) OPEN:** moss_dit_sample's conflicts are carried tensors the run keeps past its program (1472 mul meets 1469
 sub; 1440 meets 122): next, name the carried tensor (the sampler's update) and make its program lifetime the run's.
 

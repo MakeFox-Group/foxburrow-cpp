@@ -270,6 +270,7 @@ private:
     std::vector<std::vector<std::uint32_t>> site_loops_;  // per site: its enclosing loop nodes, outermost first
     std::vector<std::uint8_t> reached_;
     std::map<std::uint32_t, std::int64_t> counts_;
+    std::uint32_t trailing_ = 0;   // (the root's first trailing free: walk)
     std::vector<std::vector<std::pair<std::int64_t, std::int64_t>>> running_;   // (passes_running's, per loop)
     std::vector<std::uint8_t> running_made_;
 
@@ -432,6 +433,14 @@ private:
     void walk(std::uint32_t body) {
         reached_[body] = 1;
         const auto& ops = p_.bodies[body];
+        if (body == kRoot) {
+            // (the root's trailing frees: after its last other op, the stage's end -- its outputs dropped after the
+            //  trace finished, alive past the stage at run; every instance they free is to_end, the pool's)
+            trailing_ = static_cast<std::uint32_t>(ops.size());
+            while (trailing_ > 0 && (ops[trailing_ - 1].kind == ProgramOp::Kind::Free ||
+                                     ops[trailing_ - 1].kind == ProgramOp::Kind::FreeRange))
+                --trailing_;
+        }
         for (std::uint32_t j = 0; j < ops.size(); ++j) {
             const auto& op = ops[j];
             switch (op.kind) {
@@ -565,6 +574,7 @@ private:
             const auto home = ancestor(free_body, shared);
             rule.kind = OffsetRule::Kind::Home;
             rule.depth = shared;
+            rule.to_end = free_body == kRoot && op >= trailing_;
             Home h;
             h.site = site;
             h.body = home;
@@ -810,6 +820,8 @@ private:
     std::size_t place() {
         std::vector<Item*> items;
         for (auto& h : homes_) {
+            // (an instance kept to the stage's end is the pool's at run: it takes no room in the region)
+            if (plan_.rules[h.site][h.rule].to_end) continue;
             for (const auto id : laid_of_body_.at(h.body)) image_body(id, h.made.data(), h.freed.data(), *h.item);
             if (!h.item->spans.empty()) items.push_back(h.item.get());
         }
@@ -865,6 +877,7 @@ private:
         }
         const auto region = pack(items);
         for (auto& h : homes_) {
+            if (plan_.rules[h.site][h.rule].to_end) continue;   // (the pool's: no offset)
             // (a home whose body no pass lays has no instance; one with bytes and no image is a defect, said)
             if (h.item->spans.empty() && h.item->bytes && !laid_of_body_.at(h.body).empty())
                 throw std::logic_error("plan offsets: a home class laid with no image");
@@ -955,8 +968,10 @@ std::size_t OffsetChecker::allocate(std::uint32_t site, std::size_t bytes,
                                     std::span<const std::int64_t> passes) noexcept {
     if (!error_.empty()) return 0;
     try {
-        const auto at = plan_.offset(site, passes);
+        const auto& rule = plan_.rule_at(site, passes);
         ++checked_;
+        if (rule.to_end) return kPool;   // (the pool's at run: not in the region)
+        const auto at = OffsetPlan::offset_by(rule, passes);
         if (!bytes) return at;
         const auto fail = [&](const std::string& why) {
             error_ = "site " + std::to_string(site) + " at " + std::to_string(at) + " +" + std::to_string(bytes) +
@@ -981,7 +996,7 @@ std::size_t OffsetChecker::allocate(std::uint32_t site, std::size_t bytes,
 }
 
 void OffsetChecker::release(std::size_t offset, std::size_t bytes) noexcept {
-    if (!error_.empty() || !bytes) return;
+    if (!error_.empty() || !bytes || offset == kPool) return;
     const auto it = live_.find(offset);
     if (it == live_.end() || it->second != bytes) {
         error_ = "a free of no live instance at " + std::to_string(offset);
@@ -1243,12 +1258,12 @@ void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
     auto& f = frames_.back();
     if (f.body == kNoIndex) return lose("loop " + name + " entered inside a loop before its first pass");
     const auto& ops = p.bodies.at(f.body);
+    // (the body's next loop of this name: a loop of another name before it is one the run did not make -- work
+    //  the trace did that the run took elsewhere, a cache -- and its planned instances are skipped)
     auto j = static_cast<std::size_t>(f.op);
-    while (j < ops.size() && ops[j].kind != ProgramOp::Kind::Loop) ++j;
-    if (j == ops.size()) return lose("loop " + name + " entered where its body has no loop left");
+    while (j < ops.size() && !(ops[j].kind == ProgramOp::Kind::Loop && p.loops.at(ops[j].a).name == name)) ++j;
+    if (j == ops.size()) return lose("loop " + name + " entered where its body has no loop of that name left");
     const auto node = ops[j].a;
-    if (p.loops.at(node).name != name)
-        return lose("loop " + name + " entered where the program's next is " + p.loops[node].name);
     if (offsets_->loop_counts.at(node) != passes)
         return lose("loop " + name + " runs " + std::to_string(passes) + " passes, the offsets' " +
                     std::to_string(offsets_->loop_counts[node]));

@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -48,8 +49,9 @@ struct OffsetRule {
     std::size_t stride = 0;
     std::int64_t copies = 1;
     std::int64_t rotation_base = 0;
-    // (Home at the root, made by complete_rules) instances no free covers: alive to the stage's end (its outputs,
-    // or kept past it); the run serves these from the pool, so the region never outlives its stage (9.3)
+    // (Home) instances alive to the stage's end: no free covers them (complete_rules), or only the root's
+    // trailing frees do (the stage's outputs, dropped after its trace finished; 9.6's first reading); the run
+    // serves these from the pool and the region holds no room for them, so it never outlives its stage
     bool to_end = false;
     // (Rotating) each copy's offset in the region (then `offset` stays 0)
     std::vector<std::size_t> copy_offset;
@@ -97,6 +99,8 @@ std::optional<OffsetPlan> plan_offsets(const PlanVariant& variant, std::uint32_t
 class OffsetChecker {
 public:
     explicit OffsetChecker(const OffsetPlan& plan) : plan_(plan) {}
+    // (an instance kept to the stage's end is the pool's: allocate returns this, release ignores it)
+    static constexpr std::size_t kPool = std::numeric_limits<std::size_t>::max();
     // `passes`: the open loops' passes at the allocation (outermost first). Returns the instance's offset (the
     // replay keeps it for the free).
     std::size_t allocate(std::uint32_t site, std::size_t bytes, std::span<const std::int64_t> passes) noexcept;

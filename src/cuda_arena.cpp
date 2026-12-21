@@ -2798,6 +2798,7 @@ struct Arena::StageRegion {
     bool lost_at_end = false;
     std::string lost_why;
     std::string held_what;   // (at its end, its live sub-spans: how many, their bytes, the largest by site)
+    std::string first_conflict;   // (9h's first: the site placed and the live sub-span its range met)
     Span span{};                     // the region block (empty: not made yet)
     cudaStream_t stream = nullptr;   // its stream: the first matched allocation's
     bool failed = false;             // no further sub-spans (a sub-span or a fence that could not be recorded)
@@ -2967,7 +2968,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             r.to_end_at_end - r.to_end_before, c.run_only,
                             static_cast<double>(c.run_only_peak_bytes) / 1048576.0, c.skipped, c.other_stream,
                             c.other_thread, c.fenced, c.conflicts, c.held, c.region_refused, r.failed ? 1 : 0, c.lost,
-                            lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what,
+                            lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict,
                 c.conflicts != 0 || lost || r.failed};
     } catch (...) {
         return {};
@@ -3425,7 +3426,28 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             } else {
                 const auto region_bytes = r.cursor->offsets().plan.region;
                 if (*at > region_bytes || aligned > region_bytes - *at || StageRegion::meets(r.live, *at, aligned)) {
-                    ++r.counts.conflicts;
+                    if (r.counts.conflicts++ == 0) {
+                        // (the first, said in the run's report: which instance the cursor placed, and which live one
+                        //  holds its range -- an instance the run kept longer than its program, or a match of
+                        //  another op of the same size)
+                        try {
+                            std::string met = "past the region";
+                            if (*at <= region_bytes && aligned <= region_bytes - *at) {
+                                // (the live one under `at`, else the one starting inside the range)
+                                auto it = r.live.upper_bound(*at);
+                                if (it != r.live.begin() && std::prev(it)->first + std::prev(it)->second > *at) --it;
+                                if (it != r.live.end()) {
+                                    const auto span = region_spans_.find(r.span.base + it->first);
+                                    met = fmt::format("{} at {} +{}", span == region_spans_.end() ? std::string("?")
+                                                                      : r.cursor->site_text(span->second.site),
+                                                      it->first, it->second);
+                                }
+                            }
+                            r.first_conflict = fmt::format(" first_conflict=[{} at {} +{} meets {}]",
+                                                           r.cursor->site_text(r.cursor->last_site()), *at, aligned,
+                                                           met);
+                        } catch (...) {}
+                    }
                 } else if (StageRegion::meets(r.fenced, *at, aligned)) {
                     ++r.counts.fenced;
                 } else if (!r.span.empty() && stream != r.stream) {

@@ -30,25 +30,18 @@ at::Tensor reduce_fp32(const at::Tensor& input, int axis,
 
 // The installed CUDA reductions (sum, mean, vector norm) take staging buffers
 // from the allocator besides their output whenever one output is reduced by
-// more than one block (gpu_reduce_kernel's global reduce): up to the input's
-// element count in accumulator-sized elements. A Meta replay of the stock
-// operator declares only the output.
+// more than one block (gpu_reduce_kernel's global reduce: launch_reduce_kernel's
+// buffer and semaphores, Reduce.cuh): up to the input's element count in
+// accumulator-sized elements. The stock operators' Meta kernels, installed
+// below, replay the same buffers in EVERY planning trace (a MetaOperatorPlanning
+// scope): a trace that declared only the output let the run's buffers take the
+// next planned instances of their sizes and put the stage's offsets walk out of
+// step (9.6 (c5d): a strip's mean, its 512-byte semaphores on the next planned
+// 512 bytes). Once an opt-in scope for training steps (the autograd engine sums
+// with the stock operator); inference calls them too (68 call sites), so the
+// rule is the trace's, not the caller's. reduce_tensor plans its own (no stock
+// call on Meta), so nothing is declared twice.
 //
-// Inference code calls reduce_tensor above, which plans those buffers. A
-// training step cannot: the autograd engine itself sums a broadcast operand's
-// gradient back to its shape with the stock operator. While this scope is
-// alive on a planning thread, the stock operators' Meta kernels replay the
-// same buffers (shape and dtype of the result are the stock ones either way).
-class StockReductionMirror {
-public:
-    StockReductionMirror() noexcept;
-    ~StockReductionMirror();
-    StockReductionMirror(const StockReductionMirror&) = delete;
-    StockReductionMirror& operator=(const StockReductionMirror&) = delete;
-private:
-    bool previous_;
-};
-
 // Called once at boot, beside install_meta_operator_planning.
 void install_meta_reduction_planning();
 }

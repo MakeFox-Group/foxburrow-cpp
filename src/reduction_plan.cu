@@ -293,8 +293,6 @@ at::Tensor reduce_tensor(const at::Tensor& input, int axis,
 }
 namespace {
 
-thread_local bool mirror_stock_reductions = false;
-
 // A structured operator's own Meta function, with its output created the way
 // the generated Meta kernel creates it: shape and dtype are the stock ones by
 // construction.
@@ -335,7 +333,7 @@ at::TensorIterator stock_iterator(const at::Tensor& self, const at::Tensor& outp
 void replay_stock_reduction(const at::Tensor& self, const at::Tensor& output,
                             at::OptionalIntArrayRef dim, bool keepdim) {
     auto* scope = MetaOperatorPlanningScope::current();
-    if (!scope || !mirror_stock_reductions || fb::numel(self) == 0 || fb::numel(output) == 0) return;
+    if (!scope || fb::numel(self) == 0 || fb::numel(output) == 0) return;
     const auto in = self.scalar_type(), out = output.scalar_type();
     const bool low_precision = in == at::kHalf || in == at::kBFloat16;
     const auto read_dtype = (low_precision && out == at::kFloat) || in == out ? in : out;
@@ -381,11 +379,6 @@ at::Tensor vector_norm_meta(const at::Tensor& self, const at::Scalar& ord, at::O
 }
 
 }  // namespace
-
-StockReductionMirror::StockReductionMirror() noexcept : previous_(mirror_stock_reductions) {
-    mirror_stock_reductions = true;
-}
-StockReductionMirror::~StockReductionMirror() { mirror_stock_reductions = previous_; }
 
 void install_meta_reduction_planning() {
     static auto implementation = std::make_unique<torch::Library>(torch::Library::IMPL,

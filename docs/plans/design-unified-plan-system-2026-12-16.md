@@ -2452,6 +2452,22 @@ row_stats pass 0, group_stats' first strip): `alloc 360 .. 363; alloc 364; free 
 is `deviation.sum(...)`'s result, 365 `deviation.square_().sum(...)`'s, each a temporary freed at its statement's
 end; the run holds its 364-matched allocation while 365 is placed. Not settled by reading (which run allocation
 took 364's slot, or an unmatch refused): capture 3 running (plan_trace_dir one boot, logs/plan_traces_c5d, m-lines).
+**(c5d) READING 3 -- CAUSE FOUND AND FIXED (12-21 08:55-08:57, capture 3, 35702568's run trace, m-lines):**
+`a75497472 mp 360` (the fp64 strip), `a512 mp 361` (shift = mean: the output), `a4096` (no match) and `a512 mp 362`
+-- the MEAN'S OWN global-reduction staging, buffer (4,096) and semaphores (512), which the trace never made; the
+semaphores' range was free, so the cursor placed them on the next planned 512 bytes, `sum`'s zeros (362): every
+512 after slid one (`mp 363` the run's sum, `mp 364` its squares -- held for the loop -- then the first
+`deviation.sum(...)` met it: `mu 365` x3, `mc 365`). The workspace rule (9h''') catches a workspace only when its
+matched range meets the latest placement; one that lands on a free planned range is invisible to any run-side
+rule. The plan must make it. The plan system had the mechanism: the stock sum/mean/vector_norm Meta kernels
+(reduction_plan.cu install_meta_reduction_planning) replay the installed CUDA reduction's staging inside a
+"reduction" operator use -- but only under an opt-in StockReductionMirror, made for training steps (4ba067a0: the
+autograd engine sums with the stock operator) on the premise that inference calls reduce_tensor; it does not (68
+stock reductions outside training: group_stats, s3_dit, zimage, unet, regional, cosmos ...). FIX (one rule, the
+trace's): the mirror is unconditional in every planning trace (MetaOperatorPlanningScope); StockReductionMirror and
+its six scopes (train_stages x5, h3_vdn) deleted; reduce_tensor's Meta path makes no stock call, so nothing is
+declared twice. sum() / mean() without dims decompose to the dim overloads (CompositeExplicitAutograd), covered.
+NOT covered (other reduction kernels with global staging, if any: amax/max/var/std/argmax): a reading names them.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

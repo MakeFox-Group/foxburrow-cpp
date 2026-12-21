@@ -973,9 +973,6 @@ void train_step(const TrainOptimizerSpec& optimizer, const TrainState& layout,
     train::DeviceState& state, const std::unordered_map<std::string, const void*>& modules,
     c10::ScalarType dtype, const StepInputs& inputs, const StepObjective& objective) {
     if (inputs.size() < kStepCommon) throw std::logic_error("a training step is missing its common inputs");
-    // The stock reductions a step runs (the engine's own included) take
-    // staging storage on the card; a replay declares it.
-    StockReductionMirror reductions;
     if (training_tuning().step_digest && !inputs[kStepClean].is_meta()) {
         // [training] step_digest: the step's forward and backward run three
         // times from the same state and inputs. The digests say whether two
@@ -3820,7 +3817,6 @@ public:
             // (the operators of a training step, nothing recorded: see above)
             train::DeterministicScope deterministic(params.deterministic);
             train::StageThreadAutograd training_operators;
-            StockReductionMirror reductions;
             MetaAllocationTraceScope trace(512, true);
             MetaOperatorPlanningScope operators(card.cuda_index(), plan,
                 fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
@@ -3927,7 +3923,6 @@ private:
         // (the operators of a training step, nothing recorded: see above)
         train::DeterministicScope deterministic(params.deterministic);
         train::StageThreadAutograd training_operators;
-        StockReductionMirror reductions;
         train::DeviceState state;
         train::AdapterTable table;
         if (!baseline_) {
@@ -5061,7 +5056,6 @@ public:
                 // SdxlTrainValidateStage's notes)
                 train::DeterministicScope deterministic(params.deterministic);
                 train::StageThreadAutograd training_operators;
-                StockReductionMirror reductions;
                 train::DeviceState device;
                 train::AdapterTable table;
                 if (!baseline_) {
@@ -5159,7 +5153,6 @@ private:
         // SdxlTrainValidateStage's notes)
         train::DeterministicScope deterministic(params.deterministic);
         train::StageThreadAutograd training_operators;
-        StockReductionMirror reductions;
         train::DeviceState state;
         train::AdapterTable table;
         if (!baseline_) {

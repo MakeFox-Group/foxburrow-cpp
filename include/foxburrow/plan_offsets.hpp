@@ -192,7 +192,7 @@ public:
     StageCursor(std::shared_ptr<const PlanVariant> variant, std::shared_ptr<const StageOffsets> offsets);
     // The region offset of the next allocation of `aligned` bytes; none: run-only (no planned op matches, the
     // cursor is lost, or the op's instances live to the stage's end: those are the pool's, so the region never
-    // outlives its stage). `input`: the allocation is a stage input arriving (StageInputScope), matched to the
+    // outlives its stage). `input`: the allocation is a stage input arriving (StageAllocation::Input), matched to the
     // program's input sites only (fb::meta_input's, ProgramSite::input), and only past other input sites: a
     // program site before it ends the search (an input arriving never carries the cursor over the program's own
     // allocations), the input the pool's. An input site a run does not allocate (an input already on the card) is
@@ -305,7 +305,8 @@ void stage_cursor_begin_loop(const std::string& name, std::int64_t passes) noexc
 void stage_cursor_begin_pass(std::int64_t pass) noexcept;
 void stage_cursor_end_loop() noexcept;
 // What a stage thread's allocation is to its program, when it is not the program's own (StageAllocationScope; RAII,
-// nesting -- the innermost wins -- on the allocating thread):
+// nesting, on the allocating thread: the innermost wins, except that inside OffProgram everything stays
+// OffProgram -- an input copied within off-program work is that work's, never walked on the cursor):
 // - Input: a stage input arriving, the run side of a plan's fb::meta_input -- copy_stage_tensor's destination (the
 //   bus's take, the input cache's re-copy) and fb::prepared_input's upload. The cursor matches it to the program's
 //   input sites only (StageCursor::match); with no input site in the cursor's simulation (a trace whose inputs are
@@ -338,8 +339,8 @@ struct StageRunCounts {
     std::uint64_t refused = 0;       // offsets that could not be made
     std::uint64_t matched = 0;       // allocations served from the region
     std::uint64_t run_only = 0;      // allocations of a run with offsets served from the pool
-    // (the largest of any one run: the pool's live bytes beside the region -- run-only allocations, inputs' copies
-    //  and other threads' blocks alike)
+    // (the largest of any one run: the pool's live bytes beside the region -- run-only allocations, inputs' copies,
+    //  off-program work (a MOSS merge's) and other threads' blocks alike)
     std::uint64_t run_only_peak_bytes = 0;
     std::uint64_t lost = 0;          // runs whose cursor was lost
     // (matched ranges past the region's end, or held by an instance other than the region's latest placement, or
@@ -350,7 +351,7 @@ struct StageRunCounts {
     std::uint64_t unplanned = 0;
     std::uint64_t inputs = 0;        // a stage input's arrivals (StageAllocation::Input; calls, retries again)
     std::uint64_t off_program = 0;   // allocations of work outside the traced program (StageAllocation::OffProgram)
-    // (program allocations matched to an input site: an upload outside a StageInputScope whose trace makes it with
+    // (program allocations matched to an input site: an upload outside an Input scope whose trace makes it with
     //  fb::meta_input -- a site to move to fb::prepared_input / an input scope, 9.6 (c5f)'s sweep)
     std::uint64_t unscoped_inputs = 0;
     std::uint64_t other_stream = 0;  // allocations on another stream than the region's (the pool's)

@@ -3753,7 +3753,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             block.stream = stream;
             ++pool.live_blocks;
             if (pool.region) {
-                // (work outside the traced program is no measured placement and no retry: the cursor's state stays)
+                // (work outside the traced program is no measured placement and no retry: the cursor's state stays;
+                //  another thread's is neither either -- shadow_place_locked_ and the clear below test the thread)
                 const bool off = foxburrow::plan::StageAllocationScope::current() ==
                                  foxburrow::plan::StageAllocation::OffProgram;
                 if (off || !shadow_place_locked_(*pool.region, pool.region, block.span.base))

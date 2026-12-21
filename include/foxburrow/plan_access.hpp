@@ -161,7 +161,7 @@ at::Tensor meta_input(const at::Tensor& like, const Shape& sizes);
 at::Tensor prepared_input(const at::Tensor& host, const at::Device& device, const Shape& sizes);
 // The run side of a stage input whose plan builds its Meta phantom elsewhere (fb::meta_input in the family's
 // resource plan, carried in the traced request): `host` uploaded to `device` as an input ARRIVING
-// (plan::StageInputScope), which the stage's cursor matches to the program's input site. The upload is the input
+// (plan::StageAllocation::Input), which the stage's cursor matches to the program's input site. The upload is the input
 // itself, in the input's own dtype: a cast the plan makes after its meta_input is the stage's, on the card.
 at::Tensor arriving_input(const at::Tensor& host, const at::Device& device);
 // The tensor on Meta with its own sizes and strides (undefined: undefined): an exact trace's copy of a job's

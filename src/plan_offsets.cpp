@@ -1427,7 +1427,8 @@ namespace {
 thread_local StageAllocation t_allocation = StageAllocation::Program;
 }  // namespace
 StageAllocationScope::StageAllocationScope(StageAllocation kind) noexcept : previous_(t_allocation) {
-    t_allocation = kind;
+    // (off-program work is wholly so: a scope inside it never makes its allocations the cursor's)
+    if (previous_ != StageAllocation::OffProgram) t_allocation = kind;
 }
 StageAllocationScope::~StageAllocationScope() { t_allocation = previous_; }
 StageAllocation StageAllocationScope::current() noexcept { return t_allocation; }

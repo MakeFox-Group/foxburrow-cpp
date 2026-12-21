@@ -2492,6 +2492,12 @@ before) or OffProgram (never matched, never run-only, the cursor's retry/shadow 
 OffProgram. Files: plan_offsets.hpp/.cpp, cuda_arena.cpp, http_server.cpp, tensor_transfer.cpp, plan_access.cpp,
 moss_pipeline.cpp. Expected: those lines read matched 0, run_only 0, off_program 6,300 / 8,514. (The merge's pool
 counts as the stage's first region, `stages`; the sampler's region after it is the same stage's second: unchanged.)
+AUDIT (7b848371, sonnet): nothing above LOW; the merge's allocations all inside the scopes (cold_load on the
+stage's thread; publish's pull-back host-side), Meta planning untouched (the arena alone reads the kind), the
+placeholders 26/26. LOW -- run_only_peak counts off-program blocks: the peak is the pool's live bytes beside the
+region (other threads' and inputs' already) -- said in its comment. LOW -- an Input scope inside OffProgram would
+have walked the cursor (innermost wins): FIXED, OffProgram is sticky. NITs (stale StageInputScope names, the pool
+paths' thread test): FIXED.
 READ (plan_eval_bench --offsets/--sites on the stored key c2732ef9..., 12-21 15:0x): draft 0 (resident) serves
 sim 1 -- the load AND the forward (2,726 rules, 6,145 instances; h3_resource_plan.cpp's `trace` scope), so the
 load's scratch IS planned in the cursor's simulation; draft 1/2 (streamed) serve sim 2 (forward_trace: 1,326 rules,

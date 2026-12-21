@@ -2047,7 +2047,8 @@ torch::Tensor SDXLPipeline::initial_vae_encode_only(const GenerateParams& req) {
     HandleScope handles{this};
     if (!req.prepared_inpaint || !req.prepared_inpaint->encode_image.defined())
         throw std::logic_error("initial VAE stage has no prepared input pixels");
-    const auto image = transfer_prepared_tensor(req.prepared_inpaint->encode_image.to(inference_dtype()), device());
+    // (the prepared pixels arrive as the plan's meta_input makes them; the cast is the card's, as traced)
+    const auto image = fb::arriving_input(req.prepared_inpaint->encode_image, device()).to(inference_dtype());
     return sdxl_vae_encode_to_latent(*this, image, inference_dtype(), req.vae_tile_overlap,
         {ComponentKind::VAE});
 }

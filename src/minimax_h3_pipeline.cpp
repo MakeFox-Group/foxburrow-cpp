@@ -1083,19 +1083,20 @@ torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
     // first; the sampler splits them by each pack's row count.
     const auto encode_pass = [&](const PreparedH3Inputs& pass) {
         for (const auto& frame : pass.keyframes) {
-            auto z = vae->encode(transfer_prepared_tensor(frame, device_));
+            // (each input arrives as the plan's plan_input makes it; the casts are the card's, as traced)
+            auto z = vae->encode(fb::arriving_input(frame, device_));
             auto r = minimax_h3_patchify_video(z.to(torch::kFloat32), dcfg);
             if (aug < 1.0) {
-                auto n = transfer_prepared_tensor(pass.condition_noise.to(r.scalar_type()), r.device());
+                auto n = fb::arriving_input(pass.condition_noise, r.device()).to(r.scalar_type());
                 r = r * aug + n * (1.0 - aug);
             }
             rows.push_back(r);
         }
         for (std::size_t i = 0; i < pass.references.size(); ++i) {
-            auto z = vae->encode(transfer_prepared_tensor(pass.references[i], device_));
+            auto z = vae->encode(fb::arriving_input(pass.references[i], device_));
             auto r = minimax_h3_patchify_video(z.to(torch::kFloat32), dcfg);
             if (aug < 1.0) {
-                auto n = transfer_prepared_tensor(pass.reference_noise.at(i).to(r.scalar_type()), r.device());
+                auto n = fb::arriving_input(pass.reference_noise.at(i), r.device()).to(r.scalar_type());
                 r = r * aug + n * (1.0 - aug);
             }
             rows.push_back(r);

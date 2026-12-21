@@ -2606,6 +2606,16 @@ cross-card run (`inputs=1`, matched 71,645) 0; ltx_image_encode `inputs=1` 0; mo
 SDXL vae_encode 1 (1 of 6 runs) -- the sweep's first two sites. (c5e) and (c5f) CLOSED but for the sweep below.
 - [ ] **(c5f) SWEEP:** every op with `unscoped_inputs` > 0 in a reading: its upload site to fb::prepared_input or a
   StageInputScope; then StageCursor::match never gives a program allocation an input site.
+  SWEEP 1 (12-21 12:3x): `fb::arriving_input(host, device)` (plan_access): the run side of an input whose plan
+  builds its phantom elsewhere -- the upload, in the input's own dtype, inside a StageInputScope; fb::prepared_input's
+  run side is it (one path). Sites: (a) h3_image_encode (minimax_h3_pipeline.cpp stage_image_encode): keyframes and
+  references uploaded plainly, and each noise CAST ON THE HOST then uploaded, where the plan (h3_resource_plan.cpp
+  388-397) makes plan_input(noise) then `.to(row dtype)` on the card -- the run's one allocation took the input site
+  of the cast's size: now each arrives (arriving_input) and the noise is cast on the card, as traced. (b) SDXL
+  vae_encode (pipeline.cpp initial_vae_encode_only): `encode_image.to(inference dtype)` on the host, then uploaded,
+  where the plan makes meta_input(source).to(inference dtype) -- now the prepared fp32 pixels arrive and the card
+  casts (the upload is the fp32 picture, 4 bytes a channel where it was 2: ~6 MiB more a 1024^2 encode, beside the
+  encode itself nothing; the plan and the run the same program). Expected: unscoped_inputs 0 on both ops.
 NIT F3 (the peak counts inputs, run_only does not): as documented.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

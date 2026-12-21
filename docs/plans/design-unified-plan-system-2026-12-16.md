@@ -2409,7 +2409,8 @@ encode()). Its position ids (`position_ids.to(kFloat32)`: a traced fp32 allocati
 vision tower's re-transfer of patches already on the card (a no-op on both sides) were already alike. The two
 smaller run-only allocations near the end (3,072 / 11,264 bytes) are read at the next capture if they remain.
 SWEEP OWED: every stage's transfer_prepared_tensor call whose trace source is a Meta phantom (the audit's list:
-the H3 prepared pieces; LTX/MOSS sites guarded by `meta ? to : transfer` are already alike). AUDIT (bc0af6f6, sonnet): HIGH -- the positions were NOT
+the H3 prepared pieces; LTX/MOSS sites guarded by `meta ? to : transfer` are already alike).
+AUDIT (bc0af6f6, sonnet): HIGH -- the positions were NOT
 alike: they are fp32 already (preprocess: arange(L, kFloat32)), so the helper's `.to(kFloat32)` is a no-op and the
 trace made nothing where the run uploaded (the leftover 3,072 bytes): FIXED, `upload(prepared.positions)` before
 minimax_h3_mrope (its cast and transfer then no-ops both sides). MEDIUM -- the patches were cast before the upload:

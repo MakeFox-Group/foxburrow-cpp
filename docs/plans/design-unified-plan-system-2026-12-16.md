@@ -2354,6 +2354,14 @@ LOW (at() on an empty walk threw out_of_range, guarded only by its callers): FIX
 it. LOW (the embedding order is now the branches' then the negative's): run and trace share it; a new build id empties
 the plan store, so no older program is matched against it -- no action. NIT (stale comment at composed_schedule):
 FIXED. NIT (moss_pipeline.cpp lines over 120 columns): pre-existing, not this work's lines -- left.
+**(c5b) and (c5b') CLOSED -- READING 7 (12-21 07:34-07:49, glucose on a40da804, its own log): moss_dit_sample 4
+planned runs at four shapes: matched 59,216 / 71,969 / 73,180 / 74,391, run_only 28 / 22 / 22 / 22, conflicts 0,
+unplanned 0, lost 0.** Against this morning's build (44fb45d1): ~49k matched, ~26k run-only, ~23k conflicts a run.
+The same boot: moss_text_encode, moss_vae_decode (19,789 and 7,439 shapes), moss_init_latent, h3_dit_sample
+(131,870 and 48,383 matched), h3_vae_decode (1,053,789), h3_image_encode: 0 conflicts. Left, already items: the
+6,300-run-only moss_dit_sample path (no plan_repeat: with the h3_audio_decode no-match, below), h3_text_encode's one
+conflict + one unplanned (`site 3239 aten::resize_ +512 meets site 3236 aten::resize_ +512, placed 1 before`: two
+512-byte resize_ instances in one root body, read next), (c5c), (c5d).
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

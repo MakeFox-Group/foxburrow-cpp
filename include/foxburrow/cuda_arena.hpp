@@ -1776,11 +1776,6 @@ private:
     // A shadow region's pending placement kept against the pool block that served it (true: kept).
     bool shadow_place_locked_(StageRegion& r, const std::shared_ptr<StageRegion>& region,
                               std::uintptr_t base) noexcept;
-    // The stage cursor's next placement for an allocation of `aligned` bytes (none: run-only). (9h''': a placement
-    // an instance already put back once holds -- that put-back was its planned instance after all, kept past its
-    // program, not a workspace -- is a conflict, and the cursor, owed that site, places this allocation on its
-    // next: the walk stays in step with the run.)
-    std::optional<std::size_t> match_region_locked_(StageRegion& r, std::size_t aligned) noexcept;
     // The region block given back (to its pool's cache or behind its streams' events) and its run reported (the
     // report's line returned, for the caller to log after the lock).
     RegionReport release_region_locked_(StageRegion& region) noexcept;

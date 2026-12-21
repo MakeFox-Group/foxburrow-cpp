@@ -2815,14 +2815,9 @@ struct Arena::StageRegion {
     struct LiveRange {
         std::size_t bytes = 0;
         std::uint32_t site = 0;   // (the program site whose instance holds it)
-        // (9h''': a match it held was put back once -- a workspace's moment; a second it holds is the run keeping
-        //  it past its program, a conflict, so a long-lived instance never holds the cursor; freed, it goes)
-        enum class PutBack : std::uint8_t {
-            none,
-            once,   // (a match it held put back: a workspace, or its first sight of a kept instance)
-            owed,   // (a second held: the put-back was the planned instance after all, its site now passed)
-        } put_back = PutBack::none;
+        std::uint64_t placement = 0;   // (its place in the region's placements, 1 the first: 9h''')
     };
+    std::uint64_t placements = 0;   // (placements made: the latest's number)
     std::pmr::map<std::size_t, LiveRange> live{&nodes};       // offset -> its live sub-span
     std::pmr::map<std::size_t, std::size_t> fenced{&nodes};   // offset -> bytes: another stream used them
     // A match the cursor consumed that the pool served: the same size's next allocation is its retry (the caller's
@@ -2996,21 +2991,6 @@ void Arena::shadow_forget_locked_(std::uintptr_t base, bool fence, bool unmade) 
     release_if_done_locked_(r);
 }
 
-std::optional<std::size_t> Arena::match_region_locked_(StageRegion& r, std::size_t aligned) noexcept {
-    const auto at = r.cursor->match(aligned);
-    if (!at) return at;
-    const auto region_bytes = r.cursor->offsets().plan.region;
-    if (*at > region_bytes || aligned > region_bytes - *at) return at;
-    const auto holder = StageRegion::met(r.live, *at, aligned);
-    const auto placed = r.cursor->last_site();
-    if (holder == r.live.end() || holder->second.put_back != StageRegion::LiveRange::PutBack::once ||
-        holder->second.site == placed)
-        return at;
-    holder->second.put_back = StageRegion::LiveRange::PutBack::owed;
-    r.note_met(false, placed, *at, aligned, &*holder);
-    return r.cursor->match(aligned);
-}
-
 bool Arena::shadow_place_locked_(StageRegion& r, const std::shared_ptr<StageRegion>& region,
                                  std::uintptr_t base) noexcept {
     // (the stage thread's own allocation only: another thread's block is not the placement's)
@@ -3022,12 +3002,14 @@ bool Arena::shadow_place_locked_(StageRegion& r, const std::shared_ptr<StageRegi
                                                     false, false}).second)
             throw std::logic_error("a measured block kept twice");
         try {
-            if (!r.live.emplace(r.shadow_at, StageRegion::LiveRange{r.shadow_bytes, r.cursor->last_site()}).second)
+            if (!r.live.emplace(r.shadow_at, StageRegion::LiveRange{r.shadow_bytes, r.cursor->last_site(),
+                                                                    r.placements + 1}).second)
                 throw std::logic_error("a measured range kept twice");
         } catch (...) {
             shadow_spans_.erase(base);
             throw;
         }
+        ++r.placements;
         ++r.counts.matched;
         return true;
     } catch (...) {
@@ -3546,7 +3528,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             } else if (r.unserved == aligned) {
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
                 shadowed = r.shadow_pending;   // (a shadow placement's retry: still that placement)
-            } else if (const auto at = match_region_locked_(r, aligned); !at) {
+            } else if (const auto at = r.cursor->match(aligned); !at) {
                 // (an op kept to the stage's end was consumed: its retry must not take the next op)
                 if (r.cursor->to_end() != to_end_before) r.unserved = aligned;
             } else {
@@ -3555,21 +3537,18 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 const auto live_end = r.live.end();
                 const auto holder = past_end ? live_end : StageRegion::met(r.live, *at, aligned);
                 if (past_end || holder != live_end) {
-                    // (a range past the region's end is the plan's defect; one the placed site's own earlier
-                    //  instance holds is the run keeping an instance past its program -- a defect too, and the
-                    //  cursor goes on; one another site's instance holds says this allocation is not the planned
-                    //  instance -- a kernel's own workspace, made while the op's output lives (CUDA's reductions:
-                    //  Reduce.cuh's buffer and semaphores), which the Meta trace never makes -- so the cursor is put
-                    //  back for the instance still to come, and the pool serves this one -- once per holding
-                    //  instance: one already put back holds a re-matched one here only (match_region_locked_
-                    //  counted the first a conflict and re-matched) -- a conflict, the cursor on)
+                    // (9h''': a range past the region's end is the plan's defect. A live range the region's LATEST
+                    //  placement holds, another site's, says this allocation is not the planned instance but a
+                    //  kernel's own workspace -- CUDA's reductions (Reduce.cuh) allocate buffer and semaphores
+                    //  right after the op's output, while it lives, and the Meta trace makes neither -- so the
+                    //  cursor is put back for the instance still to come and the pool serves this one. Any other
+                    //  holder -- an older instance, or the placed site's own -- is the run keeping an instance past
+                    //  its program: a conflict, a defect, and the cursor goes on.)
                     const auto placed = r.cursor->last_site();
                     // (an unmatch the cursor cannot make -- no match to undo, lost, nested, its frame moved --
                     //  leaves it gone on: a conflict)
                     const bool unplanned = !past_end && holder->second.site != placed &&
-                                           holder->second.put_back == StageRegion::LiveRange::PutBack::none &&
-                                           r.cursor->unmatch();
-                    if (unplanned) holder->second.put_back = StageRegion::LiveRange::PutBack::once;
+                                           holder->second.placement == r.placements && r.cursor->unmatch();
                     r.note_met(unplanned, placed, *at, aligned, past_end ? nullptr : &*holder);
                 } else if (StageRegion::meets(r.fenced, *at, aligned)) {
                     ++r.counts.fenced;
@@ -3597,7 +3576,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                         region_spans_.emplace(base, RegionSpan{pit->second.region, *at, aligned,
                                                                   r.cursor->last_site(), false, false});
                         try {
-                            r.live.emplace(*at, StageRegion::LiveRange{aligned, r.cursor->last_site()});
+                            r.live.emplace(*at, StageRegion::LiveRange{aligned, r.cursor->last_site(),
+                                                                       r.placements + 1});
+                            ++r.placements;
                         } catch (...) {
                             region_spans_.erase(base);
                             throw;
@@ -4006,8 +3987,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             region_spans_.emplace(base, RegionSpan{making, making_offset, making_bytes,
                                                         making->cursor->last_site(), false, false});
             try {
-                making->live.emplace(making_offset,
-                                     StageRegion::LiveRange{making_bytes, making->cursor->last_site()});
+                making->live.emplace(making_offset, StageRegion::LiveRange{making_bytes, making->cursor->last_site(),
+                                                                           making->placements + 1});
+                ++making->placements;
             } catch (...) {
                 region_spans_.erase(base);
                 throw;

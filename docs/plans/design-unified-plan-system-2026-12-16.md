@@ -2136,6 +2136,24 @@ allocation counted a conflict twice if its re-match is held too; the cursor's ma
 DOCUMENTED at StageRunCounts::conflicts and unmatch() -- the report uses the region's own counts.matched, never the
 cursor's. LOW (stale comments, cuda_arena.cpp and plan_offsets.hpp): FIXED. LOW (straddled holders): accepted, as
 recorded. NIT (note_met's local `met` shadowing StageRegion::met): renamed holder_text.
+**9h''' SHADOW READING (12-21 04:12-04:4x, glucose on 7d3e6875):** moss_vae_decode 6 runs (14,849-32,152 matched),
+moss_text_encode, gemma4_vision, rrdb: 0 conflicts, 0 unplanned. moss_dit_sample 3 runs: matched ~47k (pre-9h'
+~65k), CONFLICTS ~26,000 (pre-9h' ~10,900), unplanned ~70; moss_dit_sample_hires: 10,056 conflicts; moss_hires_
+encode 335 (first: site 17 meets site 16, 512 bytes -- the reduction shape again). The put-back/owed bookkeeping
+re-matches on every first block of a kept instance, and MOSS's carried tensors (first: 1549's 84 MB range met by
+1526's 42 MB sub, another size) overlap several planned sites each: every re-match consumes a site the run's real
+instance then misses -- the walk falls further behind, not back in step. FOUR rules (9h', the twice-running site,
+the held site, put-back/owed) each traded one case for another: the discriminator was wrong, not its bookkeeping.
+DECISION 9h''' (final, replacing all of them): the fact Reduce.cuh fixes -- a kernel's workspace is allocated
+RIGHT AFTER its op's output, while that output lives -- is the discriminator: a matched range held by the region's
+LATEST placement (another site's) is a workspace, unmatched (`unplanned`); held by any OLDER instance (or the placed
+site's own), a conflict and the cursor on -- exactly the pre-9h' rule for every kept-instance case, so MOSS's
+carried tensors cost what they did, while the workspace case is fixed. Each LiveRange holds its placement number
+(StageRegion::placements counts them: the served sub-span, the making path, the shadow placement); no state in the
+cursor, no marks, no re-match: match_region_locked_ and PutBack are removed. A workspace whose output was not placed
+(run-only) meets no live range at all and is matched as before (audit 994ae38c F3's design limit). WRITTEN 12-21
+04:5x; the next reading must show moss_dit_sample back at ~65k matched / ~11k conflicts and moss_hires_encode's 335
+(and, when it runs, the 7,709-matched moss_vae_decode shape's 834) gone to a few unplanned.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

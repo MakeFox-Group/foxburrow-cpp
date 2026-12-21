@@ -1384,18 +1384,18 @@ item 6 (the embedder, served only by burrows not yet on this build).
         rewritten plan kept its source (fixed), the skipped-instance loop three times (one helper); NIT evaluate_core
         made private, a no-op clear removed, `served` moved. All in fca147e9.
       - 9 CODE, in order (each crossed off as written):
-        - [ ] 9.1 a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
+        - [x] 9.1 (WRITTEN 9e3648a3: PlanVariant::draft_sim reads it from the workspace field's Pool atom) a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.
-        - [ ] 9.2 `RunProgram` (plan_offsets.hpp): per body the simulation's Alloc ops (site, aligned bytes) and
+        - [x] 9.2 (WRITTEN 9e3648a3/fca147e9 as StageOffsets + StageOffsetsSource::cursor(), made at the stage's start and kept per run key, decision 9a refined; the per-key proof replaced by 9h) `RunProgram` (plan_offsets.hpp): per body the simulation's Alloc ops (site, aligned bytes) and
           Loop ops (node), per loop its name and geometry; `StageOffsets` = OffsetPlan + RunProgram; made with the
           answer's numbers for every fresh memo key, checked by its every-pass replay (OffsetChecker), carried as
           StageResourcePlan::offsets; a failed check refuses them for that key (counted, said).
-        - [ ] 9.3 `StageCursor` (plan_offsets.cpp): begin_loop(name) / begin_pass(p) / end_loop() / match(bytes)
+        - [x] 9.3 (WRITTEN 9e3648a3/fca147e9; begin_loop also checks the run's pass count) `StageCursor` (plan_offsets.cpp): begin_loop(name) / begin_pass(p) / end_loop() / match(bytes)
           -> offset or none; lost state; counters. plan_repeat calls the thread-local cursor's hooks.
-        - [ ] 9.4 the arena: the execution pool with offsets takes one region span at its first allocation;
+        - [x] 9.4 (WRITTEN fca147e9/c83208d4 per 9.4's DESIGN (1)-(9); events (decision 5) deferred to 9.6's measurement of `fenced`/`other_stream`) the arena: the execution pool with offsets takes one region span at its first allocation;
           matched allocations are sub-spans; frees return ranges; stream_uses_ of a sub-span; events on free for
           other streams, waits on overlap (decision 5); run-only to the pool path; the region retires with the pool.
-        - [ ] 9.5 GET /plan `offsets.run` per op; `[plan-offsets-run]` line per stage at retirement (matched,
+        - [x] 9.5 (WRITTEN fca147e9: offsets.run per op, offsets_run_other) GET /plan `offsets.run` per op; `[plan-offsets-run]` line per stage at retirement (matched,
           run-only, peak run-only bytes, lost).
         - [ ] 9.6 targeted test on glucose (MOSS, SDXL, LTX, upscale sets), read 9.5; then 9f (B).
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).

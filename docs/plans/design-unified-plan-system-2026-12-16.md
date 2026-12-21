@@ -1988,6 +1988,12 @@ moss_dit_sample 55, moss_init_latent 53, moss_text_encode 51, ltx_vae_decode 42 
 range" and "R3: a division entry", plus "no variant yet" from the store refilling). Template share: tagger 100%,
 moss_dit_sample 98%, moss_dit_sample_hires 96%, moss_text_encode 91%, moss_vae_decode 87%, moss_hires_encode 86%,
 ltx 43-79%, h3 25-50%, SDXL 5-52%. No item closed; the next readings on this build decide.
+
+**P3 READING 12-21 05:3x local (glucose on 44fb45d1 since 04:35, after nine builds tonight for 9.6 (c5)).**
+settle_checks 7,267, differences 0, refusals 0, errors 0. **Discards: 0** on every op; 0 `[plan]` warning or error
+lines. Traces refilling on the new build id (moss_vae_decode 686, vae_decode 274, moss_dit_sample 120 since the
+store's reset; negative per-hour figures are the counters' reset at restart). No item closed: (c5b)'s fix is the
+next build, so the settling window starts after it.
 **9.6 SHADOW READING (same window, GET /plan offsets.run per op):** FOLLOWING THEIR PLANS (0 conflicts, 0 lost):
 h3_vae_decode (18 stages, 11,829,924 matched, 72 run-only), h3_dit_sample (1,743,467 / 193), ltx_dit_sample
 (4,446,184 / 141), denoise_base (703,337 / 941), denoise_hires, text_encode, vae_decode, vae_encode, rrdb (64,643 /

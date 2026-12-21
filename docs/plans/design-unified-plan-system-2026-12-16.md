@@ -2736,8 +2736,8 @@ refusals 0, errors 0; discards 0 in every op of the snapshot record and this boo
 lines. Answer share on this boot (answered / traced): moss_dit_sample 9,538 / 155, moss_text_encode 1,583 / 143,
 moss_vae_decode 1,912 / 760, moss_init_latent 765 / 133, SDXL vae_decode 2,563 / 2,193, vae_encode 738 / 615,
 denoise_base 98 / 145, text_encode 11 / 91, rrdb 242 / 324, ltx_vae_decode 46 / 262. SDXL's vae and text ops and
-ltx_vae_decode still trace about as often as they answer in the first hour of a boot (coverage refills after each
-restart: R3's ranges are per boot until the store reloads them). No item closed: the boot is an hour old; this
+ltx_vae_decode still trace about as often as they answer in the first hour of this boot (why the first hour traces
+this much -- coverage per boot, or new geometries -- is read at the next reading, against hours 2-4). No item closed: the boot is an hour old; this
 build stays up (the next build is held) so the next P3 reading compares hours 2-4 against this one.
 **P3 READING 12-21 15:2x local (glucose on 7b848371 since 15:11).** settle_checks 158, differences 0, refusals 0,
 errors 0; discards 0 in every op of the snapshot record and this boot's log; 0 `[plan]` warning or error lines.

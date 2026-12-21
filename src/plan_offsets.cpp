@@ -1252,14 +1252,15 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) n
         }
         const auto& p = variant_->program();
         const auto& ops = p.bodies.at(f.body);
-        const auto end = std::min<std::size_t>(ops.size(), std::size_t{f.op} + kWindow);
         std::uint64_t passed = 0;
-        for (auto j = static_cast<std::size_t>(f.op); j < end; ++j) {
+        std::uint32_t scanned = 0;   // (the simulation's allocations looked at: the window)
+        for (auto j = static_cast<std::size_t>(f.op); j < ops.size() && scanned < kWindow; ++j) {
             const auto& op = ops[j];
             if (op.kind == ProgramOp::Kind::Loop) break;
             if (op.kind != ProgramOp::Kind::Alloc || p.sites.at(op.a).sim != offsets_->plan.sim) continue;
             const auto bytes = offsets_->site_bytes.at(op.a);
             if (bytes == 0) continue;
+            ++scanned;
             // (an input arriving takes an input site only, never passing a program site to reach one)
             if (input && !p.sites[op.a].input) return std::nullopt;
             if (bytes != aligned) {

@@ -2431,6 +2431,20 @@ construction. OPEN DESIGN (c7'): the stage's run makes both simulations in one e
 covers both (offsets per simulation, the cursor walking each against its own: the load's scratch placed too), or
 the cursor names another simulation's instances `other_sim` (planned, not this region's) instead of run-only --
 research the plan side (how the two simulations' pools are summed in admission, 9.1) before choosing.
+**(c7') READING 5 -- A CURSOR DEFECT FOUND AND FIXED (12-21 14:5x, today's boot logs):** h3_text_encode has two
+run kinds. Resident (`:vision`): matched 4,104, run_only 1,126 (the load's), run_only peak ~74 MiB beside a ~471 MiB
+region. STREAMED (`:vision:stream:2`): matched 0, run_only 4,174, run_only peak 525-618 MiB -- in every streamed run
+today, before and after (c5f). The program's root body holds three simulations (plan-offsets: sim 0 region 96,712 MiB,
+sim 1 and sim 2 471 MiB); the streamed draft names sim 2 (h3_resource_plan.cpp: forward_trace, the forward from an
+empty pool), whose ops come after sims 0's and 1's thousands. StageCursor::match scanned kWindow = 64 OPS OF EVERY
+SIMULATION from the cursor: from op 0 it never reached sim 2's first op, so nothing ever matched. FIX: the window
+counts the served simulation's own allocations (kWindow = 32: the measured 64-op window of 12-19 held allocations and
+frees alternating, about 32 allocations), another simulation's ops passed without counting (plan_offsets.cpp match;
+the cost: an unmatched allocation scans past the other simulations' ops, a few thousand comparisons at most).
+Expected: streamed h3_text_encode matched ~4,100, run_only ~the load's. STILL OPEN under (c7'): (i) the resident
+run's load scratch (1,126 run-only) -- which simulation holds the trace's load and why the cursor's does not; (ii)
+sim 0's 96,712 MiB region (live peak = region: allocations never freed -- which trace scope it is, and whether
+anything reads its pool). Read with plan_eval_bench --offsets/--sites on the stored key next.
 **(c5d) READING AND FIX (same boot):** moss_vae_decode at the 7,733 shape: 831 conflicts + 27 unplanned, first
 `site 365 aten::empty +512 meets site 364 aten::empty +512, placed 1 before; at vae_tile_groups 0/3->0 row_stats
 0/16->0 body 67` -- group_stats' strip loop, the holder the LATEST placement (another site's): a kernel's workspace

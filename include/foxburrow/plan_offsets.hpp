@@ -166,15 +166,20 @@ void set_kept_offsets_bytes(std::size_t bytes);
 
 // One stage run's walk of its program (9b), on the stage's thread: plan_repeat tells it each loop and pass
 // (stage_cursor_*), the arena asks it for each execution-pool allocation. Allocation instance k of the run takes the
-// first Alloc op of the simulation at or after the cursor, within kWindow ops of the current body, whose site's
-// bytes are the asked ones; ops skipped are planned instances the run did not make. The scan stops at a Loop op (a
+// first Alloc op of the simulation at or after the cursor, within kWindow of the simulation's own allocations in
+// the current body (another simulation's ops -- a program of several, H3 text's load and two forwards in one root
+// body -- are passed without counting), whose site's bytes are the asked ones; ops skipped are planned instances
+// the run did not make. The scan stops at a Loop op (a
 // loop the run has not entered owns what follows). A loop whose run count is not the planned one (MOSS's plan walks
 // a few representative sampler steps, its key holds the real count) is walked on planned_pass; a loop with no
 // planned pass, a pass outside its run count, or an end with no loop open makes the cursor LOST: every later
 // allocation is the pool's. 9h's check at the arena keeps any placement a fold gets wrong out of use.
 class StageCursor {
 public:
-    static constexpr std::uint32_t kWindow = 64;   // (the resynchronising window measured at 99.2-100%, 12-19)
+    // (the resynchronising window: the simulation's allocations scanned. Measured 12-19 at 99.2-100% as 64 ops of
+    //  every kind, allocations and frees alternating -- about 32 allocations; counted in the simulation's own
+    //  allocations since 9.6 (c7'): 64 ops of every simulation never reached a later simulation's first op)
+    static constexpr std::uint32_t kWindow = 32;
     StageCursor(std::shared_ptr<const PlanVariant> variant, std::shared_ptr<const StageOffsets> offsets);
     // The region offset of the next allocation of `aligned` bytes; none: run-only (no planned op matches, the
     // cursor is lost, or the op's instances live to the stage's end: those are the pool's, so the region never

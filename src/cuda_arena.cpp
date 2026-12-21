@@ -2859,9 +2859,12 @@ struct Arena::StageRegion {
                 !holder ? std::string("the region's end")
                         : fmt::format("{} at {} +{}, placed {} before", cursor->site_text(holder->second.site),
                                       holder->first, holder->second.bytes, placements + 1 - holder->second.placement);
+            // (the position on its own: a walk it cannot read never costs the rest of the report)
+            std::string position = "an unreadable walk";
+            try { position = cursor->position_text(); } catch (...) {}
             first_conflict = fmt::format(" first_{}=[{} at {} +{} meets {}; at {}]",
                                          unplanned ? "unplanned" : "conflict", cursor->site_text(placed), at, bytes,
-                                         holder_text, cursor->position_text());
+                                         holder_text, position);
         } catch (...) {}
     }
     void note_run_only(std::size_t bytes) noexcept {

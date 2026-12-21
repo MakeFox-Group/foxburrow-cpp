@@ -1,4 +1,5 @@
 #include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_offsets.hpp"
 #include "foxburrow/plan_operator.hpp"
 #include "foxburrow/resource_liveness.hpp"
 

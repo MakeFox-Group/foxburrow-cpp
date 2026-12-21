@@ -2197,8 +2197,31 @@ dtype, and the final mean adds the shift in fp64 before the one cast to fp32 (ex
 (the doc comment still described fp32 deviations; the design text's "one copy instead of two" omitted the fp32
 deviation also removed -- per strip before: an fp32 deviation plus two hidden fp64 copies, three allocations and
 ~3 fp32-units peak; now one fp64 copy, ~2 units): FIXED.
-**(c5b) OPEN:** moss_dit_sample's conflicts are carried tensors the run keeps past its program (1472 mul meets 1469
-sub; 1440 meets 122): next, name the carried tensor (the sampler's update) and make its program lifetime the run's.
+**GROUP_STATS FIX READING (12-21 04:35-05:1x, glucose on 44fb45d1, its own log):** moss_vae_decode 5 runs at the
+19,789-matched shape: 0 conflicts and run_only 611 per run (5,667 on every earlier build: the two hidden fp64 strip
+copies were run-only allocations the plan never had -- ~5,000 pool allocations per run gone). The 7,709 shape
+(834 conflicts) and moss_init_latent's 5,262 shape (372) did not run in the window: their 0 is still owed. LTX:
+ltx_dit_sample 190,194 matched / 0 conflicts, text_encode, vae_decode, connect 0; ltx_image_encode 43 conflicts in
+one run (first: site 6 cat meets site 4 empty_strided, 5.6 MB) -- item (c5c), below. moss_dit_sample: unchanged
+(~23k conflicts per run): (c5b).
+**(c5b) OPEN, READING 1 (12-21 05:2x, plan_eval_bench --sites 1469,1472 on a stored moss_dit_sample key; code
+read):** both sites sit in the sampler step body (body 5, ops 106/113 of 126): `alloc 1469; alloc 1470; alloc
+1471; free 1471, 1470, 1469; alloc 1472` -- the program frees 1469 before 1472, the run holds it past 1472's making
+(a placement older than the latest: a conflict, not a workspace). The step's data-dependent work is MOSS's
+First-Block-Cache (moss_dit.cpp:584-600, fbcache.hpp/.cpp): per step and branch, block 0 then decide_skip(); a
+skipped step adds forecast(step, order) (Taylor/Newton from hist_r[0..2]) and runs no blocks 1..N-1; a computed
+one runs them and push_computed(residual - after_first) rotates the history. The Meta trace (decide_skip on meta,
+fbcache.cpp:69-77) traces BOTH: the forecast's temporaries, then the compute path with its push. The run makes
+ONE of them per step, so (i) a computed step lacks the forecast's planned instances (skipped by the walk, fine)
+and (ii) a skipped step makes no push: the history tensors (each a whole activation) live past their planned free
+(the program rotates them every step), the "kept instances" the conflicts name; with warmup 6 and max_consec_skips
+1 roughly every other middle step skips. NEXT: (1) name sites 1466-1477 by maker on a fresh trace (whether 1469 is
+push_computed's `residual - after_first` and 1472 forecast's `d01 * (t - s0)`), (2) the fix in the model's code, not
+the cursor: the history as a fixed ring (three [L, D] buffers made at the first computed step, written with copy_),
+so its lifetime is the sampling's whatever the skip pattern -- the program then plans it as one long-lived
+instance each, and every skip pattern is the same program; research the ring against TaylorSeer/FORA reference
+implementations (they keep the history as a list of tensors) before writing it.
+**(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

@@ -1938,6 +1938,12 @@ R3 coverage ("a symbol's range", "a division entry") and "no variant yet" on the
 the periodic checks (vae_decode 303, vae_encode 145, rrdb 77): coverage still filling, not settled. No item closed;
 the next reading follows step 9's build (9.6), on one daemon for hours.
 
+**P3 READING 12-20 23:1x local (glucose restarted 11 times since 21:39 for E23 step 9.6: 10c4d875 through
+fb1b8492, the last at 23:05).** Since 23:05: settle_checks 169, differences 0, refusals 0, errors 0; offset checks
+176, errors 0; evaluations 5,475, memo hits 552, traces 146 (the store refilling on each build id). **Discards: 0**
+on every op; 0 `[plan]` warning or error lines in any of the twelve logs of tonight's restarts. No item closed: 9.6's
+rounds keep each window minutes long; items 3-12 are read once 9.6's shadow measurement runs on one daemon for hours.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

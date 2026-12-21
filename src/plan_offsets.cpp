@@ -1217,7 +1217,7 @@ std::string StageCursor::position_text() const {
                             passes_.at(i - 1));
     }
     const auto& f = frames_.back();
-    // (the next op: past a match, the matched op + 1; an unmatched one stands on it)
+    // (the next op: past a conflict's match, the matched op + 1; an unplanned one, unmatched, stands on it)
     text += fmt::format("{}body {} next op {}", text.empty() ? "" : " ", f.body, f.op);
     if (nest_ > 0) text += " (in a loop of the run's own)";
     return text;

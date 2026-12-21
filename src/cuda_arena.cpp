@@ -2858,7 +2858,7 @@ struct Arena::StageRegion {
             //  holder was made)
             const auto holder_text =
                 !holder ? std::string("the region's end")
-                        : fmt::format("{} at {} +{}, placed {} before at pass {} body {} next op {}",
+                        : fmt::format("{} at {} +{}, placed {} before at pass {} body {} op {}",
                                       cursor->site_text(holder->second.site), holder->first, holder->second.bytes,
                                       placements + 1 - holder->second.placement, holder->second.where.pass,
                                       holder->second.where.body, holder->second.where.op);

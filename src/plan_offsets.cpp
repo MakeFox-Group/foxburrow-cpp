@@ -1032,6 +1032,10 @@ struct Kept {
         std::shared_ptr<const StageOffsets> offsets;   // (null: refused, or nothing allocated)
         bool refused = false;
         std::size_t bytes = 0;
+        std::string family, op;
+        // (9f (B)'s measurement: its runs that walked the program -- record_kept_run)
+        std::uint64_t runs = 0, defective = 0;
+        std::size_t residual_min = std::numeric_limits<std::size_t>::max(), residual_max = 0;
     };
     using Map = LruMap<std::string, Entry>;
     std::mutex mu;
@@ -1095,7 +1099,10 @@ std::shared_ptr<StageCursor> StageOffsetsSource::cursor() const {
         if (const auto* hit = k.map.find(key)) {
             if (hit->variant.lock() == held) {
                 if (hit->refused) return refused("", false);
-                return hit->offsets ? std::make_shared<StageCursor>(held, hit->offsets) : nullptr;
+                if (!hit->offsets) return nullptr;
+                auto made_cursor = std::make_shared<StageCursor>(held, hit->offsets);
+                made_cursor->set_kept_key(key);
+                return made_cursor;
             }
             k.erase(key);   // (a key a later variant at the discarded one's address asks: not its offsets)
         }
@@ -1111,7 +1118,8 @@ std::shared_ptr<StageCursor> StageOffsetsSource::cursor() const {
     }
     {
         std::lock_guard lock(k.mu);
-        Kept::Entry entry{held, made, !why.empty(), made ? made->host_bytes() : key.size() + sizeof(Kept::Entry)};
+        Kept::Entry entry{held, made, !why.empty(), made ? made->host_bytes() : key.size() + sizeof(Kept::Entry),
+                          family, op};
         if (entry.bytes <= k.bound) {
             const auto size = entry.bytes;
             if (k.map.emplace(key, std::move(entry)).second) {
@@ -1121,7 +1129,39 @@ std::shared_ptr<StageCursor> StageOffsetsSource::cursor() const {
         }
     }
     if (!why.empty()) return refused(why, true);
-    return made ? std::make_shared<StageCursor>(held, std::move(made)) : nullptr;
+    if (!made) return nullptr;
+    auto made_cursor = std::make_shared<StageCursor>(held, std::move(made));
+    made_cursor->set_kept_key(key);
+    return made_cursor;
+}
+
+void record_kept_run(const std::string& kept_key, const StageRunCounts& c) noexcept {
+    if (kept_key.empty() || c.matched == 0) return;   // (no program walked: a merge's pool, a lost start)
+    auto& k = kept();
+    std::lock_guard lock(k.mu);
+    auto* entry = k.map.peek(kept_key);
+    if (!entry) return;   // (forgotten meanwhile: its measurement goes with it)
+    ++entry->runs;
+    if (c.conflicts || c.lost || c.unplanned) ++entry->defective;
+    entry->residual_min = std::min(entry->residual_min, static_cast<std::size_t>(c.run_only_peak_bytes));
+    entry->residual_max = std::max(entry->residual_max, static_cast<std::size_t>(c.run_only_peak_bytes));
+}
+
+std::map<std::pair<std::string, std::string>, KeptRunSummary> kept_run_summary() {
+    std::map<std::pair<std::string, std::string>, KeptRunSummary> out;
+    auto& k = kept();
+    std::lock_guard lock(k.mu);
+    k.map.for_each([&](const std::string&, const Kept::Entry& e) {
+        if (!e.runs) return;
+        auto& s = out[{e.family, e.op}];
+        ++s.keys;
+        s.runs += e.runs;
+        s.defective += e.defective;
+        if (e.residual_max != e.residual_min) ++s.varying;
+        s.residual_max = std::max(s.residual_max, e.residual_max);
+        s.spread_max = std::max(s.spread_max, e.residual_max - e.residual_min);
+    });
+    return out;
 }
 
 void attach_stage_offsets(std::vector<StageResourcePlan>& plans, const std::vector<StageResourcePlan>& evaluated,

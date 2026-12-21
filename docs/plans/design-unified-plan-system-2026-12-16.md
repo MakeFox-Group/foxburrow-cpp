@@ -1583,6 +1583,13 @@ item 6 (the embedder, served only by burrows not yet on this build).
           (measurement only, no admission change, deployable): the kept set records per key its runs, their
           run_only_peak_bytes (max and spread) and their conflict / lost / unplanned counts, served in GET /plan --
           the data that sets N and shows each residual. Then the gate and the Region atom.
+          FIRST STEP WRITTEN (12-21 18:0x): the cursor carries its kept key (StageCursor::kept_key, set by
+          StageOffsetsSource::cursor); a region's retirement records its run under that key (record_kept_run:
+          runs, defective runs -- a conflict, loss or unplanned put-back -- and the residual run-only peak's min and
+          max; only regions that walked the program, a merge's off-program pool not one); the entry's measurement
+          goes with it when the kept set forgets it. GET /plan serves per op `offsets.kept` {keys, runs, defective,
+          varying (keys whose residual differed between runs), residual_max_mib, spread_max_mib}. Deployed with the
+          held commits (5e58432a, 23aba476); the P3 window restarts with it.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records

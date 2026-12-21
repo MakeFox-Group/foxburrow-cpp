@@ -8399,6 +8399,16 @@ void handle_one_request(
                 // (E23 step 9: the stage runs that took static offsets, per op; the ops the plan cache does not
                 //  list -- a plan with no source names only its stage's op -- apart)
                 auto runs = foxburrow::plan::stage_run_counts();
+                const auto kept_runs = foxburrow::plan::kept_run_summary();
+                const auto kept_of = [&](const std::string& family, const std::string& op) {
+                    const auto it = kept_runs.find({family, op});
+                    const foxburrow::plan::KeptRunSummary s = it == kept_runs.end()
+                        ? foxburrow::plan::KeptRunSummary{} : it->second;
+                    return nlohmann::json{{"keys", s.keys}, {"runs", s.runs}, {"defective", s.defective},
+                                          {"varying", s.varying},
+                                          {"residual_max_mib", static_cast<double>(s.residual_max) / 1048576.0},
+                                          {"spread_max_mib", static_cast<double>(s.spread_max) / 1048576.0}};
+                };
                 const auto run_json = [](const foxburrow::plan::StageRunCounts& r) {
                     return nlohmann::json{{"stages", r.stages}, {"unnamed", r.unnamed}, {"changed", r.changed},
                                           {"refused", r.refused}, {"matched", r.matched}, {"run_only", r.run_only},
@@ -8451,7 +8461,9 @@ void handle_one_request(
                                           {"mean_ms", per_check(t.offsets, t.offsets.ms)},
                                           {"mean_plan_ms", per_check(t.offsets, t.offsets.plan_ms)},
                                           {"mean_rules", per_check(t.offsets, t.offsets.rules)},
-                                          {"run", run_of(t.family, t.op)}}}});
+                                          {"run", run_of(t.family, t.op)},
+                                          // (9f (B): per kept key, its runs' residual run-only peaks)
+                                          {"kept", kept_of(t.family, t.op)}}}});
                 j["offsets_run_other"] = nlohmann::json::array();
                 for (const auto& [key, r] : runs) {
                     auto entry = run_json(r);

@@ -198,6 +198,9 @@ public:
     // passed as any other. A program allocation may still take an input site: an upload outside a scope whose
     // trace is meta_input (counted `unscoped_inputs`, the sweep's list: 9.6 (c5f)).
     std::optional<std::size_t> match(std::size_t aligned, bool input) noexcept;
+    // The kept set's key its offsets came from (StageOffsetsSource::cursor): its run is recorded under it.
+    void set_kept_key(std::string key) { kept_key_ = std::move(key); }
+    const std::string& kept_key() const noexcept { return kept_key_; }
     // Whether the last match() consumed an input site (an offset or one kept to the stage's end); reset by every
     // match() and unmatch().
     bool last_match_input() const noexcept { return last_match_input_; }
@@ -275,6 +278,7 @@ private:
     std::shared_ptr<const PlanVariant> variant_;
     std::shared_ptr<const StageOffsets> offsets_;
     std::vector<Frame> frames_;   // root first
+    std::string kept_key_;
     std::vector<std::int64_t> passes_;
     std::atomic<bool> lost_{false};
     std::string lost_why_;   // (written once, before lost_ is set)
@@ -364,5 +368,21 @@ struct StageRunCounts {
 };
 void record_stage_run(const std::string& family, const std::string& op, const StageRunCounts& counts);
 std::map<std::pair<std::string, std::string>, StageRunCounts> stage_run_counts();
+
+// 9f (B)'s measurement: per KEPT key (the kept set's: memo key, card, simulation, variant) its runs that walked
+// the program (a region with a match: a merge's off-program pool is not one), how many of them were defective
+// (a conflict, a loss, an unplanned put-back) and the residual run-only peak's range over them -- the pool's live
+// bytes beside the region, what admission would have to fund beside the region (9f (B) DECISION: a stopgap bound,
+// each op's residual a defect to drive to zero). Recorded at a region's retirement (record_kept_run, under the
+// arena's lock: the kept set's lock is taken after it, never before), forgotten with the kept entry.
+void record_kept_run(const std::string& kept_key, const StageRunCounts& counts) noexcept;
+struct KeptRunSummary {
+    std::uint64_t keys = 0;                // kept keys with at least one run
+    std::uint64_t runs = 0, defective = 0;
+    std::uint64_t varying = 0;             // keys whose residual peak differed between their runs
+    std::size_t residual_max = 0;          // the largest residual peak of any key's run
+    std::size_t spread_max = 0;            // the largest (max - min) of one key's residual peaks
+};
+std::map<std::pair<std::string, std::string>, KeptRunSummary> kept_run_summary();
 
 }  // namespace foxburrow::plan

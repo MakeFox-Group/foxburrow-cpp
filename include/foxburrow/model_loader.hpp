@@ -134,6 +134,9 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
                 } catch (const std::exception& e) {
                     spdlog::error("[weight-fill] dev={} '{}' failed load: its stream's sync threw ({}); releasing "
                                   "its slots regardless", device.index(), tenant, e.what());
+                } catch (...) {
+                    spdlog::error("[weight-fill] dev={} '{}' failed load: its stream's sync threw; releasing its "
+                                  "slots regardless", device.index(), tenant);
                 }
                 bool released = false;
                 for (const auto& ident : committed) {

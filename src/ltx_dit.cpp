@@ -603,9 +603,10 @@ void LtxConnectorImpl::load(const WeightSource& f, torch::Device device, c10::Sc
             // so the row count is never needed. It used to be read for a narrow()
             // that turned out to be wrong.
             const int64_t in_dim = static_cast<int64_t>(e->shape[1]) * 2;
-            // (the packed copies and the dequantisation are scratch, never the weight slot's: a fill's bump cursor
-            //  only moves forward, so a freed temporary there spends the slot -- E29; the weight is made under the
-            //  load's Weights and written from the scratch result, its shape the packed weight's rows x in_dim)
+            // (the connector's load, under ModelLoader's Weights scope: the packed copies and the dequantisation
+            //  are scratch, never the weight slot's -- a fill's bump cursor only moves forward, so a freed temporary
+            //  there spends the slot, E29; the weight is made in the load's lifetime and written from the scratch
+            //  result, its shape the packed weight's rows x in_dim)
             auto weight = at::empty({static_cast<int64_t>(e->shape[0]), in_dim},
                                     at::TensorOptions().device(device).dtype(dtype));
             {
@@ -1036,8 +1037,10 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
             // so the row count is never needed. It used to be read for a narrow()
             // that turned out to be wrong.
             const int64_t in_dim = static_cast<int64_t>(e.shape[1]) * 2;
-            // (as the resident loader's branch: the weight in the load's own lifetime -- Weights, or the stream's
-            //  ring -- the packed copies and the dequantisation scratch, never spending the slot or the ring window)
+            // (load_block, under its own Weights scope: inside a ring fill a Weights allocation bumps the ring
+            //  entry, inside a weight fill the slot -- so the weight is made in that lifetime and the packed copies
+            //  and the dequantisation are Transient scratch, never spending the slot or the ring entry, whose
+            //  declared layout holds only the block's own tensors)
             auto weight = at::empty({static_cast<int64_t>(e.shape[0]), in_dim},
                                     at::TensorOptions().device(device).dtype(dtype));
             {

@@ -1752,6 +1752,19 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   a pre-sized weight would broadcast a wrong shape: FIXED, an explicit shape check. NIT -- the LTX DiT's Ada NVFP4
   branch had the same scratch-under-Weights pattern inside its fill slot: CONVERTED the same way (owner rule: every
   case). NIT (an error logged under the arena lock, as the file does elsewhere): accepted.
+  AUDIT 4 (5e58432a, sonnet): no MEDIUM+. The ring order is RIGHT now where it was not: the streamed LTX block's
+  declared ring layout holds the block's own tensors (configure_lookahead), and the old branch bumped u8 / scale /
+  bf16 into the ring entry too -- past its declaration ("streamed block exceeds its declared ring storage"): the
+  Ada (no fp4 tensor cores) streamed NVFP4 LTX DiT could not have run. LOW -- the rollback's inner sync catch took
+  std::exception only: FIXED, any throw. NITs (the two branches' comments: the connector's load, and load_block's
+  ring/slot context): FIXED.
+- [ ] **(c5i) The Ada streamed NVFP4 LTX DiT's per-linear dequant scratch is in no plan (found by E29's audit 4).**
+  load_block_streamed_ dequantises each NVFP4 linear (u8 + scale + a [rows, in] bf16 result, ~100-250 MiB for a
+  feed-forward linear) on the copy stream, every block, every step, now under Transient (5e58432a); the streamed
+  plan declares the ring entries and the forward's scratch, no load-scratch term. Before 5e58432a this path
+  overflowed its ring declaration, so it never ran (no reading exists). FIX: the streamed plan's load term -- the
+  largest linear's dequant scratch -- declared beside the ring (sucrose / maltose are the Ada cards that would run it;
+  read whether any LTX NVFP4 job is routed to an Ada card at all before sizing).
 
 - [ ] **E28** (FOUND 12-20 05:13 on glucose, the P3 reading; FIX WRITTEN 12-20, built with E23's next build) **P3's
   measure mixed coverage probes' traces with jobs', so "traces settled" could not be read.** Evidence: the [plan]

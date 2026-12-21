@@ -2503,6 +2503,14 @@ paths' thread test): FIXED.
 the resident 5,230 / 1 (reading 6). The six MOSS LoRA merges: matched 0, run_only 0, off_program 6,300 / 8,514. Every
 op at 0 conflicts, 0 unplanned, 0 unscoped_inputs; 0 discards. Glucose stays on this build (b87c7cf5's audit fixes
 change no reachable behaviour: they go with the next build) for P3's settling window, from 15:11.
+**CURSOR TEST (the audits' owed NIT, DONE 150a0be3; run 12-21 15:3x):** plan_eval_bench --offsets now walks, per
+draft, a PERFECT RUN with a real StageCursor on the draft's stage offsets -- the simulation's allocations with bytes
+in program order, its own loops (loop_served) entered at their counts through begin_loop / begin_pass / end_loop,
+each pass on its planned body -- and requires every allocation to take its site (matched, or consumed to the
+stage's end), none skipped, the cursor never lost. Run over the whole store glucose holds now (711 keys, every
+family's ops; 1,448 draft walks): 0 cursor defects. Before 232ee20d/4b492efa this walk would have failed every
+multi-simulation program (H3 text's streamed draft: 0 of ~4,180 taken). It is the cursor's regression test: run on
+the store after any change to StageCursor or the program's layout.
 READ (plan_eval_bench --offsets/--sites on the stored key c2732ef9..., 12-21 15:0x): draft 0 (resident) serves
 sim 1 -- the load AND the forward (2,726 rules, 6,145 instances; h3_resource_plan.cpp's `trace` scope), so the
 load's scratch IS planned in the cursor's simulation; draft 1/2 (streamed) serve sim 2 (forward_trace: 1,326 rules,

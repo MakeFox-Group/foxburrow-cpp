@@ -2787,6 +2787,9 @@ bool Arena::release_pool(PoolId id) noexcept {
 struct Arena::StageRegion {
     std::shared_ptr<foxburrow::plan::StageCursor> cursor;
     std::string family, op;
+    bool shadow = false;             // (placements measured against the pool's blocks; no region block is made)
+    std::size_t shadow_at = 0, shadow_bytes = 0;   // (this allocation's placement, kept once the pool serves it)
+    bool shadow_pending = false;
     std::thread::id thread;          // the stage's: the cursor is walked by its plan_repeat, unlocked
     // (the cursor's counts when this region began: a stage whose pool is closed mid-run -- MOSS -- has a region per
     //  pool on one cursor, each reporting its own part; the first one counts the stage)
@@ -2842,11 +2845,12 @@ struct Arena::StageRegion {
 };
 
 void Arena::offer_stage_offsets(const std::string& owner, std::shared_ptr<foxburrow::plan::StageCursor> cursor,
-                                std::string family, std::string op) noexcept {
+                                std::string family, std::string op, bool shadow) noexcept {
     if (!cursor) return;
     try {
         auto region = StageRegion::on(std::move(cursor), std::move(family), std::move(op),
                                       std::this_thread::get_id(), true);
+        region->shadow = shadow;
         std::lock_guard<std::mutex> lk(mu_);
         offered_regions_[owner] = std::move(region);
     } catch (...) {
@@ -2894,12 +2898,13 @@ void Arena::end_region_locked_(StageRegion& r) noexcept {
         try {
             std::vector<std::pair<std::size_t, std::uint32_t>> held;   // (bytes, site)
             std::size_t bytes = 0;
-            for (const auto& [address, span] : region_spans_) {
-                (void)address;
-                if (span.region.get() != &r) continue;
-                held.emplace_back(span.bytes, span.site);
-                bytes += span.bytes;
-            }
+            for (const auto* spans : {&region_spans_, &shadow_spans_})
+                for (const auto& [address, span] : *spans) {
+                    (void)address;
+                    if (span.region.get() != &r) continue;
+                    held.emplace_back(span.bytes, span.site);
+                    bytes += span.bytes;
+                }
             std::sort(held.begin(), held.end(), std::greater<>());
             r.held_what = fmt::format(" held_spans={} held_mib={:.1f}", held.size(), static_cast<double>(bytes) /
                                                                                        1048576.0);
@@ -2921,6 +2926,28 @@ void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
             if (report.error) spdlog::error("{}", report.line);
             else spdlog::info("{}", report.line);
         } catch (...) {}
+    }
+}
+
+bool Arena::shadow_place_locked_(StageRegion& r, const std::shared_ptr<StageRegion>& region,
+                                 std::uintptr_t base) noexcept {
+    // (the stage thread's own allocation only: another thread's block is not the placement's)
+    if (!r.shadow || !r.shadow_pending || std::this_thread::get_id() != r.thread) return false;
+    r.shadow_pending = false;
+    try {
+        shadow_spans_.emplace(base, RegionSpan{region, r.shadow_at, r.shadow_bytes, r.cursor->last_site(), false,
+                                               false});
+        try {
+            r.live.emplace(r.shadow_at, r.shadow_bytes);
+        } catch (...) {
+            shadow_spans_.erase(base);
+            throw;
+        }
+        ++r.counts.matched;
+        return true;
+    } catch (...) {
+        r.failed = true;   // (a placement that cannot be kept ends the measurement, never a wrong count)
+        return false;
     }
 }
 
@@ -3002,8 +3029,9 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                 //  drops an offer no pool took)
                 if (!final) {
                     try {
-                        offered_regions_[owner] =
-                            StageRegion::on(region->cursor, region->family, region->op, region->thread, false);
+                        auto next = StageRegion::on(region->cursor, region->family, region->op, region->thread, false);
+                        next->shadow = region->shadow;
+                        offered_regions_[owner] = std::move(next);
                     } catch (...) {
                         try {
                             region_reports_.push_back({fmt::format("[plan-offsets-run] dev={} family={} op={}: the "
@@ -3309,8 +3337,21 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
     --pool.live_blocks;
     // (a quarantined block -- a region whose other stream could not be recorded -- is never cached for reuse)
     if (quarantined_locked_(base)) block.quarantined = true;
-    if (pool.region && base != pool.region->span.base)
+    if (const auto shadowed = shadow_spans_.find(base); shadowed != shadow_spans_.end()) {
+        // (a measured placement's block freed: its range is free, or fenced if another stream used it)
+        auto& r = *shadowed->second.region;
+        r.live.erase(shadowed->second.offset);
+        if (shadowed->second.other_stream) {
+            try {
+                r.fenced.emplace(shadowed->second.offset, shadowed->second.bytes);
+            } catch (...) {
+                r.failed = true;
+            }
+        }
+        shadow_spans_.erase(shadowed);
+    } else if (pool.region && base != pool.region->span.base) {
         pool.region->run_only_live -= std::min(pool.region->run_only_live, block.span.bytes);
+    }
     note_run_free_locked_(pool, base);
     const auto uses = stream_uses_.find(base);
     if (!block.quarantined && uses != stream_uses_.end() && uses->second.streams.size() == 1 &&
@@ -3422,10 +3463,14 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             // (another size from the stage's thread: no retry; another thread's says nothing of it)
             if (std::this_thread::get_id() == r.thread && r.unserved != 0 && r.unserved != aligned) r.unserved = 0;
             const auto to_end_before = r.cursor->to_end();
+            // (a shadow placement waits for this allocation's own retry only)
+            if (r.unserved != aligned) r.shadow_pending = false;
+            bool shadowed = false;
             if (std::this_thread::get_id() != r.thread) {
                 ++r.counts.other_thread;   // (the cursor is the stage thread's: another thread's is the pool's)
             } else if (r.unserved == aligned) {
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
+                shadowed = r.shadow_pending;   // (a shadow placement's retry: still that placement)
             } else if (const auto at = r.cursor->match(aligned); !at) {
                 // (an op kept to the stage's end was consumed: its retry must not take the next op)
                 if (r.cursor->to_end() != to_end_before) r.unserved = aligned;
@@ -3457,8 +3502,15 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     }
                 } else if (StageRegion::meets(r.fenced, *at, aligned)) {
                     ++r.counts.fenced;
-                } else if (!r.span.empty() && stream != r.stream) {
+                } else if (r.stream != nullptr && stream != r.stream) {
                     ++r.counts.other_stream;
+                } else if (r.shadow) {
+                    // (measured, not served: the pool serves it, and the placement is kept against its block)
+                    r.shadow_pending = true;
+                    r.shadow_at = *at;
+                    r.shadow_bytes = aligned;
+                    if (r.stream == nullptr) r.stream = stream;
+                    shadowed = true;
                 } else if (r.span.empty()) {
                     making = pit->second.region;
                     making_offset = *at;
@@ -3486,7 +3538,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 }
                 if (!served) r.unserved = aligned;
             }
-            if (!served) ++r.counts.run_only;
+            if (!served && !shadowed) ++r.counts.run_only;
         }
     }
 
@@ -3533,7 +3585,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             block.stream = stream;
             ++pool.live_blocks;
             if (pool.region) {
-                pool.region->note_run_only(block.span.bytes);
+                if (!shadow_place_locked_(*pool.region, pool.region, block.span.base))
+                    pool.region->note_run_only(block.span.bytes);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
@@ -3792,7 +3845,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             pool.blocks.insert(s.base);
             ++pool.live_blocks;
             if (pool.region && !making) {
-                pool.region->note_run_only(s.bytes);
+                if (!shadow_place_locked_(*pool.region, pool.region, s.base)) pool.region->note_run_only(s.bytes);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
@@ -3903,6 +3956,11 @@ void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
     ++sstats_.attempted;
     // (E23 step 9: a sub-span another stream uses is fenced at its free, and the region block's own release waits
     //  for that stream; one that cannot be recorded ends the region's serving)
+    if (const auto shadowed = shadow_spans_.find(base); shadowed != shadow_spans_.end()) {
+        // (a measured placement another stream uses: fenced at its free, as a served one is; the pool block's own
+        //  record takes the stream below, as any block's does)
+        if (stream != shadowed->second.region->stream) shadowed->second.other_stream = true;
+    }
     if (const auto span = region_spans_.find(base); span != region_spans_.end()) {
         auto& r = *span->second.region;
         if (stream != r.stream) {
@@ -4362,6 +4420,7 @@ Span Arena::abandon() noexcept {
     execution_pools_.clear();
     region_spans_.clear();
     offered_regions_.clear();
+    shadow_spans_.clear();
     quarantined_spans_.clear();
     for (auto& [base, record] : stream_uses_) {
         (void)base;

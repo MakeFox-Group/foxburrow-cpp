@@ -1309,8 +1309,12 @@ public:
     // allocation (outside this arena's lock: making them can take ~150 ms); the pool takes them when it is made, and
     // its retirement reports the run (per op: plan::record_stage_run, a [plan-offsets-run] line). An offer no pool
     // took is dropped at the owner's retirement.
+    // `shadow`: the cursor walks and places, the pool serves every allocation, and each placement is kept against
+    // the pool block that served it (its range live until that block is freed): the run's conflicts, held ranges
+    // and losses measured with no region (9.6: a region beside a pool that a diverging run also uses overdraws its
+    // plan, decision 9f).
     void offer_stage_offsets(const std::string& owner, std::shared_ptr<foxburrow::plan::StageCursor> cursor,
-                             std::string family, std::string op) noexcept;
+                             std::string family, std::string op, bool shadow) noexcept;
     [[nodiscard]] std::size_t execution_headroom() const {
         return failed_completion() ? 0 : space_.execution_headroom();
     }
@@ -1749,6 +1753,8 @@ private:
         bool error = false;   // (a lost cursor, a conflict or a failed region: a defect, logged at error)
     };
     std::vector<RegionReport> region_reports_;   // (runs reported under the lock, logged after the next one)
+    // (shadow regions: each placement by the pool block that served it)
+    std::unordered_map<std::uintptr_t, RegionSpan> shadow_spans_;
     // (`final`: the owner's release, its stage over; otherwise the owner goes on, and a stage run's offsets the pool
     //  held are offered again for its next pool: the cursor walks the whole stage)
     void retire_execution_pool_(const std::string& owner, bool final) noexcept;
@@ -1760,6 +1766,9 @@ private:
     // A sub-span's free (false: `base` is none); the region released when its pool has retired and this was its
     // last live sub-span.
     bool free_region_span_locked_(std::uintptr_t base) noexcept;
+    // A shadow region's pending placement kept against the pool block that served it (true: kept).
+    bool shadow_place_locked_(StageRegion& r, const std::shared_ptr<StageRegion>& region,
+                              std::uintptr_t base) noexcept;
     // The region block given back (to its pool's cache or behind its streams' events) and its run reported (the
     // report's line returned, for the caller to log after the lock).
     RegionReport release_region_locked_(StageRegion& region) noexcept;

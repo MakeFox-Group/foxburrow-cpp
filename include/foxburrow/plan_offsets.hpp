@@ -203,6 +203,9 @@ public:
     // (the loops and passes plan_repeat told it of: a run whose hooks never reach it walks only the root)
     std::uint64_t loops_entered() const noexcept { return loops_.load(std::memory_order_relaxed); }
     std::uint64_t passes_begun() const noexcept { return passes_begun_.load(std::memory_order_relaxed); }
+    // (passes the walk left for the pool: a pass whose run went where its planned pass does not -- a loop the
+    //  planned body lacks, as MOSS's first-block cache decides per step from the data)
+    std::uint64_t detached() const noexcept { return detached_count_.load(std::memory_order_relaxed); }
 
 private:
     struct Frame {
@@ -228,7 +231,14 @@ private:
     std::vector<std::int64_t> passes_;
     std::atomic<bool> lost_{false};
     std::string lost_why_;   // (written once, before lost_ is set)
-    std::atomic<std::uint64_t> matched_{0}, skipped_{0}, to_end_{0}, folded_{0}, loops_{0}, passes_begun_{0};
+    std::atomic<std::uint64_t> matched_{0}, skipped_{0}, to_end_{0}, folded_{0}, loops_{0}, passes_begun_{0},
+        detached_count_{0};
+    // Detached: the run left its planned pass; the walk waits for that loop's next pass or its end (`nest` counts
+    // the run's loops opened since), its allocations meanwhile the pool's.
+    bool detached_ = false;
+    std::uint32_t nest_ = 0;
+    // Inside a loop's pass, a run that leaves the planned pass detaches until the next one; at the root, it loses.
+    void leave_pass(const std::string& why);
     std::uint32_t last_site_ = 0;
 };
 

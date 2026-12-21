@@ -2801,7 +2801,9 @@ struct Arena::StageRegion {
     bool lost_at_end = false;
     std::string lost_why;
     std::string held_what;   // (at its end, its live sub-spans: how many, their bytes, the largest by site)
-    std::string first_conflict;   // (9h's first: the site placed and the live sub-span its range met)
+    // (the first conflict, else the first unplanned allocation (9h'): the site placed and the live sub-span its
+    //  range met)
+    std::string first_conflict;
     Span span{};                     // the region block (empty: not made yet)
     cudaStream_t stream = nullptr;   // its stream: the first matched allocation's (the null stream is one)
     bool stream_set = false;
@@ -2810,7 +2812,11 @@ struct Arena::StageRegion {
     bool released = false;           // its block given back and its run reported (once)
     bool quarantined = false;        // its block quarantined (an unrecordable stream): said once
     std::pmr::unsynchronized_pool_resource nodes;
-    std::pmr::map<std::size_t, std::size_t> live{&nodes};     // offset -> bytes
+    struct LiveRange {
+        std::size_t bytes = 0;
+        std::uint32_t site = 0;   // (the program site whose instance holds it)
+    };
+    std::pmr::map<std::size_t, LiveRange> live{&nodes};       // offset -> its live sub-span
     std::pmr::map<std::size_t, std::size_t> fenced{&nodes};   // offset -> bytes: another stream used them
     // A match the cursor consumed that the pool served: the same size's next allocation is its retry (the caller's
     // reclaim ladder) and goes to the pool directly; another size clears it. (A same-size allocation after a
@@ -2818,11 +2824,19 @@ struct Arena::StageRegion {
     std::size_t unserved = 0;
     std::size_t run_only_live = 0;
     foxburrow::plan::StageRunCounts counts;
-    // Whether [at, at + bytes) meets a range of `ranges`.
-    static bool meets(const std::pmr::map<std::size_t, std::size_t>& ranges, std::size_t at, std::size_t bytes) {
-        const auto it = ranges.lower_bound(at);
-        if (it != ranges.end() && it->first < at + bytes) return true;
-        return it != ranges.begin() && std::prev(it)->first + std::prev(it)->second > at;
+    static std::size_t bytes_of(std::size_t bytes) noexcept { return bytes; }
+    static std::size_t bytes_of(const LiveRange& range) noexcept { return range.bytes; }
+    // The first range of `ranges` that [at, at + bytes) meets (the one under `at`, else one starting inside), or
+    // the end.
+    template <typename Ranges>
+    static typename Ranges::const_iterator met(const Ranges& ranges, std::size_t at, std::size_t bytes) {
+        auto it = ranges.lower_bound(at);
+        if (it != ranges.begin() && std::prev(it)->first + bytes_of(std::prev(it)->second) > at) return std::prev(it);
+        return it != ranges.end() && it->first < at + bytes ? it : ranges.end();
+    }
+    template <typename Ranges>
+    static bool meets(const Ranges& ranges, std::size_t at, std::size_t bytes) {
+        return met(ranges, at, bytes) != ranges.end();
     }
     void note_run_only(std::size_t bytes) noexcept {
         run_only_live += bytes;
@@ -2899,13 +2913,11 @@ void Arena::end_region_locked_(StageRegion& r) noexcept {
         try {
             std::vector<std::pair<std::size_t, std::uint32_t>> held;   // (bytes, site)
             std::size_t bytes = 0;
-            for (const auto* spans : {&region_spans_, &shadow_spans_})
-                for (const auto& [address, span] : *spans) {
-                    (void)address;
-                    if (span.region.get() != &r) continue;
-                    held.emplace_back(span.bytes, span.site);
-                    bytes += span.bytes;
-                }
+            for (const auto& [offset, range] : r.live) {
+                (void)offset;
+                held.emplace_back(range.bytes, range.site);
+                bytes += range.bytes;
+            }
             std::sort(held.begin(), held.end(), std::greater<>());
             r.held_what = fmt::format(" held_spans={} held_mib={:.1f}", held.size(), static_cast<double>(bytes) /
                                                                                        1048576.0);
@@ -2973,7 +2985,7 @@ bool Arena::shadow_place_locked_(StageRegion& r, const std::shared_ptr<StageRegi
                                                     false, false}).second)
             throw std::logic_error("a measured block kept twice");
         try {
-            if (!r.live.emplace(r.shadow_at, r.shadow_bytes).second)
+            if (!r.live.emplace(r.shadow_at, StageRegion::LiveRange{r.shadow_bytes, r.cursor->last_site()}).second)
                 throw std::logic_error("a measured range kept twice");
         } catch (...) {
             shadow_spans_.erase(base);
@@ -3500,42 +3512,26 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             } else {
                 const auto region_bytes = r.cursor->offsets().plan.region;
                 const bool past_end = *at > region_bytes || aligned > region_bytes - *at;
-                if (past_end || StageRegion::meets(r.live, *at, aligned)) {
-                    // (a range past the region's end is the plan's defect; a live one says this allocation is not
-                    //  the planned instance -- a kernel's own workspace, made while the op's output lives (CUDA's
-                    //  reductions: Reduce.cuh's buffer and semaphores), which the Meta trace never makes -- so the
-                    //  cursor is put back for the instance still to come, and the pool serves this one)
+                const auto holder = past_end ? r.live.end() : StageRegion::met(r.live, *at, aligned);
+                if (past_end || holder != r.live.end()) {
+                    // (a range past the region's end is the plan's defect; one the placed site's own earlier
+                    //  instance holds is the run keeping an instance past its program -- a defect too, and the
+                    //  cursor goes on; one another site's instance holds says this allocation is not the planned
+                    //  instance -- a kernel's own workspace, made while the op's output lives (CUDA's reductions:
+                    //  Reduce.cuh's buffer and semaphores), which the Meta trace never makes -- so the cursor is put
+                    //  back for the instance still to come, and the pool serves this one)
                     const auto placed = r.cursor->last_site();
-                    const bool unplanned = !past_end;
+                    const bool unplanned = !past_end && holder->second.site != placed;
                     if (unplanned) r.cursor->unmatch();
                     auto& count = unplanned ? r.counts.unplanned : r.counts.conflicts;
                     // (the first of each kind said in the run's report; a conflict's over an unplanned one's)
                     //  (which instance the cursor placed, and which live one holds its range)
                     if (count++ == 0 && (!unplanned || r.first_conflict.empty())) {
                         try {
-                            std::string met = "the region's end";
-                            if (*at <= region_bytes && aligned <= region_bytes - *at) {
-                                met = "no live sub-span found";
-                                // (the live one under `at`, else the one starting inside the range)
-                                auto it = r.live.upper_bound(*at);
-                                if (it != r.live.begin() && std::prev(it)->first + std::prev(it)->second > *at) --it;
-                                if (it != r.live.end()) {
-                                    std::string holder = "?";
-                                    if (!r.shadow) {
-                                        if (const auto span = region_spans_.find(r.span.base + it->first);
-                                            span != region_spans_.end())
-                                            holder = r.cursor->site_text(span->second.site);
-                                    } else {
-                                        for (const auto& [address, shadowed] : shadow_spans_) {
-                                            (void)address;
-                                            if (shadowed.region.get() != &r || shadowed.offset != it->first) continue;
-                                            holder = r.cursor->site_text(shadowed.site);
-                                            break;
-                                        }
-                                    }
-                                    met = fmt::format("{} at {} +{}", holder, it->first, it->second);
-                                }
-                            }
+                            const auto met = past_end ? std::string("the region's end")
+                                                      : fmt::format("{} at {} +{}",
+                                                                    r.cursor->site_text(holder->second.site),
+                                                                    holder->first, holder->second.bytes);
                             r.first_conflict = fmt::format(" first_{}=[{} at {} +{} meets {}]",
                                                            unplanned ? "unplanned" : "conflict",
                                                            r.cursor->site_text(placed), *at, aligned, met);
@@ -3567,7 +3563,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                         region_spans_.emplace(base, RegionSpan{pit->second.region, *at, aligned,
                                                                   r.cursor->last_site(), false, false});
                         try {
-                            r.live.emplace(*at, aligned);
+                            r.live.emplace(*at, StageRegion::LiveRange{aligned, r.cursor->last_site()});
                         } catch (...) {
                             region_spans_.erase(base);
                             throw;
@@ -3976,7 +3972,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             region_spans_.emplace(base, RegionSpan{making, making_offset, making_bytes,
                                                         making->cursor->last_site(), false, false});
             try {
-                making->live.emplace(making_offset, making_bytes);
+                making->live.emplace(making_offset,
+                                     StageRegion::LiveRange{making_bytes, making->cursor->last_site()});
             } catch (...) {
                 region_spans_.erase(base);
                 throw;

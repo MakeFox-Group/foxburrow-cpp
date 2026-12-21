@@ -2065,6 +2065,21 @@ moves it past the site, so kWindow is never exhausted by it), each one so held i
 instance costs the same as a workspace -- pool bytes, counted -- and no defect is hidden: the measure of a run not
 following its plan is `unplanned` and run_only per op, read in every shadow reading. `conflicts` means only a range
 past the region's end. LOW (stale comments): fixed with the revert.
+AUDIT 065a45f2 (Sonnet, 12-21 04:1x): FOUND (MEDIUM) the "only same-size allocations wait" argument incomplete --
+a loop whose passes all make size X, a pass-0 instance kept past its pass: every later pass's X matches that site,
+finds it live and is unmatched, the whole loop pool-served, region coverage lost where the old rule advanced; and
+(MEDIUM) such a kept instance -- a real run/program divergence -- shown only as `unplanned`, no defect said. The
+discriminator is WHO holds the range: a workspace meets ANOTHER site's live instance (365 placed, 364's output
+holds it); a kept instance is the placed site's OWN earlier instance. DECISION 9h'' (final): the region's live map
+holds each sub-span's site (StageRegion::LiveRange{bytes, site}); a live meet held by the placed site's own
+instance is a CONFLICT (a defect, said, the cursor goes on: the old rule, right for this case); held by another
+site's, UNPLANNED (unmatched, the cursor kept). The holder is read from the live map itself (StageRegion::met), which
+also replaces the report's per-conflict scan of region_spans_/shadow_spans_ and the held-at-end scan of both span
+maps (one source for both: duplication removed). Remaining limit, recorded: a kept instance held by ANOTHER site
+(the run keeping 364 past 365's making) still reads as unplanned -- by size and range alone it is a workspace's
+picture exactly; its cost is pool bytes, counted per op (unplanned, run_only, run_only_peak). LOW F3 (a workspace
+of a size whose planned range is free consumes the planned instance): a design limit of size matching, unchanged
+by 9h' and safe by the live check; LOW F4 stale comments: fixed (first_conflict's comment).
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

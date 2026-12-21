@@ -183,10 +183,10 @@ public:
     // Undoes the last match(), when nothing walked since: the arena found its range live, so the allocation is
     // one the program does not make (a CUDA kernel's own workspace -- a reduction's buffer and semaphores, which
     // the Meta trace never allocates -- made while the op's output lives), and the planned instance is still to
-    // come. The cursor stands where it stood before it; the allocation is the pool's. (A site live because the run
-    // keeps an instance past its program is put back alike: only same-size allocations wait on it, any other size
-    // moves the cursor past it, and each one so served is counted -- the run's own, as a workspace's -- never
-    // placed over a live range.)
+    // come. The cursor stands where it stood before it; the allocation is the pool's. (Asked only when ANOTHER
+    // site's instance holds the range: one the placed site's own earlier instance holds is the run keeping that
+    // instance past its program, a conflict, and the cursor goes on -- else every later allocation of the size
+    // would wait on that site.)
     void unmatch() noexcept;
     // (never throw: a failure of the walk itself makes the cursor lost, never the stage's run)
     void begin_loop(const std::string& name, std::int64_t passes) noexcept;
@@ -277,9 +277,11 @@ struct StageRunCounts {
     std::uint64_t run_only = 0;      // allocations of a run with offsets served from the pool
     std::uint64_t run_only_peak_bytes = 0;   // (the largest of any one run)
     std::uint64_t lost = 0;          // runs whose cursor was lost
-    std::uint64_t conflicts = 0;     // matched ranges past the region's end (a defect, served from the pool)
-    // (matched ranges that met a live one (9h'): an allocation the program does not make -- a kernel's workspace --
-    //  or an instance the run keeps past its program; unmatched, served from the pool, the cursor kept)
+    // (matched ranges past the region's end, or held by the placed site's own earlier instance: a defect, served
+    //  from the pool)
+    std::uint64_t conflicts = 0;
+    // (matched ranges another site's live instance held (9h'): an allocation the program does not make -- a
+    //  kernel's workspace --, unmatched, served from the pool, the cursor kept)
     std::uint64_t unplanned = 0;
     std::uint64_t other_stream = 0;  // allocations on another stream than the region's (the pool's)
     std::uint64_t other_thread = 0;  // allocations by another thread than the stage's (the cursor is its thread's)

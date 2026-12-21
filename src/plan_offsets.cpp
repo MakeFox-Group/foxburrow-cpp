@@ -3,6 +3,7 @@
 #include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <map>
 #include <memory>
@@ -31,7 +32,7 @@ struct Item {
     std::size_t bytes = 0;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
     std::size_t offset = 0;
-    std::uint64_t seen = 0;   // (pack's visit mark)
+    std::uint64_t seen = 0, met = 0;   // (pack's visit and meeting marks)
     std::uint32_t birth = 0;  // (pack's: its earliest span, set once before the sort)
 };
 
@@ -51,7 +52,10 @@ bool meet(const Item& a, const Item& b) {
 // Greedy by size, ties by birth (E23 decision 1): each item at the lowest offset clear of every placed item whose
 // spans meet its own. Placed items are indexed by time buckets (the positions split into at most 256), so an item
 // scans only the items that can meet it (the measurement script's index, offset_pack.py), each once (a visit mark).
-// Returns the extent.
+// The gap is then found over the items it meets in offset order: their offsets sorted when they are few, or the
+// placed items walked in the offset order kept for them when sorting would cost more than that walk (a stage
+// whose items are nearly all alive at once meets every placed item: sorting them per item made its packing
+// n^2 log n, 458 ms for one SDXL denoise simulation of 3,360 items, 12-20). Returns the extent.
 std::size_t pack(std::vector<Item*>& items) {
     for (auto* item : items) {
         // (an image's spans come in time order per placement, not in axis order across them: sorted and merged once)
@@ -76,6 +80,7 @@ std::size_t pack(std::vector<Item*>& items) {
     const auto width = std::max<std::uint64_t>(1, (span + 255) / 256);
     std::vector<std::vector<Item*>> buckets(static_cast<std::size_t>((span + width - 1) / width));
     std::vector<std::pair<std::size_t, std::size_t>> busy;
+    std::multimap<std::size_t, Item*> placed;   // (by offset: the walk's order)
     std::size_t extent = 0;
     std::uint64_t round = 0;
     for (auto* item : items) {
@@ -86,17 +91,28 @@ std::size_t pack(std::vector<Item*>& items) {
                 for (auto* other : buckets[bucket]) {
                     if (other->seen == round) continue;
                     other->seen = round;
-                    if (meet(*item, *other)) busy.emplace_back(other->offset, other->offset + other->bytes);
+                    if (!meet(*item, *other)) continue;
+                    other->met = round;
+                    busy.emplace_back(other->offset, other->offset + other->bytes);
                 }
-        std::sort(busy.begin(), busy.end());
         std::size_t at = 0;
-        for (const auto& [lo, hi] : busy) {
-            if (lo >= checked_sum(at, item->bytes)) break;
+        const auto gap = [&](std::size_t lo, std::size_t hi) {
+            if (lo >= checked_sum(at, item->bytes)) return false;
             at = std::max(at, hi);
+            return true;
+        };
+        if (busy.size() * static_cast<std::size_t>(std::bit_width(busy.size())) > placed.size()) {
+            for (const auto& [offset, other] : placed)
+                if (other->met == round && !gap(offset, offset + other->bytes)) break;
+        } else {
+            std::sort(busy.begin(), busy.end());
+            for (const auto& [lo, hi] : busy)
+                if (!gap(lo, hi)) break;
         }
         item->offset = at;
         extent = std::max(extent, checked_sum(at, item->bytes));
         if (!item->bytes) continue;
+        placed.emplace(at, item);
         for (const auto& [lo, hi] : item->spans)
             for (auto bucket = lo / width; bucket <= hi / width; ++bucket)
                 if (buckets[bucket].empty() || buckets[bucket].back() != item) buckets[bucket].push_back(item);

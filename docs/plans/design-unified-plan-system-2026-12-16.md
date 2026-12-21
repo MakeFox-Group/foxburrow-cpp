@@ -1496,6 +1496,16 @@ item 6 (the embedder, served only by burrows not yet on this build).
         is walked BY ROLE -- the run's first pass on the first planned, its last on the last, the passes between
         alternating over the planned middle two and ending on the one before the last (n = 4: 0, 1, 2, 1, 2, ..., 2,
         3); a measured region's report is logged at info (a served region's defects at error).
+        **9.6 READING 5 (12-20 23:2x-23:30, glucose on 89b7a08a, SHADOW):** the role walk changed nothing: MOSS
+        dit_sample 64,919 matched, 10,925 conflicts, the same first pair (aten::sub 1469 then aten::mul 1472, 3 MiB,
+        both at offset 0) in every run -- so the fold is not the cause. moss_vae_decode: 834 conflicts on some
+        inputs (sites 364/365, 512 bytes), 0 on others (44,789 matched). (c5) OPEN, the next research step: read a
+        run's own allocation and free order (Arena run trace, stage_run_trace_directory) against the program for
+        these two ops, offline, to tell a real lifetime difference (an op that keeps a tensor longer at run than its
+        trace records) from a cursor match to another op of the same size; the window match's choice is the first
+        suspect for dit_sample (its steps' bodies differ by the first-block cache), a rule-explained operator's
+        recorded free order the first for vae_decode. Shadow keeps both at no cost meanwhile. Glucose is now held on
+        one build (4feb545b) for hours: the shadow counts accumulate per op, and P3's window can close items.
         AUDIT (3536ec6d): LOW a run loop opened before a planned loop's first pass still lost (fixed: walked
         through); LOW after a planned loop the run did not make, the rest of its body is the pool's (the scan stops
         at a Loop op) -- KEPT: scanning past a planned loop would let one size match skip a loop the run is about to

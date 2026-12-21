@@ -2045,6 +2045,16 @@ run time -- a per-op cost on the hot path to recover what the live check gives f
 (plan_offsets.hpp/.cpp, cuda_arena.cpp, http_server.cpp); the next shadow reading must show moss_vae_decode's 834
 conflicts become a few `unplanned` per reduction and 0 conflicts, and the same for h3_text_encode (resize_) and
 moss_dit_sample (sub/mul, sites 1469/1472) if theirs are the same kind.
+AUDIT 994ae38c (Sonnet, 12-21 03:5x): undo state, retry protocol (r.unserved), shadow and to_end paths, counters,
+thread safety verified OK. FOUND (MEDIUM): a site live because the run keeps an instance past its program would be
+unmatched again on every later same-size allocation -- the cursor stuck there (unreachable beyond kWindow) and no
+defect said. FIXED: unmatch() refuses (returns false) when the same site was put back just before with no match
+kept since; the caller counts a CONFLICT (the defect, raised as before) and the cursor goes on. A workspace's
+pattern (unmatched once, then the planned instance takes the site cleanly) is unplanned; a site live twice running
+is a conflict. `held_back_` is cleared by any walk and by the next match when the last was kept. LOW (stale
+comments in cuda_arena.hpp/.cpp naming live ranges as conflicts): FIXED. LOW (matched()/skipped() briefly high to
+another thread between match and unmatch): accepted -- the report reads them on the stage thread or under the
+arena lock. NIT (undo record built before the to_end branch, invalid there): kept, it is the one record point.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

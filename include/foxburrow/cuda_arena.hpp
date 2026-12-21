@@ -1310,9 +1310,9 @@ public:
     // its retirement reports the run (per op: plan::record_stage_run, a [plan-offsets-run] line). An offer no pool
     // took is dropped at the owner's retirement.
     // `shadow`: the cursor walks and places, the pool serves every allocation, and each placement is kept against
-    // the pool block that served it (its range live until that block is freed): the run's conflicts, held ranges
-    // and losses measured with no region (9.6: a region beside a pool that a diverging run also uses overdraws its
-    // plan, decision 9f).
+    // the pool block that served it (its range live until that block is freed): the run's conflicts, unplanned
+    // (9h') allocations, held ranges and losses measured with no region (9.6: a region beside a pool that a
+    // diverging run also uses overdraws its plan, decision 9f).
     void offer_stage_offsets(const std::string& owner, std::shared_ptr<foxburrow::plan::StageCursor> cursor,
                              std::string family, std::string op, bool shadow) noexcept;
     [[nodiscard]] std::size_t execution_headroom() const {

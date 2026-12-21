@@ -183,8 +183,11 @@ public:
     // Undoes the last match(), when nothing walked since: the arena found its range live, so the allocation is
     // one the program does not make (a CUDA kernel's own workspace -- a reduction's buffer and semaphores, which
     // the Meta trace never allocates -- made while the op's output lives), and the planned instance is still to
-    // come. The cursor stands where it stood before it; the allocation is the pool's.
-    void unmatch() noexcept;
+    // come. The cursor stands where it stood before it; the allocation is the pool's. False, nothing undone, when
+    // the same site was undone just before with no match kept since: a planned range live twice running is no
+    // workspace but a run keeping an instance longer than its program (a defect: the caller's conflict), and the
+    // cursor goes on rather than wait on that site.
+    bool unmatch() noexcept;
     // (never throw: a failure of the walk itself makes the cursor lost, never the stage's run)
     void begin_loop(const std::string& name, std::int64_t passes) noexcept;
     void begin_pass(std::int64_t pass) noexcept;
@@ -254,6 +257,8 @@ private:
         std::uint32_t site = 0;
         bool valid = false;
     } undo_;
+    // (the site the last unmatch() put back, while no match since was kept: a walk, or a match kept, clears it)
+    std::optional<std::uint32_t> held_back_;
 };
 
 // The stage's thread's cursor (the runner sets it before the stage's first plan_repeat and clears it at the stage's

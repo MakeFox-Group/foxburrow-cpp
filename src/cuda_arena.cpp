@@ -3032,8 +3032,9 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             c.folded, r.cursor->detached(), r.cursor->loops_entered(), r.cursor->passes_begun(),
                             r.failed ? 1 : 0, c.lost,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict,
-                // (a conflict is a served region's defect and a measured one's measurement; a lost cursor or a
-                //  failed region is a defect either way)
+                // (a conflict is a served region's defect and a measured one's measurement; an unplanned one -- a
+                //  kernel's workspace, unmatched (9h') -- neither; a lost cursor or a failed region is a defect
+                //  either way)
                 (!r.shadow && c.conflicts != 0) || lost || r.failed};
     } catch (...) {
         return {};
@@ -3458,8 +3459,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
 
     // E23 step 9 (9.4): an execution-pool allocation the stage's cursor matches is a sub-span of its region; the
     // region block itself is made at the first match, through the pool's block path below (`making`). Anything
-    // else -- no match, an instance kept to the stage's end, another stream, a range live or fenced (9h), the cursor
-    // lost -- is the pool's, counted run-only.
+    // else -- no match, an instance kept to the stage's end, another stream, a range live (9h': unmatched, or a
+    // conflict) or fenced, the cursor lost -- is the pool's, counted run-only.
     std::shared_ptr<StageRegion> making;
     std::size_t making_offset = 0, making_bytes = 0;
     // (a call that set out to make the region and returns without it -- the card refused it now, the pool closed
@@ -3503,13 +3504,14 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     // (a range past the region's end is the plan's defect; a live one says this allocation is not
                     //  the planned instance -- a kernel's own workspace, made while the op's output lives (CUDA's
                     //  reductions: Reduce.cuh's buffer and semaphores), which the Meta trace never makes -- so the
-                    //  cursor is put back for the instance still to come, and the pool serves this one)
-                    auto& count = past_end ? r.counts.conflicts : r.counts.unplanned;
+                    //  cursor is put back for the instance still to come, and the pool serves this one; the same
+                    //  site live twice running is a run keeping an instance past its program: a conflict, a defect)
                     const auto placed = r.cursor->last_site();
-                    if (!past_end) r.cursor->unmatch();
+                    const bool unplanned = !past_end && r.cursor->unmatch();
+                    auto& count = unplanned ? r.counts.unplanned : r.counts.conflicts;
                     // (the first of each kind said in the run's report; a conflict's over an unplanned one's)
                     //  (which instance the cursor placed, and which live one holds its range)
-                    if (count++ == 0 && (past_end || r.first_conflict.empty())) {
+                    if (count++ == 0 && (!unplanned || r.first_conflict.empty())) {
                         try {
                             std::string met = "the region's end";
                             if (*at <= region_bytes && aligned <= region_bytes - *at) {
@@ -3535,7 +3537,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                 }
                             }
                             r.first_conflict = fmt::format(" first_{}=[{} at {} +{} meets {}]",
-                                                           past_end ? "conflict" : "unplanned",
+                                                           unplanned ? "unplanned" : "conflict",
                                                            r.cursor->site_text(placed), *at, aligned, met);
                         } catch (...) {}
                     }

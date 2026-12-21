@@ -1475,8 +1475,10 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
         auto& branch = fbc->cur();
         const auto slot = branch.next_slot();
         const auto nv = fb::numel(x);
-        at::sub_out(fb::view(fb::narrow(slot, 0, Dim(0), nv), fb::shape(x)), x, after0_x);
-        at::sub_out(fb::view(fb::narrow(slot, 0, nv, fb::numel(ax)), fb::shape(ax)), ax, after0_ax);
+        auto video = fb::view(fb::narrow(slot, 0, Dim(0), nv), fb::shape(x));
+        auto audio = fb::view(fb::narrow(slot, 0, nv, fb::numel(ax)), fb::shape(ax));
+        at::sub_out(video, x, after0_x);
+        at::sub_out(audio, ax, after0_ax);
         branch.commit(fbc->step);
     }
 

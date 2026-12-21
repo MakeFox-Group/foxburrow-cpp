@@ -802,7 +802,8 @@ torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
         } else {
             forward_blocks(1, n_blocks);
             // (the blocks-1..N-1 contribution, into the ring)
-            at::sub_out(fb::view(branch.next_slot(), fb::shape(tokens)), tokens, after0);
+            auto slot = fb::view(branch.next_slot(), fb::shape(tokens));
+            at::sub_out(slot, tokens, after0);
             branch.commit(fb->step);
         }
     } else {

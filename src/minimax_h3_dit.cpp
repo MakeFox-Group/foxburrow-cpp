@@ -1686,7 +1686,8 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
         } else {
             // (block 1's input is after0, which the cache keeps)
             run_blocks(session, 1, n_blocks, [&](std::size_t i) { run_block(i, /*consume_input=*/i > 1); });
-            at::sub_out(fb::view(branch.next_slot(), fb::shape(h)), h, after0);
+            auto slot = fb::view(branch.next_slot(), fb::shape(h));
+            at::sub_out(slot, h, after0);
             branch.commit(fb->step);
         }
     } else {

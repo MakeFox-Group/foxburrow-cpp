@@ -2656,6 +2656,11 @@ SDXL vae_encode 1 (1 of 6 runs) -- the sweep's first two sites. (c5e) and (c5f) 
 - [ ] **(c5g) denoise_base unplanned 20 (5476f190, one run in 26):** kernel workspaces put back by 9h''' -- an
   allocation the trace never makes (as the reductions were before 1eb676fd); read the run's first unplanned
   (first_unplanned in its run line) and give the plan that kernel's workspace.
+  First reading: `site 4825 aten::mul +49152 meets site 4824 aten::empty +512, placed 1 before at pass 0 body 1 op
+  91; at sampler_steps 0/20->0 body 1 next op 92` -- once per step, 20 in 20 steps: a 49,152-byte allocation the run
+  makes right after a 512-byte empty that the trace does not. CAPTURE 5 (12-21 13:15-14:15, one boot with
+  plan_trace_dir, 05512725): no denoise_base run repeated it in the hour (the feature that makes it is rare); traces
+  deleted (326 MB, disk at 95%). Open: read when it recurs (the boot after 40fc6ab6 counts it), then capture again.
 NIT F3 (the peak counts inputs, run_only does not): as documented.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

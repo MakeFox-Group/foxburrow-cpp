@@ -1322,10 +1322,14 @@ std::int64_t StageCursor::planned_pass(const ProgramLoop& loop, std::int64_t pas
     const auto head = std::min<std::int64_t>(loop.head, n);
     const auto tail = std::min<std::int64_t>(loop.tail, n - head);
     const auto middle = n - head - tail;
-    if (loop.has_middle && middle > 0) {
+    if (loop.has_middle) {
         if (pass < head) return pass;
         if (pass >= run - tail) return pass - (run - n);   // (the tail, aligned from the end)
-        return head + (pass - head) % middle;              // (the middle is periodic: folded)
+        if (middle > 0) return head + (pass - head) % middle;   // (the middle is periodic: folded)
+        // (no middle pass planned: the passes between alternate over the last two head passes, the first of them
+        //  after the last head pass, so two in a row never share one; one head pass: it; none: the first tail's)
+        if (head >= 2) return head - 2 + (pass - head) % 2;
+        return head == 1 ? 0 : n - tail;
     }
     // (a loop whose planned passes are each its own body -- MOSS's representative sampler steps: the first, middle
     //  ones, the last -- is walked by role: the run's first pass on the first planned one, its last on the last, and

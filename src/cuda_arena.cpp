@@ -3032,8 +3032,9 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             c.folded, r.cursor->detached(), r.cursor->loops_entered(), r.cursor->passes_begun(),
                             r.failed ? 1 : 0, c.lost,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict,
-                // (a served region's conflict, loss or failure is a defect; a measured one's is the measurement)
-                !r.shadow && (c.conflicts != 0 || lost || r.failed)};
+                // (a conflict is a served region's defect and a measured one's measurement; a lost cursor or a
+                //  failed region is a defect either way)
+                (!r.shadow && c.conflicts != 0) || lost || r.failed};
     } catch (...) {
         return {};
     }

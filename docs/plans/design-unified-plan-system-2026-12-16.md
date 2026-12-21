@@ -1999,6 +1999,19 @@ its program; the run keeps 364 alive past 365's making. Not a cursor mismatch (t
 Meta path and the run's kernel (group_norm_nhwc at run?) release them in another order. Next: name the op that makes
 364 (a fresh trace keeps makers), then compare its Meta and CUDA implementations' tensor lifetimes; a fix there is
 a fix of the trace (the program must be the run's order), never of the offsets.
+**(c5) SECOND READING (12-21 01:3x, code read):** the 512 bytes are row_streaming.hpp's group_stats (MOSS's row-
+streamed VAE decode): per strip `sum.add_(deviation.sum(..., kDouble))` then `squares.add_(deviation.square_()
+.sum(..., kDouble))` -- two [B, G] fp64 temporaries, B 2 x G 32 x 8 = 512 bytes, each freed at its statement's end:
+the program's `alloc 364; free 364; alloc 365; free 365` exactly. The first strip also makes `sum` and `squares`
+(fb::zeros, [B, G] fp64: 512 bytes too), alive across every strip. Several same-size allocations of very different
+lifetimes in one body: the window match takes the FIRST planned op of the asked size, so a run whose same-size
+allocations come in another order than its trace's (or whose strip count makes a strip another body) pairs a
+long-lived accumulator with a temporary's site, and the range it keeps is the one the plan reuses -- the measured
+conflict. So (c5)'s leading cause is the match among equal sizes, not a lifetime the run keeps longer. NEXT
+(design): the cursor's match among same-size candidates -- the order in which the run makes them is the trace's
+when the run follows its program, so a mismatch is the program's order not being the run's (a body chosen wrongly,
+a fold); first check, with the run trace on a quiet card, that the strip loop's passes map to the planned bodies
+(head pass 0 makes the accumulators, middle passes do not).
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

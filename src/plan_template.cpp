@@ -2192,8 +2192,36 @@ std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAlloc
 EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, int cuda_index,
                                        std::vector<ReplayAllocation>* record, std::vector<UseWork>* uses,
                                        bool settle, bool coverage_only, bool check_offsets) const {
+    return evaluate_core(bindings, cuda_index, record, uses, settle, coverage_only, check_offsets, std::nullopt);
+}
+
+EvaluationResult PlanVariant::offsets_for(std::span<const std::int64_t> bindings, int cuda_index,
+                                          std::uint32_t sim) const {
+    if (sim >= program_.sims.size() || !program_.sims[sim].capture)
+        throw std::logic_error("plan: offsets asked of simulation " + std::to_string(sim) + ", not a capturing one");
+    return evaluate_core(bindings, cuda_index, nullptr, nullptr, true, false, false, sim);
+}
+
+std::optional<std::uint32_t> PlanVariant::draft_sim(std::size_t draft) const {
+    for (const auto& [field, expr] : drafts_.at(draft).fields) {
+        if (field != PlanField::workspace_reuse_bytes) continue;
+        if (expr == kNoExpr || pool_.node(expr).op != ExprOp::Atom) return std::nullopt;
+        const auto& ref = pool_.atoms().at(static_cast<std::size_t>(pool_.node(expr).k));
+        if (ref.kind != AtomKind::Pool || ref.body >= program_.sims.size() || !program_.sims[ref.body].capture)
+            return std::nullopt;
+        return ref.body;
+    }
+    return std::nullopt;
+}
+
+EvaluationResult PlanVariant::evaluate_core(std::span<const std::int64_t> bindings, int cuda_index,
+                                            std::vector<ReplayAllocation>* record, std::vector<UseWork>* uses,
+                                            bool settle, bool coverage_only, bool check_offsets,
+                                            std::optional<std::uint32_t> offsets_sim) const {
     if (check_offsets && settle)
         throw std::logic_error("plan: offsets are checked on the every-pass replay (settle off)");
+    if (offsets_sim && (check_offsets || coverage_only || record || uses))
+        throw std::logic_error("plan: a stage's offsets are made alone (no check, coverage, record or uses)");
     EvaluationResult result;
     auto phase_start = std::chrono::steady_clock::now();
     const auto phase_end = [&](std::size_t phase) {
@@ -2407,6 +2435,33 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         }
     }
     phase_end(1);
+    // (E23: what plan_offsets reads of this evaluation, for a stage's offsets and for the check alike)
+    const auto aligned_bytes = [&](std::uint32_t site) {
+        return site_aligned_bytes(program_, program_.sites.at(site), values, workspaces);
+    };
+    const auto loop_count = [&](std::uint32_t loop) { return values.at(program_.loops.at(loop).count); };
+    if (offsets_sim) {
+        // E23 step 9: one simulation's offsets for a stage's run, at this evaluation's numbers; the cursor's walk
+        // reads each site's aligned bytes and each loop's count (-1: a loop this job does not reach, or whose count
+        // could not be read here: the cursor is lost if the run enters it)
+        auto planned = plan_offsets(*this, *offsets_sim, aligned_bytes, loop_count);
+        result.applies = true;
+        if (!planned) return result;
+        auto made = std::make_shared<StageOffsets>();
+        made->plan = std::move(*planned);
+        made->site_bytes.assign(program_.sites.size(), 0);
+        for (std::uint32_t site = 0; site < program_.sites.size(); ++site)
+            if (program_.sites[site].sim == *offsets_sim) made->site_bytes[site] = aligned_bytes(site);
+        made->loop_counts.assign(program_.loops.size(), -1);
+        for (std::size_t l = 0; l < program_.loops.size(); ++l) {
+            const auto count = program_.loops[l].count;
+            if (runs(program_.loops[l].runs_when) == Runs::Yes && (tainted.empty() || !tainted[count]))
+                made->loop_counts[l] = values.at(count);
+        }
+        result.reason.clear();   // (runs() above may note an unreadable count: not this result's refusal)
+        result.stage_offsets = std::move(made);
+        return result;
+    }
     // E23: each capturing simulation's offset plan, checked by this replay (check_offsets only). A plan that can
     // not be made is a defect reported in the result, never a failure of the answer.
     std::vector<OffsetPlan> offset_plans;
@@ -2419,9 +2474,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
             for (std::uint32_t sim = 0; sim < program_.sims.size(); ++sim) {
                 if (!program_.sims[sim].capture) continue;
                 const auto planning = std::chrono::steady_clock::now();
-                auto planned = plan_offsets(*this, sim,
-                    [&](std::uint32_t site) { return site_aligned_bytes(program_, program_.sites.at(site), values, workspaces); },
-                    [&](std::uint32_t loop) { return values.at(program_.loops.at(loop).count); });
+                auto planned = plan_offsets(*this, sim, aligned_bytes, loop_count);
                 if (!planned) continue;
                 offset_plans.push_back(std::move(*planned));
                 offset_plan_ms.push_back(

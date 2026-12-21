@@ -652,6 +652,8 @@ StageResourcePlan text_embed_plan(const std::shared_ptr<ModelBase>& prepared, co
             continue;
         }
         auto& into = *merged;
+        // (forwards of several shapes in one stage: no one simulation describes its run, so no static offsets)
+        into.offsets.reset();
         into.activation_bytes = std::max(into.activation_bytes, plan.activation_bytes);
         into.output_bytes = std::max(into.output_bytes, plan.output_bytes);
         into.workspace_reuse_bytes = std::max(into.workspace_reuse_bytes, plan.workspace_reuse_bytes);

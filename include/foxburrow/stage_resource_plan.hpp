@@ -99,6 +99,10 @@ struct PlannedOutput {
     bool operator==(const PlannedOutput&) const = default;
 };
 
+namespace plan {
+struct StageOffsetsSource;   // (plan_offsets.hpp)
+}  // namespace plan
+
 // One executable alternative. Fields describe simultaneous peak ownership;
 // neither a cache label nor a byte count grants a sharing credit. The allocator
 // resolves immutable allocation generations when it commits this declaration.
@@ -144,6 +148,12 @@ struct StageResourcePlan {
     // never splits a block otherwise ends up holding a full set per shape
     // whenever a smaller shape happens to run first.
     std::vector<std::size_t> workspace_prewarm;
+    // E23 step 9: where this stage's static offsets come from (plan_offsets.hpp: the answer's variant, bindings,
+    // card and simulation), set by the plan cache on an answer a variant evaluated; null for every other plan, and
+    // dropped where plans are combined into one stage (one simulation no longer describes its run). The execution
+    // pool takes them at its first allocation; a plan whose workspace_reuse_bytes differs from the source's (changed
+    // after its answer) takes none.
+    std::shared_ptr<const plan::StageOffsetsSource> offsets;
     std::size_t retained_input_bytes = 0;
     std::size_t input_copy_bytes = 0;
     std::size_t output_bytes = 0;

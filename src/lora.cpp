@@ -1401,6 +1401,7 @@ MetaPoolState current_meta_pool_state() {
 }
 
 bool meta_pool_active() noexcept { return active_meta_trace && active_meta_trace->pool.capture(); }
+bool meta_allocation_trace_active() noexcept { return static_cast<bool>(active_meta_trace); }
 
 std::vector<std::size_t> current_meta_pool_slot_sizes() {
     if (!active_meta_trace || !active_meta_trace->pool.capture()) return {};

@@ -1068,6 +1068,11 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         disk_cache_gib("fp8_disk_cache_gib", c.caches.fp8_disk_cache_gib);
         disk_cache_gib("moss_bake_disk_cache_gib", c.caches.moss_bake_disk_cache_gib);
         disk_cache_gib("plan_disk_cache_gib", c.caches.plan_disk_cache_gib);
+        c.caches.plan_offsets_keep_mib = get_or<int>(*s, "plan_offsets_keep_mib", c.caches.plan_offsets_keep_mib);
+        if (c.caches.plan_offsets_keep_mib < 0)
+            throw std::runtime_error("config: [caches] plan_offsets_keep_mib = " +
+                                     std::to_string(c.caches.plan_offsets_keep_mib) +
+                                     " is not a size. Use 0 to keep none, or a positive number of MiB.");
         c.caches.sdxl_baked_evict_priority =
             get_or<double>(*s, "sdxl_baked_evict_priority", c.caches.sdxl_baked_evict_priority);
         c.caches.staging_ring_count = get_or<int>(*s, "staging_ring_count", c.caches.staging_ring_count);

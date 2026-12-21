@@ -854,3 +854,4 @@ max_output_edge = 2048
 # Video sizes, both families: a size the model cannot sample exactly (854x480,
 # 1280x720, 1920x1080) is sampled at the next size up that it can and the frames
 # are cropped about their centre to what was asked for.
+; plan_offsets_keep_mib = 256   ; static offsets kept in memory for the keys that run (0 none, N MiB); 256 when absent

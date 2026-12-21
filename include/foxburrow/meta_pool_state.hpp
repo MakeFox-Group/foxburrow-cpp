@@ -34,6 +34,8 @@ struct MetaPoolState {
 MetaPoolState current_meta_pool_state();
 // Whether a pooled Meta trace is active (current_meta_pool_state answers).
 bool meta_pool_active() noexcept;
+// Whether any Meta allocation trace is active on this thread (pooled or not): its allocations are no card's.
+bool meta_allocation_trace_active() noexcept;
 // Diagnostic: the size of every slot the active pooled trace has grown.
 std::vector<std::size_t> current_meta_pool_slot_sizes();
 

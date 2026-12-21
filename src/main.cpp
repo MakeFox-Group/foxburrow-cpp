@@ -10,6 +10,7 @@
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
 #include "foxburrow/plan_cache.hpp"   // plan::configure_binding_history
+#include "foxburrow/plan_offsets.hpp"   // plan::set_kept_offsets_bytes
 #include "foxburrow/plan_store.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 // foxburrow-cpp daemon entry point.
@@ -1160,6 +1161,9 @@ int main(int argc, char** argv) {
                     cdir.empty() ? std::filesystem::path{} : cdir / "plan_bindings.tsv");
                 // Plan templates, per build (plan_store.hpp).
                 foxburrow::plan::store::configure(cdir, ini.caches.plan_disk_cache_gib);
+                // Static offsets kept for the keys that run (plan_offsets.hpp, E23 step 9).
+                foxburrow::plan::set_kept_offsets_bytes(static_cast<std::size_t>(ini.caches.plan_offsets_keep_mib) *
+                                                        1024 * 1024);
             }
             rt.anima.cfg_interval_enabled   = ini.anima.cfg_interval;
             rt.anima.fbcache_enabled        = ini.anima.fbcache;

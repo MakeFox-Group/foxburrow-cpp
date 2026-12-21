@@ -4,6 +4,7 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_thread.hpp"
 #include "foxburrow/kernel_tuning.hpp"
+#include "foxburrow/plan_offsets.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/model_source.hpp"
@@ -1714,6 +1715,9 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
             answer_nonzero = r.nonzero_allocations;
             answer_skipped = r.replay_skipped;
             used = variants[i].variant;
+            // (E23 step 9: each plan whose draft names a capturing simulation carries where its offsets come from)
+            attach_stage_offsets(*answer, used, request.bindings, request.key.cuda_index(), answer_key,
+                                 std::string(request.key.family()), std::string(request.key.op()));
             used_index = i;
             used_signature = std::move(r.signature);
         }
@@ -2164,8 +2168,17 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
             persist(*entry, key);
         }
         // (what this card is served: the trace's plans, or where another card traced, the variant's here)
-        const auto& served = own_plans ? *own_plans : traced.plans;
+        auto served = own_plans ? *own_plans : traced.plans;
         const bool served_traced = !own_plans;
+        // (E23 step 9: the variant whose evaluation these plans are, where one is -- this card's evaluation of the
+        //  trace's variant, the variant R4 just agreed, or the trace's own new variant that agreed with its trace --
+        //  gives their offsets' source; a trace no variant agrees with gives none)
+        std::shared_ptr<const PlanVariant> served_variant;
+        if (own_plans) served_variant = traced_ptr->variant;
+        else if (answer && r4_diff.empty()) served_variant = used;
+        else if (traced.variant && fresh.applies && fresh_diff.empty()) served_variant = traced.variant;
+        attach_stage_offsets(served, served_variant, request.bindings, request.key.cuda_index(), memo_key,
+                             std::string(request.key.family()), std::string(request.key.op()));
         if (request.memoize) {
             cache.remember(memo_key, Memo{entry->generation, served, own_plans ? own_nonzero : traced.nonzero,
                                           served_traced});

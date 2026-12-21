@@ -194,6 +194,7 @@ struct Program {
 // ---- a variant: one compiled trace with the conditions it is valid under ------------------------------------
 struct EvaluationResult;
 class PlanVariant;
+struct StageOffsets;   // (plan_offsets.hpp)
 // One allocation an evaluation's replay made, in order (PlanVariant::evaluate's `record`): its site, its
 // aligned bytes, and its simulation's pool after it.
 struct ReplayAllocation {
@@ -247,6 +248,22 @@ public:
                               std::vector<ReplayAllocation>* record = nullptr,
                               std::vector<UseWork>* uses = nullptr, bool settle = true,
                               bool coverage_only = false, bool check_offsets = false) const;
+
+    // E23 step 9: the static offsets of capturing simulation `sim` at these bindings, for a stage's run: this
+    // evaluation's own values, guards and operators, then plan_offsets with each site's aligned bytes and each
+    // loop's count (StageOffsets, `variant` left for its maker to set), and no replay. `applies` false with the
+    // reason as evaluate gives it; `stage_offsets` null when the simulation allocates nothing here.
+    EvaluationResult offsets_for(std::span<const std::int64_t> bindings, int cuda_index, std::uint32_t sim) const;
+    // E23 step 9.1: the capturing simulation draft `draft`'s plan runs: the one whose Pool atom its
+    // workspace_reuse_bytes is (finish_body sets it so; a copy from another draft, as H3's streamed alternative
+    // takes the streamed forward's, names that one's); none when the field is anything else.
+    std::optional<std::uint32_t> draft_sim(std::size_t draft) const;
+    // (evaluate's and offsets_for's one body: `offsets_sim` set, it stops after the operators and plans that
+    //  simulation's offsets)
+    EvaluationResult evaluate_core(std::span<const std::int64_t> bindings, int cuda_index,
+                                   std::vector<ReplayAllocation>* record, std::vector<UseWork>* uses, bool settle,
+                                   bool coverage_only, bool check_offsets,
+                                   std::optional<std::uint32_t> offsets_sim) const;
 
     const ExprPool& pool() const noexcept { return pool_; }
     const Program& program() const noexcept { return program_; }
@@ -382,6 +399,7 @@ struct OffsetReading {
 struct EvaluationResult {
     bool applies = false;
     std::vector<OffsetReading> offsets;        // (check_offsets: per capturing simulation that allocates)
+    std::shared_ptr<StageOffsets> stage_offsets;   // (offsets_for: the simulation's, null when it allocates nothing)
     std::string offset_error;                  // (check_offsets: the offsets' defect, when one was found)
     std::string reason;                        // why not, when it does not
     // the guard that failed, when one did (its text: PlanVariant::guard_text; written out only when wanted)

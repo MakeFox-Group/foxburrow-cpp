@@ -1,12 +1,16 @@
 #include "foxburrow/plan_offsets.hpp"
 
+#include "foxburrow/lru_map.hpp"
+
 #include <spdlog/fmt/fmt.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <bit>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -600,6 +604,7 @@ private:
             if (total == 0 || covered_[site] >= total) continue;
             rule.kind = OffsetRule::Kind::Home;
             rule.depth = 0;
+            rule.to_end = true;
             rule.unit = bytes_(site);
             // (alive from its earliest making to the root's end position)
             Home h;
@@ -905,18 +910,24 @@ std::size_t OffsetRule::index(std::span<const std::int64_t> passes_now) const {
     return index;
 }
 
-std::size_t OffsetPlan::offset(std::uint32_t site, std::span<const std::int64_t> passes) const {
-    for (const auto& rule : rules.at(site)) {
-        if (!rule.matches(passes)) continue;
-        auto at = rule.offset;
-        if (rule.kind == OffsetRule::Kind::Rotating) {
-            const auto pass = passes[rule.depth - 1] - rule.rotation_base;
-            const auto copy = ((pass % rule.copies) + rule.copies) % rule.copies;
-            at += rule.copy_offset.at(static_cast<std::size_t>(copy));
-        }
-        return at + rule.index(passes) * rule.unit;
-    }
+const OffsetRule& OffsetPlan::rule_at(std::uint32_t site, std::span<const std::int64_t> passes) const {
+    for (const auto& rule : rules.at(site))
+        if (rule.matches(passes)) return rule;
     throw std::logic_error("plan offsets: no rule places site " + std::to_string(site) + " at these passes");
+}
+
+std::size_t OffsetPlan::offset_by(const OffsetRule& rule, std::span<const std::int64_t> passes) {
+    auto at = rule.offset;
+    if (rule.kind == OffsetRule::Kind::Rotating) {
+        const auto pass = passes[rule.depth - 1] - rule.rotation_base;
+        const auto copy = ((pass % rule.copies) + rule.copies) % rule.copies;
+        at += rule.copy_offset.at(static_cast<std::size_t>(copy));
+    }
+    return at + rule.index(passes) * rule.unit;
+}
+
+std::size_t OffsetPlan::offset(std::uint32_t site, std::span<const std::int64_t> passes) const {
+    return offset_by(rule_at(site, passes), passes);
 }
 
 std::string OffsetPlan::describe(std::size_t limit) const {
@@ -978,6 +989,293 @@ void OffsetChecker::release(std::size_t offset, std::size_t bytes) noexcept {
     }
     live_bytes_ -= bytes;
     live_.erase(it);
+}
+
+// ---- E23 step 9: the run side -----------------------------------------------------------------------------------
+
+std::size_t StageOffsets::host_bytes() const noexcept {
+    std::size_t n = sizeof(*this) + site_bytes.capacity() * sizeof(std::size_t) +
+                    loop_counts.capacity() * sizeof(std::int64_t) +
+                    plan.loops.capacity() * sizeof(OffsetPlan::LoopLaid) +
+                    plan.rules.capacity() * sizeof(std::vector<OffsetRule>);
+    for (const auto& site : plan.rules) {
+        n += site.capacity() * sizeof(OffsetRule);
+        for (const auto& rule : site)
+            n += rule.passes.capacity() * sizeof(rule.passes[0]) + rule.copy_offset.capacity() * sizeof(std::size_t);
+    }
+    return n;
+}
+
+namespace {
+
+// The offsets kept for the keys that run (decision 9a refined): the least recent forgotten first past the bound.
+struct Kept {
+    using Map = LruMap<std::string, std::shared_ptr<const StageOffsets>>;
+    std::mutex mu;
+    Map map{Map::Unbounded{}};
+    std::size_t bytes = 0, bound = 0;
+    // (under mu) the least recent forgotten until the kept bytes are within the bound
+    void trim() {
+        while (bytes > bound) {
+            const auto* oldest = map.find_oldest_if([](const std::string&, const auto&) { return true; });
+            if (!oldest) break;
+            const auto key = *oldest;
+            bytes -= (*map.peek(key))->host_bytes();
+            map.erase(key);
+        }
+    }
+};
+Kept& kept() {
+    static Kept k;
+    return k;
+}
+
+struct RunRecords {
+    std::mutex mu;
+    std::map<std::pair<std::string, std::string>, StageRunCounts> by_op;
+};
+RunRecords& run_records() {
+    static RunRecords r;
+    return r;
+}
+
+thread_local std::weak_ptr<StageCursor> t_cursor;
+
+}  // namespace
+
+void set_kept_offsets_bytes(std::size_t bytes) {
+    auto& k = kept();
+    std::lock_guard lock(k.mu);
+    k.bound = bytes;
+    k.trim();
+}
+
+std::shared_ptr<const StageOffsets> StageOffsetsSource::take() const {
+    auto& k = kept();
+    {
+        std::lock_guard lock(k.mu);
+        if (const auto* hit = k.map.find(key)) return *hit;
+    }
+    std::shared_ptr<StageOffsets> made;
+    try {
+        if (!variant) throw std::logic_error("a source with no variant");
+        auto r = variant->offsets_for(bindings, cuda_index, sim);
+        if (!r.applies)
+            throw std::runtime_error("the variant does not apply to its own answer's bindings: " + r.reason);
+        made = std::move(r.stage_offsets);
+    } catch (const std::exception& e) {
+        record_stage_run(family, op, StageRunCounts{.refused = 1});
+        spdlog::error("[plan-offsets-run] family={} op={} cuda={} sim={}: the offsets could not be made ({}): the "
+                      "stage runs on the pool", family, op, cuda_index, sim, e.what());
+        return nullptr;
+    }
+    if (!made) return nullptr;
+    made->variant = variant;
+    const auto size = made->host_bytes();
+    std::lock_guard lock(k.mu);
+    if (size > k.bound) return made;   // (kept none, or larger than all it may keep: this run's alone)
+    const auto [entry, inserted] = k.map.emplace(key, made);
+    if (!inserted) return *entry;      // (made meanwhile by another run of the key: that one is kept)
+    k.bytes += size;
+    k.trim();
+    return made;
+}
+
+void attach_stage_offsets(std::vector<StageResourcePlan>& plans, const std::shared_ptr<const PlanVariant>& variant,
+                          std::span<const std::int64_t> bindings, int cuda_index, const std::string& key,
+                          const std::string& family, const std::string& op) {
+    for (auto& plan : plans) plan.offsets.reset();
+    if (!variant) return;
+    if (plans.size() != variant->drafts().size()) {
+        // (an answer is one plan per draft of the variant that made it: anything else is a defect, said, and the
+        //  answer runs on the pool)
+        spdlog::error("[plan-offsets-run] family={} op={}: an answer of {} plans from a variant of {} drafts: no "
+                      "offsets", family, op, plans.size(), variant->drafts().size());
+        return;
+    }
+    for (std::size_t d = 0; d < plans.size(); ++d) {
+        const auto sim = variant->draft_sim(d);
+        if (!sim) continue;
+        auto source = std::make_shared<StageOffsetsSource>();
+        source->variant = variant;
+        source->bindings.assign(bindings.begin(), bindings.end());
+        source->cuda_index = cuda_index;
+        source->sim = *sim;
+        // (the variant by address: a kept entry holds its variant, so no other has that address while it is kept;
+        //  the same memo key answered by a later variant makes its own)
+        source->key = fmt::format("{}|cuda={}|sim={}|variant={}", key, cuda_index, *sim,
+                                  static_cast<const void*>(variant.get()));
+        source->family = family;
+        source->op = op;
+        source->workspace_reuse_bytes = plans[d].workspace_reuse_bytes;
+        plans[d].offsets = std::move(source);
+    }
+}
+
+StageCursor::StageCursor(std::shared_ptr<const StageOffsets> offsets) : offsets_(std::move(offsets)) {
+    if (!offsets_ || !offsets_->variant) throw std::logic_error("plan offsets: a cursor with no offsets");
+    frames_.push_back(Frame{kRoot, 0, 0, -1});
+}
+
+void StageCursor::lose(std::string_view why) noexcept {
+    lost_ = true;
+    try {
+        if (lost_why_.empty()) lost_why_.assign(why);
+    } catch (...) {}   // (the flag is what matters; the reason is the log's)
+}
+
+void StageCursor::begin_loop(const std::string& name) noexcept {
+    try {
+        walk_loop(name);
+    } catch (...) {
+        lose("the cursor failed entering a loop");
+    }
+}
+void StageCursor::begin_pass(std::int64_t pass) noexcept {
+    try {
+        walk_pass(pass);
+    } catch (...) {
+        lose("the cursor failed beginning a pass");
+    }
+}
+void StageCursor::end_loop() noexcept {
+    try {
+        walk_end();
+    } catch (...) {
+        lose("the cursor failed ending a loop");
+    }
+}
+
+namespace {
+// Whether op `op` is a planned instance of the cursor's simulation with bytes (a zero-byte site is no allocation
+// the arena sees: not counted as skipped)
+bool planned_instance(const StageOffsets& offsets, const ProgramOp& op) {
+    return op.kind == ProgramOp::Kind::Alloc && offsets.variant->program().sites.at(op.a).sim == offsets.plan.sim &&
+           offsets.site_bytes.at(op.a) != 0;
+}
+}  // namespace
+
+std::optional<std::size_t> StageCursor::match(std::size_t aligned) noexcept {
+    if (lost()) return std::nullopt;
+    try {
+        auto& f = frames_.back();
+        if (f.body == kNoIndex) {
+            lose("an allocation inside a loop before its first pass");
+            return std::nullopt;
+        }
+        const auto& ops = offsets_->variant->program().bodies.at(f.body);
+        const auto end = std::min<std::size_t>(ops.size(), std::size_t{f.op} + kWindow);
+        std::uint64_t passed = 0;
+        for (auto j = static_cast<std::size_t>(f.op); j < end; ++j) {
+            const auto& op = ops[j];
+            if (op.kind == ProgramOp::Kind::Loop) break;
+            if (!planned_instance(*offsets_, op)) continue;
+            if (offsets_->site_bytes[op.a] != aligned) {
+                ++passed;
+                continue;
+            }
+            f.op = static_cast<std::uint32_t>(j + 1);
+            skipped_ += passed;
+            const auto& rule = offsets_->plan.rule_at(op.a, passes_);
+            if (rule.to_end) {
+                ++to_end_;
+                return std::nullopt;
+            }
+            ++matched_;
+            return OffsetPlan::offset_by(rule, passes_);
+        }
+        return std::nullopt;
+    } catch (...) {
+        lose("the cursor failed matching an allocation");
+        return std::nullopt;
+    }
+}
+
+void StageCursor::walk_loop(const std::string& name) {
+    if (lost()) return;
+    const auto& p = offsets_->variant->program();
+    auto& f = frames_.back();
+    if (f.body == kNoIndex) return lose("loop " + name + " entered inside a loop before its first pass");
+    const auto& ops = p.bodies.at(f.body);
+    std::uint64_t passed = 0;
+    auto j = static_cast<std::size_t>(f.op);
+    for (; j < ops.size() && ops[j].kind != ProgramOp::Kind::Loop; ++j)
+        if (planned_instance(*offsets_, ops[j])) ++passed;
+    if (j == ops.size()) return lose("loop " + name + " entered where its body has no loop left");
+    const auto node = ops[j].a;
+    if (p.loops.at(node).name != name)
+        return lose("loop " + name + " entered where the program's next is " + p.loops[node].name);
+    if (offsets_->loop_counts.at(node) < 0) return lose("loop " + name + " is not reached at the answer's bindings");
+    f.op = static_cast<std::uint32_t>(j + 1);
+    skipped_ += passed;
+    frames_.push_back(Frame{kNoIndex, 0, node, -1});
+    passes_.push_back(-1);
+}
+
+void StageCursor::walk_pass(std::int64_t pass) {
+    if (lost()) return;
+    if (frames_.size() < 2) return lose("a pass begun with no loop open");
+    auto& f = frames_.back();
+    const auto& loop = offsets_->variant->program().loops.at(f.loop);
+    const auto n = offsets_->loop_counts.at(f.loop);
+    if (pass < 0 || pass >= n)
+        return lose("loop " + loop.name + " pass " + std::to_string(pass) + " outside its count " + std::to_string(n));
+    if (f.body != kNoIndex) {
+        const auto& ops = offsets_->variant->program().bodies.at(f.body);
+        for (auto j = static_cast<std::size_t>(f.op); j < ops.size(); ++j)
+            if (planned_instance(*offsets_, ops[j])) ++skipped_;
+    }
+    f.body = loop_body_for(loop, pass, n);
+    f.op = 0;
+    f.pass = pass;
+    passes_.back() = pass;
+}
+
+void StageCursor::walk_end() {
+    if (lost()) return;
+    if (frames_.size() < 2) return lose("a loop ended with none open");
+    const auto& f = frames_.back();
+    if (f.body != kNoIndex) {
+        const auto& ops = offsets_->variant->program().bodies.at(f.body);
+        for (auto j = static_cast<std::size_t>(f.op); j < ops.size(); ++j)
+            if (planned_instance(*offsets_, ops[j])) ++skipped_;
+    }
+    frames_.pop_back();
+    passes_.pop_back();
+}
+
+void set_stage_cursor(std::weak_ptr<StageCursor> cursor) noexcept { t_cursor = std::move(cursor); }
+
+void stage_cursor_begin_loop(const std::string& name) noexcept {
+    if (const auto cursor = t_cursor.lock()) cursor->begin_loop(name);
+}
+void stage_cursor_begin_pass(std::int64_t pass) noexcept {
+    if (const auto cursor = t_cursor.lock()) cursor->begin_pass(pass);
+}
+void stage_cursor_end_loop() noexcept {
+    if (const auto cursor = t_cursor.lock()) cursor->end_loop();
+}
+
+void record_stage_run(const std::string& family, const std::string& op, const StageRunCounts& c) {
+    auto& r = run_records();
+    std::lock_guard lock(r.mu);
+    auto& into = r.by_op[{family, op}];
+    into.stages += c.stages;
+    into.unnamed += c.unnamed;
+    into.changed += c.changed;
+    into.refused += c.refused;
+    into.matched += c.matched;
+    into.run_only += c.run_only;
+    into.run_only_peak_bytes = std::max(into.run_only_peak_bytes, c.run_only_peak_bytes);
+    into.lost += c.lost;
+    into.conflicts += c.conflicts;
+    into.skipped += c.skipped;
+}
+
+std::map<std::pair<std::string, std::string>, StageRunCounts> stage_run_counts() {
+    auto& r = run_records();
+    std::lock_guard lock(r.mu);
+    return r.by_op;
 }
 
 }  // namespace foxburrow::plan

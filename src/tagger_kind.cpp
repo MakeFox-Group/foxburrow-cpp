@@ -606,6 +606,8 @@ void raise_seat_plan(StageResourcePlan& into, const StageResourcePlan& grid, int
                        &StageResourcePlan::library_workspace_bytes, &StageResourcePlan::transient_load_bytes,
                        &StageResourcePlan::external_bytes, &StageResourcePlan::first_run_code_bytes})
         into.*field = std::max(into.*field, grid.*field);
+    // (a seat plan serves every grid: no one grid's simulation describes its run, so it takes no static offsets)
+    into.offsets.reset();
     const auto merge = [](auto& mine, const auto& theirs, const auto& same) {
         for (const auto& plan : theirs)
             if (std::none_of(mine.begin(), mine.end(), [&](const auto& held) { return same(*held, *plan); }))

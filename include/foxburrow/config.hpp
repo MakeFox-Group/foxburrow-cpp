@@ -214,6 +214,12 @@ struct CachesConfig {
     // 83 minutes (1.75 GiB in the form before it), so 4 GiB holds about twelve times that. Read at startup.
     int plan_disk_cache_gib = 4;
 
+    // [caches] plan_offsets_keep_mib — the static offsets made for stages' runs (E23 step 9, plan_offsets.hpp),
+    // kept in memory for the keys that run so a repeat key's stage does not make them again (SDXL denoise: 36 ms a
+    // stage start): 0 keeps none (every run makes its own), N MiB caps them, the least recently used forgotten
+    // first. 256 when absent. Read at startup.
+    int plan_offsets_keep_mib = 256;
+
     // ---- Baked-LoRA (SDXL) — LoRAs are always baked into the checkpoint. ----
     // Evict priority of a resident BAKED checkpoint variant (clean = 1.0). Lower
     // = evicted first; baked variants are single-user/single-prompt, low reuse

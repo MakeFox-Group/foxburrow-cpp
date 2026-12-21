@@ -722,9 +722,22 @@ void plan_repeat(const std::string& name, const Dim& loop_count, const std::func
     constexpr int settled_needed = 2;
     const std::int64_t last_settling_pass = trace ? 5 : passes;
     const auto id = trace ? trace->begin_repeat(name, count) : 0u;
+    // E23 step 9: a run (no trace, no Meta allocation trace: its allocations are the card's) tells the stage's
+    // offsets cursor each loop and pass, so it walks the program the offsets were made for; the loop ends with it
+    // however it ends.
+    struct CursorLoop {
+        bool on;
+        explicit CursorLoop(bool run, const std::string& name) : on(run) {
+            if (on) foxburrow::plan::stage_cursor_begin_loop(name);
+        }
+        ~CursorLoop() {
+            if (on) foxburrow::plan::stage_cursor_end_loop();
+        }
+    } cursor_loop(!trace && !foxburrow::meta_allocation_trace_active(), name);
     int settled = 0;
     try {
         for (std::int64_t pass = 0; pass < passes; ++pass) {
+            if (cursor_loop.on) foxburrow::plan::stage_cursor_begin_pass(pass);
             const bool may_skip = planning && pass >= 1 && pass <= last_settling_pass && pass + tail_kept + 1 < passes;
             const auto before_pool = may_skip ? foxburrow::current_meta_pool_state() : foxburrow::MetaPoolState{};
             const double operations = may_skip ? planning->plan().compute_operations : 0.0;

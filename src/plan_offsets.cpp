@@ -1388,13 +1388,6 @@ void StageCursor::walk_end() {
 
 void set_stage_cursor(std::weak_ptr<StageCursor> cursor) noexcept { t_cursor = std::move(cursor); }
 
-namespace {
-thread_local int t_input_depth = 0;
-}  // namespace
-StageInputScope::StageInputScope() noexcept { ++t_input_depth; }
-StageInputScope::~StageInputScope() { --t_input_depth; }
-bool StageInputScope::active() noexcept { return t_input_depth > 0; }
-
 void stage_cursor_begin_loop(const std::string& name, std::int64_t passes) noexcept {
     if (const auto cursor = t_cursor.lock()) cursor->begin_loop(name, passes);
 }
@@ -1419,7 +1412,6 @@ void record_stage_run(const std::string& family, const std::string& op, const St
     into.lost += c.lost;
     into.conflicts += c.conflicts;
     into.unplanned += c.unplanned;
-    into.inputs += c.inputs;
     into.other_stream += c.other_stream;
     into.other_thread += c.other_thread;
     into.fenced += c.fenced;

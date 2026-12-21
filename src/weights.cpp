@@ -9,7 +9,6 @@
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/resource_liveness.hpp"
 #include "foxburrow/plan_access.hpp"
-#include "foxburrow/plan_offsets.hpp"
 #include "foxburrow/io_meter.hpp"   // pin/D2H phase accounting
 
 #include <ATen/cuda/CUDAContext.h>
@@ -102,10 +101,7 @@ void copy_one(torch::Tensor& dst,
 
 }  // namespace
 
-namespace {
-// `arrival`: the upload is a stage input arriving (transfer_prepared_tensor), not an allocation of the stage's program
-// (transfer_planned_input): plan::StageInputScope around its destination.
-torch::Tensor transfer(const torch::Tensor& source, torch::Device device, bool arrival) {
+torch::Tensor transfer_prepared_tensor(const torch::Tensor& source, torch::Device device) {
     if (!source.defined()) return {};
     if (source.device() == device) return source;
     if (source.device().is_cuda() && device.is_cpu()) {
@@ -124,12 +120,9 @@ torch::Tensor transfer(const torch::Tensor& source, torch::Device device, bool a
     if (!source.device().is_cpu() || !device.is_cuda()) return source.to(device);
     const bool dense = source.is_non_overlapping_and_dense();
     const auto options = source.options().device(device).pinned_memory(false);
-    std::optional<plan::StageInputScope> arriving;
-    if (arrival) arriving.emplace();
     auto destination = dense
         ? torch::empty_strided(source.sizes(), source.strides(), options)
         : torch::empty(source.sizes(), options);
-    arriving.reset();
     if (source.numel()) {
         const auto stream = at::cuda::getCurrentCUDAStream(device.index());
         auto& ring = PinnedStagingRing::instance();
@@ -162,15 +155,6 @@ torch::Tensor transfer(const torch::Tensor& source, torch::Device device, bool a
         }
     }
     return destination;
-}
-}  // namespace
-
-torch::Tensor transfer_prepared_tensor(const torch::Tensor& source, torch::Device device) {
-    return transfer(source, device, true);
-}
-
-torch::Tensor transfer_planned_input(const torch::Tensor& source, torch::Device device) {
-    return transfer(source, device, false);
 }
 
 struct Weights::DigestCache {

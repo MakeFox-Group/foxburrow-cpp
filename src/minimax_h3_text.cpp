@@ -869,13 +869,18 @@ MinimaxH3TextEncoderImpl::encode(const PreparedH3Text& prepared) {
     torch::NoGradGuard ng;
     if (!prepared.images.empty() && !visual)
         throw std::logic_error("image conditioning requires the prepared H3 vision tower");
+    // The prepared inputs' uploads, each an allocation of the stage's program: a plan's trace holds them as Meta
+    // tensors already there and would make none for a plain transfer, where a run uploads into the stage's pool --
+    // the run's extra allocations, matched to later planned instances of their size, put the offsets cursor's walk
+    // out of step (9.6 (c7)). fb::prepared_input makes the trace's meta_input and the run's upload alike.
+    const auto upload = [&](const torch::Tensor& host) { return fb::prepared_input(host, device_, fb::shape(host)); };
     std::vector<H3VisionOutput> vis;
     for (const auto& image : prepared.images)
-        vis.push_back(visual->forward(transfer_prepared_tensor(image.patches.to(dtype_), device_), image.grid_h, image.grid_w));
+        vis.push_back(visual->forward(upload(image.patches.to(dtype_)), image.grid_h, image.grid_w));
     std::vector<torch::Tensor> pieces;
     for (const auto& piece : prepared.pieces)
         pieces.push_back(piece.image >= 0 ? vis.at(piece.image).merged.to(dtype_)
-                                         : embed_ids(transfer_prepared_tensor(piece.ids, device_)));
+                                         : embed_ids(upload(piece.ids)));
     auto embeds = torch::cat(pieces, 0).unsqueeze(0);
     std::vector<torch::Tensor> deepstack;
     if (!vis.empty()) {
@@ -887,9 +892,9 @@ MinimaxH3TextEncoderImpl::encode(const PreparedH3Text& prepared) {
     }
     auto rope = minimax_h3_mrope(prepared.positions, cfg_.head_dim, cfg_.rope_theta,
                                 cfg_.rope_dims, device_, dtype_);
-    auto mask = prepared.visual_mask.defined() ? transfer_prepared_tensor(prepared.visual_mask, device_) : torch::Tensor{};
+    auto mask = prepared.visual_mask.defined() ? upload(prepared.visual_mask) : torch::Tensor{};
     auto states = llm->encode_embeds_mrope(embeds, rope[0], rope[1], deepstack, mask);
-    return {states, transfer_prepared_tensor(prepared.tags, device_)};
+    return {states, upload(prepared.tags)};
 }
 
 }  // namespace foxburrow

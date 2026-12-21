@@ -2393,14 +2393,23 @@ upload of prepared host data (`transfer_prepared_tensor`: the pieces' ids, the p
 plan's trace those sources are Meta tensors already there (`source.device() == device` returns it): the trace makes
 no allocation; the run uploads into the stage's execution pool. Each 512-byte id upload took a LATER 512-byte planned
 instance (the m-lines' `mp 3205 / 3215 / 3229`), passing the planned instances between -- the cascade of reading 2.
-FIX (one rule at the source, not per call site -- 200 transfer_prepared_tensor uses): a stage input arriving is not
-the program's allocation. `plan::StageInputScope` (RAII, thread-local) around the upload's destination allocation in
-transfer_prepared_tensor; the arena's region branch never matches an allocation made inside one: counted `inputs`
-(StageRunCounts, the run line, GET /plan offsets.run), the pool's, not run-only. An upload the trace DOES make --
-fb::prepared_input, whose trace side is meta_input -- goes through `transfer_planned_input` (no scope): the
-program's own, matched as before. Files: plan_offsets.hpp/.cpp, cuda_arena.cpp, weights.hpp/.cpp, plan_access.cpp,
-http_server.cpp. Expected: h3_text_encode conflicts 0 and run-only/skipped from ~1,159/1,150 to ~0/0 (the same class
-in every stage that uploads: moss_init_latent's run_only 1 becomes inputs 1).
+FIRST FIX WRITTEN AND WITHDRAWN (da822025, never built into a burrow): a global `plan::StageInputScope` around every
+host-to-device upload, never matched. AUDIT (sonnet), HIGH, correct: many traces hand transfer_prepared_tensor a CPU
+host tensor, whose `.to(meta)` IS a traced allocation (aten::_to_copy, plan_rules.cpp:1129) -- the sampler's noise
+(sampler.cpp randn_like_gen), host_rgb_to_unit, make_size_cond, the SDXL ids and emphasis weights, MOSS's
+`meta ? t.to(device) : transfer` sites: excluding their run uploads would have skipped planned instances in every
+one of those stages, the drift moved, not removed. Whether a trace allocates is decided by WHAT THE TRACE PASSES (a
+Meta phantom or a CPU tensor), per call site; no run-side rule can know it. Reverted. THE FIX: per site, with the
+mechanism the plan system already has -- where a trace passes a Meta phantom for host data, the site uses
+fb::prepared_input (its trace side meta_input, a program allocation; its run side the upload, matched). H3's text
+encoder is that site: its prepared text is built at the job's symbols OUTSIDE the trace scope (h3_resource_plan.cpp
+plan_input, the model loaded on Meta), and four uploads took it -- the image patches, each piece's ids, the visual
+mask, the tags -- now `upload(...)` = fb::prepared_input(host, device_, fb::shape(host)) (minimax_h3_text.cpp
+encode()). Its position ids (`position_ids.to(kFloat32)`: a traced fp32 allocation of the upload's size) and the
+vision tower's re-transfer of patches already on the card (a no-op on both sides) were already alike. The two
+smaller run-only allocations near the end (3,072 / 11,264 bytes) are read at the next capture if they remain.
+SWEEP OWED: every stage's transfer_prepared_tensor call whose trace source is a Meta phantom (the audit's list:
+the H3 prepared pieces; LTX/MOSS sites guarded by `meta ? to : transfer` are already alike).
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

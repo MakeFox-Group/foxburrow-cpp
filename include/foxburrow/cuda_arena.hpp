@@ -1718,7 +1718,8 @@ private:
     };
     // (E23's run trace: one allocation or free of an execution pool, recorded when the trace is on)
     // (`program`: an allocation Arena::allocate's region branch walked -- the program's, on the stage's thread, the
-    //  region live -- which may carry the cursor's pending match line; any other leaves it for its retry)
+    //  region live -- which may carry the cursor's pending match line; any other leaves it pending for the program's
+    //  own allocation)
     void note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span, bool program) noexcept;
     void note_run_free_locked_(PrivatePool& pool, std::uintptr_t base) noexcept;
     // An allocation recorded and then unwound before any tensor had it: its line and index entry taken back.

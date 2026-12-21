@@ -3557,7 +3557,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         }
     } making_refused{making, making_bytes};
     // (the region branch walked this allocation, the program's on the stage's thread: only such a one may carry the
-    //  cursor's pending match line into the run trace; any other leaves it for its retry)
+    //  cursor's pending match line into the run trace; any other leaves it pending for the program's own allocation)
     bool walked = false;
     if (pool_id != PoolId{} && (lt == Lifetime::Transient || lt == Lifetime::Workspace)) {
         const auto pit = private_pools_.find(pool_id);
@@ -3665,7 +3665,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                         out.fail = VmmSpace::Fail::ok;
                         out.span = Span{base, aligned};
                         // (a served sub-span is the run's allocation too: its line, its match, its free's line)
-                        note_run_allocation_locked_(pit->second, aligned, Span{base, aligned}, true);
+                        note_run_allocation_locked_(pit->second, aligned, Span{base, aligned}, walked);
                         return out;
                     } catch (...) {
                         r.failed = true;   // (a sub-span that cannot be recorded ends the region's serving)

@@ -2555,6 +2555,13 @@ MEDIUM (accepted as scope): the walk is the IDEAL run (every planned allocation,
 it proves the program's layout and the cursor's walk of it, not the arena's handling of a real run's deviations
 (put-backs, retries, inputs arriving early, folded counts) -- those stay the readings' (conflicts, unplanned,
 skipped). NIT (<memory>): FIXED.
+AUDIT 2 (b22c93d1, sonnet): no HIGH. MEDIUM (PLAUSIBLE, the rule's inherent cost) -- a loop holding no
+allocation cannot be attributed to a simulation, so it is every simulation's: one sitting in ANOTHER simulation's
+code (a loop of frees or uses only) would stop the scan for the served one until the run's next loop -- read in the
+store walk and the H3 readings (a regression shows as a matched drop / run_only rise). LOWs FIXED: the per-loop
+flags read with .at (a stored variant's loop op out of range: an exception, refused, not UB); the bench catches a
+throw making the offsets (counted a defect, said); exit 2 also when --offsets walked nothing; NITs (a comment's
+place, include order).
 READ (plan_eval_bench --offsets/--sites on the stored key c2732ef9..., 12-21 15:0x): draft 0 (resident) serves
 sim 1 -- the load AND the forward (2,726 rules, 6,145 instances; h3_resource_plan.cpp's `trace` scope), so the
 load's scratch IS planned in the cursor's simulation; draft 1/2 (streamed) serve sim 2 (forward_trace: 1,326 rules,

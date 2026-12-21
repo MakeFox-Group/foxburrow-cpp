@@ -1176,8 +1176,8 @@ void mark_served_loops(const Program& p, StageOffsets& offsets) {
                     else if (offsets.site_bytes.at(op.a) != 0) own[l] = 1;
                 } else if (op.kind == ProgramOp::Kind::Loop) {
                     if (op.a <= l) throw std::logic_error("plan offsets: a nested loop numbered before its parent");
-                    own[l] |= own[op.a];
-                    foreign[l] |= foreign[op.a];
+                    own[l] |= own.at(op.a);
+                    foreign[l] |= foreign.at(op.a);
                 }
             }
         }

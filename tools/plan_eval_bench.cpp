@@ -36,8 +36,8 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
-#include <memory>
 #include <iterator>
+#include <memory>
 #include <map>
 #include <set>
 #include <span>
@@ -74,8 +74,6 @@ PerfectWalk perfect_walk(const std::shared_ptr<const foxburrow::plan::PlanVarian
     PerfectWalk w;
     std::function<void(std::uint32_t)> walk = [&](std::uint32_t body) {
         for (const auto& op : p.bodies.at(body)) {
-            // (every loop the run makes: the simulation's own, those holding no allocation among them -- another
-            //  simulation's loops are not this run's code)
             if (op.kind == ProgramOp::Kind::Alloc) {
                 const auto bytes = o.site_bytes.at(op.a);
                 if (!bytes) continue;
@@ -83,6 +81,8 @@ PerfectWalk perfect_walk(const std::shared_ptr<const foxburrow::plan::PlanVarian
                 const auto to_end = cursor.to_end();
                 if (!cursor.match(bytes, p.sites.at(op.a).input) && cursor.to_end() == to_end) ++w.missed;
             } else if (op.kind == ProgramOp::Kind::Loop && o.loop_served.at(op.a)) {
+                // (every loop the run makes: the simulation's own, those holding no allocation among them --
+                //  another simulation's loops are not this run's code)
                 const auto& loop = p.loops.at(op.a);
                 const auto n = o.loop_counts.at(op.a);
                 // (a count unreadable here: what follows in this body cannot be walked -- reported apart, never
@@ -354,7 +354,17 @@ int main(int argc, char** argv) {
                                 continue;
                             }
                             const auto started = std::chrono::steady_clock::now();
-                            const auto made = sv.variant->offsets_for(bindings, cuda, *sim);
+                            // (a throw making the offsets -- mark_served_loops' logic error among them -- is the
+                            //  daemon's `refused`: here a defect, counted and said, the run going on)
+                            foxburrow::plan::EvaluationResult made;
+                            try {
+                                made = sv.variant->offsets_for(bindings, cuda, *sim);
+                            } catch (const std::exception& e) {
+                                if (r == 0) ++walk_totals.defects;
+                                std::printf("    draft %zu sim %u: making the stage offsets threw: %s  CURSOR DEFECT\n",
+                                            d, *sim, e.what());
+                                continue;
+                            }
                             const auto ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - started).count();
                             const auto checked = std::find_if(result.offsets.begin(), result.offsets.end(),
@@ -434,7 +444,8 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(walk_totals.empty),
                     static_cast<unsigned long long>(walk_totals.unnamed),
                     static_cast<unsigned long long>(walk_totals.no_offsets));
-        if (walk_totals.defects) return 2;
+        // (a defect, or nothing walked at all: never read as a pass)
+        if (walk_totals.defects || !walk_totals.walks) return 2;
     }
     return 0;
 }

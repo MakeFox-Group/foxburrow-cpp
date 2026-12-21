@@ -2816,6 +2816,7 @@ struct Arena::StageRegion {
         std::size_t bytes = 0;
         std::uint32_t site = 0;   // (the program site whose instance holds it)
         std::uint64_t placement = 0;   // (its place in the region's placements, 1 the first: 9h''')
+        foxburrow::plan::StageCursor::Where where{};   // (where the walk stood when it was placed: reports)
     };
     std::uint64_t placements = 0;   // (placements made: the latest's number)
     // (the sizes put back since the latest placement: one workspace of a size per op -- Reduce.cuh's buffer,
@@ -2857,8 +2858,10 @@ struct Arena::StageRegion {
             //  holder was made)
             const auto holder_text =
                 !holder ? std::string("the region's end")
-                        : fmt::format("{} at {} +{}, placed {} before", cursor->site_text(holder->second.site),
-                                      holder->first, holder->second.bytes, placements + 1 - holder->second.placement);
+                        : fmt::format("{} at {} +{}, placed {} before at pass {} body {} next op {}",
+                                      cursor->site_text(holder->second.site), holder->first, holder->second.bytes,
+                                      placements + 1 - holder->second.placement, holder->second.where.pass,
+                                      holder->second.where.body, holder->second.where.op);
             // (the position on its own: a walk it cannot read never costs the rest of the report)
             std::string position = "an unreadable walk";
             try { position = cursor->position_text(); } catch (...) {}
@@ -3015,7 +3018,7 @@ bool Arena::shadow_place_locked_(StageRegion& r, const std::shared_ptr<StageRegi
             throw std::logic_error("a measured block kept twice");
         try {
             if (!r.live.emplace(r.shadow_at, StageRegion::LiveRange{r.shadow_bytes, r.cursor->last_site(),
-                                                                    r.placements + 1}).second)
+                                                                    r.placements + 1, r.cursor->where()}).second)
                 throw std::logic_error("a measured range kept twice");
         } catch (...) {
             shadow_spans_.erase(base);
@@ -3603,7 +3606,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                                                   r.cursor->last_site(), false, false});
                         try {
                             r.live.emplace(*at, StageRegion::LiveRange{aligned, r.cursor->last_site(),
-                                                                       r.placements + 1});
+                                                                       r.placements + 1, r.cursor->where()});
                             ++r.placements;
                         } catch (...) {
                             region_spans_.erase(base);
@@ -4013,8 +4016,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             region_spans_.emplace(base, RegionSpan{making, making_offset, making_bytes,
                                                         making->cursor->last_site(), false, false});
             try {
-                making->live.emplace(making_offset, StageRegion::LiveRange{making_bytes, making->cursor->last_site(),
-                                                                           making->placements + 1});
+                making->live.emplace(making_offset,
+                                     StageRegion::LiveRange{making_bytes, making->cursor->last_site(),
+                                                            making->placements + 1, making->cursor->where()});
                 ++making->placements;
             } catch (...) {
                 region_spans_.erase(base);

@@ -2268,6 +2268,15 @@ residual, residual - before, [2,236 tokens x 3,072] fp32; the program frees it a
 walk stood, so it now does: first_conflict ends with the cursor's position (each open loop's name, run pass / run
 count -> planned pass, then body and op) and the holder's distance in placements (cuda_arena note_met,
 StageCursor::position_text, Frame::pass). NEXT: the reading with the position names the step and op; fix there.
+**(c5b') READING 3 (12-21 06:46-06:48, 49abc116, four planned runs at two shapes):** every first conflict at
+`sampler_steps 0/30->0 body 5 next op 95`: STEP 0 only, the uncond forward's final-norm output (1464, op 94) on the cond
+forward's first residual (178, op 37; the program frees it at op 39), "placed 124 before". 5 per run at both shapes
+(1,920 and 4,096 image tokens). Step 0 is where each branch's FBCache state is made (179 cond, 263 uncond, in
+decide_skip). The holder's own position is now kept with every live range (LiveRange::where: pass, body, next op at
+its placement; StageCursor::Where) and said in the report, to tell whether the run's 178 instance is the cond's
+first residual or a later allocation matched to it. ALSO: moss_vae_decode at a new shape (6,425 matched) 1,001
+conflicts + 1 unplanned in one run, first `site 10 aten::empty +512 meets site 3 aten::mul +983,040, placed 1 before;
+at body 0 next op 15` (root body, its start): item (c5d), read next.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

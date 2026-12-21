@@ -200,6 +200,16 @@ public:
     // Where the walk stands, for a report: each open loop's name and run pass (of its run count, and the planned
     // pass it is walked on), then the body and op; on the stage's thread (it reads the walk's own state).
     std::string position_text() const;
+    // Where the walk stands, kept with a placement (its report names where a range that outlives its program's
+    // free was placed): the innermost body, its next op, the run pass of the innermost loop (-1: the root).
+    struct Where {
+        std::uint32_t body = 0, op = 0;
+        std::int64_t pass = -1;
+    };
+    Where where() const noexcept {
+        const auto& f = frames_.back();
+        return {f.body, f.op, f.pass};
+    }
     // (the stage's thread writes these; another thread -- an arena reporting a region released by a late free --
     //  may read them: atomics, and the reason written once, before the flag is set)
     bool lost() const noexcept { return lost_.load(std::memory_order_acquire); }

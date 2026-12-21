@@ -188,6 +188,13 @@ default  = true
 # each cache's single-flight latch — this knob bounds DIFFERENT-key only.
 max_parallel_loads = 2
 
+# Static offsets (the unified plan system, E23 step 9) made for stages' runs are
+# kept in memory for the keys that run, so a repeat key's stage does not make them
+# again (an SDXL denoise stage: 36 ms at its start). 0 keeps none (every run makes
+# its own), N caps them at N MiB, the least recently used forgotten first.
+# 256 when absent. Read at startup.
+plan_offsets_keep_mib = 256
+
 # Worker threads used during SDXL load PHASE 2 (per-tensor dtype convert +
 # clone). Phase 2 runs AFTER the disk-loader gate releases, so this can
 # fan out aggressively without hurting other concurrent disk loads. On a
@@ -854,4 +861,3 @@ max_output_edge = 2048
 # Video sizes, both families: a size the model cannot sample exactly (854x480,
 # 1280x720, 1920x1080) is sampled at the next size up that it can and the frames
 # are cropped about their centre to what was asked for.
-; plan_offsets_keep_mib = 256   ; static offsets kept in memory for the keys that run (0 none, N MiB); 256 when absent

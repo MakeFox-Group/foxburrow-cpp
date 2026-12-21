@@ -1527,7 +1527,17 @@ item 6 (the embedder, served only by burrows not yet on this build).
           other streams, waits on overlap (decision 5); run-only to the pool path; the region retires with the pool.
         - [x] 9.5 (WRITTEN fca147e9: offsets.run per op, offsets_run_other) GET /plan `offsets.run` per op; `[plan-offsets-run]` line per stage at retirement (matched,
           run-only, peak run-only bytes, lost).
-        - [ ] 9.6 targeted test on glucose (MOSS, SDXL, LTX, upscale sets), read 9.5; then 9f (B).
+        - [x] 9.6 (CLOSED 12-21 16:5x) targeted test on glucose (MOSS, SDXL, LTX, upscale sets), read 9.5; then 9f (B).
+          The shadow condition of decision 9f' (a) holds for EVERY op over 12-21's readings on glucose: 0 conflicts,
+          0 lost, 0 held, 0 unplanned (bar (c5g)'s one denoise_base run, not recurred since) in 592 runs (40fc6ab6),
+          112 (1eeccd87), the 7b848371 and 2cff7620 boots (401 runs, every family: SDXL text / denoise / vae, MOSS
+          text / init / dit / decode / enhance / hires, H3 text / image / dit / vae / audio, LTX connect / text /
+          image / dit / vae, Anima, gemma4, rrdb), and the cursor's perfect-run test passes on every stored key
+          (1,122 keys, 0 defects). run_only and run_only_peak per op are measured (GET /plan offsets.run).
+        - [ ] 9f (B) admission funds the region and the op's measured run-only bound (AtomKind::Region beside Pool;
+          workspace_prewarm off for a stage with offsets), and the region SERVES per op once (a) holds for it --
+          the -24..-42% of READING 6 reaching admission. Design first (the bound's source and its window, the
+          atom's evaluation, the per-op gate and its revocation on a conflict), researched and audited.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records

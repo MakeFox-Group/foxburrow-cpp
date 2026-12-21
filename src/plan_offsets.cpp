@@ -56,8 +56,9 @@ public:
         std::uint64_t end = 0;
         for (const auto* item : items)
             if (item->bytes && !item->spans.empty()) end = std::max<std::uint64_t>(end, item->spans.back().second);
-        // (one entry per axis position up to the last span's end + 1: the axis, bounded by take_position, is at
-        //  most the every-pass replay's own length)
+        // (one entry per axis position up to the last span's end + 1: the axis lay() builds is the program times
+        //  the slots of the loops above each body, at most the every-pass replay's own length; take_position only
+        //  keeps it below the uint32 range)
         std::vector<std::uint32_t> cut(static_cast<std::size_t>(end) + 2, 0);
         for (const auto* item : items)
             if (item->bytes)
@@ -158,7 +159,7 @@ std::size_t pack(std::vector<Item*>& items) {
         std::sort(spans.begin(), spans.end());
         std::size_t kept = 0;
         for (std::size_t i = 0; i < spans.size(); ++i) {
-            // (an inverted span is a defect of the image, said: the index addresses the axis by both ends)
+            // (an inverted span is a defect of the image, reported: the index addresses the axis by both ends)
             if (spans[i].first > spans[i].second)
                 throw std::logic_error("plan offsets: an image span ends before it begins");
             if (kept && spans[i].first <= std::uint64_t{spans[kept - 1].second} + 1)

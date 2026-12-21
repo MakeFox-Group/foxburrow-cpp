@@ -199,7 +199,21 @@ int main(int argc, char** argv) {
                                 body_sites.push_back(ops[j].a);
                             }
                         if (at == ops.size()) continue;
-                        std::printf("  variant %zu site %u: body %u op %zu of %zu\n", vi + 1, site, b, at, ops.size());
+                        // (the body's own free of it, if any: where the program ends its instance)
+                        std::size_t freed = ops.size();
+                        for (std::size_t j = at + 1; j < ops.size() && freed == ops.size(); ++j)
+                            if (ops[j].kind != foxburrow::plan::ProgramOp::Kind::Alloc &&
+                                ops[j].kind != foxburrow::plan::ProgramOp::Kind::Loop &&
+                                ops[j].kind != foxburrow::plan::ProgramOp::Kind::Use) {
+                                const auto& ref = p.refs.at(ops[j].a);
+                                if (ref.levels.empty() && ref.ordinal < body_sites.size() &&
+                                    body_sites[ref.ordinal] == site)
+                                    freed = j;
+                            }
+                        std::printf("  variant %zu site %u (%s): body %u op %zu of %zu, freed %s\n", vi + 1, site,
+                                    site < p.sites.size() ? p.sites[site].maker.c_str() : "?", b, at, ops.size(),
+                                    freed == ops.size() ? "never in its body"
+                                                        : ("at op " + std::to_string(freed)).c_str());
                         const auto from = at > 10 ? at - 10 : 0, to = std::min(ops.size(), at + 14);
                         for (auto j = from; j < to; ++j) {
                             const auto& op = ops[j];

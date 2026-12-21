@@ -1538,6 +1538,31 @@ item 6 (the embedder, served only by burrows not yet on this build).
           workspace_prewarm off for a stage with offsets), and the region SERVES per op once (a) holds for it --
           the -24..-42% of READING 6 reaching admission. Design first (the bound's source and its window, the
           atom's evaluation, the per-op gate and its revocation on a conflict), researched and audited.
+          **9f (B) DESIGN QUESTIONS (12-21 17:3x, read from the code):** admission charges a stage's
+          workspace_bytes() = input_copy + transient_load + workspace_reuse_bytes + library_workspace when
+          workspace_reuse_bytes is set (stage_resource_plan.hpp) -- workspace_reuse_bytes the Pool atom of the
+          draft's simulation (the 4x-bounded best-fit pool). (B) replaces that term, for a PROVEN key, by region +
+          the key's run-only bound. Q1 WHEN THE REGION IS KNOWN: StageOffsets (its plan.region) is made at the
+          stage's start (StageOffsetsSource::cursor, kept per run key), after admission; admission needs it at the
+          answer -- the region is a pure function of the variant and bindings (plan_offsets at the evaluation's
+          numbers), so it can be evaluated with the answer for a proven key (its cost, 1-3 ms, already paid at the
+          stage start: made once, kept, the start reuses it). Q2 THE RUN-ONLY BOUND: a MEASUREMENT, never a guess
+          (owner rule: no guessed sizes in admission) -- per kept key (memo key + card + simulation, the kept
+          set's key), the runs' run_only_peak_bytes (every pool block beside the region live at once: run-only
+          allocations, inputs' copies, off-program work, other threads') recorded at each region retirement; its
+          bound the maximum over the key's runs. Open: whether one key's runs vary in run-only peak (data-dependent
+          kernels: cuDNN algorithm workspaces, topk, NCCL-free here) -- read the per-key spread from the kept
+          set before deciding the window and whether the maximum suffices. Q3 THE GATE: a key is proven after N
+          shadow runs at 0 conflicts / 0 lost / 0 held / 0 unplanned (N read from the spread, not chosen), and
+          serves its region from then; a conflict, loss or unplanned at a serving run revokes it to shadow and its
+          admission back to the pool figure, said at warning. Q4 THE OVERDRAFT: a serving run whose run-only peak
+          passes its bound is an overdraft the arena already handles (reclaim ladder, PlanOverdraft); it revokes
+          the key and is counted. Q5 FIDELITY of the region itself: the region is the planned live peak (offsets
+          sized exactly), served as one span per stage -- the pool's 4x reuse bound is what (B) removes. Research
+          owed before writing (owner rule): static memory planning in production systems -- TVM's / XLA's buffer
+          assignment, PyTorch's CUDA-graph private pools and torch.compile's memory planning, TensorRT's
+          IAlgorithm/workspace and its activation offsets, MLIR's bufferization -- how they bound the allocations
+          a static plan does not cover (library workspaces, data-dependent kernels) and how they gate a plan's use.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records

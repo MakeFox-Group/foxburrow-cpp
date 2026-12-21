@@ -48,8 +48,8 @@ std::vector<std::int64_t> output_shape(
 // zero-byte workspaces where the kernel reduces within a block and makes none, so the operator's list keeps its
 // length whatever the geometry (E30: a template traced at one side of the global-reduce threshold applies at the
 // other; a list that changed length refused it -- "operator reduction makes 0 workspaces at this geometry, 2 at
-// the trace", h3_dit_sample on glucose, 12-21 09:12). One walk
-// serves the Meta replay, the hand-written liveness, the workspace peak and the operator use's preparer.
+// the trace", h3_dit_sample on glucose, 12-21 09:12). One walk serves the Meta replay, the hand-written
+// liveness, the workspace peak and the operator use's preparer.
 // `make` receives the bytes the kernel asks for (unaligned) and returns what keeps them alive. The caller
 // sets the CUDA device (the reduce configuration reads its properties).
 using Held = std::shared_ptr<void>;

@@ -1669,6 +1669,35 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   plus at most two edge granules, which the plan states; or admission forecasts the granule floor the load will
   reach from the band's free runs); (3) a targeted test that loads a many-tensor model into a fragmented durable
   band at the budget's edge. Fixed before the next build.
+  **(2) RESEARCH (12-21 15:4x).** Recurrence: none in today's 40 glucose boot logs (`edge granules passes the
+  budget`); the two of 12-20 both on cuda:1 (16 GiB) at its budget edge, both recovered by the job's retry. THE
+  MECHANISM EXISTS (owner rule #2: extend, do not write a sibling): `begin_weight_fill` (module_load.hpp) reserves
+  ONE contiguous weight slot for a whole model and every per-tensor allocation under it bumps inside the slot
+  (Arena::plan_fill / t_filling_key, cuda_arena.cpp) -- one span, so the granule cost is ceil(bytes) + at most two
+  edge granules, not two per tensor. Its users: the H3 DiT, H3 text and VAEs (declared `resident_load_layouts`), the
+  LTX DiT, SDXL's components (module_load.hpp's layout path). NOT under a slot: `restore_module_from_host`
+  (weights.hpp: one at::empty_strided per tensor) -- the shared device load of MOSS's DiT and VAE, Anima, the
+  embedders, the upscalers, the bg-remover, every kind whose LoadRecipe restores a host master -- and the two
+  per-tensor loaders of E29's refusals: MOSS's Qwen3 text encoder (qwen3_encoder.cpp
+  materialize_diffusion_layers -> stream_load_qwen_layer) and the LTX text encoder. So E29 is the general case
+  (every resident load outside the slot path pays per-tensor edge granules in a fragmented durable band), its two
+  sightings the largest per-tensor loads on the smallest card.
+  CONSTRAINTS the slot path carries, each from a past corruption, which the extension must keep: a slot is keyed
+  by LAYOUT and is a residency tenancy (refill of the same tenant reuses it; another tenant's occupant is evicted
+  through its unload hook, which may decline); ONE filler per key at a time (two lanes filling one layout would
+  interleave bump cursors: refused, the second falls to the band); never under Lifetime::Ring (a streamed block's
+  window must not get a fixed home: the Z-Image NaN incident); never for an unnamed tenant (a reaped anonymous slot
+  under live weights: the black-VAE incident).
+  **DECISION (to write next):** restore_module_from_host's device load runs under the model's weight fill when its
+  caller is a component load (a named WeightTenantScope, Lifetime::Weights, not Ring) -- the fill keyed by the
+  module's layout (module_layout(m, dtype), the key the SDXL path already uses) and sized by the bindings' aligned
+  bytes; the two per-tensor text-encoder loaders open the same fill around their layer walk, sized by their planned
+  weights. A refused fill (busy key, unnamed tenant, no span) falls to the band exactly as today (counted, said).
+  Open before writing: the include order (weights.hpp sits below module_load.hpp: the fill belongs in the
+  LoadRecipe's restore step, model_loader.hpp, not in weights.hpp), and whether any restore_module_from_host caller
+  restores a SECOND live instance of one layout under another tenant (a per-lane private copy) -- the slot would
+  evict the first; read every caller before the change. (3) then: the targeted test (a many-tensor load into a
+  fragmented durable band at the budget's edge, on cuda:1).
 
 - [ ] **E28** (FOUND 12-20 05:13 on glucose, the P3 reading; FIX WRITTEN 12-20, built with E23's next build) **P3's
   measure mixed coverage probes' traces with jobs', so "traces settled" could not be read.** Evidence: the [plan]

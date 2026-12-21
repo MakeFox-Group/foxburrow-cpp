@@ -2154,6 +2154,14 @@ cursor, no marks, no re-match: match_region_locked_ and PutBack are removed. A w
 (run-only) meets no live range at all and is matched as before (audit 994ae38c F3's design limit). WRITTEN 12-21
 04:5x; the next reading must show moss_dit_sample back at ~65k matched / ~11k conflicts and moss_hires_encode's 335
 (and, when it runs, the 7,709-matched moss_vae_decode shape's 834) gone to a few unplanned.
+AUDIT a7f43446 (Sonnet, 12-21 05:0x): no CRITICAL/HIGH; shadow ordering verified (the output's shadow placement is
+recorded under mu_ in the same allocate call, before the workspace's allocation reaches the region branch).
+MEDIUM: a latest placement the run keeps past its program would put back EVERY same-size match it holds, unbounded
+(placements only move on a placement). FIXED: one put-back per SIZE per latest placement (StageRegion::put_back_at,
+put_back_sizes, cleared at a new placement) -- Reduce.cuh makes each of its workspaces (buffer, semaphores,
+accumulation buffer) once per op, each its own size, so a second of a size under one output is a kept instance's: a
+conflict, the cursor on. LOW (the stale 9h'' comment above the region branch) and NIT (unmatch()'s two overlapping
+comments): FIXED. NIT (placements/counts.matched increment order): as is -- not a defect.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

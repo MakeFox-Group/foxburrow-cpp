@@ -2818,6 +2818,11 @@ struct Arena::StageRegion {
         std::uint64_t placement = 0;   // (its place in the region's placements, 1 the first: 9h''')
     };
     std::uint64_t placements = 0;   // (placements made: the latest's number)
+    // (the sizes put back since the latest placement: one workspace of a size per op -- Reduce.cuh's buffer,
+    //  semaphores, accumulation buffer each once -- so a second of a size it holds is a kept instance's, a
+    //  conflict, and the latest placement never holds the cursor; a new placement clears them)
+    std::uint64_t put_back_at = 0;
+    std::pmr::vector<std::size_t> put_back_sizes{&nodes};
     std::pmr::map<std::size_t, LiveRange> live{&nodes};       // offset -> its live sub-span
     std::pmr::map<std::size_t, std::size_t> fenced{&nodes};   // offset -> bytes: another stream used them
     // A match the cursor consumed that the pool served: the same size's next allocation is its retry (the caller's
@@ -3492,8 +3497,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
 
     // E23 step 9 (9.4): an execution-pool allocation the stage's cursor matches is a sub-span of its region; the
     // region block itself is made at the first match, through the pool's block path below (`making`). Anything
-    // else -- no match, an instance kept to the stage's end, another stream, a range live (9h'': another site's
-    // instance holding it, unmatched; the placed site's own, a conflict) or fenced, the cursor lost -- is the
+    // else -- no match, an instance kept to the stage's end, another stream, a range live (9h''': the latest
+    // placement, another site's, holding it, unmatched once per size; any other holder, a conflict) or fenced, the
+    // cursor lost -- is the
     // pool's, counted run-only.
     std::shared_ptr<StageRegion> making;
     std::size_t making_offset = 0, making_bytes = 0;
@@ -3547,8 +3553,20 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     const auto placed = r.cursor->last_site();
                     // (an unmatch the cursor cannot make -- no match to undo, lost, nested, its frame moved --
                     //  leaves it gone on: a conflict)
-                    const bool unplanned = !past_end && holder->second.site != placed &&
-                                           holder->second.placement == r.placements && r.cursor->unmatch();
+                    bool unplanned = false;
+                    if (!past_end && holder->second.site != placed && holder->second.placement == r.placements) {
+                        if (r.put_back_at != r.placements) {
+                            r.put_back_sizes.clear();
+                            r.put_back_at = r.placements;
+                        }
+                        if (std::find(r.put_back_sizes.begin(), r.put_back_sizes.end(), aligned) ==
+                            r.put_back_sizes.end()) {
+                            try {
+                                r.put_back_sizes.push_back(aligned);
+                                unplanned = r.cursor->unmatch();
+                            } catch (...) {}   // (unrecorded: not put back, a conflict)
+                        }
+                    }
                     r.note_met(unplanned, placed, *at, aligned, past_end ? nullptr : &*holder);
                 } else if (StageRegion::meets(r.fenced, *at, aligned)) {
                     ++r.counts.fenced;

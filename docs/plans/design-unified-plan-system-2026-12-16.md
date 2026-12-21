@@ -1342,6 +1342,32 @@ item 6 (the embedder, served only by burrows not yet on this build).
         workspace_reuse_bytes differs from the answer's (changed after it) takes no offsets (`offsets.run.changed`).
         Cost: one ordered-map insert and erase per matched allocation (SDXL denoise 57k, the H3 decode 1.09M
         instances a stage), on a pooled allocator.
+      - **9.4's DESIGN (12-20 22:xx, code read: Arena::allocate's execution-pool branch and its block path,
+        deallocate/free_pool_block_locked_/deallocate_locked_, record_use, retire_execution_pool; gpu_runner's stage
+        scopes; FbCudaAllocator's free by address):**
+        (1) MADE BEFORE THE STAGE'S FIRST ALLOCATION, OUTSIDE THE ARENA'S LOCK: the runner, where it opens the
+        stage's ExecutionScope and committed StageResourcePlanScope, takes the source's offsets (made or kept: up to
+        ~150 ms, which under the arena's lock would stall every allocation of the card), builds the StageCursor,
+        sets it as the thread's cursor and offers it to the arena for the owner (Arena::offer_stage_offsets). A plan
+        whose workspace_reuse_bytes differs from its source's takes none (`changed`); a plan with no source is
+        `unnamed`.
+        (2) THE REGION IS ONE POOL BLOCK of `region` bytes of the owner's execution pool, made at the first matched
+        allocation through the pool's own block path (VMM span, stream_uses_, pool_blocks_, the lane's working
+        set: the region counts once, as its bytes), never reused from the cache. A matched allocation is the
+        sub-span region.base + offset, kept in the arena's sub-span map (by address, checked BEFORE the pool blocks
+        in deallocate and record_use: a sub-span at offset 0 has the region's own address, and only the runtime
+        frees sub-spans; the region block is freed by the arena alone).
+        (3) STREAMS, conservative first (decision 5's events only if 9.6 measures the need): the region serves
+        allocations on its own stream (the first matched allocation's); another stream's is the pool's
+        (`other_stream`). A sub-span freed with no other stream recorded frees its range; one another stream used
+        (record_use) FENCES its range for the rest of the stage (a matched allocation over it is the pool's:
+        `fenced`), and that stream joins the region block's stream_uses_, so the region's own release waits for it.
+        (4) 9h: a matched range that meets a live or fenced one is the pool's (`conflicts`, said at error).
+        (5) Instances kept to the stage's end (OffsetRule::to_end, complete_rules' homes) are the pool's, so the
+        region never outlives its stage; the region is released at the pool's retirement, or at its last
+        sub-span's free if one is still held then (a tensor kept past the stage: counted `held`).
+        (6) Run-only bytes: the pool's live blocks other than the region, their peak per run (`run_only_peak_bytes`,
+        9f's B term).
       - 9 CODE, in order (each crossed off as written):
         - [ ] 9.1 a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.

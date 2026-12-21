@@ -3114,7 +3114,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     c.lost = lost ? 1 : 0;
     try {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
-        foxburrow::plan::record_kept_run(r.cursor->kept_key(), c);
+        foxburrow::plan::record_kept_run(r.cursor->kept_key(), c, r.failed);
         return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
                             "run_only={} run_only_peak_mib={:.1f} skipped={} other_stream={} other_thread={} "
                             "fenced={} conflicts={} unplanned={} inputs={} unscoped_inputs={} off_program={} held={} "

@@ -1590,6 +1590,15 @@ item 6 (the embedder, served only by burrows not yet on this build).
           goes with it when the kept set forgets it. GET /plan serves per op `offsets.kept` {keys, runs, defective,
           varying (keys whose residual differed between runs), residual_max_mib, spread_max_mib}. Deployed with the
           held commits (5e58432a, 23aba476); the P3 window restarts with it.
+          AUDIT (7d7baff6, sonnet): no critical or high; no path takes the kept lock then the arena's (offsets_for
+          runs between the kept lock's two scopes). MEDIUM -- `defective` is not the arena's log flag (which calls a
+          shadow conflict a measurement): BY DESIGN, it is Q3's gate (a shadow conflict = a served run would have
+          overlapped), now stated; and it missed a failed region and a held range: FIXED. MEDIUM -- the unit is the
+          region, not the stage (a stage's second pool records too): BY DESIGN (the sampler's region is the one
+          admission funds), stated. LOW -- the GET /plan summary walked the kept set under its lock while
+          retirements wait: FIXED (rows copied under the lock, summed outside). LOW -- noexcept over a lock: FIXED
+          (caught). LOW (an evicted key's measurement restarts when made again; a key past the bound is never
+          kept, never measured): accepted, stated. NIT (bytes omitted family/op): FIXED.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records

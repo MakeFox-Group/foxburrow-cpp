@@ -369,13 +369,16 @@ struct StageRunCounts {
 void record_stage_run(const std::string& family, const std::string& op, const StageRunCounts& counts);
 std::map<std::pair<std::string, std::string>, StageRunCounts> stage_run_counts();
 
-// 9f (B)'s measurement: per KEPT key (the kept set's: memo key, card, simulation, variant) its runs that walked
-// the program (a region with a match: a merge's off-program pool is not one), how many of them were defective
-// (a conflict, a loss, an unplanned put-back) and the residual run-only peak's range over them -- the pool's live
-// bytes beside the region, what admission would have to fund beside the region (9f (B) DECISION: a stopgap bound,
-// each op's residual a defect to drive to zero). Recorded at a region's retirement (record_kept_run, under the
-// arena's lock: the kept set's lock is taken after it, never before), forgotten with the kept entry.
-void record_kept_run(const std::string& kept_key, const StageRunCounts& counts) noexcept;
+// 9f (B)'s measurement: per KEPT key (the kept set's: memo key, card, simulation, variant) its runs -- the unit is
+// the REGION that walked the program (a region with a match: a merge's off-program pool is not one; the sampler's
+// region after it is, the one admission funds) -- how many were DEFECTIVE BY THE GATE'S DEFINITION (Q3: a conflict
+// -- in shadow too: a served run would have overlapped -- a loss, an unplanned put-back, a failed region, a range
+// held past the pool; not the arena's log flag, which calls a shadow conflict a measurement) and the residual
+// run-only peak's range over them -- the pool's live bytes beside the region, what admission would have to fund
+// beside it (a stopgap bound, each op's residual a defect to drive to zero). Recorded at a region's retirement
+// (under the arena's lock: the kept set's lock is taken after it, never before), forgotten with the kept entry (an
+// evicted key's measurement starts again when it is made again).
+void record_kept_run(const std::string& kept_key, const StageRunCounts& counts, bool failed) noexcept;
 struct KeptRunSummary {
     std::uint64_t keys = 0;                // kept keys with at least one run
     std::uint64_t runs = 0, defective = 0;

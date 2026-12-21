@@ -1118,7 +1118,8 @@ std::shared_ptr<StageCursor> StageOffsetsSource::cursor() const {
     }
     {
         std::lock_guard lock(k.mu);
-        Kept::Entry entry{held, made, !why.empty(), made ? made->host_bytes() : key.size() + sizeof(Kept::Entry),
+        Kept::Entry entry{held, made, !why.empty(),
+                          (made ? made->host_bytes() : key.size() + sizeof(Kept::Entry)) + family.size() + op.size(),
                           family, op};
         if (entry.bytes <= k.bound) {
             const auto size = entry.bytes;
@@ -1135,24 +1136,38 @@ std::shared_ptr<StageCursor> StageOffsetsSource::cursor() const {
     return made_cursor;
 }
 
-void record_kept_run(const std::string& kept_key, const StageRunCounts& c) noexcept {
+void record_kept_run(const std::string& kept_key, const StageRunCounts& c, bool failed) noexcept {
     if (kept_key.empty() || c.matched == 0) return;   // (no program walked: a merge's pool, a lost start)
-    auto& k = kept();
-    std::lock_guard lock(k.mu);
-    auto* entry = k.map.peek(kept_key);
-    if (!entry) return;   // (forgotten meanwhile: its measurement goes with it)
-    ++entry->runs;
-    if (c.conflicts || c.lost || c.unplanned) ++entry->defective;
-    entry->residual_min = std::min(entry->residual_min, static_cast<std::size_t>(c.run_only_peak_bytes));
-    entry->residual_max = std::max(entry->residual_max, static_cast<std::size_t>(c.run_only_peak_bytes));
+    try {
+        auto& k = kept();
+        std::lock_guard lock(k.mu);
+        auto* entry = k.map.peek(kept_key);
+        if (!entry) return;   // (forgotten meanwhile: its measurement goes with it)
+        ++entry->runs;
+        if (c.conflicts || c.lost || c.unplanned || c.held || failed) ++entry->defective;
+        entry->residual_min = std::min(entry->residual_min, static_cast<std::size_t>(c.run_only_peak_bytes));
+        entry->residual_max = std::max(entry->residual_max, static_cast<std::size_t>(c.run_only_peak_bytes));
+    } catch (...) {}   // (a lock that cannot be taken: this run's measurement only, the region retires)
 }
 
 std::map<std::pair<std::string, std::string>, KeptRunSummary> kept_run_summary() {
+    // (copied out under the lock -- region retirements wait on it under the arena's -- and summed outside it)
+    struct Row {
+        std::string family, op;
+        std::uint64_t runs, defective;
+        std::size_t residual_min, residual_max;
+    };
+    std::vector<Row> rows;
+    {
+        auto& k = kept();
+        std::lock_guard lock(k.mu);
+        rows.reserve(k.map.size());
+        k.map.for_each([&](const std::string&, const Kept::Entry& e) {
+            if (e.runs) rows.push_back({e.family, e.op, e.runs, e.defective, e.residual_min, e.residual_max});
+        });
+    }
     std::map<std::pair<std::string, std::string>, KeptRunSummary> out;
-    auto& k = kept();
-    std::lock_guard lock(k.mu);
-    k.map.for_each([&](const std::string&, const Kept::Entry& e) {
-        if (!e.runs) return;
+    for (const auto& e : rows) {
         auto& s = out[{e.family, e.op}];
         ++s.keys;
         s.runs += e.runs;
@@ -1160,7 +1175,7 @@ std::map<std::pair<std::string, std::string>, KeptRunSummary> kept_run_summary()
         if (e.residual_max != e.residual_min) ++s.varying;
         s.residual_max = std::max(s.residual_max, e.residual_max);
         s.spread_max = std::max(s.spread_max, e.residual_max - e.residual_min);
-    });
+    }
     return out;
 }
 

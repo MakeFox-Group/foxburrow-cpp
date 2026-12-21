@@ -180,6 +180,10 @@ public:
     void begin_pass(std::int64_t pass) noexcept;
     void end_loop() noexcept;
     const StageOffsets& offsets() const noexcept { return *offsets_; }
+    // The site of the last allocation match() placed, and a site said for a report (with its maker, where the
+    // variant was compiled in this process).
+    std::uint32_t last_site() const noexcept { return last_site_; }
+    std::string site_text(std::uint32_t site) const;
     // (the stage's thread writes these; another thread -- an arena reporting a region released by a late free --
     //  may read them: atomics, and the reason written once, before the flag is set)
     bool lost() const noexcept { return lost_.load(std::memory_order_acquire); }
@@ -210,6 +214,7 @@ private:
     std::atomic<bool> lost_{false};
     std::string lost_why_;   // (written once, before lost_ is set)
     std::atomic<std::uint64_t> matched_{0}, skipped_{0}, to_end_{0};
+    std::uint32_t last_site_ = 0;
 };
 
 // The stage's thread's cursor (the runner sets it before the stage's first plan_repeat and clears it at the stage's

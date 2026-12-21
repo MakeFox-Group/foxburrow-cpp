@@ -2797,6 +2797,7 @@ struct Arena::StageRegion {
     std::uint64_t skipped_at_end = 0, to_end_at_end = 0;
     bool lost_at_end = false;
     std::string lost_why;
+    std::string held_what;   // (at its end, its live sub-spans: how many, their bytes, the largest by site)
     Span span{};                     // the region block (empty: not made yet)
     cudaStream_t stream = nullptr;   // its stream: the first matched allocation's
     bool failed = false;             // no further sub-spans (a sub-span or a fence that could not be recorded)
@@ -2885,6 +2886,24 @@ void Arena::end_region_locked_(StageRegion& r) noexcept {
     }
     if (!r.live.empty()) {
         r.counts.held = 1;   // (released at its last live sub-span's free)
+        // (what it holds, for its report: tensors of the stage still alive at its end, which the plan did not keep
+        //  to the end -- each a planned instance the run kept longer, the region's whole block with it)
+        try {
+            std::vector<std::pair<std::size_t, std::uint32_t>> held;   // (bytes, site)
+            std::size_t bytes = 0;
+            for (const auto& [address, span] : region_spans_) {
+                (void)address;
+                if (span.region.get() != &r) continue;
+                held.emplace_back(span.bytes, span.site);
+                bytes += span.bytes;
+            }
+            std::sort(held.begin(), held.end(), std::greater<>());
+            r.held_what = fmt::format(" held_spans={} held_mib={:.1f}", held.size(), static_cast<double>(bytes) /
+                                                                                       1048576.0);
+            for (std::size_t i = 0; i < held.size() && i < 4; ++i)
+                r.held_what += fmt::format(" [{} {:.1f} MiB]", r.cursor->site_text(held[i].second),
+                                           static_cast<double>(held[i].first) / 1048576.0);
+        } catch (...) {}
         return;
     }
     try {
@@ -2948,7 +2967,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             r.to_end_at_end - r.to_end_before, c.run_only,
                             static_cast<double>(c.run_only_peak_bytes) / 1048576.0, c.skipped, c.other_stream,
                             c.other_thread, c.fenced, c.conflicts, c.held, c.region_refused, r.failed ? 1 : 0, c.lost,
-                            lost ? " (" + r.lost_why + ")" : std::string()),
+                            lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what,
                 c.conflicts != 0 || lost || r.failed};
     } catch (...) {
         return {};
@@ -3420,7 +3439,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 } else {
                     try {
                         const auto base = r.span.base + *at;
-                        region_spans_.emplace(base, RegionSpan{pit->second.region, *at, aligned, false, false});
+                        region_spans_.emplace(base, RegionSpan{pit->second.region, *at, aligned,
+                                                                  r.cursor->last_site(), false, false});
                         try {
                             r.live.emplace(*at, aligned);
                         } catch (...) {
@@ -3825,7 +3845,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         making->stream = stream;
         try {
             const auto base = s.base + making_offset;
-            region_spans_.emplace(base, RegionSpan{making, making_offset, making_bytes, false, false});
+            region_spans_.emplace(base, RegionSpan{making, making_offset, making_bytes,
+                                                        making->cursor->last_site(), false, false});
             try {
                 making->live.emplace(making_offset, making_bytes);
             } catch (...) {

@@ -1738,6 +1738,7 @@ private:
     struct RegionSpan {
         std::shared_ptr<StageRegion> region;
         std::size_t offset = 0, bytes = 0;
+        std::uint32_t site = 0;      // (the program site the cursor placed it at: a held one is reported by it)
         bool other_stream = false;   // (record_use saw another stream: its range is fenced at its free)
         bool published = false;      // (publish_stage_output: a stage's output, not a residual)
     };

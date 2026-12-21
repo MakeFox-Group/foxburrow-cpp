@@ -1175,6 +1175,12 @@ void StageCursor::end_loop() noexcept {
     }
 }
 
+std::string StageCursor::site_text(std::uint32_t site) const {
+    const auto& p = variant_->program();
+    if (site >= p.sites.size() || p.sites[site].maker.empty()) return "site " + std::to_string(site);
+    return fmt::format("site {} {}", site, p.sites[site].maker);
+}
+
 std::uint64_t StageCursor::planned_from(const Frame& f, bool to_loop) const {
     if (f.body == kNoIndex) return 0;
     const auto& p = variant_->program();
@@ -1221,6 +1227,7 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned) noexcept {
                 return std::nullopt;
             }
             matched_.fetch_add(1, std::memory_order_relaxed);
+            last_site_ = op.a;
             return OffsetPlan::offset_by(rule, passes_);
         }
         return std::nullopt;

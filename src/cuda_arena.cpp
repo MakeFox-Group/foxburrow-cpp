@@ -2815,6 +2815,9 @@ struct Arena::StageRegion {
     struct LiveRange {
         std::size_t bytes = 0;
         std::uint32_t site = 0;   // (the program site whose instance holds it)
+        // (9h''': a match it held was put back once -- a workspace's moment; a second it holds is the run keeping
+        //  it past its program, a conflict, so a long-lived instance never holds the cursor; freed, it goes)
+        bool put_back = false;
     };
     std::pmr::map<std::size_t, LiveRange> live{&nodes};       // offset -> its live sub-span
     std::pmr::map<std::size_t, std::size_t> fenced{&nodes};   // offset -> bytes: another stream used them
@@ -2829,7 +2832,7 @@ struct Arena::StageRegion {
     // The first range of `ranges` that [at, at + bytes) meets (the one under `at`, else one starting inside), or
     // the end.
     template <typename Ranges>
-    static typename Ranges::const_iterator met(const Ranges& ranges, std::size_t at, std::size_t bytes) {
+    static auto met(Ranges& ranges, std::size_t at, std::size_t bytes) -> decltype(ranges.end()) {
         auto it = ranges.lower_bound(at);
         if (it != ranges.begin() && std::prev(it)->first + bytes_of(std::prev(it)->second) > at) return std::prev(it);
         return it != ranges.end() && it->first < at + bytes ? it : ranges.end();
@@ -3515,19 +3518,22 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             } else {
                 const auto region_bytes = r.cursor->offsets().plan.region;
                 const bool past_end = *at > region_bytes || aligned > region_bytes - *at;
-                const auto live_end = r.live.cend();
-                const decltype(live_end) holder = past_end ? live_end : StageRegion::met(r.live, *at, aligned);
+                const auto live_end = r.live.end();
+                const auto holder = past_end ? live_end : StageRegion::met(r.live, *at, aligned);
                 if (past_end || holder != live_end) {
                     // (a range past the region's end is the plan's defect; one the placed site's own earlier
                     //  instance holds is the run keeping an instance past its program -- a defect too, and the
                     //  cursor goes on; one another site's instance holds says this allocation is not the planned
                     //  instance -- a kernel's own workspace, made while the op's output lives (CUDA's reductions:
                     //  Reduce.cuh's buffer and semaphores), which the Meta trace never makes -- so the cursor is put
-                    //  back for the instance still to come, and the pool serves this one)
+                    //  back for the instance still to come, and the pool serves this one -- once per holding
+                    //  instance: one that holds a second match is kept past its program, a conflict, the cursor on)
                     const auto placed = r.cursor->last_site();
-                    // (an unmatch the cursor cannot make -- no match to undo, lost, nested, its frame moved, or the
-                    //  site put back before and live again: a kept instance -- leaves it gone on: a conflict)
-                    const bool unplanned = !past_end && holder->second.site != placed && r.cursor->unmatch();
+                    // (an unmatch the cursor cannot make -- no match to undo, lost, nested, its frame moved --
+                    //  leaves it gone on: a conflict)
+                    const bool unplanned = !past_end && holder->second.site != placed && !holder->second.put_back &&
+                                           r.cursor->unmatch();
+                    if (unplanned) holder->second.put_back = true;
                     auto& count = unplanned ? r.counts.unplanned : r.counts.conflicts;
                     // (the first of each kind said in the run's report; a conflict's over an unplanned one's)
                     //  (which instance the cursor placed, and which live one holds its range)

@@ -2100,6 +2100,18 @@ planned instance kept on that site) is unplanned as before. Back-to-back same-si
 instance would read as one conflict and the cursor one site late (audit 247ff6a0's case): accepted, as it needs two
 reductions between an output and its planned neighbour, which no measured body shows, while the opposite costs
 24,000 pool allocations per run. WRITTEN 12-21 04:1x.
+AUDIT 8774fbdb (Sonnet, 12-21 04:2x): FOUND (MEDIUM x2, confirmed by trace) a hold keyed by SITE misses both real
+shapes -- two blocked sites of different sizes overwrite the one held_back_ in turn (ping-pong, each unmatched
+forever), and a kept match of another size past the held site moves the cursor beyond it, so the next same-size
+site (S', blocked by the same carried tensor) reads fresh. What repeats is not the site but the BLOCKING INSTANCE.
+REWRITTEN (9h''', final): the mark lives on the live sub-span itself (StageRegion::LiveRange::put_back): the first
+match a live instance holds is put back (unplanned) and marks it; any later match it holds is a conflict, the
+cursor on. Freed, the instance and its mark go; a new instance at that offset starts clean. The cursor's
+held_back_ is removed (no state in the cursor for it; unmatch() is again only the undo). Traced: a workspace (out1
+holds ws -> put back, marked; out1 freed; out2 kept) unplanned once; a carried tensor H blocking S, S', S''...
+across any interleaving: the first unplanned, every later one a conflict and the cursor on -- the pre-9h' count
+for that case, the defect said; back-to-back same-size workspaces under one output: one unplanned, one conflict
+(accepted, as recorded). LOW 3 (a same-site conflict cleared the hold) and the NITs: gone with held_back_.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

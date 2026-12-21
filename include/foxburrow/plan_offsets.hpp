@@ -187,9 +187,9 @@ public:
     // site's instance holds the range: one the placed site's own earlier instance holds is the run keeping that
     // instance past its program, a conflict, and the cursor goes on -- else every later allocation of the size
     // would wait on that site.)
-    // False when there is no match to undo (none just made, or the cursor lost since). (The arena asks it once per
-    // live instance holding the range: a second match that instance holds is a conflict -- 9h''', d7ce7ab2's
-    // reading: moss_dit_sample's 24,000 unplanned behind kept instances.)
+    // False when there is no match to undo (none just made, or the cursor lost since). (The arena asks it at most
+    // once per live instance holding the range; the rest of 9h''' -- a second match that instance holds -- is
+    // Arena::match_region_locked_'s.) (matched() keeps a match undone by a re-match, not by this: a site passed.)
     bool unmatch() noexcept;
     // (never throw: a failure of the walk itself makes the cursor lost, never the stage's run)
     void begin_loop(const std::string& name, std::int64_t passes) noexcept;
@@ -280,8 +280,9 @@ struct StageRunCounts {
     std::uint64_t run_only = 0;      // allocations of a run with offsets served from the pool
     std::uint64_t run_only_peak_bytes = 0;   // (the largest of any one run)
     std::uint64_t lost = 0;          // runs whose cursor was lost
-    // (matched ranges past the region's end, or held by the placed site's own earlier instance: a defect, served
-    //  from the pool)
+    // (matched ranges past the region's end, held by the placed site's own earlier instance, or by an instance
+    //  already put back once (9h''': its site owed, the allocation re-matched -- one allocation may count twice
+    //  when its re-match is held too): a defect, served from the pool)
     std::uint64_t conflicts = 0;
     // (matched ranges another site's live instance held (9h'): an allocation the program does not make -- a
     //  kernel's workspace --, unmatched, served from the pool, the cursor kept)

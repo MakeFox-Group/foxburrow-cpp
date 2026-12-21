@@ -2126,6 +2126,16 @@ several a range straddles marked): accepted -- bounded to one extra unplanned pe
 workspace under one output, of either size, reads as a conflict and now re-matches one site on): accepted as
 recorded for back-to-back workspaces; the measured bodies show none. NIT (unmatch()'s header comment): it says
 what unmatch() does; the put-back rule is the arena's (match_region_locked_'s comment).
+AUDIT 7d3e6875 (Sonnet, 12-21 04:4x): no CRITICAL/HIGH. MEDIUM (confirmed): two same-size workspaces back to back
+under one live output now leave the walk TWO sites ahead (the second re-matches), where 50e3fe9f left it one --
+ACCEPTED with the corrected figure: at the second match a carried tensor and a second workspace are the same
+picture (same site, same holder, state once); the only difference shows later (the output freed, or not), and the
+measured bodies have thousands of the first (moss_dit_sample's carried sub/mul) and none of the second; the walk
+resynchronises at the next pass or loop either way, and every placement stays checked. LOW (a re-matched
+allocation counted a conflict twice if its re-match is held too; the cursor's matched() keeps the passed site):
+DOCUMENTED at StageRunCounts::conflicts and unmatch() -- the report uses the region's own counts.matched, never the
+cursor's. LOW (stale comments, cuda_arena.cpp and plan_offsets.hpp): FIXED. LOW (straddled holders): accepted, as
+recorded. NIT (note_met's local `met` shadowing StageRegion::met): renamed holder_text.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

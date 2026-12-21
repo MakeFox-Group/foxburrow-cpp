@@ -2853,11 +2853,11 @@ struct Arena::StageRegion {
         auto& count = unplanned ? counts.unplanned : counts.conflicts;
         if (count++ != 0 || (unplanned && !first_conflict.empty())) return;
         try {
-            const auto met = !holder ? std::string("the region's end")
+            const auto holder_text = !holder ? std::string("the region's end")
                                      : fmt::format("{} at {} +{}", cursor->site_text(holder->second.site),
                                                    holder->first, holder->second.bytes);
             first_conflict = fmt::format(" first_{}=[{} at {} +{} meets {}]", unplanned ? "unplanned" : "conflict",
-                                         cursor->site_text(placed), at, bytes, met);
+                                         cursor->site_text(placed), at, bytes, holder_text);
         } catch (...) {}
     }
     void note_run_only(std::size_t bytes) noexcept {
@@ -3561,7 +3561,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     //  instance -- a kernel's own workspace, made while the op's output lives (CUDA's reductions:
                     //  Reduce.cuh's buffer and semaphores), which the Meta trace never makes -- so the cursor is put
                     //  back for the instance still to come, and the pool serves this one -- once per holding
-                    //  instance: one that holds a second match is kept past its program, a conflict, the cursor on)
+                    //  instance: one already put back holds a re-matched one here only (match_region_locked_
+                    //  counted the first a conflict and re-matched) -- a conflict, the cursor on)
                     const auto placed = r.cursor->last_site();
                     // (an unmatch the cursor cannot make -- no match to undo, lost, nested, its frame moved --
                     //  leaves it gone on: a conflict)

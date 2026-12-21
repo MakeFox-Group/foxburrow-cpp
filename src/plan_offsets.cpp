@@ -56,6 +56,8 @@ public:
         std::uint64_t end = 0;
         for (const auto* item : items)
             if (item->bytes && !item->spans.empty()) end = std::max<std::uint64_t>(end, item->spans.back().second);
+        // (one entry per axis position up to the last span's end + 1: the axis, bounded by take_position, is at
+        //  most the every-pass replay's own length)
         std::vector<std::uint32_t> cut(static_cast<std::size_t>(end) + 2, 0);
         for (const auto* item : items)
             if (item->bytes)
@@ -111,8 +113,8 @@ private:
     std::size_t base_ = 1;
     std::vector<std::uint32_t> first_;                                  // per item: its first span (CSR)
     std::vector<std::pair<std::uint32_t, std::uint32_t>> spans_;        // [l, r) in cut indices
-    // per tree node and per cut, [begin, fill) of its items (CSR, filled as items are placed; one cache line a
-    //  node: the stabbing walk's one load per level): a node's canonical spans, a cut's starting spans
+    // per tree node and per cut, [begin, fill) of its items (CSR, filled as items are placed; the two in one 8-byte
+    //  pair: the stabbing walk's one load per level): a node's canonical spans, a cut's starting spans
     std::vector<std::pair<std::uint32_t, std::uint32_t>> node_, start_;
     std::vector<std::uint32_t> node_items_, start_items_;
     std::vector<std::uint64_t> started_;                                // per cut: a placed start there
@@ -156,6 +158,9 @@ std::size_t pack(std::vector<Item*>& items) {
         std::sort(spans.begin(), spans.end());
         std::size_t kept = 0;
         for (std::size_t i = 0; i < spans.size(); ++i) {
+            // (an inverted span is a defect of the image, said: the index addresses the axis by both ends)
+            if (spans[i].first > spans[i].second)
+                throw std::logic_error("plan offsets: an image span ends before it begins");
             if (kept && spans[i].first <= std::uint64_t{spans[kept - 1].second} + 1)
                 spans[kept - 1].second = std::max(spans[kept - 1].second, spans[i].second);
             else
@@ -397,7 +402,6 @@ private:
         const auto& loop = p_.loops[node];
         auto& ranges = running_.at(node);
         if (!running_made_[node]) {
-            running_made_[node] = 1;
             const auto n = count(node);
             ranges.assign(loop.bodies.size(), {std::numeric_limits<std::int64_t>::max(), -1});
             const auto consider = [&](std::int64_t pass) {
@@ -413,6 +417,7 @@ private:
             for (std::int64_t pass = 0; pass < std::min(head, n); ++pass) consider(pass);
             for (std::int64_t pass = std::max<std::int64_t>(head, n - tail); pass < n; ++pass) consider(pass);
             if (loop.has_middle && n - tail > head) { consider(head); consider(n - tail - 1); }
+            running_made_[node] = 1;   // (made: a throw above leaves it to be made again, never half made)
         }
         const auto it = std::find(loop.bodies.begin(), loop.bodies.end(), body);
         if (it == loop.bodies.end()) return {std::numeric_limits<std::int64_t>::max(), -1};

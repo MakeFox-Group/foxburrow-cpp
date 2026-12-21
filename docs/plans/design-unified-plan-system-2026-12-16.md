@@ -1414,6 +1414,8 @@ item 6 (the embedder, served only by burrows not yet on this build).
         region never ended or reported and the quarantine said nothing -- fixed: the sub-span is let go of (the block
         stays quarantined) and the quarantine is reported at error; LOW drain_lane undercounted when its index could
         not be made -- fixed: region blocks then read as whole residuals (over, never under).
+        AUDIT 4 (7df1af8a): no defect of safety; LOW a quarantine said again at each failing record of the same region
+        -- fixed: once a region; a quarantined region's final report is a second error line (its counts), kept.
       - 9 CODE, in order (each crossed off as written):
         - [x] 9.1 (WRITTEN 9e3648a3: PlanVariant::draft_sim reads it from the workspace field's Pool atom) a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.

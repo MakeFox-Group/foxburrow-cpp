@@ -2802,6 +2802,7 @@ struct Arena::StageRegion {
     bool failed = false;             // no further sub-spans (a sub-span or a fence that could not be recorded)
     bool retired = false;            // ended: released then, or at its last live sub-span's free
     bool released = false;           // its block given back and its run reported (once)
+    bool quarantined = false;        // its block quarantined (an unrecordable stream): said once
     std::pmr::unsynchronized_pool_resource nodes;
     std::pmr::map<std::size_t, std::size_t> live{&nodes};     // offset -> bytes
     std::pmr::map<std::size_t, std::size_t> fenced{&nodes};   // offset -> bytes: another stream used them
@@ -3861,12 +3862,14 @@ void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
                 if (std::find(v.begin(), v.end(), stream) == v.end()) v.push_back(stream);
             } catch (...) {
                 // (the region's release could not wait for this stream: the block is quarantined, never reused or
-                //  freed under that stream's work, and serves no more)
+                //  freed under that stream's work, and serves no more; said once a region)
+                const bool said = r.quarantined;
+                r.quarantined = true;
                 r.failed = true;
                 quarantine_locked_(r.span);
                 if (const auto block = pool_blocks_.find(r.span.base); block != pool_blocks_.end())
                     block->second.quarantined = true;
-                try {
+                if (!said) try {
                     region_reports_.push_back({fmt::format("[plan-offsets-run] dev={} family={} op={}: a stream "
                                                            "using the region could not be recorded: the region is "
                                                            "quarantined", device_, r.family, r.op), true});
@@ -4364,8 +4367,9 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
 
     if (abandoned_.load(std::memory_order_relaxed)) return space_.owns(base);
     if (quarantined_locked_(base)) {
-        // (E23 step 9: a sub-span of a quarantined region -- the one at offset 0 has the block's address -- is still
-        //  let go of, so the region ends and reports; its block, quarantined, is never reused or freed)
+        // (E23 step 9: a sub-span of a quarantined region -- whichever the quarantine covers: the one at offset 0,
+        //  which has the block's address, always -- is still let go of, so the region ends and reports; its block,
+        //  quarantined, is never reused or freed)
         if (free_region_span_locked_(base)) return true;
         // (the run trace still records the free: the block left its user, whatever happens to its span)
         if (const auto block = pool_blocks_.find(base); block != pool_blocks_.end())

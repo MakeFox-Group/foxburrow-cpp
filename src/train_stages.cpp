@@ -2243,7 +2243,9 @@ public:
             const auto encode = [&](const torch::Tensor& hwc) {
                 const auto host = hwc.to(torch::kFloat32).div_(255.0f).permute({2, 0, 1})
                     .contiguous().unsqueeze(0).to(dtype);
-                const auto image = transfer_prepared_tensor(host, pipeline->device());
+                // (the prepared pixels arrive as the plan's meta_input makes them; the cast the plan traces after
+                //  it is the card's -- a no-op, the host prepared them in the inference dtype)
+                const auto image = fb::arriving_input(host, pipeline->device()).to(dtype);
                 const auto latent = sdxl_vae_encode_to_latent(*pipeline, image, dtype,
                     request.vae_tile_overlap, {ComponentKind::VAE});
                 return transfer_prepared_tensor(latent, torch::Device(torch::kCPU)).squeeze(0);

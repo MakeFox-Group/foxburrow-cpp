@@ -2621,7 +2621,8 @@ SDXL vae_encode 1 (1 of 6 runs) -- the sweep's first two sites. (c5e) and (c5f) 
   to fp32. What fixes both sites is the arrival's scope; the card-side cast keeps the run the plan's program where
   the dtypes ever differ (round-to-nearest-even on CPU and CUDA alike, no numeric change). NIT (arriving_input has no
   defined() guard): transfer_prepared_tensor returns {} for an undefined source, every caller passes a defined
-  tensor: accepted. Owed by the sweep still: train_stages.cpp:2231's SDXL training encode upload (unscoped).
+  tensor: accepted. SWEEP 2: train_stages.cpp's SDXL training encode (the same plan, sdxl_vae_resource_plans with
+  source_prepared_pixels) uploads each image with fb::arriving_input, as initial_vae_encode_only.
 NIT F3 (the peak counts inputs, run_only does not): as documented.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

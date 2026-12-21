@@ -1980,6 +1980,14 @@ moss_hires_encode 722, vae_decode 713, rrdb 249, moss_init_latent 237 since the 
 restarts, R3 coverage). Template share: tagger 100%, moss_dit_sample 98%, moss_dit_sample_hires 97%, moss_text_encode
 92%, moss_vae_decode 90%, moss_hires_encode 88%, ltx 42-70%, h3 12-49%, SDXL 26-45%. No item closed: traces are not
 settled within this window; the next readings on this build decide.
+
+**P3 READING 12-21 02:1x local (glucose still on 4feb545b since 12-20 23:35, 2 h 40 min).** settle_checks 32,827,
+differences 0, refusals 0, errors 0. **Discards: 0** on every op; 0 `[plan]` warning or error lines. Traces have not
+settled: the last hour's full traces per hour are vae_decode 445, moss_vae_decode 285, vae_encode 120, rrdb 72,
+moss_dit_sample 55, moss_init_latent 53, moss_text_encode 51, ltx_vae_decode 42 (kinds mostly "R3: a symbol's
+range" and "R3: a division entry", plus "no variant yet" from the store refilling). Template share: tagger 100%,
+moss_dit_sample 98%, moss_dit_sample_hires 96%, moss_text_encode 91%, moss_vae_decode 87%, moss_hires_encode 86%,
+ltx 43-79%, h3 25-50%, SDXL 5-52%. No item closed; the next readings on this build decide.
 **9.6 SHADOW READING (same window, GET /plan offsets.run per op):** FOLLOWING THEIR PLANS (0 conflicts, 0 lost):
 h3_vae_decode (18 stages, 11,829,924 matched, 72 run-only), h3_dit_sample (1,743,467 / 193), ltx_dit_sample
 (4,446,184 / 141), denoise_base (703,337 / 941), denoise_hires, text_encode, vae_decode, vae_encode, rrdb (64,643 /

@@ -2362,6 +2362,17 @@ The same boot: moss_text_encode, moss_vae_decode (19,789 and 7,439 shapes), moss
 6,300-run-only moss_dit_sample path (no plan_repeat: with the h3_audio_decode no-match, below), h3_text_encode's one
 conflict + one unplanned (`site 3239 aten::resize_ +512 meets site 3236 aten::resize_ +512, placed 1 before`: two
 512-byte resize_ instances in one root body, read next), (c5c), (c5d).
+**(c7) OPEN, READING 1 (12-21 07:5x; capture 2's h3_text_encode traces, job 35701127, with m-lines):** the conflict's
+512-byte `resize_` sites are `torch::arange`'s (Meta makes an empty int64 and resizes it: [2], [37], [27], ...): the
+vision tower's 2D rope indices (minimax_h3_text.cpp:257-263, `ar(grid_h / m)`, `ar(m)`). The run's m-lines: `mp 3230`
+(op 4492), then ~16 allocations with no match -- the language model's 999-token addmm (999x4608 x 4608x5120, 4 x 999
+= 3,996 tokens) and its neighbours, which the PLAN makes ~2,800 trace lines later -- then `mp 3231/3232/3236`, `mu
+3239`, `mc 3239`: five arange instances made back to back with no free between, where the program frees each pair.
+So in the run the language model's work lands BETWEEN two of the vision rope's aranges: the stage's allocations do
+not come in its program's order. Same class as h3_text_encode's standing ~1,150 skipped / ~1,159 run-only a run.
+Lead: either a second thread allocating in the stage's execution pool (other_thread counts only the region branch's)
+or an order the trace takes differently. NEXT: the run trace's thread (one line kind per thread would show it), and
+the text encoder's stage code between the vision tower and the language model.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

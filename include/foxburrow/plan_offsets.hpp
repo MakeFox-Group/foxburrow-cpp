@@ -203,8 +203,9 @@ public:
     // (the loops and passes plan_repeat told it of: a run whose hooks never reach it walks only the root)
     std::uint64_t loops_entered() const noexcept { return loops_.load(std::memory_order_relaxed); }
     std::uint64_t passes_begun() const noexcept { return passes_begun_.load(std::memory_order_relaxed); }
-    // (loops the run made that its planned body lacks -- MOSS's first-block cache decides per step from the data,
-    //  a cache can take a loop's work elsewhere: walked through, their allocations the pool's)
+    // (loops of the run's own walked through, their allocations the pool's: one its planned body lacks -- MOSS's
+    //  first-block cache decides per step from the data, a cache can take a loop's work elsewhere --, one its plan
+    //  gives no pass, or one opened before a planned loop's first pass)
     std::uint64_t detached() const noexcept { return detached_count_.load(std::memory_order_relaxed); }
 
 private:

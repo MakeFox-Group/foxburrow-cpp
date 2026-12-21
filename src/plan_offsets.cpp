@@ -1262,7 +1262,12 @@ void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
     }
     const auto& p = variant_->program();
     auto& f = frames_.back();
-    if (f.body == kNoIndex) return lose("loop " + name + " entered inside a loop before its first pass");
+    if (f.body == kNoIndex) {
+        // (a loop of the run's own before a planned loop's first pass: nothing is planned there, walked through)
+        nest_ = 1;
+        detached_count_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     const auto& ops = p.bodies.at(f.body);
     // (the body's next loop of this name: a loop of another name before it is one the run did not make -- work
     //  the trace did that the run took elsewhere, a cache -- and its planned instances are skipped)

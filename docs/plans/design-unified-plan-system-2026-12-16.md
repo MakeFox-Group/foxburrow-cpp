@@ -1465,6 +1465,10 @@ item 6 (the embedder, served only by burrows not yet on this build).
         its passes and ends counted, its allocations the pool's, and when it ends the walk resumes where it was, at
         the root as in a pass; of several loops of the entered name the first, unless a later one's planned count is
         the run's and the first's is not.
+        AUDIT (3536ec6d): LOW a run loop opened before a planned loop's first pass still lost (fixed: walked
+        through); LOW after a planned loop the run did not make, the rest of its body is the pool's (the scan stops
+        at a Loop op) -- KEPT: scanning past a planned loop would let one size match skip a loop the run is about to
+        enter (the sampler loop's every allocation then the pool's), a far larger loss than the body's remainder.
         (c4) OPEN: conflicts' first instances are two 512-byte aten::empty sites planned at one offset (moss_vae_decode
         sites 364/365, moss_hires_encode 16/17): the run keeps the first longer than its program -- to read.
       - 9 CODE, in order (each crossed off as written):

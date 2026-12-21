@@ -2791,7 +2791,8 @@ struct Arena::StageRegion {
     std::size_t shadow_at = 0, shadow_bytes = 0;   // (this allocation's placement, kept once the pool serves it)
     bool shadow_pending = false;
     // (this allocation's match, for the run trace's m-line when plan_trace_dir is set: what the cursor matched it
-    //  to -- site, where -- and what became of it: p placed, c conflict, u unplanned, f fenced, s another stream)
+    //  to -- site, where -- and what became of it: p placed, c conflict, u unplanned (the site and op named are the
+    //  instance put back, still to come), f fenced, s another stream; kept through the allocation's retry)
     bool trace_match = false;
     char trace_kind = 'p';
     std::uint32_t trace_site = 0;
@@ -3044,6 +3045,13 @@ bool Arena::free_region_span_locked_(std::uintptr_t base) noexcept {
     if (it == region_spans_.end()) return false;
     const auto region = it->second.region;
     auto& r = *region;
+    // (the run trace's free line: the region's pool, found only while tracing)
+    if (!foxburrow::stage_run_trace_directory.empty())
+        for (auto& [id, pool] : private_pools_)
+            if (pool.region == region) {
+                note_run_free_locked_(pool, base);
+                break;
+            }
     const auto offset = it->second.offset, bytes = it->second.bytes;
     const bool fence = it->second.other_stream;
     region_spans_.erase(it);
@@ -3172,7 +3180,8 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
         pool.run_index[span.base] = {++pool.run_count, pool.run_trace.size() - 1};
         // (the cursor's match of it, on the stage's thread: `m<kind> <site> <pass>.<body>.<op>`; the trace's
         //  readers skip lines they do not know)
-        if (pool.region && pool.region->trace_match && std::this_thread::get_id() == pool.region->thread) {
+        if (pool.region && pool.region->trace_match && std::this_thread::get_id() == pool.region->thread &&
+            pool.run_trace.size() < foxburrow::kRunTraceMaxLines) {
             const auto& r = *pool.region;
             pool.run_trace.push_back(fmt::format("m{} {} {}.{}.{}", r.trace_kind, r.trace_site, r.trace_where.pass,
                                                  r.trace_where.body, r.trace_where.op));
@@ -3554,7 +3563,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             const auto to_end_before = r.cursor->to_end();
             // (a shadow placement waits for this allocation's own retry only)
             if (std::this_thread::get_id() == r.thread && r.unserved != aligned) r.shadow_pending = false;
-            if (std::this_thread::get_id() == r.thread) r.trace_match = false;
+            if (std::this_thread::get_id() == r.thread && r.unserved != aligned) r.trace_match = false;
             bool shadowed = false;
             if (std::this_thread::get_id() != r.thread) {
                 ++r.counts.other_thread;   // (the cursor is the stage thread's: another thread's is the pool's)
@@ -3640,6 +3649,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                         ++r.counts.matched;
                         out.fail = VmmSpace::Fail::ok;
                         out.span = Span{base, aligned};
+                        // (a served sub-span is the run's allocation too: its line, its match, its free's line)
+                        note_run_allocation_locked_(pit->second, aligned, out.span);
                         return out;
                     } catch (...) {
                         r.failed = true;   // (a sub-span that cannot be recorded ends the region's serving)

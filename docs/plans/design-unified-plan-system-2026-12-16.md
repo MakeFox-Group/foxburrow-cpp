@@ -2535,8 +2535,11 @@ allocation inside a StageInputScope instead. Verified: non-input behaviour uncha
 inputs never match, make or refuse a region.
 AUDIT 4 (50a40fd2, sonnet): no new defect. LOW (pre-existing): a stage-thread allocation of a lifetime the region
 branch never walks (not Transient/Workspace) routed to the pool could take a pending m-line: FIXED, the writer takes
-`program` from its caller (the region-served span: true; the pool paths: a Transient/Workspace allocation outside a
-StageInputScope). NIT (an input's pool block counted in run_only_live, not run_only): as documented (the peak).
+`program` from its caller (a28f8859: the region-served span true, the pool paths a lifetime proxy). AUDIT 5
+(a28f8859, sonnet): LOW -- the proxy missed a failed or retired region (the branch skipped, the flag still true):
+FIXED, allocate records `walked` in the region branch itself (the program's allocation on the stage's thread, the
+region live) and passes it to every writer call. NIT (an input's pool block counted in run_only_live, not run_only):
+as documented (the peak).
 NIT F3 (the peak counts inputs, run_only does not): as documented.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

@@ -3556,6 +3556,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             ++making->counts.run_only;
         }
     } making_refused{making, making_bytes};
+    // (the region branch walked this allocation, the program's on the stage's thread: only such a one may carry the
+    //  cursor's pending match line into the run trace; any other leaves it for its retry)
+    bool walked = false;
     if (pool_id != PoolId{} && (lt == Lifetime::Transient || lt == Lifetime::Workspace)) {
         const auto pit = private_pools_.find(pool_id);
         if (pit != private_pools_.end() && pit->second.region && !pit->second.region->failed &&
@@ -3567,6 +3570,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             //  unserved, a pending measured placement -- as it found it, for the program's own next allocation)
             const bool input = std::this_thread::get_id() == r.thread && foxburrow::plan::StageInputScope::active();
             const bool program = std::this_thread::get_id() == r.thread && !input;
+            walked = program;
             // (another size from the stage's thread: no retry; another thread's says nothing of it)
             if (program && r.unserved != 0 && r.unserved != aligned) r.unserved = 0;
             const auto to_end_before = r.cursor->to_end();
@@ -3723,9 +3727,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!input && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
-            note_run_allocation_locked_(pool, reuse_asked, block.span,
-                                        (lt == Lifetime::Transient || lt == Lifetime::Workspace) &&
-                                            !foxburrow::plan::StageInputScope::active());
+            note_run_allocation_locked_(pool, reuse_asked, block.span, walked);
             out.fail = VmmSpace::Fail::ok;
             out.span = block.span;
             // (the pool trace's other half: a smaller request taking a block of the traced size is invisible to
@@ -3987,9 +3989,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!input && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
-            note_run_allocation_locked_(pool, align_up(bytes), s,
-                                        (lt == Lifetime::Transient || lt == Lifetime::Workspace) &&
-                                            !foxburrow::plan::StageInputScope::active());
+            note_run_allocation_locked_(pool, align_up(bytes), s, walked);
         } catch (...) {
             pool_blocks_.erase(s.base);
             pool.blocks.erase(s.base);

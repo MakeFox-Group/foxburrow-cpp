@@ -2826,9 +2826,13 @@ struct Arena::StageRegion {
         foxburrow::plan::StageCursor::Where where{};   // (where the walk stood when it was placed: reports)
     };
     std::uint64_t placements = 0;   // (placements made: the latest's number)
-    // (the sizes put back since the latest placement: one workspace of a size per op -- Reduce.cuh's buffer,
-    //  semaphores, accumulation buffer each once -- so a second of a size it holds is a kept instance's, a
-    //  conflict, and the latest placement never holds the cursor; stale once `placements` moves, cleared then)
+    // (the sizes put back since the latest placement, one entry per put-back: an op makes at most
+    //  kOpWorkspaces of its own -- Reduce.cuh's global reduction allocates its buffer and its semaphores back to
+    //  back (launch_reduce_kernel), an accumulation buffer besides when the output cannot accumulate -- and two or
+    //  three can align to one size (512 bytes: a small reduction's buffer and semaphores both, 9.6 (c5d)); a size
+    //  put back that many times is a kept instance's next, a conflict, so the latest placement never holds the
+    //  cursor; stale once `placements` moves, cleared then)
+    static constexpr std::size_t kOpWorkspaces = 3;
     std::uint64_t put_back_at = 0;
     std::pmr::vector<std::size_t> put_back_sizes{&nodes};
     std::pmr::map<std::size_t, LiveRange> live{&nodes};       // offset -> its live sub-span
@@ -3599,8 +3603,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                             r.put_back_sizes.clear();
                             r.put_back_at = r.placements;
                         }
-                        if (std::find(r.put_back_sizes.begin(), r.put_back_sizes.end(), aligned) ==
-                            r.put_back_sizes.end()) {
+                        if (static_cast<std::size_t>(std::count(r.put_back_sizes.begin(), r.put_back_sizes.end(),
+                                                                aligned)) < StageRegion::kOpWorkspaces) {
                             try {
                                 // (room first, so a size is recorded only for a put-back made)
                                 r.put_back_sizes.reserve(r.put_back_sizes.size() + 1);

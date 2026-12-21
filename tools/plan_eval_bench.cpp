@@ -207,8 +207,10 @@ int main(int argc, char** argv) {
                             if (ops[j].kind == foxburrow::plan::ProgramOp::Kind::Free && local.at(ops[j].a) &&
                                 p.refs.at(ops[j].a).ordinal == instance)
                                 freed = j;
-                        std::printf("  variant %zu site %u (%s): body %u op %zu of %zu, freed %s\n", vi + 1, site,
-                                    site < p.sites.size() ? p.sites[site].maker.c_str() : "?", b, at, ops.size(),
+                        std::printf("  variant %zu site %u (%s, sim %llu): body %u op %zu of %zu, freed %s\n", vi + 1,
+                                    site, site < p.sites.size() ? p.sites[site].maker.c_str() : "?",
+                                    site < p.sites.size() ? static_cast<unsigned long long>(p.sites[site].sim) : 0ULL,
+                                    b, at, ops.size(),
                                     freed == ops.size() ? "never in its body"
                                                         : ("at op " + std::to_string(freed)).c_str());
                         const auto from = at > 10 ? at - 10 : 0, to = std::min(ops.size(), at + 14);

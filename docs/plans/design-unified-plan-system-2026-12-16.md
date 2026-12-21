@@ -2636,6 +2636,9 @@ SDXL vae_encode 1 (1 of 6 runs) -- the sweep's first two sites. (c5e) and (c5f) 
   make) -- read below as its own item. NEXT for the sweep: a full day of readings across every op (anima, LoRA
   training, the LLM card's ops did not run in this window) at `unscoped_inputs` 0, then StageCursor::match closes the
   other direction (a program allocation never takes an input site) and the counter becomes a defect alarm.
+**READING (40fc6ab6, glucose 14:19-14:49 local, 592 stage runs, 29 ops -- anima's three among them): 0 conflicts,
+0 unplanned, 0 unscoped_inputs in every run; 0 discards.** (c5g) did not recur (32 denoise_base runs). Glucose stays
+on this build from here: P3's settling window (items 3, 4, 5, 8, 9, 11, 12) starts 14:19.
 - [x] **(c5h) SDXL training latent cache walked one image of N (found by the audit of 05512725; WRITTEN 12-21 13:2x,
   built with the next build):** its plan traced ONE encode (sdxl_vae_resource_plans, source_prepared_pixels), its run
   encoded every image of the bucket and each flipped copy in a plain loop: the cursor walked the first encode on the

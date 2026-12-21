@@ -51,7 +51,9 @@ struct FBCacheBranch {
     // 1 linear; 2 quadratic), a lower order while the history is short. Steps are non-uniform (skips leave
     // gaps): the Newton polynomial through the kept steps, applied in its Lagrange form, sum_i L_i(step) * r_i,
     // so the forecast is one in-place add per kept residual with a scalar weight and allocates nothing (the
-    // Newton form's divided differences were three temporaries of the whole activation). The skip horizon is 1-2
+    // Newton form's divided differences were three temporaries of the whole activation; the price, up to three
+    // roundings into a bf16 target where the Newton form rounded its sum once -- at the activation's own precision,
+    // on a forecast step, accepted: fp32 scratch would be the allocation this removes). The skip horizon is 1-2
     // steps (max_consec_skips), so low-order extrapolation stays accurate and cannot run away.
     void add_forecast(const torch::Tensor& target, const plan::Dim& offset, int step, int order) const;
 };

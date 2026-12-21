@@ -97,6 +97,15 @@ bool FBCache::decide_skip(const torch::Tensor& first_now) {
         b.kept = std::clamp(taylor_order, 0, 2) + 1;
         b.state = fb::empty({plan::Dim(1 + b.kept), fb::numel(first_now)}, first_now.options());
     }
+    // (a branch's forwards are alike for its sampling -- one prompt, one size: the pipelines keep the cache off
+    //  where they are not -- so the state made at its first fits every later one; the sizes as traced, a check
+    //  that decides nothing a plan reads)
+    if (fb::numel(first_now).traced_value() != fb::dim(b.state, 1).traced_value() ||
+        first_now.scalar_type() != b.state.scalar_type() || first_now.device() != b.state.device())
+        throw std::logic_error("FBCache: branch " + std::to_string(branch) + " step " + std::to_string(step) +
+                               " is a " + fb::sizes_text(first_now) + " " + c10::toString(first_now.scalar_type()) +
+                               " residual, its state was made for " + fb::sizes_text(b.state) + " " +
+                               c10::toString(b.state.scalar_type()));
 
     // Rails: never skip during warmup, on the final step, before any full compute exists, or
     // once we've skipped max_consec in a row. Each guarantees a fresh computed residual is available

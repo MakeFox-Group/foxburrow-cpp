@@ -2251,7 +2251,12 @@ cosmos_dit.cpp, moss_pipeline.cpp (comment). A shape that changes within a branc
 mismatch between forecast target and history throws: no silent path. Known, accepted: a run whose uncond branch
 starts mid-sampling (MOSS's cfg interval) makes that branch's state at a middle pass, run-only (the pool's) --
 never a conflict. NEXT: audit (background), build, glucose restart, shadow reading of moss_dit_sample: conflicts
-expected ~0, run_only to fall by the skipped steps' tail allocations.
+expected ~0, run_only to fall by the skipped steps' tail allocations. AUDIT (f9d44b90, sonnet): no correctness finding in the ring,
+the weights or the cursor's 0-pass walk. HIGH: the commit alone did not build (at::sub_out takes its output by
+reference; three rvalue views): FIXED d648d996. LOW F3 (MOSS held block 0's input copy through the stack): FIXED,
+scoped to the decision. LOW F4 (a branch's later forward of another size threw a raw view error): FIXED, an explicit
+logic_error naming both. LOW F2 (up to three roundings into a bf16 target): ACCEPTED, recorded in fbcache.hpp. NIT
+F5 (H3's stale budget comment): FIXED. NIT docs/cuda_allocator_design.md: historical, left.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

@@ -586,12 +586,17 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
         // First-Block-Cache, as the Cosmos DiT runs it (fbcache.hpp): block 0,
         // then its residual decides whether the rest of the stack is computed
         // or forecast from the steps that were. The residual is updated in
-        // place here, so block 0's input is a copy; the stack's input is held
-        // in the ring row its residual then overwrites (no copy of its own).
-        const auto before = residual.clone();
-        run_range(0, 1);
+        // place here, so block 0's input is a copy, freed once the decision is
+        // made; the stack's input is held in the ring row its residual then
+        // overwrites (no copy of its own).
+        bool skip = false;
+        {
+            const auto before = residual.clone();
+            run_range(0, 1);
+            skip = fb->decide_skip(residual - before);
+        }
         auto& branch = fb->cur();
-        if (fb->decide_skip(residual - before)) {
+        if (skip) {
             branch.add_forecast(residual, plan::Dim(0), fb->step, fb->taylor_order);
             foxburrow::skip_blocks();
         } else {

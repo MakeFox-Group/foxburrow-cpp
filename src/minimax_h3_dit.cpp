@@ -898,11 +898,11 @@ std::size_t MinimaxH3Config::activation_bytes(std::int64_t tokens,
     // return, so the stack does not accumulate -- one block's peak is the DiT's.
     // The residual `h` carried between blocks is already counted in `state`.
     //
-    // FBCache holds two extra full-width tensors when it is on (the previous
-    // block-0 residual and the cached rest-of-stack contribution, plus up to
-    // three for the Taylor history); it is the caller's business whether that is
-    // live, so the fixed term below covers it along with rope tables, the adaLN
-    // rows and packing scratch, none of which scale with tokens.
+    // FBCache holds one state tensor per branch when it is on (fbcache.hpp:
+    // the block-0 baseline and a ring of order + 1 computed residuals, at most
+    // four full-width rows); it is the caller's business whether that is live,
+    // so the fixed term below covers it along with rope tables, the adaLN rows
+    // and packing scratch, none of which scale with tokens.
     const std::size_t fbcache_hist = 4 * S * H * E;
 
     // VDN hybrid attention (h3_vdn.hpp) adds its own transients on top of the

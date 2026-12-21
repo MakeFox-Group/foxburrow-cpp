@@ -1146,10 +1146,11 @@ StageCursor::StageCursor(std::shared_ptr<const PlanVariant> variant, std::shared
 }
 
 void StageCursor::lose(std::string_view why) noexcept {
-    lost_ = true;
+    if (lost()) return;
     try {
-        if (lost_why_.empty()) lost_why_.assign(why);
+        lost_why_.assign(why);
     } catch (...) {}   // (the flag is what matters; the reason is the log's)
+    lost_.store(true, std::memory_order_release);
 }
 
 void StageCursor::begin_loop(const std::string& name, std::int64_t passes) noexcept {
@@ -1213,13 +1214,13 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned) noexcept {
                 continue;
             }
             f.op = static_cast<std::uint32_t>(j + 1);
-            skipped_ += passed;
+            skipped_.fetch_add(passed, std::memory_order_relaxed);
             const auto& rule = offsets_->plan.rule_at(op.a, passes_);
             if (rule.to_end) {
-                ++to_end_;
+                to_end_.fetch_add(1, std::memory_order_relaxed);
                 return std::nullopt;
             }
-            ++matched_;
+            matched_.fetch_add(1, std::memory_order_relaxed);
             return OffsetPlan::offset_by(rule, passes_);
         }
         return std::nullopt;
@@ -1244,7 +1245,7 @@ void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
     if (offsets_->loop_counts.at(node) != passes)
         return lose("loop " + name + " runs " + std::to_string(passes) + " passes, the offsets' " +
                     std::to_string(offsets_->loop_counts[node]));
-    skipped_ += planned_from(f, true);
+    skipped_.fetch_add(planned_from(f, true), std::memory_order_relaxed);
     f.op = static_cast<std::uint32_t>(j + 1);
     frames_.push_back(Frame{kNoIndex, 0, node});
     passes_.push_back(-1);
@@ -1258,7 +1259,7 @@ void StageCursor::walk_pass(std::int64_t pass) {
     const auto n = offsets_->loop_counts.at(f.loop);
     if (pass < 0 || pass >= n)
         return lose("loop " + loop.name + " pass " + std::to_string(pass) + " outside its count " + std::to_string(n));
-    skipped_ += planned_from(f, false);
+    skipped_.fetch_add(planned_from(f, false), std::memory_order_relaxed);
     f.body = loop_body_for(loop, pass, n);
     f.op = 0;
     passes_.back() = pass;
@@ -1267,7 +1268,7 @@ void StageCursor::walk_pass(std::int64_t pass) {
 void StageCursor::walk_end() {
     if (lost()) return;
     if (frames_.size() < 2) return lose("a loop ended with none open");
-    skipped_ += planned_from(frames_.back(), false);
+    skipped_.fetch_add(planned_from(frames_.back(), false), std::memory_order_relaxed);
     frames_.pop_back();
     passes_.pop_back();
 }
@@ -1301,6 +1302,7 @@ void record_stage_run(const std::string& family, const std::string& op, const St
     into.other_thread += c.other_thread;
     into.fenced += c.fenced;
     into.held += c.held;
+    into.region_refused += c.region_refused;
     into.skipped += c.skipped;
 }
 

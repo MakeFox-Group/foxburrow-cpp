@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>
@@ -179,11 +180,15 @@ public:
     void begin_pass(std::int64_t pass) noexcept;
     void end_loop() noexcept;
     const StageOffsets& offsets() const noexcept { return *offsets_; }
-    bool lost() const noexcept { return lost_; }
-    const std::string& lost_why() const noexcept { return lost_why_; }
-    std::uint64_t matched() const noexcept { return matched_; }
-    std::uint64_t skipped() const noexcept { return skipped_; }   // (planned instances the run did not make)
-    std::uint64_t to_end() const noexcept { return to_end_; }     // (matched instances kept to the stage's end)
+    // (the stage's thread writes these; another thread -- an arena reporting a region released by a late free --
+    //  may read them: atomics, and the reason written once, before the flag is set)
+    bool lost() const noexcept { return lost_.load(std::memory_order_acquire); }
+    std::string lost_why() const { return lost() ? lost_why_ : std::string(); }
+    std::uint64_t matched() const noexcept { return matched_.load(std::memory_order_relaxed); }
+    // (planned instances the run did not make)
+    std::uint64_t skipped() const noexcept { return skipped_.load(std::memory_order_relaxed); }
+    // (matched instances kept to the stage's end)
+    std::uint64_t to_end() const noexcept { return to_end_.load(std::memory_order_relaxed); }
 
 private:
     struct Frame {
@@ -202,9 +207,9 @@ private:
     std::shared_ptr<const StageOffsets> offsets_;
     std::vector<Frame> frames_;   // root first
     std::vector<std::int64_t> passes_;
-    bool lost_ = false;
-    std::string lost_why_;
-    std::uint64_t matched_ = 0, skipped_ = 0, to_end_ = 0;
+    std::atomic<bool> lost_{false};
+    std::string lost_why_;   // (written once, before lost_ is set)
+    std::atomic<std::uint64_t> matched_{0}, skipped_{0}, to_end_{0};
 };
 
 // The stage's thread's cursor (the runner sets it before the stage's first plan_repeat and clears it at the stage's
@@ -230,6 +235,8 @@ struct StageRunCounts {
     std::uint64_t other_thread = 0;  // allocations by another thread than the stage's (the cursor is its thread's)
     std::uint64_t fenced = 0;        // matched ranges over one another stream used (the pool's for the stage)
     std::uint64_t held = 0;          // runs whose region outlived the pool's retirement (a sub-span kept past it)
+    // (region blocks the card refused when first matched: that allocation the pool's, a later match tries again)
+    std::uint64_t region_refused = 0;
     std::uint64_t skipped = 0;       // planned instances the runs did not make
 };
 void record_stage_run(const std::string& family, const std::string& op, const StageRunCounts& counts);

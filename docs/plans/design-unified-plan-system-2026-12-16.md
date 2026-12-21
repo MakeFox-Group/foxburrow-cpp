@@ -1383,6 +1383,22 @@ item 6 (the embedder, served only by burrows not yet on this build).
         kept entries (fixed: held weakly, a kept hit checked against the source's variant), a training segment's
         rewritten plan kept its source (fixed), the skipped-instance loop three times (one helper); NIT evaluate_core
         made private, a no-op clear removed, `served` moved. All in fca147e9.
+        AUDIT (fca147e9/c83208d4, the arena; no overlap path found in the normal flow): HIGH retain_allocation_resource
+        took a sub-span's record by its own address, which has none (a convolution output in a region threw: the stage
+        failed) -- fixed: a sub-span's resources ride its region block's record, kept to the region's release.
+        MEDIUM a pool that outlives its stage (the tagger's) kept a finished cursor's region and orphaned the next
+        offer -- fixed: the runner closes its offsets at the stage's end (Arena::close_stage_offsets), and a
+        non-final retirement re-offers only within the stage. MEDIUM a match consumed by an instance kept to the
+        stage's end left no `unserved`, so a retry took the next op -- fixed. MEDIUM a refused region block ended the
+        region for the stage, though the allocator retries such refusals routinely -- fixed: that allocation is the
+        pool's (`region_refused`), a later first match makes the region. LOW-MED a fence stream that could not be
+        recorded left the region's release without its event -- fixed: the block is quarantined. LOW the report read
+        the cursor from another thread and counted a MOSS stage's two regions twice -- fixed: atomic counters, each
+        region its own part, the first counting the stage. LOW published sub-spans counted as residual -- fixed. LOW
+        report severity by substring -- fixed: a flag. NIT the runner caught std::exception only; the internal
+        retirement made private. KEPT FOR 9.6's MEASUREMENT: the region takes the stream of its first matched
+        allocation; if that is ever a side stream, the stage's compute goes to the pool (`other_stream`), read in
+        9.6 before choosing the compute stream explicitly.
       - 9 CODE, in order (each crossed off as written):
         - [x] 9.1 (WRITTEN 9e3648a3: PlanVariant::draft_sim reads it from the workspace field's Pool atom) a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.

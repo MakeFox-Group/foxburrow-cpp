@@ -59,14 +59,19 @@ namespace {
 // (plan_offsets.hpp), made on the stage's thread before its first allocation -- never under the arena's lock -- and
 // offered to its execution pool; the thread's cursor while the stage runs. A plan with an execution pool and no
 // source is counted `unnamed`, one whose workspace figure is not its source's `changed`; offsets that cannot be
-// made are the source's to say. Anything thrown here leaves the stage on the pool, said.
+// made are the source's to say. Anything thrown here leaves the stage on the pool, said. At the stage's end the
+// thread's cursor is cleared and the owner's offsets closed (Arena::close_stage_offsets: a pool that outlives the
+// stage serves no later one from them).
 class StageOffsetsRun {
 public:
     StageOffsetsRun(fb::Arena* arena, const std::string& op_tag) noexcept {
         try {
             const auto plan = StageResourcePlanScope::current();
             const auto& owner = fb::ExecutionScope::current();
-            if (!arena || !plan || plan->workspace_reuse_bytes == 0 || !owner) return;
+            if (!arena || !owner) return;
+            arena_ = arena;
+            owner_ = owner;
+            if (!plan || plan->workspace_reuse_bytes == 0) return;
             const auto& source = plan->offsets;
             if (!source) {
                 foxburrow::plan::record_stage_run({}, op_tag, foxburrow::plan::StageRunCounts{.unnamed = 1});
@@ -81,23 +86,26 @@ public:
             if (!cursor_) return;
             foxburrow::plan::set_stage_cursor(cursor_);
             arena->offer_stage_offsets(*owner, cursor_, source->family, source->op);
-        } catch (const std::exception& e) {
+        } catch (...) {
             cursor_.reset();
             foxburrow::plan::set_stage_cursor({});
             try {
-                spdlog::error("[plan-offsets-run] op={}: the stage's offsets could not be taken ({}): it runs on the "
-                              "pool", op_tag, e.what());
+                spdlog::error("[plan-offsets-run] op={}: the stage's offsets could not be taken: it runs on the pool",
+                              op_tag);
             } catch (...) {}
         }
     }
     ~StageOffsetsRun() {
         if (cursor_) foxburrow::plan::set_stage_cursor({});
+        if (arena_ && owner_) arena_->close_stage_offsets(*owner_);
     }
     StageOffsetsRun(const StageOffsetsRun&) = delete;
     StageOffsetsRun& operator=(const StageOffsetsRun&) = delete;
 
 private:
     std::shared_ptr<foxburrow::plan::StageCursor> cursor_;
+    fb::Arena* arena_ = nullptr;
+    std::shared_ptr<const std::string> owner_;
 };
 }  // namespace
 

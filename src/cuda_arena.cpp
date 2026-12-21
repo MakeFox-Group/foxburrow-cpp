@@ -2788,14 +2788,23 @@ struct Arena::StageRegion {
     std::shared_ptr<foxburrow::plan::StageCursor> cursor;
     std::string family, op;
     std::thread::id thread;          // the stage's: the cursor is walked by its plan_repeat, unlocked
+    // (the cursor's counts when this region began: a stage whose pool is closed mid-run -- MOSS -- has a region per
+    //  pool on one cursor, each reporting its own part; the first one counts the stage)
+    bool first = true;
+    std::uint64_t skipped_before = 0, to_end_before = 0;
+    bool lost_before = false;
     Span span{};                     // the region block (empty: not made yet)
     cudaStream_t stream = nullptr;   // its stream: the first matched allocation's
-    bool failed = false;             // no further sub-spans (the block could not be made, or a fence not kept)
-    bool retired = false;            // its pool retired with sub-spans live: released at the last one's free
+    bool failed = false;             // no further sub-spans (a sub-span or a fence that could not be recorded)
+    bool retired = false;            // ended: released then, or at its last live sub-span's free
+    bool released = false;           // its block given back and its run reported (once)
     std::pmr::unsynchronized_pool_resource nodes;
     std::pmr::map<std::size_t, std::size_t> live{&nodes};     // offset -> bytes
     std::pmr::map<std::size_t, std::size_t> fenced{&nodes};   // offset -> bytes: another stream used them
-    std::size_t unserved = 0;        // a match the pool served: the same size's retry goes to the pool directly
+    // A match the cursor consumed that the pool served: the same size's next allocation is its retry (the caller's
+    // reclaim ladder) and goes to the pool directly; another size clears it. (A same-size allocation after a
+    // failure the caller did not retry is taken for one: that op is then the pool's, the walk unharmed.)
+    std::size_t unserved = 0;
     std::size_t run_only_live = 0;
     foxburrow::plan::StageRunCounts counts;
     // Whether [at, at + bytes) meets a range of `ranges`.
@@ -2808,23 +2817,74 @@ struct Arena::StageRegion {
         run_only_live += bytes;
         counts.run_only_peak_bytes = std::max<std::uint64_t>(counts.run_only_peak_bytes, run_only_live);
     }
+    // A region on `cursor`, its counts from where the cursor is now.
+    static std::shared_ptr<StageRegion> on(std::shared_ptr<foxburrow::plan::StageCursor> cursor, std::string family,
+                                           std::string op, std::thread::id thread, bool first) {
+        auto region = std::make_shared<StageRegion>();
+        region->skipped_before = cursor->skipped();
+        region->to_end_before = cursor->to_end();
+        region->lost_before = cursor->lost();
+        region->cursor = std::move(cursor);
+        region->family = std::move(family);
+        region->op = std::move(op);
+        region->thread = thread;
+        region->first = first;
+        return region;
+    }
 };
 
 void Arena::offer_stage_offsets(const std::string& owner, std::shared_ptr<foxburrow::plan::StageCursor> cursor,
                                 std::string family, std::string op) noexcept {
     if (!cursor) return;
     try {
-        auto region = std::make_shared<StageRegion>();
-        region->cursor = std::move(cursor);
-        region->family = std::move(family);
-        region->op = std::move(op);
-        region->thread = std::this_thread::get_id();
+        auto region = StageRegion::on(std::move(cursor), std::move(family), std::move(op),
+                                      std::this_thread::get_id(), true);
         std::lock_guard<std::mutex> lk(mu_);
         offered_regions_[owner] = std::move(region);
     } catch (...) {
         try {
             spdlog::error("[plan-offsets-run] dev={} owner={}: the offsets could not be offered: the stage runs on "
                           "the pool", device_, owner);
+        } catch (...) {}
+    }
+}
+
+void Arena::close_stage_offsets(const std::string& owner) noexcept {
+    std::vector<RegionReport> reports;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        offered_regions_.erase(owner);
+        if (const auto execution = execution_pools_.find(owner); execution != execution_pools_.end())
+            if (const auto pool = private_pools_.find(execution->second);
+                pool != private_pools_.end() && pool->second.region) {
+                const auto region = std::move(pool->second.region);   // (the pool serves no later stage from it)
+                pool->second.region.reset();
+                end_region_locked_(*region);
+                if (!abandoned_.load(std::memory_order_relaxed) && !completion_failed()) drain_pool_caches_locked_();
+            }
+        reports.swap(region_reports_);
+    }
+    log_region_reports_(std::move(reports));
+}
+
+void Arena::end_region_locked_(StageRegion& r) noexcept {
+    if (r.retired) return;   // (ended already)
+    r.retired = true;
+    if (!r.live.empty()) {
+        r.counts.held = 1;   // (released at its last live sub-span's free)
+        return;
+    }
+    try {
+        region_reports_.push_back(release_region_locked_(r));
+    } catch (...) {}
+}
+
+void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
+    for (const auto& report : reports) {
+        if (report.line.empty()) continue;
+        try {
+            if (report.error) spdlog::error("{}", report.line);
+            else spdlog::info("{}", report.line);
         } catch (...) {}
     }
 }
@@ -2847,7 +2907,8 @@ bool Arena::free_region_span_locked_(std::uintptr_t base) noexcept {
             r.failed = true;
         }
     }
-    if (r.retired && r.live.empty()) {
+    if (r.retired && r.live.empty() && !r.released) {
+        // (a region held past its end: released with its last sub-span, reported with the next region report)
         try {
             region_reports_.push_back(release_region_locked_(r));
         } catch (...) {}
@@ -2856,22 +2917,26 @@ bool Arena::free_region_span_locked_(std::uintptr_t base) noexcept {
     return true;
 }
 
-std::string Arena::release_region_locked_(StageRegion& r) noexcept {
+Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
+    if (r.released) return {};
+    r.released = true;
     if (!r.span.empty()) (void)free_pool_block_locked_(r.span.base);
     auto& c = r.counts;
-    c.stages = 1;
-    c.skipped = r.cursor->skipped();
-    c.lost = r.cursor->lost() ? 1 : 0;
+    c.stages = r.first ? 1 : 0;
+    c.skipped = r.cursor->skipped() - r.skipped_before;
+    const bool lost = r.cursor->lost() && !r.lost_before;
+    c.lost = lost ? 1 : 0;
     try {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
-        return fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
-                           "run_only={} run_only_peak_mib={:.1f} skipped={} other_stream={} other_thread={} fenced={} "
-                           "conflicts={} held={} failed={} lost={}{}", device_, r.family, r.op,
-                           static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
-                           r.cursor->to_end(), c.run_only, static_cast<double>(c.run_only_peak_bytes) / 1048576.0,
-                           c.skipped, c.other_stream, c.other_thread, c.fenced, c.conflicts, c.held,
-                           r.failed ? 1 : 0, c.lost,
-                           r.cursor->lost() ? " (" + r.cursor->lost_why() + ")" : std::string());
+        return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
+                            "run_only={} run_only_peak_mib={:.1f} skipped={} other_stream={} other_thread={} "
+                            "fenced={} conflicts={} held={} region_refused={} failed={} lost={}{}", device_, r.family,
+                            r.op, static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
+                            r.cursor->to_end() - r.to_end_before, c.run_only,
+                            static_cast<double>(c.run_only_peak_bytes) / 1048576.0, c.skipped, c.other_stream,
+                            c.other_thread, c.fenced, c.conflicts, c.held, c.region_refused, r.failed ? 1 : 0, c.lost,
+                            lost ? " (" + r.cursor->lost_why() + ")" : std::string()),
+                c.conflicts != 0 || lost || r.failed};
     } catch (...) {
         return {};
     }
@@ -2881,38 +2946,35 @@ void Arena::retire_execution_pool(const std::string& owner) noexcept { retire_ex
 
 void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcept {
     std::vector<std::string> run_trace;   // (written after the lock: no file work under it)
-    std::vector<std::string> region_reports;   // (E23 step 9's run lines, logged after the lock)
+    std::vector<RegionReport> region_reports;   // (E23 step 9's run lines, logged after the lock)
     {
     std::lock_guard<std::mutex> lk(mu_);
     if (final) offered_regions_.erase(owner);   // (an offer no pool took: the stage made no execution allocation)
-    region_reports.swap(region_reports_);
     if (auto execution = execution_pools_.find(owner);
         execution != execution_pools_.end()) {
         if (auto pool = private_pools_.find(execution->second);
             pool != private_pools_.end()) {
             if (auto& region = pool->second.region) {
                 // (released now, before the pool's cache drains, or at its last live sub-span's free)
-                if (region->live.empty()) {
-                    try {
-                        region_reports.push_back(release_region_locked_(*region));
-                    } catch (...) {}
-                } else {
-                    region->retired = true;
-                    region->counts.held = 1;
-                }
+                end_region_locked_(*region);
                 // (an owner that goes on -- MOSS closes its pool between the merge and the sampling -- offers its
-                //  cursor to its next pool, which makes a region of its own; one that cannot be offered leaves the
-                //  rest of the stage on the pool, as an offer that could not be made does)
-                if (!final && !region->failed) {
+                //  cursor to its next pool, which makes a region of its own, its counts from here; one that cannot
+                //  be offered leaves the rest of the stage on the pool, said; the runner's close at the stage's end
+                //  drops an offer no pool took)
+                if (!final) {
                     try {
-                        auto next = std::make_shared<StageRegion>();
-                        next->cursor = region->cursor;
-                        next->family = region->family;
-                        next->op = region->op;
-                        next->thread = region->thread;
-                        offered_regions_[owner] = std::move(next);
-                    } catch (...) {}
+                        offered_regions_[owner] =
+                            StageRegion::on(region->cursor, region->family, region->op, region->thread, false);
+                    } catch (...) {
+                        try {
+                            region_reports_.push_back({fmt::format("[plan-offsets-run] dev={} family={} op={}: the "
+                                                                   "offsets could not be offered to the next pool: "
+                                                                   "the rest of the stage runs on the pool", device_,
+                                                                   region->family, region->op), true});
+                        } catch (...) {}
+                    }
                 }
+                pool->second.region.reset();
             }
             run_trace.swap(pool->second.run_trace);
             pool->second.run_index.clear();
@@ -2924,18 +2986,9 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
         if (!abandoned_.load(std::memory_order_relaxed) && !completion_failed())
             drain_pool_caches_locked_();
     }
+    region_reports.swap(region_reports_);
     }
-    for (const auto& line : region_reports) {
-        if (line.empty()) continue;
-        try {
-            // (a run that lost its cursor or met a conflict is a defect, read like a discard)
-            if (line.find(" conflicts=0 ") == std::string::npos || line.find(" lost=1") != std::string::npos ||
-                line.find(" failed=1 ") != std::string::npos)
-                spdlog::error("{}", line);
-            else
-                spdlog::info("{}", line);
-        } catch (...) {}
-    }
+    log_region_reports_(std::move(region_reports));
     if (run_trace.empty()) return;
     try {
         // (appended, a header a retirement: an owner retired twice, a stage run again, keeps both, as the plan
@@ -3095,7 +3148,10 @@ void Arena::retain_allocation_resource(std::uintptr_t base, std::shared_ptr<void
     std::lock_guard<std::mutex> lk(mu_);
     if (abandoned_.load(std::memory_order_relaxed))
         throw std::runtime_error("cannot retain a resource on an abandoned arena");
-    auto& record = stream_uses_.at(base);
+    // (E23 step 9: a sub-span's resources ride its region block's record, kept to the region's release: never less
+    //  than the tensor's own completion)
+    const auto span = region_spans_.find(base);
+    auto& record = stream_uses_.at(span == region_spans_.end() ? base : span->second.region->span.base);
     for (auto* node = record.resources; node != nullptr; node = node->next)
         if (node->owner == resource) return;
     record.resources = new PoolResource{std::move(resource), record.resources};
@@ -3302,14 +3358,19 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // lost -- is the pool's, counted run-only.
     std::shared_ptr<StageRegion> making;
     std::size_t making_offset = 0, making_bytes = 0;
-    // (a call that set out to make the region and returns without it -- the VMM refused, the pool closed meanwhile
-    //  -- ends the region's serving for the stage: retried, it would make the cursor match the next op instead)
-    struct MakingEnds {
+    // (a call that set out to make the region and returns without it -- the card refused it now, the pool closed
+    //  meanwhile -- leaves that allocation to the pool: the caller's retry (its reclaim ladder, a capture's wait)
+    //  takes the pool, the cursor already past its op; a later first match makes the region)
+    struct MakingRefused {
         std::shared_ptr<StageRegion>& making;
-        ~MakingEnds() {
-            if (making && making->span.empty()) making->failed = true;
+        const std::size_t& bytes;
+        ~MakingRefused() {
+            if (!making || !making->span.empty()) return;
+            making->unserved = bytes;
+            ++making->counts.region_refused;
+            ++making->counts.run_only;
         }
-    } making_ends{making};
+    } making_refused{making, making_bytes};
     if (pool_id != PoolId{} && (lt == Lifetime::Transient || lt == Lifetime::Workspace)) {
         const auto pit = private_pools_.find(pool_id);
         if (pit != private_pools_.end() && pit->second.region && !pit->second.region->failed &&
@@ -3317,11 +3378,16 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             auto& r = *pit->second.region;
             const std::size_t aligned = align_up(bytes);
             bool served = false;
+            if (r.unserved != 0 && r.unserved != aligned) r.unserved = 0;   // (another size: no retry)
+            const auto to_end_before = r.cursor->to_end();
             if (std::this_thread::get_id() != r.thread) {
                 ++r.counts.other_thread;   // (the cursor is the stage thread's: another thread's is the pool's)
             } else if (r.unserved == aligned) {
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
-            } else if (const auto at = r.cursor->match(aligned)) {
+            } else if (const auto at = r.cursor->match(aligned); !at) {
+                // (an op kept to the stage's end was consumed: its retry must not take the next op)
+                if (r.cursor->to_end() != to_end_before) r.unserved = aligned;
+            } else {
                 const auto region_bytes = r.cursor->offsets().plan.region;
                 if (*at > region_bytes || aligned > region_bytes - *at || StageRegion::meets(r.live, *at, aligned)) {
                     ++r.counts.conflicts;
@@ -3338,7 +3404,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 } else {
                     try {
                         const auto base = r.span.base + *at;
-                        region_spans_.emplace(base, RegionSpan{pit->second.region, *at, aligned, false});
+                        region_spans_.emplace(base, RegionSpan{pit->second.region, *at, aligned, false, false});
                         try {
                             r.live.emplace(*at, aligned);
                         } catch (...) {
@@ -3740,7 +3806,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         making->stream = stream;
         try {
             const auto base = s.base + making_offset;
-            region_spans_.emplace(base, RegionSpan{making, making_offset, making_bytes, false});
+            region_spans_.emplace(base, RegionSpan{making, making_offset, making_bytes, false, false});
             try {
                 making->live.emplace(making_offset, making_bytes);
             } catch (...) {
@@ -3776,7 +3842,10 @@ void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
                 auto& v = stream_uses_[r.span.base].streams;
                 if (std::find(v.begin(), v.end(), stream) == v.end()) v.push_back(stream);
             } catch (...) {
+                // (the region's release could not wait for this stream: the block is quarantined, never reused or
+                //  freed under that stream's work, and serves no more)
                 r.failed = true;
+                quarantine_locked_(r.span);
             }
         }
         ++sstats_.recorded;
@@ -4427,6 +4496,12 @@ bool Arena::deallocate_locked_(std::uintptr_t base) noexcept try {
 // other block. The peak resets here so the next stage measures its own.
 void Arena::publish_stage_output(std::uintptr_t storage_base) noexcept {
     std::lock_guard lock(mu_);
+    // (E23 step 9: a stage's output in its region is a sub-span: published there; the region block's own record,
+    //  which a sub-span at offset 0 shares the address of, is the region's capacity)
+    if (const auto span = region_spans_.find(storage_base); span != region_spans_.end()) {
+        span->second.published = true;
+        return;
+    }
     if (auto live = lane_live_.find(storage_base); live != lane_live_.end())
         live->second.published = true;
 }
@@ -4449,10 +4524,17 @@ DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
         if (pooled != pool_blocks_.end()) {
             const auto pool = private_pools_.find(pooled->second.pool);
             if (pool != private_pools_.end() && pool->second.region && pool->second.region->span.base == base) {
-                for (const auto& [offset, bytes] : pool->second.region->live) {
-                    (void)offset;
-                    r.residual_bytes += bytes;
-                    r.residual_blocks += 1;
+                const auto* region = pool->second.region.get();
+                for (const auto& [address, span] : region_spans_) {
+                    (void)address;
+                    if (span.region.get() != region) continue;
+                    if (span.published) {
+                        r.published_bytes += span.bytes;
+                        ++r.published_blocks;
+                    } else {
+                        r.residual_bytes += span.bytes;
+                        ++r.residual_blocks;
+                    }
                 }
                 continue;
             }

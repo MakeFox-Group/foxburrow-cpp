@@ -1301,9 +1301,10 @@ public:
     // whose reservation is never given up between tag jobs): the next
     // allocation under it opens a fresh pool.
     void retire_execution_pool(const std::string& owner) noexcept;
-    // (`final`: the owner's release, its stage over; otherwise the owner goes on, and a stage run's offsets the pool
-    //  held are offered again for its next pool: the cursor walks the whole stage)
-    void retire_execution_pool_(const std::string& owner, bool final) noexcept;
+    // E23 step 9: the end of a stage run's offsets for `owner` (the runner, at the stage's end): its offer dropped,
+    // its pool's region released (or at its last live sub-span's free) and reported; a pool that outlives the stage
+    // (a card's tagger) serves no later stage from it.
+    void close_stage_offsets(const std::string& owner) noexcept;
     // E23 step 9: a stage's static offsets for `owner`'s execution pool, made by the runner before the stage's first
     // allocation (outside this arena's lock: making them can take ~150 ms); the pool takes them when it is made, and
     // its retirement reports the run (per op: plan::record_stage_run, a [plan-offsets-run] line). An offer no pool
@@ -1738,16 +1739,29 @@ private:
         std::shared_ptr<StageRegion> region;
         std::size_t offset = 0, bytes = 0;
         bool other_stream = false;   // (record_use saw another stream: its range is fenced at its free)
+        bool published = false;      // (publish_stage_output: a stage's output, not a residual)
     };
     std::map<std::string, std::shared_ptr<StageRegion>> offered_regions_;
     std::unordered_map<std::uintptr_t, RegionSpan> region_spans_;
-    std::vector<std::string> region_reports_;   // (runs reported under the lock, logged at the next retirement)
+    struct RegionReport {
+        std::string line;
+        bool error = false;   // (a lost cursor, a conflict or a failed region: a defect, logged at error)
+    };
+    std::vector<RegionReport> region_reports_;   // (runs reported under the lock, logged after the next one)
+    // (`final`: the owner's release, its stage over; otherwise the owner goes on, and a stage run's offsets the pool
+    //  held are offered again for its next pool: the cursor walks the whole stage)
+    void retire_execution_pool_(const std::string& owner, bool final) noexcept;
+    // A region's end, under the lock: released now with its report queued, or, sub-spans still live, at the last
+    // one's free (held).
+    void end_region_locked_(StageRegion& region) noexcept;
+    // The queued reports, logged (after the lock).
+    void log_region_reports_(std::vector<RegionReport> reports) noexcept;
     // A sub-span's free (false: `base` is none); the region released when its pool has retired and this was its
     // last live sub-span.
     bool free_region_span_locked_(std::uintptr_t base) noexcept;
     // The region block given back (to its pool's cache or behind its streams' events) and its run reported (the
     // report's line returned, for the caller to log after the lock).
-    std::string release_region_locked_(StageRegion& region) noexcept;
+    RegionReport release_region_locked_(StageRegion& region) noexcept;
     void drain_pool_caches_locked_() noexcept;
     bool free_pool_block_locked_(std::uintptr_t base) noexcept;
     // Call before setting block.cached: enters the block in its pool's reuse

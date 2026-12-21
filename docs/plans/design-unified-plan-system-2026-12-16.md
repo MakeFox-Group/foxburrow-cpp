@@ -2580,6 +2580,13 @@ latent is not on the card; the trace's latent is) now arrives scoped and finds n
 more correct than its old accidental program match; read in the SDXL hires readings. NITs: job.cpp checks all four
 inputs defined (the embedder's duplicate check removed; `.at`), embedder_kind.hpp includes <vector>, the `inputs`
 comment says arrivals (calls) -- FIXED.
+AUDIT 2 (21ef61f9, sonnet): LOW -- an input's retry (the pool refused, the ladder retried) was counted run_only:
+FIXED (the retry branch keeps `arrived`). LOW -- `unscoped_inputs` counted before a put-back (a kernel workspace on
+an input site): FIXED, taken back when the match is put back. NIT -- last_match_input_ never reset: FIXED (reset at
+match()'s start and by unmatch()). LOW (by design) -- an input meeting a program site first is the pool's: H3 text's
+per-piece uploads land on their sites only when the run made the trace's allocations before them; read in the H3
+reading (`inputs` against matched, skipped). NIT -- embedder_resource_plan's `.at` throws out_of_range where its only
+caller (job.cpp) already checks four defined inputs: accepted. job.cpp's two pre-existing lines over 120: FIXED.
 - [ ] **(c5f) SWEEP:** every op with `unscoped_inputs` > 0 in a reading: its upload site to fb::prepared_input or a
   StageInputScope; then StageCursor::match never gives a program allocation an input site.
 NIT F3 (the peak counts inputs, run_only does not): as documented.

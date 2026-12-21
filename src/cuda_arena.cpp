@@ -3585,6 +3585,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             } else if (r.unserved == aligned) {
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
                 shadowed = r.shadow_pending;   // (a shadow placement's retry: still that placement)
+                arrived = input;   // (an input's retry: still an arrival, never run-only)
             } else if (const auto at = r.cursor->match(aligned, input); !at) {
                 // (an op kept to the stage's end was consumed: its retry must not take the next op)
                 if (r.cursor->to_end() != to_end_before) {
@@ -3595,7 +3596,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 //  the pool's, never run-only)
                 arrived = input;
             } else {
-                if (!input && r.cursor->last_match_input()) ++r.counts.unscoped_inputs;
+                // (a program allocation on an input site; taken back if the match is put back, below)
+                const bool unscoped = !input && r.cursor->last_match_input();
+                if (unscoped) ++r.counts.unscoped_inputs;
                 r.trace_match = true;
                 r.trace_kind = 'p';
                 r.trace_site = r.cursor->last_site();
@@ -3633,6 +3636,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     }
                     r.note_met(unplanned, placed, *at, aligned, past_end ? nullptr : &*holder);
                     r.trace_kind = unplanned ? 'u' : 'c';
+                    if (unscoped && unplanned) --r.counts.unscoped_inputs;   // (put back: no program match stood)
                 } else if (StageRegion::meets(r.fenced, *at, aligned)) {
                     ++r.counts.fenced;
                     r.trace_kind = 'f';

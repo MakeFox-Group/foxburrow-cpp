@@ -488,7 +488,8 @@ public:
     }
     // Written by the preparation thread before it publishes; read by the
     // planning and running threads (atomics: no ordering is assumed from the bus).
-    void set_geometry(std::int64_t height, std::int64_t width, std::int64_t resized_height, std::int64_t resized_width) {
+    void set_geometry(std::int64_t height, std::int64_t width, std::int64_t resized_height,
+                      std::int64_t resized_width) {
         height_.store(height); width_.store(width);
         resized_height_.store(resized_height); resized_width_.store(resized_width);
     }
@@ -516,7 +517,8 @@ public:
         input.patches_wide = columns;
         const auto prepared = prepared_model();
         const auto tower = embedder_on(device, prepared->key().ref.label);
-        const auto encoding = transfer_prepared_tensor(gemma4::encode_image(tower->weights(), input), torch::Device(torch::kCPU));
+        const auto encoding = transfer_prepared_tensor(gemma4::encode_image(tower->weights(), input),
+                                                       torch::Device(torch::kCPU));
         JobResult result;
         result.content_type = "application/octet-stream";
         const auto* bytes = static_cast<const std::uint8_t*>(encoding.data_ptr());

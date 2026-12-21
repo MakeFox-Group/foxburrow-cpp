@@ -2820,7 +2820,7 @@ struct Arena::StageRegion {
     std::uint64_t placements = 0;   // (placements made: the latest's number)
     // (the sizes put back since the latest placement: one workspace of a size per op -- Reduce.cuh's buffer,
     //  semaphores, accumulation buffer each once -- so a second of a size it holds is a kept instance's, a
-    //  conflict, and the latest placement never holds the cursor; a new placement clears them)
+    //  conflict, and the latest placement never holds the cursor; stale once `placements` moves, cleared then)
     std::uint64_t put_back_at = 0;
     std::pmr::vector<std::size_t> put_back_sizes{&nodes};
     std::pmr::map<std::size_t, LiveRange> live{&nodes};       // offset -> its live sub-span
@@ -3499,8 +3499,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // region block itself is made at the first match, through the pool's block path below (`making`). Anything
     // else -- no match, an instance kept to the stage's end, another stream, a range live (9h''': the latest
     // placement, another site's, holding it, unmatched once per size; any other holder, a conflict) or fenced, the
-    // cursor lost -- is the
-    // pool's, counted run-only.
+    // cursor lost -- is the pool's, counted run-only.
     std::shared_ptr<StageRegion> making;
     std::size_t making_offset = 0, making_bytes = 0;
     // (a call that set out to make the region and returns without it -- the card refused it now, the pool closed
@@ -3562,9 +3561,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                         if (std::find(r.put_back_sizes.begin(), r.put_back_sizes.end(), aligned) ==
                             r.put_back_sizes.end()) {
                             try {
-                                r.put_back_sizes.push_back(aligned);
+                                // (room first, so a size is recorded only for a put-back made)
+                                r.put_back_sizes.reserve(r.put_back_sizes.size() + 1);
                                 unplanned = r.cursor->unmatch();
-                            } catch (...) {}   // (unrecorded: not put back, a conflict)
+                                if (unplanned) r.put_back_sizes.push_back(aligned);
+                            } catch (...) {}   // (no room: not put back, a conflict)
                         }
                     }
                     r.note_met(unplanned, placed, *at, aligned, past_end ? nullptr : &*holder);

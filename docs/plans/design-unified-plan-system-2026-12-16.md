@@ -2162,6 +2162,12 @@ put_back_sizes, cleared at a new placement) -- Reduce.cuh makes each of its work
 accumulation buffer) once per op, each its own size, so a second of a size under one output is a kept instance's: a
 conflict, the cursor on. LOW (the stale 9h'' comment above the region branch) and NIT (unmatch()'s two overlapping
 comments): FIXED. NIT (placements/counts.matched increment order): as is -- not a defect.
+AUDIT 22ff6991 (Sonnet, 12-21 05:1x): no CRITICAL/HIGH; mutex coverage of the region (pmr resource shared with
+live/fenced) verified. LOW (a size recorded even when unmatch() refused): FIXED -- room reserved first, the size
+recorded only for a put-back made. LOW (two reductions in one op with equal-sized workspaces under one output: the
+second a conflict, the cursor one site on): ACCEPTED as the design limit, bounded to one per size per placement and
+then the pre-9h' behaviour. NITs (an orphaned comment line; "cleared at a new placement" said of a lazy clear):
+FIXED.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

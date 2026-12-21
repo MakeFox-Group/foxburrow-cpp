@@ -1444,6 +1444,19 @@ item 6 (the embedder, served only by burrows not yet on this build).
         -- then either the step count becomes the symbol it is (SDXL's way), or the cursor maps a longer run's middle
         passes onto the plan's steady window (decision 10c's folding makes the middle periodic). Safe meanwhile: a
         lost cursor's allocations are the pool's.
+        READ: MOSS's plan walks a few representative sampler steps (moss_pipeline.cpp "The replay walks two steps
+        only"; a stored key's loop: sampler_steps count 4, head 4, no middle, 4 bodies) and its key holds the real
+        count (key.count), so the run's count is not the program's by design. FIXED 2150ce09: the cursor walks such
+        a loop on planned passes (StageCursor::planned_pass: head alike, tail from the end, a middle folded onto the
+        planned middle, a head-only loop's extra passes on its last planned pass); 9h keeps any placement a fold
+        gets wrong out of use; `folded` counted. AUDIT (2150ce09): MEDIUM a7b65edc's preference for a loop of the
+        run's count fights folding (fixed: the first loop of the name); LOW planned_pass could return -1 (fixed:
+        clamped); LOW folded middle passes can rotate onto a live copy (a counted conflict, kept: measured first).
+        (c3) OPEN: MOSS dit_sample matched 0 of 6,300-89,857 allocations with skipped 0 and no loop seen by the
+        cursor on every run: ba17d426 counts the loops and passes plan_repeat tells it, to read whether its hooks
+        reach it.
+        (c4) OPEN: conflicts' first instances are two 512-byte aten::empty sites planned at one offset (moss_vae_decode
+        sites 364/365, moss_hires_encode 16/17): the run keeps the first longer than its program -- to read.
       - 9 CODE, in order (each crossed off as written):
         - [x] 9.1 (WRITTEN 9e3648a3: PlanVariant::draft_sim reads it from the workspace field's Pool atom) a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.

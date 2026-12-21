@@ -255,6 +255,7 @@ struct StageRunCounts {
     std::uint64_t other_thread = 0;  // allocations by another thread than the stage's (the cursor is its thread's)
     std::uint64_t fenced = 0;        // matched ranges over one another stream used (the pool's for the stage)
     std::uint64_t held = 0;          // runs whose region outlived the pool's retirement (a sub-span kept past it)
+    std::uint64_t folded = 0;        // run passes walked on another planned pass (9.6 (c2))
     // (region blocks the card refused when first matched: that allocation the pool's, a later match tries again)
     std::uint64_t region_refused = 0;
     std::uint64_t skipped = 0;       // planned instances the runs did not make

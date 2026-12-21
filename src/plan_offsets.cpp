@@ -1157,7 +1157,7 @@ void attach_stage_offsets(std::vector<StageResourcePlan>& plans, const std::vect
 StageCursor::StageCursor(std::shared_ptr<const PlanVariant> variant, std::shared_ptr<const StageOffsets> offsets)
     : variant_(std::move(variant)), offsets_(std::move(offsets)) {
     if (!variant_ || !offsets_) throw std::logic_error("plan offsets: a cursor with no program or no offsets");
-    frames_.push_back(Frame{kRoot, 0, 0});
+    frames_.push_back(Frame{kRoot, 0, 0, 0});
 }
 
 void StageCursor::lose(std::string_view why) noexcept {
@@ -1262,16 +1262,9 @@ void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
     const auto& ops = p.bodies.at(f.body);
     // (the body's next loop of this name: a loop of another name before it is one the run did not make -- work
     //  the trace did that the run took elsewhere, a cache -- and its planned instances are skipped)
-    //  (of two of that name, the one whose count is the run's: the other is the one the run did not make)
-    const auto named = [&](std::size_t from, bool counted) {
-        auto j = from;
-        while (j < ops.size() && !(ops[j].kind == ProgramOp::Kind::Loop && p.loops.at(ops[j].a).name == name &&
-                                   (!counted || offsets_->loop_counts.at(ops[j].a) == passes)))
-            ++j;
-        return j;
-    };
-    auto j = named(f.op, true);
-    if (j == ops.size()) j = named(f.op, false);
+    //  (the first of that name: a run's count may differ from its plan's, so a count says nothing of which)
+    auto j = static_cast<std::size_t>(f.op);
+    while (j < ops.size() && !(ops[j].kind == ProgramOp::Kind::Loop && p.loops.at(ops[j].a).name == name)) ++j;
     if (j == ops.size()) return lose("loop " + name + " entered where its body has no loop of that name left");
     const auto node = ops[j].a;
     if (offsets_->loop_counts.at(node) <= 0 && passes > 0)
@@ -1307,7 +1300,8 @@ std::int64_t StageCursor::planned_pass(const ProgramLoop& loop, std::int64_t pas
     if (pass >= run - tail) return pass - (run - n);          // (the tail, aligned from the end)
     const auto middle = n - head - tail;
     if (loop.has_middle && middle > 0) return head + (pass - head) % middle;
-    return std::max<std::int64_t>(head, n - tail) - 1;       // (a head-only loop: its last planned head pass)
+    // (a head-only loop: its last planned head pass; within the plan's passes whatever the loop's shape)
+    return std::clamp<std::int64_t>(std::max<std::int64_t>(head, n - tail) - 1, 0, n - 1);
 }
 
 void StageCursor::walk_end() {
@@ -1347,6 +1341,7 @@ void record_stage_run(const std::string& family, const std::string& op, const St
     into.other_thread += c.other_thread;
     into.fenced += c.fenced;
     into.held += c.held;
+    into.folded += c.folded;
     into.region_refused += c.region_refused;
     into.skipped += c.skipped;
 }

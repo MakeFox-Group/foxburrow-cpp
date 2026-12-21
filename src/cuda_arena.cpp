@@ -2959,6 +2959,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     auto& c = r.counts;
     c.stages = r.first ? 1 : 0;
     c.skipped = r.skipped_at_end - r.skipped_before;
+    c.folded = r.folded_at_end - r.folded_before;
     const bool lost = r.lost_at_end;
     c.lost = lost ? 1 : 0;
     try {
@@ -2971,7 +2972,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             r.to_end_at_end - r.to_end_before, c.run_only,
                             static_cast<double>(c.run_only_peak_bytes) / 1048576.0, c.skipped, c.other_stream,
                             c.other_thread, c.fenced, c.conflicts, c.held, c.region_refused,
-                            r.folded_at_end - r.folded_before, r.cursor->loops_entered(), r.cursor->passes_begun(),
+                            c.folded, r.cursor->loops_entered(), r.cursor->passes_begun(),
                             r.failed ? 1 : 0, c.lost,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict,
                 c.conflicts != 0 || lost || r.failed};

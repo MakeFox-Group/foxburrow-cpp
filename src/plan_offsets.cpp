@@ -32,30 +32,83 @@ struct Item {
     std::size_t bytes = 0;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
     std::size_t offset = 0;
-    std::uint64_t seen = 0, met = 0;   // (pack's visit and meeting marks)
+    std::uint64_t met = 0;    // (pack's meeting mark: the round that found it)
     std::uint32_t birth = 0;  // (pack's: its earliest span, set once before the sort)
 };
 
-// (both items' spans sorted and merged: pack's first step) a merge walk, linear in the spans
-bool meet(const Item& a, const Item& b) {
-    std::size_t i = 0, j = 0;
-    while (i < a.spans.size() && j < b.spans.size()) {
-        const auto& [a0, a1] = a.spans[i];
-        const auto& [b0, b1] = b.spans[j];
-        if (a0 <= b1 && b0 <= a1) return true;
-        if (a1 < b1) ++i;
-        else ++j;
+// The placed items' spans by time: a segment tree over the elementary intervals between every span's ends (the
+// stabbing index of interval queries, de Berg et al., Computational Geometry 3rd ed. ch. 10.3). A span is stored in
+// its O(log) canonical nodes, each node marked used up to the root. A query visits only used nodes its span
+// intersects; every item stored at a visited node covers that node, so it meets the query: the meeting items are
+// reported exactly, with no pairwise test, in O(log) per entry (the 256 time buckets before visited an item once
+// per bucket its life covered, 256 times for one alive all stage, and tested pairs a bucket held that never met:
+// 300 ms for an SDXL denoise simulation of 3,360 items, 720 ms for an H3 decode of 62,008 rules, 12-20).
+class SpanTree {
+public:
+    // `cuts`: every span's start and end + 1 (any order, repeats allowed)
+    explicit SpanTree(std::vector<std::uint64_t> cuts) : cuts_(std::move(cuts)) {
+        std::sort(cuts_.begin(), cuts_.end());
+        cuts_.erase(std::unique(cuts_.begin(), cuts_.end()), cuts_.end());
+        leaves_ = std::max<std::size_t>(1, cuts_.size() - (cuts_.empty() ? 0 : 1));
+        head_.assign(4 * leaves_, kEnd);
+        used_.assign(4 * leaves_, 0);
     }
-    return false;
-}
+    void insert(Item* item) {
+        for (const auto& [lo, hi] : item->spans) add(1, 0, leaves_, cut(lo), cut(std::uint64_t{hi} + 1), item);
+    }
+    // f(other) for each entry of a placed item meeting `item` (an item with several entries is reported for each)
+    template <class F>
+    void meeting(const Item& item, F&& f) const {
+        for (const auto& [lo, hi] : item.spans) visit(1, 0, leaves_, cut(lo), cut(std::uint64_t{hi} + 1), f);
+    }
+
+private:
+    static constexpr std::uint32_t kEnd = std::numeric_limits<std::uint32_t>::max();
+    struct Entry {
+        Item* item;
+        std::uint32_t next;
+    };
+    std::vector<std::uint64_t> cuts_;
+    std::size_t leaves_ = 1;
+    std::vector<std::uint32_t> head_;   // per node: its first entry
+    std::vector<std::uint8_t> used_;    // per node: an entry at it or below
+    std::vector<Entry> entries_;
+
+    std::size_t cut(std::uint64_t at) const {
+        const auto it = std::lower_bound(cuts_.begin(), cuts_.end(), at);
+        if (it == cuts_.end() || *it != at) throw std::logic_error("plan offsets: a span's end outside the tree's cuts");
+        return static_cast<std::size_t>(it - cuts_.begin());
+    }
+    void add(std::size_t node, std::size_t l, std::size_t r, std::size_t ql, std::size_t qr, Item* item) {
+        if (qr <= l || r <= ql) return;
+        used_[node] = 1;
+        if (ql <= l && r <= qr) {
+            if (entries_.size() >= kEnd) throw std::range_error("plan offsets: too many span entries");
+            entries_.push_back({item, head_[node]});
+            head_[node] = static_cast<std::uint32_t>(entries_.size() - 1);
+            return;
+        }
+        const auto mid = l + (r - l) / 2;
+        add(2 * node, l, mid, ql, qr, item);
+        add(2 * node + 1, mid, r, ql, qr, item);
+    }
+    template <class F>
+    void visit(std::size_t node, std::size_t l, std::size_t r, std::size_t ql, std::size_t qr, F& f) const {
+        if (qr <= l || r <= ql || !used_[node]) return;
+        for (auto e = head_[node]; e != kEnd; e = entries_[e].next) f(entries_[e].item);
+        if (r - l == 1) return;
+        const auto mid = l + (r - l) / 2;
+        visit(2 * node, l, mid, ql, qr, f);
+        visit(2 * node + 1, mid, r, ql, qr, f);
+    }
+};
 
 // Greedy by size, ties by birth (E23 decision 1): each item at the lowest offset clear of every placed item whose
-// spans meet its own. Placed items are indexed by time buckets (the positions split into at most 256), so an item
-// scans only the items that can meet it (the measurement script's index, offset_pack.py), each once (a visit mark).
-// The gap is then found over the items it meets in offset order: their offsets sorted when they are few, or the
-// placed items walked in the offset order kept for them when sorting would cost more than that walk (a stage
-// whose items are nearly all alive at once meets every placed item: sorting them per item made its packing
-// n^2 log n, 458 ms for one SDXL denoise simulation of 3,360 items, 12-20). Returns the extent.
+// spans meet its own, those found by the SpanTree. The gap is then found over the items it meets in offset order:
+// their offsets sorted when they are few, or the placed items walked in the offset order kept for them when
+// sorting would cost more than that walk (a stage whose items are nearly all alive at once meets every placed
+// item: sorting them per item made its packing n^2 log n, 458 ms for one SDXL denoise simulation of 3,360 items,
+// 12-20). Returns the extent.
 std::size_t pack(std::vector<Item*>& items) {
     for (auto* item : items) {
         // (an image's spans come in time order per placement, not in axis order across them: sorted and merged once)
@@ -74,11 +127,13 @@ std::size_t pack(std::vector<Item*>& items) {
     std::stable_sort(items.begin(), items.end(), [](const Item* a, const Item* b) {
         return a->bytes != b->bytes ? a->bytes > b->bytes : a->birth < b->birth;
     });
-    std::uint64_t span = 1;
+    std::vector<std::uint64_t> cuts;
     for (const auto* item : items)
-        for (const auto& [lo, hi] : item->spans) span = std::max<std::uint64_t>(span, std::uint64_t{hi} + 1);
-    const auto width = std::max<std::uint64_t>(1, (span + 255) / 256);
-    std::vector<std::vector<Item*>> buckets(static_cast<std::size_t>((span + width - 1) / width));
+        for (const auto& [lo, hi] : item->spans) {
+            cuts.push_back(lo);
+            cuts.push_back(std::uint64_t{hi} + 1);
+        }
+    SpanTree tree(std::move(cuts));
     std::vector<std::pair<std::size_t, std::size_t>> busy;
     std::multimap<std::size_t, Item*> placed;   // (by offset: the walk's order)
     std::size_t extent = 0;
@@ -86,15 +141,11 @@ std::size_t pack(std::vector<Item*>& items) {
     for (auto* item : items) {
         busy.clear();
         ++round;
-        for (const auto& [lo, hi] : item->spans)
-            for (auto bucket = lo / width; bucket <= hi / width; ++bucket)
-                for (auto* other : buckets[bucket]) {
-                    if (other->seen == round) continue;
-                    other->seen = round;
-                    if (!meet(*item, *other)) continue;
-                    other->met = round;
-                    busy.emplace_back(other->offset, other->offset + other->bytes);
-                }
+        tree.meeting(*item, [&](Item* other) {
+            if (other->met == round) return;
+            other->met = round;
+            busy.emplace_back(other->offset, other->offset + other->bytes);
+        });
         std::size_t at = 0;
         const auto gap = [&](std::size_t lo, std::size_t hi) {
             if (lo >= checked_sum(at, item->bytes)) return false;
@@ -113,9 +164,7 @@ std::size_t pack(std::vector<Item*>& items) {
         extent = std::max(extent, checked_sum(at, item->bytes));
         if (!item->bytes) continue;
         placed.emplace(at, item);
-        for (const auto& [lo, hi] : item->spans)
-            for (auto bucket = lo / width; bucket <= hi / width; ++bucket)
-                if (buckets[bucket].empty() || buckets[bucket].back() != item) buckets[bucket].push_back(item);
+        tree.insert(item);
     }
     return extent;
 }

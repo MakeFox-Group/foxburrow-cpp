@@ -1977,18 +1977,22 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     // reach is run through the model once as well, its output dropped: the plan
     // then holds each one's geometry and the largest one's working memory.
     // (A request failed at its change of prompt for want of this, job 34958022.)
+    // The prompts the full walk (`full` steps; of them, the steps `uses` names: the negative's, the guided ones)
+    // asks for that the replay's `walked` steps do not: embed_walk's set, less the replay's.
     const auto unreached = [&](const std::vector<std::pair<int, std::size_t>>& entries, std::size_t fallback,
-                               int walked) {
+                               int walked, int full, const std::function<bool(int)>& uses) {
         std::vector<std::size_t> reached, rest;
         for (int step = 0; step < walked; ++step) reached.push_back(pick(entries, fallback, step));
-        const auto add = [&](std::size_t index) {
+        for (int step = 0; step < full; ++step) {
+            if (!uses(step)) continue;
+            const auto index = pick(entries, fallback, step);
             if (std::find(reached.begin(), reached.end(), index) == reached.end()
                 && std::find(rest.begin(), rest.end(), index) == rest.end())
                 rest.push_back(index);
-        };
-        for (const auto& entry : entries) add(entry.second);
+        }
         return rest;
     };
+    const std::function<bool(int)> every_step = [](int) { return true; };
 
     // Every prompt a walk of `walked` steps embeds, embedded before the walk, in a run as in a plan's trace: each
     // embedding lives for the whole stage either way, the replay walks a few steps only (it must price them all),
@@ -2056,11 +2060,14 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
             // (after this step's own forwards, with what they hold still held: as a step of the run)
             if (meta && r == 0) {
                 if (!prepared.composable)
-                    for (const std::size_t index : unreached(schedule.positive, prepared.positive, replayed))
+                    for (const std::size_t index : unreached(schedule.positive, prepared.positive, replayed, steps,
+                                                             every_step))
                         (void)dit->forward(x, space.step_codes[0], conditioning(index), {}, &time);
                 else
                     for (std::size_t k = 0; k < prepared.composable_prompts.size(); ++k)
-                        for (const std::size_t index : unreached(composed_schedule(k), prepared.composable_prompts[k].second, replayed))
+                        for (const std::size_t index : unreached(composed_schedule(k),
+                                                                 prepared.composable_prompts[k].second, replayed,
+                                                                 steps, every_step))
                             (void)dit->forward(x, space.step_codes[0], conditioning(index), {}, &time);
             }
             x0 = z - v;
@@ -2077,11 +2084,13 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     // (the walk's steps: the sampler evaluates the model at every sigma but the last, zero)
     const auto walk_steps = sig.size() > 1 ? sig.size() - 1 : std::size_t{0};
     const auto guides = [&](std::size_t index) { return guided && settings.guides_step(index, walk_steps); };
+    const std::function<bool(int)> guided_step = [&](int step) { return guides(static_cast<std::size_t>(step)); };
+    const int full_walk = static_cast<int>(walk_steps);
     // Whether any step of the full walk falls inside the guidance interval: the
     // two-step replay then runs the negative branch, so its peak holds it.
     bool any_guided_step = false;
     for (std::size_t i = 0; i < walk_steps; ++i) any_guided_step = any_guided_step || guides(i);
-    embed_walk(static_cast<int>(walk_steps), [&](int step) { return guides(static_cast<std::size_t>(step)); });
+    embed_walk(full_walk, guided_step);
 
     // The reference pictures: every block's keys and values for them, once
     // (inside the adapter scope: the edit LoRA shapes them as it shapes the rest).
@@ -2193,14 +2202,18 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
             // (see `unreached`: the prompts a schedule changes to after the steps the replay walks)
             scheduled_replayed = true;
             if (!prepared.composable)
-                for (const std::size_t other : unreached(schedule.positive, prepared.positive, count - 1))
+                for (const std::size_t other : unreached(schedule.positive, prepared.positive, count - 1, full_walk,
+                                                         every_step))
                     (void)dit->forward(input, timestep, conditioning(other), {}, nullptr, refs);
             else
                 for (std::size_t k = 0; k < prepared.composable_prompts.size(); ++k)
-                    for (const std::size_t other : unreached(composed_schedule(k), prepared.composable_prompts[k].second, count - 1))
+                    for (const std::size_t other : unreached(composed_schedule(k),
+                                                             prepared.composable_prompts[k].second, count - 1,
+                                                             full_walk, every_step))
                         (void)dit->forward(input, timestep, conditioning(other), {}, nullptr, refs);
             if (apply_cfg)
-                for (const std::size_t other : unreached(schedule.negative, prepared.negative, count - 1))
+                for (const std::size_t other : unreached(schedule.negative, prepared.negative, count - 1, full_walk,
+                                                         guided_step))
                     (void)dit->forward(input, timestep, conditioning(other), uncond_skip, nullptr, negative_refs);
         }
         if (apply_cfg) {

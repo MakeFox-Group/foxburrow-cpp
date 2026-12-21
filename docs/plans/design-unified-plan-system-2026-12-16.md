@@ -2333,7 +2333,15 @@ its clamped steps and no negative; the release one with sig's steps); the interv
 MossSettings::guides_step(index, steps), used by the release walk's `guides` (any_guided_step, the run's
 apply_cfg, the embedding) and by denoise_forwards (a third copy before). LOW-2 (a distilled request with references
 embedded before its rejection): FIXED, the release sampler's schedule and guidance are computed in its own section
-again, and no embedding precedes either rejection. NITs: the stray line went with the move.
+again, and no embedding precedes either rejection. NITs: the stray line went with the move. AUDIT (61314978, sonnet): MEDIUM -- the
+meta replay's `unreached` (the prompts it forwards once at its first step, so the plan holds their geometry) still
+listed every schedule entry, outside embed_walk's rule: under a narrowed [moss] cfg_interval a scheduled negative
+entry picked only on unguided steps was embedded (a text walk inside the step loop again) and forwarded (a forward
+the run never makes); LOW -- the distilled replay listed entries past its clamped steps. FIXED: `unreached(entries,
+fallback, walked, full, uses)` is embed_walk's set less the replay's -- the full walk's steps (`full`), of them the
+ones `uses` names (every step for a branch, `guided_step` for the negative) -- one rule for embedding and replay.
+NIT (a sampler evaluating at the last, zero sigma would ask for a step not walked): none does (Euler/Heun/DPM++
+guard sigma_next == 0, UniPC the terminal step, ER-SDE returns the denoised), noted at walk_steps.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

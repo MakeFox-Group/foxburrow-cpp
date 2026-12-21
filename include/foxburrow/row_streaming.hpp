@@ -89,9 +89,13 @@ GroupStats group_stats(const Dim& B, const Dim& C, const Dim& H, const Dim& W, c
             sum = fb::zeros({B, G}, strip.options().dtype(at::kDouble));
             squares = fb::zeros({B, G}, strip.options().dtype(at::kDouble));
         }
-        auto deviation = grouped.sub(shift);
-        sum.add_(deviation.sum({2, 3, 4}, /*keepdim=*/false, at::kDouble));
-        squares.add_(deviation.square_().sum({2, 3, 4}, /*keepdim=*/false, at::kDouble));
+        // (fp64 from the start, made here: a reduction asked for another dtype than its input's copies the whole
+        //  input inside its kernel -- ATen make_reduction's self.to(in_dtype), an allocation the Meta trace never
+        //  makes, twice a strip before, which put the plan's walk out of step (9.6 (c5)) -- and one copy here, not
+        //  two, with the deviations exact in fp64)
+        auto deviation = grouped.to(at::kDouble).sub_(shift);
+        sum.add_(deviation.sum({2, 3, 4}, /*keepdim=*/false));
+        squares.add_(deviation.square_().sum({2, 3, 4}, /*keepdim=*/false));
     });
     // (a value, not a size: no guard)
     const double count = (per_group * H * W).scalar().as_double();

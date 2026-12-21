@@ -2168,6 +2168,29 @@ recorded only for a put-back made. LOW (two reductions in one op with equal-size
 second a conflict, the cursor one site on): ACCEPTED as the design limit, bounded to one per size per placement and
 then the pre-9h' behaviour. NITs (an orphaned comment line; "cleared at a new placement" said of a lazy clear):
 FIXED.
+**9h''' SHADOW READING (12-21 04:24-05:0x, glucose on 57587bd3, its own log only):** moss_dit_sample 6 runs
+(33-49k matched, 7.6-23.7k conflicts, 0 unplanned: the pre-9h' picture per shape -- the rule is neutral there, its
+conflicts are MOSS's kept carried tensors, item (c5b) below); H3 (vae_decode 631,787 matched, dit_sample 81,211,
+image_encode, audio_decode): 0 conflicts; h3_text_encode 1 conflict + 1 unplanned. moss_vae_decode's 7,709 shape
+RAN: 831 conflicts, 27 unplanned -- so Reduce.cuh's workspaces explain 27, not the 834. The first conflict still
+365 meets 364 -- but 364 NOT the latest placement: something was placed between the output (364) and the
+semaphores. **(c5) CAUSE, CORRECTED (LibTorch 2.13 ATen/native/ReduceOpsUtils.h:204-207, make_reduction):** a
+reduction asked for an output dtype its input does not have (group_stats: deviation fp32, .sum(..., kDouble)) runs
+`TensorIterator::reduce_op(viewed_result, self.to(in_dtype))` -- a COPY OF THE WHOLE STRIP in fp64, inside the
+structured kernel's impl, after the output exists. Meta runs only the meta function, so the program never has it;
+in the run it matches a planned site of its size (placed: the new latest placement), then Reduce.cuh's semaphores
+meet the older 364 -- a conflict, the walk on, every later 512 of the body late. Twice per strip (sum, squares).
+(The lowp-to-fp32 case on CUDA -- bf16/half input, fp32 output -- is special-cased in the kernel, no copy: h3_veda,
+h3_vdn's dtype'd reductions are that case.) FIX AT THE SOURCE (not the cursor: the program must be the run's
+order): group_stats converts each strip to fp64 ONCE, explicitly, where the trace sees it
+(`grouped.to(kDouble).sub_(shift)`), then reduces with no dtype argument -- one fp64 copy per strip instead of two
+hidden ones (less memory, less traffic), and the deviations exact in fp64 instead of fp32. Search of every
+reduction with a dtype argument in src/ and include/: row_streaming.hpp's two were the only fp32->fp64 ones in
+traced stage code (gemma4_model.cpp:198's int32 sum is load-time packing, not traced; train_optimizer sums then
+casts a scalar). WRITTEN 12-21 05:0x; the next reading must show moss_vae_decode's 7,709 shape, moss_init_latent's
+372 and moss_hires_encode's 335 (all 512-byte site-pair conflicts: group_stats) at 0 conflicts.
+**(c5b) OPEN:** moss_dit_sample's conflicts are carried tensors the run keeps past its program (1472 mul meets 1469
+sub; 1440 meets 122): next, name the carried tensor (the sampler's update) and make its program lifetime the run's.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

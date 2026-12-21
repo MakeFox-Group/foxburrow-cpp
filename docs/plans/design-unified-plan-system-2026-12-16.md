@@ -2587,6 +2587,12 @@ match()'s start and by unmatch()). LOW (by design) -- an input meeting a program
 per-piece uploads land on their sites only when the run made the trace's allocations before them; read in the H3
 reading (`inputs` against matched, skipped). NIT -- embedder_resource_plan's `.at` throws out_of_range where its only
 caller (job.cpp) already checks four defined inputs: accepted. job.cpp's two pre-existing lines over 120: FIXED.
+AUDIT 3 (3e7702d6, sonnet): no MEDIUM+. LOW -- the retry test was the size alone, so an input and a program
+allocation of one size could take each other's pending retry (the old rule's, an interleave around a pool refusal):
+FIXED, the region records the pending match's kind (`unserved_input`, also by a refused region-making) and a retry is
+the same size AND kind; a refused region-making by an input is not run-only. NITs: `unscoped_inputs` stays counted
+on a conflict (the cursor past the input site) and is taken back only by a put-back -- said in the comment; the
+`last_match_input` comment names its resets -- FIXED.
 - [ ] **(c5f) SWEEP:** every op with `unscoped_inputs` > 0 in a reading: its upload site to fb::prepared_input or a
   StageInputScope; then StageCursor::match never gives a program allocation an input site.
 NIT F3 (the peak counts inputs, run_only does not): as documented.

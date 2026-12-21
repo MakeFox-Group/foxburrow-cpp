@@ -2841,6 +2841,9 @@ struct Arena::StageRegion {
     // reclaim ladder) and goes to the pool directly; another size clears it. (A same-size allocation after a
     // failure the caller did not retry is taken for one: that op is then the pool's, the walk unharmed.)
     std::size_t unserved = 0;
+    // (whether that consumed match was an arriving input's: a retry is the same kind's, so an input and a program
+    //  allocation of one size never take each other's retry)
+    bool unserved_input = false;
     std::size_t run_only_live = 0;
     foxburrow::plan::StageRunCounts counts;
     static std::size_t bytes_of(std::size_t bytes) noexcept { return bytes; }
@@ -3545,19 +3548,22 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // conflict) or fenced, the cursor lost -- is the pool's, counted run-only.
     std::shared_ptr<StageRegion> making;
     std::size_t making_offset = 0, making_bytes = 0;
+    bool making_input = false;   // (the match making the region was an arriving input's)
     // (a call that set out to make the region and returns without it -- the card refused it now, the pool closed
     //  meanwhile -- leaves that allocation to the pool: the caller's retry (its reclaim ladder, a capture's wait)
     //  takes the pool, the cursor already past its op; a later first match makes the region)
     struct MakingRefused {
         std::shared_ptr<StageRegion>& making;
         const std::size_t& bytes;
+        const bool& input;
         ~MakingRefused() {
             if (!making || !making->span.empty()) return;
             making->unserved = bytes;
+            making->unserved_input = input;
             ++making->counts.region_refused;
-            ++making->counts.run_only;
+            if (!input) ++making->counts.run_only;   // (an arriving input is never run-only)
         }
-    } making_refused{making, making_bytes};
+    } making_refused{making, making_bytes, making_input};
     // (the region branch walked this allocation, on the stage's thread: only such a one may carry the cursor's
     //  pending match line into the run trace; any other leaves it pending for the stage's own allocation)
     bool walked = false;
@@ -3573,16 +3579,18 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             const bool program = std::this_thread::get_id() == r.thread;
             walked = program;
             if (program && input) ++r.counts.inputs;
-            // (another size from the stage's thread: no retry; another thread's says nothing of it)
-            if (program && r.unserved != 0 && r.unserved != aligned) r.unserved = 0;
+            // (this allocation is the pending match's retry: the same size and kind, from the stage's thread)
+            const bool retry = program && r.unserved == aligned && r.unserved_input == input;
+            // (anything else from the stage's thread: no retry; another thread's says nothing of it)
+            if (program && !retry) r.unserved = 0;
             const auto to_end_before = r.cursor->to_end();
             // (a shadow placement waits for this allocation's own retry only)
-            if (program && r.unserved != aligned) r.shadow_pending = false;
-            if (program && r.unserved != aligned) r.trace_match = false;
+            if (program && !retry) r.shadow_pending = false;
+            if (program && !retry) r.trace_match = false;
             bool shadowed = false, arrived = false;
             if (std::this_thread::get_id() != r.thread) {
                 ++r.counts.other_thread;   // (the cursor is the stage thread's: another thread's is the pool's)
-            } else if (r.unserved == aligned) {
+            } else if (retry) {
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
                 shadowed = r.shadow_pending;   // (a shadow placement's retry: still that placement)
                 arrived = input;   // (an input's retry: still an arrival, never run-only)
@@ -3590,6 +3598,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 // (an op kept to the stage's end was consumed: its retry must not take the next op)
                 if (r.cursor->to_end() != to_end_before) {
                     r.unserved = aligned;
+                    r.unserved_input = input;
                     if (!input && r.cursor->last_match_input()) ++r.counts.unscoped_inputs;
                 }
                 // (an input -- its site kept to the stage's end, or none of its size here: data the stage receives,
@@ -3636,7 +3645,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     }
                     r.note_met(unplanned, placed, *at, aligned, past_end ? nullptr : &*holder);
                     r.trace_kind = unplanned ? 'u' : 'c';
-                    if (unscoped && unplanned) --r.counts.unscoped_inputs;   // (put back: no program match stood)
+                    // (put back, the cursor undone: no program allocation took the site; a conflict keeps it counted,
+                    //  the cursor past the input site)
+                    if (unscoped && unplanned) --r.counts.unscoped_inputs;
                 } else if (StageRegion::meets(r.fenced, *at, aligned)) {
                     ++r.counts.fenced;
                     r.trace_kind = 'f';
@@ -3657,6 +3668,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     making = pit->second.region;
                     making_offset = *at;
                     making_bytes = aligned;
+                    making_input = input;
                     bytes = region_bytes;   // (this call grows the pool by the region; the match is served in it)
                     served = true;
                 } else {
@@ -3682,7 +3694,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                         r.failed = true;   // (a sub-span that cannot be recorded ends the region's serving)
                     }
                 }
-                if (!served) r.unserved = aligned;
+                if (!served) {
+                    r.unserved = aligned;
+                    r.unserved_input = input;
+                }
             }
             if (!served && !shadowed && !arrived) ++r.counts.run_only;
         }

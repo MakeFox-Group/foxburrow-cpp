@@ -185,7 +185,8 @@ public:
     // passed as any other. A program allocation may still take an input site: an upload outside a scope whose
     // trace is meta_input (counted `unscoped_inputs`, the sweep's list: 9.6 (c5f)).
     std::optional<std::size_t> match(std::size_t aligned, bool input) noexcept;
-    // Whether the last match() consumed an input site (an offset or one kept to the stage's end).
+    // Whether the last match() consumed an input site (an offset or one kept to the stage's end); reset by every
+    // match() and unmatch().
     bool last_match_input() const noexcept { return last_match_input_; }
     // Undoes the last match(), when nothing walked since: the arena found its range live, so the allocation is
     // one the program does not make (a CUDA kernel's own workspace -- a reduction's buffer and semaphores, which

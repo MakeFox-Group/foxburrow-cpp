@@ -127,9 +127,9 @@ struct StageOffsets {
     OffsetPlan plan;
     std::vector<std::size_t> site_bytes;     // per program site (0: another simulation's)
     std::vector<std::int64_t> loop_counts;   // per loop node (-1: not reached at these bindings, or unreadable)
-    // (per loop node: whether its bodies, nested loops' included, hold one of the simulation's allocations with bytes
-    //  -- the simulation's own loop, which the cursor's scan stops at and walk_loop enters; another simulation's, or
-    //  one of only zero-byte sites, is passed (entered by a run: walked through detached, nothing planned in it))
+    // (per loop node: the simulation's own -- which the cursor's scan stops at and walk_loop enters -- unless its
+    //  bodies, nested loops' included, hold another simulation's allocations and none of this one's with bytes;
+    //  a loop holding no allocation at all is the simulation's)
     std::vector<char> loop_served;
     std::size_t host_bytes() const noexcept; // (its own memory: the kept set's bound)
 };
@@ -176,9 +176,8 @@ void set_kept_offsets_bytes(std::size_t bytes);
 // (stage_cursor_*), the arena asks it for each execution-pool allocation. Allocation instance k of the run takes the
 // first Alloc op of the simulation at or after the cursor, within kWindow of the simulation's own allocations in
 // the current body (another simulation's ops -- a program of several, H3 text's load and two forwards in one root
-// body -- are passed without counting, its loops among them: a loop is the simulation's when its bodies hold one of
-// the simulation's allocations), whose site's bytes are the asked ones; ops skipped are planned instances the run
-// did not make. The scan stops at the simulation's own Loop op (a
+// body -- are passed without counting, its loops among them: StageOffsets::loop_served), whose site's bytes are the
+// asked ones; ops skipped are planned instances the run did not make. The scan stops at the simulation's own Loop op (a
 // loop the run has not entered owns what follows). A loop whose run count is not the planned one (MOSS's plan walks
 // a few representative sampler steps, its key holds the real count) is walked on planned_pass; a loop with no
 // planned pass, a pass outside its run count, or an end with no loop open makes the cursor LOST: every later

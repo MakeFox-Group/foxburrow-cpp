@@ -36,6 +36,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <iterator>
 #include <map>
 #include <set>
@@ -55,10 +56,15 @@ namespace {
 // skipped and the cursor never lost: anything else is a cursor defect (9.6 (c7'): a window that never reached a
 // later simulation, a loop of another simulation entered by name).
 struct PerfectWalk {
-    std::uint64_t asked = 0, missed = 0;
+    std::uint64_t asked = 0, missed = 0, unreached = 0;   // (unreached: served loops whose count is unreadable here)
     bool lost = false;
     std::uint64_t matched = 0, to_end = 0, skipped = 0;
+    bool defect() const { return missed || skipped || lost; }
 };
+// (the whole run's tally: walks made, allocations asked, defects; the exit status follows it)
+struct WalkTotals {
+    std::uint64_t walks = 0, asked = 0, defects = 0, empty = 0, no_offsets = 0, unnamed = 0;
+} walk_totals;
 PerfectWalk perfect_walk(const std::shared_ptr<const foxburrow::plan::PlanVariant>& variant,
                          const std::shared_ptr<const foxburrow::plan::StageOffsets>& offsets) {
     using foxburrow::plan::ProgramOp;
@@ -68,6 +74,8 @@ PerfectWalk perfect_walk(const std::shared_ptr<const foxburrow::plan::PlanVarian
     PerfectWalk w;
     std::function<void(std::uint32_t)> walk = [&](std::uint32_t body) {
         for (const auto& op : p.bodies.at(body)) {
+            // (every loop the run makes: the simulation's own, those holding no allocation among them -- another
+            //  simulation's loops are not this run's code)
             if (op.kind == ProgramOp::Kind::Alloc) {
                 const auto bytes = o.site_bytes.at(op.a);
                 if (!bytes) continue;
@@ -77,7 +85,12 @@ PerfectWalk perfect_walk(const std::shared_ptr<const foxburrow::plan::PlanVarian
             } else if (op.kind == ProgramOp::Kind::Loop && o.loop_served.at(op.a)) {
                 const auto& loop = p.loops.at(op.a);
                 const auto n = o.loop_counts.at(op.a);
-                if (n < 0) continue;   // (not reached at these bindings: a run does not enter it)
+                // (a count unreadable here: what follows in this body cannot be walked -- reported apart, never
+                //  blamed on the cursor)
+                if (n < 0) {
+                    ++w.unreached;
+                    return;
+                }
                 cursor.begin_loop(loop.name, n);
                 for (std::int64_t pass = 0; pass < n; ++pass) {
                     cursor.begin_pass(pass);
@@ -336,6 +349,7 @@ int main(int argc, char** argv) {
                         for (std::size_t d = 0; d < sv.variant->drafts().size(); ++d) {
                             const auto sim = sv.variant->draft_sim(d);
                             if (!sim) {
+                                if (r == 0) ++walk_totals.unnamed;
                                 std::printf("    draft %zu: names no simulation\n", d);
                                 continue;
                             }
@@ -346,6 +360,7 @@ int main(int argc, char** argv) {
                             const auto checked = std::find_if(result.offsets.begin(), result.offsets.end(),
                                                               [&](const auto& o) { return o.sim == *sim; });
                             if (!made.applies || !made.stage_offsets) {
+                                if (r == 0) ++walk_totals.no_offsets;
                                 std::printf("    draft %zu sim %u: no stage offsets (%s)\n", d, *sim,
                                             made.applies ? "nothing allocated" : made.reason.c_str());
                                 continue;
@@ -358,15 +373,21 @@ int main(int argc, char** argv) {
                                         : checked->region == region     ? "equal to"
                                                                         : "DIFFERENT FROM",
                                         static_cast<double>(made.stage_offsets->host_bytes()) / 1048576.0);
+                            if (r > 0) continue;   // (the walk is deterministic: once per binding)
                             const auto w = perfect_walk(sv.variant, made.stage_offsets);
+                            ++walk_totals.walks;
+                            walk_totals.asked += w.asked;
+                            if (w.defect()) ++walk_totals.defects;
+                            if (!w.asked) ++walk_totals.empty;
                             std::printf("    draft %zu sim %u: a perfect run walked %llu allocations: matched %llu, to "
-                                        "the end %llu, missed %llu, skipped %llu%s%s\n", d, *sim,
+                                        "the end %llu, missed %llu, skipped %llu, loops unreached %llu%s%s\n", d, *sim,
                                         static_cast<unsigned long long>(w.asked),
                                         static_cast<unsigned long long>(w.matched),
                                         static_cast<unsigned long long>(w.to_end),
                                         static_cast<unsigned long long>(w.missed),
-                                        static_cast<unsigned long long>(w.skipped), w.lost ? ", LOST" : "",
-                                        w.missed || w.skipped || w.lost ? "  CURSOR DEFECT" : "");
+                                        static_cast<unsigned long long>(w.skipped),
+                                        static_cast<unsigned long long>(w.unreached), w.lost ? ", LOST" : "",
+                                        w.defect() ? "  CURSOR DEFECT" : "");
                         }
                     }
                     for (int p = 0; p < 4; ++p) phase[p].push_back(result.phase_ms[p]);
@@ -402,6 +423,18 @@ int main(int argc, char** argv) {
                         sv.variant->program().uses.size(), sv.variant->program().bodies.size(),
                         sv.variant->pool().size());
         }
+    }
+    if (offsets) {
+        // (the cursor walk's tally: a run that walked nothing is said, never read as a pass)
+        std::printf("perfect-run walks %llu (allocations %llu), cursor defects %llu, walks with no allocation %llu, "
+                    "drafts naming no simulation %llu, drafts with no stage offsets %llu\n",
+                    static_cast<unsigned long long>(walk_totals.walks),
+                    static_cast<unsigned long long>(walk_totals.asked),
+                    static_cast<unsigned long long>(walk_totals.defects),
+                    static_cast<unsigned long long>(walk_totals.empty),
+                    static_cast<unsigned long long>(walk_totals.unnamed),
+                    static_cast<unsigned long long>(walk_totals.no_offsets));
+        if (walk_totals.defects) return 2;
     }
     return 0;
 }

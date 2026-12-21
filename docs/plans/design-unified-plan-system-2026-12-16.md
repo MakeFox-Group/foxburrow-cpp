@@ -2540,6 +2540,21 @@ stage's end), none skipped, the cursor never lost. Run over the whole store gluc
 family's ops; 1,448 draft walks): 0 cursor defects. Before 232ee20d/4b492efa this walk would have failed every
 multi-simulation program (H3 text's streamed draft: 0 of ~4,180 taken). It is the cursor's regression test: run on
 the store after any change to StageCursor or the program's layout.
+AUDIT (150a0be3, sonnet) -- A CURSOR DEFECT FOUND BY READING THE TEST: 4b492efa called a loop the
+simulation's only when it held one of the simulation's allocations, so a loop holding none (a zero-pass
+plan_repeat, block_prefetcher's skip_blocks; a loop of zero-byte sites) was "another simulation's": the run entering
+it made walk_loop look for the next served loop of its name -- latching onto a later one and jumping past every op
+between (the walk never entered such loops, so it could not show it). FIXED: a loop is another simulation's only
+when it holds another simulation's allocations and none of this one's with bytes (mark_served_loops: own / foreign
+per loop, one pass from the last node, a child numbered before its parent refused as a logic error); a loop with
+no allocation is the run's, as before 4b492efa. The walk: enters every loop that is the simulation's (alloc-free
+ones too); a served loop whose count is unreadable stops that body's walk, counted `unreached`, never a cursor
+miss; once per binding (not per repeat); a tally line (walks, allocations, defects, walks with no allocation,
+drafts with no simulation or no offsets) and exit status 2 on any defect -- a run that walked nothing is said.
+MEDIUM (accepted as scope): the walk is the IDEAL run (every planned allocation, in order, at the planned counts);
+it proves the program's layout and the cursor's walk of it, not the arena's handling of a real run's deviations
+(put-backs, retries, inputs arriving early, folded counts) -- those stay the readings' (conflicts, unplanned,
+skipped). NIT (<memory>): FIXED.
 READ (plan_eval_bench --offsets/--sites on the stored key c2732ef9..., 12-21 15:0x): draft 0 (resident) serves
 sim 1 -- the load AND the forward (2,726 rules, 6,145 instances; h3_resource_plan.cpp's `trace` scope), so the
 load's scratch IS planned in the cursor's simulation; draft 1/2 (streamed) serve sim 2 (forward_trace: 1,326 rules,

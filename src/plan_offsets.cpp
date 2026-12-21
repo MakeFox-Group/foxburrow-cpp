@@ -1161,28 +1161,29 @@ StageCursor::StageCursor(std::shared_ptr<const PlanVariant> variant, std::shared
 }
 
 void mark_served_loops(const Program& p, StageOffsets& offsets) {
-    // (a nested loop's node is numbered after its parent's -- the compiler takes the node, then compiles its
-    //  bodies -- so a pass from the last node settles every nested loop before its parent; the fixed point makes
-    //  any order right, at one confirming pass)
-    auto& served = offsets.loop_served;
-    served.assign(p.loops.size(), 0);
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (auto l = p.loops.size(); l-- > 0;) {
-            if (served[l]) continue;
-            for (const auto body : p.loops[l].bodies) {
-                for (const auto& op : p.bodies.at(body)) {
-                    const bool own = op.kind == ProgramOp::Kind::Alloc ? offsets.site_bytes.at(op.a) != 0
-                                   : op.kind == ProgramOp::Kind::Loop && served.at(op.a);
-                    if (!own) continue;
-                    served[l] = 1;
-                    changed = true;
-                    break;
+    // A loop is ANOTHER simulation's when its bodies (nested loops' included) hold another simulation's allocations
+    // and none of this one's with bytes; every other loop is this simulation's -- one holding no allocation at all
+    // (a zero-pass skip_blocks, a loop of zero-byte sites) among them, so the run entering it enters IT, never a
+    // later loop of its name (audit of 150a0be3: such a loop passed over let walk_loop latch onto the next one).
+    // A nested loop's node is numbered after its parent's (the compiler takes the node, then compiles its
+    // bodies), so one pass from the last node sees every child before its parent.
+    std::vector<char> own(p.loops.size(), 0), foreign(p.loops.size(), 0);
+    for (auto l = p.loops.size(); l-- > 0;) {
+        for (const auto body : p.loops[l].bodies) {
+            for (const auto& op : p.bodies.at(body)) {
+                if (op.kind == ProgramOp::Kind::Alloc) {
+                    if (p.sites.at(op.a).sim != offsets.plan.sim) foreign[l] = 1;
+                    else if (offsets.site_bytes.at(op.a) != 0) own[l] = 1;
+                } else if (op.kind == ProgramOp::Kind::Loop) {
+                    if (op.a <= l) throw std::logic_error("plan offsets: a nested loop numbered before its parent");
+                    own[l] |= own[op.a];
+                    foreign[l] |= foreign[op.a];
                 }
-                if (served[l]) break;
             }
         }
     }
+    offsets.loop_served.assign(p.loops.size(), 0);
+    for (std::size_t l = 0; l < p.loops.size(); ++l) offsets.loop_served[l] = own[l] || !foreign[l];
 }
 
 void StageCursor::lose(std::string_view why) noexcept {

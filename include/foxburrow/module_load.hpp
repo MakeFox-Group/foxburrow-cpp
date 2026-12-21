@@ -287,7 +287,14 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
     // overflowing to the band -- never a second slot, whose end_fill would clear the
     // thread's fill and leave the outer key's filler count set for good (every later
     // fill of that model refused as "already being filled").
-    if (fb::Arena::filling_on_this_thread()) return g;
+    if (fb::Arena::filling_on_this_thread()) {
+        // (joined, which is right only within ONE load: another tenant's tensors in this slot would be overwritten
+        //  by its refill or eviction -- the NaN class. No caller nests loads; said if one ever does.)
+        if (fb::Arena::filling_tenant_on_this_thread() != fb::WeightTenantScope::current())
+            spdlog::error("[weight-fill] dev={} a fill for '{}' opened inside '{}''s: its tensors join that slot",
+                          dev.index(), fb::WeightTenantScope::current(), fb::Arena::filling_tenant_on_this_thread());
+        return g;
+    }
     auto* arena = fb::FbCudaAllocator::instance().arena(dev.index());
     if (arena == nullptr) return g;
     const std::string& tenant = fb::WeightTenantScope::current();
@@ -309,9 +316,13 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
         fb::FbCudaAllocator::make_room(dev.index(), total_bytes);
         plan = arena->plan_fill(key, total_bytes, tenant);
         if (!plan) {
-            spdlog::debug("[weight-fill] dev={} '{}' no contiguous {} MiB span even "
-                          "after make_room (co-resident pinned work) — per-tensor "
-                          "fallback", dev.index(), tenant, total_bytes >> 20);
+            // (said: the load goes per-tensor, the granule cost E29 measured -- rate-limited, never silent)
+            static std::atomic<std::uint64_t> refused{0};
+            const auto k = refused.fetch_add(1, std::memory_order_relaxed);
+            if (k < 16 || (k & 0x3Fu) == 0)
+                spdlog::info("[weight-fill] dev={} '{}' no contiguous {} MiB span even "
+                             "after make_room (co-resident pinned work) — per-tensor "
+                             "fallback (occurrence {})", dev.index(), tenant, total_bytes >> 20, k + 1);
             return g;
         }
         spdlog::info("[weight-fill] dev={} '{}' reserved {} MiB after defrag",
@@ -352,7 +363,22 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
 // the load's tenant (weight_fill_key: one per payload and lane, so two live copies never share one; a reload of the
 // same tenant refills it) and sized by the module's layout. Only a component load opens it: a CUDA device, the
 // Weights lifetime, a named tenant, no fill or ring already open on this thread; otherwise the plain restore, as
-// before (a Meta replay, a scratch restore, a family that fills its own slot).
+// before (a Meta replay, a scratch restore, a family that fills its own slot). Sized by what the restore allocates:
+// each bound tensor in its SOURCE dtype and strides (restore_module_from_host), aligned as the slot bumps it.
+inline std::size_t restore_slot_bytes(torch::nn::Module& m, const Weights& w) {
+    std::size_t bytes = 0;
+    const auto add = [&](const auto& named) {
+        for (const auto& kv : named) {
+            const auto& target = kv.value();
+            if (!target.defined() || target.numel() == 0) continue;
+            if (const auto* source = w.get(kv.key()); source && source->defined())
+                bytes += aligned_device_tensor_bytes(source->nbytes());
+        }
+    };
+    add(m.named_parameters(true));
+    add(m.named_buffers(true));
+    return bytes;
+}
 inline LoadStats restore_module_into_slot(torch::nn::Module& m, const Weights& w, torch::Device dev,
                                           c10::ScalarType dt) {
     WeightFillGuard fill;
@@ -360,7 +386,7 @@ inline LoadStats restore_module_into_slot(torch::nn::Module& m, const Weights& w
     auto* arena = dev.is_cuda() ? fb::FbCudaAllocator::instance().arena(dev.index()) : nullptr;
     if (arena != nullptr && fb::LifetimeScope::current() == fb::Lifetime::Weights && !tenant.empty() &&
         !arena->ring_filling() && !fb::Arena::filling_on_this_thread())
-        fill = begin_weight_fill(dev, weight_fill_key(tenant), module_layout(m, dt).bytes);
+        fill = begin_weight_fill(dev, weight_fill_key(tenant), restore_slot_bytes(m, w));
     return restore_module_from_host(m, w, dev, dt);
 }
 

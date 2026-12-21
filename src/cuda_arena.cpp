@@ -861,7 +861,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         static std::atomic<std::uint64_t> busy{0};
         const auto k = busy.fetch_add(1, std::memory_order_relaxed);
         if (k < 4 || (k & 0xFFu) == 0)
-            spdlog::debug("[fb-slot] dev={} key=0x{:x} already being filled by "
+            spdlog::info("[fb-slot] dev={} key=0x{:x} already being filled by "
                           "another lane -- serving this one from the bands "
                           "(occurrence {})", device_, key, k + 1);
         return std::nullopt;
@@ -1677,6 +1677,10 @@ thread_local LayoutKey t_filling_key = 0;
 // the stable identity — slot INDICES move when reap_free_slots_locked_ compacts
 // the vector.
 thread_local std::uintptr_t t_filling_base = 0;
+// ...for whom (a nested fill under another tenant is a defect, said), and every slot this thread committed (a
+// failed load's rollback: Arena::fill_record_*).
+thread_local std::string t_filling_tenant;
+thread_local std::vector<Arena::SlotIdent> t_fill_record;
 
 bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
@@ -1740,6 +1744,10 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
     sl.touch(++slot_clock_);        // a fill is a use — seeds the LRU order
     t_filling_key  = plan.key;
     t_filling_base = plan.base;
+    try {
+        t_filling_tenant = tenant;
+        t_fill_record.push_back(SlotIdent{plan.base, sl.generation()});
+    } catch (...) {}   // (host memory: the record is the rollback's, a load that cannot record still loads)
     ++filling_keys_[plan.key];
     // Slot-scoped mid-fill identity (r2/r3). With the double-commit refusal
     // above, a base's count can never exceed 1 — the map is a refcount only
@@ -1753,6 +1761,15 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
 }
 
 bool Arena::filling_on_this_thread() noexcept { return t_filling_key != 0; }
+const std::string& Arena::filling_tenant_on_this_thread() noexcept { return t_filling_tenant; }
+std::size_t Arena::fill_record_mark() noexcept { return t_fill_record.size(); }
+std::vector<Arena::SlotIdent> Arena::fill_record_since(std::size_t mark) {
+    if (mark >= t_fill_record.size()) return {};
+    return {t_fill_record.begin() + static_cast<std::ptrdiff_t>(mark), t_fill_record.end()};
+}
+void Arena::fill_record_truncate(std::size_t mark) noexcept {
+    if (mark < t_fill_record.size()) t_fill_record.resize(mark);
+}
 
 void Arena::end_fill() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
@@ -1767,6 +1784,7 @@ void Arena::end_fill() noexcept {
     }
     t_filling_key  = 0;
     t_filling_base = 0;
+    t_filling_tenant.clear();
 }
 
 void Arena::recompute_slot_bounds_locked_() noexcept {

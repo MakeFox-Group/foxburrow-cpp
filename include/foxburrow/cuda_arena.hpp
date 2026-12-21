@@ -1089,8 +1089,10 @@ public:
     [[nodiscard]] bool commit_fill(const FillPlan& plan, const std::string& tenant) noexcept;
     void end_fill() noexcept;
     // Whether this thread is filling a weight slot now (a fill open: a nested begin_weight_fill joins it rather than
-    // opening a second slot, whose end_fill would leave the outer one's filler count behind for good).
+    // opening a second slot, whose end_fill would leave the outer one's filler count behind for good), and for
+    // which tenant (empty when none).
     static bool filling_on_this_thread() noexcept;
+    static const std::string& filling_tenant_on_this_thread() noexcept;
 
     // ---- block streaming, for any component -------------------------------
     //
@@ -1440,6 +1442,12 @@ public:
     struct SlotIdent { std::uintptr_t base = 0; std::uint64_t gen = 0; };
     [[nodiscard]] std::optional<SlotIdent>
     tenant_slot_identity(const std::string& tenant) const noexcept;
+    // The slots this thread's commit_fill calls committed, in order (a load's rollback: ModelLoader releases those
+    // a load committed when it throws before its residency row exists -- an orphan otherwise, E29 audit F1). A mark
+    // is the record's length; since(mark) lists what came after it; truncate(mark) drops it.
+    static std::size_t fill_record_mark() noexcept;
+    static std::vector<SlotIdent> fill_record_since(std::size_t mark);
+    static void fill_record_truncate(std::size_t mark) noexcept;
     // Release iff the slot at ident.base still holds `tenant` at ident.gen.
     // Mid-fill veto applies; the fresh-unpinned veto does not (this IS the
     // owner path — the grant proved the module gone for THIS identity).

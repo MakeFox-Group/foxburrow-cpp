@@ -1716,6 +1716,25 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   RISK, read on the build: these loads become slot tenancies (the residency system's, as SDXL's and H3's are:
   unpinned slots kept for refill, reaped under pressure) -- watch `[fb-slot]` warnings, refusals, load times,
   NaN/finite-check failures and admission on glucose's first loads of each kind; then (3).
+  **AUDIT (c252093e, sonnet) -- NOT DEPLOYED ON IT; fixed first:** HIGH F1 -- a load that throws after its slot is
+  committed (a validate throw, a band-overflow refusal, a cold load's master check, merge_dit after the restore)
+  left the slot occupied, named, never pinned and with no residency row: reaped by nothing (reap skips occupied,
+  make_room takes rows, a non-owner eviction vetoes fresh-unpinned), and every reload of the tenant refused it ("a
+  LIVE copy") -- multi-GB leaked to the restart. Not new in kind (SDXL/H3 slots had it) but this routes every
+  component load through slots. FIXED: commit_fill records each slot it commits on the thread (base, generation:
+  Arena::fill_record_*); ModelLoader::load arms a rollback before step 5 (declared before the module, so it runs
+  after the module's tensors are gone) that, when the load unwinds before its residency row is registered, releases
+  EXACTLY the slots this load committed through evict_tenant_exact (never "the tenant's": a live copy's slot of the
+  same tenant stays) -- closing the class for SDXL's and H3's slots too. MEDIUM F2 -- sized by module_layout (the
+  spec dtype) where the restore allocates the SOURCE dtype: FIXED, restore_slot_bytes sums the bound sources'
+  aligned bytes. MEDIUM F3 -- Gemma's Ada (no fp4 tensor cores) branch made its packed copies and dequant scratch
+  under Weights, spending the slot's forward-only cursor on freed temporaries: FIXED, scratch under Transient, the
+  weight made under Weights and written from it. MEDIUM F4 -- "no contiguous span after make_room" and the busy
+  key logged at debug: FIXED, info, rate-limited (never silent). LOW F5 -- a nested fill joins any open one: kept,
+  and a different tenant's nesting is now said at error. LOW F6 -- the Qwen3 slot's unaligned size: FIXED (aligned
+  slack per tensor); its comment corrected. LOW F7 (per-tenant keys: freed slots reused by the same tenant only,
+  reaped under pressure; make_room on a refused plan evicts only unpinned reclaimable rows): accepted, as H3's.
+  NIT F8: the streamed MOSS / Anima DiTs' few resident tensors stay per-tensor (small); (3), the test, still open.
 
 - [ ] **E28** (FOUND 12-20 05:13 on glucose, the P3 reading; FIX WRITTEN 12-20, built with E23's next build) **P3's
   measure mixed coverage probes' traces with jobs', so "traces settled" could not be read.** Evidence: the [plan]

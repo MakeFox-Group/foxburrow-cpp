@@ -80,13 +80,18 @@ ComponentLoaded<Qwen3Model> load_diffusion_qwen3(
                     value->nbytes(), at::cuda::getCurrentCUDAStream(target.index()).stream(), target.index());
             };
             // (one weight slot for the resident tensors, E29: the whole model, or the embedding and norm when the
-            //  layers stream -- restore_module_into_slot's conditions, the size the host master's or those two's)
+            //  layers stream -- a CUDA target, a named tenant, no fill open (the loader holds Weights), sized by
+            //  the host master's or those two's bytes)
             WeightFillGuard fill;
             if (target.is_cuda() && !fb::WeightTenantScope::current().empty() && !fb::Arena::filling_on_this_thread()) {
                 const auto* embed = prepared->get("model.embed_tokens.weight");
                 const auto* norm = prepared->get("model.norm.weight");
-                const std::size_t bytes = streamed ? (embed ? embed->nbytes() : 0) + (norm ? norm->nbytes() : 0)
-                                                   : prepared->bytes();
+                // (aligned as the slot bumps: a tensor at most one alignment over its bytes)
+                const auto aligned = [](const torch::Tensor* t) {
+                    return t ? aligned_device_tensor_bytes(t->nbytes()) : std::size_t{0};
+                };
+                const std::size_t bytes = streamed ? aligned(embed) + aligned(norm)
+                    : prepared->bytes() + model->parameters().size() * aligned_device_tensor_bytes(1);
                 fill = begin_weight_fill(target, weight_fill_key(fb::WeightTenantScope::current()), bytes);
             }
             upload(model->embed_tokens->weight, "model.embed_tokens.weight");

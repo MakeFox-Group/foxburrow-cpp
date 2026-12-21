@@ -23,6 +23,7 @@
 #include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/stage_bus.hpp"         // ComponentLoadScope
 
+#include <exception>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -108,7 +109,34 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
     const std::shared_ptr<const Weights> master_pin = master();
     const LoadContext ctx{g, device, spec_.dtype, tenant, copy_lane, master_pin};
 
-    // 5. The module: built and poured from the master, or loaded cold.
+    // 5. The module: built and poured from the master, or loaded cold. A load that throws before its residency row
+    // exists releases the weight slots it committed (E29 audit F1: an occupied, named, never-pinned slot with no
+    // row is reaped by nothing, and the tenant's every reload is refused it): exactly those slots, by base and
+    // generation (never "the tenant's" -- a live copy's slot of the same tenant stays), after the module's
+    // tensors are gone (declared before the module, it is destroyed after it).
+    struct SlotRollback {
+        torch::Device device;
+        const std::string& tenant;
+        std::size_t mark;
+        int unwinding;
+        bool armed = true;
+        ~SlotRollback() {
+            try {
+                const auto committed = fb::Arena::fill_record_since(mark);
+                fb::Arena::fill_record_truncate(mark);
+                if (!armed || std::uncaught_exceptions() <= unwinding || committed.empty() || !device.is_cuda()) return;
+                auto* arena = fb::FbCudaAllocator::instance().arena(device.index());
+                for (const auto& ident : committed) {
+                    if (arena && arena->evict_tenant_exact(tenant, ident))
+                        spdlog::warn("[weight-fill] dev={} '{}' failed load: its slot at {:#x} released",
+                                     device.index(), tenant, ident.base);
+                    else
+                        spdlog::error("[weight-fill] dev={} '{}' failed load: its slot at {:#x} could not be released "
+                                      "(held until reaped)", device.index(), tenant, ident.base);
+                }
+            } catch (...) {}
+        }
+    } slot_rollback{device, tenant, fb::Arena::fill_record_mark(), std::uncaught_exceptions()};
     std::shared_ptr<Module> module = loader_detail::empty_module<Module>();
     const bool pours = (recipe.build || recipe.make) && (master_pin || recipe.pour);
     LoadStats poured{};
@@ -236,10 +264,12 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
             return !owner || owner->drop_copy_slot_idx(idx, copy_lane);
         };
         copy.set_token(g.register_model(std::move(row)));
+        slot_rollback.armed = false;   // (the row owns the slot now)
         // (configuration may have pinned this kind and label between the read above and the registration: the
         // card's pin_policy saw no row then. A policy pin is one per row, so whichever lands it, it lands once.)
         if (copy.token() && g.policy_pinned(spec_.subkind, spec_.label)) g.pin_model(copy.token(), true, /*policy=*/true);
     }
+    slot_rollback.armed = false;   // (a loaded copy: its slots are its own)
     return copy;
 }
 

@@ -603,16 +603,27 @@ void LtxConnectorImpl::load(const WeightSource& f, torch::Device device, c10::Sc
             // so the row count is never needed. It used to be read for a narrow()
             // that turned out to be wrong.
             const int64_t in_dim = static_cast<int64_t>(e->shape[1]) * 2;
-            auto u8 = transfer_prepared_tensor(f.materialize(wk), device);
-            // Scale rows are padded up to a multiple of 128 in this checkpoint;
-            // the dequant wants exactly out_dim rows.
-            // Passed whole: the scale is in ComfyUI's blocked layout and the
-            // dequant undoes the swizzle and the padding together. Narrowing the
-            // rows here would silently keep the wrong 32 of 128.
-            auto sc = transfer_prepared_tensor(f.materialize(P + base + ".weight_scale"), device);
-            const float g = f.materialize_ready(P + base + ".weight_scale_2", torch::kFloat32).item<float>();
-            auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
-            bind_inference_tensor(l->weight, bf.to(dtype));
+            // (the packed copies and the dequantisation are scratch, never the weight slot's: a fill's bump cursor
+            //  only moves forward, so a freed temporary there spends the slot -- E29; the weight is made under the
+            //  load's Weights and written from the scratch result, its shape the packed weight's rows x in_dim)
+            auto weight = at::empty({static_cast<int64_t>(e->shape[0]), in_dim},
+                                    at::TensorOptions().device(device).dtype(dtype));
+            {
+                fb::LifetimeScope scratch(fb::Lifetime::Transient);
+                auto u8 = transfer_prepared_tensor(f.materialize(wk), device);
+                // Scale rows are padded up to a multiple of 128 in this checkpoint;
+                // the dequant wants exactly out_dim rows.
+                // Passed whole: the scale is in ComfyUI's blocked layout and the
+                // dequant undoes the swizzle and the padding together. Narrowing the
+                // rows here would silently keep the wrong 32 of 128.
+                auto sc = transfer_prepared_tensor(f.materialize(P + base + ".weight_scale"), device);
+                const float g = f.materialize_ready(P + base + ".weight_scale_2", torch::kFloat32).item<float>();
+                const auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
+                if (bf.sizes() != weight.sizes())
+                    throw std::logic_error("ltx dit: an NVFP4 weight dequantised to another shape: " + base);
+                weight.copy_(bf);
+            }
+            bind_inference_tensor(l->weight, weight);
             l->weight_fp8   = torch::Tensor();
             l->weight_scale = torch::Tensor();
             l->fp8_gemm_    = false;
@@ -1025,16 +1036,26 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
             // so the row count is never needed. It used to be read for a narrow()
             // that turned out to be wrong.
             const int64_t in_dim = static_cast<int64_t>(e.shape[1]) * 2;
-            auto u8 = transfer_prepared_tensor(S.raw(wk), device);
-            // Scale rows are padded up to a multiple of 128 in this checkpoint;
-            // the dequant wants exactly out_dim rows.
-            // Passed whole: the scale is in ComfyUI's blocked layout and the
-            // dequant undoes the swizzle and the padding together. Narrowing the
-            // rows here would silently keep the wrong 32 of 128.
-            auto sc = transfer_prepared_tensor(S.raw(P + base + ".weight_scale"), device);
-            const float g = S.ready(P + base + ".weight_scale_2", torch::kFloat32).item<float>();
-            auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
-            bind_inference_tensor(l->weight, bf.to(dtype));
+            // (as the resident loader's branch: the weight in the load's own lifetime -- Weights, or the stream's
+            //  ring -- the packed copies and the dequantisation scratch, never spending the slot or the ring window)
+            auto weight = at::empty({static_cast<int64_t>(e.shape[0]), in_dim},
+                                    at::TensorOptions().device(device).dtype(dtype));
+            {
+                fb::LifetimeScope scratch(fb::Lifetime::Transient);
+                auto u8 = transfer_prepared_tensor(S.raw(wk), device);
+                // Scale rows are padded up to a multiple of 128 in this checkpoint;
+                // the dequant wants exactly out_dim rows.
+                // Passed whole: the scale is in ComfyUI's blocked layout and the
+                // dequant undoes the swizzle and the padding together. Narrowing the
+                // rows here would silently keep the wrong 32 of 128.
+                auto sc = transfer_prepared_tensor(S.raw(P + base + ".weight_scale"), device);
+                const float g = S.ready(P + base + ".weight_scale_2", torch::kFloat32).item<float>();
+                const auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
+                if (bf.sizes() != weight.sizes())
+                    throw std::logic_error("ltx dit: an NVFP4 weight dequantised to another shape: " + base);
+                weight.copy_(bf);
+            }
+            bind_inference_tensor(l->weight, weight);
             l->weight_fp8   = torch::Tensor();
             l->weight_scale = torch::Tensor();
             l->fp8_gemm_    = false;

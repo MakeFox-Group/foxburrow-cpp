@@ -1741,9 +1741,17 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   bytes stayed charged with no row (the retire path reaps): FIXED, reap after a release. LOWs FIXED: the record's
   and the rollback's failures said at error (never silent); the load's stream synchronised before the release
   (copies in flight); the error's wording ("held until restart", not "until reaped"); Gemma's Ada weight made first
-  under Weights and the dequant copied into it inside the scratch scope (no second copy's peak). LOW accepted: a
+  under Weights and the dequant copied into it inside the scratch scope (the order and the scratch's lifetime; the
+  peak is the same weight + dequant as before). LOW accepted: a
   fill outside any loader leaves its record entry (16 bytes; none found). NIT (the SDXL/H3 claim holds for loads
   inside ModelLoader::load: the recipe-driven ones; H3's VAE scope's callers there too, as read).
+  AUDIT 3 (2cff7620, sonnet): no critical or high. MEDIUM -- the rollback's stream sync shared the releases' try,
+  so a sync re-reporting a sticky stream error skipped every release (the orphan F1 closed): FIXED, the sync in its
+  own try, said, the releases run regardless. LOW (a hung device blocks the unwinding thread at that sync, as the
+  success path's sync would): accepted. LOW -- the doc claimed a smaller Gemma peak: CORRECTED. LOW -- the copy_ into
+  a pre-sized weight would broadcast a wrong shape: FIXED, an explicit shape check. NIT -- the LTX DiT's Ada NVFP4
+  branch had the same scratch-under-Weights pattern inside its fill slot: CONVERTED the same way (owner rule: every
+  case). NIT (an error logged under the arena lock, as the file does elsewhere): accepted.
 
 - [ ] **E28** (FOUND 12-20 05:13 on glucose, the P3 reading; FIX WRITTEN 12-20, built with E23's next build) **P3's
   measure mixed coverage probes' traces with jobs', so "traces settled" could not be read.** Evidence: the [plan]

@@ -126,8 +126,15 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
                 fb::Arena::fill_record_truncate(mark);
                 if (!armed || std::uncaught_exceptions() <= unwinding || committed.empty() || !device.is_cuda()) return;
                 auto* arena = fb::FbCudaAllocator::instance().arena(device.index());
-                // (the load's copies into the slot finish before it is anyone's again)
-                loader_detail::sync_current_stream(device);
+                // (the load's copies into the slot finish before it is anyone's again; a sync that throws -- a
+                //  stream's sticky error re-reported -- is said and never stops the releases: the bookkeeping rolls
+                //  back regardless. It waits as the success path's sync does: a hung device hangs both.)
+                try {
+                    loader_detail::sync_current_stream(device);
+                } catch (const std::exception& e) {
+                    spdlog::error("[weight-fill] dev={} '{}' failed load: its stream's sync threw ({}); releasing "
+                                  "its slots regardless", device.index(), tenant, e.what());
+                }
                 bool released = false;
                 for (const auto& ident : committed) {
                     if (arena && arena->evict_tenant_exact(tenant, ident)) {

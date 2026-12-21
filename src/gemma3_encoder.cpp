@@ -335,7 +335,10 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
                 auto u8 = transfer_prepared_tensor(f.materialize(wk), device);
                 auto sc = transfer_prepared_tensor(f.materialize(base + ".weight_scale"), device);
                 const float g = f.materialize_ready(base + ".weight_scale_2", torch::kFloat32).item<float>();
-                weight.copy_(dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true));
+                const auto dequantised = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
+                if (dequantised.sizes() != weight.sizes())
+                    throw std::logic_error("gemma3: an NVFP4 weight dequantised to another shape: " + base);
+                weight.copy_(dequantised);
             }
             bind_inference_tensor(l->weight, weight);
             ++loaded;

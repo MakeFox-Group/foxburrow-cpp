@@ -2419,6 +2419,28 @@ regression for image-conditioned jobs): FIXED, uploaded as prepared, cast on the
 embedding cache-hit path uploads two tensors against an arithmetic plan with no program): no trace to mismatch;
 read if a hit run shows a conflict. The sweep's rule, from this: an upload matches only when the trace makes the
 same allocations at the same point -- a Meta phantom passed as is makes none, a cast of one makes its own.
+**(c7) READING 4 (12-21 08:41, glucose on 6f6e1499): h3_text_encode conflicts 0** (was 1 a run): the uploads' fix
+holds; run_only 1,128 / skipped 1,126 remain (was 1,159 / 1,150). Their cause (capture 2's m-lines and the store's
+program, plan_eval_bench --sites now printing each site's simulation): the run's FIRST 1,125 allocations match
+nothing -- the encoder's load (load_llm_resident's conversion scratch: 2,621,440 / 327,680 ... the plan trace's own
+first sizes, equal one for one) -- and the first match is the vision walk's (`mp 2396 0.1.0`). The program holds two
+simulations in one root body: sim 0 the load (h3_resource_plan.cpp: `MetaAllocationTraceScope trace` around
+model->load) and sim 1 the forward (`forward_trace`), the cursor's (its offsets are one simulation's, 9.1); the
+cursor's scan passes other simulations' ops, so the run's load allocations can match nothing: run-only by
+construction. OPEN DESIGN (c7'): the stage's run makes both simulations in one execution pool; either the region
+covers both (offsets per simulation, the cursor walking each against its own: the load's scratch placed too), or
+the cursor names another simulation's instances `other_sim` (planned, not this region's) instead of run-only --
+research the plan side (how the two simulations' pools are summed in admission, 9.1) before choosing.
+**(c5d) READING AND FIX (same boot):** moss_vae_decode at the 7,733 shape: 831 conflicts + 27 unplanned, first
+`site 365 aten::empty +512 meets site 364 aten::empty +512, placed 1 before; at vae_tile_groups 0/3->0 row_stats
+0/16->0 body 67` -- group_stats' strip loop, the holder the LATEST placement (another site's): a kernel's workspace
+by rule 9h''' -- but the rule put a size back once per latest placement ("one workspace of a size per op"), and
+ATen's global reduction allocates TWO back to back (Reduce.cuh launch_reduce_kernel, libtorch 2.13 lines 1262-1263
+and 1372-1373: buffer = allocate(global_memory_size()); semaphores = allocate(semaphore_size())), both 512 bytes
+aligned for a small reduction (B x G fp64 outputs; sizeof(int) x grid.x semaphores), and an accumulation buffer
+besides where the output cannot accumulate: the second 512 was called a conflict and the walk cascaded. FIX
+(96b3a9f9, cuda_arena.cpp StageRegion::kOpWorkspaces = 3): a size is put back up to three times per latest
+placement (the op's own workspaces, counted), a fourth is a kept instance's: a conflict.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

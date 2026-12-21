@@ -2080,6 +2080,12 @@ maps (one source for both: duplication removed). Remaining limit, recorded: a ke
 picture exactly; its cost is pool bytes, counted per op (unplanned, run_only, run_only_peak). LOW F3 (a workspace
 of a size whose planned range is free consumes the planned instance): a design limit of size matching, unchanged
 by 9h' and safe by the live check; LOW F4 stale comments: fixed (first_conflict's comment).
+AUDIT 0ebe7326 (Sonnet, 12-21 04:2x): no defect. LOW 1 (a same-size workspace meeting the placed site's own kept
+instance now reads as a conflict and moves the cursor on): ACCEPTED, recorded -- it needs two divergences at once (a
+kept instance AND a workspace of exactly its size matched to it), and the conflict it says is real (the kept
+instance); keying "own earlier instance" on the walk's pass instead would not tell them apart either. LOW 2
+(unmatch() could do nothing yet the allocation counted unplanned): FIXED, unmatch() returns whether it undid, and
+false counts a conflict. NITs (two loose comments; a ternary mixing iterator and const_iterator): FIXED.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

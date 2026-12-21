@@ -187,7 +187,8 @@ public:
     // site's instance holds the range: one the placed site's own earlier instance holds is the run keeping that
     // instance past its program, a conflict, and the cursor goes on -- else every later allocation of the size
     // would wait on that site.)
-    void unmatch() noexcept;
+    // False when there is no match to undo (none just made, or the cursor lost since).
+    bool unmatch() noexcept;
     // (never throw: a failure of the walk itself makes the cursor lost, never the stage's run)
     void begin_loop(const std::string& name, std::int64_t passes) noexcept;
     void begin_pass(std::int64_t pass) noexcept;

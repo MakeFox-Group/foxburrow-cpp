@@ -3044,9 +3044,10 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             c.folded, r.cursor->detached(), r.cursor->loops_entered(), r.cursor->passes_begun(),
                             r.failed ? 1 : 0, c.lost,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict,
-                // (a conflict is a served region's defect and a measured one's measurement; an unplanned one -- a
-                //  kernel's workspace, unmatched (9h') -- neither; a lost cursor or a failed region is a defect
-                //  either way)
+                // (a conflict -- a range past the region's end, or one the placed site's own earlier instance
+                //  holds (9h'') -- is a served region's defect and a measured one's measurement; an unplanned one --
+                //  another site's instance holding it: a kernel's workspace, unmatched -- neither; a lost cursor or
+                //  a failed region is a defect either way)
                 (!r.shadow && c.conflicts != 0) || lost || r.failed};
     } catch (...) {
         return {};
@@ -3471,8 +3472,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
 
     // E23 step 9 (9.4): an execution-pool allocation the stage's cursor matches is a sub-span of its region; the
     // region block itself is made at the first match, through the pool's block path below (`making`). Anything
-    // else -- no match, an instance kept to the stage's end, another stream, a range live (9h': unmatched, or a
-    // conflict) or fenced, the cursor lost -- is the pool's, counted run-only.
+    // else -- no match, an instance kept to the stage's end, another stream, a range live (9h'': another site's
+    // instance holding it, unmatched; the placed site's own, a conflict) or fenced, the cursor lost -- is the
+    // pool's, counted run-only.
     std::shared_ptr<StageRegion> making;
     std::size_t making_offset = 0, making_bytes = 0;
     // (a call that set out to make the region and returns without it -- the card refused it now, the pool closed
@@ -3512,8 +3514,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             } else {
                 const auto region_bytes = r.cursor->offsets().plan.region;
                 const bool past_end = *at > region_bytes || aligned > region_bytes - *at;
-                const auto holder = past_end ? r.live.end() : StageRegion::met(r.live, *at, aligned);
-                if (past_end || holder != r.live.end()) {
+                const auto live_end = r.live.cend();
+                const decltype(live_end) holder = past_end ? live_end : StageRegion::met(r.live, *at, aligned);
+                if (past_end || holder != live_end) {
                     // (a range past the region's end is the plan's defect; one the placed site's own earlier
                     //  instance holds is the run keeping an instance past its program -- a defect too, and the
                     //  cursor goes on; one another site's instance holds says this allocation is not the planned
@@ -3521,8 +3524,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     //  Reduce.cuh's buffer and semaphores), which the Meta trace never makes -- so the cursor is put
                     //  back for the instance still to come, and the pool serves this one)
                     const auto placed = r.cursor->last_site();
-                    const bool unplanned = !past_end && holder->second.site != placed;
-                    if (unplanned) r.cursor->unmatch();
+                    // (an unmatch the cursor cannot make -- it was lost meanwhile -- leaves it gone on: a conflict)
+                    const bool unplanned = !past_end && holder->second.site != placed && r.cursor->unmatch();
                     auto& count = unplanned ? r.counts.unplanned : r.counts.conflicts;
                     // (the first of each kind said in the run's report; a conflict's over an unplanned one's)
                     //  (which instance the cursor placed, and which live one holds its range)

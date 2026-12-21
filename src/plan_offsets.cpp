@@ -1192,13 +1192,14 @@ void StageCursor::end_loop() noexcept {
     }
 }
 
-void StageCursor::unmatch() noexcept {
-    if (!undo_.valid || lost() || nest_ > 0 || undo_.frame + 1 != frames_.size()) return;
+bool StageCursor::unmatch() noexcept {
+    if (!undo_.valid || lost() || nest_ > 0 || undo_.frame + 1 != frames_.size()) return false;
     frames_.back().op = undo_.op;
     skipped_.fetch_sub(undo_.passed, std::memory_order_relaxed);
     matched_.fetch_sub(1, std::memory_order_relaxed);
     last_site_ = undo_.site;
     undo_.valid = false;
+    return true;
 }
 
 std::string StageCursor::site_text(std::uint32_t site) const {

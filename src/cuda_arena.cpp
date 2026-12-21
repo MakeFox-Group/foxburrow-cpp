@@ -2837,12 +2837,12 @@ struct Arena::StageRegion {
     std::pmr::vector<std::size_t> put_back_sizes{&nodes};
     std::pmr::map<std::size_t, LiveRange> live{&nodes};       // offset -> its live sub-span
     std::pmr::map<std::size_t, std::size_t> fenced{&nodes};   // offset -> bytes: another stream used them
-    // A match the cursor consumed that the pool served: the same size's next allocation is its retry (the caller's
-    // reclaim ladder) and goes to the pool directly; another size clears it. (A same-size allocation after a
-    // failure the caller did not retry is taken for one: that op is then the pool's, the walk unharmed.)
+    // A match the cursor consumed that the pool served: the next allocation of the same size AND kind (an arriving
+    // input or the program's, `unserved_input`) is its retry (the caller's reclaim ladder) and goes to the pool
+    // directly; anything else clears it. (A same-size, same-kind allocation after a failure the caller did not retry
+    // is taken for one: that op is then the pool's, the walk unharmed.) `unserved_input` is read only with a
+    // non-zero `unserved` (allocate returns before this for zero bytes), so a clear of `unserved` alone suffices.
     std::size_t unserved = 0;
-    // (whether that consumed match was an arriving input's: a retry is the same kind's, so an input and a program
-    //  allocation of one size never take each other's retry)
     bool unserved_input = false;
     std::size_t run_only_live = 0;
     foxburrow::plan::StageRunCounts counts;

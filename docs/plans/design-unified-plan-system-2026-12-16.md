@@ -2593,6 +2593,11 @@ FIXED, the region records the pending match's kind (`unserved_input`, also by a 
 the same size AND kind; a refused region-making by an input is not run-only. NITs: `unscoped_inputs` stays counted
 on a conflict (the cursor past the input site) and is taken back only by a put-back -- said in the comment; the
 `last_match_input` comment names its resets -- FIXED.
+AUDIT 4 (b356f948, sonnet): no MEDIUM+. LOW (unserved_input left stale where `unserved` is cleared) and LOW (a
+zero-byte request taken for a retry): both unreachable -- the flag is read only with a non-zero `unserved`, and
+Arena::allocate returns at its top for zero bytes -- stated in the field's comment. NIT (the field comment said "same
+size" only): FIXED. NIT (no unit test of an input and a program allocation interleaved around a refusal): the
+arena's region branch has no unit harness (it needs a live VMM pool); the readings' counters are its check.
 - [ ] **(c5f) SWEEP:** every op with `unscoped_inputs` > 0 in a reading: its upload site to fb::prepared_input or a
   StageInputScope; then StageCursor::match never gives a program allocation an input site.
 NIT F3 (the peak counts inputs, run_only does not): as documented.

@@ -2613,9 +2613,15 @@ SDXL vae_encode 1 (1 of 6 runs) -- the sweep's first two sites. (c5e) and (c5f) 
   388-397) makes plan_input(noise) then `.to(row dtype)` on the card -- the run's one allocation took the input site
   of the cast's size: now each arrives (arriving_input) and the noise is cast on the card, as traced. (b) SDXL
   vae_encode (pipeline.cpp initial_vae_encode_only): `encode_image.to(inference dtype)` on the host, then uploaded,
-  where the plan makes meta_input(source).to(inference dtype) -- now the prepared fp32 pixels arrive and the card
-  casts (the upload is the fp32 picture, 4 bytes a channel where it was 2: ~6 MiB more a 1024^2 encode, beside the
-  encode itself nothing; the plan and the run the same program). Expected: unscoped_inputs 0 on both ops.
+  where the plan makes meta_input(source).to(inference dtype) -- now the prepared pixels arrive and the card casts,
+  the plan and the run the same program. Expected: unscoped_inputs 0 on both ops.
+  AUDIT (5476f190, sonnet): no MEDIUM+. LOW -- the doc's "fp32 upload, ~6 MiB more" was WRONG: encode_image is
+  prepared in the inference dtype already (prepare_sdxl_inpaint_host's `.to(dtype)`, prepared_sdxl_model.cpp:120),
+  so both casts are no-ops and the upload is unchanged -- CORRECTED here; likewise H3's noise is fp32 (h3_randn) cast
+  to fp32. What fixes both sites is the arrival's scope; the card-side cast keeps the run the plan's program where
+  the dtypes ever differ (round-to-nearest-even on CPU and CUDA alike, no numeric change). NIT (arriving_input has no
+  defined() guard): transfer_prepared_tensor returns {} for an undefined source, every caller passes a defined
+  tensor: accepted. Owed by the sweep still: train_stages.cpp:2231's SDXL training encode upload (unscoped).
 NIT F3 (the peak counts inputs, run_only does not): as documented.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

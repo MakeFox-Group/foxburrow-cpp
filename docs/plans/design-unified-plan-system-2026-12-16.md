@@ -1237,7 +1237,8 @@ item 6 (the embedder, served only by burrows not yet on this build).
         open loops' passes). `plan_repeat` / `plan_chunks` tell it: loop begin (its name; it must be the next Loop
         op of the current body, else the cursor is LOST), pass p begin (the body loop_body_for(p) gives), loop end.
         An allocation of aligned size B takes the first Alloc op of the simulation at or after the cursor, within
-        64 ops of the current body (the resynchronising window measured at 99.2-100%, 12-19), whose site's
+        64 of the simulation's allocations in the current body (the resynchronising window measured at 99.2-100%,
+        12-19, in allocations; 9.6 (c7'): other simulations' ops and loops passed), whose site's
         bytes are B; ops skipped are planned instances the run never made (their ranges stay unused). The scan
         stops at a Loop op (a loop the run has not entered owns what is after it). No match: the allocation is
         run-only (9e). A lost cursor serves the rest of the stage from the pool, logged and counted.
@@ -2445,6 +2446,19 @@ Expected: streamed h3_text_encode matched ~4,100, run_only ~the load's. STILL OP
 run's load scratch (1,126 run-only) -- which simulation holds the trace's load and why the cursor's does not; (ii)
 sim 0's 96,712 MiB region (live peak = region: allocations never freed -- which trace scope it is, and whether
 anything reads its pool). Read with plan_eval_bench --offsets/--sites on the stored key next.
+AUDIT (232ee20d, sonnet): MEDIUM -- the 12-19 measurement (plan_vs_run_resync.py, look=64 over the plan's
+allocation sizes only) was 64 ALLOCATIONS, not 64 ops, so 32 halved the measured reach in allocation-dense bodies:
+FIXED, kWindow = 64 of the simulation's allocations (the measured unit). MEDIUM -- the scan's Loop stop and
+walk_loop's name search were not simulation-aware: sim 1 (load + forward) holds the same named layer loops as sim
+2, so a streamed run would stop at, or enter, sim 1's loops: FIXED, the cursor marks each loop node its
+simulation's when its bodies (nested loops' too, a fixed point) hold one of the simulation's allocations
+(loop_served_); the scan stops only at its own loops, walk_loop and planned_from see only its own. MEDIUM
+(PLAUSIBLE) -- the run's allocations of another simulation's part (the streamed run's load of its resident parts,
+which sim 2 does not trace) now scan the cursor's first 64 own allocations and may take one of equal size: read in
+the next H3 streamed reading (skipped, conflicts). LOW -- an unmatched allocation rescans past other simulations'
+ops under the arena's lock: ~10k ops, tens of microseconds a call, at most tens of milliseconds a stage before its
+first match (the streamed H3 text's load); accepted, read if a stage's plan_ms or start shows it. LOW -- the design
+file's 12-19 window text: FIXED (9b).
 READ (plan_eval_bench --offsets/--sites on the stored key c2732ef9..., 12-21 15:0x): draft 0 (resident) serves
 sim 1 -- the load AND the forward (2,726 rules, 6,145 instances; h3_resource_plan.cpp's `trace` scope), so the
 load's scratch IS planned in the cursor's simulation; draft 1/2 (streamed) serve sim 2 (forward_trace: 1,326 rules,

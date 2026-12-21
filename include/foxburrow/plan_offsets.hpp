@@ -168,18 +168,19 @@ void set_kept_offsets_bytes(std::size_t bytes);
 // (stage_cursor_*), the arena asks it for each execution-pool allocation. Allocation instance k of the run takes the
 // first Alloc op of the simulation at or after the cursor, within kWindow of the simulation's own allocations in
 // the current body (another simulation's ops -- a program of several, H3 text's load and two forwards in one root
-// body -- are passed without counting), whose site's bytes are the asked ones; ops skipped are planned instances
-// the run did not make. The scan stops at a Loop op (a
+// body -- are passed without counting, its loops among them: a loop is the simulation's when its bodies hold one of
+// the simulation's allocations), whose site's bytes are the asked ones; ops skipped are planned instances the run
+// did not make. The scan stops at the simulation's own Loop op (a
 // loop the run has not entered owns what follows). A loop whose run count is not the planned one (MOSS's plan walks
 // a few representative sampler steps, its key holds the real count) is walked on planned_pass; a loop with no
 // planned pass, a pass outside its run count, or an end with no loop open makes the cursor LOST: every later
 // allocation is the pool's. 9h's check at the arena keeps any placement a fold gets wrong out of use.
 class StageCursor {
 public:
-    // (the resynchronising window: the simulation's allocations scanned. Measured 12-19 at 99.2-100% as 64 ops of
-    //  every kind, allocations and frees alternating -- about 32 allocations; counted in the simulation's own
-    //  allocations since 9.6 (c7'): 64 ops of every simulation never reached a later simulation's first op)
-    static constexpr std::uint32_t kWindow = 32;
+    // (the resynchronising window: the simulation's allocations scanned -- the 12-19 measurement's own unit,
+    //  99.2-100% at 64 allocations (tools/testset/plan_paths/plan_vs_run_resync.py: allocation sizes only). The
+    //  code counted 64 ops of every kind and simulation until 9.6 (c7'), which never reached a later simulation)
+    static constexpr std::uint32_t kWindow = 64;
     StageCursor(std::shared_ptr<const PlanVariant> variant, std::shared_ptr<const StageOffsets> offsets);
     // The region offset of the next allocation of `aligned` bytes; none: run-only (no planned op matches, the
     // cursor is lost, or the op's instances live to the stage's end: those are the pool's, so the region never
@@ -267,6 +268,9 @@ private:
     std::shared_ptr<const PlanVariant> variant_;
     std::shared_ptr<const StageOffsets> offsets_;
     std::vector<Frame> frames_;   // root first
+    // (per loop node: whether its bodies, nested loops' included, hold one of the simulation's allocations -- the
+    //  simulation's own loop, which the scan stops at and walk_loop enters; another simulation's is passed)
+    std::vector<char> loop_served_;
     std::vector<std::int64_t> passes_;
     std::atomic<bool> lost_{false};
     std::string lost_why_;   // (written once, before lost_ is set)

@@ -1563,6 +1563,26 @@ item 6 (the embedder, served only by burrows not yet on this build).
           assignment, PyTorch's CUDA-graph private pools and torch.compile's memory planning, TensorRT's
           IAlgorithm/workspace and its activation offsets, MLIR's bufferization -- how they bound the allocations
           a static plan does not cover (library workspaces, data-dependent kernels) and how they gate a plan's use.
+          **RESEARCH (12-21 17:4x).** TVM's Unified Static Memory Planning (RFC 0009) plans offsets inside one
+          workspace buffer from tensor sizes and relative liveness alone -- our region's model. Levental, "Memory
+          Planning for Deep Neural Networks" (arXiv 2203.00448) and the MILP formulations (Burrello et al., TinyML
+          fused-depthwise tiling, arXiv 2303.17878) place known lifetimes and sizes, minimising the peak offset;
+          the MCU compiler te-comp (arXiv 2611.03710) reports SRAM as arena + scratch -- the scratch a separate,
+          declared term. TensorRT bounds what the static plan does not hold BY DECLARATION, not measurement:
+          IBuilderConfig::setMemoryPoolLimit(kWORKSPACE) caps library workspace, and tactics needing more are
+          excluded at build; the execution context then allocates exactly what the chosen tactics need (NVIDIA
+          TensorRT 10 troubleshooting guide). PyTorch's CUDA-graph private pools (cudagraph trees) fix addresses per
+          input shape and keep eager and graph pools apart (torch.compiler_cudagraph_trees). THE PRINCIPLE THEY
+          SHARE: whatever a static plan does not place is planned as its own declared term, never bounded by
+          observation. Ours already has those terms -- library_workspace_bytes (the operator uses' workspaces),
+          input_copy_bytes, transient_load_bytes, the merge's max term -- and 12-21's work moved the rest into the
+          program (reduction staging, stage inputs, off-program work). DECISION 9f (B): a proven key's admission
+          charges region + those declared terms; the residual run-only peak (what is still neither placed nor
+          declared) is MEASURED per kept key as a stopgap bound with revocation, and each op's residual is a defect
+          to drive to zero (read per op; its causes planned, as (c5)-(c7'') did), never a margin. FIRST STEP
+          (measurement only, no admission change, deployable): the kept set records per key its runs, their
+          run_only_peak_bytes (max and spread) and their conflict / lost / unplanned counts, served in GET /plan --
+          the data that sets N and shows each residual. Then the gate and the Region atom.
     - [ ] 10 the periodic per-pass model for loops (denoise, text encoders).
     - [ ] 11 measured on glucose against the 4x pool; audited.
   - **FINDING (12-19 11:25): the diagnostic slowed a prod job.** pool_trace at 30 MiB logged 3,300 records

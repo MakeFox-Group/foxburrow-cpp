@@ -2441,6 +2441,17 @@ aligned for a small reduction (B x G fp64 outputs; sizeof(int) x grid.x semaphor
 besides where the output cannot accumulate: the second 512 was called a conflict and the walk cascaded. FIX
 (96b3a9f9, cuda_arena.cpp StageRegion::kOpWorkspaces = 3): a size is put back up to three times per latest
 placement (the op's own workspaces, counted), a fourth is a kept instance's: a conflict.
+AUDIT (96b3a9f9, sonnet): no defect. MEDIUM (3 proven for Reduce.cuh only -- its accumulation buffer,
+Reduce.cuh:991, then buffer and semaphores): ACCEPTED, a kernel making more same-size workspaces shows as conflicts
+in the readings, never silently. LOW (the count spans ops while the latest placement stays latest): ACCEPTED, it
+resets at every placement; at most three events a placement are counted unplanned. NITs (two stale "once per size"
+comments): FIXED ac6780e6.
+**(c5d) READING 2 (12-21 08:46-08:52, 96b3a9f9):** moss_vae_decode 7,733 shape, 4 runs: conflicts 831 (unchanged),
+unplanned 75 (was 27): the put-backs happen, the conflicts are not workspaces. The program (plan_eval_bench, body 67 =
+row_stats pass 0, group_stats' first strip): `alloc 360 .. 363; alloc 364; free 364; alloc 365; free 365` -- 364
+is `deviation.sum(...)`'s result, 365 `deviation.square_().sum(...)`'s, each a temporary freed at its statement's
+end; the run holds its 364-matched allocation while 365 is placed. Not settled by reading (which run allocation
+took 364's slot, or an unmatch refused): capture 3 running (plan_trace_dir one boot, logs/plan_traces_c5d, m-lines).
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

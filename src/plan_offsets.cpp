@@ -1202,11 +1202,6 @@ bool StageCursor::unmatch() noexcept {
     return true;
 }
 
-bool StageCursor::last_site_input() const {
-    const auto& p = variant_->program();
-    return last_site_ < p.sites.size() && p.sites[last_site_].input;
-}
-
 std::string StageCursor::site_text(std::uint32_t site) const {
     const auto& p = variant_->program();
     if (site >= p.sites.size() || p.sites[site].maker.empty()) return "site " + std::to_string(site);
@@ -1263,12 +1258,14 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) n
             if (op.kind != ProgramOp::Kind::Alloc || p.sites.at(op.a).sim != offsets_->plan.sim) continue;
             const auto bytes = offsets_->site_bytes.at(op.a);
             if (bytes == 0) continue;
-            // (an input arriving takes an input site only: a program site passed)
-            if (bytes != aligned || (input && !p.sites[op.a].input)) {
+            // (an input arriving takes an input site only, never passing a program site to reach one)
+            if (input && !p.sites[op.a].input) return std::nullopt;
+            if (bytes != aligned) {
                 ++passed;
                 continue;
             }
             const auto& rule = offsets_->plan.rule_at(op.a, passes_);
+            last_match_input_ = p.sites[op.a].input;
             undo_ = Undo{frames_.size() - 1, f.op, passed, last_site_, !rule.to_end};
             f.op = static_cast<std::uint32_t>(j + 1);
             skipped_.fetch_add(passed, std::memory_order_relaxed);

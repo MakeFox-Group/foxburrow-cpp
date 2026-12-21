@@ -2569,6 +2569,17 @@ the stage's thread; its match is the input site's). Files: plan_offsets.hpp/.cpp
 http_server.cpp, plan_access.cpp (prepared_input's scope), gemma4_vision.cpp/.hpp, embedder_kind.cpp/.hpp, job.cpp.
 Expected: gemma4_vision 0 conflicts, `inputs=4`, matched as before (c5e); moss_vae_decode cross-card 0;
 `unscoped_inputs` > 0 on SDXL inpaint and wherever else the sweep owes.
+AUDIT (2ade9cae, sonnet): MEDIUM -- `unscoped_inputs` missed a program allocation taking an input site kept to the
+stage's end (match() returned before recording the site; inputs held for the whole trace are the usual case, all four
+of gemma4's): FIXED, match() records `last_match_input` on both outcomes and the arena counts both. LOW -- an input
+matched to a to_end site was counted run_only: FIXED, an arriving input is never run-only. LOW -- an input's match
+passed program sites to reach its input site (a trace making a meta_input mid-program, LTX's meta_guide after its
+context): FIXED, a program site before it ends the search (the input the pool's; the cursor never carried over the
+program's allocations). LOW -- SDXL hires's prepared_input of a host latent (pipeline.cpp:2257: run only when the
+latent is not on the card; the trace's latent is) now arrives scoped and finds no input site: the pool's, `inputs`,
+more correct than its old accidental program match; read in the SDXL hires readings. NITs: job.cpp checks all four
+inputs defined (the embedder's duplicate check removed; `.at`), embedder_kind.hpp includes <vector>, the `inputs`
+comment says arrivals (calls) -- FIXED.
 - [ ] **(c5f) SWEEP:** every op with `unscoped_inputs` > 0 in a reading: its upload site to fb::prepared_input or a
   StageInputScope; then StageCursor::match never gives a program allocation an input site.
 NIT F3 (the peak counts inputs, run_only does not): as documented.

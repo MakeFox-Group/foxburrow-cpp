@@ -3587,11 +3587,15 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 shadowed = r.shadow_pending;   // (a shadow placement's retry: still that placement)
             } else if (const auto at = r.cursor->match(aligned, input); !at) {
                 // (an op kept to the stage's end was consumed: its retry must not take the next op)
-                if (r.cursor->to_end() != to_end_before) r.unserved = aligned;
-                // (an input with no input site of its size here: data the stage receives, the pool's, not run-only)
-                else arrived = input;
+                if (r.cursor->to_end() != to_end_before) {
+                    r.unserved = aligned;
+                    if (!input && r.cursor->last_match_input()) ++r.counts.unscoped_inputs;
+                }
+                // (an input -- its site kept to the stage's end, or none of its size here: data the stage receives,
+                //  the pool's, never run-only)
+                arrived = input;
             } else {
-                if (!input && r.cursor->last_site_input()) ++r.counts.unscoped_inputs;
+                if (!input && r.cursor->last_match_input()) ++r.counts.unscoped_inputs;
                 r.trace_match = true;
                 r.trace_kind = 'p';
                 r.trace_site = r.cursor->last_site();

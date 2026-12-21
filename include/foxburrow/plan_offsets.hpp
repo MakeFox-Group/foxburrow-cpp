@@ -179,12 +179,14 @@ public:
     // The region offset of the next allocation of `aligned` bytes; none: run-only (no planned op matches, the
     // cursor is lost, or the op's instances live to the stage's end: those are the pool's, so the region never
     // outlives its stage). `input`: the allocation is a stage input arriving (StageInputScope), matched to the
-    // program's input sites only (fb::meta_input's, ProgramSite::input); an input site a run does not allocate (an
-    // input already on the card) is passed as any other. A program allocation may still take an input site: an
-    // upload outside a scope whose trace is meta_input (counted `unscoped_inputs`, the sweep's list: 9.6 (c5f)).
+    // program's input sites only (fb::meta_input's, ProgramSite::input), and only past other input sites: a
+    // program site before it ends the search (an input arriving never carries the cursor over the program's own
+    // allocations), the input the pool's. An input site a run does not allocate (an input already on the card) is
+    // passed as any other. A program allocation may still take an input site: an upload outside a scope whose
+    // trace is meta_input (counted `unscoped_inputs`, the sweep's list: 9.6 (c5f)).
     std::optional<std::size_t> match(std::size_t aligned, bool input) noexcept;
-    // Whether the last match() took an input site.
-    bool last_site_input() const;
+    // Whether the last match() consumed an input site (an offset or one kept to the stage's end).
+    bool last_match_input() const noexcept { return last_match_input_; }
     // Undoes the last match(), when nothing walked since: the arena found its range live, so the allocation is
     // one the program does not make (a CUDA kernel's own workspace -- a reduction's buffer and semaphores, which
     // the Meta trace never allocates -- made while the op's output lives), and the planned instance is still to
@@ -268,6 +270,7 @@ private:
     // the run's own, its allocations the pool's; when it ends the walk resumes where it was.
     std::uint32_t nest_ = 0;
     std::uint32_t last_site_ = 0;
+    bool last_match_input_ = false;
     // (the last match, for unmatch(): the frame it moved, where that frame stood, the instances it passed, the
     //  site matched before it; cleared by any walk)
     struct Undo {
@@ -321,7 +324,7 @@ struct StageRunCounts {
     // (matched ranges the region's latest placement, another site's, held (9h'''): a kernel's workspace the
     //  program does not make, unmatched, served from the pool, the cursor kept)
     std::uint64_t unplanned = 0;
-    std::uint64_t inputs = 0;        // a stage input's copies (StageInputScope: matched to input sites only)
+    std::uint64_t inputs = 0;        // a stage input's arrivals (StageInputScope; allocation calls, retries again)
     // (program allocations matched to an input site: an upload outside a StageInputScope whose trace makes it with
     //  fb::meta_input -- a site to move to fb::prepared_input / an input scope, 9.6 (c5f)'s sweep)
     std::uint64_t unscoped_inputs = 0;

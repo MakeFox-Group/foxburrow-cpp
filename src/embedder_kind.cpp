@@ -69,12 +69,11 @@ const std::string& embedder_identity(const std::shared_ptr<ModelBase>& prepared)
 StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
                                          std::int64_t patches_high, std::int64_t patches_wide,
                                          const std::vector<torch::Tensor>& inputs) {
-    if (inputs.size() != 4) throw std::logic_error("embed planning: four prepared inputs expected");
     gemma4::VisionInput job;
-    job.patches = inputs[0];
-    job.positions = inputs[1];
-    job.rope_cos = inputs[2];
-    job.rope_sin = inputs[3];
+    job.patches = inputs.at(0);
+    job.positions = inputs.at(1);
+    job.rope_cos = inputs.at(2);
+    job.rope_sin = inputs.at(3);
     try {
         gemma4::check_vision_grid(patches_high, patches_wide);
     } catch (const std::invalid_argument& e) {   // (a planning invariant, never the picture's fault)

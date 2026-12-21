@@ -499,7 +499,7 @@ public:
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
-        if (inputs.size() != 4 || !inputs.front().defined())
+        if (inputs.size() != 4 || std::any_of(inputs.begin(), inputs.end(), [](const auto& t) { return !t.defined(); }))
             throw PlannedBeforePreparation("embed planning has no prepared patches");
         const auto [rows, columns] = gemma4::vision_patch_grid(resized_height_, resized_width_);
         return {embedder_resource_plan(prepared_model(), card, rows, columns, inputs)};

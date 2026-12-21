@@ -11,6 +11,7 @@
 #include "foxburrow/ascii_case.hpp"
 #include "foxburrow/moss_pipeline.hpp"
 #include "foxburrow/plan_offsets.hpp"
+#include "foxburrow/module_load.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/anima_image.hpp"
 #include "foxburrow/plan_access.hpp"
@@ -1570,7 +1571,7 @@ Qwen35TextEncoder& MossPipeline::load_text(const PreparedGenerateHost& prepared)
     recipe.cold_load = [config](Qwen35TextEncoder& model, const LoadContext& ctx) {
         if (!ctx.master) throw std::logic_error("MOSS text encoder has no prepared master");
         model = shape_text(config);
-        const auto stats = restore_module_from_host(*model, *ctx.master, ctx.device, ctx.dtype);
+        const auto stats = restore_module_into_slot(*model, *ctx.master, ctx.device, ctx.dtype);
         if (!stats.missing.empty() || !stats.shape_mismatches.empty())
             throw std::logic_error("MOSS text master and module disagree");
         model->set_embedding_source(ctx.master);
@@ -1705,7 +1706,7 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
                     }
                 }
                 const Weights& source = baked ? baked->weights : clean ? clean->weights : *host;
-                const auto stats = restore_module_from_host(*model, source, device, dtype);
+                const auto stats = restore_module_into_slot(*model, source, device, dtype);
                 if (!stats.missing.empty() || !stats.shape_mismatches.empty())
                     throw std::logic_error("MOSS DiT master and module disagree");
                 if (clean) {
@@ -1771,7 +1772,7 @@ Flux2VAE& MossPipeline::load_vae() {
         if (!ctx.master) throw std::logic_error("MOSS VAE has no prepared master");
         ShapeModuleConstructionScope shape;
         model = Flux2VAE();
-        const auto stats = restore_module_from_host(*model, *ctx.master, ctx.device, ctx.dtype);
+        const auto stats = restore_module_into_slot(*model, *ctx.master, ctx.device, ctx.dtype);
         if (!stats.missing.empty() || !stats.shape_mismatches.empty())
             throw std::logic_error("MOSS VAE master and module disagree");
     };

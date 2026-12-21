@@ -1,3 +1,4 @@
+#include "foxburrow/module_load.hpp"
 #include "foxburrow/failure.hpp"
 #include "foxburrow/failure_throw.hpp"
 #include "foxburrow/ltx_text.hpp"
@@ -246,6 +247,13 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
     // not -- they allocate here, directly, and without this they inherit the
     // stage's Transient bracket. Declaring it at the top covers both.
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
+    // One weight slot for every resident tensor of the load (E29: the per-tensor Gemma walk into a fragmented
+    // durable band passed the budget inside its plan, 12-20), sized by the stage plan's resident weights.
+    WeightFillGuard fill;
+    if (const auto plan = StageResourcePlanScope::current();
+        plan && device.is_cuda() && !fb::WeightTenantScope::current().empty())
+        fill = begin_weight_fill(device, weight_fill_key(fb::WeightTenantScope::current()),
+                                 plan->resident_weights_bytes);
 
     auto cfg = Gemma3EncoderImpl::config_from(gemma_f);
     { MetaAllocationTracePause pause; gemma = register_module("gemma", Gemma3Encoder(cfg)); }

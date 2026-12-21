@@ -1,3 +1,4 @@
+#include "foxburrow/module_load.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/model_file_unreadable.hpp"   // model_file_version_now and the typed throws of a model file
 #include "foxburrow/model_registry.hpp"
@@ -82,7 +83,7 @@ PreparedTaggerInput Hydra35Tagger::prepare_image(const torch::Tensor& image) con
 }
 
 void Tagger::restore(const Weights& source, torch::Device device) {
-    const auto loaded = restore_module_from_host(module(), source, device, source.dtype());
+    const auto loaded = restore_module_into_slot(module(), source, device, source.dtype());
     if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
         throw std::runtime_error("tagger source differs from its device architecture");
     module().eval();

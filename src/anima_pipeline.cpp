@@ -1,3 +1,4 @@
+#include "foxburrow/module_load.hpp"
 #include "foxburrow/failure.hpp"
 #include "foxburrow/pixel_encoding.hpp"
 #include "foxburrow/plan_access.hpp"
@@ -664,7 +665,7 @@ AnimaDiT& AnimaPipeline::load_dit(
             ShapeModuleConstructionScope shape;
             model = AnimaDiT(2048, anima_dit_block_count(*weights));
             if (!streamed) {
-                const auto loaded = restore_module_from_host(*model, *weights, dev, dtype);
+                const auto loaded = restore_module_into_slot(*model, *weights, dev, dtype);
                 if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
                     throw std::logic_error("Anima DiT prepared master is incomplete");
                 return;
@@ -772,7 +773,7 @@ QwenImageVAE& AnimaPipeline::load_vae() {
                 model->stream_host = weights;
                 model->stream_tenant = fb::WeightTenantScope::current();
             } else {
-                const auto loaded = restore_module_from_host(*model, *weights, dev, dtype);
+                const auto loaded = restore_module_into_slot(*model, *weights, dev, dtype);
                 if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
                     throw std::logic_error("Anima VAE prepared master is incomplete");
             }

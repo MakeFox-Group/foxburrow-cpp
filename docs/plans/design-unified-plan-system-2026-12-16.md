@@ -1698,6 +1698,24 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   restores a SECOND live instance of one layout under another tenant (a per-lane private copy) -- the slot would
   evict the first; read every caller before the change. (3) then: the targeted test (a many-tensor load into a
   fragmented durable band at the budget's edge, on cuda:1).
+  **(2) WRITTEN (12-21 16:2x).** Read first: every component load runs in ModelLoader::load (model_loader.hpp) under
+  Lifetime::Weights and a tenant naming the payload and, for a private copy, the lane -- two live copies never
+  share a tenant, so a slot keyed by the tenant (weight_fill_key) can never evict a live sibling. Not a loader-wide
+  fill: families open their own inside the loader (H3 DiT/text/VAEs, SDXL's layout slots), and a second
+  begin_fill on a thread clears the thread's fill at its end_fill, leaving the outer key's filler count set for
+  good (every later fill of that model refused). So: (a) begin_weight_fill is nesting-safe -- a fill opened while
+  this thread fills one joins it (inert guard; its tensors bump the open slot, the rest overflowing to the band);
+  Arena::filling_on_this_thread; (b) restore_module_into_slot (module_load.hpp): restore_module_from_host inside
+  begin_weight_fill(tenant key, module_layout bytes) when the device is CUDA, the lifetime Weights, the tenant
+  named, no ring or fill open -- else the plain restore (a Meta replay, a family's own slot); used at every device
+  restore: the loader's default pour, MOSS's text / DiT / VAE cold loads, Anima's DiT / VAE, the tagger; (c) the
+  MOSS/Anima Qwen3 text cold load (diffusion_text_model.cpp) fills one slot for its resident tensors (the whole
+  master; the embedding and norm when the layers stream); (d) the LTX text load (ltx_text.cpp) one slot sized by
+  the stage plan's resident weights; (e) Arena::allocate bumps a slot for Lifetime::Weights only (it did for Ring
+  too: a Ring allocation inside an open fill would have taken a fixed home -- the Z-Image NaN class).
+  RISK, read on the build: these loads become slot tenancies (the residency system's, as SDXL's and H3's are:
+  unpinned slots kept for refill, reaped under pressure) -- watch `[fb-slot]` warnings, refusals, load times,
+  NaN/finite-check failures and admission on glucose's first loads of each kind; then (3).
 
 - [ ] **E28** (FOUND 12-20 05:13 on glucose, the P3 reading; FIX WRITTEN 12-20, built with E23's next build) **P3's
   measure mixed coverage probes' traces with jobs', so "traces settled" could not be read.** Evidence: the [plan]

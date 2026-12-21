@@ -1752,6 +1752,8 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
     return true;
 }
 
+bool Arena::filling_on_this_thread() noexcept { return t_filling_key != 0; }
+
 void Arena::end_fill() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     if (t_filling_key != 0) {
@@ -3838,8 +3840,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             }
         }
         // Inside a fill, weights come from THE SLOT, so the walk reproduces
-        // the previous layout exactly and a swap costs no allocation.
-        if (t_filling_key != 0) {
+        // the previous layout exactly and a swap costs no allocation. WEIGHTS
+        // only: a Ring allocation is a rotating window and never gets a fixed
+        // home (the Z-Image NaN class above), even inside an open fill.
+        if (t_filling_key != 0 && lt == Lifetime::Weights) {
             // The exact slot commit_fill opened, by (key, base) — never
             // first-match-by-key, which now names a sibling.
             const int fi = slot_index_at_(t_filling_key, t_filling_base);

@@ -1088,6 +1088,9 @@ public:
     // its logs or arm its end_fill guard — its walk takes the band path.
     [[nodiscard]] bool commit_fill(const FillPlan& plan, const std::string& tenant) noexcept;
     void end_fill() noexcept;
+    // Whether this thread is filling a weight slot now (a fill open: a nested begin_weight_fill joins it rather than
+    // opening a second slot, whose end_fill would leave the outer one's filler count behind for good).
+    static bool filling_on_this_thread() noexcept;
 
     // ---- block streaming, for any component -------------------------------
     //

@@ -16,6 +16,7 @@
 #include "foxburrow/model_base.hpp"
 #include "foxburrow/model_cache.hpp"       // masters live in ModelPool
 #include "foxburrow/model_registry.hpp"    // ModelEntry: a unit kind's file
+#include "foxburrow/module_load.hpp"       // restore_module_into_slot: a load's one weight slot (E29)
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/pcie_topology.hpp"
 #include "foxburrow/residency.hpp"
@@ -121,7 +122,7 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
         const auto t_build = clock::now();
         if (recipe.pour) poured = recipe.pour(*module, ctx);
         else if constexpr (loader_detail::TorchHolder<Module>)
-            poured = restore_module_from_host(**module, *master_pin, device, spec_.dtype);
+            poured = restore_module_into_slot(**module, *master_pin, device, spec_.dtype);
         else throw std::logic_error("loader: " + key().describe() + " has a master and no pour");
         loader_detail::sync_current_stream(device);
         const auto t_end = clock::now();

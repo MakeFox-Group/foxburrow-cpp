@@ -1,3 +1,4 @@
+#include "foxburrow/module_load.hpp"
 #include "foxburrow/safetensors.hpp"   // master_from_file
 #include "foxburrow/diffusion_text_model.hpp"
 
@@ -78,6 +79,16 @@ ComponentLoaded<Qwen3Model> load_diffusion_qwen3(
                 PinnedStagingRing::instance().copy_h2d(destination.data_ptr(), value->const_data_ptr(),
                     value->nbytes(), at::cuda::getCurrentCUDAStream(target.index()).stream(), target.index());
             };
+            // (one weight slot for the resident tensors, E29: the whole model, or the embedding and norm when the
+            //  layers stream -- restore_module_into_slot's conditions, the size the host master's or those two's)
+            WeightFillGuard fill;
+            if (target.is_cuda() && !fb::WeightTenantScope::current().empty() && !fb::Arena::filling_on_this_thread()) {
+                const auto* embed = prepared->get("model.embed_tokens.weight");
+                const auto* norm = prepared->get("model.norm.weight");
+                const std::size_t bytes = streamed ? (embed ? embed->nbytes() : 0) + (norm ? norm->nbytes() : 0)
+                                                   : prepared->bytes();
+                fill = begin_weight_fill(target, weight_fill_key(fb::WeightTenantScope::current()), bytes);
+            }
             upload(model->embed_tokens->weight, "model.embed_tokens.weight");
             upload(model->norm->weight, "model.norm.weight");
             Qwen3StreamingSource blocks;

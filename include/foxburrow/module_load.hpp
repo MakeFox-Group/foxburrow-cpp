@@ -282,6 +282,12 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
     WeightFillGuard g;
     if (!dev.is_cuda() || total_bytes == 0 || !fb::FbCudaAllocator::use_slots())
         return g;
+    // ONE FILL AT A TIME ON A THREAD: a fill opened inside another (a family's own
+    // inside a loader's) joins the open slot -- its tensors bump there, the rest
+    // overflowing to the band -- never a second slot, whose end_fill would clear the
+    // thread's fill and leave the outer key's filler count set for good (every later
+    // fill of that model refused as "already being filled").
+    if (fb::Arena::filling_on_this_thread()) return g;
     auto* arena = fb::FbCudaAllocator::instance().arena(dev.index());
     if (arena == nullptr) return g;
     const std::string& tenant = fb::WeightTenantScope::current();
@@ -337,6 +343,25 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
         }
     }
     return g;
+}
+
+// A component's device restore from its host master (restore_module_from_host) into ONE weight slot (E29): the
+// whole module's tensors bump inside one span, so its granule cost is ceil(bytes) plus at most two edge granules --
+// never up to two a tensor, the cost of hundreds of separate spans in a durable band other models fragment, which
+// passed the budget while the stage stood inside its plan (MOSS's text encoder, LTX's, 12-20). The slot is keyed by
+// the load's tenant (weight_fill_key: one per payload and lane, so two live copies never share one; a reload of the
+// same tenant refills it) and sized by the module's layout. Only a component load opens it: a CUDA device, the
+// Weights lifetime, a named tenant, no fill or ring already open on this thread; otherwise the plain restore, as
+// before (a Meta replay, a scratch restore, a family that fills its own slot).
+inline LoadStats restore_module_into_slot(torch::nn::Module& m, const Weights& w, torch::Device dev,
+                                          c10::ScalarType dt) {
+    WeightFillGuard fill;
+    const auto& tenant = fb::WeightTenantScope::current();
+    auto* arena = dev.is_cuda() ? fb::FbCudaAllocator::instance().arena(dev.index()) : nullptr;
+    if (arena != nullptr && fb::LifetimeScope::current() == fb::Lifetime::Weights && !tenant.empty() &&
+        !arena->ring_filling() && !fb::Arena::filling_on_this_thread())
+        fill = begin_weight_fill(dev, weight_fill_key(tenant), module_layout(m, dt).bytes);
+    return restore_module_from_host(m, w, dev, dt);
 }
 
 template <typename Module>

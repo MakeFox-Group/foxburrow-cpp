@@ -1318,19 +1318,25 @@ void StageCursor::walk_pass(std::int64_t pass) {
 
 std::int64_t StageCursor::planned_pass(const ProgramLoop& loop, std::int64_t pass, std::int64_t run, std::int64_t n) {
     if (run == n) return pass;
-    if (n <= 0) return 0;   // (walk_loop takes no such loop; kept off std::clamp's empty range)
+    if (n <= 0) return 0;   // (walk_loop takes no such loop)
     const auto head = std::min<std::int64_t>(loop.head, n);
     const auto tail = std::min<std::int64_t>(loop.tail, n - head);
-    if (pass < head) return pass;
-    if (pass >= run - tail) return pass - (run - n);          // (the tail, aligned from the end)
     const auto middle = n - head - tail;
-    if (loop.has_middle && middle > 0) return head + (pass - head) % middle;
-    // (a head-only loop: its extra passes alternate between its last two planned passes, so an instance carried one
-    //  pass forward -- a sampler's update -- takes another offset than the next pass's own, as in the plan; one
-    //  planned pass: that one. Within the plan's passes whatever the loop's shape.)
-    const auto last = std::max<std::int64_t>(head, n - tail) - 1;
-    if (last < 1) return std::clamp<std::int64_t>(last, 0, n - 1);
-    return std::clamp<std::int64_t>(last - 1 + (pass - (last - 1)) % 2, 0, n - 1);
+    if (loop.has_middle && middle > 0) {
+        if (pass < head) return pass;
+        if (pass >= run - tail) return pass - (run - n);   // (the tail, aligned from the end)
+        return head + (pass - head) % middle;              // (the middle is periodic: folded)
+    }
+    // (a loop whose planned passes are each its own body -- MOSS's representative sampler steps: the first, middle
+    //  ones, the last -- is walked by role: the run's first pass on the first planned one, its last on the last, and
+    //  the passes between alternating over the planned middle two, ending on the one before the last as the plan
+    //  does, so an instance carried one pass forward (a sampler's update) takes another offset than the next pass's
+    //  own; 9.6 reading 3: folding middle steps onto the final step, whose update is not carried, collided)
+    if (pass == 0) return 0;
+    if (pass == run - 1) return n - 1;
+    if (n <= 2) return 0;
+    if (n == 3) return 1;
+    return (n - 2) - (run - 2 - pass) % 2;
 }
 
 void StageCursor::walk_end() {

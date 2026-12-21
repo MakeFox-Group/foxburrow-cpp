@@ -3045,9 +3045,10 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             r.failed ? 1 : 0, c.lost,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict,
                 // (a conflict -- a range past the region's end, or one the placed site's own earlier instance
-                //  holds (9h'') -- is a served region's defect and a measured one's measurement; an unplanned one --
-                //  another site's instance holding it: a kernel's workspace, unmatched -- neither; a lost cursor or
-                //  a failed region is a defect either way)
+                //  holds (9h''), or another site's whose unmatch could not be made -- is a served region's defect
+                //  and a measured one's measurement; an unplanned one -- another site's instance holding it: a
+                //  kernel's workspace, unmatched -- neither; a lost cursor or a failed region is a defect either
+                //  way)
                 (!r.shadow && c.conflicts != 0) || lost || r.failed};
     } catch (...) {
         return {};
@@ -3524,7 +3525,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     //  Reduce.cuh's buffer and semaphores), which the Meta trace never makes -- so the cursor is put
                     //  back for the instance still to come, and the pool serves this one)
                     const auto placed = r.cursor->last_site();
-                    // (an unmatch the cursor cannot make -- it was lost meanwhile -- leaves it gone on: a conflict)
+                    // (an unmatch the cursor cannot make -- no match to undo, lost, nested, or its frame moved --
+                    //  leaves it gone on: a conflict)
                     const bool unplanned = !past_end && holder->second.site != placed && r.cursor->unmatch();
                     auto& count = unplanned ? r.counts.unplanned : r.counts.conflicts;
                     // (the first of each kind said in the run's report; a conflict's over an unplanned one's)

@@ -589,14 +589,14 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
         // place here, so block 0's input is a copy, freed once the decision is
         // made; the stack's input is held in the ring row its residual then
         // overwrites (no copy of its own).
-        bool skip = false;
+        bool skip_stack = false;
         {
             const auto before = residual.clone();
             run_range(0, 1);
-            skip = fb->decide_skip(residual - before);
+            skip_stack = fb->decide_skip(residual - before);
         }
         auto& branch = fb->cur();
-        if (skip) {
+        if (skip_stack) {
             branch.add_forecast(residual, plan::Dim(0), fb->step, fb->taylor_order);
             foxburrow::skip_blocks();
         } else {

@@ -192,24 +192,21 @@ int main(int argc, char** argv) {
                     for (std::uint32_t b = 0; b < p.bodies.size(); ++b) {
                         const auto& ops = p.bodies[b];
                         std::vector<std::uint32_t> body_sites;
-                        std::size_t at = ops.size();
+                        std::size_t at = ops.size(), instance = 0;   // (its last making in the body, and its ordinal)
                         for (std::size_t j = 0; j < ops.size(); ++j)
                             if (ops[j].kind == foxburrow::plan::ProgramOp::Kind::Alloc) {
-                                if (ops[j].a == site) at = j;
+                                if (ops[j].a == site) { at = j; instance = body_sites.size(); }
                                 body_sites.push_back(ops[j].a);
                             }
+                        // (a free of this pass's own instance: every level Same, the replay's local test)
+                        const auto& local = state.variants[vi].variant->local_refs();
                         if (at == ops.size()) continue;
-                        // (the body's own free of it, if any: where the program ends its instance)
+                        // (the body's own free of that instance, if any: where the program ends it)
                         std::size_t freed = ops.size();
                         for (std::size_t j = at + 1; j < ops.size() && freed == ops.size(); ++j)
-                            if (ops[j].kind != foxburrow::plan::ProgramOp::Kind::Alloc &&
-                                ops[j].kind != foxburrow::plan::ProgramOp::Kind::Loop &&
-                                ops[j].kind != foxburrow::plan::ProgramOp::Kind::Use) {
-                                const auto& ref = p.refs.at(ops[j].a);
-                                if (ref.levels.empty() && ref.ordinal < body_sites.size() &&
-                                    body_sites[ref.ordinal] == site)
-                                    freed = j;
-                            }
+                            if (ops[j].kind == foxburrow::plan::ProgramOp::Kind::Free && local.at(ops[j].a) &&
+                                p.refs.at(ops[j].a).ordinal == instance)
+                                freed = j;
                         std::printf("  variant %zu site %u (%s): body %u op %zu of %zu, freed %s\n", vi + 1, site,
                                     site < p.sites.size() ? p.sites[site].maker.c_str() : "?", b, at, ops.size(),
                                     freed == ops.size() ? "never in its body"
@@ -226,7 +223,7 @@ int main(int argc, char** argv) {
                                 const auto& ref = p.refs.at(op.a);
                                 text = std::string(op.kind == K::Free ? "free" : "free-range") + " ordinal " +
                                        std::to_string(ref.ordinal) + " levels " + std::to_string(ref.levels.size());
-                                if (ref.levels.empty() && ref.ordinal < body_sites.size())
+                                if (local.at(op.a) && ref.ordinal < body_sites.size())
                                     text += " (site " + std::to_string(body_sites[ref.ordinal]) + ")";
                             }
                             std::printf("    %s%zu %s\n", j == at ? "> " : "  ", j, text.c_str());

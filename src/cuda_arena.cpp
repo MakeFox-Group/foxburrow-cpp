@@ -3650,7 +3650,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                         out.fail = VmmSpace::Fail::ok;
                         out.span = Span{base, aligned};
                         // (a served sub-span is the run's allocation too: its line, its match, its free's line)
-                        note_run_allocation_locked_(pit->second, aligned, out.span);
+                        note_run_allocation_locked_(pit->second, aligned, Span{base, aligned});
                         return out;
                     } catch (...) {
                         r.failed = true;   // (a sub-span that cannot be recorded ends the region's serving)

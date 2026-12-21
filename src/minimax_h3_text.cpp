@@ -876,7 +876,9 @@ MinimaxH3TextEncoderImpl::encode(const PreparedH3Text& prepared) {
     const auto upload = [&](const torch::Tensor& host) { return fb::prepared_input(host, device_, fb::shape(host)); };
     std::vector<H3VisionOutput> vis;
     for (const auto& image : prepared.images)
-        vis.push_back(visual->forward(upload(image.patches.to(dtype_)), image.grid_h, image.grid_w));
+        // (uploaded as prepared, then cast on the card: a cast first was a Meta allocation of the trace's, on the
+        //  host in a run -- one allocation apart)
+        vis.push_back(visual->forward(upload(image.patches).to(dtype_), image.grid_h, image.grid_w));
     std::vector<torch::Tensor> pieces;
     for (const auto& piece : prepared.pieces)
         pieces.push_back(piece.image >= 0 ? vis.at(piece.image).merged.to(dtype_)
@@ -890,7 +892,8 @@ MinimaxH3TextEncoderImpl::encode(const PreparedH3Text& prepared) {
             deepstack.push_back(torch::cat(parts, 0).to(dtype_));
         }
     }
-    auto rope = minimax_h3_mrope(prepared.positions, cfg_.head_dim, cfg_.rope_theta,
+    // (the positions are fp32 already: the helper's cast and transfer are no-ops on the uploaded tensor, both sides)
+    auto rope = minimax_h3_mrope(upload(prepared.positions), cfg_.head_dim, cfg_.rope_theta,
                                 cfg_.rope_dims, device_, dtype_);
     auto mask = prepared.visual_mask.defined() ? upload(prepared.visual_mask) : torch::Tensor{};
     auto states = llm->encode_embeds_mrope(embeds, rope[0], rope[1], deepstack, mask);

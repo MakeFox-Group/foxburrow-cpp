@@ -2472,6 +2472,13 @@ AUDIT 3 (1eeccd87, sonnet): no MEDIUM+. LOW -- the cursor's size check of loop_s
 unmatched allocation's scan past other simulations' ops is unbounded under the arena's lock: accepted as above.
 NIT (no unit test of the cursor): the arena-free cursor could be unit-tested on a stored program -- owed with the
 plan_eval_bench --offsets replay, which walks the same code.
+**(c7') READING 6 (1eeccd87, glucose 15:00-15:05 local, 112 runs, 19 ops): 0 conflicts, 0 unplanned, 0
+unscoped_inputs, 0 discards.** h3_text_encode resident: matched 5,230, run_only 1, skipped 0 (was 4,104 / 1,126 /
+1,126) -- the load's scratch now walked on the plan. The served-simulation window lifted every multi-simulation op:
+h3_audio_decode run_only 2,220 -> 5 (its "no plan walk" item: it was this defect), SDXL denoise_base 38/78 -> 14/54
+(skipped 836 -> 800), denoise_hires 64 -> 13, h3_image_encode 17 -> 6 (skipped 12 -> 0). Not yet seen on this build:
+a streamed h3_text_encode run (expected matched ~5,200). Still matched 0: moss_dit_sample's 6,300 / 8,514 run_only
+runs (2+2 of 11) -- the next item.
 READ (plan_eval_bench --offsets/--sites on the stored key c2732ef9..., 12-21 15:0x): draft 0 (resident) serves
 sim 1 -- the load AND the forward (2,726 rules, 6,145 instances; h3_resource_plan.cpp's `trace` scope), so the
 load's scratch IS planned in the cursor's simulation; draft 1/2 (streamed) serve sim 2 (forward_trace: 1,326 rules,

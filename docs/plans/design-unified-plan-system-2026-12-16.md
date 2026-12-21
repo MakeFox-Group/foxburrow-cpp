@@ -1465,6 +1465,18 @@ item 6 (the embedder, served only by burrows not yet on this build).
         its passes and ends counted, its allocations the pool's, and when it ends the walk resumes where it was, at
         the root as in a pass; of several loops of the entered name the first, unless a later one's planned count is
         the run's and the first's is not.
+        **9.6 READING 2 (12-20 22:5x, glucose on 3536ec6d): a diverging run overdraws its plan.** MOSS dit_sample
+        now walked its 50 steps (folded 47, detached 3, 276-279 loops) and matched 76,858-77,297 allocations, but met
+        8,092-9,803 conflicts, each the pool's while the region held its range: run-only peaks 1.76-1.86 GiB beside a
+        1.34 GiB region, and two stages finished 1.04 and 1.30 GB over plan ([execution-overdraft], the card had
+        room). This is 9f(A)'s flaw, not MOSS's: admission funds the pool alone, so any run that leaves its plan pays
+        region and pool at once. **DECISION 9f' (12-20 22:5x): shadow before serving.** The run side measures in
+        SHADOW first (be110643): the cursor walks and places, the pool serves every allocation, and each placement
+        is kept against the pool block that served it, so conflicts, held ranges, folds, detaches and losses are
+        measured exactly with no region and no memory risk. A region is served again only (a) for an op whose shadow
+        runs show its runs follow its plan (0 conflicts, 0 lost, 0 held over a measured window) and (b) with
+        admission funding the region and the op's measured run-only bound together (9f (B)); MOSS dit_sample's folded
+        and cache-skipped steps are read in shadow first.
         AUDIT (3536ec6d): LOW a run loop opened before a planned loop's first pass still lost (fixed: walked
         through); LOW after a planned loop the run did not make, the rest of its body is the pool's (the scan stops
         at a Loop op) -- KEPT: scanning past a planned loop would let one size match skip a loop the run is about to

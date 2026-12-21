@@ -3562,18 +3562,23 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             auto& r = *pit->second.region;
             const std::size_t aligned = align_up(bytes);
             bool served = false;
+            // (a stage input's copy: no program allocation, never matched; it leaves the cursor's retry state --
+            //  unserved, a pending measured placement -- as it found it, for the program's own next allocation)
+            const bool input = std::this_thread::get_id() == r.thread && foxburrow::plan::StageInputScope::active();
+            const bool program = std::this_thread::get_id() == r.thread && !input;
             // (another size from the stage's thread: no retry; another thread's says nothing of it)
-            if (std::this_thread::get_id() == r.thread && r.unserved != 0 && r.unserved != aligned) r.unserved = 0;
+            if (program && r.unserved != 0 && r.unserved != aligned) r.unserved = 0;
             const auto to_end_before = r.cursor->to_end();
             // (a shadow placement waits for this allocation's own retry only)
-            if (std::this_thread::get_id() == r.thread && r.unserved != aligned) r.shadow_pending = false;
-            if (std::this_thread::get_id() == r.thread && r.unserved != aligned) r.trace_match = false;
-            bool shadowed = false, input = false;
+            if (program && r.unserved != aligned) r.shadow_pending = false;
+            // (an m-line is the program's allocation's: never an input's)
+            if (program && r.unserved != aligned) r.trace_match = false;
+            if (input) r.trace_match = false;
+            bool shadowed = false;
             if (std::this_thread::get_id() != r.thread) {
                 ++r.counts.other_thread;   // (the cursor is the stage thread's: another thread's is the pool's)
-            } else if (foxburrow::plan::StageInputScope::active()) {
-                ++r.counts.inputs;   // (a stage input's copy: no program allocation, never matched)
-                input = true;
+            } else if (input) {
+                ++r.counts.inputs;
             } else if (r.unserved == aligned) {
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
                 shadowed = r.shadow_pending;   // (a shadow placement's retry: still that placement)
@@ -3712,12 +3717,12 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             block.stream = stream;
             ++pool.live_blocks;
             if (pool.region) {
-                // (a stage input's copy is never a pending measured placement)
-                if (foxburrow::plan::StageInputScope::active() ||
-                    !shadow_place_locked_(*pool.region, pool.region, block.span.base))
+                // (a stage input's copy is no measured placement and no retry: the retry state stays the program's)
+                const bool input = foxburrow::plan::StageInputScope::active();
+                if (input || !shadow_place_locked_(*pool.region, pool.region, block.span.base))
                     pool.region->note_run_only(block.span.bytes);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
-                if (std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
+                if (!input && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
             note_run_allocation_locked_(pool, reuse_asked, block.span);
             out.fail = VmmSpace::Fail::ok;
@@ -3974,11 +3979,12 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             pool.blocks.insert(s.base);
             ++pool.live_blocks;
             if (pool.region && !making) {
-                if (foxburrow::plan::StageInputScope::active() ||
-                    !shadow_place_locked_(*pool.region, pool.region, s.base))
+                // (a stage input's copy is no measured placement and no retry: the retry state stays the program's)
+                const bool input = foxburrow::plan::StageInputScope::active();
+                if (input || !shadow_place_locked_(*pool.region, pool.region, s.base))
                     pool.region->note_run_only(s.bytes);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
-                if (std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
+                if (!input && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
             note_run_allocation_locked_(pool, align_up(bytes), s);
         } catch (...) {

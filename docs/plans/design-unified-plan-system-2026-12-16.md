@@ -2524,7 +2524,12 @@ comment. LOW F4 (an input copy of the size of a pending measured placement's ret
 FIXED, the pool paths never shadow-place inside a StageInputScope. LOW F5 (inputs counts calls): documented. LOW F6
 (a single-simulation program's input site, now walked past for a host-sourced bus input, might be matched by a later
 same-size allocation): the same as every same-card run today; a reading names it if it occurs. NIT F7 (the class
-between set_stage_cursor's comment and its hooks; field order): FIXED.
+between set_stage_cursor's comment and its hooks; field order): FIXED (c0a5217f).
+AUDIT 2 (c0a5217f, sonnet): LOW F1/F2 -- the input copy still reset the cursor's retry state (the region path's
+`unserved` / `shadow_pending` clears for another size, the pool paths' `unserved = 0`), so a pending retry could be
+lost: FIXED, an input copy leaves the retry state untouched everywhere (`program` = the stage thread outside a scope
+gates every reset; the pool paths skip both the placement and the `unserved` clear), and never carries an m-line.
+NIT F3 (the peak counts inputs, run_only does not): as documented.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

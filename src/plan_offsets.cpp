@@ -32,83 +32,123 @@ struct Item {
     std::size_t bytes = 0;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;
     std::size_t offset = 0;
-    std::uint64_t met = 0;    // (pack's meeting mark: the round that found it)
     std::uint32_t birth = 0;  // (pack's: its earliest span, set once before the sort)
 };
 
-// The placed items' spans by time: a segment tree over the elementary intervals between every span's ends (the
-// stabbing index of interval queries, de Berg et al., Computational Geometry 3rd ed. ch. 10.3). A span is stored in
-// its O(log) canonical nodes, each node marked used up to the root. A query visits only used nodes its span
-// intersects; every item stored at a visited node covers that node, so it meets the query: the meeting items are
-// reported exactly, with no pairwise test, in O(log) per entry (the 256 time buckets before visited an item once
-// per bucket its life covered, 256 times for one alive all stage, and tested pairs a bucket held that never met:
-// 300 ms for an SDXL denoise simulation of 3,360 items, 720 ms for an H3 decode of 62,008 rules, 12-20).
-class SpanTree {
+// The placed items' spans by time, for the meeting query: a placed span [lo, hi] meets a query span [ql, qh]
+// exactly when it contains ql (a stabbing query) or its lo lies in (ql, qh] (a range query on starts), never both,
+// so each meeting span is reported once per query span, in O(log + reported) (the interval tree's decomposition,
+// de Berg et al., Computational Geometry 3rd ed., 10.1; the stabbing half by its segment tree, 10.3). Positions are
+// cut indices (the elementary intervals between every span's ends, found by one array over the axis, no sort): the
+// stabbing half an iterative segment tree over them (leaves at base + i: a span's canonical nodes by the
+// bottom-up loop, disjoint, so a leaf-to-root walk meets each containing span once); the starts per cut, with a
+// bitset of the cuts holding a placed start, scanned a word at a time. Every span is known before packing, so the
+// tree's and the starts' lists are flat arrays sized by a counting pass (CSR), filled as items are placed: a
+// report reads contiguous item numbers. Zero-byte items are not indexed (pack gives them no place to find).
+// Measured 12-20 against the 256 time buckets before (an item visited once per bucket its life covered, every
+// pair a bucket held tested): an SDXL denoise simulation of 3,360 items 300 ms, an H3 decode of 61,123 sized
+// items and 236,697 spans (imaged in 8 placements each) 720 ms; linked entries cost 58 ns a report in misses, a
+// range visit of the tree alone reported a meeting item once per canonical node.
+class SpanIndex {
 public:
-    // `cuts`: every span's start and end + 1 (any order, repeats allowed)
-    explicit SpanTree(std::vector<std::uint64_t> cuts) : cuts_(std::move(cuts)) {
-        std::sort(cuts_.begin(), cuts_.end());
-        cuts_.erase(std::unique(cuts_.begin(), cuts_.end()), cuts_.end());
-        leaves_ = std::max<std::size_t>(1, cuts_.size() - (cuts_.empty() ? 0 : 1));
-        head_.assign(4 * leaves_, kEnd);
-        used_.assign(4 * leaves_, 0);
+    // `items` numbered by position; spans sorted and merged; those of zero bytes left out
+    explicit SpanIndex(const std::vector<Item*>& items) : first_(items.size() + 1, 0) {
+        std::uint64_t end = 0;
+        for (const auto* item : items)
+            if (item->bytes && !item->spans.empty()) end = std::max<std::uint64_t>(end, item->spans.back().second);
+        std::vector<std::uint32_t> cut(static_cast<std::size_t>(end) + 2, 0);
+        for (const auto* item : items)
+            if (item->bytes)
+                for (const auto& [lo, hi] : item->spans) cut[lo] = cut[std::size_t{hi} + 1] = 1;
+        std::uint32_t cuts = 0;
+        for (auto& c : cut)
+            if (c) c = cuts++;
+        base_ = std::bit_ceil(std::max<std::size_t>(1, cuts));
+        for (std::size_t n = 0; n < items.size(); ++n) {
+            first_[n] = static_cast<std::uint32_t>(spans_.size());
+            if (!items[n]->bytes) continue;
+            for (const auto& [lo, hi] : items[n]->spans) spans_.emplace_back(cut[lo], cut[std::size_t{hi} + 1]);
+        }
+        first_.back() = static_cast<std::uint32_t>(spans_.size());
+        std::vector<std::uint32_t> node_count(2 * base_, 0), start_count(cuts, 0);
+        for (const auto& [l, r] : spans_) {
+            canonical(l, r, [&](std::size_t node) { ++node_count[node]; });
+            ++start_count[l];
+        }
+        node_items_.resize(offsets(node_count, node_));
+        start_items_.resize(offsets(start_count, start_));
+        started_.assign((cuts + 63) / 64, 0);
     }
-    void insert(Item* item) {
-        for (const auto& [lo, hi] : item->spans) add(1, 0, leaves_, cut(lo), cut(std::uint64_t{hi} + 1), item);
+    void insert(std::uint32_t number) {
+        for (auto s = first_[number]; s < first_[number + 1]; ++s) {
+            const auto [l, r] = spans_[s];
+            canonical(l, r, [&](std::size_t node) { node_items_[node_[node].second++] = number; });
+            start_items_[start_[l].second++] = number;
+            started_[l / 64] |= std::uint64_t{1} << (l % 64);
+        }
     }
-    // f(other) for each entry of a placed item meeting `item` (an item with several entries is reported for each)
+    // f(other) once per (span of item `number`, placed span meeting it)
     template <class F>
-    void meeting(const Item& item, F&& f) const {
-        for (const auto& [lo, hi] : item.spans) visit(1, 0, leaves_, cut(lo), cut(std::uint64_t{hi} + 1), f);
+    void meeting(std::uint32_t number, F&& f) const {
+        for (auto s = first_[number]; s < first_[number + 1]; ++s) {
+            const auto [l, r] = spans_[s];
+            // (spans containing l: the canonical nodes on its leaf's way to the root)
+            for (auto node = base_ + l; node; node >>= 1)
+                for (auto e = node_[node].first; e < node_[node].second; ++e) f(node_items_[e]);
+            // (spans starting in (l, r): the started cuts there, a bitset word at a time)
+            for (std::size_t at = std::size_t{l} + 1; at < r;) {
+                const auto word = started_[at / 64] >> (at % 64);
+                if (!word) { at = (at / 64 + 1) * 64; continue; }
+                at += static_cast<std::size_t>(std::countr_zero(word));
+                if (at >= r) break;
+                for (auto e = start_[at].first; e < start_[at].second; ++e) f(start_items_[e]);
+                ++at;
+            }
+        }
     }
 
 private:
-    static constexpr std::uint32_t kEnd = std::numeric_limits<std::uint32_t>::max();
-    struct Entry {
-        Item* item;
-        std::uint32_t next;
-    };
-    std::vector<std::uint64_t> cuts_;
-    std::size_t leaves_ = 1;
-    std::vector<std::uint32_t> head_;   // per node: its first entry
-    std::vector<std::uint8_t> used_;    // per node: an entry at it or below
-    std::vector<Entry> entries_;
+    std::size_t base_ = 1;
+    std::vector<std::uint32_t> first_;                                  // per item: its first span (CSR)
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> spans_;        // [l, r) in cut indices
+    // per tree node and per cut, [begin, fill) of its items (CSR, filled as items are placed; one cache line a
+    //  node: the stabbing walk's one load per level): a node's canonical spans, a cut's starting spans
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> node_, start_;
+    std::vector<std::uint32_t> node_items_, start_items_;
+    std::vector<std::uint64_t> started_;                                // per cut: a placed start there
 
-    std::size_t cut(std::uint64_t at) const {
-        const auto it = std::lower_bound(cuts_.begin(), cuts_.end(), at);
-        if (it == cuts_.end() || *it != at) throw std::logic_error("plan offsets: a span's end outside the tree's cuts");
-        return static_cast<std::size_t>(it - cuts_.begin());
-    }
-    void add(std::size_t node, std::size_t l, std::size_t r, std::size_t ql, std::size_t qr, Item* item) {
-        if (qr <= l || r <= ql) return;
-        used_[node] = 1;
-        if (ql <= l && r <= qr) {
-            if (entries_.size() >= kEnd) throw std::range_error("plan offsets: too many span entries");
-            entries_.push_back({item, head_[node]});
-            head_[node] = static_cast<std::uint32_t>(entries_.size() - 1);
-            return;
+    // `part` per count: [its prefix sum, the same] (begin, an empty fill); returns the total
+    static std::size_t offsets(const std::vector<std::uint32_t>& count,
+                               std::vector<std::pair<std::uint32_t, std::uint32_t>>& part) {
+        part.resize(count.size());
+        std::uint64_t total = 0;
+        for (std::size_t i = 0; i < count.size(); ++i) {
+            part[i] = {static_cast<std::uint32_t>(total), static_cast<std::uint32_t>(total)};
+            total += count[i];
+            if (total >= std::numeric_limits<std::uint32_t>::max())
+                throw std::range_error("plan offsets: too many span entries");
         }
-        const auto mid = l + (r - l) / 2;
-        add(2 * node, l, mid, ql, qr, item);
-        add(2 * node + 1, mid, r, ql, qr, item);
+        return static_cast<std::size_t>(total);
     }
+    // [l, r)'s canonical nodes, bottom-up
     template <class F>
-    void visit(std::size_t node, std::size_t l, std::size_t r, std::size_t ql, std::size_t qr, F& f) const {
-        if (qr <= l || r <= ql || !used_[node]) return;
-        for (auto e = head_[node]; e != kEnd; e = entries_[e].next) f(entries_[e].item);
-        if (r - l == 1) return;
-        const auto mid = l + (r - l) / 2;
-        visit(2 * node, l, mid, ql, qr, f);
-        visit(2 * node + 1, mid, r, ql, qr, f);
+    void canonical(std::size_t l, std::size_t r, F&& f) const {
+        for (l += base_, r += base_; l < r; l >>= 1, r >>= 1) {
+            if (l & 1) f(l++);
+            if (r & 1) f(--r);
+        }
     }
 };
 
 // Greedy by size, ties by birth (E23 decision 1): each item at the lowest offset clear of every placed item whose
-// spans meet its own, those found by the SpanTree. The gap is then found over the items it meets in offset order:
-// their offsets sorted when they are few, or the placed items walked in the offset order kept for them when
-// sorting would cost more than that walk (a stage whose items are nearly all alive at once meets every placed
-// item: sorting them per item made its packing n^2 log n, 458 ms for one SDXL denoise simulation of 3,360 items,
-// 12-20). Returns the extent.
+// spans meet its own, those the SpanIndex finds. The gap is then found over the items it meets in offset order:
+// their offsets sorted when they are few, or the placed items walked in offset order when sorting would cost more
+// than that walk (a stage whose items are nearly all alive at once meets every placed item: sorting them per item
+// made its packing n^2 log n, 458 ms for one SDXL denoise simulation of 3,360 items, 12-20); the walk's order a
+// sorted array, the items placed since the last walk merged into it then (a tree's nodes chased cost more). A
+// zero-byte item has offset 0: it takes no bytes, so no place is checked for it (the checker returns before its
+// test), and as the smallest it came last, meeting nearly every placed item (34M of the H3 decode's 38M reports).
+// Returns the extent.
 std::size_t pack(std::vector<Item*>& items) {
     for (auto* item : items) {
         // (an image's spans come in time order per placement, not in axis order across them: sorted and merged once)
@@ -127,44 +167,61 @@ std::size_t pack(std::vector<Item*>& items) {
     std::stable_sort(items.begin(), items.end(), [](const Item* a, const Item* b) {
         return a->bytes != b->bytes ? a->bytes > b->bytes : a->birth < b->birth;
     });
-    std::vector<std::uint64_t> cuts;
-    for (const auto* item : items)
-        for (const auto& [lo, hi] : item->spans) {
-            cuts.push_back(lo);
-            cuts.push_back(std::uint64_t{hi} + 1);
-        }
-    SpanTree tree(std::move(cuts));
+    if (items.size() >= std::numeric_limits<std::uint32_t>::max())
+        throw std::range_error("plan offsets: too many items");
+    SpanIndex index(items);
+    // (per item number, dense: its bytes and offset; the meeting marks a bitset, cleared after each item by its
+    //  meeting list: a report reads L1, not the item)
+    std::vector<std::size_t> size(items.size()), offset(items.size(), 0);
+    for (std::size_t i = 0; i < items.size(); ++i) size[i] = items[i]->bytes;
+    std::vector<std::uint64_t> met((items.size() + 63) / 64, 0);
+    const auto is_met = [&](std::uint32_t n) { return (met[n / 64] >> (n % 64)) & 1; };
+    std::vector<std::uint32_t> meeting;
     std::vector<std::pair<std::size_t, std::size_t>> busy;
-    std::multimap<std::size_t, Item*> placed;   // (by offset: the walk's order)
+    std::vector<std::pair<std::size_t, std::uint32_t>> order, recent;   // (placed: by offset, and since the walk)
     std::size_t extent = 0;
-    std::uint64_t round = 0;
-    for (auto* item : items) {
-        busy.clear();
-        ++round;
-        tree.meeting(*item, [&](Item* other) {
-            if (other->met == round) return;
-            other->met = round;
-            busy.emplace_back(other->offset, other->offset + other->bytes);
+    for (std::uint32_t number = 0; number < items.size(); ++number) {
+        const auto bytes = size[number];
+        if (!bytes) {
+            items[number]->offset = 0;
+            continue;
+        }
+        meeting.clear();
+        index.meeting(number, [&](std::uint32_t other) {
+            if (is_met(other)) return;
+            met[other / 64] |= std::uint64_t{1} << (other % 64);
+            meeting.push_back(other);
         });
         std::size_t at = 0;
         const auto gap = [&](std::size_t lo, std::size_t hi) {
-            if (lo >= checked_sum(at, item->bytes)) return false;
+            if (lo >= checked_sum(at, bytes)) return false;
             at = std::max(at, hi);
             return true;
         };
-        if (busy.size() * static_cast<std::size_t>(std::bit_width(busy.size())) > placed.size()) {
-            for (const auto& [offset, other] : placed)
-                if (other->met == round && !gap(offset, offset + other->bytes)) break;
+        const auto placed = order.size() + recent.size();
+        if (meeting.size() * static_cast<std::size_t>(std::bit_width(meeting.size())) > placed) {
+            if (!recent.empty()) {
+                std::sort(recent.begin(), recent.end());
+                const auto mid = static_cast<std::ptrdiff_t>(order.size());
+                order.insert(order.end(), recent.begin(), recent.end());
+                std::inplace_merge(order.begin(), order.begin() + mid, order.end());
+                recent.clear();
+            }
+            for (const auto& [lo, other] : order)
+                if (is_met(other) && !gap(lo, lo + size[other])) break;
         } else {
+            busy.clear();
+            for (const auto other : meeting) busy.emplace_back(offset[other], offset[other] + size[other]);
             std::sort(busy.begin(), busy.end());
             for (const auto& [lo, hi] : busy)
                 if (!gap(lo, hi)) break;
         }
-        item->offset = at;
-        extent = std::max(extent, checked_sum(at, item->bytes));
-        if (!item->bytes) continue;
-        placed.emplace(at, item);
-        tree.insert(item);
+        for (const auto other : meeting) met[other / 64] &= ~(std::uint64_t{1} << (other % 64));
+        offset[number] = at;
+        items[number]->offset = at;
+        extent = std::max(extent, checked_sum(at, bytes));
+        recent.emplace_back(at, number);
+        index.insert(number);
     }
     return extent;
 }
@@ -203,6 +260,8 @@ private:
     std::vector<std::vector<std::uint32_t>> site_loops_;  // per site: its enclosing loop nodes, outermost first
     std::vector<std::uint8_t> reached_;
     std::map<std::uint32_t, std::int64_t> counts_;
+    std::vector<std::vector<std::pair<std::int64_t, std::int64_t>>> running_;   // (passes_running's, per loop)
+    std::vector<std::uint8_t> running_made_;
 
     // A time inside a body, from that body down: per loop on the way, its op and the pass; the op last (pass -1).
     struct Step {
@@ -256,6 +315,8 @@ private:
         reached_.assign(bodies, 0);
         laid_of_body_.assign(bodies, {});
         rotating_rules_.resize(p_.loops.size());
+        running_.assign(p_.loops.size(), {});
+        running_made_.assign(p_.loops.size(), 0);
         geometry_.resize(p_.loops.size());
         laid_of_loop_.assign(p_.loops.size(), {});
         plan_.rules.assign(p_.sites.size(), {});
@@ -330,20 +391,32 @@ private:
     }
 
     // The passes of loop `node` that run `body` (one of its bodies), as a range [first, last] (empty: first > last).
+    // (a loop's ranges made once, for all its bodies, by one look at its head, tail and middle passes: asked per
+    //  free and per target, a loop with no middle -- every pass a head pass -- cost its count per ask, 12-20)
     std::pair<std::int64_t, std::int64_t> passes_running(std::uint32_t node, std::uint32_t body) {
         const auto& loop = p_.loops[node];
-        const auto n = count(node);
-        std::int64_t first = std::numeric_limits<std::int64_t>::max(), last = -1;
-        const auto consider = [&](std::int64_t pass) {
-            if (pass < 0 || pass >= n || loop_body_for(loop, pass, n) != body) return;
-            first = std::min(first, pass);
-            last = std::max(last, pass);
-        };
-        const auto head = static_cast<std::int64_t>(loop.head), tail = static_cast<std::int64_t>(loop.tail);
-        for (std::int64_t pass = 0; pass < std::min(head, n); ++pass) consider(pass);
-        for (std::int64_t pass = std::max<std::int64_t>(head, n - tail); pass < n; ++pass) consider(pass);
-        if (loop.has_middle && n - tail > head) { consider(head); consider(n - tail - 1); }
-        return {first, last};
+        auto& ranges = running_.at(node);
+        if (!running_made_[node]) {
+            running_made_[node] = 1;
+            const auto n = count(node);
+            ranges.assign(loop.bodies.size(), {std::numeric_limits<std::int64_t>::max(), -1});
+            const auto consider = [&](std::int64_t pass) {
+                if (pass < 0 || pass >= n) return;
+                const auto b = loop_body_for(loop, pass, n);
+                const auto it = std::find(loop.bodies.begin(), loop.bodies.end(), b);
+                if (it == loop.bodies.end()) throw std::logic_error("plan offsets: a pass runs a body not its loop's");
+                auto& [first, last] = ranges[static_cast<std::size_t>(it - loop.bodies.begin())];
+                first = std::min(first, pass);
+                last = std::max(last, pass);
+            };
+            const auto head = static_cast<std::int64_t>(loop.head), tail = static_cast<std::int64_t>(loop.tail);
+            for (std::int64_t pass = 0; pass < std::min(head, n); ++pass) consider(pass);
+            for (std::int64_t pass = std::max<std::int64_t>(head, n - tail); pass < n; ++pass) consider(pass);
+            if (loop.has_middle && n - tail > head) { consider(head); consider(n - tail - 1); }
+        }
+        const auto it = std::find(loop.bodies.begin(), loop.bodies.end(), body);
+        if (it == loop.bodies.end()) return {std::numeric_limits<std::int64_t>::max(), -1};
+        return ranges[static_cast<std::size_t>(it - loop.bodies.begin())];
     }
 
     void walk(std::uint32_t body) {

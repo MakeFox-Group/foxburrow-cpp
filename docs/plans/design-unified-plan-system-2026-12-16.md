@@ -2598,6 +2598,12 @@ zero-byte request taken for a retry): both unreachable -- the flag is read only 
 Arena::allocate returns at its top for zero bytes -- stated in the field's comment. NIT (the field comment said "same
 size" only): FIXED. NIT (no unit test of an input and a program allocation interleaved around a refusal): the
 arena's region branch has no unit harness (it needs a live VMM pool); the readings' counters are its check.
+**(c5f) READING (b356f948, glucose 12:11-12:22 local, 175 stage runs): EVERY OP AT 0 CONFLICTS, 0 unplanned,
+0 discards.** gemma4_vision 4 runs matched 1,149, `inputs=4`, 0 conflicts (was 312 on 7dc27648); moss_vae_decode's
+cross-card run (`inputs=1`, matched 71,645) 0; ltx_image_encode `inputs=1` 0; moss_dit_sample_hires / moss_init_latent
+/ SDXL vae_decode inputs matched or the pool's, 0. h3_text_encode `inputs=8` (its prepared_input uploads), run_only
+1,126 = skipped 1,126: the (c7') simulation-0 class, unchanged. `unscoped_inputs` > 0: h3_image_encode 1 (2 runs) and
+SDXL vae_encode 1 (1 of 6 runs) -- the sweep's first two sites. (c5e) and (c5f) CLOSED but for the sweep below.
 - [ ] **(c5f) SWEEP:** every op with `unscoped_inputs` > 0 in a reading: its upload site to fb::prepared_input or a
   StageInputScope; then StageCursor::match never gives a program allocation an input site.
 NIT F3 (the peak counts inputs, run_only does not): as documented.

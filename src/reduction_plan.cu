@@ -44,7 +44,11 @@ std::vector<std::int64_t> output_shape(
 }
 // The storage the installed CUDA reduction takes besides its output, in the kernel's order and lifetimes:
 // a 64-bit-indexed iterator's fp32 accumulator (16-bit outputs), held while its 32-bit sub-iterators run,
-// then each sub-iterator's global staging buffer and semaphores, made together and freed after it. One walk
+// then each sub-iterator's global staging buffer and semaphores, made together and freed after it -- as two
+// zero-byte workspaces where the kernel reduces within a block and makes none, so the operator's list keeps its
+// length whatever the geometry (E30: a template traced at one side of the global-reduce threshold applies at the
+// other; a list that changed length refused it -- "operator reduction makes 0 workspaces at this geometry, 2 at
+// the trace", h3_dit_sample on glucose, 12-21 09:12). One walk
 // serves the Meta replay, the hand-written liveness, the workspace peak and the operator use's preparer.
 // `make` receives the bytes the kernel asks for (unaligned) and returns what keeps them alive. The caller
 // sets the CUDA device (the reduce configuration reads its properties).
@@ -65,7 +69,7 @@ void walk_storage(at::TensorIterator& iter, const MakeBuffers& make, bool outer 
         return;
     }
     const auto config = at::native::setReduceConfig<std::conditional_t<std::is_same_v<scalar_t, double>, double, float>, scalar_t, 4>(iter);
-    if (!config.should_global_reduce()) return;
+    // (global_memory_size and semaphore_size are 0 when the reduction stays within a block)
     const auto buffers = make({static_cast<std::size_t>(config.global_memory_size()),
                                static_cast<std::size_t>(config.semaphore_size())});
 }
@@ -351,6 +355,9 @@ void replay_stock_reduction(const at::Tensor& self, const at::Tensor& output,
     at::Tensor read;
     auto iter = stock_iterator(self, output, dim, keepdim, read);
     const c10::cuda::CUDAGuard device(scope->cuda_index());
+    // (the kernel's peak, as reduce_tensor funds it: the accumulator held under each sub-iterator's buffers)
+    scope->plan().library_workspace_bytes =
+        std::max(scope->plan().library_workspace_bytes, workspace_for(iter, read.scalar_type()));
     replay_meta_storage(*scope, iter, read.scalar_type());
 }
 

@@ -1907,7 +1907,7 @@ side channel beside the queue; §9 replaces how it reaches the burrow.
     declared only the output. A training step cannot avoid the stock
     operators, because the autograd engine sums a broadcast operand's gradient
     back to its shape with them (`InputMetadata::reduce_grad`). Inside a
-    step's replay (`StockReductionMirror`) their Meta kernels now replay the
+    step's replay (`StockReductionMirror`; since 12-21, 1eb676fd, in every planning trace) their Meta kernels now replay the
     same buffers through the `reduction_plan` machinery inference already uses
     for its own reductions; outside one they behave as before, so inference
     plans are unchanged. The result's shape and dtype come from the operators'

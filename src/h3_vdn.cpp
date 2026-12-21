@@ -1,4 +1,3 @@
-#include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/h3_vdn.hpp"

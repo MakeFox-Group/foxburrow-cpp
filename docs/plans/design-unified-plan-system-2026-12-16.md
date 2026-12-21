@@ -2468,6 +2468,23 @@ trace's): the mirror is unconditional in every planning trace (MetaOperatorPlann
 its six scopes (train_stages x5, h3_vdn) deleted; reduce_tensor's Meta path makes no stock call, so nothing is
 declared twice. sum() / mean() without dims decompose to the dim overloads (CompositeExplicitAutograd), covered.
 NOT covered (other reduction kernels with global staging, if any: amax/max/var/std/argmax): a reading names them.
+AUDIT (1eb676fd, sonnet): no double counting (reduce_tensor's Meta path, simulated_reduction, the native norm Metas
+make no stock call). MEDIUM, CONFIRMED LIVE within minutes (glucose 09:12, h3_dit_sample 512x608, outcome=trace,
+1.56 s: "no variant applies: variant 1: operator reduction makes 0 workspaces at this geometry, 2 at the trace"):
+the reduction use's workspace list changed length with the geometry (none within a block, buffer + semaphores for a
+global reduce), and a template's uses must keep their lists' length -- the mirror spread that to ~68 more sites.
+FIXED by E30's convention (a zero-byte workspace keeps its place): walk_storage always makes the sub-iterator's two
+workspaces, 0 bytes where the reduction stays in a block (Reduce.cuh: global_memory_size and semaphore_size are 0
+then); the run allocates nothing for them, the cursor skips zero-byte sites. Left variable: a 64-bit-indexed
+iterator's sub-iterator count (above 2^31 elements). LOW F2 (the stock replay did not raise
+library_workspace_bytes to the kernel's peak, as reduce_tensor does): FIXED. LOW F3/F4 (no stock reduction runs in
+descriptor code under a live scope today; Meta traces without a planning scope stay output-only, as before):
+ACCEPTED, noted. NITs (dead reduction_plan.hpp includes in h3_vdn/train_stages, the header's "Once", the TODO's stale
+name): FIXED.
+**P3 READING 12-21 09:13 local (glucose on 1eb676fd since 09:07, the fifteenth boot today).** settle_checks 251,
+differences 0, refusals 0, errors 0. Discards 0 on this boot and in every boot log today; 0 `[plan]` warning or
+error lines. One info line, the trace above: a defect (a template that should have answered), fixed in the next
+build. No item closed: the settling window starts when glucose stays on one build.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

@@ -31,7 +31,6 @@
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/progress.hpp"
-#include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/safetensors_writer.hpp"
 #include "foxburrow/sampler.hpp"
 #include "foxburrow/scheduler_driver.hpp"   // request_pass: a tagger withheld from inside planning

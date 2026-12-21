@@ -37,9 +37,9 @@ at::Tensor reduce_fp32(const at::Tensor& input, int axis,
 // scope): a trace that declared only the output let the run's buffers take the
 // next planned instances of their sizes and put the stage's offsets walk out of
 // step (9.6 (c5d): a strip's mean, its 512-byte semaphores on the next planned
-// 512 bytes). Once an opt-in scope for training steps (the autograd engine sums
-// with the stock operator); inference calls them too (68 call sites), so the
-// rule is the trace's, not the caller's. reduce_tensor plans its own (no stock
+// 512 bytes). This was once an opt-in scope for training steps (the autograd
+// engine sums with the stock operator); inference calls them too (68 call
+// sites), so the rule is the trace's, not the caller's. reduce_tensor plans its own (no stock
 // call on Meta), so nothing is declared twice.
 //
 // Called once at boot, beside install_meta_operator_planning.

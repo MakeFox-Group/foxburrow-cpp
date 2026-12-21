@@ -2793,6 +2793,10 @@ struct Arena::StageRegion {
     bool first = true;
     std::uint64_t skipped_before = 0, to_end_before = 0;
     bool lost_before = false;
+    // (and when it ended: a region held past its end is reported later, the cursor gone on with the next one)
+    std::uint64_t skipped_at_end = 0, to_end_at_end = 0;
+    bool lost_at_end = false;
+    std::string lost_why;
     Span span{};                     // the region block (empty: not made yet)
     cudaStream_t stream = nullptr;   // its stream: the first matched allocation's
     bool failed = false;             // no further sub-spans (a sub-span or a fence that could not be recorded)
@@ -2870,6 +2874,14 @@ void Arena::close_stage_offsets(const std::string& owner) noexcept {
 void Arena::end_region_locked_(StageRegion& r) noexcept {
     if (r.retired) return;   // (ended already)
     r.retired = true;
+    r.skipped_at_end = r.cursor->skipped();
+    r.to_end_at_end = r.cursor->to_end();
+    r.lost_at_end = r.cursor->lost() && !r.lost_before;
+    if (r.lost_at_end) {
+        try {
+            r.lost_why = r.cursor->lost_why();
+        } catch (...) {}
+    }
     if (!r.live.empty()) {
         r.counts.held = 1;   // (released at its last live sub-span's free)
         return;
@@ -2923,8 +2935,8 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     if (!r.span.empty()) (void)free_pool_block_locked_(r.span.base);
     auto& c = r.counts;
     c.stages = r.first ? 1 : 0;
-    c.skipped = r.cursor->skipped() - r.skipped_before;
-    const bool lost = r.cursor->lost() && !r.lost_before;
+    c.skipped = r.skipped_at_end - r.skipped_before;
+    const bool lost = r.lost_at_end;
     c.lost = lost ? 1 : 0;
     try {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
@@ -2932,10 +2944,10 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             "run_only={} run_only_peak_mib={:.1f} skipped={} other_stream={} other_thread={} "
                             "fenced={} conflicts={} held={} region_refused={} failed={} lost={}{}", device_, r.family,
                             r.op, static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
-                            r.cursor->to_end() - r.to_end_before, c.run_only,
+                            r.to_end_at_end - r.to_end_before, c.run_only,
                             static_cast<double>(c.run_only_peak_bytes) / 1048576.0, c.skipped, c.other_stream,
                             c.other_thread, c.fenced, c.conflicts, c.held, c.region_refused, r.failed ? 1 : 0, c.lost,
-                            lost ? " (" + r.cursor->lost_why() + ")" : std::string()),
+                            lost ? " (" + r.lost_why + ")" : std::string()),
                 c.conflicts != 0 || lost || r.failed};
     } catch (...) {
         return {};
@@ -3268,11 +3280,13 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
     auto& pool = private_pools_.at(block.pool);
     block.live = false;
     --pool.live_blocks;
+    // (a quarantined block -- a region whose other stream could not be recorded -- is never cached for reuse)
+    if (quarantined_locked_(base)) block.quarantined = true;
     if (pool.region && base != pool.region->span.base)
         pool.region->run_only_live -= std::min(pool.region->run_only_live, block.span.bytes);
     note_run_free_locked_(pool, base);
     const auto uses = stream_uses_.find(base);
-    if (uses != stream_uses_.end() && uses->second.streams.size() == 1 &&
+    if (!block.quarantined && uses != stream_uses_.end() && uses->second.streams.size() == 1 &&
         uses->second.streams.front() == block.stream) {
         // Same-pool, same-stream reuse is ordered by CUDA submission and
         // needs no host-queryable event, including during capture. Other
@@ -3378,7 +3392,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             auto& r = *pit->second.region;
             const std::size_t aligned = align_up(bytes);
             bool served = false;
-            if (r.unserved != 0 && r.unserved != aligned) r.unserved = 0;   // (another size: no retry)
+            // (another size from the stage's thread: no retry; another thread's says nothing of it)
+            if (std::this_thread::get_id() == r.thread && r.unserved != 0 && r.unserved != aligned) r.unserved = 0;
             const auto to_end_before = r.cursor->to_end();
             if (std::this_thread::get_id() != r.thread) {
                 ++r.counts.other_thread;   // (the cursor is the stage thread's: another thread's is the pool's)
@@ -3711,8 +3726,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     if (pool_id != PoolId{}) {
         const auto pit = private_pools_.find(pool_id);
         if (pit == private_pools_.end() || pit->second.generation != pool_generation ||
-            pit->second.use_count == 0) {
-            // The routing owner closed during the unlocked VMM allocation.
+            pit->second.use_count == 0 || (making && making->retired)) {
+            // The routing owner closed during the unlocked VMM allocation (or, E23 step 9, the stage's offsets
+            // were closed meanwhile: the region it was making is ended).
             // No tensor or stream has seen this span, so return it directly.
             (void)space_.release_span(s);
             stream_uses_.erase(s.base);
@@ -3846,6 +3862,8 @@ void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
                 //  freed under that stream's work, and serves no more)
                 r.failed = true;
                 quarantine_locked_(r.span);
+                if (const auto block = pool_blocks_.find(r.span.base); block != pool_blocks_.end())
+                    block->second.quarantined = true;
             }
         }
         ++sstats_.recorded;
@@ -4511,6 +4529,23 @@ DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     if (lane >= kMaxLanes) return {};
     DrainReport r;
+    // (E23 step 9: each region block's live sub-spans, by the block's address)
+    std::unordered_map<std::uintptr_t, DrainReport> region_holds;
+    try {
+        for (const auto& [address, span] : region_spans_) {
+            (void)address;
+            auto& held = region_holds[span.region->span.base];
+            if (span.published) {
+                held.published_bytes += span.bytes;
+                ++held.published_blocks;
+            } else {
+                held.residual_bytes += span.bytes;
+                ++held.residual_blocks;
+            }
+        }
+    } catch (...) {
+        region_holds.clear();   // (an index that cannot be made: the region blocks are read as any block)
+    }
     for (const auto& [base, info] : lane_live_) {
         (void)base;
         if (info.lane != lane) continue;
@@ -4519,25 +4554,20 @@ DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
         // physical pool accounting intact and inspect its actual live flag.
         const auto pooled = pool_blocks_.find(base);
         if (pooled != pool_blocks_.end() && !pooled->second.live) continue;
-        // (E23 step 9: a stage's region block is the pool's capacity, live until the pool retires: what it retains
-        //  is its live sub-spans, tensors of the stage still held)
+        // (E23 step 9: a stage's region block is the pool's capacity: what it retains is its live sub-spans,
+        //  tensors of the stage still held, published or not -- found through the sub-spans, so a region held past
+        //  its pool's end is read the same; one with none live is attached capacity, not a residual)
+        if (const auto held = region_holds.find(base); held != region_holds.end()) {
+            r.published_bytes += held->second.published_bytes;
+            r.published_blocks += held->second.published_blocks;
+            r.residual_bytes += held->second.residual_bytes;
+            r.residual_blocks += held->second.residual_blocks;
+            continue;
+        }
         if (pooled != pool_blocks_.end()) {
             const auto pool = private_pools_.find(pooled->second.pool);
-            if (pool != private_pools_.end() && pool->second.region && pool->second.region->span.base == base) {
-                const auto* region = pool->second.region.get();
-                for (const auto& [address, span] : region_spans_) {
-                    (void)address;
-                    if (span.region.get() != region) continue;
-                    if (span.published) {
-                        r.published_bytes += span.bytes;
-                        ++r.published_blocks;
-                    } else {
-                        r.residual_bytes += span.bytes;
-                        ++r.residual_blocks;
-                    }
-                }
+            if (pool != private_pools_.end() && pool->second.region && pool->second.region->span.base == base)
                 continue;
-            }
         }
         // Ordinary freed-but-unsettled blocks are already on their way out.
         if (info.logical_freed) continue;

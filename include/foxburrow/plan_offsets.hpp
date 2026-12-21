@@ -17,10 +17,10 @@
 
 #include "foxburrow/plan_template.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>

@@ -1399,6 +1399,15 @@ item 6 (the embedder, served only by burrows not yet on this build).
         retirement made private. KEPT FOR 9.6's MEASUREMENT: the region takes the stream of its first matched
         allocation; if that is ever a side stream, the stage's compute goes to the pool (`other_stream`), read in
         9.6 before choosing the compute stream explicitly.
+        AUDIT 2 (the fixes, 2026-12-20 22:xx; no overlap path): MEDIUM the quarantine set on an unrecordable fence
+        stream did not mark the pool block, which could still be cached and reused -- fixed: the block is marked, and
+        free_pool_block_locked_ never caches a quarantined block. LOW-MED a region ended while its block was being
+        made (the VMM allocation unlocks) left an orphan block -- fixed: the block is given back like one whose owner
+        closed. LOW drain_lane read a held region whose pool had let it go as a whole residual -- fixed: region
+        blocks are found through their live sub-spans. LOW a held region's late report read counts the cursor had
+        gone on to -- fixed: snapshot when the region ends. LOW another thread cleared the stage thread's retry
+        mark -- fixed. KEPT: a sub-span's retained resources ride the region block's record to its final release,
+        as every pool block's do (dropping them when the block is cached would free what a stream may still use).
       - 9 CODE, in order (each crossed off as written):
         - [x] 9.1 (WRITTEN 9e3648a3: PlanVariant::draft_sim reads it from the workspace field's Pool atom) a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.

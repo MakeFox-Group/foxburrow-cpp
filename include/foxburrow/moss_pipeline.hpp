@@ -90,6 +90,12 @@ struct MossSettings {
     // the steps; [0, 1] = every step (the release). Off by default: MOSS was
     // released with CFG on every step and no measured interval.
     double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
+    // Whether step `index` of a walk of `steps` steps falls inside the interval (its fraction index / steps; a walk
+    // of no steps, 0): the one test of the sampler, its plan's replay and the forward count.
+    bool guides_step(std::size_t index, std::size_t steps) const {
+        const double fraction = steps > 0 ? static_cast<double>(index) / static_cast<double>(steps) : 0.0;
+        return fraction >= cfg_interval_low && fraction <= cfg_interval_high;
+    }
     // Quantized joint attention in the DiT (see MossDiTImpl::sage).
     bool sage = true;
     // First-Block-Cache step skipping ([moss] fbcache*; fbcache.hpp). Off unless

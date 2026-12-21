@@ -1990,35 +1990,22 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         return rest;
     };
 
-    // The release sampler's schedule and guidance (here: the embeddings below follow them).
-    auto sig = moss_schedule(req, hires);
-    const float cfg = moss_cfg(req);
-    const bool guided = std::abs(cfg - 1.0f) > 1e-3f;
-    const auto settings = moss_settings();
-    // Whether any step of the full walk falls inside the guidance interval: the
-    // two-step replay then runs the negative branch, so its peak holds it.
-    bool any_guided_step = false;
-    for (std::size_t i = 0; guided && i + 1 < sig.size(); ++i) {
-        const double fraction = static_cast<double>(i) / static_cast<double>(sig.size() - 1);
-        if (fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high) any_guided_step = true;
-    }
-    // Every prompt the walk embeds, embedded here, before either sampler, in a run as in a plan's trace: each
+    // Every prompt a walk of `walked` steps embeds, embedded before the walk, in a run as in a plan's trace: each
     // embedding lives for the whole stage either way, the replay walks a few steps only (it must price them all),
-    // and a run that embedded them at its first step walked the text blocks inside the step loop, a walk the
+    // and a run that embedded them at their first use walked the text blocks inside the step loop, a walk the
     // program does not have there -- the offsets cursor took it for the step's own first block walk and every
-    // later match of the step slid one instance (9.6 (c5b')). A scheduled branch embeds its schedule's prompts,
-    // never the prompt as written (its brackets are not text: `pick`); the negative only where a step guides.
-    const auto embed_branch = [&](const std::vector<std::pair<int, std::size_t>>& entries, std::size_t fixed) {
-        if (entries.empty()) (void)conditioning(fixed);
-        for (const auto& entry : entries) (void)conditioning(entry.second);
+    // later match of the step slid one instance (9.6 (c5b')). Exactly the prompts the steps ask for (`pick`,
+    // `composed_at`: a schedule's, never the prompt as written), the negative on the steps `guides` names.
+    const auto embed_walk = [&](int walked, const std::function<bool(int)>& guides) {
+        for (int step = 0; step < walked; ++step) {
+            if (prepared.composable)
+                for (std::size_t k = 0; k < prepared.composable_prompts.size(); ++k)
+                    (void)conditioning(composed_at(k, step));
+            else
+                (void)conditioning(pick(schedule.positive, prepared.positive, step));
+            if (guides(step)) (void)conditioning(pick(schedule.negative, prepared.negative, step));
+        }
     };
-    if (prepared.composable) {
-        for (std::size_t k = 0; k < prepared.composable_prompts.size(); ++k)
-            embed_branch(composed_schedule(k), prepared.composable_prompts[k].second);
-    } else {
-        embed_branch(schedule.positive, prepared.positive);
-    }
-    if (any_guided_step && !distilled_request(req)) embed_branch(schedule.negative, prepared.negative);
 
     if (!references.empty() && distilled_request(req))
         throw JobFailure(ErrorReason::RequestInvalid,
@@ -2031,6 +2018,8 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         const auto held_space = moss_distill_space();
         const auto& space = *held_space;
         const int steps = std::min<int>(schedule.steps, static_cast<int>(space.step_codes.size()));
+        // (no negative branch: the distillation guides itself)
+        embed_walk(steps, [](int) { return false; });
         // The distillation's fp32 time MLP and modulation biases, for this stage.
         MossTimeOverride time;
         {
@@ -2081,6 +2070,18 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     }
 
     // ---- the release sampler (and the flow sampler menu) ----
+    auto sig = moss_schedule(req, hires);
+    const float cfg = moss_cfg(req);
+    const bool guided = std::abs(cfg - 1.0f) > 1e-3f;
+    const auto settings = moss_settings();
+    // (the walk's steps: the sampler evaluates the model at every sigma but the last, zero)
+    const auto walk_steps = sig.size() > 1 ? sig.size() - 1 : std::size_t{0};
+    const auto guides = [&](std::size_t index) { return guided && settings.guides_step(index, walk_steps); };
+    // Whether any step of the full walk falls inside the guidance interval: the
+    // two-step replay then runs the negative branch, so its peak holds it.
+    bool any_guided_step = false;
+    for (std::size_t i = 0; i < walk_steps; ++i) any_guided_step = any_guided_step || guides(i);
+    embed_walk(static_cast<int>(walk_steps), [&](int step) { return guides(static_cast<std::size_t>(step)); });
 
     // The reference pictures: every block's keys and values for them, once
     // (inside the adapter scope: the edit LoRA shapes them as it shapes the rest).
@@ -2167,7 +2168,6 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         int index = 0; double best = 1e300;
         for (int i = 0; i < count; ++i)
             if (const double d = std::abs(sig[static_cast<std::size_t>(i)] - sigma); d < best) { best = d; index = i; }
-        const double fraction = count > 1 ? static_cast<double>(index) / (count - 1) : 0.0;
         torch::Tensor input = x;
         if (inpaint_active) {
             auto noise = fb::randn(fb::shape(inpaint.clean), inpaint_generator, inpaint.clean.options());
@@ -2188,8 +2188,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
             v = dit->forward(input, timestep, conditioning(pick(schedule.positive, prepared.positive, index)),
                              {}, nullptr, refs);
         }
-        const bool apply_cfg = meta ? any_guided_step
-            : guided && fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high;
+        const bool apply_cfg = meta ? any_guided_step : guides(static_cast<std::size_t>(index));
         if (meta && index == 0 && !scheduled_replayed) {
             // (see `unreached`: the prompts a schedule changes to after the steps the replay walks)
             scheduled_replayed = true;
@@ -2346,10 +2345,8 @@ std::uint64_t denoise_forwards(const GenerateParams& request, bool hires) {
     std::uint64_t guided_steps = 0;
     if (guided) {
         const auto settings = moss_settings();
-        for (std::uint64_t i = 0; i < steps; ++i) {
-            const double fraction = static_cast<double>(i) / static_cast<double>(steps);
-            if (fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high) ++guided_steps;
-        }
+        for (std::uint64_t i = 0; i < steps; ++i)
+            if (settings.guides_step(i, steps)) ++guided_steps;
     }
     return steps * branches + guided_steps;
 }

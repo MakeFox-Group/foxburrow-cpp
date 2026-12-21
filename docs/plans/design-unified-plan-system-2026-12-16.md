@@ -2324,7 +2324,16 @@ set is now the walk's exactly, in both: a scheduled branch embeds its schedule's
 written (the trace embedded that too: it is never used, `pick`), and the negative only where a step guides
 (any_guided_step; the trace's predicate was cfg != 1, which priced a negative no step uses). The guidance
 computation moved up to serve it (sig, cfg, guided, settings, any_guided_step: unchanged). NEXT: build, glucose,
-moss_dit_sample conflicts expected 0 at both signatures.
+moss_dit_sample conflicts expected 0 at both signatures. AUDIT (d10e1b6f, sonnet): no finding above LOW. LOW-1 (the
+distilled walk takes min(schedule steps, its step codes): scheduled prompts past it were embedded unused) and LOW-3
+(the negative's up-front predicate and the run's per-step one were two copies that could drift): FIXED together --
+`embed_walk(walked, guides)` embeds exactly what a walk of `walked` steps asks for (pick / composed_at per step, the
+negative where `guides(step)`), called by each sampler before its loop with its own walk (the distilled one with
+its clamped steps and no negative; the release one with sig's steps); the interval test is ONE function,
+MossSettings::guides_step(index, steps), used by the release walk's `guides` (any_guided_step, the run's
+apply_cfg, the embedding) and by denoise_forwards (a third copy before). LOW-2 (a distilled request with references
+embedded before its rejection): FIXED, the release sampler's schedule and guidance are computed in its own section
+again, and no embedding precedes either rejection. NITs: the stray line went with the move.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

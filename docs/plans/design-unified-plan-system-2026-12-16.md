@@ -2459,6 +2459,15 @@ the next H3 streamed reading (skipped, conflicts). LOW -- an unmatched allocatio
 ops under the arena's lock: ~10k ops, tens of microseconds a call, at most tens of milliseconds a stage before its
 first match (the streamed H3 text's load); accepted, read if a stage's plan_ms or start shows it. LOW -- the design
 file's 12-19 window text: FIXED (9b).
+AUDIT 2 (4b492efa, sonnet): no HIGH. MEDIUM -- the served-loop fixed point ran in the cursor's constructor at
+every stage start, under the kept set's mutex on a kept hit (~0.3-1 ms on a MOSS DiT program): FIXED, computed once
+with the offsets (mark_served_loops, StageOffsets::loop_served, counted in host_bytes); the cursor reads it. LOW --
+the order comment was backwards (a nested loop's node follows its parent's): FIXED, the pass runs from the last
+node, settling nested loops first. LOW -- an own loop of only zero-byte sites is now passed and, entered by a run,
+walked detached: `detached` can count such loops (no allocation planned in them: no match changes). LOW -- an
+unmatched allocation's scan past other simulations' ops is unbounded under the arena's lock: accepted as above.
+NIT (no unit test of the cursor): the arena-free cursor could be unit-tested on a stored program -- owed with the
+plan_eval_bench --offsets replay, which walks the same code.
 READ (plan_eval_bench --offsets/--sites on the stored key c2732ef9..., 12-21 15:0x): draft 0 (resident) serves
 sim 1 -- the load AND the forward (2,726 rules, 6,145 instances; h3_resource_plan.cpp's `trace` scope), so the
 load's scratch IS planned in the cursor's simulation; draft 1/2 (streamed) serve sim 2 (forward_trace: 1,326 rules,

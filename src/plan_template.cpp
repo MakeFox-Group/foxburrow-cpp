@@ -2452,6 +2452,7 @@ EvaluationResult PlanVariant::evaluate_core(std::span<const std::int64_t> bindin
         made->site_bytes.assign(program_.sites.size(), 0);
         for (std::uint32_t site = 0; site < program_.sites.size(); ++site)
             if (program_.sites[site].sim == *offsets_sim) made->site_bytes[site] = aligned_bytes(site);
+        mark_served_loops(program_, *made);
         made->loop_counts.assign(program_.loops.size(), -1);
         for (std::size_t l = 0; l < program_.loops.size(); ++l) {
             const auto count = program_.loops[l].count;

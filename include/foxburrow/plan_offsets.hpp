@@ -127,8 +127,14 @@ struct StageOffsets {
     OffsetPlan plan;
     std::vector<std::size_t> site_bytes;     // per program site (0: another simulation's)
     std::vector<std::int64_t> loop_counts;   // per loop node (-1: not reached at these bindings, or unreadable)
+    // (per loop node: whether its bodies, nested loops' included, hold one of the simulation's allocations with bytes
+    //  -- the simulation's own loop, which the cursor's scan stops at and walk_loop enters; another simulation's, or
+    //  one of only zero-byte sites, is passed (entered by a run: walked through detached, nothing planned in it))
+    std::vector<char> loop_served;
     std::size_t host_bytes() const noexcept; // (its own memory: the kept set's bound)
 };
+// Sets `offsets.loop_served` from `program` and `offsets.site_bytes` (made once with the offsets, never per run).
+void mark_served_loops(const Program& program, StageOffsets& offsets);
 
 class StageCursor;
 
@@ -268,9 +274,6 @@ private:
     std::shared_ptr<const PlanVariant> variant_;
     std::shared_ptr<const StageOffsets> offsets_;
     std::vector<Frame> frames_;   // root first
-    // (per loop node: whether its bodies, nested loops' included, hold one of the simulation's allocations -- the
-    //  simulation's own loop, which the scan stops at and walk_loop enters; another simulation's is passed)
-    std::vector<char> loop_served_;
     std::vector<std::int64_t> passes_;
     std::atomic<bool> lost_{false};
     std::string lost_why_;   // (written once, before lost_ is set)

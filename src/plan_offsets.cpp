@@ -1010,7 +1010,7 @@ void OffsetChecker::release(std::size_t offset, std::size_t bytes) noexcept {
 
 std::size_t StageOffsets::host_bytes() const noexcept {
     std::size_t n = sizeof(*this) + site_bytes.capacity() * sizeof(std::size_t) +
-                    loop_counts.capacity() * sizeof(std::int64_t) +
+                    loop_counts.capacity() * sizeof(std::int64_t) + loop_served.capacity() +
                     plan.loops.capacity() * sizeof(OffsetPlan::LoopLaid) +
                     plan.rules.capacity() * sizeof(std::vector<OffsetRule>);
     for (const auto& site : plan.rules) {
@@ -1158,25 +1158,30 @@ StageCursor::StageCursor(std::shared_ptr<const PlanVariant> variant, std::shared
     : variant_(std::move(variant)), offsets_(std::move(offsets)) {
     if (!variant_ || !offsets_) throw std::logic_error("plan offsets: a cursor with no program or no offsets");
     frames_.push_back(Frame{kRoot, 0, 0, 0});
-    // (each loop's: one of the simulation's allocations with bytes in its bodies or its nested loops'; a loop's
-    //  bodies are made before its own Loop op is read, so a pass over the loops from the last settles nested ones
-    //  first -- or, for any order, a fixed point)
-    const auto& p = variant_->program();
-    loop_served_.assign(p.loops.size(), 0);
+    if (offsets_->loop_served.size() != variant_->program().loops.size())
+        throw std::logic_error("plan offsets: the offsets' served loops are not the program's");
+}
+
+void mark_served_loops(const Program& p, StageOffsets& offsets) {
+    // (a nested loop's node is numbered after its parent's -- the compiler takes the node, then compiles its
+    //  bodies -- so a pass from the last node settles every nested loop before its parent; the fixed point makes
+    //  any order right, at one confirming pass)
+    auto& served = offsets.loop_served;
+    served.assign(p.loops.size(), 0);
     for (bool changed = true; changed;) {
         changed = false;
-        for (std::size_t l = 0; l < p.loops.size(); ++l) {
-            if (loop_served_[l]) continue;
+        for (auto l = p.loops.size(); l-- > 0;) {
+            if (served[l]) continue;
             for (const auto body : p.loops[l].bodies) {
                 for (const auto& op : p.bodies.at(body)) {
-                    const bool own = op.kind == ProgramOp::Kind::Alloc ? offsets_->site_bytes.at(op.a) != 0
-                                   : op.kind == ProgramOp::Kind::Loop && loop_served_.at(op.a);
+                    const bool own = op.kind == ProgramOp::Kind::Alloc ? offsets.site_bytes.at(op.a) != 0
+                                   : op.kind == ProgramOp::Kind::Loop && served.at(op.a);
                     if (!own) continue;
-                    loop_served_[l] = 1;
+                    served[l] = 1;
                     changed = true;
                     break;
                 }
-                if (loop_served_[l]) break;
+                if (served[l]) break;
             }
         }
     }
@@ -1253,7 +1258,7 @@ std::uint64_t StageCursor::planned_from(const Frame& f, bool to_loop) const {
     std::uint64_t n = 0;
     for (auto j = static_cast<std::size_t>(f.op); j < ops.size(); ++j) {
         const auto& op = ops[j];
-        if (to_loop && op.kind == ProgramOp::Kind::Loop && loop_served_.at(op.a)) break;
+        if (to_loop && op.kind == ProgramOp::Kind::Loop && offsets_->loop_served.at(op.a)) break;
         // (an instance of this simulation with bytes: a zero-byte site is no allocation the arena sees)
         if (op.kind == ProgramOp::Kind::Alloc && p.sites.at(op.a).sim == offsets_->plan.sim &&
             offsets_->site_bytes.at(op.a) != 0)
@@ -1279,7 +1284,7 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) n
         for (auto j = static_cast<std::size_t>(f.op); j < ops.size() && scanned < kWindow; ++j) {
             const auto& op = ops[j];
             // (the simulation's own loop owns what follows; another simulation's is passed)
-            if (op.kind == ProgramOp::Kind::Loop && loop_served_.at(op.a)) break;
+            if (op.kind == ProgramOp::Kind::Loop && offsets_->loop_served.at(op.a)) break;
             if (op.kind != ProgramOp::Kind::Alloc || p.sites.at(op.a).sim != offsets_->plan.sim) continue;
             const auto bytes = offsets_->site_bytes.at(op.a);
             if (bytes == 0) continue;
@@ -1333,7 +1338,7 @@ void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
     const auto next_named = [&](std::size_t from) {
         auto j = from;
         // (the simulation's own loops only: another simulation's loop of the same name is not the run's)
-        while (j < ops.size() && !(ops[j].kind == ProgramOp::Kind::Loop && loop_served_.at(ops[j].a) &&
+        while (j < ops.size() && !(ops[j].kind == ProgramOp::Kind::Loop && offsets_->loop_served.at(ops[j].a) &&
                                    p.loops.at(ops[j].a).name == name))
             ++j;
         return j;

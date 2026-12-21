@@ -1215,7 +1215,7 @@ std::uint64_t StageCursor::planned_from(const Frame& f, bool to_loop) const {
 }
 
 std::optional<std::size_t> StageCursor::match(std::size_t aligned) noexcept {
-    if (lost() || detached_) return std::nullopt;
+    if (lost() || nest_ > 0) return std::nullopt;
     try {
         auto& f = frames_.back();
         if (f.body == kNoIndex) {
@@ -1254,16 +1254,9 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned) noexcept {
     }
 }
 
-void StageCursor::leave_pass(const std::string& why) {
-    if (frames_.size() < 2) return lose(why);
-    detached_ = true;
-    nest_ = 0;
-    detached_count_.fetch_add(1, std::memory_order_relaxed);
-}
-
 void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
     if (lost()) return;
-    if (detached_) {
+    if (nest_ > 0) {
         ++nest_;
         return;
     }
@@ -1273,17 +1266,28 @@ void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
     const auto& ops = p.bodies.at(f.body);
     // (the body's next loop of this name: a loop of another name before it is one the run did not make -- work
     //  the trace did that the run took elsewhere, a cache -- and its planned instances are skipped)
-    //  (the first of that name: a run's count may differ from its plan's, so a count says nothing of which)
-    auto j = static_cast<std::size_t>(f.op);
-    while (j < ops.size() && !(ops[j].kind == ProgramOp::Kind::Loop && p.loops.at(ops[j].a).name == name)) ++j;
-    if (j == ops.size()) {
-        leave_pass("loop " + name + " entered where its body has no loop of that name left");
-        if (detached_) nest_ = 1;   // (this loop, the run's own: its end is not the planned loop's)
+    //  (the first of that name, a run's count may differ from its plan's; but a later one of that name whose
+    //  planned count is the run's, where the first's is not, is the one: the first is a loop the run did not make)
+    const auto next_named = [&](std::size_t from) {
+        auto j = from;
+        while (j < ops.size() && !(ops[j].kind == ProgramOp::Kind::Loop && p.loops.at(ops[j].a).name == name)) ++j;
+        return j;
+    };
+    auto j = next_named(f.op);
+    if (j < ops.size() && offsets_->loop_counts.at(ops[j].a) != passes)
+        for (auto later = next_named(j + 1); later < ops.size(); later = next_named(later + 1))
+            if (offsets_->loop_counts.at(ops[later].a) == passes) {
+                j = later;
+                break;
+            }
+    // (no loop of that name left, or one the plan gives no pass where the run makes some: a loop of the run's
+    //  own, walked through)
+    if (j == ops.size() || (offsets_->loop_counts.at(ops[j].a) <= 0 && passes > 0)) {
+        nest_ = 1;
+        detached_count_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     const auto node = ops[j].a;
-    if (offsets_->loop_counts.at(node) <= 0 && passes > 0)
-        return lose("loop " + name + " runs " + std::to_string(passes) + " passes, the offsets' none");
     skipped_.fetch_add(planned_from(f, true), std::memory_order_relaxed);
     f.op = static_cast<std::uint32_t>(j + 1);
     frames_.push_back(Frame{kNoIndex, 0, node, passes});
@@ -1291,11 +1295,7 @@ void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
 }
 
 void StageCursor::walk_pass(std::int64_t pass) {
-    if (lost()) return;
-    if (detached_) {
-        if (nest_ > 0) return;   // (a pass of a loop the run opened while detached)
-        detached_ = false;       // (the planned loop's next pass: the walk resumes on it)
-    }
+    if (lost() || nest_ > 0) return;   // (a pass of a loop of the run's own)
     if (frames_.size() < 2) return lose("a pass begun with no loop open");
     auto& f = frames_.back();
     const auto& loop = variant_->program().loops.at(f.loop);
@@ -1325,12 +1325,9 @@ std::int64_t StageCursor::planned_pass(const ProgramLoop& loop, std::int64_t pas
 
 void StageCursor::walk_end() {
     if (lost()) return;
-    if (detached_) {
-        if (nest_ > 0) {
-            --nest_;   // (a loop the run opened while detached)
-            return;
-        }
-        detached_ = false;   // (the planned loop ends: the walk resumes after it)
+    if (nest_ > 0) {
+        --nest_;   // (a loop of the run's own ends: at 0 the walk resumes where it was)
+        return;
     }
     if (frames_.size() < 2) return lose("a loop ended with none open");
     skipped_.fetch_add(planned_from(frames_.back(), false), std::memory_order_relaxed);

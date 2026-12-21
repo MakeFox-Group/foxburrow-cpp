@@ -1455,6 +1455,16 @@ item 6 (the embedder, served only by burrows not yet on this build).
         (c3) OPEN: MOSS dit_sample matched 0 of 6,300-89,857 allocations with skipped 0 and no loop seen by the
         cursor on every run: ba17d426 counts the loops and passes plan_repeat tells it, to read whether its hooks
         reach it.
+        (c3) READ (12-20 22:3x, ba17d426's counts): two kinds of MOSS dit_sample run -- (i) 6,300-10,318 allocations
+        with no loop told to the cursor at all: a path that makes no plan_repeat (the traced loops absent at run:
+        to read which; no region is made, nothing is lost); (ii) 50-step runs, 235 loops and 2,768 passes told,
+        lost at "loop blocks entered where its body has no loop of that name left": the first-block cache decides per
+        step from the data whether a step runs its blocks, so a folded step's run differs from its planned body.
+        FIXED c9608d14 then (its audit: MEDIUM the count tiebreak lost by 98f704d3, LOW a root-level run loop still
+        lost) c-next: a loop the planned body lacks (or plans no pass of) is the run's own and is walked THROUGH --
+        its passes and ends counted, its allocations the pool's, and when it ends the walk resumes where it was, at
+        the root as in a pass; of several loops of the entered name the first, unless a later one's planned count is
+        the run's and the first's is not.
         (c4) OPEN: conflicts' first instances are two 512-byte aten::empty sites planned at one offset (moss_vae_decode
         sites 364/365, moss_hires_encode 16/17): the run keeps the first longer than its program -- to read.
       - 9 CODE, in order (each crossed off as written):

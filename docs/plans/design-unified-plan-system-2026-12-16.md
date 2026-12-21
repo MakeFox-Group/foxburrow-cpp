@@ -1318,7 +1318,30 @@ item 6 (the embedder, served only by burrows not yet on this build).
         an SDXL job, which is most of the traffic, and its keys repeat; so offsets made for a run are kept for the
         keys that run, bounded in bytes, beside the proven-key set (the memo's 4,096 answers are not all run: only
         run keys pay memory).** The bound and its eviction are settled when 9.2 is written (the store's own byte
-        bound, plan_disk_cache_gib, is the convention to follow: no fixed count). AUDIT (5dae4988): running.
+        bound, plan_disk_cache_gib, is the convention to follow: no fixed count). AUDIT 1 (5dae4988): nothing can
+        corrupt offsets (exactness, tree bounds, CSR counts, the zero-byte rule, the merge's tie order and the memo
+        verified); LOW: an inverted span unguarded before the axis array, the memo flag set before its build;
+        fixed 3de95364. AUDIT 2 (3de95364): no defect; a comment's bound corrected 44294277.
+      - **9.1's READING (12-20 21:xx): which simulation a draft runs.** finish_body sets a draft's
+        workspace_reuse_bytes to its body's Pool atom (AtomRef{Pool, body}; a trace body's index is a site's `sim`).
+        So a draft's simulation is READ from that field's expression: a bare Atom of kind Pool of a capturing
+        simulation names it; anything else names none (no offsets: the stage runs on the pool, counted
+        `offsets.run.unnamed`). This follows copies: H3's streamed alternative takes its workspace fields from
+        the streamed forward's draft (h3_resource_plan.cpp `modes`), so it names that forward's simulation, the one
+        its run makes. Plans combined after evaluation (text_embed_plan's forwards in one stage, job.cpp; the
+        tagger's grid merge) have no one simulation: a combination drops the source (written where they merge),
+        and the run-side check below catches any merge not found.
+      - **DECISION 9h (12-20 21:xx): the run checks itself; the per-key proof goes.** The region keeps its live
+        sub-spans (offset -> bytes, as OffsetChecker does); a matched allocation whose planned range meets a live one
+        is served from the pool instead, counted (`offsets.run.conflicts`) and said at error: a defect read like a
+        discard, never a reuse. This proves the run that happens, which the per-key every-pass replay (9a) only
+        predicts: a planner defect, a run that frees later than its program (a reference kept longer), a plan
+        changed after its answer, all become a counted conflict instead of corruption. The per-key proof would put
+        the every-pass replay (H3 decode 850 ms, SDXL denoise 300 ms) on each new key's stage start; it is dropped.
+        The daemon's checks (one per variant, every settle check) stay as the measurement they are. A plan whose
+        workspace_reuse_bytes differs from the answer's (changed after it) takes no offsets (`offsets.run.changed`).
+        Cost: one ordered-map insert and erase per matched allocation (SDXL denoise 57k, the H3 decode 1.09M
+        instances a stage), on a pooled allocator.
       - 9 CODE, in order (each crossed off as written):
         - [ ] 9.1 a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.

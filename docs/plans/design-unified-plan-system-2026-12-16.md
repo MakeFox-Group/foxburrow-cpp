@@ -1828,6 +1828,16 @@ answers in this window: vae_decode 481 of 4,421, moss_vae_decode 191 of 3,825, v
 store refilling after the restart. No item closed: the restarts of this round of E23 work keep each window short;
 the readings after step 9's build, on one daemon for hours, decide items 3-12.
 
+**P3 READING 12-20 21:1x local (glucose on f58354d6 since 18:27, 2 h 50 min unbroken).** settle_checks 17,579,
+differences 0, refusals 0, errors 0; offset checks 17,723, errors 0; evaluations 32,802, memo hits 82,403, traces
+9,928. **Discards: 0** on every op; 0 `[plan]` warning or error lines. Template answer share since the 20th:
+tagger 100%, moss_dit_sample 98%, moss_dit_sample_hires 94%, moss_text_encode 93%, moss_hires_encode 84%,
+moss_vae_decode 82%, ltx_text_encode 80%, ltx_connect 79%, moss_init_latent 79%, vae_encode 60%, vae_decode 54%,
+rrdb 49%, denoise_base 44%, h3 ops 25-46%, text_encode 14%, cohort ops 0% (no variant yet). Traces are still
+R3 coverage ("a symbol's range", "a division entry") and "no variant yet" on the sizes this window met first, plus
+the periodic checks (vae_decode 303, vae_encode 145, rrdb 77): coverage still filling, not settled. No item closed;
+the next reading follows step 9's build (9.6), on one daemon for hours.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

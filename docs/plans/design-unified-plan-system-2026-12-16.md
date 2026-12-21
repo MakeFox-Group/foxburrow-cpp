@@ -1994,6 +1994,14 @@ settle_checks 7,267, differences 0, refusals 0, errors 0. **Discards: 0** on eve
 lines. Traces refilling on the new build id (moss_vae_decode 686, vae_decode 274, moss_dit_sample 120 since the
 store's reset; negative per-hour figures are the counters' reset at restart). No item closed: (c5b)'s fix is the
 next build, so the settling window starts after it.
+**P3 READING 12-21 07:2x local (glucose restarted seven times since 05:3x for (c5b)/(c5b'): f9d44b90 .. 771e4e5a,
+two of them one-boot plan_trace_dir captures; the current boot minutes old).** settle_checks 0 (counters reset with
+the boot), differences 0, refusals 0, errors 0. **Discards: 0**: no `template discarded` and no `[plan]` error line in
+any of today's 25 boot logs (the last discards on record are 12-20 13:08, ltx_dit_sample 720x1080x73 "variant limit",
+already read). Per-op trace rates cannot be read across seven restarts in one hour (each new build id empties the
+store and the counters); the snapshot holds only h3_image_encode (1 trace) and the tagger (5,040 answers, 100%
+template). No item closed: the settling window is a stretch of hours on one build, which starts once (c5b') is
+fixed and glucose stays on one binary.
 **9.6 SHADOW READING (same window, GET /plan offsets.run per op):** FOLLOWING THEIR PLANS (0 conflicts, 0 lost):
 h3_vae_decode (18 stages, 11,829,924 matched, 72 run-only), h3_dit_sample (1,743,467 / 193), ltx_dit_sample
 (4,446,184 / 141), denoise_base (703,337 / 941), denoise_hires, text_encode, vae_decode, vae_encode, rrdb (64,643 /

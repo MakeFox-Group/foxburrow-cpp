@@ -3090,14 +3090,15 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
                             "run_only={} run_only_peak_mib={:.1f} skipped={} other_stream={} other_thread={} "
-                            "fenced={} conflicts={} unplanned={} inputs={} unscoped_inputs={} held={} "
+                            "fenced={} conflicts={} unplanned={} inputs={} unscoped_inputs={} off_program={} held={} "
                             "region_refused={} folded={} detached={} loops={} passes={} failed={} lost={}{}",
                             device_, r.family,
                             r.op, static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
                             r.to_end_at_end - r.to_end_before, c.run_only,
                             static_cast<double>(c.run_only_peak_bytes) / 1048576.0, c.skipped, c.other_stream,
-                            c.other_thread, c.fenced, c.conflicts, c.unplanned, c.inputs, c.unscoped_inputs, c.held,
-                            c.region_refused, c.folded, r.cursor->detached(), r.cursor->loops_entered(),
+                            c.other_thread, c.fenced, c.conflicts, c.unplanned, c.inputs, c.unscoped_inputs,
+                            c.off_program, c.held, c.region_refused, c.folded, r.cursor->detached(),
+                            r.cursor->loops_entered(),
                             r.cursor->passes_begun(),
                             r.failed ? 1 : 0, c.lost,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict,
@@ -3574,9 +3575,13 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             auto& r = *pit->second.region;
             const std::size_t aligned = align_up(bytes);
             bool served = false;
-            // (a stage input arriving: matched to the program's input sites only, StageCursor::match)
-            const bool input = foxburrow::plan::StageInputScope::active();
-            const bool program = std::this_thread::get_id() == r.thread;
+            // (a stage input arriving: matched to the program's input sites only, StageCursor::match; work outside the
+            //  traced program: never matched, the cursor's state untouched)
+            using foxburrow::plan::StageAllocation;
+            const auto kind = foxburrow::plan::StageAllocationScope::current();
+            const bool input = kind == StageAllocation::Input;
+            const bool off = std::this_thread::get_id() == r.thread && kind == StageAllocation::OffProgram;
+            const bool program = std::this_thread::get_id() == r.thread && !off;
             walked = program;
             if (program && input) ++r.counts.inputs;
             // (this allocation is the pending match's retry: the same size and kind, from the stage's thread)
@@ -3590,6 +3595,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             bool shadowed = false, arrived = false;
             if (std::this_thread::get_id() != r.thread) {
                 ++r.counts.other_thread;   // (the cursor is the stage thread's: another thread's is the pool's)
+            } else if (off) {
+                ++r.counts.off_program;
             } else if (retry) {
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
                 shadowed = r.shadow_pending;   // (a shadow placement's retry: still that placement)
@@ -3699,7 +3706,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     r.unserved_input = input;
                 }
             }
-            if (!served && !shadowed && !arrived) ++r.counts.run_only;
+            if (!served && !shadowed && !arrived && !off) ++r.counts.run_only;
         }
     }
 
@@ -3746,10 +3753,13 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             block.stream = stream;
             ++pool.live_blocks;
             if (pool.region) {
-                if (!shadow_place_locked_(*pool.region, pool.region, block.span.base))
+                // (work outside the traced program is no measured placement and no retry: the cursor's state stays)
+                const bool off = foxburrow::plan::StageAllocationScope::current() ==
+                                 foxburrow::plan::StageAllocation::OffProgram;
+                if (off || !shadow_place_locked_(*pool.region, pool.region, block.span.base))
                     pool.region->note_run_only(block.span.bytes);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
-                if (std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
+                if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
             note_run_allocation_locked_(pool, reuse_asked, block.span, walked);
             out.fail = VmmSpace::Fail::ok;
@@ -4006,9 +4016,12 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             pool.blocks.insert(s.base);
             ++pool.live_blocks;
             if (pool.region && !making) {
-                if (!shadow_place_locked_(*pool.region, pool.region, s.base)) pool.region->note_run_only(s.bytes);
+                const bool off = foxburrow::plan::StageAllocationScope::current() ==
+                                 foxburrow::plan::StageAllocation::OffProgram;
+                if (off || !shadow_place_locked_(*pool.region, pool.region, s.base))
+                    pool.region->note_run_only(s.bytes);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
-                if (std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
+                if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
             note_run_allocation_locked_(pool, align_up(bytes), s, walked);
         } catch (...) {

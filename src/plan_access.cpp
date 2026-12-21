@@ -465,7 +465,7 @@ at::Tensor prepared_input(const at::Tensor& host, const at::Device& device, cons
 
 at::Tensor arriving_input(const at::Tensor& host, const at::Device& device) {
     // (the run side of meta_input: an input arriving, matched to the program's input site)
-    const foxburrow::plan::StageInputScope arriving;
+    const foxburrow::plan::StageAllocationScope arriving(foxburrow::plan::StageAllocation::Input);
     return foxburrow::transfer_prepared_tensor(host, device);
 }
 

@@ -8405,6 +8405,7 @@ void handle_one_request(
                                           {"run_only_peak_mib", static_cast<double>(r.run_only_peak_bytes) / 1048576.0},
                                           {"lost", r.lost}, {"conflicts", r.conflicts}, {"unplanned", r.unplanned},
                                           {"inputs", r.inputs}, {"unscoped_inputs", r.unscoped_inputs},
+                                          {"off_program", r.off_program},
                                           {"other_stream", r.other_stream}, {"other_thread", r.other_thread},
                                           {"fenced", r.fenced}, {"held", r.held},
                                           {"region_refused", r.region_refused}, {"folded", r.folded},

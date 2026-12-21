@@ -10,6 +10,7 @@
 #include "foxburrow/pixel_encoding.hpp"
 #include "foxburrow/ascii_case.hpp"
 #include "foxburrow/moss_pipeline.hpp"
+#include "foxburrow/plan_offsets.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/anima_image.hpp"
 #include "foxburrow/plan_access.hpp"
@@ -1648,7 +1649,10 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
         // this lane): its master is pulled from it as the merge would have.
         // (A planning replay holds a shape DiT: nothing is published from it.)
         if (merge && !impl_->device.is_meta()) {
-            publish_merged_dit(prepared, *pending, master, list_merge_modules(), *impl_->dit);
+            {
+                const plan::StageAllocationScope merging(plan::StageAllocation::OffProgram);
+                publish_merged_dit(prepared, *pending, master, list_merge_modules(), *impl_->dit);
+            }
             retire_merge_scratch();
         }
         return impl_->dit;
@@ -1710,6 +1714,8 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
                     if (!full && !device.is_meta())
                         throw std::logic_error("MOSS LoRA bake of " + baked_key->ref.label +
                                                " has no full-precision source to merge into");
+                    // (the merge is the stage's work outside its traced program: never walked on the plan's offsets)
+                    const plan::StageAllocationScope merging(plan::StageAllocation::OffProgram);
                     merge_dit(*model, *factors, modules, full.get(), device);
                 }
                 return;
@@ -1744,7 +1750,10 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
     // The merged copy's master pulled back to the host (a no-op when another
     // lane or card already published it).
     if (merge && !impl_->device.is_meta()) {
-        publish_merged_dit(prepared, *pending, master, merge_modules, *impl_->dit);
+        {
+            const plan::StageAllocationScope merging(plan::StageAllocation::OffProgram);
+            publish_merged_dit(prepared, *pending, master, merge_modules, *impl_->dit);
+        }
         retire_merge_scratch();
     }
     spdlog::info("[moss-dit-plan] job={} representation={} weights={} depth={} cuda={}",

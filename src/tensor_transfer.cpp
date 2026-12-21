@@ -36,7 +36,7 @@ torch::Tensor copy_stage_tensor(const torch::Tensor& input, torch::Device destin
         return input;
     }
     // (a stage input arriving: its copy is no allocation of the stage's program, plan_offsets.hpp)
-    const plan::StageInputScope arriving;
+    const plan::StageAllocationScope arriving(plan::StageAllocation::Input);
     // A contiguous same-dtype transfer uses the allocator's explicit peer-copy
     // primitive. It cannot select a strided peer-reading kernel against VMM
     // mappings that only grant kernel access to their owning card.

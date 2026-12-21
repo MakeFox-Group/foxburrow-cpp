@@ -2479,6 +2479,19 @@ h3_audio_decode run_only 2,220 -> 5 (its "no plan walk" item: it was this defect
 (skipped 836 -> 800), denoise_hires 64 -> 13, h3_image_encode 17 -> 6 (skipped 12 -> 0). Not yet seen on this build:
 a streamed h3_text_encode run (expected matched ~5,200). Still matched 0: moss_dit_sample's 6,300 / 8,514 run_only
 runs (2+2 of 11) -- the next item.
+**(c7'') MOSS DiT matched-0 runs = the LoRA bake's merge (12-21 15:1x).** The moss_dit_sample run lines with
+matched 0, run_only 6,300 / 8,514, loops 0 come at the `[moss-dit-plan]` line's instant, each job then has a second
+line (the sampler, matched ~75,600): the merge (moss_pipeline.cpp merge_dit, then publish_merged_dit) runs in the
+stage's execution pool before the first forward and retire_merge_scratch closes that pool (the sampling opens a
+fresh one). By design the plan holds the larger of the merge's working set and the sampling's peak and its trace
+replays a shape DiT (no merge in the program): the merge's allocations are not the program's, yet the cursor took
+them as run-only. FIX, one mechanism for every "not the program's own" allocation (owner rule: generalise, not a
+sibling): plan::StageInputScope becomes plan::StageAllocationScope(kind) -- Input (matched to input sites only, as
+before) or OffProgram (never matched, never run-only, the cursor's retry/shadow state untouched; counted
+`off_program`: StageRunCounts, the run line, GET /plan offsets.run) -- the merge and the pull-back inside
+OffProgram. Files: plan_offsets.hpp/.cpp, cuda_arena.cpp, http_server.cpp, tensor_transfer.cpp, plan_access.cpp,
+moss_pipeline.cpp. Expected: those lines read matched 0, run_only 0, off_program 6,300 / 8,514. (The merge's pool
+counts as the stage's first region, `stages`; the sampler's region after it is the same stage's second: unchanged.)
 READ (plan_eval_bench --offsets/--sites on the stored key c2732ef9..., 12-21 15:0x): draft 0 (resident) serves
 sim 1 -- the load AND the forward (2,726 rules, 6,145 instances; h3_resource_plan.cpp's `trace` scope), so the
 load's scratch IS planned in the cursor's simulation; draft 1/2 (streamed) serve sim 2 (forward_trace: 1,326 rules,

@@ -304,21 +304,30 @@ void set_stage_cursor(std::weak_ptr<StageCursor> cursor) noexcept;
 void stage_cursor_begin_loop(const std::string& name, std::int64_t passes) noexcept;
 void stage_cursor_begin_pass(std::int64_t pass) noexcept;
 void stage_cursor_end_loop() noexcept;
-// A stage's input arriving: the run side of a plan's fb::meta_input -- copy_stage_tensor's destination (the bus's
-// take, the input cache's re-copy) and fb::prepared_input's upload. The cursor matches an allocation made inside a
-// scope to the program's input sites only (StageCursor::match); an input with no input site in the cursor's
-// simulation (a trace whose inputs are another simulation's, the MOSS decode's) is the pool's. Each is counted
-// `inputs` (allocation calls, a retry counted again) (9.6 (c5e)/(c5f): a MOSS decode whose DiT ran on the other
-// card took the mul's planned range with its latent's copy, 775-3,947 conflicts a run).
-// An upload a trace makes itself outside meta_input (a CPU tensor's traced .to) is a program allocation, never in
-// a scope (the withdrawn global scope of da822025). RAII, nesting, on the allocating thread.
-class StageInputScope {
+// What a stage thread's allocation is to its program, when it is not the program's own (StageAllocationScope; RAII,
+// nesting -- the innermost wins -- on the allocating thread):
+// - Input: a stage input arriving, the run side of a plan's fb::meta_input -- copy_stage_tensor's destination (the
+//   bus's take, the input cache's re-copy) and fb::prepared_input's upload. The cursor matches it to the program's
+//   input sites only (StageCursor::match); with no input site in the cursor's simulation (a trace whose inputs are
+//   another simulation's, the MOSS decode's) it is the pool's. Counted `inputs` (allocation calls, a retry counted
+//   again) (9.6 (c5e)/(c5f): a MOSS decode whose DiT ran on the other card took the mul's planned range with its
+//   latent's copy, 775-3,947 conflicts a run). An upload a trace makes itself outside meta_input (a CPU tensor's
+//   traced .to) is a program allocation, never in a scope (the withdrawn global scope of da822025).
+// - OffProgram: work the stage does that its plan accounts outside the traced program -- the MOSS LoRA bake's merge
+//   before the first forward (the plan holds the larger of the merge's working set and the sampling's; its trace
+//   replays a shape DiT). Never matched, never run-only, the cursor's state untouched: counted `off_program`
+//   (9.6 (c7''): a merge's 6,300 / 8,514 allocations were run-only lines of moss_dit_sample).
+enum class StageAllocation : std::uint8_t { Program, Input, OffProgram };
+class StageAllocationScope {
 public:
-    StageInputScope() noexcept;
-    ~StageInputScope();
-    StageInputScope(const StageInputScope&) = delete;
-    StageInputScope& operator=(const StageInputScope&) = delete;
-    static bool active() noexcept;
+    explicit StageAllocationScope(StageAllocation kind) noexcept;
+    ~StageAllocationScope();
+    StageAllocationScope(const StageAllocationScope&) = delete;
+    StageAllocationScope& operator=(const StageAllocationScope&) = delete;
+    static StageAllocation current() noexcept;
+
+private:
+    StageAllocation previous_;
 };
 
 // One stage run's outcome (the arena reports it at the pool's retirement): per op, GET /plan offsets.run.
@@ -339,7 +348,8 @@ struct StageRunCounts {
     // (matched ranges the region's latest placement, another site's, held (9h'''): a kernel's workspace the
     //  program does not make, unmatched, served from the pool, the cursor kept)
     std::uint64_t unplanned = 0;
-    std::uint64_t inputs = 0;        // a stage input's arrivals (StageInputScope; allocation calls, retries again)
+    std::uint64_t inputs = 0;        // a stage input's arrivals (StageAllocation::Input; calls, retries again)
+    std::uint64_t off_program = 0;   // allocations of work outside the traced program (StageAllocation::OffProgram)
     // (program allocations matched to an input site: an upload outside a StageInputScope whose trace makes it with
     //  fb::meta_input -- a site to move to fb::prepared_input / an input scope, 9.6 (c5f)'s sweep)
     std::uint64_t unscoped_inputs = 0;

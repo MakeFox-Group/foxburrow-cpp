@@ -1408,6 +1408,12 @@ item 6 (the embedder, served only by burrows not yet on this build).
         gone on to -- fixed: snapshot when the region ends. LOW another thread cleared the stage thread's retry
         mark -- fixed. KEPT: a sub-span's retained resources ride the region block's record to its final release,
         as every pool block's do (dropping them when the block is cached would free what a stream may still use).
+        AUDIT 3 (d208ff18): no overlap, no reuse under a pending stream, no double release in the five fixes; LOW the
+        retry mark still cleared by another thread's pool success (two more sites) -- fixed; LOW a quarantined
+        region's sub-span at offset 0 (the block's address) was dropped by deallocate's quarantine check, so the
+        region never ended or reported and the quarantine said nothing -- fixed: the sub-span is let go of (the block
+        stays quarantined) and the quarantine is reported at error; LOW drain_lane undercounted when its index could
+        not be made -- fixed: region blocks then read as whole residuals (over, never under).
       - 9 CODE, in order (each crossed off as written):
         - [x] 9.1 (WRITTEN 9e3648a3: PlanVariant::draft_sim reads it from the workspace field's Pool atom) a draft names its simulation (finish_body's body: PlanDraft and the compiled variant keep it),
           so an answer's plan gets its own simulation's offsets.

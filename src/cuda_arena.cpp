@@ -3484,7 +3484,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             ++pool.live_blocks;
             if (pool.region) {
                 pool.region->note_run_only(block.span.bytes);
-                pool.region->unserved = 0;   // (served: a later allocation of this size is a new one)
+                // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
+                if (std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
             note_run_allocation_locked_(pool, reuse_asked, block.span);
             out.fail = VmmSpace::Fail::ok;
@@ -3742,7 +3743,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             ++pool.live_blocks;
             if (pool.region && !making) {
                 pool.region->note_run_only(s.bytes);
-                pool.region->unserved = 0;   // (served: a later allocation of this size is a new one)
+                // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
+                if (std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
             note_run_allocation_locked_(pool, align_up(bytes), s);
         } catch (...) {
@@ -3864,6 +3866,11 @@ void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
                 quarantine_locked_(r.span);
                 if (const auto block = pool_blocks_.find(r.span.base); block != pool_blocks_.end())
                     block->second.quarantined = true;
+                try {
+                    region_reports_.push_back({fmt::format("[plan-offsets-run] dev={} family={} op={}: a stream "
+                                                           "using the region could not be recorded: the region is "
+                                                           "quarantined", device_, r.family, r.op), true});
+                } catch (...) {}
             }
         }
         ++sstats_.recorded;
@@ -4357,6 +4364,9 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
 
     if (abandoned_.load(std::memory_order_relaxed)) return space_.owns(base);
     if (quarantined_locked_(base)) {
+        // (E23 step 9: a sub-span of a quarantined region -- the one at offset 0 has the block's address -- is still
+        //  let go of, so the region ends and reports; its block, quarantined, is never reused or freed)
+        if (free_region_span_locked_(base)) return true;
         // (the run trace still records the free: the block left its user, whatever happens to its span)
         if (const auto block = pool_blocks_.find(base); block != pool_blocks_.end())
             if (const auto pool = private_pools_.find(block->second.pool); pool != private_pools_.end())
@@ -4531,6 +4541,7 @@ DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
     DrainReport r;
     // (E23 step 9: each region block's live sub-spans, by the block's address)
     std::unordered_map<std::uintptr_t, DrainReport> region_holds;
+    bool holds_known = true;
     try {
         for (const auto& [address, span] : region_spans_) {
             (void)address;
@@ -4544,7 +4555,10 @@ DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
             }
         }
     } catch (...) {
-        region_holds.clear();   // (an index that cannot be made: the region blocks are read as any block)
+        // (an index that cannot be made: every region block is read as any block, a whole residual -- over, never
+        //  under)
+        region_holds.clear();
+        holds_known = false;
     }
     for (const auto& [base, info] : lane_live_) {
         (void)base;
@@ -4566,7 +4580,8 @@ DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
         }
         if (pooled != pool_blocks_.end()) {
             const auto pool = private_pools_.find(pooled->second.pool);
-            if (pool != private_pools_.end() && pool->second.region && pool->second.region->span.base == base)
+            if (holds_known && pool != private_pools_.end() && pool->second.region &&
+                pool->second.region->span.base == base)
                 continue;
         }
         // Ordinary freed-but-unsettled blocks are already on their way out.

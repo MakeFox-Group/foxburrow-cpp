@@ -329,18 +329,15 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
             // (the packed copies and the dequantisation are scratch, never the weight slot's -- a fill's bump
             //  cursor only moves forward, so a freed temporary there would spend the slot: E29 audit F3; the
             //  weight itself is made under Weights and written from the scratch result)
-            torch::Tensor dequantised;
+            auto weight = at::empty({out_dim, in_dim}, at::TensorOptions().device(device).dtype(dtype));
             {
                 fb::LifetimeScope scratch(fb::Lifetime::Transient);
                 auto u8 = transfer_prepared_tensor(f.materialize(wk), device);
                 auto sc = transfer_prepared_tensor(f.materialize(base + ".weight_scale"), device);
                 const float g = f.materialize_ready(base + ".weight_scale_2", torch::kFloat32).item<float>();
-                dequantised = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
+                weight.copy_(dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true));
             }
-            auto weight = at::empty(dequantised.sizes(), dequantised.options().dtype(dtype));
-            weight.copy_(dequantised);
             bind_inference_tensor(l->weight, weight);
-            (void)out_dim;
             ++loaded;
         } else if (se && e->dtype == "F8_E4M3") {
             std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());

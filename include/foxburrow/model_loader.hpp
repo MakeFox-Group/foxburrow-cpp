@@ -126,15 +126,29 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
                 fb::Arena::fill_record_truncate(mark);
                 if (!armed || std::uncaught_exceptions() <= unwinding || committed.empty() || !device.is_cuda()) return;
                 auto* arena = fb::FbCudaAllocator::instance().arena(device.index());
+                // (the load's copies into the slot finish before it is anyone's again)
+                loader_detail::sync_current_stream(device);
+                bool released = false;
                 for (const auto& ident : committed) {
-                    if (arena && arena->evict_tenant_exact(tenant, ident))
+                    if (arena && arena->evict_tenant_exact(tenant, ident)) {
+                        released = true;
                         spdlog::warn("[weight-fill] dev={} '{}' failed load: its slot at {:#x} released",
                                      device.index(), tenant, ident.base);
-                    else
+                    } else {
                         spdlog::error("[weight-fill] dev={} '{}' failed load: its slot at {:#x} could not be released "
-                                      "(held until reaped)", device.index(), tenant, ident.base);
+                                      "-- an occupied slot with no row, held until restart", device.index(), tenant,
+                                      ident.base);
+                    }
                 }
-            } catch (...) {}
+                // (released, its span vacated now -- as a retirement does: planning would otherwise see its bytes
+                //  charged with no row to price)
+                if (released && arena) (void)arena->reap_free_slots();
+            } catch (...) {
+                try {
+                    spdlog::error("[weight-fill] dev={} '{}' failed load: its slots' rollback threw -- any it "
+                                  "committed are held until restart", device.index(), tenant);
+                } catch (...) {}
+            }
         }
     } slot_rollback{device, tenant, fb::Arena::fill_record_mark(), std::uncaught_exceptions()};
     std::shared_ptr<Module> module = loader_detail::empty_module<Module>();

@@ -1747,7 +1747,13 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
     try {
         t_filling_tenant = tenant;
         t_fill_record.push_back(SlotIdent{plan.base, sl.generation()});
-    } catch (...) {}   // (host memory: the record is the rollback's, a load that cannot record still loads)
+    } catch (...) {
+        // (host memory: the load still loads; only a failed load's rollback would miss this slot -- said)
+        try {
+            spdlog::error("[fb-slot] dev={} slot {:#x} for '{}' not recorded: a failed load would leave it held",
+                          device_, plan.base, tenant);
+        } catch (...) {}
+    }
     ++filling_keys_[plan.key];
     // Slot-scoped mid-fill identity (r2/r3). With the double-commit refusal
     // above, a base's count can never exceed 1 — the map is a refcount only

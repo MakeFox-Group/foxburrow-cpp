@@ -1735,6 +1735,15 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   slack per tensor); its comment corrected. LOW F7 (per-tenant keys: freed slots reused by the same tenant only,
   reaped under pressure; make_room on a refused plan evicts only unpinned reclaimable rows): accepted, as H3's.
   NIT F8: the streamed MOSS / Anima DiTs' few resident tensors stay per-tensor (small); (3), the test, still open.
+  AUDIT 2 (0a7ee5a1, sonnet): no critical or high -- no path found releasing a recorded slot under a live module
+  (the generation recorded is the one evict_tenant_exact compares; the rollback is destroyed after the module; no
+  holder retains it; nested loads' marks nest). MEDIUM -- a rollback released the slot but did not reap it, so its
+  bytes stayed charged with no row (the retire path reaps): FIXED, reap after a release. LOWs FIXED: the record's
+  and the rollback's failures said at error (never silent); the load's stream synchronised before the release
+  (copies in flight); the error's wording ("held until restart", not "until reaped"); Gemma's Ada weight made first
+  under Weights and the dequant copied into it inside the scratch scope (no second copy's peak). LOW accepted: a
+  fill outside any loader leaves its record entry (16 bytes; none found). NIT (the SDXL/H3 claim holds for loads
+  inside ModelLoader::load: the recipe-driven ones; H3's VAE scope's callers there too, as read).
 
 - [ ] **E28** (FOUND 12-20 05:13 on glucose, the P3 reading; FIX WRITTEN 12-20, built with E23's next build) **P3's
   measure mixed coverage probes' traces with jobs', so "traces settled" could not be read.** Evidence: the [plan]

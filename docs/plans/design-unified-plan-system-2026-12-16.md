@@ -2445,6 +2445,17 @@ Expected: streamed h3_text_encode matched ~4,100, run_only ~the load's. STILL OP
 run's load scratch (1,126 run-only) -- which simulation holds the trace's load and why the cursor's does not; (ii)
 sim 0's 96,712 MiB region (live peak = region: allocations never freed -- which trace scope it is, and whether
 anything reads its pool). Read with plan_eval_bench --offsets/--sites on the stored key next.
+READ (plan_eval_bench --offsets/--sites on the stored key c2732ef9..., 12-21 15:0x): draft 0 (resident) serves
+sim 1 -- the load AND the forward (2,726 rules, 6,145 instances; h3_resource_plan.cpp's `trace` scope), so the
+load's scratch IS planned in the cursor's simulation; draft 1/2 (streamed) serve sim 2 (forward_trace: 1,326 rules,
+4,745 instances). Sim 0: 915 sites, each made at the root body's first ops and freed at its last -- what the trace
+makes outside its inner scopes (the plan_input text pieces, and the weights the inner scope pauses on:
+allocate_h3_weight), no draft names it. So (i) is the window defect too: sim 0's 915 allocations sit at the root
+body's start, the cursor's 64-op window of every simulation never passed them before the forward's first loop
+moved it (walk_loop finds the loop by name with no window) -- every load allocation before that loop unmatched:
+fixed by 232ee20d with the streamed case. Expected: resident run_only ~0 (was 1,126). (ii) is no defect: a
+simulation no draft runs; its inputs are another simulation's than the cursor's, so the text's eight arriving
+inputs are the pool's (`inputs=8`), as the MOSS decode's.
 **(c5d) READING AND FIX (same boot):** moss_vae_decode at the 7,733 shape: 831 conflicts + 27 unplanned, first
 `site 365 aten::empty +512 meets site 364 aten::empty +512, placed 1 before; at vae_tile_groups 0/3->0 row_stats
 0/16->0 body 67` -- group_stats' strip loop, the holder the LATEST placement (another site's): a kernel's workspace

@@ -1727,6 +1727,14 @@ ltx_vae_decode 162 of 1,356, moss_dit_sample 36 of 1,142, moss_text_encode 30 of
 new build id (most kinds "no variant yet" and "R3"), not a settled rate. No item closed; the next readings on this
 daemon decide them, read on JOB outcomes now that probes are apart.
 
+**P3 READING 12-20 19:xx local (glucose restarted 17:34 and 18:27 on the E23 measurement and pack builds; the plan
+store refills with each build id).** settle_checks 5,687, differences 0, refusals 0, errors 0; offset checks 5,722,
+errors 0. **Discards: 0** on every op; 0 `[plan]` warning or error lines since 18:27. Jobs' traces against their
+answers in this window: vae_decode 481 of 4,421, moss_vae_decode 191 of 3,825, vae_encode 116 of 1,664, rrdb 86 of
+850, moss_hires_encode 62 of 402, ltx_vae_decode 64 of 404, denoise_base 40 of 131, moss_dit_sample 27 of 315: the
+store refilling after the restart. No item closed: the restarts of this round of E23 work keep each window short;
+the readings after step 9's build, on one daemon for hours, decide items 3-12.
+
 ## TASK LIST: every task required to complete the current work (the ONE list)
 
 Rules for this list (owner, 2026-12-16):

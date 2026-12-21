@@ -2571,6 +2571,10 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-21 15:2x local (glucose on 7b848371 since 15:11).** settle_checks 158, differences 0, refusals 0,
+errors 0; discards 0 in every op of the snapshot record and this boot's log; 0 `[plan]` warning or error lines.
+No item closed: the (c7')/(c7'') fixes restarted glucose at 14:19, 15:00 and 15:11, so no boot has held long enough
+for the trace rates of items 3, 4, 5, 8, 9, 11, 12 to settle.
 **P3 READING 12-21 13:15 local (glucose on 5476f190 since 12:29; the capture boot for (c5g) about to start).**
 settle_checks 6,029, differences 0, refusals 0, errors 0. Discards 0 in every op and in all twelve boot logs of
 today since 09:18; 0 `[plan]` warning or error lines. Template share: moss_dit_sample 98%, moss_text_encode 83%,

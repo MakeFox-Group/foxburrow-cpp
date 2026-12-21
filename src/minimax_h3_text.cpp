@@ -877,8 +877,9 @@ MinimaxH3TextEncoderImpl::encode(const PreparedH3Text& prepared) {
     std::vector<H3VisionOutput> vis;
     for (const auto& image : prepared.images)
         // (uploaded as prepared, then cast on the card: a cast first was a Meta allocation of the trace's, on the
-        //  host in a run -- one allocation apart)
-        vis.push_back(visual->forward(upload(image.patches).to(dtype_), image.grid_h, image.grid_w));
+        //  host in a run -- one allocation apart; the fp32 upload ends at the cast, not held through the tower)
+        const auto patches = upload(image.patches).to(dtype_);
+        vis.push_back(visual->forward(patches, image.grid_h, image.grid_w));
     std::vector<torch::Tensor> pieces;
     for (const auto& piece : prepared.pieces)
         pieces.push_back(piece.image >= 0 ? vis.at(piece.image).merged.to(dtype_)

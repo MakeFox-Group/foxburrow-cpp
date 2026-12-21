@@ -2623,6 +2623,15 @@ SDXL vae_encode 1 (1 of 6 runs) -- the sweep's first two sites. (c5e) and (c5f) 
   defined() guard): transfer_prepared_tensor returns {} for an undefined source, every caller passes a defined
   tensor: accepted. SWEEP 2: train_stages.cpp's SDXL training encode (the same plan, sdxl_vae_resource_plans with
   source_prepared_pixels) uploads each image with fb::arriving_input, as initial_vae_encode_only.
+  READING (5476f190, glucose 12:29-13:12 local, 479 stage runs, 31 ops): 0 conflicts in every run; `unscoped_inputs`
+  0 in every op (h3_image_encode `inputs=2`, SDXL vae_decode/denoise_hires and the MOSS ops' arrivals matched or the
+  pool's); 0 discards. One denoise_base run with 20 unplanned (9h''' put-backs: kernel workspaces the trace does not
+  make) -- read below as its own item. NEXT for the sweep: a full day of readings across every op (anima, LoRA
+  training, the LLM card's ops did not run in this window) at `unscoped_inputs` 0, then StageCursor::match closes the
+  other direction (a program allocation never takes an input site) and the counter becomes a defect alarm.
+- [ ] **(c5g) denoise_base unplanned 20 (5476f190, one run in 26):** kernel workspaces put back by 9h''' -- an
+  allocation the trace never makes (as the reductions were before 1eb676fd); read the run's first unplanned
+  (first_unplanned in its run line) and give the plan that kernel's workspace.
 NIT F3 (the peak counts inputs, run_only does not): as documented.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

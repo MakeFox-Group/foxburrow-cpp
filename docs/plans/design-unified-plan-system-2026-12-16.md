@@ -2533,6 +2533,10 @@ AUDIT 3 (982d4a97, sonnet): LOW -- 982d4a97 cleared `trace_match` for every inpu
 match's m-line: FIXED, the input leaves it, and the run trace's m-line writer (note_run_allocation_locked_) skips an
 allocation inside a StageInputScope instead. Verified: non-input behaviour unchanged; no -Wshadow in the flags;
 inputs never match, make or refuse a region.
+AUDIT 4 (50a40fd2, sonnet): no new defect. LOW (pre-existing): a stage-thread allocation of a lifetime the region
+branch never walks (not Transient/Workspace) routed to the pool could take a pending m-line: FIXED, the writer takes
+`program` from its caller (the region-served span: true; the pool paths: a Transient/Workspace allocation outside a
+StageInputScope). NIT (an input's pool block counted in run_only_live, not run_only): as documented (the peak).
 NIT F3 (the peak counts inputs, run_only does not): as documented.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

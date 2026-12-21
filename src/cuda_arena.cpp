@@ -3172,7 +3172,8 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
     } catch (...) {}   // (a diagnostic: a file that cannot be written is lost, never the retirement)
 }
 
-void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span) noexcept {
+void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span,
+                                        bool program) noexcept {
     if (!pool.execution_workspace || foxburrow::stage_run_trace_directory.empty()) return;
     try {
         if (pool.run_trace.size() >= foxburrow::kRunTraceMaxLines) {
@@ -3183,9 +3184,9 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
         pool.run_trace.push_back("a" + std::to_string(asked) + "/" + std::to_string(span.bytes));
         pool.run_index[span.base] = {++pool.run_count, pool.run_trace.size() - 1};
         // (the cursor's match of it, on the stage's thread: `m<kind> <site> <pass>.<body>.<op>`; the trace's
-        //  readers skip lines they do not know; a stage input's copy is no match: a pending one waits for its retry)
-        if (pool.region && pool.region->trace_match && std::this_thread::get_id() == pool.region->thread &&
-            !foxburrow::plan::StageInputScope::active() && pool.run_trace.size() < foxburrow::kRunTraceMaxLines) {
+        //  readers skip lines they do not know; an allocation the region branch never walked is no match)
+        if (program && pool.region && pool.region->trace_match && std::this_thread::get_id() == pool.region->thread &&
+            pool.run_trace.size() < foxburrow::kRunTraceMaxLines) {
             const auto& r = *pool.region;
             pool.run_trace.push_back(fmt::format("m{} {} {}.{}.{}", r.trace_kind, r.trace_site, r.trace_where.pass,
                                                  r.trace_where.body, r.trace_where.op));
@@ -3660,7 +3661,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                         out.fail = VmmSpace::Fail::ok;
                         out.span = Span{base, aligned};
                         // (a served sub-span is the run's allocation too: its line, its match, its free's line)
-                        note_run_allocation_locked_(pit->second, aligned, Span{base, aligned});
+                        note_run_allocation_locked_(pit->second, aligned, Span{base, aligned}, true);
                         return out;
                     } catch (...) {
                         r.failed = true;   // (a sub-span that cannot be recorded ends the region's serving)
@@ -3722,7 +3723,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!input && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
-            note_run_allocation_locked_(pool, reuse_asked, block.span);
+            note_run_allocation_locked_(pool, reuse_asked, block.span,
+                                        (lt == Lifetime::Transient || lt == Lifetime::Workspace) &&
+                                            !foxburrow::plan::StageInputScope::active());
             out.fail = VmmSpace::Fail::ok;
             out.span = block.span;
             // (the pool trace's other half: a smaller request taking a block of the traced size is invisible to
@@ -3984,7 +3987,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!input && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
-            note_run_allocation_locked_(pool, align_up(bytes), s);
+            note_run_allocation_locked_(pool, align_up(bytes), s,
+                                        (lt == Lifetime::Transient || lt == Lifetime::Workspace) &&
+                                            !foxburrow::plan::StageInputScope::active());
         } catch (...) {
             pool_blocks_.erase(s.base);
             pool.blocks.erase(s.base);

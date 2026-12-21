@@ -3023,12 +3023,12 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
                             "run_only={} run_only_peak_mib={:.1f} skipped={} other_stream={} other_thread={} "
-                            "fenced={} conflicts={} held={} region_refused={} folded={} detached={} loops={} passes={} "
-                            "failed={} lost={}{}", device_, r.family,
+                            "fenced={} conflicts={} unplanned={} held={} region_refused={} folded={} detached={} "
+                            "loops={} passes={} failed={} lost={}{}", device_, r.family,
                             r.op, static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
                             r.to_end_at_end - r.to_end_before, c.run_only,
                             static_cast<double>(c.run_only_peak_bytes) / 1048576.0, c.skipped, c.other_stream,
-                            c.other_thread, c.fenced, c.conflicts, c.held, c.region_refused,
+                            c.other_thread, c.fenced, c.conflicts, c.unplanned, c.held, c.region_refused,
                             c.folded, r.cursor->detached(), r.cursor->loops_entered(), r.cursor->passes_begun(),
                             r.failed ? 1 : 0, c.lost,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict,
@@ -3498,11 +3498,18 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 if (r.cursor->to_end() != to_end_before) r.unserved = aligned;
             } else {
                 const auto region_bytes = r.cursor->offsets().plan.region;
-                if (*at > region_bytes || aligned > region_bytes - *at || StageRegion::meets(r.live, *at, aligned)) {
-                    if (r.counts.conflicts++ == 0) {
-                        // (the first, said in the run's report: which instance the cursor placed, and which live one
-                        //  holds its range -- an instance the run kept longer than its program, or a match of
-                        //  another op of the same size)
+                const bool past_end = *at > region_bytes || aligned > region_bytes - *at;
+                if (past_end || StageRegion::meets(r.live, *at, aligned)) {
+                    // (a range past the region's end is the plan's defect; a live one says this allocation is not
+                    //  the planned instance -- a kernel's own workspace, made while the op's output lives (CUDA's
+                    //  reductions: Reduce.cuh's buffer and semaphores), which the Meta trace never makes -- so the
+                    //  cursor is put back for the instance still to come, and the pool serves this one)
+                    auto& count = past_end ? r.counts.conflicts : r.counts.unplanned;
+                    const auto placed = r.cursor->last_site();
+                    if (!past_end) r.cursor->unmatch();
+                    // (the first of each kind said in the run's report; a conflict's over an unplanned one's)
+                    //  (which instance the cursor placed, and which live one holds its range)
+                    if (count++ == 0 && (past_end || r.first_conflict.empty())) {
                         try {
                             std::string met = "the region's end";
                             if (*at <= region_bytes && aligned <= region_bytes - *at) {
@@ -3527,9 +3534,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                     met = fmt::format("{} at {} +{}", holder, it->first, it->second);
                                 }
                             }
-                            r.first_conflict = fmt::format(" first_conflict=[{} at {} +{} meets {}]",
-                                                           r.cursor->site_text(r.cursor->last_site()), *at, aligned,
-                                                           met);
+                            r.first_conflict = fmt::format(" first_{}=[{} at {} +{} meets {}]",
+                                                           past_end ? "conflict" : "unplanned",
+                                                           r.cursor->site_text(placed), *at, aligned, met);
                         } catch (...) {}
                     }
                 } else if (StageRegion::meets(r.fenced, *at, aligned)) {

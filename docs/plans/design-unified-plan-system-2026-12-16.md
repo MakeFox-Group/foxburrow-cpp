@@ -2020,6 +2020,31 @@ conflict. So (c5)'s leading cause is the match among equal sizes, not a lifetime
 when the run follows its program, so a mismatch is the program's order not being the run's (a body chosen wrongly,
 a fold); first check, with the run trace on a quiet card, that the strip loop's passes map to the planned bodies
 (head pass 0 makes the accumulators, middle passes do not).
+**(c5) THIRD READING (12-21 03:3x, LibTorch 2.13 source) -- CAUSE FOUND:** the conflicting runs show folded=0
+(every loop's run count is its plan's), so the pass-to-body mapping is exact and not the cause. The cause is in
+ATen/native/cuda/Reduce.cuh (gpu_reduce_kernel, lines 1258-1267 and 1368-1377 of the installed header): a CUDA
+reduction whose config.should_global_reduce() (few outputs over many inputs: group_stats' [B, G] = 64 sums over a
+whole strip, exactly that) allocates `buffer` (global_memory_size()) and `semaphores` (sizeof(int) * grid.x, a few
+bytes: 512 once aligned) from the caching allocator directly, AFTER the op's output exists and while it lives;
+AccumulationBuffer (line 991) does the same when the accumulator type is wider than the output. The Meta trace runs
+no kernel, so the program has none of these: the run's semaphores (512) took the plan's next 512-byte site (365),
+whose planned range is the output's (364, freed in the program before 365 is made) -- live in the run: the measured
+conflict, and every later 512-byte match of the body one site late (834 per run). Size-only matching can never tell
+a kernel's workspace from a planned instance of its size; the run's own state can: a planned range is free at its
+planned instance's making whenever the run follows its program, so a match whose range is live is NOT the planned
+instance. DECISION 9h' (supersedes 9h's "a conflict goes to the pool" for live ranges): such a match is undone
+(StageCursor::unmatch(): the cursor stands where it stood, its skipped and matched counts restored) and the
+allocation is the pool's, counted `unplanned` (GET /plan offsets.run, the run report line, first_unplanned=[...]);
+the planned instance, still to come, takes its site. `conflicts` now means only a range past the region's end (the
+plan's defect). A run that keeps a planned instance longer than its program (the other way a range can be live) is
+handled alike: its next same-size instance waits for that site or a later op of another size moves the cursor past
+it -- 9h's check keeps every placement safe either way. Alternatives rejected: modelling Reduce.cuh's workspaces in
+the Meta trace (their sizes depend on the device's launch config: SM count, block shape -- a CUDA-only fact, and
+the trace must stay device-free); matching on the allocating op (needs a RecordFunction callback on every op at
+run time -- a per-op cost on the hot path to recover what the live check gives for free). WRITTEN 12-21 03:4x
+(plan_offsets.hpp/.cpp, cuda_arena.cpp, http_server.cpp); the next shadow reading must show moss_vae_decode's 834
+conflicts become a few `unplanned` per reduction and 0 conflicts, and the same for h3_text_encode (resize_) and
+moss_dit_sample (sub/mul, sites 1469/1472) if theirs are the same kind.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)
 

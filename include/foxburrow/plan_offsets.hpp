@@ -180,6 +180,11 @@ public:
     // cursor is lost, or the op's instances live to the stage's end: those are the pool's, so the region never
     // outlives its stage).
     std::optional<std::size_t> match(std::size_t aligned) noexcept;
+    // Undoes the last match(), when nothing walked since: the arena found its range live, so the allocation is
+    // one the program does not make (a CUDA kernel's own workspace -- a reduction's buffer and semaphores, which
+    // the Meta trace never allocates -- made while the op's output lives), and the planned instance is still to
+    // come. The cursor stands where it stood before it; the allocation is the pool's.
+    void unmatch() noexcept;
     // (never throw: a failure of the walk itself makes the cursor lost, never the stage's run)
     void begin_loop(const std::string& name, std::int64_t passes) noexcept;
     void begin_pass(std::int64_t pass) noexcept;
@@ -240,6 +245,15 @@ private:
     // the run's own, its allocations the pool's; when it ends the walk resumes where it was.
     std::uint32_t nest_ = 0;
     std::uint32_t last_site_ = 0;
+    // (the last match, for unmatch(): the frame it moved, where that frame stood, the instances it passed, the
+    //  site matched before it; cleared by any walk)
+    struct Undo {
+        std::size_t frame = 0;
+        std::uint32_t op = 0;
+        std::uint64_t passed = 0;
+        std::uint32_t site = 0;
+        bool valid = false;
+    } undo_;
 };
 
 // The stage's thread's cursor (the runner sets it before the stage's first plan_repeat and clears it at the stage's
@@ -260,7 +274,10 @@ struct StageRunCounts {
     std::uint64_t run_only = 0;      // allocations of a run with offsets served from the pool
     std::uint64_t run_only_peak_bytes = 0;   // (the largest of any one run)
     std::uint64_t lost = 0;          // runs whose cursor was lost
-    std::uint64_t conflicts = 0;     // matched ranges that met a live one (9h: a defect, served from the pool)
+    std::uint64_t conflicts = 0;     // matched ranges past the region's end (a defect, served from the pool)
+    // (matched ranges that met a live one: an allocation the program does not make -- a kernel's workspace --,
+    //  unmatched and served from the pool, the cursor kept for the planned instance to come)
+    std::uint64_t unplanned = 0;
     std::uint64_t other_stream = 0;  // allocations on another stream than the region's (the pool's)
     std::uint64_t other_thread = 0;  // allocations by another thread than the stage's (the cursor is its thread's)
     std::uint64_t fenced = 0;        // matched ranges over one another stream used (the pool's for the stage)

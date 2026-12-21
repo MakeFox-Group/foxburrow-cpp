@@ -8403,7 +8403,7 @@ void handle_one_request(
                     return nlohmann::json{{"stages", r.stages}, {"unnamed", r.unnamed}, {"changed", r.changed},
                                           {"refused", r.refused}, {"matched", r.matched}, {"run_only", r.run_only},
                                           {"run_only_peak_mib", static_cast<double>(r.run_only_peak_bytes) / 1048576.0},
-                                          {"lost", r.lost}, {"conflicts", r.conflicts},
+                                          {"lost", r.lost}, {"conflicts", r.conflicts}, {"unplanned", r.unplanned},
                                           {"other_stream", r.other_stream}, {"other_thread", r.other_thread},
                                           {"fenced", r.fenced}, {"held", r.held},
                                           {"region_refused", r.region_refused}, {"folded", r.folded},

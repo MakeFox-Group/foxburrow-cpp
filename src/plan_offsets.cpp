@@ -1192,6 +1192,15 @@ void StageCursor::end_loop() noexcept {
     }
 }
 
+void StageCursor::unmatch() noexcept {
+    if (!undo_.valid || lost() || nest_ > 0 || undo_.frame + 1 != frames_.size()) return;
+    frames_.back().op = undo_.op;
+    skipped_.fetch_sub(undo_.passed, std::memory_order_relaxed);
+    matched_.fetch_sub(1, std::memory_order_relaxed);
+    last_site_ = undo_.site;
+    undo_.valid = false;
+}
+
 std::string StageCursor::site_text(std::uint32_t site) const {
     const auto& p = variant_->program();
     if (site >= p.sites.size() || p.sites[site].maker.empty()) return "site " + std::to_string(site);
@@ -1215,6 +1224,7 @@ std::uint64_t StageCursor::planned_from(const Frame& f, bool to_loop) const {
 }
 
 std::optional<std::size_t> StageCursor::match(std::size_t aligned) noexcept {
+    undo_.valid = false;
     if (lost() || nest_ > 0) return std::nullopt;
     try {
         auto& f = frames_.back();
@@ -1236,9 +1246,10 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned) noexcept {
                 ++passed;
                 continue;
             }
+            const auto& rule = offsets_->plan.rule_at(op.a, passes_);
+            undo_ = Undo{frames_.size() - 1, f.op, passed, last_site_, !rule.to_end};
             f.op = static_cast<std::uint32_t>(j + 1);
             skipped_.fetch_add(passed, std::memory_order_relaxed);
-            const auto& rule = offsets_->plan.rule_at(op.a, passes_);
             if (rule.to_end) {
                 to_end_.fetch_add(1, std::memory_order_relaxed);
                 return std::nullopt;
@@ -1255,6 +1266,7 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned) noexcept {
 }
 
 void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
+    undo_.valid = false;
     if (lost()) return;
     if (nest_ > 0) {
         ++nest_;
@@ -1300,6 +1312,7 @@ void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
 }
 
 void StageCursor::walk_pass(std::int64_t pass) {
+    undo_.valid = false;
     if (lost() || nest_ > 0) return;   // (a pass of a loop of the run's own)
     if (frames_.size() < 2) return lose("a pass begun with no loop open");
     auto& f = frames_.back();
@@ -1344,6 +1357,7 @@ std::int64_t StageCursor::planned_pass(const ProgramLoop& loop, std::int64_t pas
 }
 
 void StageCursor::walk_end() {
+    undo_.valid = false;
     if (lost()) return;
     if (nest_ > 0) {
         --nest_;   // (a loop of the run's own ends: at 0 the walk resumes where it was)
@@ -1380,6 +1394,7 @@ void record_stage_run(const std::string& family, const std::string& op, const St
     into.run_only_peak_bytes = std::max(into.run_only_peak_bytes, c.run_only_peak_bytes);
     into.lost += c.lost;
     into.conflicts += c.conflicts;
+    into.unplanned += c.unplanned;
     into.other_stream += c.other_stream;
     into.other_thread += c.other_thread;
     into.fenced += c.fenced;

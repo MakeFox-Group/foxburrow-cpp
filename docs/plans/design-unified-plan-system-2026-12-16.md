@@ -2498,6 +2498,11 @@ placeholders 26/26. LOW -- run_only_peak counts off-program blocks: the peak is 
 region (other threads' and inputs' already) -- said in its comment. LOW -- an Input scope inside OffProgram would
 have walked the cursor (innermost wins): FIXED, OffProgram is sticky. NITs (stale StageInputScope names, the pool
 paths' thread test): FIXED.
+**(c7') AND (c7'') CLOSED (7b848371 reading, glucose 15:11-15:20 local):** the streamed h3_text_encode run
+(`:vision:stream:2`) matched 4,182, run_only 0, conflicts 0 (was matched 0 / run_only 4,174 in every streamed run);
+the resident 5,230 / 1 (reading 6). The six MOSS LoRA merges: matched 0, run_only 0, off_program 6,300 / 8,514. Every
+op at 0 conflicts, 0 unplanned, 0 unscoped_inputs; 0 discards. Glucose stays on this build (b87c7cf5's audit fixes
+change no reachable behaviour: they go with the next build) for P3's settling window, from 15:11.
 READ (plan_eval_bench --offsets/--sites on the stored key c2732ef9..., 12-21 15:0x): draft 0 (resident) serves
 sim 1 -- the load AND the forward (2,726 rules, 6,145 instances; h3_resource_plan.cpp's `trace` scope), so the
 load's scratch IS planned in the cursor's simulation; draft 1/2 (streamed) serve sim 2 (forward_trace: 1,326 rules,

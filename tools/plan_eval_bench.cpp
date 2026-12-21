@@ -17,7 +17,9 @@
 // (the core's clock falls back as it would between jobs). Prints per variant the phases' medians (values and
 // guards, uses, replay, plans) and the bar's time (all but uses) at its median and worst, and the replay's counts.
 // --offsets replays every pass and plans and checks each capturing simulation's static offsets (E23), printing
-// per simulation plan_offsets' own time, its rules, its region against the live peak and the never-split pool.
+// per simulation plan_offsets' own time, its rules, its region against the live peak and the never-split pool;
+// and per draft its stage offsets, then a perfect run (the plan's own allocations) walked by a StageCursor, which
+// must take every allocation's site (a cursor defect otherwise).
 
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_offsets.hpp"
@@ -33,6 +35,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <set>
@@ -45,6 +48,52 @@
 #include <vector>
 
 namespace {
+
+// A stage run that makes exactly its plan, walked by the run's own cursor (StageCursor): the simulation's
+// allocations with bytes in program order, its own loops entered at their counts (plan_repeat's calls), every pass
+// on its planned body. Each allocation must take its site -- matched, or consumed to the stage's end -- with none
+// skipped and the cursor never lost: anything else is a cursor defect (9.6 (c7'): a window that never reached a
+// later simulation, a loop of another simulation entered by name).
+struct PerfectWalk {
+    std::uint64_t asked = 0, missed = 0;
+    bool lost = false;
+    std::uint64_t matched = 0, to_end = 0, skipped = 0;
+};
+PerfectWalk perfect_walk(const std::shared_ptr<const foxburrow::plan::PlanVariant>& variant,
+                         const std::shared_ptr<const foxburrow::plan::StageOffsets>& offsets) {
+    using foxburrow::plan::ProgramOp;
+    const auto& p = variant->program();
+    const auto& o = *offsets;
+    foxburrow::plan::StageCursor cursor(variant, offsets);
+    PerfectWalk w;
+    std::function<void(std::uint32_t)> walk = [&](std::uint32_t body) {
+        for (const auto& op : p.bodies.at(body)) {
+            if (op.kind == ProgramOp::Kind::Alloc) {
+                const auto bytes = o.site_bytes.at(op.a);
+                if (!bytes) continue;
+                ++w.asked;
+                const auto to_end = cursor.to_end();
+                if (!cursor.match(bytes, p.sites.at(op.a).input) && cursor.to_end() == to_end) ++w.missed;
+            } else if (op.kind == ProgramOp::Kind::Loop && o.loop_served.at(op.a)) {
+                const auto& loop = p.loops.at(op.a);
+                const auto n = o.loop_counts.at(op.a);
+                if (n < 0) continue;   // (not reached at these bindings: a run does not enter it)
+                cursor.begin_loop(loop.name, n);
+                for (std::int64_t pass = 0; pass < n; ++pass) {
+                    cursor.begin_pass(pass);
+                    walk(foxburrow::plan::loop_body_for(loop, pass, n));
+                }
+                cursor.end_loop();
+            }
+        }
+    };
+    walk(0);   // (body 0: the root)
+    w.lost = cursor.lost();
+    w.matched = cursor.matched();
+    w.to_end = cursor.to_end();
+    w.skipped = cursor.skipped();
+    return w;
+}
 
 // The stand-ins' answers: (kind, flags, evaluated geometry) -> the trace's (workspace count, choice), filled
 // for each binding before it is evaluated (stand_in_shapes).
@@ -309,6 +358,15 @@ int main(int argc, char** argv) {
                                         : checked->region == region     ? "equal to"
                                                                         : "DIFFERENT FROM",
                                         static_cast<double>(made.stage_offsets->host_bytes()) / 1048576.0);
+                            const auto w = perfect_walk(sv.variant, made.stage_offsets);
+                            std::printf("    draft %zu sim %u: a perfect run walked %llu allocations: matched %llu, to "
+                                        "the end %llu, missed %llu, skipped %llu%s%s\n", d, *sim,
+                                        static_cast<unsigned long long>(w.asked),
+                                        static_cast<unsigned long long>(w.matched),
+                                        static_cast<unsigned long long>(w.to_end),
+                                        static_cast<unsigned long long>(w.missed),
+                                        static_cast<unsigned long long>(w.skipped), w.lost ? ", LOST" : "",
+                                        w.missed || w.skipped || w.lost ? "  CURSOR DEFECT" : "");
                         }
                     }
                     for (int p = 0; p < 4; ++p) phase[p].push_back(result.phase_ms[p]);

@@ -2277,6 +2277,17 @@ its placement; StageCursor::Where) and said in the report, to tell whether the r
 first residual or a later allocation matched to it. ALSO: moss_vae_decode at a new shape (6,425 matched) 1,001
 conflicts + 1 unplanned in one run, first `site 10 aten::empty +512 meets site 3 aten::mul +983,040, placed 1 before;
 at body 0 next op 15` (root body, its start): item (c5d), read next.
+**(c5b') READING 4 (12-21 06:54-06:59, bd4a0fe7):** the holder IS the cond forward's step-0 first residual: `site 178
+... placed 124 before at pass 0 body 5 next op 38` (matched at op 37), alive at op 94 where the program freed it at
+op 39. The arena's free paths retire a range at its block's free (free_pool_block_locked_ -> shadow_forget_locked_),
+so the run's tensor itself outlives the program's free at step 0 only. A second config (a 40-step job) showed the
+same class at scale: 11,685 conflicts, `site 162 aten::sub +26.1 MB meets site 122 aten::empty_strided +1,024 placed
+at pass 0 body 5 op 0` -- a 1 KiB tensor made at the step's start outlives its planned free (the old build showed
+the same signature, 12,183: pre-existing, not this change's). Audit of bd4a0fe7: LOW (the holder's op was
+next-op, the cursor's unplanned op the matched one): FIXED 0c786fd0, the holder's matched op said as `op`; NITs
+accepted. NEXT (running): the designed run-vs-plan capture (13.1: plan_trace_dir for one boot on glucose, marker line,
+trap cleanup) -- the plan trace walks step 0 whole, so the run's step-0 free order is compared with the trace's
+(plan_vs_run.py and the sites' frees), naming what keeps each tensor alive.
 **(c5c) OPEN:** ltx_image_encode, 43 conflicts in one run (cat meets empty_strided): read when it recurs.
 
 ## TASK LIST: every task required to complete the current work (the ONE list)

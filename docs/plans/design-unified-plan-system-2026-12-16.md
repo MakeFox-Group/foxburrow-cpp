@@ -2155,6 +2155,9 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   the growth between is the region's, whenever it is released. LOW -- a non-std throw from the proof's write
   skipped the revocation's word, and an empty what() hid the failure: a flag and a catch-all. NIT: a stale
   duplicated comment removed.
+  AUDIT 9ba19200 (Sonnet, 12-22): nothing above LOW (every region ended before its release; one take site; the lock
+  order the existing one). LOW/NIT: the gap between MOSS's regions and the claim-release order now stated in the
+  comment. 9f (B) STEPS (3)-(5) DONE in code; proven at the next allowed glucose deploy (the checks above).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

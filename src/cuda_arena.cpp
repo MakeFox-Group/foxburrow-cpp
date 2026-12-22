@@ -2871,8 +2871,11 @@ struct Arena::StageRegion {
     std::string family, op;
     std::string owner;   // (its execution's: 9f (B) reads the claim's overdraft at a served run's end)
     // (the claim's overdraft when a pool took the region -- its first execution allocation -- and when it ended,
-    //  both read under the arena's lock while the claim stands: its own overdraft is the growth between, whenever
-    //  the region is released -- a held one after the claim's release, MOSS's after its next region began)
+    //  both read under the arena's lock while the claim stands (Arena::release_execution ends every region before
+    //  it releases the claim: a caller releasing the claim first would read 0 at the end, never overdrawn): its own
+    //  overdraft is the growth between, whenever the region is released -- a held one after the claim's release,
+    //  MOSS's after its next region began. Growth between one region's end and the next pool's take -- work outside
+    //  any pool -- is neither region's.)
     std::size_t overdraft_at = 0, overdraft_end = 0;
     bool shadow = false;             // (placements measured against the pool's blocks; no region block is made)
     std::size_t shadow_at = 0, shadow_bytes = 0;   // (this allocation's placement, kept once the pool serves it)

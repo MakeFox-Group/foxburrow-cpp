@@ -3443,6 +3443,19 @@ moss_vae_decode 166, 84, 84, 134, 138 and moss_hires_encode 40, 0, 22, 73, 77 (n
 reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside its verified range" 953, .1.tokens
 380; moss_hires_encode moss.latent_h (unread) 506, prompt.0.tokens (unread) 194; moss_text_encode moss.latent_h
 (unread) 199: unread symbols' range records on keys that keep arriving. Cause found: E32 below. No item closed.
+- [ ] **E33** (FOUND 12-22 13:2x by the deploy of E32 + 9f(B) on glucose; FIXED f4372ec5) **9f(B)'s serve_proven
+  DEADLOCKED the boot.** The daemon stopped at 13:16:41 after JTP-3's parameters, before HTTP: the main thread in
+  SchedulerDriver::seat_taggers waited on the tagger's async seat sizing, whose stack was tagger_seat_budget ->
+  shared_model_plans -> plan_stage -> plan_stage_counted -> finished (plan_cache.cpp:2357) -> serve_proven ->
+  `std::lock_guard lock(entry->mu)` (1129). finished() runs at two sites (the verified-trace return, 2357, and the
+  served-template return, 2117) INSIDE the key's entry lock, and serve_proven took that non-recursive lock again to
+  read the variant's proof: a self-deadlock on the first trace of any key. Five audits read serve_proven's own body
+  and its after-finish ordering, none its callers' lock scope. FIX: serve_proven moves to plan_stage, after
+  plan_stage_counted returns (no plan-cache lock is held there; every answer, unbuilt's and memo hits' too, leaves
+  through it, after request.finish, so the decision's ordering is unchanged). Audited for every other lock re-entry or
+  inversion the 9f(B) commits added (arena locks into store / note_variant_run, VmmSpace overdraft reads). Glucose was
+  down 13:16-13:3x (the bot's worker 43 retried; the other burrows served). LESSON for every audit brief: a function
+  that takes a lock is audited at each of its callers' lock scopes.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

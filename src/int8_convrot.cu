@@ -1,5 +1,8 @@
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/plan_offsets.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/plan_trace.hpp"
 // INT8 W8A8 + ConvRot. See include/foxburrow/int8_convrot.hpp for the format and
 // why the rotation is mathematically free.
 //
@@ -652,6 +655,12 @@ const torch::Tensor& hadamard_regular(int64_t size, torch::Device device,
     while (n < size) { n *= 4; }
     TORCH_CHECK(n == size, "int8-convrot: Hadamard size must be a power of FOUR, got ", size);
 
+    // (a constant, made once per device and kept: never a stage's work -- outside any plan's trace and Meta pool,
+    //  and off a run's program; 9.6 (c10'): an embedding dequantised inside a traced plan built it there, and
+    //  aten::kron, which has no shape rule, discarded moss_text_encode's template, 12-22 01:32)
+    const plan::PlanTracePause untraced;
+    const MetaAllocationTracePause unpooled;
+    const plan::StageAllocationScope off_program(plan::StageAllocation::OffProgram);
     auto opts = at::TensorOptions().dtype(torch::kFloat32).device(device);
     auto h4 = at::tensor({1.f, 1.f, 1.f, -1.f,
                           1.f, 1.f, -1.f, 1.f,

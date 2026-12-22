@@ -1945,6 +1945,14 @@ denoise_base. Defective: 2 runs in 553 --
   RE-AUDIT (08fa033e / 064bf010, sonnet): no critical/high; every changed file read to compile (and BUILT: exit 0,
   plan_rules_check --only rebound PASSED). LOW -- the channels-last-under-4-channels case passes unmodelled: now
   said, a trace that meets it fails (no caller makes one).
+  DEPLOYED to glucose 12-22 01:32 (8826499d): moss_vae_decode run_only_peak 0.0 in every run (was 16 MiB median),
+  moss_text_encode 0.0 (one first run 0.5 with 2 loop_stops), its rows and scales arriving as inputs (inputs 4 a
+  run: two prompts), conflicts 0, no failure. ONE DEFECT (P3: any discard): `template discarded ... no template:
+  operator aten::kron has no shape rule` on moss_text_encode -- the embedding's dequantisation now runs in the
+  traced plan, and int8cr::hadamard_regular built its constant Hadamard matrix there on its first use (at::kron).
+  FIXED: the matrix is made under PlanTracePause + MetaAllocationTracePause (a constant: no stage's trace or pool)
+  and StageAllocationScope(OffProgram) on the card (its one-time build inside a stage is not the program). The
+  discarded key's exact-only mark is in the old build's store (a new build id: a new store).
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op

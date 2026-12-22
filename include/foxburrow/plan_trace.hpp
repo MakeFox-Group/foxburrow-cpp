@@ -208,6 +208,13 @@ public:
     Layout layout_of(const at::Tensor& tensor) const;
     bool has_layout(const at::Tensor& tensor) const;
     void set_layout(const at::Tensor& tensor, Layout layout);
+    // A tensor this trace knows that was REBOUND while it was paused (bind_inference_tensor keeps the TensorImpl,
+    // its entry's key, and changes its strides: the resident loader's channels-last pack, an fp8 expansion made
+    // beside the trace): its entry made the tensor's own constant layout again, so the operators traced after it
+    // read what the card holds. Its sizes must be the entry's (a rebind changes strides, never sizes: anything
+    // else fails the trace). A tensor the trace does not know needs none (layout_of gives its own strides).
+    // Returns whether the entry changed.
+    bool resync_rebound(const at::Tensor& tensor);
     // A temporary an operator makes inside itself (no output: convolution's normalised input copy), whose
     // layout the operator knows: its allocation is explained by that layout's span (R2 checks the number).
     void explain_internal(const at::Tensor& tensor, Layout layout);

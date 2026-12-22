@@ -694,6 +694,21 @@ bool PlanTrace::has_layout(const at::Tensor& tensor) const { return find_entry(*
 
 void PlanTrace::set_layout(const at::Tensor& tensor, Layout layout) { set_entry(*state_, tensor, std::move(layout)); }
 
+bool PlanTrace::resync_rebound(const at::Tensor& tensor) {
+    const auto* entry = find_entry(*state_, tensor);
+    if (!entry) return false;
+    const auto& layout = entry->cell->layout;
+    if (same_values(layout.strides, tensor.strides()) && layout.offset.traced_value() == tensor.storage_offset())
+        return false;
+    if (!same_values(layout.sizes, tensor.sizes())) {
+        fail("plan: a tensor rebound beside the trace changed its sizes (" + describe(layout.sizes) + " against " +
+             describe(tensor.sizes()) + ")");
+        return false;
+    }
+    set_entry(*state_, tensor, constant_layout(tensor));
+    return true;
+}
+
 void PlanTrace::explain_internal(const at::Tensor& tensor, Layout layout) {
     if (recording_state != state_) return;   // (paused: the temporary is not this trace's)
     if (!same_values(layout.sizes, tensor.sizes()) || !same_values(layout.strides, tensor.strides()))

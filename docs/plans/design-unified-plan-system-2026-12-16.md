@@ -1797,6 +1797,16 @@ denoise_base. Defective: 2 runs in 553 --
   transient then the load program's own, measured). To read first: how the denoise plan's body 0 makes the UNet
   weights (which call, which module) and whether training and cohort plans share it. A test BEFORE any build
   reaches glucose: a Meta plan of one SDXL key whose declared convolution geometry is compared with the card's.
+  FIX (12-21 22:5x): the reverted change reapplied (136774ee / 893898e4) WITH the trace kept in step:
+  PlanTrace::resync_rebound(tensor) -- a tensor the trace knows that was rebound while it was paused gets its own
+  constant layout as its entry again (its sizes must be the entry's, else the trace fails). The plan's weight work
+  beside the trace (sdxl_unet_plan_card_weights: the fp8 expansion and the resident pack, under the pauses) is
+  followed by a resync of every parameter and buffer; the post-condition now reads each convolution weight AS THE
+  TRACE READS IT (fb::is_contiguous asks the active trace's layout) and throws if one is not channels-last there.
+  The resync also closes the same latent hole in the fp8 expansion (dense weights rebound beside the trace on a card
+  without fp8 cores). TEST BEFORE ANY CARD: plan_rules_check `--only rebound` (check_rebound_weight): a weight the
+  trace made, packed while paused -- without the resync the planned convolution must declare the stale contiguous
+  strides (the incident reproduced), with it the channels-last ones; both with no weight copy.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on

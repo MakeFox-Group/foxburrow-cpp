@@ -1,6 +1,7 @@
 // plan_rules_check — §12's unit tests of the plan system (design-unified-plan-system-2026-12-16.md §12, P4a-c).
 //
 //   plan_rules_check [--seed N] [--trials T] [--only SUBSTRING] [--operators]
+//   (--only rebound: the rebound-weight case alone)
 //
 // --operators: prints every operator the selected cases run (name, inputs, outputs as RecordFunction hands them
 // to an observer), to see what a rule is given.
@@ -39,6 +40,7 @@
 #include "foxburrow/plan_template.hpp"
 #include "foxburrow/plan_trace.hpp"
 #include "foxburrow/sampler.hpp"
+#include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/varint.hpp"
 
 #include <ATen/ATen.h>
@@ -1419,6 +1421,82 @@ void check_chunk_loops() {
 //   `.contiguous()` returns the tensor itself or copies, decided in LibTorch's header before any operator
 //   runs): a variant traced at either refuses the other by a guard, and serves its own kind exactly;
 // - fb::is_contiguous on a strided view records a guard.
+// A weight REBOUND beside the trace (9.6 (c5g), the 12-21 22:03 incident): a convolution weight the trace made
+// (its entry contiguous) is packed channels-last while the trace is paused -- bind_inference_tensor keeps its
+// TensorImpl, the trace's key -- as the plan's resident UNet is. Without PlanTrace::resync_rebound the
+// convolution's planned use declares the CONTIGUOUS weight strides (the incident: the card's channels-last
+// convolution then matched no declared geometry); with it, the channels-last strides the card runs. Neither makes
+// a copy of the weight (the trace's allocations: the weight, the input, the output, nothing else).
+void check_rebound_weight() {
+    static thread_local std::vector<std::int64_t> seen;   // the planned use's weight strides
+    struct Recorder {
+        plan::UsePreparer previous;
+        Recorder() {
+            previous = plan::replace_operator_preparer("convolution", [](int, std::span<const std::int64_t> g,
+                                                                         std::span<const std::int64_t>) {
+                const auto rank = static_cast<std::size_t>(g[0]);
+                seen.assign(g.begin() + 2 + 3 * rank, g.begin() + 2 + 4 * rank);
+                plan::PreparedUse use;
+                use.invocations = 1;
+                return use;
+            });
+        }
+        ~Recorder() {
+            try {
+                plan::replace_operator_preparer("convolution", std::move(previous));
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "rebound: the convolution preparer was not restored: %s\n", e.what());
+                std::abort();
+            }
+        }
+    } recorder;
+    int checks = 0;
+    const auto half = at::TensorOptions().device(at::kMeta).dtype(at::kHalf);
+    const std::vector<std::int64_t> packed_strides{36, 1, 12, 4}, plain_strides{36, 9, 3, 1};
+    for (const bool resync : {false, true}) {
+        seen.clear();
+        std::size_t allocations = 0;
+        try {
+            plan::PlanTrace trace(resync ? "rebound:resynced" : "rebound:stale", 64, false);
+            foxburrow::StageResourcePlan plan;
+            std::vector<plan::PlanDraft> drafts;
+            {
+                foxburrow::MetaOperatorPlanningScope operators(0, plan, std::size_t{256} << 20);
+                foxburrow::MetaAllocationTraceScope scope(64);
+                auto weight = at::empty({8, 4, 3, 3}, half);
+                {
+                    const plan::PlanTracePause paused;
+                    const foxburrow::MetaAllocationTracePause unpooled;
+                    const auto packed = weight.contiguous(at::MemoryFormat::ChannelsLast);
+                    auto destination = weight.as_strided(packed.sizes(), packed.strides());
+                    destination.copy_(packed);
+                    foxburrow::bind_inference_tensor(weight, destination);
+                }
+                if (resync) (void)trace.resync_rebound(weight);
+                const auto input = at::empty({2, 4, 16, 16}, half.memory_format(at::MemoryFormat::ChannelsLast));
+                const auto y = at::conv2d(input, weight.contiguous(at::MemoryFormat::ChannelsLast));
+                drafts.push_back(fb::draft_of(plan));
+                fb::finish_trace(drafts.front(), scope, {y});
+            }
+            trace.finish();
+            for (const auto& a : trace.allocations()) allocations += a.asked > 0 ? 1 : 0;
+        } catch (const std::exception& e) {
+            fail(std::string("rebound: the traced convolution threw: ") + e.what());
+            continue;
+        }
+        ++checks;
+        const auto& want = resync ? packed_strides : plain_strides;
+        if (seen != want)
+            fail(std::string("rebound: the planned convolution's weight strides ") + (resync ? "after" : "without") +
+                 " the resync are not the expected " + (resync ? "channels-last" : "stale contiguous") + " ones");
+        ++checks;
+        if (allocations != 3)
+            fail("rebound: the traced convolution made " + std::to_string(allocations) +
+                 " allocations, not the weight, the input and the output (a weight copy?)");
+    }
+    std::printf("rebound weight: %d checks\n", checks);
+}
+
 void check_layout_facts() {
     using plan::Dim;
     {
@@ -1636,6 +1714,12 @@ int main(int argc, char** argv) {
         foxburrow::install_meta_operator_planning();
         foxburrow::initialize_lora_preparation_planner();
         torch::NoGradGuard no_grad;
+        if (only == "rebound") {   // (the rebound-weight case alone: a quick proof before a build reaches a card)
+            check_rebound_weight();
+            if (observer) at::removeCallback(*observer);
+            std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
+            return failures ? 1 : 0;
+        }
         check_rules(trials, only);
         if (only.empty() || std::string("matmul").find(only) != std::string::npos || only.find("matmul") != std::string::npos)
             check_matmul_reference(trials);
@@ -1645,6 +1729,7 @@ int main(int argc, char** argv) {
             check_step_loops();
             check_chunk_loops();
             check_layout_facts();
+            check_rebound_weight();
             check_store_form();
         }
     } catch (const std::exception& e) {

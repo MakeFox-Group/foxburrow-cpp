@@ -551,6 +551,12 @@ SDXLUNet sdxl_unet_shape(const PreparedSdxlWeights& prepared) {
         : make_sdxl_unet_shape(*prepared.unet_representation, prepared.inference_dtype, prepared.unet_tuning);
 }
 
+namespace {
+// (sdxl_unet_plan_card_weights' work beside the trace: the fp8 expansion and the resident pack)
+void sdxl_unet_plan_card_weights_untraced(SDXLUNet& model, const PreparedSdxlWeights& prepared, const Gpu& card,
+                                          StageResourcePlan& plan, bool resident);
+}  // namespace
+
 SdxlUnetPlanModel sdxl_unet_plan_model(const PreparedSdxlWeights& prepared, StageResourcePlan& plan) {
     SdxlUnetPlanModel unet{sdxl_unet_shape(prepared)};
     const auto layout = sdxl_unet_layout(unet.model);
@@ -570,6 +576,25 @@ SdxlUnetPlanModel sdxl_unet_plan_model(const PreparedSdxlWeights& prepared, Stag
 
 void sdxl_unet_plan_card_weights(SDXLUNet& model, const PreparedSdxlWeights& prepared, const Gpu& card,
                                  StageResourcePlan& plan, bool resident) {
+    sdxl_unet_plan_card_weights_untraced(model, prepared, card, plan, resident);
+    // (the weights were rebound beside the trace, which keeps each by its TensorImpl: a trace that knew one from
+    //  the model's construction is told its new strides -- else every operator after reads the layout it had
+    //  before, as the convolution's planned use read a packed weight as contiguous, 12-21 22:03: every SDXL
+    //  denoise refused `convolution geometry omitted`)
+    if (auto* trace = plan::PlanTrace::active()) {
+        for (const auto& entry : model->named_parameters(true)) (void)trace->resync_rebound(entry.value());
+        for (const auto& entry : model->named_buffers(true)) (void)trace->resync_rebound(entry.value());
+    }
+    if (!resident) return;
+    // (said, never assumed, and read as the TRACE reads it (fb::is_contiguous asks the active trace's layout):
+    //  a convolution left unpacked in either would put (c5g)'s copies, or a geometry the card never runs, back)
+    if (sdxl_unet_convolution_repack_bytes(model) != 0)
+        throw std::logic_error("SDXL plan: a UNet convolution weight is not channels-last as the trace reads it");
+}
+
+namespace {
+void sdxl_unet_plan_card_weights_untraced(SDXLUNet& model, const PreparedSdxlWeights& prepared, const Gpu& card,
+                                          StageResourcePlan& plan, bool resident) {
     // (constant work of the weights: measured in its own scope, never in the stage's trace)
     const plan::PlanTracePause untraced;
     const MetaAllocationTracePause unpooled;
@@ -591,12 +616,9 @@ void sdxl_unet_plan_card_weights(SDXLUNet& model, const PreparedSdxlWeights& pre
     //  a model left contiguous here traced a weight copy before every convolution the card never makes -- 9.6
     //  (c5g): those planned instances, where a size coincided, took the card's next allocation and the cursor
     //  went off its plan. A streamed UNet's blocks arrive as the host holds them: unpacked, as here.)
-    if (!resident) return;
-    pack_sdxl_convolutions_channels_last(model);
-    // (said, never assumed: a pack that left a convolution unpacked would put (c5g)'s copies back in every trace)
-    if (sdxl_unet_convolution_repack_bytes(model) != 0)
-        throw std::logic_error("SDXL plan: a UNet convolution weight stayed unpacked on Meta");
+    if (resident) pack_sdxl_convolutions_channels_last(model);
 }
+}  // namespace
 
 namespace {
 

@@ -3350,6 +3350,19 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   prompt symbols by the table). Building (no deploy: glucose's P3 boot held); audit running. Expected at deploy:
   moss_vae_decode / moss_hires_encode / moss_init_latent new keys per hour fall to the canvas mix (vae_decode's
   pattern: 0-6/h after 2 h), their "(unread)" R3 reasons gone, 0 settle differences.
+  AUDIT 2fe2a997 (Sonnet, 12-22): no read outside a step's groups found (every MOSS, Anima, Z-Image, Flux2 stage
+  body and helper traced). MEDIUM -- Canvas bound BOTH latent pairs where a step reads one or none (moss_hires_encode's
+  `moss.latent_h (unread)` 506, the E32 symptom, would persist; a reference / enhance source binds four sizes it never
+  reads): FIXED 228bc208, canvas_pairs(step, decode_hires) binds per pair -- text, enhance source, reference none;
+  init latent, enhance encode the base; inpaint encode (planned at the hires canvas) and hires encode the hires; a
+  decode the latent it decodes; hires latent and the samplers both. LOW -- the prepared picture keyed for steps that
+  read no source or mask (txt2img and img2img text keys apart): FIXED, key_anima_image only with Sources or Mask.
+  LOW -- MOSS's sampler daemon settings keyed on VAE steps: FIXED, only with Guidance (the edit layout and adapter
+  stay: the references' preparation reads them). LOW -- ParamReads::all_read unused: REMOVED. LOW -- a 145-char
+  comment line: rewrapped. NITs -- the duplicated moss/anima template tails and size parsers: ONE helper each
+  (add_image_template_sizes, read_image_template_canvas); stage_param_reads computed once, passed to the templates;
+  the redundant `reads_prompt` key field dropped; stale comments; the registry's group column documented, and a
+  static_assert per field that Irrelevant <=> group None.
 **P3 READING 12-22 05:1x local (glucose on 75495ecd since 01:51, ~3.4 h, the held boot).** settle_checks 13,142,
 differences 0, refusals 0, errors 0; 0 discards on every op (snapshot record since 12-20 06:29Z) and 0 `template
 discarded` / 0 `[plan]` warning or error lines in this boot's log. Full traces per boot hour (h1 01:52-02:52, h2

@@ -1749,16 +1749,14 @@ denoise_base. Defective: 2 runs in 553 --
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
-  cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** (i) allocation #3, 5.2 MB, made
-  at the run's start and freed at its very end: the HOST PICTURE'S UPLOAD inside host_rgb_to_unit -- the plan makes
-  its picture with fb::empty on Meta OUTSIDE its trace scope (upscaler_kind.cpp: "the stage's picture as it
-  arrives"), so the trace uploads nothing and the run's upload is no program allocation: an arriving input the input
-  rule does not see. The same pattern is SDXL's hires encode (sdxl_resource_plan.cpp: host_picture fb::empty before
-  the trace). FIX (owed, one mechanism): the plans' host pictures made inside their trace as fb::meta_input sites, and
-  host_rgb_to_unit's upload of a host picture an arriving input (StageAllocation::Input) -- then matched to its input
-  site, filed Input (input_copy_bytes). (ii) one 20.8 MB allocation right after site 987's match, unmatched (the
-  residual's peak: its block 26.5 MiB) while two earlier asks of its size matched: read against the job's own key
-  (the key the capture's plan used; a stored key of another shape numbers its sites otherwise) before any change.
+  cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
+  not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its
+  very end; (ii) one 20.8 MB ask right after site 987's match (the residual's peak: its 26.5 MiB block) while two
+  earlier asks of that size matched. CORRECTION of a first reading the same hour: the trace DOES make the upload
+  (host_rgb_to_unit on Meta allocates the picture with fb::empty, a program site of the upload's size), so (i) is not
+  an unseen input; why the run's upload took no site -- and why (ii) none -- needs the plan TRACE of the job's own key
+  (this job's plan was a template answer: no trace file written; a stored key of another shape numbers its sites
+  otherwise). NEXT: a capture whose rrdb plan is TRACED (an exact build of the job's key), read site by site.
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

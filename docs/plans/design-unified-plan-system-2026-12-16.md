@@ -3312,7 +3312,40 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   but it is the gap P3's items wait on. DESIGN DIRECTION (research below): key what the replay READS, not what
   it might -- the read set recorded by the trace itself (constructive/verifying traces: Mokhov, Mitchell, Peyton
   Jones, "Build Systems a la Carte", ICFP 2018, and Shake's dynamic dependencies), not a hand list per op.
-  STATUS: research and design next; implementation follows (glucose held: build without deploy).
+  RESEARCH: a cache whose key is what the computation READ is the state of the art in two fields. Build systems:
+  Shake, Bazel and Cloud Shake key a step by the dependencies its last run recorded (verifying / constructive
+  traces; Mokhov, Mitchell, Peyton Jones, "Build Systems a la Carte", ICFP 2018 and JFP 2020; Spall, Mitchell,
+  Tobin-Hochstadt, "Build Scripts with Perfect Dependencies", OOPSLA 2020: reads found by tracing). Compilers:
+  TorchDynamo guards a compiled graph only on what the traced path touched (the guard tree's accessors, PyTorch
+  devlog "Inside torch.compile Guards", 2025-06): an untouched attribute changes nothing. Both RECORD reads by
+  instrumenting access (a file system / the Python frame). Here the reads are plain C++ members of GenerateParams,
+  read across every pipeline: instrumenting them would wrap every field of the request type the whole daemon and
+  the bot API use -- rejected. What the repo already has is the plan registry (FB_GENERATE_PARAMS_PLAN: every field
+  classed, a new one not compiling unclassed) and SDXL's convention (each SDXL planner keys what it reads,
+  sdxl_resource_plan.cpp). And the net that catches an unkeyed read already runs on prod: the periodic check and
+  the settle check re-trace with the JOB's own request and compare (compare_plans) -- a field the key leaves out
+  that moves a plan is a settle difference (a defect, raised, discarded), Dynamo's recompile in our terms.
+  DECISION: the registry gains a GROUP per field (who consumes it): Canvas (width, height, hires_upscale,
+  hires_width, hires_height), Prompt (embeddings; with it the LoRAs, the text factors, the prepared text's
+  structure and the prompt-length symbols), Schedule (steps, denoising_strength, hires_steps, hires_denoise,
+  sampler/scheduler and their words, flow_shift: the sigma list), Guidance (cfg_scale, prediction, zsnr, the
+  cache intervals, fbcache_override, regional_*, refine_*, passes), Noise (subseed_strength), Sources
+  (init_image, end_image, ref_images, ref_max_edge), Mask (init_mask, inpaint_fill, mask_blur, inpaint_full_res*,
+  mask_invert, soft_*), Vae (vae_dtype, vae_tile_*, vae_enc_tile_batch), Upscale (upscale_tile_batch,
+  hires_upscaler), Video (frames, fps, video_cq). ONE table by StageStep (stage_param_reads, every family's step
+  meaning the same thing) from the stage bodies read 12-22 (MOSS, Anima, Z-Image, Flux2: each body's `req.` reads
+  and its helpers': sizes(req), prepared_picture, inpaint_only_masked, moss_schedule / build_anima_schedule):
+  TextEncode Prompt; InitLatent Canvas+Sources+Mask+Schedule+Noise+Vae; InpaintEncode, VaeDecode(Final)
+  Canvas+Sources+Mask+Vae; HiresEncode Canvas+Schedule+Vae; HiresLatent Canvas+Schedule; EnhanceSource,
+  EnhanceEncode, RefEncode Canvas+Sources+Vae; every other step (the DiT, the denoise, connect) ALL. The table
+  drives the key (key_generate_request's fields, key_loras, the text factors, key_moss_text / key_anima_text) AND
+  the template's symbols (a step without Canvas binds no latent/hires symbols, one without Prompt no prompt
+  lengths): the unread symbols that made E32's range records are not bound at all. Groups, not single fields: a
+  group is a consumer, so a stage reading one field of it keys its neighbours too (few values each) -- coarser
+  and safer than a per-field list. Kept over-keyed on purpose: the text op keeps key_moss_text whole (its schedule
+  part, steps' 20/30/40/50, a handful of keys). The net: the periodic and settle checks (any difference a defect,
+  read in every P3 reading).
+  STATUS 12-22 08:xx: WRITING (stage_resource_plan.hpp/.cpp, image_family_resource_plan.cpp).
 **P3 READING 12-22 05:1x local (glucose on 75495ecd since 01:51, ~3.4 h, the held boot).** settle_checks 13,142,
 differences 0, refusals 0, errors 0; 0 discards on every op (snapshot record since 12-20 06:29Z) and 0 `template
 discarded` / 0 `[plan]` warning or error lines in this boot's log. Full traces per boot hour (h1 01:52-02:52, h2

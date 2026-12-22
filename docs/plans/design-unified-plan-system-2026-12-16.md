@@ -2135,6 +2135,17 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   figure is given back). LOW -- the revocation warning under the entry's and the store's locks, and an unguarded
   log in the decision's catch: moved after the locks; guarded. NITs: stale comments (R + r) fixed here and in the
   code. LOW (KEPT, recorded above) -- the shadow kept peak in reused-block bytes (conservative).
+  AUDIT 27d659d5 (Sonnet, 12-22): no critical or high. MEDIUM -- the claim's overdraft is cumulative over the
+  execution and every kind: a MOSS merge's overdraft (before the sampler's region) revoked the sampler's variant:
+  FIXED, each region notes the claim's overdraft when offered (and MOSS's next region when made) and counts only its
+  growth while it ran. MEDIUM (PLAUSIBLE, a DEPLOY CHECK) -- shadow runs are funded the pool figure, so they cannot
+  show whether a served run's real spans (cached blocks, 512-byte rounding beside live peaks) pass R + r + K: if
+  served variants revoke at their first served runs (`served=1 overdrawn=1` lines, `[plan-proof] ... revoked`),
+  the residual must be measured as HELD bytes (live + cached) per class, not live -- read at the deploy before any
+  change (the region itself is one exact block; the run-only pool starts empty at the stage, so only growth-pattern
+  caching adds). LOW -- a failed write after a revocation left it unsaid: FIXED (said; the write's failure said
+  apart). LOW -- drop_offsets built a copy to discard: FIXED (one figure give-back, shared by unserve). NITs:
+  comments (the kept set's measurement counts only matched regions; `proves`; drop_offsets' guard).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

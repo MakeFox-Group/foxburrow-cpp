@@ -2870,6 +2870,7 @@ struct Arena::StageRegion {
     std::shared_ptr<foxburrow::plan::StageCursor> cursor;
     std::string family, op;
     std::string owner;   // (its execution's: 9f (B) reads the claim's overdraft at a served run's end)
+    std::size_t overdraft_at = 0;   // (the claim's overdraft when the region was offered: its own is the growth)
     bool shadow = false;             // (placements measured against the pool's blocks; no region block is made)
     std::size_t shadow_at = 0, shadow_bytes = 0;   // (this allocation's placement, kept once the pool serves it)
     bool shadow_pending = false;
@@ -3024,6 +3025,7 @@ void Arena::offer_stage_offsets(const std::string& owner, std::shared_ptr<foxbur
                                       std::this_thread::get_id(), true);
         region->shadow = shadow;
         region->owner = owner;
+        region->overdraft_at = space_.execution_overdraft(owner);
         std::lock_guard<std::mutex> lk(mu_);
         offered_regions_[owner] = std::move(region);
     } catch (...) {
@@ -3208,20 +3210,23 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     // output_bytes) is defective for the proof -- an allocation neither placed nor declared (step (5)'s gate)
     // (a served region is a run of its variant when it walked any program allocation -- placed, the pool's
     //  run-only, a conflict, an unplanned put-back, a refused region block -- or was lost or failed: a merge's
-    //  pool (off-program work only) is none. It overdrew when its run-only peak passed the residual it was funded
-    //  with, or its execution was funded past its plan at all -- every span held, cached ones too: the claim's own
-    //  overdraft, which live peaks cannot see)
+    //  pool (off-program work only) is none; the kept set's measurement (record_kept_run) still counts only
+    //  regions that matched. It overdrew when its run-only peak passed the residual it was funded with, or its
+    //  execution was funded past its plan WHILE IT RAN -- every span held, cached ones too: the claim's overdraft's
+    //  growth since the region was offered, which live peaks cannot see; a merge's before it is not its own)
     const auto& terms = r.cursor->terms();
     const bool served = !r.shadow && terms.served &&
                         (c.matched || c.run_only || c.conflicts || c.unplanned || c.region_refused || lost || r.failed);
     c.served = served ? 1 : 0;
     c.overdrawn = served && (c.run_only_peak_bytes > terms.residual ||
-                             (!r.owner.empty() && space_.execution_overdraft(r.owner) != 0)) ? 1 : 0;
+                             (!r.owner.empty() && space_.execution_overdraft(r.owner) > r.overdraft_at)) ? 1 : 0;
     const bool undeclared = foxburrow::plan::run_undeclared(c, *r.cursor);
     const bool defective = foxburrow::plan::run_defective(c, *r.cursor, r.failed);
     // (a run for the proof where the region walked the program -- a clean region that matched nothing, a merge's
     //  pool, proves nothing -- and every failed, lost or served one, a defect matched or not)
-    const bool proves = c.matched || lost || r.failed || served;   // (`served` adds the walked, unmatched ones)
+    // (a run for the proof: a region that walked the program, or failed or was lost -- a shadow region that matched
+    //  nothing, a merge's pool, proves nothing; a served one that walked any of it does, matched or not)
+    const bool proves = c.matched || lost || r.failed || served;
     try {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         foxburrow::plan::record_kept_run(*r.cursor, c, r.failed);
@@ -3287,6 +3292,7 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                         auto next = StageRegion::on(region->cursor, region->family, region->op, region->thread, false);
                         next->shadow = region->shadow;
                         next->owner = region->owner;
+                        next->overdraft_at = space_.execution_overdraft(region->owner);
                         offered_regions_[owner] = std::move(next);
                     } catch (...) {
                         try {

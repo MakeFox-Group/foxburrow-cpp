@@ -1242,13 +1242,20 @@ std::map<std::pair<std::string, std::string>, KeptRunSummary> kept_run_summary()
 }  // namespace foxburrow::plan
 
 namespace foxburrow {
+namespace {
+// A served plan's pool figure and prewarm given back (a figure rewritten after the decision is the rewriter's: only
+// the served one is).
+void give_back_pool_figure(StageResourcePlan& plan) {
+    if (!plan.offsets || !plan.offsets->serve) return;
+    if (plan.workspace_reuse_bytes != plan.offsets->workspace_reuse_bytes) return;
+    plan.workspace_reuse_bytes = plan.offsets->pool_bytes;
+    plan.workspace_prewarm = plan.offsets->pool_prewarm;
+}
+}  // namespace
+
 void StageResourcePlan::unserve() {
     if (!offsets || !offsets->serve) return;
-    // (a figure rewritten after the decision is the rewriter's: only the served one is given back)
-    if (workspace_reuse_bytes == offsets->workspace_reuse_bytes) {
-        workspace_reuse_bytes = offsets->pool_bytes;
-        workspace_prewarm = offsets->pool_prewarm;
-    }
+    give_back_pool_figure(*this);
     auto shadow = std::make_shared<plan::StageOffsetsSource>(*offsets);
     shadow->serve = false;
     shadow->residual = 0;
@@ -1258,7 +1265,7 @@ void StageResourcePlan::unserve() {
     offsets = std::move(shadow);
 }
 void StageResourcePlan::drop_offsets() {
-    unserve();
+    give_back_pool_figure(*this);
     offsets.reset();
 }
 }  // namespace foxburrow

@@ -1300,6 +1300,7 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
         //  stage ran -- by its body's name; the proof persisted with the entry's state)
         // (said after the entry's lock: a variant revoked now, or a run queued for an entry not read yet)
         bool found = false, newly_revoked = false, queued = false;
+        std::string unpersisted;   // (a revocation is said even when its write failed: it holds in memory)
         {
             std::lock_guard lock(entry->mu);
             for (auto& state : entry->variants) {
@@ -1307,8 +1308,12 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
                 if (state.variant != variant && !(digest && name && *name == *digest)) continue;
                 newly_revoked = revoke && !state.proof.revoked;
                 store::add_run(state.proof, defective, residual, revoke);
-                persist(*entry, key);
                 found = true;
+                try {
+                    persist(*entry, key);
+                } catch (const std::exception& e) {
+                    unpersisted = e.what();
+                }
                 break;
             }
             // (a variant the entry no longer holds -- discarded: its proof goes with it; an entry made, its store
@@ -1319,6 +1324,9 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
             }
         }
         if (newly_revoked || (queued && revoke)) say_revoked();
+        if (!unpersisted.empty())
+            spdlog::warn("[plan-proof] {}: a run's proof is held in memory but could not be written: {}", key,
+                         unpersisted);
     } catch (const std::exception& e) {
         try {
             spdlog::warn("[plan-proof] {}: a run's proof could not be recorded: {}", key, e.what());

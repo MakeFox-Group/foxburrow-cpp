@@ -23,6 +23,12 @@
 namespace foxburrow::fp8 {
 
 namespace {
+// An order-free scan of a whole tensor (a flag, a count, a maximum: no element's position read) reads a tensor laid
+// out densely in ANY order as its storage holds it; only another layout is copied first. (9.6 (c10): the upscale's
+// non-finite check copied its channels-last picture whole -- 14-28 MB a run, made by no plan -- to read it in the
+// order this scan never needed.)
+at::Tensor scan_storage(const at::Tensor& t) { return fb::is_non_overlapping_and_dense(t) ? t : t.contiguous(); }
+
 
 constexpr float kE4M3Max = 448.0f;
 constexpr int   kThreads = 256;
@@ -729,7 +735,7 @@ void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad) {
     if (!t.defined() || !t.is_cuda() || fb::launch_numel(t) == 0 || !first_bad.defined()) return;
     const auto dt = t.scalar_type();
     if (dt == at::kFloat8_e4m3fn) {
-        auto x8 = t.contiguous();
+        auto x8 = scan_storage(t);
         const int64_t n8 = fb::launch_numel(x8);
         const c10::cuda::CUDAGuard g8(x8.device());
         auto st8 = at::cuda::getCurrentCUDAStream();
@@ -741,7 +747,7 @@ void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad) {
         return;
     }
     if (dt != at::kBFloat16 && dt != at::kHalf && dt != at::kFloat) return;
-    auto x = t.contiguous();
+    auto x = scan_storage(t);
     const int64_t n = fb::launch_numel(x);
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -797,7 +803,7 @@ void count_nonfinite(const at::Tensor& t, at::Tensor& counter, int slot) {
     // operand". An instrument that cannot see its operand is not an
     // instrument; it is a reassurance generator. Caught on read before it ran.
     if (dt != at::kBFloat16 && dt != at::kHalf && dt != at::kFloat) return;
-    auto x = t.contiguous();
+    auto x = scan_storage(t);
     const int64_t n = fb::launch_numel(x);
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -843,7 +849,7 @@ void amax_into(const at::Tensor& t, at::Tensor& out, int slot) {
     if (slot < 0 || slot >= fb::launch_numel(out)) return;   // every sibling probe checks; this one wrote past the buffer
     const auto dt = t.scalar_type();
     if (dt != at::kBFloat16 && dt != at::kHalf) return;
-    auto x = t.contiguous();
+    auto x = scan_storage(t);
     const int64_t n = fb::launch_numel(x);
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -921,7 +927,7 @@ void count_poison_fp16(const at::Tensor& t, at::Tensor& out, int slot) {
     if (!t.defined() || !t.is_cuda() || fb::launch_numel(t) == 0 || !out.defined()) return;
     if (t.scalar_type() != at::kHalf) return;
     if (slot < 0 || slot >= fb::launch_numel(out)) return;
-    auto x = t.contiguous();
+    auto x = scan_storage(t);
     const c10::cuda::CUDAGuard g(x.device());
     const int64_t n = fb::launch_numel(x);
     const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);
@@ -936,7 +942,7 @@ void amax_fp8_into(const at::Tensor& t, at::Tensor& out, int slot) {
     if (!t.defined() || !t.is_cuda() || fb::launch_numel(t) == 0 || !out.defined()) return;
     if (t.scalar_type() != at::kFloat8_e4m3fn) return;
     if (slot < 0 || slot >= fb::launch_numel(out)) return;
-    auto x = t.contiguous();
+    auto x = scan_storage(t);
     const int64_t n = fb::launch_numel(x);
     const c10::cuda::CUDAGuard g(x.device());
     const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);

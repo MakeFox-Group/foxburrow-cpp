@@ -1787,6 +1787,25 @@ to the allocation the plan neither places nor declares; KEPT against output_byte
   FIXED, the stack is cleared then (names stop for the stage, never misattributed). LOW -- the scope's count was
   gated on the directory at both ends: FIXED, remembered (`counted_`). NIT -- the name storage's lifetime said
   exactly (schema names stable; a string scope's valid while its RecordFunction lives, read only inside it).
+  FIRST USE -- (c10) READ (capture 8, 12-21 20:44, logs/plan_traces_rrdb3, stage 35720898~37.0#5 cuda:1, 848x1024
+  -> 1696x2048 fp16 untiled, then bicubic to 1280x1536, bytes out; run_only=5 to_end=4 run_only_peak 26.5 MiB):
+  - #3 `o aten::div` (5.2 MB) and the bicubic, mul and uint8 allocations at the end: the program's own sites KEPT TO
+    THE STAGE'S END (`unit` lives in upscale_picture's frame to its return; the picture returned) -- match() gives
+    them to the pool by design (a region never outlives its stage), filed Kept. NOT defects. The counter
+    `run_only` ("allocations of a run with offsets served from the pool", plan_offsets.hpp) counts them as well;
+    the residual measure is `run_only_peak_bytes` (PoolClass::RunOnly blocks only), which does not.
+  - the ONE true run-only allocation: `o aten::empty`, 20.8 MB, made and freed right after the non-finite flag:
+    fp8::nan_flag_first's `t.contiguous()` on the forward's CHANNELS-LAST output (the run's check only: the plan's
+    trace runs no check, `if (run)`). Confirmed in the source that the CUDA bicubic never copies (PyTorch
+    aten/src/ATen/native/cuda/UpSampleBicubic2d.cu upsample_bicubic2d_out_cuda_template: accessors only; the meta
+    function sets the output's format from native::upsample::output_memory_format(input)). The check reads no
+    element's position (atomicMin of the tensor's slot) -- the copy was never needed.
+  FIXED (fp8_quant.cu `scan_storage`): every order-free whole-tensor scan -- nan_flag_first (fp16/bf16/fp32 and
+  e4m3), the non-finite count, amax_into, count_poison_fp16, amax_fp8_into (all five kernels index i < n linearly)
+  -- reads a tensor dense in ANY order as its storage holds it (fb::is_non_overlapping_and_dense, a traced layout
+  decision); only another layout is copied. The quantise / decode copies stay: their outputs take the input's
+  element order. Expected: rrdb's run_only_peak -> 0 (its 138 MiB 9f(B) residual was this copy at the largest
+  pictures), and the same in every op that checks a channels-last output.
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

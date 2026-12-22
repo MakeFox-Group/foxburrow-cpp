@@ -1883,6 +1883,13 @@ denoise_base. Defective: 2 runs in 553 --
   skip_blocks() (plan_repeat "blocks", 0 passes), and the cursor counts the planned blocks it passes as skipped. A
   data-dependent skip the plan holds the maximum for, walked exactly (the loop's own instances only, the cursor never
   misled): NOT (c5g)'s bait class. No change.
+  READ (moss_vae_decode's run-only, op-named): in each tile pass of the decode (body 35, pass after pass) a 1.3-1.6 MB
+  `aten::empty` is made and freed at once right after the upsample, no site taking it -- a bare at::empty from C++
+  (no outer operator), so its op name names nothing. TOOL ADDED (c10' callers): with a trace directory set, the run
+  trace writes each execution-pool allocation's native return addresses as `c module+offset ...` (backtrace +
+  dladdr, only then), and tools/testset/plan_paths/run_trace_callers.py resolves the unmatched ones with addr2line
+  (-f -C) and prints them by caller chain (the first frames outside the allocator and the dispatcher). The rollback
+  removes `c` lines with its own. NEXT: a capture read with it -- moss_vae_decode, moss_text_encode, the H3 ops.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op

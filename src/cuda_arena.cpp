@@ -10,11 +10,14 @@
 
 #include <ATen/record_function.h>
 #include <c10/util/Backtrace.h>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <memory_resource>
 #include <mutex>
@@ -3306,6 +3309,23 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
         // (its operator, when the stage thread observes them -- RunOpNamesScope)
         if (!t_run_ops.empty() && t_run_ops.back() && pool.run_trace.size() < foxburrow::kRunTraceMaxLines)
             pool.run_trace.push_back(std::string("o ") + t_run_ops.back());
+        // (and its callers, `c module+offset ...` -- the native return addresses as offsets in their objects, for
+        //  addr2line offline (tools/testset/plan_paths/run_trace_callers.py): an allocation's op names no caller when
+        //  the code calls at::empty itself, a kernel's workspace or a helper's temporary; 9.6 (c10'))
+        if (pool.run_trace.size() < foxburrow::kRunTraceMaxLines) {
+            std::array<void*, 16> frames{};
+            const int depth = ::backtrace(frames.data(), static_cast<int>(frames.size()));
+            std::string line = "c";
+            for (int i = 0; i < depth; ++i) {
+                Dl_info info{};
+                if (::dladdr(frames[static_cast<std::size_t>(i)], &info) == 0 || !info.dli_fname) continue;
+                const char* name = std::strrchr(info.dli_fname, '/');
+                line += fmt::format(" {}+{:#x}", name ? name + 1 : info.dli_fname,
+                                    reinterpret_cast<std::uintptr_t>(frames[static_cast<std::size_t>(i)]) -
+                                        reinterpret_cast<std::uintptr_t>(info.dli_fbase));
+            }
+            pool.run_trace.push_back(std::move(line));
+        }
         // (the cursor's match of it, on the stage's thread: `m<kind> <site> <pass>.<body>.<op>`; the trace's
         //  readers skip lines they do not know; an allocation the region branch never walked is no match)
         if (program && pool.region && pool.region->trace_match && std::this_thread::get_id() == pool.region->thread &&
@@ -3327,7 +3347,8 @@ void Arena::unnote_run_allocation_locked_(PrivatePool& pool, std::uintptr_t base
     const auto own = it->second.second;
     bool trailing_own = own < pool.run_trace.size();
     for (auto i = own + 1; trailing_own && i < pool.run_trace.size(); ++i)
-        trailing_own = pool.run_trace[i].starts_with('o') || pool.run_trace[i].starts_with('m');
+        trailing_own = pool.run_trace[i].starts_with('o') || pool.run_trace[i].starts_with('m') ||
+                       pool.run_trace[i].starts_with('c');
     if (trailing_own && it->second.first == pool.run_count) {
         pool.run_trace.resize(own);
         --pool.run_count;

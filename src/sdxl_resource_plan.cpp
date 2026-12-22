@@ -543,11 +543,58 @@ void key_sdxl_tuning(plan::PlanKey& key, const SdxlTuning& t) {
        .flag("linear_int8", t.linear_int8);
 }
 
+}  // namespace
+
 SDXLUNet sdxl_unet_shape(const PreparedSdxlWeights& prepared) {
     return prepared.unet_blocks
         ? make_sdxl_unet_shape(*prepared.unet_blocks, prepared.inference_dtype, prepared.unet_tuning)
         : make_sdxl_unet_shape(*prepared.unet_representation, prepared.inference_dtype, prepared.unet_tuning);
 }
+
+SdxlUnetPlanModel sdxl_unet_plan_model(const PreparedSdxlWeights& prepared, StageResourcePlan& plan) {
+    SdxlUnetPlanModel unet{sdxl_unet_shape(prepared)};
+    const auto layout = sdxl_unet_layout(unet.model);
+    unet.layout_hash = layout.hash;
+    plan.resident_weights_bytes = layout.bytes;
+    unet.repack_bytes = sdxl_unet_convolution_repack_bytes(unet.model);
+    if (prepared.unet_blocks) {
+        for (const auto& block : prepared.unet_blocks->blocks())
+            for (const auto& tensor : block.tensors)
+                plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, tensor.bytes);
+    } else {
+        plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes,
+            prepared.unet_representation->bytes_under(""));
+    }
+    return unet;
+}
+
+void sdxl_unet_plan_card_weights(SDXLUNet& model, const PreparedSdxlWeights& prepared, const Gpu& card,
+                                 StageResourcePlan& plan, bool resident) {
+    // (constant work of the weights: measured in its own scope, never in the stage's trace)
+    const plan::PlanTracePause untraced;
+    const MetaAllocationTracePause unpooled;
+    if (!fp8::has_fp8_tensorcores(card.device())) {
+        for (const auto& entry : model->named_modules()) {
+            auto* linear = dynamic_cast<nn::LinearImpl*>(entry.value().get());
+            auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
+            const bool fp8_linear = linear && linear->weight_fp8.defined() && fb::weight_bytes(linear->weight_fp8);
+            if (!fp8_linear && !(convolution && convolution->fp8_ready())) continue;
+            MetaAllocationTraceScope expansion(512);
+            if (fp8_linear) linear->expand_fp8_to_dense(prepared.inference_dtype);
+            else convolution->expand_fp8_to_dense(prepared.inference_dtype);
+            const auto retained = expansion.live_bytes();
+            plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, retained);
+            plan.transient_load_bytes = std::max(plan.transient_load_bytes, expansion.peak_bytes() - retained);
+        }
+    }
+    // (the resident loader packs every convolution channels-last at its finish, so the card's forwards copy none;
+    //  a model left contiguous here traced a weight copy before every convolution the card never makes -- 9.6
+    //  (c5g): those planned instances, where a size coincided, took the card's next allocation and the cursor
+    //  went off its plan. A streamed UNet's blocks arrive as the host holds them: unpacked, as here.)
+    if (resident) pack_sdxl_convolutions_channels_last(model);
+}
+
+namespace {
 
 // The UNet's layout hash: a module build (sdxl_unet_shape), so worked out once per representation, dtype and
 // tuning and remembered while the representation lives (every placement pass asks for it: audit 5).
@@ -660,15 +707,14 @@ std::vector<plan::PlanDraft> sdxl_unet_alternative(const PreparedSdxlWeights& pr
     std::vector<plan::PlanDraft> alternatives;
     plan = StageResourcePlan{};   // (each trace of the request from nothing)
     {
-        auto model = sdxl_unet_shape(prepared);
-        const auto layout = sdxl_unet_layout(model);
-        plan.representation = "sdxl-unet-layout:" + std::to_string(layout.hash)
+        auto unet = sdxl_unet_plan_model(prepared, plan);
+        auto& model = unet.model;
+        plan.representation = "sdxl-unet-layout:" + std::to_string(unet.layout_hash)
             + ":attention-tile=" + std::to_string(query_tile)
             + ":batch=" + std::to_string(options.batch_width);
         plan.tile_batch = options.batch_width;
         plan.attention_query_tile = query_tile;
-        plan.resident_weights_bytes = layout.bytes;
-        const auto convolution_repack_bytes = sdxl_unet_convolution_repack_bytes(model);
+        const auto convolution_repack_bytes = unet.repack_bytes;
         std::size_t maximum_block = 0;
         bool unsupported_stream_representation = false;
         for (const auto& [prefix, block] : model->stream_blocks()) {
@@ -688,31 +734,7 @@ std::vector<plan::PlanDraft> sdxl_unet_alternative(const PreparedSdxlWeights& pr
             maximum_block = std::max(maximum_block, tensor_layout(descriptors).bytes);
             model->planned_block_uploads.push_back(upload);
         }
-        if (prepared.unet_blocks) {
-            for (const auto& block : prepared.unet_blocks->blocks())
-                for (const auto& tensor : block.tensors)
-                    plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, tensor.bytes);
-        } else {
-            plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes,
-                prepared.unet_representation->bytes_under(""));
-        }
-        if (!fp8::has_fp8_tensorcores(card.device())) {
-            // (constant work of the weights: measured in its own scope, never in the stage's trace)
-            const plan::PlanTracePause untraced;
-            const MetaAllocationTracePause unpooled;
-            for (const auto& entry : model->named_modules()) {
-                auto* linear = dynamic_cast<nn::LinearImpl*>(entry.value().get());
-                auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
-                const bool fp8_linear = linear && linear->weight_fp8.defined() && fb::weight_bytes(linear->weight_fp8);
-                if (!fp8_linear && !(convolution && convolution->fp8_ready())) continue;
-                MetaAllocationTraceScope expansion(512);
-                if (fp8_linear) linear->expand_fp8_to_dense(prepared.inference_dtype);
-                else convolution->expand_fp8_to_dense(prepared.inference_dtype);
-                const auto retained = expansion.live_bytes();
-                plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, retained);
-                plan.transient_load_bytes = std::max(plan.transient_load_bytes, expansion.peak_bytes() - retained);
-            }
-        }
+        sdxl_unet_plan_card_weights(model, prepared, card, plan, !force_streamed);
         // (the stage's inputs, made before the trace: retained inputs, never its activations)
         const auto run = forward(model);
         MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);

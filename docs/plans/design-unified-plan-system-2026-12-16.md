@@ -1821,6 +1821,10 @@ denoise_base. Defective: 2 runs in 553 --
   [36,9,3,1] with no trace failure, exactly the production incident; the resynced branch [36,1,12,4]; the [8]->[0]
   shell resynced; no weight copy). LOW -- a duplicate of any_symbolic: FIXED (the existing helper used). LOW -- a
   symbolic entry rebound now fails: intended (none in production: weights are constants).
+  DEPLOYED to glucose 12-21 22:40 (0cf29b2a; plan_rules_check --only rebound PASSED on the built binary first):
+  the first SDXL denoise runs 0 `geometry omitted`, 0 errors, conflicts 0 and SKIPPED 0 (was 800+ a run: the weight
+  copies the card never made) -- matched 17,656 / 50,220. The bait of (c5g) is gone; (c5g) closes when a day of runs
+  shows no recurrence. Remaining: denoise_base run_only_peak 56.2 MiB (54 run-only allocations a run): next read.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on

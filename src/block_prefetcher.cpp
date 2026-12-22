@@ -38,12 +38,8 @@ BlockPrefetcher::BlockPrefetcher(torch::Device device, c10::ScalarType inference
 // records copy/compute retirement events; destruction never waits for the GPU.
 BlockPrefetcher::~BlockPrefetcher() {
     // (destroyed on whatever thread drops the module's last reference -- one that never entered CUDA among them:
-    //  its stream and ring releases need the card's context current, made so first)
-    if (device_.is_cuda()) {
-        try {
-            (void)attach_cuda_thread(device_.index());
-        } catch (...) {}
-    }
+    //  its stream and ring releases need a context current, made so first)
+    if (device_.is_cuda()) attach_cuda_thread_or_say(device_.index(), "a block prefetcher's teardown");
     if (!device_.is_cuda() || ring_bytes_.empty()) return;
     auto* arena = fb::FbCudaAllocator::instance().arena(device_.index());
     if (arena == nullptr) return;
@@ -339,6 +335,8 @@ StreamedBlockSequence::StreamedBlockSequence(std::shared_ptr<HostBlockSource> so
 }
 
 StreamedBlockSequence::~StreamedBlockSequence() {
+    // (first: its host sources' events synchronise and are destroyed below, on whatever thread drops the sequence)
+    if (device_.is_cuda()) attach_cuda_thread_or_say(device_.index(), "a streamed block sequence's teardown");
     try { prefetcher_.retire_host_sources(true); }
     catch (...) { source_->retain_after_failed_copy(); }
     // Logical session retirement precedes the prefetcher's fenced ring release.

@@ -1646,6 +1646,15 @@ counters restart with the daemon; it now reads one daemon's window at a time.) N
   read: attach_cuda_thread, which makes the card's primary context current only when the thread has none):
   Gpu::retire_row_and_vacate_ attaches first (every retirement destroys its model on the asking thread), and
   ~BlockPrefetcher attaches too (destroyed wherever its module's last reference drops).
+  AUDIT (bc4f036b, sonnet): no deadlock (the pool lock is released before unload; the attach precedes the
+  residency lock). MEDIUM -- ~StreamedBlockSequence synchronises and destroys its host sources' events BEFORE
+  ~BlockPrefetcher runs, so the prefetcher's attach came too late for a sequence dropped off the retirement path:
+  FIXED, the sequence attaches first. MEDIUM -- both attaches swallowed a failure (a false query, a lost card's
+  throw): FIXED, one helper attach_cuda_thread_or_say (cuda_thread.hpp) says it at error and never throws, used at
+  all three sites. LOW -- the attach makes A context current (a thread already in CUDA keeps its card; the
+  destructors' guards select their own): the comments say so now. LOW (the attach is sticky on host threads, as at
+  the other attach sites): accepted, the convention. Other model-shell drops off the retirement path (a pool's
+  teardown) are covered where the CUDA-owning destructors attach themselves.
 **9f (B) FIRST READING (7d7baff6, glucose 17:30-18:00 local, 24 ops, 471 region runs):** every op's kept keys at 0
 defective but one denoise_hires run; residual peak IDENTICAL across a key's runs in all keys but denoise_base (12 of 41
 keys vary, by up to 56 MiB), denoise_hires (1, 0.5 MiB), moss_dit_sample (1, 1.9 MiB), moss_vae_decode (2, 2 MiB) --
@@ -1655,6 +1664,17 @@ vae_decode 209; denoise_hires 119; gemma4_vision 115; h3_dit_sample 103; denoise
 moss_vae_decode 67; moss_init_latent 58; vae_encode 52; the rest under 30. NEXT: each large residual read to its
 cause (which allocations are the pool's beside the region -- a capture's run-trace pool lines) and planned or
 declared, largest first (h3_vae_decode); the one defective denoise_hires run read.
+**9f (B): THE RESIDUAL WAS MIS-MEASURED (12-21 18:3x).** h3_vae_decode's 5,786 MiB "residual" came from 4 run-only
+allocations: its decoded frames -- instances kept to the stage's end, which the pool serves by design and the plan
+DECLARES (its outputs). run_only_peak counted every pool block beside the region, declared or not: inputs'
+copies (input_copy_bytes), off-program work (the merge's term), outputs kept to the end -- all the plan's own terms,
+not 9f (B)'s residual. FIX: the arena classes each pool block beside the region at its allocation (the region
+branch sets a thread-local `t_pool_declared`, the same call's pool path takes it): DECLARED when the match consumed a
+site kept to the end, the allocation is an arriving input, or off-program work (a retry keeps its match's class,
+StageRegion::unserved_declared); remembered by base (declared_blocks) so its free subtracts from the right count.
+run_only_peak is now the UNDECLARED residual (run-only program instances, other threads' blocks); declared_peak
+reports the rest (StageRunCounts::declared_peak_bytes, the run line, GET /plan). The kept keys' residual is the
+undeclared one. Expected: h3_vae_decode's residual near 0, its declared peak the frames.
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

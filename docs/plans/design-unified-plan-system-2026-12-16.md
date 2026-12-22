@@ -1863,8 +1863,18 @@ denoise_base. Defective: 2 runs in 553 --
   plan declares those bytes (transient_load: the repack term) but the cursor filed them run-only. FIXED (generic):
   ModelLoader's load runs under StageAllocationScope(OffProgram) -- every model load inside any stage is off the
   traced program, counted `off_program` and filed PoolClass::Off, as the MOSS merge already was.
+  AUDIT (f8f6a08a + 259b3207, sonnet): no critical/high. Verified: OffProgram is sticky and nests both ways, a load on
+  a loader thread stays other_thread, planning replays never read the scope, no program-traced allocation is made
+  inside ModelLoader::materialise (streamed blocks and projection slices are prefetch callbacks, not loads), the
+  rollback runs under the scope. MEDIUM -- a load's temporaries are now visible only as off_program_peak_bytes, which
+  nothing checks: an undeclared load transient would no longer show as a residual. ADDED to 9f (B)'s gate (below):
+  OFF against its declared terms (transient_load, the merge term) per op, as KEPT against output_bytes. LOW -- the
+  loop_stops tail scan ignored `input` and could see past a second own loop: FIXED (both, as match's own scan).
+  LOW -- the LTX pass-count check's removal leaves a short tile list caught by the per-pass offset check only: kept.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
+ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op
+(transient_load, the MOSS merge term) -- since 259b3207 a model load's temporaries are counted there, not run-only.
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

@@ -1407,7 +1407,10 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) n
         //  before a loop has no such site, and is not one)
         for (auto j = loop_at + 1; loop_at < ops.size() && j < ops.size() && scanned < kWindow; ++j) {
             const auto& op = ops[j];
+            // (past that loop only: a second own loop ends it too, as it ends the match's own scan)
+            if (op.kind == ProgramOp::Kind::Loop && offsets_->loop_served.at(op.a)) break;
             if (op.kind != ProgramOp::Kind::Alloc || p.sites.at(op.a).sim != offsets_->plan.sim) continue;
+            if (input && !p.sites[op.a].input) continue;   // (an input counts against input sites only)
             const auto bytes = offsets_->site_bytes.at(op.a);
             if (bytes == 0) continue;
             ++scanned;

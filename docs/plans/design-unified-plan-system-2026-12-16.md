@@ -1762,6 +1762,25 @@ denoise_base. Defective: 2 runs in 553 --
   a coincidence. NEXT: (1) read 3469's maker in a TRACED denoise_base plan (capture running: plan store off for one
   boot, logs/plan_traces_den) and make Meta and the card make the same; (2) research the cursor's disambiguation
   (sizes alone vs. the allocation's operator, which the card knows only with an observer).
+  (1) READ (capture 9, 12-21 21:43-21:47, logs/plan_traces_den: a traced denoise_base plan, stage 35722956~39.0#2,
+  beside its run): the card's matches skip the same program sites in every ResBlock body (ops 6->10, 10->16, 20->24,
+  24->31). The plan's allocations there, by the trace's operators: GroupNorm's statistics, its output, then
+  `aten::contiguous(ChannelsLast)` -> clone -> `empty [320,320,3,3]` (1,843,200 B: the CONVOLUTION WEIGHT copied to
+  channels-last), the convolution's output, a 0-byte `empty` (cuDNN's zero workspace), the add. The card makes none
+  of the copies: the resident loader packs every convolution weight channels-last at its finish
+  (sdxl_components.cpp, "instead of on every forward"); the plan's Meta UNet (make_sdxl_unet_shape) left them
+  contiguous, so its trace copied each weight before each convolution -- planned instances the card never makes
+  (the cursor's `skipped`, 800+ a run), the bait of (c5g)'s coincidence (3469 there = such a copy whose bytes
+  equalled the next output's). The 0-byte site is already passed by the cursor (a zero-byte site is no allocation
+  the arena sees, plan_offsets.cpp).
+  FIXED (root, e6ee5a89): the plan's UNet is made as the loader leaves it on the card. ONE packing function,
+  pack_sdxl_convolutions_channels_last (sdxl_components), serves the loader's finish and the plan; ONE plan model,
+  sdxl_unet_plan_model + sdxl_unet_plan_card_weights (sdxl_resource_plan), serves the denoise plans and training's
+  three plans (train_stages' copy of the same bookkeeping -- layout, first upload, fp8 expansion, repack bytes --
+  removed; its fp8 expansion now outside the trace as the denoise one was). Resident plans pack; a streamed plan's
+  blocks arrive unpacked from the host, as the card's do (training requires a resident UNet: packed). Expected:
+  denoise skipped -> 0, (c5g) gone with its bait, the plan no longer holding a weight copy per convolution.
+  (2) the cursor's disambiguation stays open as a question: with the plan exact, a size coincidence has no bait.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on

@@ -2146,6 +2146,15 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   caching adds). LOW -- a failed write after a revocation left it unsaid: FIXED (said; the write's failure said
   apart). LOW -- drop_offsets built a copy to discard: FIXED (one figure give-back, shared by unserve). NITs:
   comments (the kept set's measurement counts only matched regions; `proves`; drop_offsets' guard).
+  AUDIT 6ce8d5e0 (Sonnet, 12-22; with an end-to-end read of steps 3-5: no under-funding or never-revoked path left
+  beyond the deploy check above): MEDIUM -- a region released after its claim ended (a held one) or replaced (a
+  requeued stage's owner id) read 0 or another claim's overdraft; LOW -- MOSS's old region released after its next
+  began was charged the next one's growth; LOW -- the baseline at the offer counted model loads before the pool's
+  first allocation: FIXED together, the claim's overdraft read twice under the arena's lock while the claim stands
+  -- when a pool takes the region (its first execution allocation) and at the region's end (end_region_locked_) --
+  the growth between is the region's, whenever it is released. LOW -- a non-std throw from the proof's write
+  skipped the revocation's word, and an empty what() hid the failure: a flag and a catch-all. NIT: a stale
+  duplicated comment removed.
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

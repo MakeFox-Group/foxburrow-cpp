@@ -1953,6 +1953,13 @@ denoise_base. Defective: 2 runs in 553 --
   FIXED: the matrix is made under PlanTracePause + MetaAllocationTracePause (a constant: no stage's trace or pool)
   and StageAllocationScope(OffProgram) on the card (its one-time build inside a stage is not the program). The
   discarded key's exact-only mark is in the old build's store (a new build id: a new store).
+  AUDIT (19e1bc64, sonnet): the Meta fix verified (a paused-made constant operand: constant layout, no R2, kron
+  unseen). MEDIUM (pre-existing, likelier now that the text stage builds it) -- the card's cached matrix was
+  published with its kron / division kernels still queued on the building lane's stream: another lane's matmul
+  could read it half-written. FIXED: the values made on the host, uploaded, the upload's stream synchronised before
+  the cache holds it. LOW -- the device copy stays in the pool or band of the stage that first asked, for the
+  process: one 256 KiB block a card, bounded, now said where it is made (no persistent-constant lifetime exists;
+  a per-call upload instead would cost the MOSS bake hundreds of copies).
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op

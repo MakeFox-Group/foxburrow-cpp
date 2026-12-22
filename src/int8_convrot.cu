@@ -3,6 +3,7 @@
 #include "foxburrow/plan_offsets.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/plan_trace.hpp"
+#include "foxburrow/weights.hpp"
 // INT8 W8A8 + ConvRot. See include/foxburrow/int8_convrot.hpp for the format and
 // why the rotation is mathematically free.
 //
@@ -661,14 +662,24 @@ const torch::Tensor& hadamard_regular(int64_t size, torch::Device device,
     const plan::PlanTracePause untraced;
     const MetaAllocationTracePause unpooled;
     const plan::StageAllocationScope off_program(plan::StageAllocation::OffProgram);
-    auto opts = at::TensorOptions().dtype(torch::kFloat32).device(device);
+    // (its values made on the host -- no kernel on any stage's stream -- then put on the device once; on a card the
+    //  upload's stream is synchronised BEFORE the matrix is published, so another lane's stream never reads it
+    //  half-written (the cache is shared by every lane of the card). The device copy is one block a card, kept for
+    //  the process: 256 KiB at the 256 group, in the pool or band of the stage that first asked.)
+    const auto host = at::TensorOptions().dtype(torch::kFloat32);
     auto h4 = at::tensor({1.f, 1.f, 1.f, -1.f,
                           1.f, 1.f, -1.f, 1.f,
                           1.f, -1.f, 1.f, 1.f,
-                          -1.f, 1.f, 1.f, 1.f}, opts).reshape({4, 4});
+                          -1.f, 1.f, 1.f, 1.f}, host).reshape({4, 4});
     auto h = h4;
     for (int64_t cur = 4; cur < size; cur *= 4) h = at::kron(h, h4);
     h = (h / std::sqrt(static_cast<double>(size))).to(dtype).contiguous();
+    if (device.is_cuda()) {
+        h = transfer_prepared_tensor(h, device);
+        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
+    } else if (!device.is_cpu()) {
+        h = h.to(device);
+    }
     return cache.emplace(key, std::move(h)).first->second;
 }
 

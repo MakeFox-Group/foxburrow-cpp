@@ -1790,7 +1790,25 @@ private:
         std::size_t proof_residual = 0;
         bool proof_revoke = false;   // (a SERVED run defective or past the residual it was funded with)
     };
-    std::vector<RegionReport> region_reports_;   // (runs reported under the lock, logged after the next one)
+    std::vector<RegionReport> region_reports_;   // (runs reported under the lock, said by its ReportingLock)
+    // The arena lock of every path whose work may end a stage's region (a stage's close or retirement, an
+    // allocation's shadow placement, a free): the region reports queued under it are taken while it is held and said
+    // after it is released -- logged, and fed to their variants' proofs (note_variant_run takes plan-cache locks,
+    // never under the arena's). Every queued report is said by the lock it was queued under, so no run waits for a
+    // later stage to reach its proof (a defective one would otherwise leave its variant served meanwhile). A path
+    // that ends without the lock held leaves its reports to the next.
+    class ReportingLock {
+    public:
+        explicit ReportingLock(Arena& arena) : arena_(arena), lock_(arena.mu_) {}
+        ReportingLock(const ReportingLock&) = delete;
+        ReportingLock& operator=(const ReportingLock&) = delete;
+        ~ReportingLock();
+        void lock() { lock_.lock(); }
+        void unlock() { lock_.unlock(); }
+    private:
+        Arena& arena_;
+        std::unique_lock<std::mutex> lock_;
+    };
     // (shadow regions: each placement by the pool block that served it)
     std::unordered_map<std::uintptr_t, RegionSpan> shadow_spans_;
     // (`final`: the owner's release, its stage over; otherwise the owner goes on, and a stage run's offsets the pool
@@ -1799,7 +1817,7 @@ private:
     // A region's end, under the lock: released now with its report queued, or, sub-spans still live, at the last
     // one's free (held).
     void end_region_locked_(StageRegion& region) noexcept;
-    // The queued reports, logged (after the lock).
+    // The queued reports, logged and fed to their proofs (after the lock: ReportingLock).
     void log_region_reports_(std::vector<RegionReport> reports) noexcept;
     // A sub-span's free (false: `base` is none); the region released when its pool has retired and this was its
     // last live sub-span.

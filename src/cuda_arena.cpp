@@ -3042,9 +3042,8 @@ void Arena::offer_stage_offsets(const std::string& owner, std::shared_ptr<foxbur
 }
 
 void Arena::close_stage_offsets(const std::string& owner) noexcept {
-    std::vector<RegionReport> reports;
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        ReportingLock lk(*this);
         offered_regions_.erase(owner);
         if (const auto execution = execution_pools_.find(owner); execution != execution_pools_.end())
             if (const auto pool = private_pools_.find(execution->second);
@@ -3054,9 +3053,7 @@ void Arena::close_stage_offsets(const std::string& owner) noexcept {
                 end_region_locked_(*region);
                 if (!abandoned_.load(std::memory_order_relaxed) && !completion_failed()) drain_pool_caches_locked_();
             }
-        reports.swap(region_reports_);
     }
-    log_region_reports_(std::move(reports));
 }
 
 void Arena::end_region_locked_(StageRegion& r) noexcept {
@@ -3110,6 +3107,15 @@ void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
             foxburrow::plan::note_variant_run(report.proof_key, report.proof_variant, report.proof_defective,
                                               report.proof_residual, report.proof_revoke);
     }
+}
+
+Arena::ReportingLock::~ReportingLock() {
+    std::vector<RegionReport> reports;
+    if (lock_.owns_lock()) {
+        reports.swap(arena_.region_reports_);
+        lock_.unlock();
+    }
+    arena_.log_region_reports_(std::move(reports));
 }
 
 void Arena::release_if_done_locked_(StageRegion& r) noexcept {
@@ -3277,9 +3283,8 @@ void Arena::retire_execution_pool(const std::string& owner) noexcept { retire_ex
 
 void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcept {
     std::vector<std::string> run_trace;   // (written after the lock: no file work under it)
-    std::vector<RegionReport> region_reports;   // (E23 step 9's run lines, logged after the lock)
     {
-    std::lock_guard<std::mutex> lk(mu_);
+    ReportingLock lk(*this);   // (E23 step 9's run lines, said after the lock)
     if (final) offered_regions_.erase(owner);   // (an offer no pool took: the stage made no execution allocation)
     if (auto execution = execution_pools_.find(owner);
         execution != execution_pools_.end()) {
@@ -3319,9 +3324,7 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
         if (!abandoned_.load(std::memory_order_relaxed) && !completion_failed())
             drain_pool_caches_locked_();
     }
-    region_reports.swap(region_reports_);
     }
-    log_region_reports_(std::move(region_reports));
     if (run_trace.empty()) return;
     try {
         // (appended, a header a retirement: an owner retired twice, a stage run again, keeps both, as the plan
@@ -3700,7 +3703,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         return out;
     }
     if (bytes == 0) return out;
-    std::unique_lock<std::mutex> lk(mu_);
+    ReportingLock lk(*this);   // (a shadow placement or an unwound block may end a region)
     if (abandoned_.load(std::memory_order_relaxed) || completion_failed()) {
         out.fail = VmmSpace::Fail::poisoned;
         out.reason = VmmSpace::Reason::poisoned;
@@ -4356,7 +4359,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
 
 void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
     if (!carved()) return;
-    std::lock_guard<std::mutex> lk(mu_);
+    ReportingLock lk(*this);   // (a stream's use may end a region's serving: its report)
     if (abandoned_.load(std::memory_order_relaxed) || quarantined_locked_(base)) return;
     ++sstats_.attempted;
     // (E23 step 9: a sub-span another stream uses is fenced at its free, and the region block's own release waits
@@ -4877,7 +4880,7 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
     // heap-first. v1 freed heap-side RIGHT HERE, before the defer check,
     // and the GPU was still reading the bytes the heap re-served: 4 NaN
     // latents and a tripwire inside 7 jobs. The discipline is not optional.
-    std::lock_guard<std::mutex> lk(mu_);
+    ReportingLock lk(*this);   // (a region's last sub-span may go here)
 
     if (abandoned_.load(std::memory_order_relaxed)) return space_.owns(base);
     if (quarantined_locked_(base)) {

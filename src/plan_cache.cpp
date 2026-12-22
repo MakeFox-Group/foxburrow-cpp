@@ -1537,7 +1537,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     try {
         // (decided here, past every answer's return: finished() may run under the key's entry lock, which
         //  serve_proven takes to read the variant's proof; after the request's finish, so a plan it rewrote keeps
-        //  no served figure -- serve_proven decides only where the plan's figure is still its source's)
+        //  no served figure -- serve_proven decides only where the plan's figure is still its source's; a probe's
+        //  unremembered recursion is decided by its own plan_stage, and again here: a plan served already is skipped,
+        //  one in shadow decided again from the same proof, idempotent)
         auto plans = plan_stage_counted(request, end);
         serve_proven(plans);
         return plans;

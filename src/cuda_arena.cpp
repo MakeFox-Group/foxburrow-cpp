@@ -1,6 +1,7 @@
 // cuda_arena.cpp — lifetimes, address routing, and the shadow-mode tracer.
 
 #include "foxburrow/cuda_arena.hpp"
+#include "foxburrow/plan_cache.hpp"   // note_variant_run, after the lock (9f (B))
 
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/plan_offsets.hpp"
@@ -3095,6 +3096,9 @@ void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
             if (report.error) spdlog::error("{}", report.line);
             else spdlog::info("{}", report.line);
         } catch (...) {}
+        if (report.proof_variant)
+            foxburrow::plan::note_variant_run(report.proof_key, report.proof_variant, report.proof_defective,
+                                              report.proof_residual);
     }
 }
 
@@ -3199,7 +3203,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     c.lost = lost ? 1 : 0;
     try {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
-        foxburrow::plan::record_kept_run(r.cursor->kept_key(), c, r.failed);
+        foxburrow::plan::record_kept_run(*r.cursor, c, r.failed);
         return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
                             "run_only={} run_only_peak_mib={:.1f} kept_peak_mib={:.1f} input_peak_mib={:.1f} "
                             "off_program_peak_mib={:.1f} "
@@ -3226,7 +3230,9 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                 //  and a measured one's measurement; an unplanned one -- another site's instance holding it: a
                 //  kernel's workspace, unmatched -- neither; a lost cursor or a failed region is a defect either
                 //  way)
-                (!r.shadow && c.conflicts != 0) || lost || r.failed};
+                (!r.shadow && c.conflicts != 0) || lost || r.failed, r.cursor->template_key(), r.cursor->variant(),
+                c.conflicts || c.lost || c.unplanned || c.held || r.failed,
+                static_cast<std::size_t>(c.run_only_peak_bytes)};
     } catch (...) {
         return {};
     }

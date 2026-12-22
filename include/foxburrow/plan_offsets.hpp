@@ -153,6 +153,7 @@ struct StageOffsetsSource {
     int cuda_index = -1;
     std::uint32_t sim = 0;
     std::string key;   // (the kept set's: the answer's memo key, the card, the simulation and the variant)
+    std::string template_key;   // (the variant's template key's text: its serving proof's entry, 9f (B))
     std::string family, op;
     std::size_t workspace_reuse_bytes = 0;
     // A cursor over the offsets, kept or made now (on the stage's thread, before its first allocation: never under
@@ -166,7 +167,8 @@ struct StageOffsetsSource {
 // it), whose workspace_reuse_bytes the source keeps; `key` the answer's memo key.
 void attach_stage_offsets(std::vector<StageResourcePlan>& plans, const std::vector<StageResourcePlan>& evaluated,
                           const std::shared_ptr<const PlanVariant>& variant, std::span<const std::int64_t> bindings,
-                          int cuda_index, const std::string& key, const std::string& family, const std::string& op);
+                          int cuda_index, const std::string& key, const std::string& template_key,
+                          const std::string& family, const std::string& op);
 
 // The kept set's bound in bytes ([caches] plan_offsets_keep_mib, set at startup; 0, as it is before: none kept, every
 // run makes its own -- a tool that never sets it keeps none).
@@ -201,6 +203,10 @@ public:
     // The kept set's key its offsets came from (StageOffsetsSource::cursor): its run is recorded under it.
     void set_kept_key(std::string key) { kept_key_ = std::move(key); }
     const std::string& kept_key() const noexcept { return kept_key_; }
+    // The template key its variant answers for (its serving proof's entry: note_variant_run), and the variant.
+    void set_template_key(std::string key) { template_key_ = std::move(key); }
+    const std::string& template_key() const noexcept { return template_key_; }
+    const std::shared_ptr<const PlanVariant>& variant() const noexcept { return variant_; }
     // Whether the last match() consumed an input site (an offset or one kept to the stage's end); reset by every
     // match() and unmatch().
     bool last_match_input() const noexcept { return last_match_input_; }
@@ -283,6 +289,7 @@ private:
     std::shared_ptr<const StageOffsets> offsets_;
     std::vector<Frame> frames_;   // root first
     std::string kept_key_;
+    std::string template_key_;
     std::vector<std::int64_t> passes_;
     std::atomic<bool> lost_{false};
     std::string lost_why_;   // (written once, before lost_ is set)
@@ -392,7 +399,7 @@ std::map<std::pair<std::string, std::string>, StageRunCounts> stage_run_counts()
 // beside it (a stopgap bound, each op's residual a defect to drive to zero). Recorded at a region's retirement
 // (under the arena's lock: the kept set's lock is taken after it, never before), forgotten with the kept entry (an
 // evicted key's measurement starts again when it is made again).
-void record_kept_run(const std::string& kept_key, const StageRunCounts& counts, bool failed) noexcept;
+void record_kept_run(const StageCursor& cursor, const StageRunCounts& counts, bool failed) noexcept;
 struct KeptRunSummary {
     std::uint64_t keys = 0;                // kept keys with at least one run
     std::uint64_t runs = 0, defective = 0;

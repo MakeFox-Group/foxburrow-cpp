@@ -219,6 +219,11 @@ private:
 // R3 lacks these sizes (or no variant applies, or the key has none yet). No operator is prepared. A key
 // served by exact traces only is never probed: false.
 bool would_trace(const std::string& key, std::span<const std::int64_t> bindings);
+// 9f (B): one region run of `variant` (a template of `key`, the template key's text) recorded in its serving proof
+// (store::VariantProof) -- runs, a defective one, the residual run-only peak of a clean one -- and persisted with
+// the entry's state, or into the stored key when the entry is no longer in memory.
+void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVariant>& variant, bool defective,
+                      std::size_t residual) noexcept;
 // The binding history (<cache dir>/plan_bindings.tsv): the sizes this burrow's jobs have asked of each
 // (family, op, symbol names), with their counts. It does not depend on the build, so a new build, cold in the
 // plan store, still knows which sizes to cover first. Sizes only: no user text.
@@ -369,6 +374,10 @@ struct PlanOpStats {
     // (plan_each's requests of this op that a plan-pool thread answered, and that the asking thread did)
     std::uint64_t fanout_tasks = 0, fanout_inline = 0;
     std::size_t keys = 0, variants = 0;   // (the template keys of this op the cache holds now, their variants)
+    // 9f (B): those variants' serving proofs (store::VariantProof): variants with region runs, revoked variants, and
+    // their runs, defective runs and largest clean residual run-only peak (bytes)
+    std::size_t proof_variants = 0, proof_revoked = 0;
+    std::uint64_t proof_runs = 0, proof_defective = 0, proof_residual_max = 0;
     // (the answering variant's evaluation by phase, mean ms: values and guards, library uses without their
     //  preparation, replay, plans; what `answered` holds beyond their sum is variants tried that did not apply)
     std::array<double, 4> phase_mean_ms{};

@@ -2004,6 +2004,14 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   and revokes on a defect (stored, said at warning); (5) OFF and KEPT against their declared terms per op (the gate
   above) before any of (3)-(4) reaches a card. Each step built and audited; glucose's P3 boot is held meanwhile
   (no deploy until P3's reading is taken).
+  STEP (1)+(2) WRITTEN (12-22 02:3x): store::VariantProof {runs, defective, residual_max, revoked} on every variant
+  (VariantState, StoredVariant, the key file's VariantRecord -- store format 10), persisted with the entry's state.
+  A region's retirement puts its run in its RegionReport (template key, variant, defective as record_kept_run counts
+  it, the residual run-only peak); the arena records it AFTER its lock with the report's line
+  (log_region_reports_ -> plan::note_variant_run): the entry in memory by the variant's address, persisted; an entry
+  forgotten in memory through its stored key, the variant by its body's digest -- the cache's locks and the store's
+  reads never under the arena's. The offsets source and the cursor carry the template key (attach_stage_offsets).
+  GET /plan per op: `proof` {variants, revoked, runs, defective, residual_max_mib}. Not deployed (P3's boot held).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

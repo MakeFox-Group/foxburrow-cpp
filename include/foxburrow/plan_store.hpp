@@ -44,12 +44,22 @@
 
 namespace foxburrow::plan::store {
 
+// A variant's serving proof (9f (B)): its regions' runs in SHADOW across every key it answered, on this build's
+// store -- runs that walked the program, those defective (a conflict, a loss, an unplanned put-back, a held range, a
+// failed region) and the largest residual run-only peak of a clean run. `revoked`: a served run was defective, so
+// the variant is back in shadow for this build. Kept with the variant, never in memory alone.
+struct VariantProof {
+    std::uint64_t runs = 0, defective = 0;
+    std::uint64_t residual_max = 0;   // bytes
+    bool revoked = false;
+};
 struct StoredVariant {
     std::shared_ptr<const PlanVariant> variant;
     std::vector<std::uint8_t> division_seen;
     std::vector<std::uint16_t> class_seen;
     std::vector<std::set<std::int64_t>> verified;
     std::string created_by;   // why the variant was made (VariantState::created_by)
+    VariantProof proof;
 };
 struct StoredKey {
     bool exact_only = false;

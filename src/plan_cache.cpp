@@ -420,6 +420,7 @@ struct VariantState {
     // per symbol: an evaluation of the variant reads it (PlanVariant::read_symbols(true)); shared, as the variants
     // are copied out of the entry on every evaluation
     std::shared_ptr<const std::vector<bool>> read;
+    store::VariantProof proof;   // (9f (B): its regions' shadow runs, kept with it -- note_variant_run)
 };
 constexpr std::size_t kCreatedByLimit = 240;
 VariantState variant_state(std::shared_ptr<const PlanVariant> variant, std::string created_by,
@@ -830,6 +831,7 @@ public:
             templates_.for_each([&](const std::string&, const std::shared_ptr<TemplateEntry>& e) { entries.push_back(e); });
         }
         std::map<std::pair<std::string, std::string>, std::pair<std::size_t, std::size_t>> per_op;   // keys, variants
+        std::map<std::pair<std::string, std::string>, PlanOpStats> proofs;   // (only its proof_* fields)
         for (const auto& e : entries) {
             std::lock_guard el(e->mu);
             s.variants += e->variants.size();
@@ -837,13 +839,33 @@ public:
             auto& counted = per_op[e->op];
             ++counted.first;
             counted.second += e->variants.size();
+            auto& proof = proofs[e->op];
+            for (const auto& v : e->variants) {
+                if (!v.proof.runs) continue;
+                ++proof.proof_variants;
+                proof.proof_revoked += v.proof.revoked ? 1 : 0;
+                proof.proof_runs += v.proof.runs;
+                proof.proof_defective += v.proof.defective;
+                proof.proof_residual_max = std::max(proof.proof_residual_max, v.proof.residual_max);
+            }
         }
-        for (auto& op : s.ops)
+        const auto take_proof = [&proofs](PlanOpStats& op) {
+            if (const auto found = proofs.find({op.family, op.op}); found != proofs.end()) {
+                op.proof_variants = found->second.proof_variants;
+                op.proof_revoked = found->second.proof_revoked;
+                op.proof_runs = found->second.proof_runs;
+                op.proof_defective = found->second.proof_defective;
+                op.proof_residual_max = found->second.proof_residual_max;
+            }
+        };
+        for (auto& op : s.ops) {
+            take_proof(op);
             if (const auto found = per_op.find({op.family, op.op}); found != per_op.end()) {
                 op.keys = found->second.first;
                 op.variants = found->second.second;
                 per_op.erase(found);
             }
+        }
         // (keys held with no evaluation or trace since the start: loaded from the disk store, never asked)
         for (const auto& [name, counted] : per_op) {
             PlanOpStats op;   // (by name: a field added to the struct leaves this as it is)
@@ -851,6 +873,7 @@ public:
             op.op = name.second;
             op.keys = counted.first;
             op.variants = counted.second;
+            take_proof(op);
             s.ops.push_back(std::move(op));
         }
         std::ranges::sort(s.ops, {}, [](const PlanOpStats& op) { return std::tie(op.family, op.op); });
@@ -972,7 +995,8 @@ void persist(const TemplateEntry& e, const std::string& key) {
     state.exact_only = e.exact_only;
     state.reason = e.reason;
     for (const auto& v : e.variants)
-        state.variants.push_back(store::StoredVariant{v.variant, v.division_seen, v.class_seen, v.verified, v.created_by});
+        state.variants.push_back(
+            store::StoredVariant{v.variant, v.division_seen, v.class_seen, v.verified, v.created_by, v.proof});
     store::save(key, std::move(state));
 }
 
@@ -1186,6 +1210,45 @@ void count_probe(const std::string& stage_op, std::string_view what) { Cache::in
 PlanProbeScope::PlanProbeScope(const PlanProbe* probe) : previous_(active_probe) { active_probe = probe; }
 PlanProbeScope::~PlanProbeScope() { active_probe = previous_; }
 const PlanProbe* PlanProbeScope::current() { return active_probe; }
+
+void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVariant>& variant, bool defective,
+                      std::size_t residual) noexcept {
+    if (!variant || key.empty()) return;
+    try {
+        const auto add = [&](store::VariantProof& proof) {
+            ++proof.runs;
+            if (defective) ++proof.defective;
+            else proof.residual_max = std::max<std::uint64_t>(proof.residual_max, residual);
+        };
+        // (the entry in memory: its variant by address, the proof persisted with the entry's state)
+        if (const auto entry = Cache::instance().known_entry(key)) {
+            std::lock_guard lock(entry->mu);
+            for (auto& state : entry->variants) {
+                if (state.variant != variant) continue;
+                add(state.proof);
+                persist(*entry, key);
+                return;
+            }
+            return;   // (a variant the entry no longer holds -- discarded since: its proof goes with it)
+        }
+        // (an entry forgotten in memory: its stored state, the variant by its body's name -- never memory-only)
+        const auto* digest = variant->stored_digest();
+        if (!digest) return;   // (never stored: a store that is off keeps no proof either, said at startup)
+        auto stored = store::load(key);
+        if (!stored) return;
+        for (auto& v : stored->variants) {
+            const auto* name = v.variant ? v.variant->stored_digest() : nullptr;
+            if (!name || *name != *digest) continue;
+            add(v.proof);
+            store::save(key, std::move(*stored));
+            return;
+        }
+    } catch (const std::exception& e) {
+        try {
+            spdlog::warn("[plan-proof] {}: a run's proof could not be recorded: {}", key, e.what());
+        } catch (...) {}
+    } catch (...) {}
+}
 
 bool would_trace(const std::string& key, std::span<const std::int64_t> bindings) {
     const auto entry = Cache::instance().known_entry(key);
@@ -1488,10 +1551,12 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
             if (auto stored = store::load(key)) {
                 entry->exact_only = stored->exact_only;
                 entry->reason = stored->reason;
-                for (auto& v : stored->variants)
+                for (auto& v : stored->variants) {
                     entry->variants.push_back(variant_state(std::move(v.variant), std::move(v.created_by),
                                                             std::move(v.division_seen), std::move(v.class_seen),
                                                             std::move(v.verified)));
+                    entry->variants.back().proof = v.proof;
+                }
             }
         }
         exact = exact || entry->exact_only;
@@ -1717,7 +1782,7 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
             used = variants[i].variant;
             // (E23 step 9: each plan whose draft names a capturing simulation carries where its offsets come from)
             attach_stage_offsets(*answer, *answer, used, request.bindings, request.key.cuda_index(), answer_key,
-                                 std::string(request.key.family()), std::string(request.key.op()));
+                                 request.key.text(), std::string(request.key.family()), std::string(request.key.op()));
             used_index = i;
             used_signature = std::move(r.signature);
         }
@@ -2189,7 +2254,8 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
         }
         if (evaluated)
             attach_stage_offsets(served, *evaluated, served_variant, request.bindings, request.key.cuda_index(),
-                                 memo_key, std::string(request.key.family()), std::string(request.key.op()));
+                                 memo_key, request.key.text(), std::string(request.key.family()),
+                                 std::string(request.key.op()));
         else
             for (auto& plan : served) plan.offsets.reset();
         if (request.memoize) {

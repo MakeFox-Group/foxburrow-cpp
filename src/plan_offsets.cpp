@@ -1138,6 +1138,7 @@ std::shared_ptr<StageCursor> StageOffsetsSource::cursor() const {
                 if (!hit->offsets) return nullptr;
                 auto made_cursor = std::make_shared<StageCursor>(held, hit->offsets);
                 made_cursor->set_kept_key(key);
+                made_cursor->set_template_key(template_key);
                 return made_cursor;
             }
             k.erase(key);   // (a key a later variant at the discarded one's address asks: not its offsets)
@@ -1169,10 +1170,14 @@ std::shared_ptr<StageCursor> StageOffsetsSource::cursor() const {
     if (!made) return nullptr;
     auto made_cursor = std::make_shared<StageCursor>(held, std::move(made));
     made_cursor->set_kept_key(key);
+    made_cursor->set_template_key(template_key);
     return made_cursor;
 }
 
-void record_kept_run(const std::string& kept_key, const StageRunCounts& c, bool failed) noexcept {
+void record_kept_run(const StageCursor& cursor, const StageRunCounts& c, bool failed) noexcept {
+    // (the per-key measurement GET /plan shows; the variant's serving proof, the unit 9f (B)'s gate reads, is recorded
+    //  by the arena after its lock: RegionReport, note_variant_run)
+    const auto& kept_key = cursor.kept_key();
     if (kept_key.empty() || c.matched == 0) return;   // (no program walked: a merge's pool, a lost start)
     try {
         auto& k = kept();
@@ -1217,7 +1222,8 @@ std::map<std::pair<std::string, std::string>, KeptRunSummary> kept_run_summary()
 
 void attach_stage_offsets(std::vector<StageResourcePlan>& plans, const std::vector<StageResourcePlan>& evaluated,
                           const std::shared_ptr<const PlanVariant>& variant, std::span<const std::int64_t> bindings,
-                          int cuda_index, const std::string& key, const std::string& family, const std::string& op) {
+                          int cuda_index, const std::string& key, const std::string& template_key,
+                          const std::string& family, const std::string& op) {
     for (auto& plan : plans) plan.offsets.reset();
     if (!variant) return;
     if (plans.size() != variant->drafts().size() || evaluated.size() != plans.size()) {
@@ -1235,6 +1241,7 @@ void attach_stage_offsets(std::vector<StageResourcePlan>& plans, const std::vect
         source->bindings.assign(bindings.begin(), bindings.end());
         source->cuda_index = cuda_index;
         source->sim = *sim;
+        source->template_key = template_key;
         // (the variant by address, checked at a hit: a kept entry holds it weakly, so another may come to have it)
         source->key = fmt::format("{}|cuda={}|sim={}|variant={}", key, cuda_index, *sim,
                                   static_cast<const void*>(variant.get()));

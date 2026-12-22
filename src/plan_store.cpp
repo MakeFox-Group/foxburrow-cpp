@@ -38,7 +38,7 @@ namespace foxburrow::plan::store {
 namespace {
 
 // (4: once-a-stage work, design B17; 6: count classes 4-8, one a settle period that may skip, 16-bit seen sets)
-constexpr std::uint32_t kFormat = 9;   // (9: each draft's planned outputs and their formulas)
+constexpr std::uint32_t kFormat = 10;   // (10: each variant's serving proof, 9f (B))
 
 // ---- fields: varints (signed ones zigzag), doubles as 8 little-endian bytes ---------------------------------
 // (fixed 8-byte integers made the store 5.45 times larger: nearly every field is a small index)
@@ -360,6 +360,7 @@ struct VariantRecord {
     std::vector<std::uint16_t> class_seen;
     std::string created_by;
     std::vector<std::set<std::int64_t>> verified;
+    VariantProof proof;
 };
 struct KeyRecord {
     std::string key;
@@ -390,6 +391,10 @@ std::string encode_key(const KeyRecord& k) {
                 last = x;
             }
         });
+        w.u64(v.proof.runs);
+        w.u64(v.proof.defective);
+        w.u64(v.proof.residual_max);
+        w.u64(v.proof.revoked);
     });
     return std::move(w.bytes());
 }
@@ -429,6 +434,11 @@ KeyRecord decode_key(std::string_view payload) {
             }
             v.verified.push_back(std::move(s));
         });
+        v.proof.runs = r.u64();
+        v.proof.defective = r.u64();
+        v.proof.residual_max = r.u64();
+        v.proof.revoked = r.u64() != 0;
+        if (v.proof.defective > v.proof.runs) throw std::runtime_error("a proof with more defective runs than runs");
         k.variants.push_back(std::move(v));
     });
     if (!r.done()) throw std::runtime_error("trailing bytes");
@@ -458,6 +468,7 @@ StoredVariant stored_variant(VariantRecord&& record, std::shared_ptr<PlanVariant
     v.class_seen = std::move(record.class_seen);
     v.verified = std::move(record.verified);
     v.created_by = std::move(record.created_by);
+    v.proof = record.proof;
     return v;
 }
 
@@ -623,7 +634,8 @@ void write_now(const std::string& key, const StoredKey& state) {
                              false);
                 store_bytes += bytes.size();
             }
-            record.variants.push_back(VariantRecord{digest, v.division_seen, v.class_seen, v.created_by, v.verified});
+            record.variants.push_back(VariantRecord{digest, v.division_seen, v.class_seen, v.created_by, v.verified,
+                                                    v.proof});
         }
         const auto bytes = frame(kKeyMagic, encode_key(record));
         const auto before = size_of(target);

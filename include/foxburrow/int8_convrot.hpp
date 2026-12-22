@@ -170,9 +170,16 @@ torch::Tensor dequant_grouped_to_int8(const torch::Tensor& qdata,
 
 // The dense [group_size, group_size] rotation, cached per (size, device, dtype).
 // Only needed to un-rotate a stored weight back into its original basis — the
-// forward path uses the fast transform and never forms this matrix.
+// forward path uses the fast transform and never forms this matrix. On a card it
+// is the card's process constant (kGroupSize, fp32), made at boot by
+// make_card_constants -- any other CUDA key throws; a host or Meta one is made
+// on first use.
 const torch::Tensor& hadamard_regular(int64_t size, torch::Device device,
                                       c10::ScalarType dtype);
+// Makes `device`'s process constants -- the rotation above at kGroupSize, fp32 --
+// once, at boot, under the caller's scopes (main: a named weight slot of the card,
+// never a stage's pool, E35).
+void make_card_constants(torch::Device device);
 
 // Dequantise a stored ConvRot weight back to `dtype` in the ORIGINAL basis:
 // rotates by R again (R is symmetric here, so R^-1 == R^T == R). For debugging

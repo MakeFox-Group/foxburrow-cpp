@@ -641,32 +641,37 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
     return fb::reshape(out, shape);
 }
 
-const torch::Tensor& hadamard_regular(int64_t size, torch::Device device,
-                                      c10::ScalarType dtype) {
+namespace {
+using HadamardKey = std::tuple<int64_t, int, int, int>;
+std::mutex& hadamard_mu() {
     static std::mutex mu;
-    static std::map<std::tuple<int64_t, int, int, int>, torch::Tensor> cache;
-    std::lock_guard<std::mutex> lk(mu);
-    auto key = std::make_tuple(size, static_cast<int>(device.type()),
-                               static_cast<int>(device.index()), static_cast<int>(dtype));
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
-
+    return mu;
+}
+std::map<HadamardKey, torch::Tensor>& hadamard_cache() {
+    static std::map<HadamardKey, torch::Tensor> cache;
+    return cache;
+}
+HadamardKey hadamard_key(int64_t size, torch::Device device, c10::ScalarType dtype) {
+    return std::make_tuple(size, static_cast<int>(device.type()), static_cast<int>(device.index()),
+                           static_cast<int>(dtype));
+}
+// The normalised regular Hadamard of `size` on `device` -- under the caller's scopes: a card's is made at boot in
+// its own named weight slot (make_card_constants), never inside a stage.
+torch::Tensor build_hadamard(int64_t size, torch::Device device, c10::ScalarType dtype) {
     TORCH_CHECK(size >= 4 && (size & (size - 1)) == 0,
                 "int8-convrot: Hadamard size must be a power of two, got ", size);
     int64_t n = 4;
     while (n < size) { n *= 4; }
     TORCH_CHECK(n == size, "int8-convrot: Hadamard size must be a power of FOUR, got ", size);
 
-    // (a constant, made once per device and kept: never a stage's work -- outside any plan's trace and Meta pool,
-    //  and off a run's program; 9.6 (c10'): an embedding dequantised inside a traced plan built it there, and
-    //  aten::kron, which has no shape rule, discarded moss_text_encode's template, 12-22 01:32)
+    // (a constant: outside any plan's trace and Meta pool -- 9.6 (c10'): an embedding dequantised inside a traced
+    //  plan built it there, and aten::kron, which has no shape rule, discarded moss_text_encode's template,
+    //  12-22 01:32)
     const plan::PlanTracePause untraced;
     const MetaAllocationTracePause unpooled;
-    const plan::StageAllocationScope off_program(plan::StageAllocation::OffProgram);
     // (its values made on the host -- no kernel on any stage's stream -- then put on the device once; on a card the
-    //  upload is waited for BEFORE the matrix is published, so another lane's stream never reads it
-    //  half-written (the cache is shared by every lane of the card). The device copy is one block a card, kept for
-    //  the process: 256 KiB at the 256 group, in the pool or band of the stage that first asked.)
+    //  upload is waited for BEFORE the matrix is published, so another lane's stream never reads it half-written
+    //  (the cache is shared by every lane of the card))
     const auto host = at::TensorOptions().dtype(torch::kFloat32);
     auto h4 = at::tensor({1.f, 1.f, 1.f, -1.f,
                           1.f, 1.f, -1.f, 1.f,
@@ -678,14 +683,37 @@ const torch::Tensor& hadamard_regular(int64_t size, torch::Device device,
     if (device.is_cuda()) {
         h = transfer_prepared_tensor(h, device);
         // (the copy alone waited for -- an event recorded behind it on the stream transfer_prepared_tensor used,
-        //  the thread's current one -- never the lane's whole queue under this lock)
+        //  the thread's current one)
         at::cuda::CUDAEvent copied;
         copied.record(at::cuda::getCurrentCUDAStream(device.index()));
         copied.synchronize();
     } else if (!device.is_cpu()) {
         h = h.to(device);
     }
-    return cache.emplace(key, std::move(h)).first->second;
+    return h;
+}
+}  // namespace
+
+void make_card_constants(torch::Device device) {
+    TORCH_CHECK(device.is_cuda(), "int8-convrot: a card's constants are made on a CUDA device");
+    std::lock_guard<std::mutex> lk(hadamard_mu());
+    const auto key = hadamard_key(kGroupSize, device, torch::kFloat32);
+    if (hadamard_cache().count(key)) return;
+    hadamard_cache().emplace(key, build_hadamard(kGroupSize, device, torch::kFloat32));
+}
+
+const torch::Tensor& hadamard_regular(int64_t size, torch::Device device,
+                                      c10::ScalarType dtype) {
+    std::lock_guard<std::mutex> lk(hadamard_mu());
+    const auto key = hadamard_key(size, device, dtype);
+    if (const auto it = hadamard_cache().find(key); it != hadamard_cache().end()) return it->second;
+    // (a card's rotation is its boot's: made inside a stage it was a block of that stage's pool held for the
+    //  process, the stage's off-program work its plan never declared -- E35, moss_text_encode's 0.25 MiB)
+    if (device.is_cuda())
+        throw std::logic_error("int8-convrot: the Hadamard rotation (size " + std::to_string(size) + ", dtype " +
+                               std::string(c10::toString(dtype)) + ") on cuda:" + std::to_string(device.index()) +
+                               " was not made at boot (make_card_constants)");
+    return hadamard_cache().emplace(key, build_hadamard(size, device, dtype)).first->second;
 }
 
 torch::Tensor dequantize_weight(const torch::Tensor& weight_i8,

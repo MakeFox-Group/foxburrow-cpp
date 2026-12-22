@@ -24,6 +24,9 @@
 // it's done.
 
 #include "foxburrow/weights.hpp"
+#include "foxburrow/int8_convrot.hpp"   // make_card_constants: a card's rotation, made at boot (E35)
+#include "foxburrow/module_load.hpp"     // begin_weight_fill: the card constants' named weight slot
+#include "foxburrow/size_class.hpp"
 #include "foxburrow/shared_module_guard.hpp"   // poison_device from the D52 reaper
 #include "foxburrow/ltx_tae.hpp"
 #include "foxburrow/ltx_vae.hpp"
@@ -2453,6 +2456,26 @@ int main(int argc, char** argv) {
     // Prepare the pinned/preload upscaler and background-remover sources NOW,
     // after the carve and the staging rings, before anything can submit work.
     dispatcher.warm_pinned_models();
+
+    // THE CARDS' PROCESS CONSTANTS (E35): made once a card here, before any stage, each in a named weight slot of
+    // its card -- never a stage's work, never a block of a stage's pool held for the process (the ConvRot
+    // rotation was made by the first stage that dequantised an embedding: moss_text_encode's undeclared 0.25 MiB).
+    for (auto* card : foxburrow::Gpus::instance().all()) {
+        if (card->lane_indices().empty()) continue;
+        const int dev = card->cuda_index();
+        auto* arena = fb::FbCudaAllocator::instance().arena(dev);
+        if (!arena || !arena->carved()) continue;
+        c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev));
+        const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(dev));
+        const std::string tenant = "card-constants:int8cr-hadamard:cuda" + std::to_string(dev);
+        const fb::LifetimeScope weights(fb::Lifetime::Weights);
+        const fb::WeightTenantScope named(tenant);
+        const auto bytes = static_cast<std::size_t>(foxburrow::int8cr::kGroupSize * foxburrow::int8cr::kGroupSize) *
+                           sizeof(float);
+        const auto fill = foxburrow::begin_weight_fill(device, foxburrow::weight_fill_key(tenant),
+                                                       foxburrow::aligned_device_tensor_bytes(bytes));
+        foxburrow::int8cr::make_card_constants(device);
+    }
 
     // §D/§18 tuning manifest: validate the cross-knob ordering lints at startup so
     // a jointly-invalid operator config (e.g. k_soft >= k_hard, keeper_top_n >

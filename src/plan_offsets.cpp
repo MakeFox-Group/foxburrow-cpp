@@ -1510,7 +1510,9 @@ void record_stage_run(const std::string& family, const std::string& op, const St
     into.matched += c.matched;
     into.run_only += c.run_only;
     into.run_only_peak_bytes = std::max(into.run_only_peak_bytes, c.run_only_peak_bytes);
-    into.declared_peak_bytes = std::max(into.declared_peak_bytes, c.declared_peak_bytes);
+    into.kept_peak_bytes = std::max(into.kept_peak_bytes, c.kept_peak_bytes);
+    into.input_peak_bytes = std::max(into.input_peak_bytes, c.input_peak_bytes);
+    into.off_program_peak_bytes = std::max(into.off_program_peak_bytes, c.off_program_peak_bytes);
     into.lost += c.lost;
     into.conflicts += c.conflicts;
     into.unplanned += c.unplanned;

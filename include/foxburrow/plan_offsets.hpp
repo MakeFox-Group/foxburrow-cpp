@@ -342,13 +342,16 @@ struct StageRunCounts {
     std::uint64_t refused = 0;       // offsets that could not be made
     std::uint64_t matched = 0;       // allocations served from the region
     std::uint64_t run_only = 0;      // allocations of a run with offsets served from the pool
-    // (the largest of any one run: the pool's live bytes beside the region that the plan does NOT declare -- run-only
-    //  allocations and other threads' blocks -- 9f (B)'s residual; the bytes it declares apart, below)
+    // The pool's live bytes beside the region, by class, each the largest of any one run: RUN-ONLY (program
+    // instances the region does not serve, other threads' blocks -- 9f (B)'s residual); KEPT (instances of sites
+    // kept to the stage's end: its outputs, and any temporary the trace holds to its end -- compared against the
+    // plan's output_bytes, the difference undeclared); INPUT (arriving inputs: input_copy_bytes); OFF-PROGRAM
+    // (work outside the traced program: the merge's term). 9f (B)'s first reading counted all four as residual
+    // (h3_vae_decode's 5.8 GiB of frames).
     std::uint64_t run_only_peak_bytes = 0;
-    // (the same of the pool's blocks the plan DECLARES outside its region: an instance kept to the stage's end (its
-    //  outputs), an arriving input (input_copy_bytes), off-program work (the merge's max term) -- 9f (B)'s first
-    //  reading counted these as residual: h3_vae_decode's 5.8 GiB of frames)
-    std::uint64_t declared_peak_bytes = 0;
+    std::uint64_t kept_peak_bytes = 0;
+    std::uint64_t input_peak_bytes = 0;
+    std::uint64_t off_program_peak_bytes = 0;
     std::uint64_t lost = 0;          // runs whose cursor was lost
     // (matched ranges past the region's end, or held by an instance other than the region's latest placement, or
     //  by the placed site's own (9h'''): a defect, served from the pool)

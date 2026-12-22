@@ -1680,9 +1680,6 @@ thread_local std::uintptr_t t_filling_base = 0;
 // ...for whom (a nested fill under another tenant is a defect, said), and every slot this thread committed (a
 // failed load's rollback: Arena::fill_record_*).
 thread_local std::string t_filling_tenant;
-// (this allocation, as the region branch classed it: a block the plan declares outside its region -- set by the
-//  branch, taken by the pool path of the same allocate call on this thread)
-thread_local bool t_pool_declared = false;
 thread_local std::vector<Arena::SlotIdent> t_fill_record;
 
 bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcept {
@@ -2813,6 +2810,10 @@ bool Arena::release_pool(PoolId id) noexcept {
 }
 
 // E23 step 9 (the design file's 9.4): one stage run's static offsets in its execution pool.
+// A pool block's class beside a stage's region (StageRegion::note_pool_block): what the plan holds it as.
+enum class PoolClass : std::uint8_t { RunOnly = 0, Kept = 1, Input = 2, Off = 3 };
+thread_local PoolClass t_pool_class = PoolClass::RunOnly;
+
 struct Arena::StageRegion {
     std::shared_ptr<foxburrow::plan::StageCursor> cursor;
     std::string family, op;
@@ -2873,13 +2874,13 @@ struct Arena::StageRegion {
     // non-zero `unserved` (allocate returns before this for zero bytes), so a clear of `unserved` alone suffices.
     std::size_t unserved = 0;
     bool unserved_input = false;
-    // (and whether that consumed match was a block the plan declares outside the region: one kept to the end)
-    bool unserved_declared = false;
-    std::size_t run_only_live = 0;
-    // The pool's blocks beside the region that the plan declares (kept to the stage's end, an arriving input,
-    // off-program work), by base, and their live bytes: apart from run_only_live, the undeclared residual.
-    std::unordered_map<std::uintptr_t, std::size_t> declared_blocks;
-    std::size_t declared_live = 0;
+    // (and that consumed match's class: its retry's pool block is filed the same)
+    PoolClass unserved_class = PoolClass::RunOnly;
+    // The pool's blocks beside the region, by base, with their bytes and class (so a free subtracts from the count
+    // that holds it, and a block of another region's -- a kept output freed after it -- from none), and the live
+    // bytes of each class (StageRunCounts' peaks).
+    std::unordered_map<std::uintptr_t, std::pair<std::size_t, PoolClass>> pool_blocks;
+    std::size_t class_live[4] = {0, 0, 0, 0};
     foxburrow::plan::StageRunCounts counts;
     static std::size_t bytes_of(std::size_t bytes) noexcept { return bytes; }
     static std::size_t bytes_of(const LiveRange& range) noexcept { return range.bytes; }
@@ -2919,30 +2920,29 @@ struct Arena::StageRegion {
                                          holder_text, position);
         } catch (...) {}
     }
-    void note_run_only(std::size_t bytes) noexcept {
-        run_only_live += bytes;
-        counts.run_only_peak_bytes = std::max<std::uint64_t>(counts.run_only_peak_bytes, run_only_live);
-    }
-    // A pool block beside the region: declared (its base remembered) or run-only.
-    void note_pool_block(std::uintptr_t base, std::size_t bytes, bool declared) noexcept {
-        if (declared) {
-            try {
-                declared_blocks.emplace(base, bytes);
-                declared_live += bytes;
-                counts.declared_peak_bytes = std::max<std::uint64_t>(counts.declared_peak_bytes, declared_live);
-                return;
-            } catch (...) {}   // (host memory: counted run-only instead -- the residual overstated, never under)
+    // A pool block beside the region, filed by its class (remembered by base; a block that cannot be remembered is
+    // counted run-only and never subtracted -- the residual overstated, never under).
+    void note_pool_block(std::uintptr_t base, std::size_t bytes, PoolClass kind) noexcept {
+        try {
+            if (!pool_blocks.emplace(base, std::pair{bytes, kind}).second) kind = PoolClass::RunOnly;
+        } catch (...) {
+            kind = PoolClass::RunOnly;
         }
-        note_run_only(bytes);
+        auto& live = class_live[static_cast<int>(kind)];
+        live += bytes;
+        auto& peak = kind == PoolClass::Kept  ? counts.kept_peak_bytes
+                   : kind == PoolClass::Input ? counts.input_peak_bytes
+                   : kind == PoolClass::Off   ? counts.off_program_peak_bytes
+                                              : counts.run_only_peak_bytes;
+        peak = std::max<std::uint64_t>(peak, live);
     }
-    // Its free: from the count that holds it.
-    void forget_pool_block(std::uintptr_t base, std::size_t bytes) noexcept {
-        if (const auto it = declared_blocks.find(base); it != declared_blocks.end()) {
-            declared_live -= std::min(declared_live, it->second);
-            declared_blocks.erase(it);
-            return;
-        }
-        run_only_live -= std::min(run_only_live, bytes);
+    // Its free: from the class that holds it, when this region filed it.
+    void forget_pool_block(std::uintptr_t base) noexcept {
+        const auto it = pool_blocks.find(base);
+        if (it == pool_blocks.end()) return;
+        auto& live = class_live[static_cast<int>(it->second.second)];
+        live -= std::min(live, it->second.first);
+        pool_blocks.erase(it);
     }
     // A region on `cursor`, its counts from where the cursor is now.
     static std::shared_ptr<StageRegion> on(std::shared_ptr<foxburrow::plan::StageCursor> cursor, std::string family,
@@ -3146,7 +3146,9 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         foxburrow::plan::record_kept_run(r.cursor->kept_key(), c, r.failed);
         return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
-                            "run_only={} run_only_peak_mib={:.1f} declared_peak_mib={:.1f} skipped={} other_stream={} "
+                            "run_only={} run_only_peak_mib={:.1f} kept_peak_mib={:.1f} input_peak_mib={:.1f} "
+                            "off_peak_mib={:.1f} "
+                            "skipped={} other_stream={} "
                             "other_thread={} "
                             "fenced={} conflicts={} unplanned={} inputs={} unscoped_inputs={} off_program={} held={} "
                             "region_refused={} folded={} detached={} loops={} passes={} failed={} lost={}{}",
@@ -3154,7 +3156,9 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             r.op, static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
                             r.to_end_at_end - r.to_end_before, c.run_only,
                             static_cast<double>(c.run_only_peak_bytes) / 1048576.0,
-                            static_cast<double>(c.declared_peak_bytes) / 1048576.0, c.skipped, c.other_stream,
+                            static_cast<double>(c.kept_peak_bytes) / 1048576.0,
+                            static_cast<double>(c.input_peak_bytes) / 1048576.0,
+                            static_cast<double>(c.off_program_peak_bytes) / 1048576.0, c.skipped, c.other_stream,
                             c.other_thread, c.fenced, c.conflicts, c.unplanned, c.inputs, c.unscoped_inputs,
                             c.off_program, c.held, c.region_refused, c.folded, r.cursor->detached(),
                             r.cursor->loops_entered(),
@@ -3517,7 +3521,7 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
     if (shadow_spans_.count(base)) {
         shadow_forget_locked_(base);   // (a measured placement's block freed)
     } else if (pool.region && base != pool.region->span.base) {
-        pool.region->forget_pool_block(base, block.span.bytes);
+        pool.region->forget_pool_block(base);
     }
     note_run_free_locked_(pool, base);
     const auto uses = stream_uses_.find(base);
@@ -3620,6 +3624,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             if (!making || !making->span.empty()) return;
             making->unserved = bytes;
             making->unserved_input = input;
+            making->unserved_class = input ? PoolClass::Input : PoolClass::RunOnly;   // (its retry's class)
             ++making->counts.region_refused;
             if (!input) ++making->counts.run_only;   // (an arriving input is never run-only)
         }
@@ -3627,7 +3632,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // (the region branch walked this allocation, on the stage's thread: only such a one may carry the cursor's
     //  pending match line into the run trace; any other leaves it pending for the stage's own allocation)
     bool walked = false;
-    t_pool_declared = false;
+    t_pool_class = PoolClass::RunOnly;   // (this call's class, set by the region branch, taken by its pool path)
     if (pool_id != PoolId{} && (lt == Lifetime::Transient || lt == Lifetime::Workspace)) {
         const auto pit = private_pools_.find(pool_id);
         if (pit != private_pools_.end() && pit->second.region && !pit->second.region->failed &&
@@ -3657,22 +3662,22 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 ++r.counts.other_thread;   // (the cursor is the stage thread's: another thread's is the pool's)
             } else if (off) {
                 ++r.counts.off_program;
-                t_pool_declared = true;   // (off-program work: the plan's own term)
+                t_pool_class = PoolClass::Off;
             } else if (retry) {
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
                 shadowed = r.shadow_pending;   // (a shadow placement's retry: still that placement)
                 arrived = input;   // (an input's retry: still an arrival, never run-only)
-                t_pool_declared = input || r.unserved_declared;
+                t_pool_class = input ? PoolClass::Input : r.unserved_class;
             } else if (const auto at = r.cursor->match(aligned, input); !at) {
                 // (an op kept to the stage's end was consumed: its retry must not take the next op)
                 if (r.cursor->to_end() != to_end_before) {
                     r.unserved = aligned;
                     r.unserved_input = input;
-                    r.unserved_declared = true;   // (kept to the end: the plan's, outside the region)
-                    t_pool_declared = true;
+                    r.unserved_class = input ? PoolClass::Input : PoolClass::Kept;   // (kept to the end)
+                    t_pool_class = r.unserved_class;
                     if (!input && r.cursor->last_match_input()) ++r.counts.unscoped_inputs;
                 }
-                if (input) t_pool_declared = true;   // (an arriving input: input_copy_bytes)
+                if (input) t_pool_class = PoolClass::Input;   // (an arriving input: input_copy_bytes)
                 // (an input -- its site kept to the stage's end, or none of its size here: data the stage receives,
                 //  the pool's, never run-only)
                 arrived = input;
@@ -3769,8 +3774,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 if (!served) {
                     r.unserved = aligned;
                     r.unserved_input = input;
-                    r.unserved_declared = input;   // (a matched program instance the pool serves: run-only)
-                    t_pool_declared = input;
+                    // (a matched program instance the pool serves: run-only; an input: its own class)
+                    r.unserved_class = input ? PoolClass::Input : PoolClass::RunOnly;
+                    t_pool_class = r.unserved_class;
                 }
             }
             if (!served && !shadowed && !arrived && !off) ++r.counts.run_only;
@@ -3822,10 +3828,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             if (pool.region) {
                 // (work outside the traced program is no measured placement and no retry: the cursor's state stays;
                 //  another thread's is neither either -- shadow_place_locked_ and the clear below test the thread)
-                const bool off = foxburrow::plan::StageAllocationScope::current() ==
-                                 foxburrow::plan::StageAllocation::OffProgram;
+                const bool off = std::this_thread::get_id() == pool.region->thread &&
+                                 foxburrow::plan::StageAllocationScope::current() ==
+                                     foxburrow::plan::StageAllocation::OffProgram;
                 if (off || !shadow_place_locked_(*pool.region, pool.region, block.span.base))
-                    pool.region->note_pool_block(block.span.base, block.span.bytes, t_pool_declared);
+                    pool.region->note_pool_block(block.span.base, block.span.bytes, t_pool_class);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
@@ -4086,10 +4093,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             pool.blocks.insert(s.base);
             ++pool.live_blocks;
             if (pool.region && !making) {
-                const bool off = foxburrow::plan::StageAllocationScope::current() ==
-                                 foxburrow::plan::StageAllocation::OffProgram;
+                const bool off = std::this_thread::get_id() == pool.region->thread &&
+                                 foxburrow::plan::StageAllocationScope::current() ==
+                                     foxburrow::plan::StageAllocation::OffProgram;
                 if (off || !shadow_place_locked_(*pool.region, pool.region, s.base))
-                    pool.region->note_pool_block(s.base, s.bytes, t_pool_declared);
+                    pool.region->note_pool_block(s.base, s.bytes, t_pool_class);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }

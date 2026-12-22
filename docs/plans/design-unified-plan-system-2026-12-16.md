@@ -1675,6 +1675,18 @@ StageRegion::unserved_declared); remembered by base (declared_blocks) so its fre
 run_only_peak is now the UNDECLARED residual (run-only program instances, other threads' blocks); declared_peak
 reports the rest (StageRunCounts::declared_peak_bytes, the run line, GET /plan). The kept keys' residual is the
 undeclared one. Expected: h3_vae_decode's residual near 0, its declared peak the frames.
+AUDIT (ad289212, sonnet): no critical or high. MEDIUM -- "declared" lumped every instance of a site kept to the
+stage's end with outputs, but a to_end site is any instance alive at the trace's end (plan_offsets.cpp's trailing
+frees and complete_rules): a temporary the trace holds to its end, undeclared by any plan field, was filed out of
+the residual -- the split could understate it: FIXED, four CLASSES apart (StageRegion::note_pool_block, PoolClass
+RunOnly / Kept / Input / Off, each pool block remembered by base with its class and bytes): run_only_peak (the
+residual), kept_peak (to be compared against the plan's output_bytes: the excess undeclared), input_peak
+(input_copy_bytes), off_program_peak (the merge's term), each in the run line and GET /plan. MEDIUM -- a refused
+region-making set its retry's size without its class: FIXED (MakingRefused files it). LOW -- a pool block freed
+after its region (a kept output) subtracted from the NEXT region's run-only count: FIXED, a free subtracts only
+from the region that filed the block (by base). LOW -- the pool paths' off-program test lacked the region
+branch's thread test: FIXED, the same predicate. NIT (a duplicate base would double-count): FIXED (an existing base
+is filed run-only, never added twice).
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

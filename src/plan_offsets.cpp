@@ -664,10 +664,11 @@ private:
             h.made = first_making(kRoot, site, rule.passes);
             h.freed = {{static_cast<std::uint32_t>(p_.bodies[kRoot].size()), -1}};
             h.item = std::make_unique<Item>();
-            h.item->bytes = checked_product(rule.unit, multiplicity(rule.passes, 0));
             // (the instances no free rule covers: those the site's earlier rules match first are not this
-            //  rule's -- the home spans the whole range, its count is the remainder)
+            //  rule's -- the home spans the whole range, its count is the remainder; a to_end home is never
+            //  packed, so its item holds that figure only)
             const auto uncovered = checked_product(rule.unit, total - covered_[site]);
+            h.item->bytes = uncovered;
             plan_.never_freed = checked_sum(plan_.never_freed, uncovered);
             if (!p_.sites[site].input) plan_.kept_to_end = checked_sum(plan_.kept_to_end, uncovered);
             auto& rules = plan_.rules[site];

@@ -2987,13 +2987,16 @@ struct Arena::StageRegion {
     // base; a block that cannot be remembered is counted run-only and never subtracted, the residual overstated,
     // never under.
     void note_pool_block(std::uintptr_t base, std::size_t ask, std::size_t held, PoolClass kind) noexcept {
+        auto bytes = kind == PoolClass::RunOnly ? held : ask;
         try {
-            const auto filed = kind == PoolClass::RunOnly ? held : ask;
-            if (!pool_blocks.emplace(base, std::pair{filed, kind}).second) kind = PoolClass::RunOnly;
+            if (!pool_blocks.emplace(base, std::pair{bytes, kind}).second) {
+                kind = PoolClass::RunOnly;
+                bytes = held;
+            }
         } catch (...) {
             kind = PoolClass::RunOnly;
+            bytes = held;
         }
-        const auto bytes = kind == PoolClass::RunOnly ? held : ask;
         auto& live = class_live[static_cast<int>(kind)];
         live += bytes;
         auto& peak = kind == PoolClass::Kept  ? counts.kept_peak_bytes

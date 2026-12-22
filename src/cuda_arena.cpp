@@ -2903,8 +2903,9 @@ struct Arena::StageRegion {
     //  range met)
     std::string first_conflict;
     // (E35) whose work set the off-program peak: the weight tenant of the load allocating when the class reached it
-    // (fb::WeightTenantScope: a ModelLoader's component), or none (the MOSS merge, any other off-program work) --
-    // said on an undeclared run's report, so each undeclared load is named, never guessed
+    // (fb::WeightTenantScope: a ModelLoader's component -- the MOSS merge inside the DiT's load is the DiT's), empty
+    // for work outside any load (the merged DiT's publication) -- said on an undeclared run's report, so each
+    // undeclared load is named, never guessed
     std::string off_program_by;
     Span span{};                     // the region block (empty: not made yet)
     cudaStream_t stream = nullptr;   // its stream: the first matched allocation's (the null stream is one)
@@ -3009,8 +3010,7 @@ struct Arena::StageRegion {
                                               : counts.run_only_peak_bytes;
         if (kind == PoolClass::Off && live > peak) {
             try {
-                const auto& tenant = fb::WeightTenantScope::current();
-                off_program_by = tenant.empty() ? std::string("work outside any load") : tenant;
+                off_program_by = fb::WeightTenantScope::current();   // (copied only at a new peak)
             } catch (...) {}
         }
         peak = std::max<std::uint64_t>(peak, live);
@@ -3298,8 +3298,10 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             static_cast<double>(terms.kept) / 1048576.0,
                             static_cast<double>(terms.off_program) / 1048576.0,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict +
-                            (c.off_program_peak_bytes > terms.off_program ? " off_program_by=[" + r.off_program_by + "]"
-                                                                          : std::string()),
+                            (c.off_program_peak_bytes > terms.off_program
+                                 ? " off_program_by=[" + (r.off_program_by.empty() ? std::string("outside any load")
+                                                                                   : r.off_program_by) + "]"
+                                 : std::string()),
                 // (a conflict -- a range past the region's end, or one the placed site's own earlier instance
                 //  holds (9h''), or another site's whose unmatch could not be made -- is a served region's defect
                 //  and a measured one's measurement; an unplanned one -- another site's instance holding it: a

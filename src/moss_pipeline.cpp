@@ -2746,7 +2746,9 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         // OffProgram: StageAllocationScope in the merge): the plan's declared off-program term, transient_load_bytes,
         // beside the load's own transient. (It was folded into activation_bytes, which a plan with a pool figure
         // never funds -- workspace_bytes -- so the merge ran on the pool's slack, and a SERVED plan, funded its
-        // region + residual + kept, would have run it unfunded: E35.)
+        // region + residual + kept, would have run it unfunded: E35.) Summed beside the pool, as every family's load
+        // transient is: the merge's scratch retires before the first forward (retire_merge_scratch), so the true
+        // peak is the larger of the two -- funding by phase, for every family's loads at once, is E36.
         if (merging)
             draft.plan.transient_load_bytes =
                 checked_resource_add(draft.plan.transient_load_bytes, pending_bake->plan.device_bytes);
@@ -2760,10 +2762,11 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         if (text) draft.plan.forward_count = request.prepared_host->moss_text->prompts.size();
         if (denoise && factors)
             spdlog::info("[moss-bake] plan {} on cuda:{}: merging={} merged={} resident={:.1f} MiB activation={:.1f} MiB "
-                         "merge_working_set={:.1f} MiB h2d={:.1f} MiB",
+                         "merge_working_set={:.1f} MiB transient_load={:.1f} MiB h2d={:.1f} MiB",
                          draft.plan.representation, card.cuda_index(), merging, pipeline.impl_->dit_merged,
                          draft.plan.resident_weights_bytes / 1048576.0, draft.plan.activation_bytes / 1048576.0,
                          merging ? pending_bake->plan.device_bytes / 1048576.0 : 0.0,
+                         draft.plan.transient_load_bytes / 1048576.0,
                          draft.plan.initial_h2d_bytes / 1048576.0);
         // A merge runs on the resident DiT (the whole of it, as it loads): never streamed.
         const bool stream_dit = denoise && runtime_tuning().stream_always("moss_dit") && !merging;

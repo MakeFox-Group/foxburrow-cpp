@@ -1806,6 +1806,13 @@ to the allocation the plan neither places nor declares; KEPT against output_byte
   decision); only another layout is copied. The quantise / decode copies stay: their outputs take the input's
   element order. Expected: rrdb's run_only_peak -> 0 (its 138 MiB 9f(B) residual was this copy at the largest
   pictures), and the same in every op that checks a channels-last output.
+  AUDIT (40d218db, sonnet): MEDIUM -- the SDXL VAE decode's Meta branch MIMICKED the old copy (`image.contiguous()`
+  beside a comment "nan_flag_first normalizes its input"): with the copy gone the plan declared an image the run no
+  longer makes. FIXED at the root: nan_flag_first runs on Meta too, making there exactly what the card makes (the
+  copy only of a tensor not dense in any order) and launching nothing; the VAE decode and the upscale call it on
+  both sides and read the flag on the card only -- no caller mimics it. LOW (aliasing: a dense input is now read
+  in place) -- verified no caller lets the tensor go before the kernel; NIT blank line fixed. No other order-free
+  scan fed by a copy in src/*.cu (nvfp4 blockamax, fused_norm and anima_fused are row-structured).
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

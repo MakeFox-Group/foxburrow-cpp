@@ -101,12 +101,11 @@ torch::Tensor upscale_picture(RRDBNet& net, const torch::Tensor& picture, torch:
     }
     auto up = rrdbnet_tiled_forward(net, unit, tiling).clamp(0.0f, 1.0f);
     {
-        // (the flag on both sides: the plan's trace allocates what the check does)
+        // (the check on both sides: the plan's trace allocates what the check does -- the flag, and a copy only of a
+        //  picture not dense in any order; read on the card only)
         auto flag = torch::full({1}, INT_MAX, up.options().dtype(torch::kInt32));
-        if (run) {
-            fp8::nan_flag_first(up, 0, flag);
-            if (transfer_prepared_scalar<int>(flag) != INT_MAX) retire_corrupt_copy_and_throw(*run);
-        }
+        if (run || up.is_meta()) fp8::nan_flag_first(up, 0, flag);
+        if (run && transfer_prepared_scalar<int>(flag) != INT_MAX) retire_corrupt_copy_and_throw(*run);
     }
     if (io.target) {
         up = fb::interpolate(up, {io.target->first, io.target->second}, "bicubic");

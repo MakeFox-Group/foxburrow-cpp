@@ -29,7 +29,6 @@ namespace {
 // order this scan never needed.)
 at::Tensor scan_storage(const at::Tensor& t) { return fb::is_non_overlapping_and_dense(t) ? t : t.contiguous(); }
 
-
 constexpr float kE4M3Max = 448.0f;
 constexpr int   kThreads = 256;
 
@@ -730,12 +729,14 @@ namespace foxburrow::fp8 {
 // Flag, on device and without syncing, whether `t` contains a NaN — recording
 // `idx` into `first_bad` if it does and `idx` is the lowest so far. Supports the
 // two half types the fp8 path produces; anything else is ignored rather than
-// forcing a conversion that would allocate on a hot path.
+// forcing a conversion that would allocate on a hot path. On Meta (a plan's trace) it makes what the run makes --
+// the copy of a tensor not dense in any order, nothing else -- and launches nothing.
 void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad) {
-    if (!t.defined() || !t.is_cuda() || fb::launch_numel(t) == 0 || !first_bad.defined()) return;
+    if (!t.defined() || !(t.is_cuda() || t.is_meta()) || fb::launch_numel(t) == 0 || !first_bad.defined()) return;
     const auto dt = t.scalar_type();
     if (dt == at::kFloat8_e4m3fn) {
         auto x8 = scan_storage(t);
+        if (x8.is_meta()) return;
         const int64_t n8 = fb::launch_numel(x8);
         const c10::cuda::CUDAGuard g8(x8.device());
         auto st8 = at::cuda::getCurrentCUDAStream();
@@ -748,6 +749,7 @@ void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad) {
     }
     if (dt != at::kBFloat16 && dt != at::kHalf && dt != at::kFloat) return;
     auto x = scan_storage(t);
+    if (x.is_meta()) return;
     const int64_t n = fb::launch_numel(x);
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();

@@ -47,14 +47,11 @@ torch::Tensor sdxl_vae_decode_tensor(AutoencoderKL& vae, const torch::Tensor& la
     auto z = latent.to(torch::kFloat32) / kSDXLScalingFactor;
     auto image = tiled_vae_decode(vae, z, tile, overlap, batch);
     auto nonfinite = torch::full({1}, std::numeric_limits<int>::max(), image.options().dtype(torch::kInt32));
-    if (image.is_meta()) {
-        // nan_flag_first normalizes its input and writes only the one flag.
-        auto contiguous = image.contiguous();
-    } else {
-        fp8::nan_flag_first(image, 0, nonfinite);
-        if (transfer_prepared_scalar<int>(nonfinite) != std::numeric_limits<int>::max())
-            throw std::runtime_error("VAE decode produced nonfinite image values");
-    }
+    // (on Meta too: the check makes there what it makes on the card -- a copy only of a picture not dense in any
+    //  order -- and the flag is read on the card only)
+    fp8::nan_flag_first(image, 0, nonfinite);
+    if (!image.is_meta() && transfer_prepared_scalar<int>(nonfinite) != std::numeric_limits<int>::max())
+        throw std::runtime_error("VAE decode produced nonfinite image values");
     return image;
 }
 

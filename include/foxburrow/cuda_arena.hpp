@@ -1106,6 +1106,7 @@ public:
     private:
         std::uint64_t handle_ = 0;
         bool on_ = false;
+        bool counted_ = false;   // (counted on the thread's scope count: the directory read once, here)
     };
     static const std::string& filling_tenant_on_this_thread() noexcept;
 

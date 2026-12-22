@@ -1770,19 +1770,28 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
 bool Arena::filling_on_this_thread() noexcept { return t_filling_key != 0; }
 
 namespace {
-// (the stage thread's operator stack while a RunOpNamesScope lives: names from the operators' schemas, static)
+// (the stage thread's operator stack while a RunOpNamesScope lives: each name RecordFunction's own -- a dispatched
+//  operator's schema name, stable; a string-named scope's, valid while its RecordFunction lives -- read only between
+//  its begin and its end, copied into the trace line at once; a null entry: a name that could not be pushed, kept so
+//  the end's pop stays paired)
 thread_local std::vector<const char*> t_run_ops;
 thread_local int t_run_ops_scopes = 0;
 }  // namespace
 
 Arena::RunOpNamesScope::RunOpNamesScope() noexcept {
-    if (foxburrow::stage_run_trace_directory.empty() || t_run_ops_scopes++ != 0) return;
+    if (foxburrow::stage_run_trace_directory.empty()) return;
+    counted_ = true;
+    if (t_run_ops_scopes++ != 0) return;
     try {
         auto callback = at::RecordFunctionCallback(
             [](const at::RecordFunction& function) -> std::unique_ptr<at::ObserverContext> {
                 try {
                     t_run_ops.push_back(function.name());
-                } catch (...) {}
+                } catch (...) {
+                    // (host memory: no entry, so the end's pop would take the caller's -- the stack is cleared and
+                    //  this stage's names stop, never misattributed)
+                    t_run_ops.clear();
+                }
                 return nullptr;
             },
             [](const at::RecordFunction&, at::ObserverContext*) {
@@ -1802,7 +1811,7 @@ Arena::RunOpNamesScope::~RunOpNamesScope() {
         at::removeCallback(handle_);
         t_run_ops.clear();
     }
-    if (!foxburrow::stage_run_trace_directory.empty() && t_run_ops_scopes > 0) --t_run_ops_scopes;
+    if (counted_ && t_run_ops_scopes > 0) --t_run_ops_scopes;
 }
 const std::string& Arena::filling_tenant_on_this_thread() noexcept { return t_filling_tenant; }
 std::size_t Arena::fill_record_mark() noexcept { return t_fill_record.size(); }
@@ -3290,7 +3299,7 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
         pool.run_trace.push_back("a" + std::to_string(asked) + "/" + std::to_string(span.bytes));
         pool.run_index[span.base] = {++pool.run_count, pool.run_trace.size() - 1};
         // (its operator, when the stage thread observes them -- RunOpNamesScope)
-        if (!t_run_ops.empty() && pool.run_trace.size() < foxburrow::kRunTraceMaxLines)
+        if (!t_run_ops.empty() && t_run_ops.back() && pool.run_trace.size() < foxburrow::kRunTraceMaxLines)
             pool.run_trace.push_back(std::string("o ") + t_run_ops.back());
         // (the cursor's match of it, on the stage's thread: `m<kind> <site> <pass>.<body>.<op>`; the trace's
         //  readers skip lines they do not know; an allocation the region branch never walked is no match)
@@ -3307,11 +3316,14 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
 void Arena::unnote_run_allocation_locked_(PrivatePool& pool, std::uintptr_t base) noexcept {
     const auto it = pool.run_index.find(base);
     if (it == pool.run_index.end()) return;
-    // (its own line, and its match line after it, only while they are the last: under the same lock, nothing came
-    //  after them)
+    // (its own line and every line after it -- its operator `o`, its match `m` -- while it is the pool's last
+    //  allocation: under the same lock nothing else was written after them; a free line `f` after it would say
+    //  it was not)
     const auto own = it->second.second;
-    const bool matched = own + 2 == pool.run_trace.size() && pool.run_trace.back().starts_with('m');
-    if ((own + 1 == pool.run_trace.size() || matched) && it->second.first == pool.run_count) {
+    bool trailing_own = own < pool.run_trace.size();
+    for (auto i = own + 1; trailing_own && i < pool.run_trace.size(); ++i)
+        trailing_own = pool.run_trace[i].starts_with('o') || pool.run_trace[i].starts_with('m');
+    if (trailing_own && it->second.first == pool.run_count) {
         pool.run_trace.resize(own);
         --pool.run_count;
     }

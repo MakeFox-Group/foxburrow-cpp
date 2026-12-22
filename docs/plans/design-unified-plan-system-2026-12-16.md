@@ -1780,6 +1780,13 @@ to the allocation the plan neither places nor declares; KEPT against output_byte
   thread-local callback ONLY when a run trace directory is set, keeping a stack of the operators' schema names; the
   run trace writes `o <op>` after each execution-pool allocation (its own line: plan_vs_run.py matches `a<n>/<n>`
   exactly, and readers skip lines they do not know). No directory: nothing registered, nothing paid.
+  AUDIT (cf7a9204, sonnet): MEDIUM -- the allocation rollback (unnote_run_allocation_locked_, a lane_live_ insert
+  failing) recognised `a` alone or `a` + `m` as the allocation's lines; with `o` between them it left them all and
+  the trace showed an allocation the run never made: FIXED, it removes its line and every `o` / `m` after it while
+  it is the pool's last allocation. LOW -- a name that could not be pushed left the end's pop to take the caller's:
+  FIXED, the stack is cleared then (names stop for the stage, never misattributed). LOW -- the scope's count was
+  gated on the directory at both ends: FIXED, remembered (`counted_`). NIT -- the name storage's lifetime said
+  exactly (schema names stable; a string scope's valid while its RecordFunction lives, read only inside it).
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

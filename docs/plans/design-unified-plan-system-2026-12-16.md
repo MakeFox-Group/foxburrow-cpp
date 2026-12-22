@@ -3395,7 +3395,7 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 for a boot that stays up long enough for their trace rates to fall.
 **P3 READING 12-22 11:13 local (glucose on 75495ecd since 01:51, 9.4 h, the held boot).** settle_checks 40,734,
 differences 0, refusals 0, errors 0; 0 discards on every op; 0 `template discarded` / 0 `[plan]` warning or error
-lines this boot. R3 traces / runs in the last three full hours (14:52-17:52Z... read to 16:52Z): vae_decode 172/40,439,
+lines this boot. R3 traces / runs in the last three full hours (13:52-16:52Z): vae_decode 172/40,439,
 423/70,982, 120/27,307 (0.4-0.6%); vae_encode 58/9,165, 84/21,501, 6/8,037 (to 0.07%); rrdb 48/4,443, 34/10,946,
 56/5,319 (0.3-1%); denoise_base 7/919, 9/1,566, 6/550 (0.6-1.1%); denoise_hires 5/243, 0/532, 3/260; MOSS FALLING
 at last: moss_dit_sample 31/409, 20/182, 6/220 (7.6% -> 2.7%), moss_text_encode 7.5% -> 1.9%, moss_init_latent

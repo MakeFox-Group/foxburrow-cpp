@@ -1,3 +1,4 @@
+#include "foxburrow/cuda_thread.hpp"
 #include "foxburrow/failure.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/residency.hpp"
@@ -36,6 +37,13 @@ BlockPrefetcher::BlockPrefetcher(torch::Device device, c10::ScalarType inference
 // Relinquish this owner's rings. The arena keeps their storage references and
 // records copy/compute retirement events; destruction never waits for the GPU.
 BlockPrefetcher::~BlockPrefetcher() {
+    // (destroyed on whatever thread drops the module's last reference -- one that never entered CUDA among them:
+    //  its stream and ring releases need the card's context current, made so first)
+    if (device_.is_cuda()) {
+        try {
+            (void)attach_cuda_thread(device_.index());
+        } catch (...) {}
+    }
     if (!device_.is_cuda() || ring_bytes_.empty()) return;
     auto* arena = fb::FbCudaAllocator::instance().arena(device_.index());
     if (arena == nullptr) return;

@@ -1636,6 +1636,25 @@ R3 traces each served by a further variant. (The reading's per-hour deltas acros
 counters restart with the daemon; it now reads one daemon's window at a time.) No item closed: items 3, 4, 5, 8, 9,
 11, 12 need hours of 0 discards with the trace rate settled on serving traffic, and E21/E22 are open defects.
 
+- [x] **E31** (FOUND 12-21 17:56 on glucose, 7d7baff6's 30-min reading; FIXED, next build) **"No CUDA context is
+  current to the calling thread" (CUDA_ERROR_INVALID_CONTEXT from cuCtxGetDevice) at error level.** The backtrace:
+  Dispatcher::warm_sdxl_checkpoint_host (a host-preparation thread, never in CUDA) -> ModelPool::reserve_host ->
+  evict_to_fit_ -> retire_locked_ -> Gpu::retire_row_and_vacate_ -> CardResidency::forget -> the row's unload hook
+  drops a streamed Anima Qwen3 -> ~Qwen3ModelImpl -> ~StreamedBlockSequence -> ~BlockPrefetcher -> a member's
+  c10::cuda::ExchangeDevice -> cudaGetDevice with no context current. Not from 12-21's changes (the path is the host
+  pool's eviction); first sighting in today's logs. FIX (the convention of stage.cpp's take and gpu.cpp's capacity
+  read: attach_cuda_thread, which makes the card's primary context current only when the thread has none):
+  Gpu::retire_row_and_vacate_ attaches first (every retirement destroys its model on the asking thread), and
+  ~BlockPrefetcher attaches too (destroyed wherever its module's last reference drops).
+**9f (B) FIRST READING (7d7baff6, glucose 17:30-18:00 local, 24 ops, 471 region runs):** every op's kept keys at 0
+defective but one denoise_hires run; residual peak IDENTICAL across a key's runs in all keys but denoise_base (12 of 41
+keys vary, by up to 56 MiB), denoise_hires (1, 0.5 MiB), moss_dit_sample (1, 1.9 MiB), moss_vae_decode (2, 2 MiB) --
+the residual is a deterministic function of the key almost everywhere. Residual maxima (MiB), the per-op defects to
+drive to zero: h3_vae_decode 5,786; rrdb 1,161; ltx_text_encode 1,045; moss_dit_sample 667; ltx_vae_decode 572; SDXL
+vae_decode 209; denoise_hires 119; gemma4_vision 115; h3_dit_sample 103; denoise_base 72; h3_audio_decode 61;
+moss_vae_decode 67; moss_init_latent 58; vae_encode 52; the rest under 30. NEXT: each large residual read to its
+cause (which allocations are the pool's beside the region -- a capture's run-trace pool lines) and planned or
+declared, largest first (h3_vae_decode); the one defective denoise_hires run read.
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

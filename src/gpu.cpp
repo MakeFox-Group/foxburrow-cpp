@@ -3143,6 +3143,13 @@ void Gpu::pin_model(TenantId t, bool pinned, bool policy) {
 // carries and orphaned a 4.9 GiB span per fp8 unload.
 std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
     if (forgot) *forgot = false;
+    // (a retirement destroys the model on the asking thread -- a host-preparation thread evicting to fit host RAM
+    //  has never entered CUDA, and a destructor's device guard then asks the driver with no context current:
+    //  "No CUDA context is current", 12-21 17:56, a streamed Qwen3's BlockPrefetcher. The card's primary
+    //  context made current first; a thread already in CUDA is left as it is)
+    try {
+        (void)attach_cuda_thread(device().index());
+    } catch (...) {}
     auto& r = residency_of(device().index());
     std::string tenant;
     bool row_found = false;

@@ -1746,6 +1746,22 @@ denoise_base. Defective: 2 runs in 553 --
 - [ ] **(c5g) RECURRED as denoise_hires (1 run in 33):** 2,105 conflicts and 20 unplanned, first `site 3680 aten::empty
   +14745600 meets site 3672 aten::empty +7372800, placed 2 before at pass 6 body 12 op 0; at sampler_steps 0/5->0
   blocks 7/9->7 body 13 next op 10` -- the same rare SDXL class as (c5g)'s denoise_base: a capture of that run owed.
+  CAPTURED (12-21 20:56-21:36, the op-named capture, logs/plan_traces_ops; stage 35722008~363.0#2 denoise_base on
+  cuda:1, a template+verify answer): 1,240 conflicts, 40 unplanned, 840 skipped, first `site 3477 aten::empty at 0
+  +7372800 meets site 3472 aten::empty_strided at 0 +7372800, placed 3 before at pass 4 body 10 op 31`. READ against
+  a clean run of the same program (35722100~400.0#2) and the key's program (plan_eval_bench --sites, key
+  3691a12a…): body 10 makes, after site 3468, sites 3469 (op 23, freed at 28 after `use 14`), 3470 (op 24), 3471
+  (op 26, freed at 27), 3472 (op 31, freed at 36), 3473, 3474. The CARD makes three of them -- 3470, 3472, 3474 (the
+  clean run's m-lines) -- never 3469, 3471, 3473. The cursor matches by SIZE: at the clean run's size 3469's bytes
+  are not the next allocation's, so it is skipped; at this run's size they ARE (7,372,800 both), so the card's first
+  allocation took 3469, the second 3470, and the attention block's residual add took 3472 -- planned dead at op 36,
+  its offset reused by 3477 -- while the residual lives on: the conflict, and the run off its plan to the next resync.
+  The class is general: any planned instance the card does not make, beside an allocation of its size, misleads a
+  size-only cursor. TWO defects: (1) 3469 (and the workspaces 3471 / 3473) are allocations the Meta trace makes and
+  the card does not -- the plan over-holds them, and they are the size coincidence's bait; (2) the cursor cannot tell
+  a coincidence. NEXT: (1) read 3469's maker in a TRACED denoise_base plan (capture running: plan store off for one
+  boot, logs/plan_traces_den) and make Meta and the card make the same; (2) research the cursor's disambiguation
+  (sizes alone vs. the allocation's operator, which the card knows only with an observer).
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on

@@ -2462,33 +2462,59 @@ int main(int argc, char** argv) {
     // rotation was made by the first stage that dequantised an embedding: moss_text_encode's undeclared 0.25 MiB).
     // Each slot is POLICY-pinned for the process (a configured residency nothing releases: every reclaim, refill
     // and eviction refuses a pinned slot, and the admission ceiling counts it immovable) -- its safety never rests
-    // on the fresh-fill guard. A card that runs stages without its constant in its own slot is a boot failure.
+    // on the fresh-fill guard. With slots off ([defaults] fb_arena_slots = false) the constant is a durable band
+    // block instead, which nothing evicts (said). A card that runs stages without its constant where it belongs
+    // fails the boot, by the carve failure's own teardown.
+    std::string constants_failed;
     for (auto* card : foxburrow::Gpus::instance().all()) {
         if (card->lane_indices().empty()) continue;
         const int dev = card->cuda_index();
         auto* arena = fb::FbCudaAllocator::instance().arena(dev);
-        if (!arena || !arena->carved())
-            throw std::runtime_error("cuda:" + std::to_string(dev) + " runs stages on no carved arena: its card "
-                                     "constants have no slot");
-        c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev));
-        const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(dev));
-        const std::string tenant =
-            std::string(fb::kCardConstantTenantPrefix) + "int8cr-hadamard:cuda" + std::to_string(dev);
-        {
-            const fb::LifetimeScope weights(fb::Lifetime::Weights);
-            const fb::WeightTenantScope named(tenant);
-            const auto bytes =
-                static_cast<std::size_t>(foxburrow::int8cr::kGroupSize * foxburrow::int8cr::kGroupSize) *
-                sizeof(float);
-            const auto fill = foxburrow::begin_weight_fill(device, foxburrow::weight_fill_key(tenant),
-                                                           foxburrow::aligned_device_tensor_bytes(bytes));
-            if (fill.a == nullptr)
-                throw std::runtime_error("cuda:" + std::to_string(dev) + " could not open the weight slot of '" +
-                                         tenant + "'");
-            foxburrow::int8cr::make_card_constants(device);
+        if (!arena || !arena->carved()) {
+            constants_failed = "cuda:" + std::to_string(dev) + " runs stages on no carved arena";
+            break;
         }
-        if (arena->pin_tenant(tenant, /*policy=*/true) == 0)
-            throw std::runtime_error("cuda:" + std::to_string(dev) + " '" + tenant + "' is in no weight slot");
+        try {
+            c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev));
+            const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(dev));
+            const std::string tenant =
+                std::string(fb::kCardConstantTenantPrefix) + "int8cr-hadamard:cuda" + std::to_string(dev);
+            const bool slotted = fb::FbCudaAllocator::use_slots();
+            {
+                const fb::LifetimeScope weights(fb::Lifetime::Weights);
+                const fb::WeightTenantScope named(tenant);
+                const auto bytes =
+                    static_cast<std::size_t>(foxburrow::int8cr::kGroupSize * foxburrow::int8cr::kGroupSize) *
+                    sizeof(float);
+                const auto fill = foxburrow::begin_weight_fill(device, foxburrow::weight_fill_key(tenant),
+                                                               foxburrow::aligned_device_tensor_bytes(bytes));
+                if (slotted && fill.a == nullptr)
+                    throw std::runtime_error("the weight slot of '" + tenant + "' could not be opened");
+                foxburrow::int8cr::make_card_constants(device);
+            }
+            if (!slotted) {
+                spdlog::info("cuda:{} '{}': weight slots are off (fb_arena_slots = false): a durable band block",
+                             dev, tenant);
+                continue;
+            }
+            // (the slot holds the constant's bytes -- named at begin_fill, so a name alone proves nothing -- and
+            //  is pinned for the process)
+            bool held = false;
+            for (const auto& slot : arena->slot_inventory())
+                if (slot.tenant == tenant && slot.used > 0) held = true;
+            if (!held) throw std::runtime_error("'" + tenant + "' is not in its weight slot");
+            if (arena->pin_tenant(tenant, /*policy=*/true) == 0)
+                throw std::runtime_error("'" + tenant + "' could not be pinned");
+        } catch (const std::exception& e) {
+            constants_failed = "cuda:" + std::to_string(dev) + ": " + e.what();
+            break;
+        }
+    }
+    if (!constants_failed.empty()) {
+        spdlog::critical("the cards' process constants could not be made ({}): refusing to start", constants_failed);
+        if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().stop_probes();
+        foxburrow::CpuMeter::instance().stop();
+        return 2;
     }
 
     // §D/§18 tuning manifest: validate the cross-knob ordering lints at startup so

@@ -128,13 +128,13 @@ private:
 
 inline constexpr std::uint32_t kMaxLanes = 8;
 
-// Names the model whose weights the calling thread is loading, so the arena
-// can record which tenant occupies a slot. RAII and restoring, like
-// LifetimeScope: a leaked value would mislabel every later load on the thread.
 // A card's process constants (E35: int8cr::make_card_constants, made at boot) occupy weight slots under tenants
 // with this prefix: policy-pinned for the process, with no residency row by design.
 inline constexpr std::string_view kCardConstantTenantPrefix = "card-constants:";
 
+// Names the model whose weights the calling thread is loading, so the arena
+// can record which tenant occupies a slot. RAII and restoring, like
+// LifetimeScope: a leaked value would mislabel every later load on the thread.
 class WeightTenantScope {
 public:
     explicit WeightTenantScope(std::string tenant) noexcept;
@@ -1529,7 +1529,8 @@ public:
     // structural question.
     [[nodiscard]] std::size_t would_need(std::size_t bytes) const noexcept;
 
-    // Is every occupied slot pinned by a live stage?
+    // Is every occupied slot pinned -- by a live stage, or by a policy (a configured residency, a card's
+    // process constants)?
     //
     // This is the one condition eviction cannot resolve, and section 1.10 asks
     // for it by name: when a request will not fit and all_pinned() is true,

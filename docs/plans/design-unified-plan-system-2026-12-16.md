@@ -2087,9 +2087,19 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
     peak passes output_bytes (what the stage keeps past its program is its outputs): either is an allocation
     neither placed nor declared, which a served run would draw past its funding. So the gate (5) is the proof's
     own clause: a variant with such runs is never proven. The source carries the two declared terms for the check.
-  WRITING (12-22 10:xx): plan_offsets.hpp/.cpp (source: serve, declared terms; serve_proven), plan_cache.cpp
-  (finished: the decision; note_variant_run: revocation), gpu_runner.cpp (shadow = !serve), cuda_arena.cpp
-  (the report's off-program / kept peaks against the declared terms; the served flag in the report).
+  WRITTEN f92557b8 (12-22 11:xx): StageOffsetsSource gains pool_bytes, declared_off_program / declared_kept,
+  serve, residual, and offsets(as_run) (the kept-or-made offsets; an answer's ask says and counts nothing), the
+  cursor its Terms; plan_cache's serve_proven at the end of finished() (after the request's finish: a plan it
+  rewrote keeps no served figure), from a copied source (memo answers share theirs); gpu_runner offers shadow =
+  !serve; the arena's retirement counts `served`, `overdrawn` (run-only past the funded residual) and
+  `undeclared` (off-program past transient_load_bytes, kept past output_bytes: defective for the proof), and
+  revokes on a served run's defect or overdraft (note_variant_run's `revoke`; store::add_run now the one proof
+  rule, shared by the store's queue and the cache, merge_runs carrying `revoked`). GET /plan offsets.run gains
+  served / overdrawn. FOUND WHILE WRITING: every place plans are combined after their answer (the embedder's
+  forwards, the tagger's seat over grids, a training segment, a trace's plans with no evaluation) read
+  workspace_reuse_bytes and then dropped the offsets -- a served figure there would under-fund a stage running on
+  the pool: StageResourcePlan::drop_offsets(), the one way a plan gives up its offsets, restores the pool figure
+  first; every such site calls it before reading the figure. Building; audit running. Not deployed (glucose held).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

@@ -1796,19 +1796,30 @@ private:
     // after it is released -- logged, and fed to their variants' proofs (note_variant_run takes plan-cache locks,
     // never under the arena's). Every queued report is said by the lock it was queued under, so no run waits for a
     // later stage to reach its proof (a defective one would otherwise leave its variant served meanwhile). A path
-    // that ends without the lock held leaves its reports to the next.
+    // that ends without the lock held leaves its reports to the next. A report queued under any other lock of the
+    // arena is said as a defect (queue_region_report_locked_), never left waiting unsaid.
     class ReportingLock {
     public:
-        explicit ReportingLock(Arena& arena) : arena_(arena), lock_(arena.mu_) {}
+        explicit ReportingLock(Arena& arena) : arena_(arena), lock_(arena.mu_) { arena_.reporting_ = true; }
         ReportingLock(const ReportingLock&) = delete;
         ReportingLock& operator=(const ReportingLock&) = delete;
         ~ReportingLock();
-        void lock() { lock_.lock(); }
-        void unlock() { lock_.unlock(); }
+        void lock() {
+            lock_.lock();
+            arena_.reporting_ = true;
+        }
+        void unlock() {
+            arena_.reporting_ = false;
+            lock_.unlock();
+        }
     private:
         Arena& arena_;
         std::unique_lock<std::mutex> lock_;
     };
+    bool reporting_ = false;   // (under mu_: the lock held is a ReportingLock)
+    // A run's report queued under the lock (its ReportingLock says it); under another lock, said at once as a
+    // defect of the path (its proof run waits for the next ReportingLock).
+    void queue_region_report_locked_(RegionReport report) noexcept;
     // (shadow regions: each placement by the pool block that served it)
     std::unordered_map<std::uintptr_t, RegionSpan> shadow_spans_;
     // (`final`: the owner's release, its stage over; otherwise the owner goes on, and a stage run's offsets the pool

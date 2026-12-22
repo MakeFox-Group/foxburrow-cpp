@@ -3091,15 +3091,13 @@ void Arena::end_region_locked_(StageRegion& r) noexcept {
         } catch (...) {}
         return;
     }
-    try {
-        region_reports_.push_back(release_region_locked_(r));
-    } catch (...) {}
+    queue_region_report_locked_(release_region_locked_(r));
 }
 
 void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
     for (const auto& report : reports) {
-        if (report.line.empty()) continue;
-        try {
+        // (a report whose line could not be made still feeds its proof)
+        if (!report.line.empty()) try {
             if (report.error) spdlog::error("{}", report.line);
             else spdlog::info("{}", report.line);
         } catch (...) {}
@@ -3113,18 +3111,29 @@ Arena::ReportingLock::~ReportingLock() {
     std::vector<RegionReport> reports;
     if (lock_.owns_lock()) {
         reports.swap(arena_.region_reports_);
+        arena_.reporting_ = false;
         lock_.unlock();
     }
     arena_.log_region_reports_(std::move(reports));
 }
 
+void Arena::queue_region_report_locked_(RegionReport report) noexcept {
+    if (!reporting_) {
+        try {
+            spdlog::error("[plan-offsets-run] dev={}: a run's report queued under a lock that does not say it (a path "
+                          "missing its ReportingLock): its proof run waits for the next one", device_);
+        } catch (...) {}
+    }
+    try {
+        region_reports_.push_back(std::move(report));
+    } catch (...) {}
+}
+
 void Arena::release_if_done_locked_(StageRegion& r) noexcept {
     if (!r.retired || !r.live.empty() || r.released) return;
-    // (a region held past its end: released with its last sub-span, reported with the next region report)
+    // (a region held past its end: released with its last sub-span, reported by that free's ReportingLock)
     const bool had_block = !r.span.empty();
-    try {
-        region_reports_.push_back(release_region_locked_(r));
-    } catch (...) {}
+    queue_region_report_locked_(release_region_locked_(r));
     // (a region block given back drains with its pool's cache; a measured region has none -- and is released from
     //  inside free_pool_block_locked_, mid-update, where no drain may run)
     if (had_block) drain_pool_caches_locked_();
@@ -3248,7 +3257,8 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             "other_thread={} "
                             "fenced={} conflicts={} unplanned={} inputs={} unscoped_inputs={} off_program={} held={} "
                             "region_refused={} folded={} detached={} loops={} passes={} failed={} lost={} "
-                            "served={} overdrawn={} undeclared={}{}",
+                            "served={} overdrawn={} undeclared={} declared_kept_mib={:.1f} "
+                            "declared_off_program_mib={:.1f}{}",
                             device_, r.family,
                             r.op, static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
                             r.to_end_at_end - r.to_end_before, c.run_only,
@@ -3262,6 +3272,8 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             r.cursor->loops_entered(),
                             r.cursor->passes_begun(),
                             r.failed ? 1 : 0, c.lost, c.served, c.overdrawn, undeclared ? 1 : 0,
+                            static_cast<double>(terms.kept) / 1048576.0,
+                            static_cast<double>(terms.off_program) / 1048576.0,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict,
                 // (a conflict -- a range past the region's end, or one the placed site's own earlier instance
                 //  holds (9h''), or another site's whose unmatch could not be made -- is a served region's defect
@@ -3305,10 +3317,10 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                         offered_regions_[owner] = std::move(next);
                     } catch (...) {
                         try {
-                            region_reports_.push_back({fmt::format("[plan-offsets-run] dev={} family={} op={}: the "
-                                                                   "offsets could not be offered to the next pool: "
-                                                                   "the rest of the stage runs on the pool", device_,
-                                                                   region->family, region->op), true});
+                            queue_region_report_locked_({fmt::format("[plan-offsets-run] dev={} family={} op={}: the "
+                                                                     "offsets could not be offered to the next pool: "
+                                                                     "the rest of the stage runs on the pool", device_,
+                                                                     region->family, region->op), true});
                         } catch (...) {}
                     }
                 }
@@ -4386,9 +4398,9 @@ void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
                 if (const auto block = pool_blocks_.find(r.span.base); block != pool_blocks_.end())
                     block->second.quarantined = true;
                 if (!said) try {
-                    region_reports_.push_back({fmt::format("[plan-offsets-run] dev={} family={} op={}: a stream "
-                                                           "using the region could not be recorded: the region is "
-                                                           "quarantined", device_, r.family, r.op), true});
+                    queue_region_report_locked_({fmt::format("[plan-offsets-run] dev={} family={} op={}: a stream "
+                                                             "using the region could not be recorded: the region is "
+                                                             "quarantined", device_, r.family, r.op), true});
                 } catch (...) {}
             }
         }

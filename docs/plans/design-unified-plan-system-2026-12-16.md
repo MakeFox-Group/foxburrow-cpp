@@ -2099,7 +2099,28 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   forwards, the tagger's seat over grids, a training segment, a trace's plans with no evaluation) read
   workspace_reuse_bytes and then dropped the offsets -- a served figure there would under-fund a stage running on
   the pool: StageResourcePlan::drop_offsets(), the one way a plan gives up its offsets, restores the pool figure
-  first; every such site calls it before reading the figure. Building; audit running. Not deployed (glucose held).
+  first; every such site calls it before reading the figure. Not deployed (glucose held).
+  AUDIT f92557b8 (Sonnet, 12-22): CRITICAL -- the served figure R + r left out the KEPT instances (outputs kept to
+  the stage's end are never region-placed: plan_offsets skips to_end rules; they are the pool's, Kept class, not in
+  the residual): every served stage under-funded by up to its outputs (h3_vae_decode's 3.2 GiB of frames). FIXED
+  12efc015: funded R + r + K, K = output_bytes (the proof's undeclared clause holds every run's kept peak within
+  K), S and N on that figure. HIGH -- a served run whose region was refused (matched 0) never reached the proof:
+  never revoked, overdrawing every run: FIXED, a served region always reports, and a refused region on a served run
+  is defective. MEDIUM -- serve_proven MADE offsets (up to ~150 ms) on placement threads, and an answer's failed
+  build cached a silent refusal: FIXED, it reads kept offsets only (Ask::Kept: nothing made, said or counted -- a
+  first answer at new bindings runs in shadow and its stage makes them). MEDIUM -- no guard on the decision:
+  FIXED (a throw leaves the answer in shadow, said). LOW -- a served source whose variant was discarded or whose
+  kept offsets were trimmed before its stage started ran unfunded: FIXED, a served source holds its offsets and
+  variant. LOW -- drop_offsets left the prewarm cleared: FIXED (the source keeps the answer's prewarm). LOW -- the
+  tagger seat ranked served against pool figures: FIXED, a seat of several grids drops each grid's offsets before
+  ranking (a one-grid seat keeps its own). LOW -- the revocation warning at every revoked run: once a variant (in
+  memory). NIT -- the proof's and the kept set's defect rules differed: ONE rule (run_defective / run_undeclared,
+  plan_offsets). NIT -- a merge's pool counted as a served run: only a region that walked, was refused, lost or
+  failed. LOW (KEPT, recorded) -- the kept clause compares pool BLOCK bytes (a reused block may be up to the reuse
+  ratio larger) with declared tensor bytes: conservative -- a variant whose kept blocks round past K is never
+  proven, so never under-funded by the rounding; the deploy reading's `undeclared` count says whether it blocks
+  serving. NIT (KEPT) -- a cancelled run counts clean toward n (its peaks only lower). Rebuilding; audit of the fix
+  running.
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

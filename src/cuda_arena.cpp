@@ -3146,12 +3146,14 @@ void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
         if (!report.line.empty()) {
             // (the callers apart: a resolution that throws costs its suffix, never the line)
             std::string callers;
+            bool unresolved = false;
             try {
                 for (const auto address : report.callers) callers += " " + return_address_text(address);
             } catch (...) {
-                callers = " (callers unresolved)";
+                unresolved = true;   // (no allocation in the handler: said below, in the line's own try)
             }
             try {
+                if (unresolved) callers = " (callers unresolved)";
                 const auto line = callers.empty() ? report.line
                                                   : report.line + " off_program_callers=[" + callers.substr(1) + "]";
                 if (report.error) spdlog::error("{}", line);

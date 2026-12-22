@@ -2460,21 +2460,35 @@ int main(int argc, char** argv) {
     // THE CARDS' PROCESS CONSTANTS (E35): made once a card here, before any stage, each in a named weight slot of
     // its card -- never a stage's work, never a block of a stage's pool held for the process (the ConvRot
     // rotation was made by the first stage that dequantised an embedding: moss_text_encode's undeclared 0.25 MiB).
+    // Each slot is POLICY-pinned for the process (a configured residency nothing releases: every reclaim, refill
+    // and eviction refuses a pinned slot, and the admission ceiling counts it immovable) -- its safety never rests
+    // on the fresh-fill guard. A card that runs stages without its constant in its own slot is a boot failure.
     for (auto* card : foxburrow::Gpus::instance().all()) {
         if (card->lane_indices().empty()) continue;
         const int dev = card->cuda_index();
         auto* arena = fb::FbCudaAllocator::instance().arena(dev);
-        if (!arena || !arena->carved()) continue;
+        if (!arena || !arena->carved())
+            throw std::runtime_error("cuda:" + std::to_string(dev) + " runs stages on no carved arena: its card "
+                                     "constants have no slot");
         c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev));
         const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(dev));
-        const std::string tenant = "card-constants:int8cr-hadamard:cuda" + std::to_string(dev);
-        const fb::LifetimeScope weights(fb::Lifetime::Weights);
-        const fb::WeightTenantScope named(tenant);
-        const auto bytes = static_cast<std::size_t>(foxburrow::int8cr::kGroupSize * foxburrow::int8cr::kGroupSize) *
-                           sizeof(float);
-        const auto fill = foxburrow::begin_weight_fill(device, foxburrow::weight_fill_key(tenant),
-                                                       foxburrow::aligned_device_tensor_bytes(bytes));
-        foxburrow::int8cr::make_card_constants(device);
+        const std::string tenant =
+            std::string(fb::kCardConstantTenantPrefix) + "int8cr-hadamard:cuda" + std::to_string(dev);
+        {
+            const fb::LifetimeScope weights(fb::Lifetime::Weights);
+            const fb::WeightTenantScope named(tenant);
+            const auto bytes =
+                static_cast<std::size_t>(foxburrow::int8cr::kGroupSize * foxburrow::int8cr::kGroupSize) *
+                sizeof(float);
+            const auto fill = foxburrow::begin_weight_fill(device, foxburrow::weight_fill_key(tenant),
+                                                           foxburrow::aligned_device_tensor_bytes(bytes));
+            if (fill.a == nullptr)
+                throw std::runtime_error("cuda:" + std::to_string(dev) + " could not open the weight slot of '" +
+                                         tenant + "'");
+            foxburrow::int8cr::make_card_constants(device);
+        }
+        if (arena->pin_tenant(tenant, /*policy=*/true) == 0)
+            throw std::runtime_error("cuda:" + std::to_string(dev) + " '" + tenant + "' is in no weight slot");
     }
 
     // §D/§18 tuning manifest: validate the cross-knob ordering lints at startup so

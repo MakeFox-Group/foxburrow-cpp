@@ -632,7 +632,8 @@ void log_vram_inventory(int device, const char* why) {
                          sl.middle_band ? "middle" : "weights",
                          sl.tenant.empty() ? std::string("<VACANT>")
                                            : sl.tenant,
-                         (!sl.tenant.empty() && !row_names.count(sl.tenant))
+                         (!sl.tenant.empty() && !row_names.count(sl.tenant) &&
+                          !sl.tenant.starts_with(fb::kCardConstantTenantPrefix))
                              ? "  ** ORPHAN? (no residency row) **"
                              : "");
         }

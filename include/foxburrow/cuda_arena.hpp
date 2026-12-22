@@ -43,6 +43,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <deque>
 #include <unordered_map>
 #include <vector>
@@ -130,6 +131,10 @@ inline constexpr std::uint32_t kMaxLanes = 8;
 // Names the model whose weights the calling thread is loading, so the arena
 // can record which tenant occupies a slot. RAII and restoring, like
 // LifetimeScope: a leaked value would mislabel every later load on the thread.
+// A card's process constants (E35: int8cr::make_card_constants, made at boot) occupy weight slots under tenants
+// with this prefix: policy-pinned for the process, with no residency row by design.
+inline constexpr std::string_view kCardConstantTenantPrefix = "card-constants:";
+
 class WeightTenantScope {
 public:
     explicit WeightTenantScope(std::string tenant) noexcept;

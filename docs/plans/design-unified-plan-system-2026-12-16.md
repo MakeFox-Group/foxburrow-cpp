@@ -1975,6 +1975,35 @@ NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denois
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op
 (transient_load, the MOSS merge term) -- since 259b3207 a model load's temporaries are counted there, not run-only.
+**9f (B) GATE DESIGN, REFINED (12-22 02:0x, from the readings and the code):**
+- THE UNIT OF PROOF IS THE VARIANT, NOT THE KEPT KEY. The kept key is the answer's memo key (exact bindings) + card +
+  simulation; the readings show almost one run per key (moss_dit_sample 47 keys / 48 runs, denoise_base 25 / 66,
+  vae_decode 40 / 115): a per-key gate of N runs would prove almost nothing. What the shadow proves is that runs
+  follow the PROGRAM -- a variant's (a template's) program, whose offsets are a pure function of it and the bindings
+  (plan_offsets) -- so a variant is proven by its keys' runs together, per card class (the program and its
+  library choices are per card). The kept key stays the region's cache key; the proof moves to the variant.
+- NO OVERLAP IS POSSIBLE WHEN SERVING: the arena checks every matched range against the region's live ranges before
+  serving it (cuda_arena.cpp region branch: `met(r.live, ...)` / past the region's end -> the pool serves it, a
+  conflict counted). A defective served run therefore costs MEMORY (region and pool at once: 9f(A)'s overdraft),
+  never correctness; admission funding the residual bound and the arena's overdraft ladder (PlanOverdraft) bound it,
+  and the variant is revoked to shadow at its first defect.
+- THE PROOF IS STORED, NEVER MEMORY-ONLY (owner rule): beside its variant in the plan store (a new build id is a new
+  store: new code re-proves), so a restart neither forgets a proof nor re-serves a revoked variant.
+- N, FROM THE DATA (no chosen constant): a defect is a rare event (c5g: 1 denoise run in ~80, before its cause was
+  fixed); with n clean runs and none defective the one-sided 95% upper bound on the per-run defect rate is 3/n (the
+  "rule of three", Hanley & Lippman-Hand, JAMA 1983; Jovanovic & Levy, The American Statistician 1997). The
+  consequence of a defect is bounded memory, already funded by the residual bound, so the gate's purpose is to keep
+  revocations rare, not to rule defects out: the rule-of-three bound at the variant's own run count is reported
+  with the proof, and N is set where a revocation costs less than the region's saving -- to be computed from the
+  pool-vs-region bytes per op (READING 6: -24..-42%) at implementation, not guessed.
+- ORDER OF IMPLEMENTATION: (1) the variant's proof record (runs, defective, the residual's max) persisted in the
+  store, written at each region retirement through the kept key's variant; (2) GET /plan serves it per op; (3) the
+  Region atom: admission evaluates the region at the answer for a proven variant (plan_offsets at the evaluation's
+  bindings -- its 1-3 ms already paid at the stage's start, made once and kept) and charges region + the declared
+  terms + the residual bound in place of the Pool atom; (4) the arena SERVES a proven variant's region (shadow off)
+  and revokes on a defect (stored, said at warning); (5) OFF and KEPT against their declared terms per op (the gate
+  above) before any of (3)-(4) reaches a card. Each step built and audited; glucose's P3 boot is held meanwhile
+  (no deploy until P3's reading is taken).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

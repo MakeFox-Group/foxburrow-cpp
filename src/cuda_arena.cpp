@@ -11,6 +11,8 @@
 #include <ATen/record_function.h>
 #include <c10/util/Backtrace.h>
 #include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
 #include <execinfo.h>
 #include <spdlog/spdlog.h>
 
@@ -3294,8 +3296,13 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
             std::string text;
             if (::dladdr(reinterpret_cast<void*>(address), &info) != 0 && info.dli_fname) {
                 const char* name = std::strrchr(info.dli_fname, '/');
+                // (addr2line's address: an object's offset for a shared object or a PIE, the address itself for a
+                //  fixed-address executable -- foxburrowd is ET_EXEC: an offset from its base named the wrong
+                //  functions, 12-22)
+                const bool fixed = info.dli_fbase &&
+                    reinterpret_cast<const ElfW(Ehdr)*>(info.dli_fbase)->e_type == ET_EXEC;
                 text = fmt::format("{}+{:#x}", name ? name + 1 : info.dli_fname,
-                                   address - reinterpret_cast<std::uintptr_t>(info.dli_fbase));
+                                   fixed ? address : address - reinterpret_cast<std::uintptr_t>(info.dli_fbase));
             } else {
                 text = fmt::format("?+{:#x}", address);
             }

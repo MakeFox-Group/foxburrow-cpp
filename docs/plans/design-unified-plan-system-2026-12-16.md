@@ -1905,6 +1905,12 @@ denoise_base. Defective: 2 runs in 553 --
   silent first match: FIXED (every frame less one; one directory walk; several matches noted, a binary newer than
   the trace warned). LOW -- a comment naming a function that does not exist: fixed. A throw mid-write leaves a file
   without its `E` line: unreachable with this writer's own lines; the reader takes the last `T` block.
+  FIRST READS (capture 11, 12-22 00:0x; capture 12, 00:45): LTX text encode run_only 0 on the fixed build (was
+  1,117 MiB median) and denoise_base 0 in 63 of 63 -- both confirmed. The caller lines: 16 frames ended inside the
+  allocator and the dispatcher (raised to 48); then names came back wrong (WeightDiskCache::entries inside a text
+  encode) -- foxburrowd is a fixed-address executable (ET_EXEC, `file`: "LSB executable"), whose addresses
+  addr2line takes as they are, while the resolver wrote them less the object's base as for a shared object.
+  FIXED: an ET_EXEC object's frames written as addresses (the ELF header at dli_fbase read for its type).
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op

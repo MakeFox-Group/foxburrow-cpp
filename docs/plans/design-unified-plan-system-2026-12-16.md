@@ -3363,6 +3363,15 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (add_image_template_sizes, read_image_template_canvas); stage_param_reads computed once, passed to the templates;
   the redundant `reads_prompt` key field dropped; stale comments; the registry's group column documented, and a
   static_assert per field that Irrelevant <=> group None.
+  AUDIT 228bc208 (Sonnet, 12-22): MEDIUM -- a coverage probe of a BASE-latent decode was always refused: the bound
+  pair (canvas_pairs' decode_hires) was read off the PROBED sizes against the stage's real latent (base(probe) !=
+  real: "hires"), while the structure template from the unprobed request said "base": names differ,
+  PlanProbeRefused. FIXED 8ad8cf7f: the templates take the stage's own unprobed request (`structure`) for what an
+  input IS; both the probed template and its structure use it (one make_template). LOW -- moss_edit_layout and the
+  adapter flag keyed on every step on a wrong premise (only run_sampler's prepare_references reads the layout; no
+  replay reads the adapter test): FIXED, keyed with Guidance. NITs: a stale parameter name in a comment;
+  ImageSizeLayout's pairs default unbound (set only by add_image_template_sizes). Rebuilding; audit of the fix
+  running.
 **P3 READING 12-22 05:1x local (glucose on 75495ecd since 01:51, ~3.4 h, the held boot).** settle_checks 13,142,
 differences 0, refusals 0, errors 0; 0 discards on every op (snapshot record since 12-20 06:29Z) and 0 `template
 discarded` / 0 `[plan]` warning or error lines in this boot's log. Full traces per boot hour (h1 01:52-02:52, h2

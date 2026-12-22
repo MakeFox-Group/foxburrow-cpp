@@ -3337,7 +3337,8 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
         //  run_trace_callers.py. An allocation's op names no caller when the code calls at::empty itself, a
         //  kernel's workspace or a helper's temporary: 9.6 (c10'))
         if (pool.run_trace.size() < foxburrow::kRunTraceMaxLines) {
-            std::array<void*, 16> frames{};
+            // (deep enough to leave the allocator and LibTorch's dispatch: 16 frames ended inside them, 12-22)
+            std::array<void*, 48> frames{};
             const int depth = ::backtrace(frames.data(), static_cast<int>(frames.size()));
             std::string line = "c";
             for (int i = 0; i < depth; ++i)

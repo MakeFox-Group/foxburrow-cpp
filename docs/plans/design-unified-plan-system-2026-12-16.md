@@ -1825,6 +1825,21 @@ denoise_base. Defective: 2 runs in 553 --
   the first SDXL denoise runs 0 `geometry omitted`, 0 errors, conflicts 0 and SKIPPED 0 (was 800+ a run: the weight
   copies the card never made) -- matched 17,656 / 50,220. The bait of (c5g) is gone; (c5g) closes when a day of runs
   shows no recurrence. Remaining: denoise_base run_only_peak 56.2 MiB (54 run-only allocations a run): next read.
+- [ ] **(c10') A loop the trace announces and the run does not (capture 10, 12-21 22:45-23:25, logs/plan_traces_ops,
+  op-named):** per-op run-only peaks on the channels-last build (MiB, median / max): ltx_text_encode 1,117 / 1,261,
+  denoise_base 56.2 (47 of 81 runs), moss_vae_decode 4 / 36, moss_text_encode 7.8 / 9.3, h3_dit_sample 4.8,
+  h3_image_encode 3.4; every other op 0; conflicts 0 and unplanned 0 everywhere. LTX READ: the cursor matched every
+  allocation to site 8472 (the encoder's last norm) and none after -- lost 0, skipped 0 -- then 96 small `addmm`s
+  and the second prompt's whole RMSNorm block (394 MiB fp32 `pow` / `mul` / `empty`) all the pool's. Cause:
+  ltx_text.cpp linear_streamed traces its projection tiles as `plan_chunks("ltx_text_projection_tiles")` on Meta
+  but runs them on the card as a plain `for`: the run never entered the trace's loop, so the scan stopped at it
+  (StageCursor::match: "the simulation's own loop owns what follows") for the rest of the stage. FIXED: the card's
+  tiles run inside the same plan_chunks (InPlace), each pass checked to be the slice streamed for it. No other
+  Meta-only loop found (every plan_chunks / plan_repeat call beside an is_meta() test read: h3_qkv_owned's is
+  unconditional). MADE VISIBLE: StageCursor counts `loop_stops` (an allocation no site took because the scan met an
+  own loop the run had not entered), in the run line and GET /plan offsets.run -- this class showed only as
+  run_only before. NEXT: denoise_base's 56.2 MiB; moss_dit_sample's 135 skipped a run (planned instances the card
+  does not make: (c5g)'s bait class); moss_vae_decode's run-only `aten::empty` (1.9-16 MiB, hundreds a run).
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on

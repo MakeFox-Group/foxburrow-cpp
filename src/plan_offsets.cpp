@@ -1371,10 +1371,14 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) n
         const auto& ops = p.bodies.at(f.body);
         std::uint64_t passed = 0;
         std::uint32_t scanned = 0;   // (the simulation's allocations looked at: the window)
+        bool at_loop = false;
         for (auto j = static_cast<std::size_t>(f.op); j < ops.size() && scanned < kWindow; ++j) {
             const auto& op = ops[j];
             // (the simulation's own loop owns what follows; another simulation's is passed)
-            if (op.kind == ProgramOp::Kind::Loop && offsets_->loop_served.at(op.a)) break;
+            if (op.kind == ProgramOp::Kind::Loop && offsets_->loop_served.at(op.a)) {
+                at_loop = true;
+                break;
+            }
             if (op.kind != ProgramOp::Kind::Alloc || p.sites.at(op.a).sim != offsets_->plan.sim) continue;
             const auto bytes = offsets_->site_bytes.at(op.a);
             if (bytes == 0) continue;
@@ -1398,6 +1402,7 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) n
             last_site_ = op.a;
             return OffsetPlan::offset_by(rule, passes_);
         }
+        if (at_loop) loop_stops_.fetch_add(1, std::memory_order_relaxed);
         return std::nullopt;
     } catch (...) {
         lose("the cursor failed matching an allocation");
@@ -1562,6 +1567,7 @@ void record_stage_run(const std::string& family, const std::string& op, const St
     into.folded += c.folded;
     into.region_refused += c.region_refused;
     into.skipped += c.skipped;
+    into.loop_stops += c.loop_stops;
 }
 
 std::map<std::pair<std::string, std::string>, StageRunCounts> stage_run_counts() {

@@ -2881,6 +2881,7 @@ struct Arena::StageRegion {
     bool lost_before = false;
     // (and when it ended: a region held past its end is reported later, the cursor gone on with the next one)
     std::uint64_t skipped_at_end = 0, to_end_at_end = 0, folded_before = 0, folded_at_end = 0;
+    std::uint64_t loop_stops_before = 0, loop_stops_at_end = 0;
     bool lost_at_end = false;
     std::string lost_why;
     std::string held_what;   // (at its end, its live sub-spans: how many, their bytes, the largest by site)
@@ -2995,6 +2996,7 @@ struct Arena::StageRegion {
                                            std::string op, std::thread::id thread, bool first) {
         auto region = std::make_shared<StageRegion>();
         region->skipped_before = cursor->skipped();
+        region->loop_stops_before = cursor->loop_stops();
         region->to_end_before = cursor->to_end();
         region->folded_before = cursor->folded();
         region->lost_before = cursor->lost();
@@ -3046,6 +3048,7 @@ void Arena::end_region_locked_(StageRegion& r) noexcept {
     if (r.retired) return;   // (ended already)
     r.retired = true;
     r.skipped_at_end = r.cursor->skipped();
+    r.loop_stops_at_end = r.cursor->loop_stops();
     r.to_end_at_end = r.cursor->to_end();
     r.folded_at_end = r.cursor->folded();
     r.lost_at_end = r.cursor->lost() && !r.lost_before;
@@ -3185,6 +3188,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     auto& c = r.counts;
     c.stages = r.first ? 1 : 0;
     c.skipped = r.skipped_at_end - r.skipped_before;
+    c.loop_stops = r.loop_stops_at_end - r.loop_stops_before;
     c.folded = r.folded_at_end - r.folded_before;
     const bool lost = r.lost_at_end;
     c.lost = lost ? 1 : 0;
@@ -3194,7 +3198,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
         return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
                             "run_only={} run_only_peak_mib={:.1f} kept_peak_mib={:.1f} input_peak_mib={:.1f} "
                             "off_program_peak_mib={:.1f} "
-                            "skipped={} other_stream={} "
+                            "skipped={} loop_stops={} other_stream={} "
                             "other_thread={} "
                             "fenced={} conflicts={} unplanned={} inputs={} unscoped_inputs={} off_program={} held={} "
                             "region_refused={} folded={} detached={} loops={} passes={} failed={} lost={}{}",
@@ -3204,7 +3208,8 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             static_cast<double>(c.run_only_peak_bytes) / 1048576.0,
                             static_cast<double>(c.kept_peak_bytes) / 1048576.0,
                             static_cast<double>(c.input_peak_bytes) / 1048576.0,
-                            static_cast<double>(c.off_program_peak_bytes) / 1048576.0, c.skipped, c.other_stream,
+                            static_cast<double>(c.off_program_peak_bytes) / 1048576.0, c.skipped, c.loop_stops,
+                            c.other_stream,
                             c.other_thread, c.fenced, c.conflicts, c.unplanned, c.inputs, c.unscoped_inputs,
                             c.off_program, c.held, c.region_refused, c.folded, r.cursor->detached(),
                             r.cursor->loops_entered(),

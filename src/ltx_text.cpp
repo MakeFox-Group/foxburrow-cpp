@@ -93,17 +93,25 @@ torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input,
     };
     const auto depth = std::max(1, plan->prefetch_depth);
     for (int index = 0; index < depth; ++index) issue(index);
-    for (std::int64_t index = 0; index < count; ++index) {
+    // (the tiles as the plan's own loop, the trace's "ltx_text_projection_tiles": a run that did not announce it
+    //  left the stage's cursor stopped at that loop, every allocation after the first projection the pool's --
+    //  9.6 (c10'), 12-21: 1.1 GiB of run-only peak in every LTX text encode)
+    std::int64_t index = 0;
+    fb::plan_chunks("ltx_text_projection_tiles", out_features, rows, [&](const plan::Dim& offset, const plan::Dim&) {
         prefetch.wait_for_next();
         const auto slice = pending.front(); pending.pop_front();
+        if (offset.traced_value() != slice->offset)
+            throw std::logic_error("LTX projection: the plan's tile is not the slice streamed for it");
         issue(index + depth);
+        ++index;
         const auto tile = fb::linear(input, slice->weight, slice->bias);
         result.narrow(-1, slice->offset, slice->rows).copy_(tile);
         const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
         auto& allocator = fb::FbCudaAllocator::instance();
         allocator.recordStream(slice->weight.storage().mutable_data_ptr(), stream);
         allocator.recordStream(slice->bias.storage().mutable_data_ptr(), stream);
-    }
+    }, fb::RepeatPasses::InPlace);
+    if (index != count) throw std::logic_error("LTX projection: the plan's tiles are not the slices streamed");
     return result;
 }
 

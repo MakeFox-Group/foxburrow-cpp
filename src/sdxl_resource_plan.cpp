@@ -591,7 +591,11 @@ void sdxl_unet_plan_card_weights(SDXLUNet& model, const PreparedSdxlWeights& pre
     //  a model left contiguous here traced a weight copy before every convolution the card never makes -- 9.6
     //  (c5g): those planned instances, where a size coincided, took the card's next allocation and the cursor
     //  went off its plan. A streamed UNet's blocks arrive as the host holds them: unpacked, as here.)
-    if (resident) pack_sdxl_convolutions_channels_last(model);
+    if (!resident) return;
+    pack_sdxl_convolutions_channels_last(model);
+    // (said, never assumed: a pack that left a convolution unpacked would put (c5g)'s copies back in every trace)
+    if (sdxl_unet_convolution_repack_bytes(model) != 0)
+        throw std::logic_error("SDXL plan: a UNet convolution weight stayed unpacked on Meta");
 }
 
 namespace {

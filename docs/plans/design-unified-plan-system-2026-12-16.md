@@ -1781,6 +1781,12 @@ denoise_base. Defective: 2 runs in 553 --
   blocks arrive unpacked from the host, as the card's do (training requires a resident UNet: packed). Expected:
   denoise skipped -> 0, (c5g) gone with its bait, the plan no longer holding a weight copy per convolution.
   (2) the cursor's disambiguation stays open as a question: with the plan exact, a size coincidence has no bait.
+  AUDIT (e6ee5a89, sonnet): no defect; verified on Meta the pack leaves channels-last strides and the conv forward's
+  `contiguous(ChannelsLast)` is then a no-op, the expand/pack order ends equal on both sides, keys and descriptors
+  unaffected, no other tracing UNet shape left unpacked. LOW -- the pack had no post-condition: FIXED, the plan
+  throws if any convolution stays unpacked (repack bytes non-zero after the pack). NIT -- the header's SDXLUNet came
+  transitively: unet.hpp included. LOW (pre-existing, kept): a streamed plan on a card without fp8 cores expands
+  fp8 the card's streamed finish does not -- that combination already throws (FP8 streaming needs fp8 cores).
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on

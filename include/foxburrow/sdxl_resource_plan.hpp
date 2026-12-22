@@ -3,6 +3,7 @@
 #include "foxburrow/plan_dim.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
+#include "foxburrow/unet.hpp"   // (SDXLUNet, held by value below)
 
 namespace foxburrow {
 struct PreparedSdxlWeights;

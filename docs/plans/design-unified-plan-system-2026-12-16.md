@@ -3611,7 +3611,17 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   `card-constants:` tenant prefix (fb::kCardConstantTenantPrefix) exempt from the [vram-slots] ORPHAN? marker; no
   allocation in the caller resolution's catch handler. LOW kept: a 256 KiB slot costs its granule -- one per card,
   made first at boot, in the budget before the seal.
-  E35 CLOSES with 77c0e9b4's boot reading (undeclared 0 on every op over a held boot).
+  READ (77c0e9b4's boot, 16:10-16:17): both cards' constants in their slots; 61 runs, undeclared 0, SERVED 49,
+  overdrawn 0, 0 errors, 0 discards, 0 revocations, 0 ORPHAN markers. AUDIT of 77c0e9b4: MEDIUM -- [defaults]
+  fb_arena_slots = false (a supported configuration: residency has its slots-off branch) would now fail the boot:
+  FIXED d19f49de, there the constant is a durable band block (nothing evicts band blocks), said at info. LOWs fixed
+  there: the slot proven to HOLD the constant (slot_inventory used > 0: begin_fill names the slot before any
+  allocation, so the pin alone proved only the name) before its pin; a failure takes the carve failure's teardown
+  (probes and CpuMeter stopped, exit 2) with a critical line, not a bare throw; the all_pinned comment (policy pins
+  count); the prefix constant above the comment it had split. LOW kept: the ceiling loses the slot's granule (2 MiB
+  a card), the honest cost of a permanent block.
+  HOLD: glucose stays on d19f49de (16:19) for the P3 reading of items 3, 5, 9 and E35's close (undeclared 0 on every
+  op over the held boot); no restart until that reading unless a defect is found.
 - [ ] **E36** (FOUND 12-22 14:3x, E35's audit) **Admission sums a stage's LOAD phase and its PROGRAM phase.**
   workspace_bytes() = input_copy + transient_load + pool + library: a stage's in-stage loads (ModelLoader's build /
   pour / finish, the MOSS merge) run BEFORE its program's first allocation and their scratch is freed into the same

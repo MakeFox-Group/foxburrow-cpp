@@ -119,7 +119,7 @@ struct ImageSizeLayout {
     // (E32: the sizes the op's step reads -- the base latent's pair, the hires latent's pair (canvas_pairs), and
     //  the prompt lengths with Prompt (stage_param_reads); a size the step never reads is no symbol of its
     //  template)
-    bool latent = true, hires = true;
+    bool latent = false, hires = false;   // (set by add_image_template_sizes)
     std::size_t prompts = 0;   // (MOSS: prompts; Anima: prompts, each with a Qwen3 and a T5 count)
     std::size_t references = 0;   // (MOSS's denoise: its reference latents, an h and a w each)
     bool box = false, picture = false;
@@ -187,7 +187,7 @@ CanvasPairs canvas_pairs(StageStep step, bool decode_hires) {
     }
 }
 // The template's leading sizes, one form for both families: the base pair, the hires pair (each where the
-// layout binds it), then the prompts' lengths (`per_prompt` of them per prompt, each family's names).
+// layout binds it), then the prompts' lengths (each list of `prompts`, in order, each family's names).
 struct CanvasSizes { plan::Dim base_h, base_w, high_h, high_w; };
 // `prompts`: each per-prompt list's name suffix and lengths (MOSS: tokens; Anima: qwen, then t5), all of one
 // count, written list by list as the families' sizes readers take them.
@@ -247,8 +247,10 @@ MossStageSizes moss_sizes(const std::vector<plan::Dim>& flat, const ImageSizeLay
     read_picture_sizes(sizes, flat, at, layout);
     return sizes;
 }
+// `structure`: the stage's own request, unprobed (what each input IS -- a decode's base or hires latent -- is
+// read off the real inputs against it; `request` may carry a coverage probe's sizes).
 ImageTemplate moss_template(const StageOp& op, ParamReads reads, const GenerateParams& request,
-                            const std::vector<torch::Tensor>& real) {
+                            const GenerateParams& structure, const std::vector<torch::Tensor>& real) {
     const auto sizes = MossPipeline::request_sizes(request);
     const auto base = [](const MossStageSizes& s) { return plan::Shape{1, 128, s.latent_h, s.latent_w}; };
     const auto high = [](const MossStageSizes& s) { return plan::Shape{1, 128, s.hires_h, s.hires_w}; };
@@ -300,7 +302,9 @@ ImageTemplate moss_template(const StageOp& op, ParamReads reads, const GenerateP
         };
     } else if (op.step == StageStep::VaeDecode) {
         if (real.size() != 1) return {};
-        const bool is_hires = plan::traced_values(base(sizes)) != real[0].sizes().vec();   // (the base's first)
+        // (the base's first; against the stage's own sizes, so a probe's template binds the same pair)
+        const bool is_hires =
+            plan::traced_values(base(MossPipeline::request_sizes(structure))) != real[0].sizes().vec();
         t.templated = true;
         decode_hires = is_hires;
         t.layout.box = inpaint_only_masked(request) && sizes.box.has_value();   // (the "only masked" paste)
@@ -349,7 +353,7 @@ AnimaStageSizes anima_sizes(const std::vector<plan::Dim>& flat, const ImageSizeL
     return sizes;
 }
 ImageTemplate anima_template(const StageOp& op, ParamReads reads, const GenerateParams& request,
-                             const std::vector<torch::Tensor>& real) {
+                             const GenerateParams& structure, const std::vector<torch::Tensor>& real) {
     const auto sizes = AnimaPipeline::request_sizes(request);
     const auto base = [](const AnimaStageSizes& s) { return plan::Shape{1, 16, s.grid_h * 2, s.grid_w * 2}; };
     const auto high = [](const AnimaStageSizes& s) {
@@ -385,7 +389,9 @@ ImageTemplate anima_template(const StageOp& op, ParamReads reads, const Generate
         };
     } else if (op.step == StageStep::VaeDecode) {
         if (real.size() != 1) return {};
-        const bool is_hires = plan::traced_values(base(sizes)) != real[0].sizes().vec();   // (the base's first)
+        // (the base's first; against the stage's own sizes, so a probe's template binds the same pair)
+        const bool is_hires =
+            plan::traced_values(base(AnimaPipeline::request_sizes(structure))) != real[0].sizes().vec();
         t.templated = true;
         decode_hires = is_hires;
         t.layout.box = inpaint_only_masked(request) && sizes.box.has_value();   // (the "only masked" paste)
@@ -820,8 +826,15 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         auto own = job_params();
         own.prepared_host = prepared;
         if (storage) own.prepared_anima_image = storage->anima_image;
-        image_template = prepared->family == ModelFamily::Moss ? moss_template(op, reads, own, inputs)
-                                                               : anima_template(op, reads, own, inputs);
+        // (the job's request unprobed: what each input IS, for the probed template and its structure alike)
+        auto unprobed = owner->params();
+        unprobed.prepared_host = prepared;
+        if (storage) unprobed.prepared_anima_image = storage->anima_image;
+        const auto make_template = [&](const GenerateParams& request) {
+            return prepared->family == ModelFamily::Moss ? moss_template(op, reads, request, unprobed, inputs)
+                                                         : anima_template(op, reads, request, unprobed, inputs);
+        };
+        image_template = make_template(own);
         if (image_template.templated) {
             std::vector<plan::Dim> values(image_template.values.begin(), image_template.values.end());
             const auto shapes = image_template.inputs(values);
@@ -834,11 +847,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             // the stage's own, so it is read from the job's unprobed request and its real inputs; the sizes
             // are then the probe's.
             if (!matches && plan::PlanProbeScope::current()) {
-                auto unprobed = owner->params();
-                unprobed.prepared_host = prepared;
-                if (storage) unprobed.prepared_anima_image = storage->anima_image;
-                const auto structure = prepared->family == ModelFamily::Moss
-                    ? moss_template(op, reads, unprobed, inputs) : anima_template(op, reads, unprobed, inputs);
+                const auto structure = make_template(unprobed);
                 const auto probed_shapes = structure.templated && structure.names == image_template.names
                     ? structure.inputs(values) : std::vector<plan::Shape>{};
                 if (probed_shapes.size() != inputs.size() || inputs.empty() ||
@@ -910,8 +919,8 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         key.flag("moss_text", prepared->moss_text != nullptr);
         if (prepared->moss_text && reads_prompt) key_moss_text(key, *prepared->moss_text, !image_template.templated);
         // The daemon's MOSS settings shape the sampler's replay (its streaming, attention path, negative branch
-        // skip, guided steps, the First-Block-Cache's walk): keyed where the step reads the guidance (the
-        // samplers); the edit layout and adapter (how the references are prepared) for every step.
+        // skip, guided steps, the First-Block-Cache's walk, the edit layout its references are prepared in):
+        // keyed where the step reads the guidance (the samplers) only.
         const auto settings = moss_settings();
         if (reads.has(ParamGroup::Guidance)) {
             key.flag("moss_stream", runtime_tuning().stream_always("moss_dit"));
@@ -926,10 +935,9 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             key.flag("moss_fbcache", settings.fbcache).real("moss_fbcache_threshold", settings.fbcache_threshold)
                .count("moss_fbcache_warmup", settings.fbcache_warmup)
                .count("moss_fbcache_max_skips", settings.fbcache_max_consec_skips)
-               .count("moss_fbcache_taylor", settings.fbcache_taylor_order);
+               .count("moss_fbcache_taylor", settings.fbcache_taylor_order)
+               .choice("moss_edit_layout", settings.edit_layout).flag("moss_edit_adapter", moss_edit_available());
         }
-        key.choice("moss_edit_layout", settings.edit_layout)
-           .flag("moss_edit_adapter", moss_edit_available());   // (the replay's own test)
         plan::key_source(key, "moss_distill", prepared->bundle.moss_distill_time);
         auto request = job_params();
         request.prepared_host = prepared;

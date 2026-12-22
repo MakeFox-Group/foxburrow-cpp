@@ -1735,6 +1735,11 @@ denoise_base. Defective: 2 runs in 553 --
   "unchanged" claim removed (a free-only loop or another body's allocation at a one-capture root's tail no longer
   stops the scan: more frees to_end, the pool's -- conservative). NIT (a loop already found own scanned its other
   bodies): FIXED.
+  BUILT (2f435630; 629929ae's own build failed -Werror -- an unbraced loop scan, braced) and WALKED (12-21 19:4x):
+  the stored H3 text programs' drafts now walk sim 2 (streamed) with 17 instances to the end (the outputs) beside
+  the resident sim 1's 17, 4,719 matched, 0 missed / skipped; the whole store 3,277 perfect-run walks,
+  1,251,925,627 allocations, 0 cursor defects (3 keys "cannot be read": the new build's store replaced the old
+  directory mid-walk -- deleted, not defects). Glucose restarted on 2f435630; held=0 on streamed runs to read.
 - [ ] **(c9) A trace's outputs as such (from (c8)'s audit):** a site flag `output` (finish_trace's outputs, stored with
   the variant as `input` is), the to_end rule exact (an output's free, or never freed) rather than positional, so a
   simulation's tail temporaries keep their region offsets. Research the store format's versioning first.

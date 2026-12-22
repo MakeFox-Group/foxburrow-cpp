@@ -409,7 +409,7 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
                 if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
                     throw std::logic_error("text embedder prepared source does not match its module");
                 plan.resident_weights_bytes = weights.live;
-                plan.transient_load_bytes = std::max(plan.transient_load_bytes, weights.transient());
+                plan.transient_load_bytes = weights.transient();
             }
             plan.initial_h2d_bytes = source->bytes();
             const auto& g = facts.shape.geometry;

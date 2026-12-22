@@ -674,11 +674,11 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             // The kept LoRA records are counted below with the module; what attaching them costs on the way
             // -- factor uploads and a full-delta adapter's fp32 reconstruction -- is load workspace, measured
             // here (the LTX plan does the same).
-            MetaAllocationTraceScope lora_trace(512);
-            for (const auto& [factors, scale] : prepared->loras)
-                model->apply_lora(WeightSource(*factors), scale, meta, dtype, curve);
-            plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes,
-                lora_trace.peak_bytes() - lora_trace.live_bytes());
+            const auto attached = measure_meta_load([&] {
+                for (const auto& [factors, scale] : prepared->loras)
+                    model->apply_lora(WeightSource(*factors), scale, meta, dtype, curve);
+            });
+            plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes, attached.transient());
         }
         Storage resident; resident.module(*model); resident.add("adaln_curve_grid", model->adaln_curve_grid_);
         std::vector<Storage> blocks;

@@ -2771,7 +2771,8 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         if (text) draft.plan.forward_count = request.prepared_host->moss_text->prompts.size();
         if (denoise && factors)
             spdlog::info("[moss-bake] plan {} on cuda:{}: merging={} merged={} resident={:.1f} MiB activation={:.1f} MiB "
-                         "merge_working_set={:.1f} MiB transient_load={:.1f} MiB h2d={:.1f} MiB",
+                         "merge_working_set={:.1f} MiB transient_load={:.1f} MiB (the merge's with the load's) "
+                         "h2d={:.1f} MiB",
                          draft.plan.representation, card.cuda_index(), merging, pipeline.impl_->dit_merged,
                          draft.plan.resident_weights_bytes / 1048576.0, draft.plan.activation_bytes / 1048576.0,
                          merging ? pending_bake->plan.device_bytes / 1048576.0 : 0.0,

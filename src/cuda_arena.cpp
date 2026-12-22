@@ -2902,10 +2902,10 @@ struct Arena::StageRegion {
     // (the first conflict, else the first unplanned allocation (9h'): the site placed and the live sub-span its
     //  range met)
     std::string first_conflict;
-    // (E35) whose work set the off-program peak: the weight tenant of the load allocating when the class reached it
-    // (fb::WeightTenantScope: a ModelLoader's component -- the MOSS merge inside the DiT's load is the DiT's), empty
-    // for work outside any load (the merged DiT's publication) -- said on an undeclared run's report, so each
-    // undeclared load is named, never guessed
+    // (E35) what set the off-program peak: the weight tenant of the load allocating when the class reached it
+    // (fb::WeightTenantScope: a ModelLoader's component -- the MOSS merge inside the DiT's load is the DiT's; none
+    // for work outside any load, the merged DiT's publication), the allocation's lifetime and its size -- said on an
+    // undeclared run's report, so each undeclared allocation is named, never guessed
     std::string off_program_by;
     Span span{};                     // the region block (empty: not made yet)
     cudaStream_t stream = nullptr;   // its stream: the first matched allocation's (the null stream is one)
@@ -3009,8 +3009,13 @@ struct Arena::StageRegion {
                    : kind == PoolClass::Off   ? counts.off_program_peak_bytes
                                               : counts.run_only_peak_bytes;
         if (kind == PoolClass::Off && live > peak) {
-            try {
-                off_program_by = fb::WeightTenantScope::current();   // (copied only at a new peak)
+            try {   // (made only at a new peak)
+                const auto& tenant = fb::WeightTenantScope::current();
+                off_program_by = fmt::format("{} lifetime={} {:.2f} MiB",
+                                             tenant.empty() ? std::string_view("no load's tenant")
+                                                            : std::string_view(tenant),
+                                             fb::lifetime_name(fb::LifetimeScope::current()),
+                                             static_cast<double>(bytes) / 1048576.0);
             } catch (...) {}
         }
         peak = std::max<std::uint64_t>(peak, live);
@@ -3299,8 +3304,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             static_cast<double>(terms.off_program) / 1048576.0,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict +
                             (c.off_program_peak_bytes > terms.off_program
-                                 ? " off_program_by=[" + (r.off_program_by.empty() ? std::string("outside any load")
-                                                                                   : r.off_program_by) + "]"
+                                 ? " off_program_by=[" + r.off_program_by + "]"
                                  : std::string()),
                 // (a conflict -- a range past the region's end, or one the placed site's own earlier instance
                 //  holds (9h''), or another site's whose unmatch could not be made -- is a served region's defect

@@ -604,12 +604,12 @@ void sdxl_unet_plan_card_weights_untraced(SDXLUNet& model, const PreparedSdxlWei
             auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
             const bool fp8_linear = linear && linear->weight_fp8.defined() && fb::weight_bytes(linear->weight_fp8);
             if (!fp8_linear && !(convolution && convolution->fp8_ready())) continue;
-            MetaAllocationTraceScope expansion(512);
-            if (fp8_linear) linear->expand_fp8_to_dense(prepared.inference_dtype);
-            else convolution->expand_fp8_to_dense(prepared.inference_dtype);
-            const auto retained = expansion.live_bytes();
-            plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, retained);
-            plan.transient_load_bytes = std::max(plan.transient_load_bytes, expansion.peak_bytes() - retained);
+            const auto expansion = measure_meta_load([&] {
+                if (fp8_linear) linear->expand_fp8_to_dense(prepared.inference_dtype);
+                else convolution->expand_fp8_to_dense(prepared.inference_dtype);
+            });
+            plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, expansion.live);
+            plan.transient_load_bytes = std::max(plan.transient_load_bytes, expansion.transient());
         }
     }
     // (the resident loader packs every convolution channels-last at its finish, so the card's forwards copy none;

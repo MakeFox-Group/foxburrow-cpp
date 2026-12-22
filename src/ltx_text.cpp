@@ -111,7 +111,6 @@ torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input,
         allocator.recordStream(slice->weight.storage().mutable_data_ptr(), stream);
         allocator.recordStream(slice->bias.storage().mutable_data_ptr(), stream);
     }, fb::RepeatPasses::InPlace);
-    if (index != count) throw std::logic_error("LTX projection: the plan's tiles are not the slices streamed");
     return result;
 }
 

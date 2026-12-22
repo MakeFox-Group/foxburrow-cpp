@@ -242,8 +242,9 @@ public:
     std::uint64_t matched() const noexcept { return matched_.load(std::memory_order_relaxed); }
     // (planned instances the run did not make)
     std::uint64_t skipped() const noexcept { return skipped_.load(std::memory_order_relaxed); }
-    // (allocations no site took because the scan met the simulation's own loop the run had not entered: a loop the
-    //  trace announces and the run does not -- plan_repeat / plan_chunks on one side only, 9.6 (c10'))
+    // (allocations no site took because the scan met the simulation's own loop the run had not entered, while a
+    //  site of their size is planned past that loop within the window: a loop the trace announces and the run
+    //  does not -- plan_repeat / plan_chunks on one side only, 9.6 (c10'). A pool retry of one counts again.)
     std::uint64_t loop_stops() const noexcept { return loop_stops_.load(std::memory_order_relaxed); }
     // (matched instances kept to the stage's end)
     std::uint64_t to_end() const noexcept { return to_end_.load(std::memory_order_relaxed); }

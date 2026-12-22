@@ -1371,12 +1371,12 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) n
         const auto& ops = p.bodies.at(f.body);
         std::uint64_t passed = 0;
         std::uint32_t scanned = 0;   // (the simulation's allocations looked at: the window)
-        bool at_loop = false;
+        std::size_t loop_at = ops.size();   // (the own loop the scan stopped at, if it did)
         for (auto j = static_cast<std::size_t>(f.op); j < ops.size() && scanned < kWindow; ++j) {
             const auto& op = ops[j];
             // (the simulation's own loop owns what follows; another simulation's is passed)
             if (op.kind == ProgramOp::Kind::Loop && offsets_->loop_served.at(op.a)) {
-                at_loop = true;
+                loop_at = j;
                 break;
             }
             if (op.kind != ProgramOp::Kind::Alloc || p.sites.at(op.a).sim != offsets_->plan.sim) continue;
@@ -1402,7 +1402,20 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) n
             last_site_ = op.a;
             return OffsetPlan::offset_by(rule, passes_);
         }
-        if (at_loop) loop_stops_.fetch_add(1, std::memory_order_relaxed);
+        // (a loop stop: a site of this size planned past the loop the scan stopped at, within the window -- work the
+        //  run makes where the plan has it after a loop the run did not enter; a kernel's own workspace standing
+        //  before a loop has no such site, and is not one)
+        for (auto j = loop_at + 1; loop_at < ops.size() && j < ops.size() && scanned < kWindow; ++j) {
+            const auto& op = ops[j];
+            if (op.kind != ProgramOp::Kind::Alloc || p.sites.at(op.a).sim != offsets_->plan.sim) continue;
+            const auto bytes = offsets_->site_bytes.at(op.a);
+            if (bytes == 0) continue;
+            ++scanned;
+            if (bytes == aligned) {
+                loop_stops_.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+        }
         return std::nullopt;
     } catch (...) {
         lose("the cursor failed matching an allocation");

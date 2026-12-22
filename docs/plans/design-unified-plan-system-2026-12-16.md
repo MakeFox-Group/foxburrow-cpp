@@ -1840,6 +1840,22 @@ denoise_base. Defective: 2 runs in 553 --
   own loop the run had not entered), in the run line and GET /plan offsets.run -- this class showed only as
   run_only before. NEXT: denoise_base's 56.2 MiB; moss_dit_sample's 135 skipped a run (planned instances the card
   does not make: (c5g)'s bait class); moss_vae_decode's run-only `aten::empty` (1.9-16 MiB, hundreds a run).
+  AUDIT (36e110d0, sonnet): MEDIUM -- loop_stops counted ANY unmatched allocation standing before a served loop (a
+  kernel workspace, a stray before a loop the run then enters): FIXED, counted only when a site of the allocation's
+  size is planned past that loop within the window. LOW -- a pool retry of a no-match counts again (match is
+  re-run; `unserved` is set only for a consumed to-end match): kept, documented (a diagnostic, inflated only under
+  memory pressure). LOW -- a throw in the tile body leaves issued ring slices unconsumed: as before (the stage's
+  failure path owns the ring). LOW -- the pass-count check after the loop could never fire (plan_chunks' passes are
+  ceil(out_features / rows) = the slice count): removed; the per-pass offset check stays. Verified: plan_chunks on
+  the card runs every pass in order (InPlace skips only under Meta planning), the slices' Ring-lifetime allocations
+  never reach the cursor, the log format's placeholders match its arguments.
+  READ (denoise_base 56.2 MiB): the residual is not the run-only allocations' own bytes (5.8 MiB in a 0-MiB run) but a
+  burst of `aten::empty` made and freed at once at the stage's start, before the program's first match (7-59 MB
+  each, activation-sized: 29,491,200 / 58,982,400 / 44,236,800 B in a 1024x1024 run) -- the operators' preparation
+  on the card (the library uses' setup: a candidate's real buffers), off the traced program, declared by the plan as
+  library_workspace yet filed run-only. NEXT: find the preparing call (which use allocates activation-sized buffers
+  at its prepare) and run it under StageAllocationScope(OffProgram) like the MOSS merge, its bytes then counted as
+  the declared term they are.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on

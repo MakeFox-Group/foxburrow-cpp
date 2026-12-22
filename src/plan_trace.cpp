@@ -698,11 +698,16 @@ bool PlanTrace::resync_rebound(const at::Tensor& tensor) {
     const auto* entry = find_entry(*state_, tensor);
     if (!entry) return false;
     const auto& layout = entry->cell->layout;
-    if (same_values(layout.strides, tensor.strides()) && layout.offset.traced_value() == tensor.storage_offset())
+    if (same_values(layout.sizes, tensor.sizes()) && same_values(layout.strides, tensor.strides()) &&
+        layout.offset.traced_value() == tensor.storage_offset())
         return false;
-    if (!same_values(layout.sizes, tensor.sizes())) {
-        fail("plan: a tensor rebound beside the trace changed its sizes (" + describe(layout.sizes) + " against " +
-             describe(tensor.sizes()) + ")");
+    // (a rebind may change the sizes as well -- an fp8 shell's weight bound to [0], an expansion's fp8 storage
+    //  emptied: the tensor's new self, a constant; only an entry in symbols, a stage tensor's, cannot be one)
+    const auto symbolic = [](const Shape& s) {
+        return std::any_of(s.begin(), s.end(), [](const Dim& d) { return d.is_symbolic(); });
+    };
+    if (symbolic(layout.sizes) || symbolic(layout.strides) || layout.offset.is_symbolic()) {
+        fail("plan: a tensor with a symbolic layout (" + describe(layout.sizes) + ") was rebound beside the trace");
         return false;
     }
     set_entry(*state_, tensor, constant_layout(tensor));

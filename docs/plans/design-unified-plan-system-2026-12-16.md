@@ -1807,6 +1807,15 @@ denoise_base. Defective: 2 runs in 553 --
   without fp8 cores). TEST BEFORE ANY CARD: plan_rules_check `--only rebound` (check_rebound_weight): a weight the
   trace made, packed while paused -- without the resync the planned convolution must declare the stale contiguous
   strides (the incident reproduced), with it the channels-last ones; both with no weight copy.
+  AUDIT (136774ee / 893898e4 / 467cd406, sonnet): HIGH (while SDXL fp8 stays off: latent) -- resync_rebound failed
+  the trace on a SIZE change, and fp8 UNets make them beside the trace (prepare_fp8_shell binds a conv's or a
+  linear's weight to [0]; expand_fp8_to_dense empties weight_fp8 / weight_scale): every fp8 template trace would
+  have failed, and its key persisted exact-only. FIXED: a rebind's new sizes are taken as its new constant self;
+  only an entry in symbols (a stage tensor, never a weight) fails. LOW -- the test read no trace failure and no size
+  change: FIXED (trace.failure() asserted; a [8] shell rebound to [0] and resynced). LOW -- the return value on a
+  failure: subsumed. Verified OK: the model is built inside the trace (ShapeModuleConstructionScope does not pause
+  it), the conv rule then takes the resynced entry (contiguous(ChannelsLast) returns the same impl), denoise, cohort
+  and training all resync, 1x1 / fp32 / shell convolutions cannot trip the post-condition.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on

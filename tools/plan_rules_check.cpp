@@ -1426,7 +1426,9 @@ void check_chunk_loops() {
 // TensorImpl, the trace's key -- as the plan's resident UNet is. Without PlanTrace::resync_rebound the
 // convolution's planned use declares the CONTIGUOUS weight strides (the incident: the card's channels-last
 // convolution then matched no declared geometry); with it, the channels-last strides the card runs. Neither makes
-// a copy of the weight (the trace's allocations: the weight, the input, the output, nothing else).
+// a copy of the weight (the trace's allocations: the weight, a shell, the input, the output, nothing else), and a
+// size-changing rebind (an fp8 shell's weight made [0]) is resynced to its new sizes, never failing the trace. The
+// convolution's preparer is a recorder: the declared geometry is what is proven, not cuDNN's matching.
 void check_rebound_weight() {
     static thread_local std::vector<std::int64_t> seen;   // the planned use's weight strides
     struct Recorder {
@@ -1472,13 +1474,26 @@ void check_rebound_weight() {
                     destination.copy_(packed);
                     foxburrow::bind_inference_tensor(weight, destination);
                 }
-                if (resync) (void)trace.resync_rebound(weight);
+                // (and a size-changing rebind, as an fp8 shell's: a constant [8] made [0] beside the trace)
+                auto shell = at::empty({8}, half);
+                {
+                    const plan::PlanTracePause paused;
+                    foxburrow::bind_inference_tensor(shell, at::empty({0}, half));
+                }
+                if (resync) {
+                    (void)trace.resync_rebound(weight);
+                    (void)trace.resync_rebound(shell);
+                    if (trace.layout_of(shell).sizes.size() != 1 || trace.layout_of(shell).sizes[0].traced_value() != 0)
+                        fail("rebound: a size-changing rebind's entry was not made its new sizes");
+                }
                 const auto input = at::empty({2, 4, 16, 16}, half.memory_format(at::MemoryFormat::ChannelsLast));
                 const auto y = at::conv2d(input, weight.contiguous(at::MemoryFormat::ChannelsLast));
                 drafts.push_back(fb::draft_of(plan));
                 fb::finish_trace(drafts.front(), scope, {y});
             }
             trace.finish();
+            ++checks;
+            if (!trace.failure().empty()) fail("rebound: the trace failed: " + trace.failure());
             for (const auto& a : trace.allocations()) allocations += a.asked > 0 ? 1 : 0;
         } catch (const std::exception& e) {
             fail(std::string("rebound: the traced convolution threw: ") + e.what());
@@ -1490,9 +1505,9 @@ void check_rebound_weight() {
             fail(std::string("rebound: the planned convolution's weight strides ") + (resync ? "after" : "without") +
                  " the resync are not the expected " + (resync ? "channels-last" : "stale contiguous") + " ones");
         ++checks;
-        if (allocations != 3)
+        if (allocations != 4)
             fail("rebound: the traced convolution made " + std::to_string(allocations) +
-                 " allocations, not the weight, the input and the output (a weight copy?)");
+                 " allocations, not the weight, the shell, the input and the output (a weight copy?)");
     }
     std::printf("rebound weight: %d checks\n", checks);
 }

@@ -3545,6 +3545,22 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   tenant only (no string built under the arena's lock but the copy at a new peak; the merge inside the DiT's load is
   attributed to the DiT tenant, as it should be -- the comment said otherwise); the bake plan line prints its
   transient_load. NIT kept: the suffix prints exactly when the off-program term is past its declaration.
+  READ (fe08aab4's boot, 14:27-14:37): moss_dit_sample 0 undeclared in 8 runs (the merge declared); moss_text_encode
+  2 of 6 undeclared, 0.2 MiB, `off_program_by=[outside any load]` -- the restore's own tenant scope names the slot
+  by weights.label(), empty for a prepared master: the block is the restore's conversion scratch. CAUSE, FLEET-WIDE:
+  six families measured their load on Meta (restore_module_from_host in a MetaAllocationTraceScope -- its own
+  simulation, never the program's sites) and kept ONLY its live bytes as resident weights, dropping the scratch past
+  them: BiRefNet, the Gemma 4 vision tower, the text embedder, the LTX VAE, MOSS text and MOSS DiT; LTX's own
+  measure_load and SDXL's fp8 expansion declared it. And H3 text loaded INSIDE its forward's trace scope ("load
+  scratch and the forward in the same execution pool"), so its scratch became 1,126 program sites no run walks
+  (h3_text_encode's skipped=1126) while the run's own scratch, off-program, went to the pool undeclared (23.4 MiB).
+  FIX (7f4f5650): ONE primitive, measure_meta_load (meta_allocation_trace.hpp: a load in its own Meta simulation at
+  the device alignment -> live, peak, allocated; transient() = peak - live), used by every family's load
+  measurement, each declaring transient() as transient_load_bytes (LTX's measure_load now on it too). H3 text's load
+  measured apart, its forward traced from an empty pool -- which is what the streamed alternatives traced a second
+  time for: that duplicate trace and modes()'s streamed_workspace parameter removed. A family whose loads never run
+  inside its stage now declares a scratch it does not pay: an over-bound, never under; E36 makes it the max with the
+  program phase. Proof on glucose: moss_text_encode and h3_text_encode undeclared 0, h3_text_encode skipped 0.
 - [ ] **E36** (FOUND 12-22 14:3x, E35's audit) **Admission sums a stage's LOAD phase and its PROGRAM phase.**
   workspace_bytes() = input_copy + transient_load + pool + library: a stage's in-stage loads (ModelLoader's build /
   pour / finish, the MOSS merge) run BEFORE its program's first allocation and their scratch is freed into the same

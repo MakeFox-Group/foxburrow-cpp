@@ -3467,6 +3467,21 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   unremembered recursion decides serving twice (its own plan_stage and the outer one): idempotent (a served plan is
   skipped, a shadow one decided again from the same proof), stated. NIT not adopted: a thread_local "entry lock held"
   assert in finished() -- serve_proven no longer runs there, and the assert would guard a call that no longer exists.
+- [ ] **E34** (FOUND 12-22 13:3x, glucose's first boot of 9f(B), f4372ec5) **Every run is UNDECLARED: 9f(B)
+  serves nothing.** The first 10 kept runs (h3 x5, text_encode, denoise_base, vae_decode) all `undeclared=1`, so all
+  defective, so no variant can ever reach the rule of three (fail safe: nothing is underfunded, nothing served). The
+  kept class (program allocations the cursor matches as kept to the stage's end, filed beside the region) exceeds
+  the declared `output_bytes` on every op: vae_decode 20.9 MiB, h3_vae_decode 827 MiB, h3_image_encode 0.7 MiB; and
+  h3_text_encode's off-program peak 23.4 MiB passes its declared transient_load_bytes. The previous boot's log gives
+  the scale over 11 h: kept_peak medians vae_decode 52 MiB, moss_dit_sample 240, h3_vae_decode 3,210, rrdb 69; the
+  plan's own OffsetPlan::never_freed is 0 on every op (the to_end instances are not homes of the offset plan, so the
+  plan has no figure of its own for them). STEP (1): the run line now says the terms it judged the run against
+  (`declared_kept_mib`, `declared_off_program_mib`, 4c9be107) -- one boot's runs then say which term is short and by
+  how much; STEP (2): read what the kept class holds against what output_bytes counts (an audit reads the code beside
+  the measurement), then decide K from the code and the numbers: the declared term made right (admission funds it
+  today -- a short output_bytes is an admission defect of its own), or the class narrowed to what the plan declares.
+  With 4c9be107: queue_region_report_locked_ says a report queued outside a ReportingLock (the audit's LOW of
+  50de0af0: the guard instead of the call-graph's luck), and a report whose line failed still feeds its proof.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

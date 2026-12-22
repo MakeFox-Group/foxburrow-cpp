@@ -3393,6 +3393,19 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-22 13:1x local (glucose on 75495ecd since 01:51, 11.2 h, the held boot; THE HOLD ENDS).**
+settle_checks 49,897, differences 0, refusals 0, errors 0; 0 discards on every op; 0 `template discarded` / 0
+`[plan]` warning or error lines this boot. R3 / full traces / runs in the last three hours (h-3, h-2, h-1):
+vae_decode 436/1,610/80,324, 130/399/18,794, 48/356/20,263 (0.5%, 0.7%, 0.2%); vae_encode 0.1-0.4%; rrdb 0.6-2.1%;
+denoise_base 0.4-0.6%; denoise_hires 0-0.8%; text_encode 0 R3 (its "no variant yet", settled as designed); H3 and LTX
+ops 0-4 R3 an hour. MOSS IS FLAT, the 11:13 fall was a quiet hour, not settling: moss_vae_decode 4.2%, 3.5%, 4.3%
+(338 R3 in 7,840 runs the last hour, the busiest); moss_dit_sample 5.5%, 5.3%, 3.9%; moss_text_encode 4.0%, 4.5%,
+4.9%; moss_init_latent 4.1%, 5.5%, 3.5%; moss_hires_encode 0%, 7.4%, 15.6%: R3 grows with MOSS traffic (362 -> 945
+dit runs an hour), the E32 signature (every new LoRA / step / cfg mix is a new key whose unread symbols record ranges).
+No item closed; items 3, 5, 9 cannot settle on this build. DECISION: the held boot has proven what it can (items 4, 8,
+11, 12 closed on it, 0 discards and 0 settle differences over 11 h); waiting longer reads the same over-keying. The
+hold ends: E32 + 9f(B) steps 1-5 deploy on glucose now, and items 3, 5, 9 are read on that boot (E32's deploy checks
+and 9f(B)'s served / overdrawn / undeclared counts and `[plan-proof]` revocations with them).
 **P3 READING 12-22 11:13 local (glucose on 75495ecd since 01:51, 9.4 h, the held boot).** settle_checks 40,734,
 differences 0, refusals 0, errors 0; 0 discards on every op; 0 `template discarded` / 0 `[plan]` warning or error
 lines this boot. R3 traces / runs in the last three full hours (13:52-16:52Z): vae_decode 172/40,439,

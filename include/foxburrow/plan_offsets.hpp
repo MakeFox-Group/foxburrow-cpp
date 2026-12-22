@@ -162,17 +162,23 @@ struct StageOffsetsSource {
     // proof's residual bound (`residual`), workspace_reuse_bytes then that figure; otherwise the run is measured in
     // shadow on the pool figure.
     std::size_t pool_bytes = 0;
+    std::vector<std::size_t> pool_prewarm;   // (the answer's workspace_prewarm, which a served plan clears)
     std::size_t declared_off_program = 0;
     std::size_t declared_kept = 0;
     bool serve = false;
     std::size_t residual = 0;
-    // The offsets, kept or made now (never under the arena's lock); null when they could not be made (`as_run`: a
-    // stage's own ask, said at error the first time and counted `refused` each time; an answer's ask for its
-    // serving decision says and counts nothing -- its stage then asks as the run) or the simulation allocates
-    // nothing at these bindings.
-    std::shared_ptr<const StageOffsets> offsets(bool as_run) const;
-    // A cursor over offsets(true), carrying the source's keys and serving terms (on the stage's thread, before its
-    // first allocation).
+    // (a served source holds what its stage will run on -- the offsets the decision read and their variant -- so
+    //  the region its admission funded cannot vanish before the stage starts: a discard or the kept set's trim)
+    std::shared_ptr<const StageOffsets> served_offsets;
+    std::shared_ptr<const PlanVariant> served_variant;
+    // The offsets: kept, or (Ask::Run: a stage's own ask, on its thread before its first allocation, never under the
+    // arena's lock) made now -- null when they could not be made (said at error the first time, counted `refused`
+    // each time) or the simulation allocates nothing at these bindings. Ask::Kept (an answer's serving decision,
+    // which may run on a placement thread): the kept offsets or null, nothing made, said or counted.
+    enum class Ask { Run, Kept };
+    std::shared_ptr<const StageOffsets> offsets(Ask ask) const;
+    // A cursor for the stage's run, carrying the source's keys and serving terms: a served source's own offsets,
+    // else offsets(Ask::Run).
     std::shared_ptr<StageCursor> cursor() const;
 };
 
@@ -414,6 +420,12 @@ struct StageRunCounts {
     std::uint64_t overdrawn = 0;     // 9f (B): served runs whose run-only peak passed the residual they were funded
 };
 void record_stage_run(const std::string& family, const std::string& op, const StageRunCounts& counts);
+// 9f (B)'s one defect rule (the proof's and the kept set's measurement alike): a run is defective with a conflict, a
+// loss, an unplanned put-back, a held range, a failed region, or past its declared terms beside the program
+// (run_undeclared: off-program work past transient_load_bytes, kept instances past output_bytes -- both in pool block
+// bytes, the memory they hold); a SERVED run also when its region was refused (its run went to the pool unfunded).
+bool run_undeclared(const StageRunCounts& c, const StageCursor& cursor) noexcept;
+bool run_defective(const StageRunCounts& c, const StageCursor& cursor, bool failed) noexcept;
 std::map<std::pair<std::string, std::string>, StageRunCounts> stage_run_counts();
 
 // 9f (B)'s measurement: per KEPT key (the kept set's: memo key, card, simulation, variant) its runs -- the unit is

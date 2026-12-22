@@ -155,9 +155,9 @@ struct StageResourcePlan {
     // after its answer) takes none.
     std::shared_ptr<const plan::StageOffsetsSource> offsets;
     // The one way a plan gives up its offsets (combined into a stage one simulation no longer describes, or
-    // rewritten after its answer): a plan whose region was to SERVE (9f (B)) is funded with its pool figure again
-    // -- the served figure (region + residual) holds only for the run its region serves. Before any use of
-    // workspace_reuse_bytes in a combination (plan_offsets.cpp).
+    // rewritten after its answer): a plan whose region was to SERVE (9f (B)) is funded with its pool figure and
+    // prewarm again -- the served figure (region + residual + kept) holds only for the run its region serves.
+    // Before any use of workspace_reuse_bytes in a combination (plan_offsets.cpp).
     void drop_offsets();
     std::size_t retained_input_bytes = 0;
     std::size_t input_copy_bytes = 0;

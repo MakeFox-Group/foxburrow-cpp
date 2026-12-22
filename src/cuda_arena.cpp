@@ -3204,12 +3204,16 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     // 9f (B): a served region's run, and whether it drew past the residual it was funded with; any run past the plan's
     // declared terms beside its program (off-program work past transient_load_bytes, kept instances past
     // output_bytes) is defective for the proof -- an allocation neither placed nor declared (step (5)'s gate)
+    // (a served region that walked nothing and was refused nothing -- a merge's pool -- is no run of the variant)
     const auto& terms = r.cursor->terms();
-    const bool served = !r.shadow && terms.served;
+    const bool served = !r.shadow && terms.served && (c.matched || c.region_refused || lost || r.failed);
     c.served = served ? 1 : 0;
     c.overdrawn = served && c.run_only_peak_bytes > terms.residual ? 1 : 0;
-    const bool undeclared = c.off_program_peak_bytes > terms.off_program || c.kept_peak_bytes > terms.kept;
-    const bool defective = c.conflicts || c.lost || c.unplanned || c.held || r.failed || undeclared;
+    const bool undeclared = foxburrow::plan::run_undeclared(c, *r.cursor);
+    const bool defective = foxburrow::plan::run_defective(c, *r.cursor, r.failed);
+    // (a run for the proof where the region walked the program -- a clean region that matched nothing, a merge's
+    //  pool, proves nothing -- and every failed, lost or served one, a defect matched or not)
+    const bool proves = c.matched || lost || r.failed || served;
     try {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         foxburrow::plan::record_kept_run(*r.cursor, c, r.failed);
@@ -3241,10 +3245,8 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                 //  kernel's workspace, unmatched -- neither; a lost cursor or a failed region is a defect either
                 //  way)
                 (!r.shadow && c.conflicts != 0) || lost || r.failed,
-                // (a run for the proof where the region walked the program -- a clean region that matched nothing,
-                //  a merge's pool, proves nothing -- and every failed or lost one, a defect matched or not)
-                c.matched || lost || r.failed ? r.cursor->template_key() : std::string(),
-                c.matched || lost || r.failed ? r.cursor->variant() : nullptr,
+                proves ? r.cursor->template_key() : std::string(),
+                proves ? r.cursor->variant() : nullptr,
                 defective,
                 static_cast<std::size_t>(c.run_only_peak_bytes),
                 served && (defective || c.overdrawn != 0)};

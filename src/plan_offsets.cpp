@@ -1119,9 +1119,9 @@ void set_kept_offsets_bytes(std::size_t bytes) {
     k.trim();
 }
 
-std::shared_ptr<const StageOffsets> StageOffsetsSource::offsets(bool as_run) const {
+std::shared_ptr<const StageOffsets> StageOffsetsSource::offsets(Ask ask) const {
     const auto refused = [&](const std::string& why, bool say) -> std::shared_ptr<const StageOffsets> {
-        if (!as_run) return nullptr;
+        if (ask == Ask::Kept) return nullptr;
         record_stage_run(family, op, StageRunCounts{.refused = 1});
         if (say)
             spdlog::error("[plan-offsets-run] family={} op={} cuda={} sim={}: the offsets could not be made ({}): the "
@@ -1141,6 +1141,7 @@ std::shared_ptr<const StageOffsets> StageOffsetsSource::offsets(bool as_run) con
             k.erase(key);   // (a key a later variant at the discarded one's address asks: not its offsets)
         }
     }
+    if (ask == Ask::Kept) return nullptr;   // (an answer's decision makes nothing: its stage makes them, kept)
     std::shared_ptr<const StageOffsets> made;
     std::string why;
     try {
@@ -1168,14 +1169,28 @@ std::shared_ptr<const StageOffsets> StageOffsetsSource::offsets(bool as_run) con
 }
 
 std::shared_ptr<StageCursor> StageOffsetsSource::cursor() const {
-    auto made = offsets(true);
-    const auto held = variant.lock();
-    if (!made || !held) return nullptr;
+    auto made = serve ? served_offsets : offsets(Ask::Run);
+    const auto held = serve ? served_variant : variant.lock();
+    if (!made || !held) {
+        if (serve)   // (a served source carries both: a defect, its admission funded a region it cannot run)
+            spdlog::error("[plan-offsets-run] family={} op={}: a served source holds no offsets: the stage runs on "
+                          "the pool, funded for its region", family, op);
+        return nullptr;
+    }
     auto made_cursor = std::make_shared<StageCursor>(held, std::move(made));
     made_cursor->set_kept_key(key);
     made_cursor->set_template_key(template_key);
     made_cursor->set_terms({serve, residual, declared_off_program, declared_kept});
     return made_cursor;
+}
+
+bool run_undeclared(const StageRunCounts& c, const StageCursor& cursor) noexcept {
+    const auto& terms = cursor.terms();
+    return c.off_program_peak_bytes > terms.off_program || c.kept_peak_bytes > terms.kept;
+}
+bool run_defective(const StageRunCounts& c, const StageCursor& cursor, bool failed) noexcept {
+    return c.conflicts || c.lost || c.unplanned || c.held || failed || run_undeclared(c, cursor) ||
+           (c.served && c.region_refused);
 }
 
 void record_kept_run(const StageCursor& cursor, const StageRunCounts& c, bool failed) noexcept {
@@ -1189,7 +1204,7 @@ void record_kept_run(const StageCursor& cursor, const StageRunCounts& c, bool fa
         auto* entry = k.map.peek(kept_key);
         if (!entry) return;   // (forgotten meanwhile: its measurement goes with it)
         ++entry->runs;
-        if (c.conflicts || c.lost || c.unplanned || c.held || failed) ++entry->defective;
+        if (run_defective(c, cursor, failed)) ++entry->defective;
         entry->residual_min = std::min(entry->residual_min, static_cast<std::size_t>(c.run_only_peak_bytes));
         entry->residual_max = std::max(entry->residual_max, static_cast<std::size_t>(c.run_only_peak_bytes));
     } catch (...) {}   // (a lock that cannot be taken: this run's measurement only, the region retires)
@@ -1228,7 +1243,10 @@ std::map<std::pair<std::string, std::string>, KeptRunSummary> kept_run_summary()
 
 namespace foxburrow {
 void StageResourcePlan::drop_offsets() {
-    if (offsets && offsets->serve) workspace_reuse_bytes = offsets->pool_bytes;
+    if (offsets && offsets->serve) {
+        workspace_reuse_bytes = offsets->pool_bytes;
+        workspace_prewarm = offsets->pool_prewarm;
+    }
     offsets.reset();
 }
 }  // namespace foxburrow
@@ -1264,6 +1282,7 @@ void attach_stage_offsets(std::vector<StageResourcePlan>& plans, const std::vect
         source->op = op;
         source->workspace_reuse_bytes = evaluated[d].workspace_reuse_bytes;
         source->pool_bytes = evaluated[d].workspace_reuse_bytes;
+        source->pool_prewarm = evaluated[d].workspace_prewarm;
         source->declared_off_program = evaluated[d].transient_load_bytes;
         source->declared_kept = evaluated[d].output_bytes;
         plans[d].offsets = std::move(source);

@@ -596,11 +596,7 @@ std::size_t tagger_input_copy_bytes(const Tagger& tagger, c10::ScalarType dtype)
 // Every grid of one tagger has the same layout of working memory (StageResourcePlan::workspace_bytes: reused or
 // not), so the raised plan's working memory is at least every grid's own; grids that differ there are a defect
 // of the trace, said at once, never summed into a figure below one of them.
-void raise_seat_plan(StageResourcePlan& into, StageResourcePlan grid, int cuda) {
-    // (a seat plan serves every grid: no one grid's simulation describes its run, so it takes no static offsets --
-    //  each grid funded with its pool figure before the raise)
-    into.drop_offsets();
-    grid.drop_offsets();
+void raise_seat_plan(StageResourcePlan& into, const StageResourcePlan& grid, int cuda) {
     if ((into.workspace_reuse_bytes == 0) != (grid.workspace_reuse_bytes == 0))
         throw std::logic_error("tagger seat: token grids plan working memory in different layouts "
                                "(reused in one, not in another)");
@@ -651,8 +647,13 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     // (each grid's plan as a job of that grid gets it: evaluated from the key's template, never remembered)
     // (rank: the grid's place in rows-then-columns order, so the grid kept as largest is the same whatever the
     //  order the grids are visited in: the most working memory, then the earliest)
+    const bool one_grid = blueprint->architecture() == "jtp_pilot2";   // (one input shape, whatever the picture)
     const auto hold = [&](std::pair<int, int> grid, std::size_t rank) {
         auto plan = tagger_grid_plan(prepared, card, grid);
+        // (a seat of several grids serves every one -- one grid's simulation does not describe its runs -- so it
+        //  takes no static offsets: each grid's plan at its pool figure, before it is ranked or raised; a one-grid
+        //  seat's plan is its grid's own, offsets and serving decision kept)
+        if (!one_grid) plan.drop_offsets();
         plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, copies);
         if (!seat || plan.workspace_bytes() > largest_working ||
             (plan.workspace_bytes() == largest_working && rank < largest_rank)) {
@@ -674,7 +675,7 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
         card.set_tagger_record({source, largest,
                                                   std::make_shared<const StageResourcePlan>(std::move(*seat))});
     };
-    if (blueprint->architecture() == "jtp_pilot2") {
+    if (one_grid) {
         // (one input shape, whatever the picture: one plan)
         hold({1, 1}, 0);
         remember();

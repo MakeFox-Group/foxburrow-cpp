@@ -2885,6 +2885,12 @@ VmmSpace::ExecutionBudget VmmSpace::execution_usage(const std::string& owner) co
     return found == execution_usage_.end() ? ExecutionBudget{} : found->second;
 }
 
+std::size_t VmmSpace::execution_overdraft(const std::string& owner) const {
+    std::lock_guard lock(mu_);
+    const auto found = execution_claims_.find(owner);
+    return found == execution_claims_.end() ? 0 : found->second.overdraft;
+}
+
 bool VmmSpace::adopt_span(Span span, const std::string& resource) noexcept {
     std::lock_guard lock(mu_);
     const auto found = funded_spans_.find(span.base);

@@ -651,9 +651,11 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     const auto hold = [&](std::pair<int, int> grid, std::size_t rank) {
         auto plan = tagger_grid_plan(prepared, card, grid);
         // (a seat of several grids serves every one -- one grid's simulation does not describe its runs -- so it
-        //  takes no static offsets: each grid's plan at its pool figure, before it is ranked or raised; a one-grid
-        //  seat's plan is its grid's own, offsets and serving decision kept)
-        if (!one_grid) plan.drop_offsets();
+        //  takes no static offsets: each grid's plan at its pool figure, before it is ranked or raised. A one-grid
+        //  seat's plan is its grid's own, its offsets kept for measurement; never served: the seat lives past its
+        //  answer, where no revocation reaches it)
+        if (one_grid) plan.unserve();
+        else plan.drop_offsets();
         plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, copies);
         if (!seat || plan.workspace_bytes() > largest_working ||
             (plan.workspace_bytes() == largest_working && rank < largest_rank)) {

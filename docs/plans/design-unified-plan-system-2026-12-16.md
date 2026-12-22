@@ -2065,13 +2065,14 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   - THE NUMBER OF RUNS, FROM THE ANSWER'S OWN NUMBERS (no constant): at the answer, P = the pool figure
     (workspace_reuse_bytes: the Pool atom), R = the region at these bindings (plan_offsets: the source's kept
     offsets, made now if not kept -- the stage's start then reuses them, 1-3 ms paid once), r = the proof's
-    residual_max. The saving per served run S = P - (R + r); a served run that diverges costs at most the pool it
+    residual_max, K the declared kept bytes (output_bytes; added by audit f92557b8). The saving per served run
+    S = P - (R + r + K); a served run that diverges costs at most the pool it
     falls back to beside the region, about P (9f(A)'s overdraft, bounded by the arena's reclaim ladder). With n
     clean runs and none defective, the per-run defect rate is below 3/n at 95% (the rule of three: Hanley &
     Lippman-Hand, JAMA 249(13) 1983; Jovanovic & Levy, Am. Stat. 51(2) 1997), so the expected overdraft per run is
     below 3P/n: serving pays when 3P/n < S, i.e. n >= ceil(3P / S). S <= 0: never served (the region saves nothing
     at these bindings). Each answer decides at its own P, R, r -- one variant may serve its large sizes first.
-  - WHAT A SERVED ANSWER CARRIES: workspace_reuse_bytes = R + r (the declared terms -- input copies, transient
+  - WHAT A SERVED ANSWER CARRIES: workspace_reuse_bytes = R + r + K (the other declared terms -- input copies, transient
     loads, library workspaces -- are already their own fields of workspace_bytes()); workspace_prewarm cleared
     (a prewarmed pool of the old figure would hold the bytes the region now saves); the source marked `serve`,
     its workspace_reuse_bytes the new figure (StageOffsetsRun's `changed` check compares the two).
@@ -2119,8 +2120,21 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   failed. LOW (KEPT, recorded) -- the kept clause compares pool BLOCK bytes (a reused block may be up to the reuse
   ratio larger) with declared tensor bytes: conservative -- a variant whose kept blocks round past K is never
   proven, so never under-funded by the rounding; the deploy reading's `undeclared` count says whether it blocks
-  serving. NIT (KEPT) -- a cancelled run counts clean toward n (its peaks only lower). Rebuilding; audit of the fix
-  running.
+  serving. NIT (KEPT) -- a cancelled run counts clean toward n (its peaks only lower). Built 12efc015 (exit 0);
+  plan_rules_check --only store PASSED.
+  AUDIT 12efc015 (Sonnet, 12-22): no critical or high. MEDIUM -- a served run that walked the program but matched
+  nothing (bindings whose sizes never line up) was neither a proof run nor revocable while it drew the whole pool:
+  FIXED, a served region is a run when it walked ANY program allocation (placed, run-only, conflict, unplanned,
+  refused) or was lost or failed. MEDIUM -- a one-grid tagger seat kept a served decision for the seat's life,
+  where no revocation reaches: FIXED, StageResourcePlan::unserve() (the decision undone, the offsets kept for the
+  shadow measurement), the seat never serves. MEDIUM -- r and K are LIVE peaks while the pool also holds freed,
+  cached blocks (the pool figure P was the cache's high-water): a served run could hold more than R + r + K with
+  no overdrawn seen: FIXED, `overdrawn` also reads the execution claim's own overdraft (VmmSpace::
+  execution_overdraft: every span funded past the plan, cached ones too) -- any overdraft of a served run revokes.
+  LOW -- drop_offsets restored the pool figure over a figure rewritten after the decision: guarded (only the served
+  figure is given back). LOW -- the revocation warning under the entry's and the store's locks, and an unguarded
+  log in the decision's catch: moved after the locks; guarded. NITs: stale comments (R + r) fixed here and in the
+  code. LOW (KEPT, recorded above) -- the shadow kept peak in reused-block bytes (conservative).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

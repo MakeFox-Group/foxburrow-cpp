@@ -320,6 +320,9 @@ public:
     // still charged, cached workspace included). Read-only: for an owner that
     // outlives its stages (a card's tagger) to see what it is holding.
     [[nodiscard]] ExecutionBudget execution_usage(const std::string& owner) const;
+    // The bytes `owner`'s execution claim was funded beyond its plan so far (execution_fits_locked_'s overdraft:
+    // every span it held, live or cached): 0 with no claim. 9f (B): a served region's run that overdrew revokes.
+    [[nodiscard]] std::size_t execution_overdraft(const std::string& owner) const;
     bool adopt_span(Span span, const std::string& resource) noexcept;
     bool rename_resource(Span span, const std::string& resource) noexcept;
     // Publish already-owned pool/IO spans without changing funding, lifetime

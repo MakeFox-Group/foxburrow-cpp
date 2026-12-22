@@ -159,8 +159,8 @@ struct StageOffsetsSource {
     // 9f (B) steps (3)-(5): the answer's pool figure (the Pool atom, before any serving decision), the plan's declared
     // off-program and kept terms (transient_load_bytes, output_bytes: what a run may allocate beside the program),
     // and the decision (plan_cache's serve_proven): `serve` -- the region SERVES the run, funded as region + the
-    // proof's residual bound (`residual`), workspace_reuse_bytes then that figure; otherwise the run is measured in
-    // shadow on the pool figure.
+    // proof's residual bound (`residual`) + the declared kept bytes, workspace_reuse_bytes then that figure;
+    // otherwise the run is measured in shadow on the pool figure.
     std::size_t pool_bytes = 0;
     std::vector<std::size_t> pool_prewarm;   // (the answer's workspace_prewarm, which a served plan clears)
     std::size_t declared_off_program = 0;

@@ -1149,8 +1149,10 @@ void serve_proven(std::vector<StageResourcePlan>& plans) {
             plan.workspace_prewarm.clear();
             plan.offsets = std::move(decided);
         } catch (const std::exception& e) {
-            spdlog::warn("[plan-proof] family={} op={}: the serving decision failed ({}): the answer runs in shadow",
-                         source->family, source->op, e.what());
+            try {
+                spdlog::warn("[plan-proof] family={} op={}: the serving decision failed ({}): the answer runs in "
+                             "shadow", source->family, source->op, e.what());
+            } catch (...) {}
         }
     }
 }
@@ -1274,7 +1276,7 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
         const auto say_revoked = [&] {
             spdlog::warn("[plan-proof] {}: a served region's run was {}: its variant is revoked (shadow, on the pool "
                          "figure, for the rest of the build)", key,
-                         defective ? "defective" : "past the residual it was funded with");
+                         defective ? "defective" : "past its funding (its residual, or its execution's claim)");
         };
         const auto* digest = variant->stored_digest();
         // (no entry in memory: the run queued for the store's writer -- the decision and the queueing under the
@@ -1285,31 +1287,38 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
             auto proof = store::proof_lock(key);
             entry = Cache::instance().known_entry(key);
             if (!entry) {
-                if (revoke) say_revoked();
                 if (digest) store::add_proof_run(key, *digest, defective, residual, revoke);
                 else spdlog::debug("[plan-proof] {}: a run of a variant never stored, its entry not in memory", key);
-                return;
             }
+        }
+        if (!entry) {
+            if (revoke) say_revoked();   // (after the store's lock)
+            return;
         }
         // (the entry in memory, the store's lock released first -- a load holds the entry's lock and then the
         //  store's: its variant by address, or -- the entry forgotten and made again from the store while the
         //  stage ran -- by its body's name; the proof persisted with the entry's state)
+        // (said after the entry's lock: a variant revoked now, or a run queued for an entry not read yet)
+        bool found = false, newly_revoked = false, queued = false;
         {
             std::lock_guard lock(entry->mu);
             for (auto& state : entry->variants) {
                 const auto* name = state.variant->stored_digest();
                 if (state.variant != variant && !(digest && name && *name == *digest)) continue;
-                const bool was_revoked = state.proof.revoked;
+                newly_revoked = revoke && !state.proof.revoked;
                 store::add_run(state.proof, defective, residual, revoke);
-                if (revoke && !was_revoked) say_revoked();
                 persist(*entry, key);
-                return;
+                found = true;
+                break;
             }
-            if (entry->loaded) return;   // (a variant the entry no longer holds -- discarded: its proof goes with it)
-            // (an entry made, its store not read yet -- that load comes under this entry's lock and folds the queue)
-            if (revoke) say_revoked();
-            if (digest) store::add_proof_run(key, *digest, defective, residual, revoke);
+            // (a variant the entry no longer holds -- discarded: its proof goes with it; an entry made, its store
+            //  not read yet -- that load comes under this entry's lock and folds the queue)
+            if (!found && !entry->loaded && digest) {
+                store::add_proof_run(key, *digest, defective, residual, revoke);
+                queued = true;
+            }
         }
+        if (newly_revoked || (queued && revoke)) say_revoked();
     } catch (const std::exception& e) {
         try {
             spdlog::warn("[plan-proof] {}: a run's proof could not be recorded: {}", key, e.what());

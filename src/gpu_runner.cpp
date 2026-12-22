@@ -87,7 +87,7 @@ public:
             foxburrow::plan::set_stage_cursor(cursor_);
             // (measured in shadow -- 9.6 found that a run diverging from its plan used the region and the pool at
             //  once and overdrew its plan by a GiB -- unless its variant is proven at this answer and admission
-            //  funded region + residual: 9f (B), plan_cache's serve_proven)
+            //  funded region + residual + kept: 9f (B), plan_cache's serve_proven)
             arena->offer_stage_offsets(*owner, cursor_, source->family, source->op, !source->serve);
         } catch (...) {
             cursor_.reset();

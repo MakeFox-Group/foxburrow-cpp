@@ -46,7 +46,8 @@ namespace foxburrow::plan::store {
 
 // A variant's serving proof (9f (B)): its regions' runs (shadow or served) across every key it answered, on this
 // build's store -- runs that walked the program, those defective (a conflict, a loss, an unplanned put-back, a held
-// range, a failed region: record_kept_run's rule) and the largest residual run-only peak of a clean run.
+// range, a failed region, past the declared terms: plan::run_defective) and the largest residual run-only peak of a
+// clean run.
 // `revoked`: a served run was defective, so the variant is back in shadow for this build. Kept with the variant,
 // never in memory alone.
 struct VariantProof {

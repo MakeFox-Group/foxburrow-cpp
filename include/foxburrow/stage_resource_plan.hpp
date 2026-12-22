@@ -159,6 +159,9 @@ struct StageResourcePlan {
     // prewarm again -- the served figure (region + residual + kept) holds only for the run its region serves.
     // Before any use of workspace_reuse_bytes in a combination (plan_offsets.cpp).
     void drop_offsets();
+    // The serving decision undone, the offsets kept for a shadow measurement: a plan kept past its answer (a
+    // tagger's seat), which no later answer re-decides and so no revocation could reach.
+    void unserve();
     std::size_t retained_input_bytes = 0;
     std::size_t input_copy_bytes = 0;
     std::size_t output_bytes = 0;

@@ -2869,6 +2869,7 @@ thread_local PoolClass t_pool_class = PoolClass::RunOnly;
 struct Arena::StageRegion {
     std::shared_ptr<foxburrow::plan::StageCursor> cursor;
     std::string family, op;
+    std::string owner;   // (its execution's: 9f (B) reads the claim's overdraft at a served run's end)
     bool shadow = false;             // (placements measured against the pool's blocks; no region block is made)
     std::size_t shadow_at = 0, shadow_bytes = 0;   // (this allocation's placement, kept once the pool serves it)
     bool shadow_pending = false;
@@ -3022,6 +3023,7 @@ void Arena::offer_stage_offsets(const std::string& owner, std::shared_ptr<foxbur
         auto region = StageRegion::on(std::move(cursor), std::move(family), std::move(op),
                                       std::this_thread::get_id(), true);
         region->shadow = shadow;
+        region->owner = owner;
         std::lock_guard<std::mutex> lk(mu_);
         offered_regions_[owner] = std::move(region);
     } catch (...) {
@@ -3204,16 +3206,22 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     // 9f (B): a served region's run, and whether it drew past the residual it was funded with; any run past the plan's
     // declared terms beside its program (off-program work past transient_load_bytes, kept instances past
     // output_bytes) is defective for the proof -- an allocation neither placed nor declared (step (5)'s gate)
-    // (a served region that walked nothing and was refused nothing -- a merge's pool -- is no run of the variant)
+    // (a served region is a run of its variant when it walked any program allocation -- placed, the pool's
+    //  run-only, a conflict, an unplanned put-back, a refused region block -- or was lost or failed: a merge's
+    //  pool (off-program work only) is none. It overdrew when its run-only peak passed the residual it was funded
+    //  with, or its execution was funded past its plan at all -- every span held, cached ones too: the claim's own
+    //  overdraft, which live peaks cannot see)
     const auto& terms = r.cursor->terms();
-    const bool served = !r.shadow && terms.served && (c.matched || c.region_refused || lost || r.failed);
+    const bool served = !r.shadow && terms.served &&
+                        (c.matched || c.run_only || c.conflicts || c.unplanned || c.region_refused || lost || r.failed);
     c.served = served ? 1 : 0;
-    c.overdrawn = served && c.run_only_peak_bytes > terms.residual ? 1 : 0;
+    c.overdrawn = served && (c.run_only_peak_bytes > terms.residual ||
+                             (!r.owner.empty() && space_.execution_overdraft(r.owner) != 0)) ? 1 : 0;
     const bool undeclared = foxburrow::plan::run_undeclared(c, *r.cursor);
     const bool defective = foxburrow::plan::run_defective(c, *r.cursor, r.failed);
     // (a run for the proof where the region walked the program -- a clean region that matched nothing, a merge's
     //  pool, proves nothing -- and every failed, lost or served one, a defect matched or not)
-    const bool proves = c.matched || lost || r.failed || served;
+    const bool proves = c.matched || lost || r.failed || served;   // (`served` adds the walked, unmatched ones)
     try {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         foxburrow::plan::record_kept_run(*r.cursor, c, r.failed);
@@ -3278,6 +3286,7 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                     try {
                         auto next = StageRegion::on(region->cursor, region->family, region->op, region->thread, false);
                         next->shadow = region->shadow;
+                        next->owner = region->owner;
                         offered_regions_[owner] = std::move(next);
                     } catch (...) {
                         try {

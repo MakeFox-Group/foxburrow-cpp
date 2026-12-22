@@ -1875,6 +1875,14 @@ denoise_base. Defective: 2 runs in 553 --
   denoise_base runs run_only_peak 0.0 (was 56.2), off_program_peak 56.2 / off_program 40 (the UNet load's pack,
   where it belongs), skipped 0, loop_stops 0, conflicts 0, no failure. The LTX text encode's reading waits for its
   next job (LTX is a few an hour).
+  READ (moss_dit_sample's skipped, 12-21 23:5x): ~352 a run in 70 runs of 100 on BOTH cards (not cuda0's alone: the
+  first reading was two runs), all in template answers with folded sampler loops; a capture with the plan store off
+  (logs/plan_traces_moss) showed traced runs skip 0. Where: in the sampler step body (body 7) of LATER passes the run
+  goes from op 92/97 straight to op 104 -- the transformer blocks' loop entered with ZERO passes: MOSS's
+  First-Block-Cache (moss_dit.cpp, fbcache.hpp) skips blocks 1..N once block 0's residual settles, announcing it as
+  skip_blocks() (plan_repeat "blocks", 0 passes), and the cursor counts the planned blocks it passes as skipped. A
+  data-dependent skip the plan holds the maximum for, walked exactly (the loop's own instances only, the cursor never
+  misled): NOT (c5g)'s bait class. No change.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op

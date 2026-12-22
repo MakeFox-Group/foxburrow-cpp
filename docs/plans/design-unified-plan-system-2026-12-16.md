@@ -1816,6 +1816,11 @@ denoise_base. Defective: 2 runs in 553 --
   failure: subsumed. Verified OK: the model is built inside the trace (ShapeModuleConstructionScope does not pause
   it), the conv rule then takes the resynced entry (contiguous(ChannelsLast) returns the same impl), denoise, cohort
   and training all resync, 1x1 / fp32 / shell convolutions cannot trip the post-condition.
+  AUDIT (bd59eb70, sonnet): MEDIUM (plausible) -- the stale branch might fail its trace through the contiguous rule:
+  RUN, it does not (plan_rules_check --only rebound 12-21 23:0x: 6 checks PASSED -- the stale branch declares
+  [36,9,3,1] with no trace failure, exactly the production incident; the resynced branch [36,1,12,4]; the [8]->[0]
+  shell resynced; no weight copy). LOW -- a duplicate of any_symbolic: FIXED (the existing helper used). LOW -- a
+  symbolic entry rebound now fails: intended (none in production: weights are constants).
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on

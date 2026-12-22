@@ -1692,6 +1692,22 @@ run line's `off_peak_mib` against GET /plan's `off_program_peak_mib`: FIXED (one
 serves at its matched site was counted run-only (its bytes filed Input): FIXED (an arrival). NIT (a block that
 cannot be filed stays in the run-only live count: the residual overstated, bounded, unreachable in practice):
 accepted.
+**9f (B) READING 2, THE FOUR CLASSES (44a9a92c, glucose 18:09-18:49 local, 16 ops with kept runs, 553 region
+runs):** the undeclared RESIDUAL (MiB, max over keys): 0 for h3_vae_decode (its 3,271 MiB are KEPT: the frames),
+moss_dit_sample (kept 580, off-program 101: the merge), h3_audio_decode, SDXL text_encode, vae_decode (kept 208),
+vae_encode (kept 52, input 16), h3_text_encode; small: h3_image_encode 8, moss_text_encode 10, h3_dit_sample 20,
+moss_vae_decode 36; the remaining residuals -- each a defect to plan away -- rrdb 138 (kept 322, input 35),
+denoise_hires 112.5, denoise_base 56 (7 of 25 keys vary, spread 56), cohort_base 56. Spread 0 in every op but
+denoise_base. Defective: 2 runs in 553 --
+- [ ] **(c8) h3_text_encode streamed: two sites held past the pool's retirement** (held=1: site 4963 aten::add 8.5
+  MiB, site 4964 aten::empty 0 MiB; matched 4,182, 0 conflicts) -- most likely the stage's published outputs (states,
+  tags) placed in the region where the plan should keep them to the stage's end (sim 2, the forward_trace's draft):
+  read the stored program's rules for those two sites (plan_eval_bench --sites) before any change.
+- [ ] **(c5g) RECURRED as denoise_hires (1 run in 33):** 2,105 conflicts and 20 unplanned, first `site 3680 aten::empty
+  +14745600 meets site 3672 aten::empty +7372800, placed 2 before at pass 6 body 12 op 0; at sampler_steps 0/5->0
+  blocks 7/9->7 body 13 next op 10` -- the same rare SDXL class as (c5g)'s denoise_base: a capture of that run owed.
+NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
+to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

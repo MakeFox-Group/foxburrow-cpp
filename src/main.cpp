@@ -2553,9 +2553,9 @@ int main(int argc, char** argv) {
     foxburrow::set_bake_backend(foxburrow::parse_bake_backend(ini.scheduler.bake_backend));
     foxburrow::PlanStructureScope::set_trace_directory(ini.scheduler.plan_trace_dir);
     foxburrow::stage_run_trace_directory = ini.scheduler.plan_trace_dir;   // (E23's run trace, beside the plan's)
-    if (!foxburrow::stage_run_trace_directory.empty()) {
-        // (::backtrace's first call loads its unwinder: made here, never under the arena's lock -- the run trace's
-        //  caller lines, 9.6 (c10'))
+    {
+        // (::backtrace's first call loads its unwinder (libgcc_s, under the loader's lock): made here, never under the
+        //  arena's lock -- the run trace's caller lines, 9.6 (c10'), and every undeclared off-program peak's, E35)
         std::array<void*, 4> frames{};
         (void)::backtrace(frames.data(), static_cast<int>(frames.size()));
     }

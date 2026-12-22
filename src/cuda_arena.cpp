@@ -3010,8 +3010,10 @@ struct Arena::StageRegion {
                    : kind == PoolClass::Input ? counts.input_peak_bytes
                    : kind == PoolClass::Off   ? counts.off_program_peak_bytes
                                               : counts.run_only_peak_bytes;
-        if (kind == PoolClass::Off && live > peak) {
-            try {   // (made only at a new peak)
+        // (said only for a peak past the plan's declared off-program term -- the only one a report prints: no
+        //  string, no unwinding under the lock for work the plan declared)
+        if (kind == PoolClass::Off && live > peak && live > cursor->terms().off_program) {
+            try {
                 const auto& tenant = fb::WeightTenantScope::current();
                 off_program_by = fmt::format("{} lifetime={} {:.2f} MiB",
                                              tenant.empty() ? std::string_view("no load's tenant")
@@ -3019,7 +3021,8 @@ struct Arena::StageRegion {
                                              fb::lifetime_name(fb::LifetimeScope::current()),
                                              static_cast<double>(bytes) / 1048576.0);
             } catch (...) {}
-            // (as the run trace takes them: ::backtrace under the lock, primed at startup, resolved after it)
+            // (the callers of the allocation that raised the peak, as the run trace takes them: ::backtrace under the
+            //  lock, primed at startup in every configuration, resolved after it)
             off_program_depth = ::backtrace(off_program_frames.data(), static_cast<int>(off_program_frames.size()));
         }
         peak = std::max<std::uint64_t>(peak, live);
@@ -3140,14 +3143,21 @@ std::string return_address_text(std::uintptr_t address) {
 void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
     for (const auto& report : reports) {
         // (a report whose line could not be made still feeds its proof; its callers resolved here, after the lock)
-        if (!report.line.empty()) try {
+        if (!report.line.empty()) {
+            // (the callers apart: a resolution that throws costs its suffix, never the line)
             std::string callers;
-            for (const auto address : report.callers) callers += " " + return_address_text(address);
-            const auto line = callers.empty() ? report.line : report.line + " off_program_callers=[" + callers.substr(1)
-                                                                + "]";
-            if (report.error) spdlog::error("{}", line);
-            else spdlog::info("{}", line);
-        } catch (...) {}
+            try {
+                for (const auto address : report.callers) callers += " " + return_address_text(address);
+            } catch (...) {
+                callers = " (callers unresolved)";
+            }
+            try {
+                const auto line = callers.empty() ? report.line
+                                                  : report.line + " off_program_callers=[" + callers.substr(1) + "]";
+                if (report.error) spdlog::error("{}", line);
+                else spdlog::info("{}", line);
+            } catch (...) {}
+        }
         if (report.proof_variant)
             foxburrow::plan::note_variant_run(report.proof_key, report.proof_variant, report.proof_defective,
                                               report.proof_residual, report.proof_revoke);

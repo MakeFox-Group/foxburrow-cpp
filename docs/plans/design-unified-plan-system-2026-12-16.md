@@ -1748,6 +1748,17 @@ denoise_base. Defective: 2 runs in 553 --
   blocks 7/9->7 body 13 next op 10` -- the same rare SDXL class as (c5g)'s denoise_base: a capture of that run owed.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
+- [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
+  cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** (i) allocation #3, 5.2 MB, made
+  at the run's start and freed at its very end: the HOST PICTURE'S UPLOAD inside host_rgb_to_unit -- the plan makes
+  its picture with fb::empty on Meta OUTSIDE its trace scope (upscaler_kind.cpp: "the stage's picture as it
+  arrives"), so the trace uploads nothing and the run's upload is no program allocation: an arriving input the input
+  rule does not see. The same pattern is SDXL's hires encode (sdxl_resource_plan.cpp: host_picture fb::empty before
+  the trace). FIX (owed, one mechanism): the plans' host pictures made inside their trace as fb::meta_input sites, and
+  host_rgb_to_unit's upload of a host picture an arriving input (StageAllocation::Input) -- then matched to its input
+  site, filed Input (input_copy_bytes). (ii) one 20.8 MB allocation right after site 987's match, unmatched (the
+  residual's peak: its block 26.5 MiB) while two earlier asks of its size matched: read against the job's own key
+  (the key the capture's plan used; a stored key of another shape numbers its sites otherwise) before any change.
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

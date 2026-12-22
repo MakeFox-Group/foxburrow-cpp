@@ -3598,8 +3598,20 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   CUDA caller asks (kGroupSize, fp32); a CUDA key not made at boot throws (never made in a stage again); host and
   Meta keys made on first use as before. The audit (f88337cc's): ::backtrace primed at startup in every
   configuration (it was primed only with a trace dir, and the capture ran it under the arena's lock), the capture
-  gated on a peak past the declared term, caller resolution in its own try. Proof on glucose: moss_text_encode
-  undeclared 0 on runs that load the encoder; `undeclared=1` 0 on every op.
+  gated on a peak past the declared term, caller resolution in its own try. PROVEN on glucose (1c9524ce, 15:59):
+  both cards' `[weight-fill] 'card-constants:int8cr-hadamard:cudaN' contiguous slot` at boot; moss_text_encode 8
+  runs, off-program peak 0.0, undeclared 0; `undeclared=1` 0 on EVERY op of the boot; 0 errors, 0 discards.
+  AUDIT of 1c9524ce: MEDIUM -- the slot's safety rested only on the fresh-fill guard (fresh_unpinned_, which no
+  path clears for a row-less slot): any later change that clears it would make the slot reclaimable under the live
+  cached tensor (the NaN class). FIXED 77c0e9b4: the slot is POLICY-pinned for the process -- the existing permanent
+  state (a configured residency nothing releases): every reclaim, refill and eviction refuses a pinned slot, the
+  admission ceiling counts it immovable (the NIT), and the orphaned-pin audit checks stage pins only.
+  LOWs fixed there: a fill that did not open, a constant in no slot (pin_tenant 0) and a laned card with no carved
+  arena are boot failures (no silent band placement, no card that would throw at its first embedding); the
+  `card-constants:` tenant prefix (fb::kCardConstantTenantPrefix) exempt from the [vram-slots] ORPHAN? marker; no
+  allocation in the caller resolution's catch handler. LOW kept: a 256 KiB slot costs its granule -- one per card,
+  made first at boot, in the budget before the seal.
+  E35 CLOSES with 77c0e9b4's boot reading (undeclared 0 on every op over a held boot).
 - [ ] **E36** (FOUND 12-22 14:3x, E35's audit) **Admission sums a stage's LOAD phase and its PROGRAM phase.**
   workspace_bytes() = input_copy + transient_load + pool + library: a stage's in-stage loads (ModelLoader's build /
   pour / finish, the MOSS merge) run BEFORE its program's first allocation and their scratch is freed into the same

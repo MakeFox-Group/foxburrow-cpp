@@ -3378,7 +3378,15 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (image_family_plans' known_decode_hires); the phantoms take the template's own shapes at the probe's sizes;
   the structure template and its names check removed (both agreed by construction: LOW, dead); the unprobed
   request is copied only under a probe that has not yet decided (LOW: a second GenerateParams copy per plan).
-  Rebuilding; audit of the fix running.
+  AUDIT dbead6c8 (Sonnet, 12-22): no defect above LOW; both levels traced for every templated step, the recursion
+  bounded (`!differs`), non-probe planning identical. LOW -- the unprobed copy made for every step under a probe:
+  FIXED, only for a decode (the one reader). NIT comment: FIXED. LOW (pre-existing, ACCEPTED) -- a decode whose
+  base and hires latents have one shape reads as base: the two decodes are then one plan (same sizes, same body),
+  so the kind cannot change a byte. NIT -- no offline test of the probe path (two of this chain's misses went
+  through it): the path needs a job's stage, prepared model and owner (no plan_rules_check harness reaches it);
+  its PROOF is the deploy reading: GET /plan `outcomes.probe` of moss_vae_decode / anima_vae_decode -- probes
+  planned, 0 `not_plannable` refusals where the job's decode was base and the probe's size differs, and the
+  probe keys' `moss.decode_hires` matching the job's decode. Rebuilding.
 **P3 READING 12-22 05:1x local (glucose on 75495ecd since 01:51, ~3.4 h, the held boot).** settle_checks 13,142,
 differences 0, refusals 0, errors 0; 0 discards on every op (snapshot record since 12-20 06:29Z) and 0 `template
 discarded` / 0 `[plan]` warning or error lines in this boot's log. Full traces per boot hour (h1 01:52-02:52, h2

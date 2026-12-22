@@ -3520,6 +3520,24 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   served -- safe, the shadow pool figure funds the run) until its plan declares the load. NEXT: one boot's run lines
   per op (measured vs declared off-program), then each family's load transient declared from its loader's own
   computation (no guessed sizes: the loader's plan, as LTX's weights.peak_bytes() - live_bytes()).
+  READ (b33934d8's boot, 13:54-14:21, 9f(B)'s FIRST SERVED RUNS): 101 served runs -- vae_decode 42, rrdb 21,
+  denoise_base 20, vae_encode 16, denoise_hires 2 -- with 0 overdrawn, 0 conflicts / unplanned / held / failed /
+  lost / refused, 0 `[plan-proof]` revocations, 0 errors, 0 discards: the rule of three met within ~20 clean runs of
+  a key on one boot, and every served run within region + residual + kept. Undeclared runs: MOSS only --
+  moss_dit_sample x2 (the merge's pool: off_program 6,300 / 8,514 allocations, peak 82-83 MiB, declared 0; a merge
+  region matches nothing, so it proves nothing, but the FUNDING is the defect) and moss_text_encode x2 (one
+  off-program allocation, 0.2 MiB, declared 0, on the runs that loaded the encoder in the stage).
+  THE MERGE (fe08aab4): the plan folded it into activation_bytes = max(activation, merge), which
+  StageResourcePlan::workspace_bytes() never funds beside a pool figure (activation counts only when
+  workspace_reuse_bytes is 0): the merge has always run on the pool figure's slack, and a SERVED moss_dit_sample
+  (region + residual + kept) would run it unfunded. It is off-program work outside the traced program: now declared
+  transient_load_bytes += the bake plan's merge working set (199-364 MiB per stack, against the 82 MiB measured
+  peak -- the declaration bounds the run), beside the load's own transient (a constant of the key: moss_merge_bytes
+  is keyed). THE TEXT LOAD's 0.2 MiB: the cold load builds the module, restores it into its weight slot
+  (restore_module_into_slot = restore_module_from_host into one slot) and binds the embedding source; the pool
+  block is outside the restore. Rather than guess it, an undeclared run now names the load whose work set its
+  off-program peak (`off_program_by=[tenant]`, from fb::WeightTenantScope, fe08aab4); declared from the named
+  load's own code at the next reading.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

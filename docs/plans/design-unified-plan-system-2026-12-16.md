@@ -3288,6 +3288,31 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-22 07:13 local (glucose on 75495ecd since 01:51, 5.4 h, the held boot).** settle_checks 22,050,
+differences 0, refusals 0, errors 0; 0 discards on every op; 0 `template discarded` / 0 `[plan]` warning or error
+lines. MEASURE CORRECTED: the template share counted answered/(answered+traces) and left out memo answers; counted
+over every job outcome (memo, template, template+check, trace), every op answers >= 90% of its runs without a trace
+(text_encode 92 traces in 1,262 runs: 88 "no variant yet" over 72 keys -- one trace per new key, both cards' flights
+apart, the exact-by-design op of 12-17: SETTLED as designed). R3 traces per run by boot hour: rrdb 7% -> 0.9%,
+vae_decode 2.3% -> 1.3%, vae_encode 3.2% -> 1.3%, denoise_base 3% -> 0.4%, denoise_hires 17% -> 0: falling. FLAT:
+moss_vae_decode 11% (238/2113 .. 488/4345), moss_text_encode / moss_init_latent / moss_dit_sample 7-15%,
+moss_hires_encode 17%. New keys per hour: vae_decode 294, 141, 0, 6, 0 and rrdb 52 .. 0 (saturated), against
+moss_vae_decode 166, 84, 84, 134, 138 and moss_hires_encode 40, 0, 22, 73, 77 (never saturating). The log's R3
+reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside its verified range" 953, .1.tokens
+380; moss_hires_encode moss.latent_h (unread) 506, prompt.0.tokens (unread) 194; moss_text_encode moss.latent_h
+(unread) 199: unread symbols' range records on keys that keep arriving. Cause found: E32 below. No item closed.
+- [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
+  A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
+  lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`
+  ... (key_generate_request: `reads_job` is true for EVERY MOSS op, image_family_resource_plan.cpp:721, and
+  plan::key_loras for every op, :690). A VAE decode reads none of them: each new LoRA set, step count or CFG makes a
+  new decode key -- its "no variant yet" trace (~200 ms on the job's path) and then its unread symbols' range
+  records (each new extreme of a prompt length the decode never reads: about 2 ln n records per key in n jobs),
+  so MOSS's trace rate follows the job mix, never the store's fill. Safe (over-keying never answers a wrong plan)
+  but it is the gap P3's items wait on. DESIGN DIRECTION (research below): key what the replay READS, not what
+  it might -- the read set recorded by the trace itself (constructive/verifying traces: Mokhov, Mitchell, Peyton
+  Jones, "Build Systems a la Carte", ICFP 2018, and Shake's dynamic dependencies), not a hand list per op.
+  STATUS: research and design next; implementation follows (glucose held: build without deploy).
 **P3 READING 12-22 05:1x local (glucose on 75495ecd since 01:51, ~3.4 h, the held boot).** settle_checks 13,142,
 differences 0, refusals 0, errors 0; 0 discards on every op (snapshot record since 12-20 06:29Z) and 0 `template
 discarded` / 0 `[plan]` warning or error lines in this boot's log. Full traces per boot hour (h1 01:52-02:52, h2

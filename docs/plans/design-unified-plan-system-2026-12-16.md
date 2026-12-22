@@ -1960,6 +1960,11 @@ denoise_base. Defective: 2 runs in 553 --
   the cache holds it. LOW -- the device copy stays in the pool or band of the stage that first asked, for the
   process: one 256 KiB block a card, bounded, now said where it is made (no persistent-constant lifetime exists;
   a per-call upload instead would cost the MOSS bake hundreds of copies).
+  AUDIT (ce6cdf02, sonnet): the publication verified (transfer_prepared_tensor copies on the caller's current stream
+  through the pinned ring; synchronising that stream covers every chunk). MEDIUM -- it waited for the lane's whole
+  queue under the cache's global lock (once a card): FIXED, an event recorded behind the copy, only it waited for.
+  LOW -- a first build during a graph capture throws (an upload refuses capture): loud, and no capture-time first
+  call exists (callers: the text embedding, the bake's rotate_rows, both before any capture).
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op

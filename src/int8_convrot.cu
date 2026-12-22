@@ -27,6 +27,7 @@
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cuda_runtime.h>
@@ -663,7 +664,7 @@ const torch::Tensor& hadamard_regular(int64_t size, torch::Device device,
     const MetaAllocationTracePause unpooled;
     const plan::StageAllocationScope off_program(plan::StageAllocation::OffProgram);
     // (its values made on the host -- no kernel on any stage's stream -- then put on the device once; on a card the
-    //  upload's stream is synchronised BEFORE the matrix is published, so another lane's stream never reads it
+    //  upload is waited for BEFORE the matrix is published, so another lane's stream never reads it
     //  half-written (the cache is shared by every lane of the card). The device copy is one block a card, kept for
     //  the process: 256 KiB at the 256 group, in the pool or band of the stage that first asked.)
     const auto host = at::TensorOptions().dtype(torch::kFloat32);
@@ -676,7 +677,11 @@ const torch::Tensor& hadamard_regular(int64_t size, torch::Device device,
     h = (h / std::sqrt(static_cast<double>(size))).to(dtype).contiguous();
     if (device.is_cuda()) {
         h = transfer_prepared_tensor(h, device);
-        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
+        // (the copy alone waited for -- an event recorded behind it on the stream transfer_prepared_tensor used,
+        //  the thread's current one -- never the lane's whole queue under this lock)
+        at::cuda::CUDAEvent copied;
+        copied.record(at::cuda::getCurrentCUDAStream(device.index()));
+        copied.synchronize();
     } else if (!device.is_cpu()) {
         h = h.to(device);
     }

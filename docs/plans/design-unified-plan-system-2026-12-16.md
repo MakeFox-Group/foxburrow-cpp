@@ -1856,6 +1856,13 @@ denoise_base. Defective: 2 runs in 553 --
   library_workspace yet filed run-only. NEXT: find the preparing call (which use allocates activation-sized buffers
   at its prepare) and run it under StageAllocationScope(OffProgram) like the MOSS merge, its bytes then counted as
   the declared term they are.
+  FOUND: the burst's sizes are the UNet's CONVOLUTION WEIGHTS (1,843,200 = 320x320x3x3 fp16 ... 58,982,400 =
+  1280x2560x3x3), each made and freed in turn: the resident loader's finish packing them channels-last
+  (pack_sdxl_convolutions_channels_last, under LifetimeScope(Transient), so through the stage's execution pool)
+  when the UNet loads inside the denoise stage -- a new LoRA-baked master's first load, hence 47 runs of 81. The
+  plan declares those bytes (transient_load: the repack term) but the cursor filed them run-only. FIXED (generic):
+  ModelLoader's load runs under StageAllocationScope(OffProgram) -- every model load inside any stage is off the
+  traced program, counted `off_program` and filed PoolClass::Off, as the MOSS merge already was.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on

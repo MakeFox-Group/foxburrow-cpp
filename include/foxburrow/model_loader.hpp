@@ -19,6 +19,7 @@
 #include "foxburrow/module_load.hpp"       // restore_module_into_slot: a load's one weight slot (E29)
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/pcie_topology.hpp"
+#include "foxburrow/plan_offsets.hpp"     // StageAllocationScope: a load is off the program
 #include "foxburrow/residency.hpp"
 #include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/stage_bus.hpp"         // ComponentLoadScope
@@ -94,6 +95,11 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
 
     // 3. Billed as the load it is, named by the component itself (never the stage's model override).
     ComponentLoadScope _load(spec_.load_stage, spec_.load_name.empty() ? spec_.label : spec_.load_name);
+    // (a load inside a stage is outside the stage's traced program: its plan declares it (resident weights, the
+    //  transient load), never as program sites -- so its temporaries are counted off_program, the cursor untouched;
+    //  9.6 (c10'): the SDXL resident finish's channels-last pack, one conv-weight-sized temporary at a time, read as
+    //  denoise_base's 56.2 MiB run-only residual)
+    const plan::StageAllocationScope _off_program(plan::StageAllocation::OffProgram);
     const auto before = allocated_bytes_on(device);
     const auto t0 = clock::now();
 

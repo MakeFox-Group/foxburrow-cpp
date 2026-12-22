@@ -2907,6 +2907,8 @@ struct Arena::StageRegion {
     // for work outside any load, the merged DiT's publication), the allocation's lifetime and its size -- said on an
     // undeclared run's report, so each undeclared allocation is named, never guessed
     std::string off_program_by;
+    std::array<void*, 48> off_program_frames{};   // (the same allocation's native callers: ::backtrace, raw)
+    int off_program_depth = 0;
     Span span{};                     // the region block (empty: not made yet)
     cudaStream_t stream = nullptr;   // its stream: the first matched allocation's (the null stream is one)
     bool stream_set = false;
@@ -3017,6 +3019,8 @@ struct Arena::StageRegion {
                                              fb::lifetime_name(fb::LifetimeScope::current()),
                                              static_cast<double>(bytes) / 1048576.0);
             } catch (...) {}
+            // (as the run trace takes them: ::backtrace under the lock, primed at startup, resolved after it)
+            off_program_depth = ::backtrace(off_program_frames.data(), static_cast<int>(off_program_frames.size()));
         }
         peak = std::max<std::uint64_t>(peak, live);
     }
@@ -3117,12 +3121,32 @@ void Arena::end_region_locked_(StageRegion& r) noexcept {
     queue_region_report_locked_(release_region_locked_(r));
 }
 
+namespace {
+// A native return address as `module+offset` -- addr2line's address: an object's offset for a shared object or a
+// PIE, the address itself for a fixed-address executable (foxburrowd is ET_EXEC: an offset from its base named the
+// wrong functions, 12-22). ::dladdr: never under the arena's lock. Resolved offline by
+// tools/testset/plan_paths/run_trace_callers.py.
+std::string return_address_text(std::uintptr_t address) {
+    Dl_info info{};
+    if (::dladdr(reinterpret_cast<void*>(address), &info) == 0 || !info.dli_fname)
+        return fmt::format("?+{:#x}", address);
+    const char* name = std::strrchr(info.dli_fname, '/');
+    const bool fixed = info.dli_fbase && reinterpret_cast<const ElfW(Ehdr)*>(info.dli_fbase)->e_type == ET_EXEC;
+    return fmt::format("{}+{:#x}", name ? name + 1 : info.dli_fname,
+                       fixed ? address : address - reinterpret_cast<std::uintptr_t>(info.dli_fbase));
+}
+}  // namespace
+
 void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
     for (const auto& report : reports) {
-        // (a report whose line could not be made still feeds its proof)
+        // (a report whose line could not be made still feeds its proof; its callers resolved here, after the lock)
         if (!report.line.empty()) try {
-            if (report.error) spdlog::error("{}", report.line);
-            else spdlog::info("{}", report.line);
+            std::string callers;
+            for (const auto address : report.callers) callers += " " + return_address_text(address);
+            const auto line = callers.empty() ? report.line : report.line + " off_program_callers=[" + callers.substr(1)
+                                                                + "]";
+            if (report.error) spdlog::error("{}", line);
+            else spdlog::info("{}", line);
         } catch (...) {}
         if (report.proof_variant)
             foxburrow::plan::note_variant_run(report.proof_key, report.proof_variant, report.proof_defective,
@@ -3276,6 +3300,11 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     //  nothing, a merge's pool, proves nothing; a served one that walked any of it does, matched or not)
     const bool proves = c.matched || lost || r.failed || served;
     try {
+        // (an undeclared off-program peak's callers, as raw addresses: resolved when the report is said)
+        std::vector<std::uintptr_t> callers;
+        if (c.off_program_peak_bytes > terms.off_program)
+            for (int i = 0; i < r.off_program_depth; ++i)
+                callers.push_back(reinterpret_cast<std::uintptr_t>(r.off_program_frames[static_cast<std::size_t>(i)]));
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         foxburrow::plan::record_kept_run(*r.cursor, c, r.failed);
         return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
@@ -3317,7 +3346,8 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                 proves ? r.cursor->variant() : nullptr,
                 defective,
                 static_cast<std::size_t>(c.run_only_peak_bytes),
-                served && (defective || c.overdrawn != 0)};
+                served && (defective || c.overdrawn != 0),
+                std::move(callers)};
     } catch (...) {
         return {};
     }
@@ -3381,21 +3411,7 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
         std::unordered_map<std::uintptr_t, std::string> resolved;
         const auto resolve = [&resolved](std::uintptr_t address) -> const std::string& {
             if (const auto it = resolved.find(address); it != resolved.end()) return it->second;
-            Dl_info info{};
-            std::string text;
-            if (::dladdr(reinterpret_cast<void*>(address), &info) != 0 && info.dli_fname) {
-                const char* name = std::strrchr(info.dli_fname, '/');
-                // (addr2line's address: an object's offset for a shared object or a PIE, the address itself for a
-                //  fixed-address executable -- foxburrowd is ET_EXEC: an offset from its base named the wrong
-                //  functions, 12-22)
-                const bool fixed = info.dli_fbase &&
-                    reinterpret_cast<const ElfW(Ehdr)*>(info.dli_fbase)->e_type == ET_EXEC;
-                text = fmt::format("{}+{:#x}", name ? name + 1 : info.dli_fname,
-                                   fixed ? address : address - reinterpret_cast<std::uintptr_t>(info.dli_fbase));
-            } else {
-                text = fmt::format("?+{:#x}", address);
-            }
-            return resolved.emplace(address, std::move(text)).first->second;
+            return resolved.emplace(address, return_address_text(address)).first->second;
         };
         for (const auto& line : run_trace) {
             if (!line.starts_with("c ")) { out << line << '\n'; continue; }

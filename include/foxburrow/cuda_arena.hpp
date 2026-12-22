@@ -1789,6 +1789,8 @@ private:
         bool proof_defective = false;
         std::size_t proof_residual = 0;
         bool proof_revoke = false;   // (a SERVED run defective or past the residual it was funded with)
+        // (E35: an undeclared off-program peak's native callers, raw under the lock, resolved when said)
+        std::vector<std::uintptr_t> callers = {};
     };
     std::vector<RegionReport> region_reports_;   // (runs reported under the lock, said by its ReportingLock)
     // The arena lock of every path whose work may end a stage's region (a stage's close or retirement, an

@@ -1965,6 +1965,12 @@ denoise_base. Defective: 2 runs in 553 --
   queue under the cache's global lock (once a card): FIXED, an event recorded behind the copy, only it waited for.
   LOW -- a first build during a graph capture throws (an upload refuses capture): loud, and no capture-time first
   call exists (callers: the text embedding, the bake's rotate_rows, both before any capture).
+  DEPLOYED to glucose 12-22 01:43 (ce6cdf02) and 01:5x (75495ecd): moss_text_encode and moss_vae_decode run_only 0.0
+  in every run, loop_stops 0, conflicts 0; 0 discards, 0 failures. (c10') STANDING after tonight (12-21 20:00 ->
+  12-22 01:50), run-only peaks by op: rrdb 138 -> 0, denoise_base 56.2 -> 0 (an off-program load), denoise_hires
+  112.5 -> 0, ltx_text_encode 1,117 -> 0, moss_vae_decode 16 -> 0, moss_text_encode 7.4 -> 0; open: h3_text_encode
+  (73.6 in one run), h3_dit_sample (~5, 1 loop stop), h3_image_encode (~3.5) -- H3 runs a few an hour: read with
+  the caller lines at the next capture. Glucose now holds one boot (no capture) so P3's items can be read.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op

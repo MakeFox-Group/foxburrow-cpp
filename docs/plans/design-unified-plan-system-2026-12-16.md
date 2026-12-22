@@ -3062,6 +3062,15 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-21 22:5x local (glucose on 0cf29b2a, the op-named capture boot since 22:45).** settle_checks 4,538,
+differences 0, refusals 0, errors 0; discards 0 on every op in the snapshot record and 0 `template discarded` /
+`[plan]` warning or error lines in this boot's log. Template answers vs traces in the record: tagger 5,044 / 0,
+moss_dit_sample 3,872 / 65, vae_decode 1,853 / 1,771, vae_encode 558 / 394, moss_vae_decode 460 / 311, moss_text
+410 / 50, rrdb 178 / 156, moss_init_latent 138 / 67, denoise_base 45 / 61, denoise_hires 10 / 35, text_encode
+5 / 45, the H3 and LTX ops a few each. The 22:03-22:21 boot's 18 denoise refusals (`convolution geometry omitted`,
+the reverted channels-last change, all 18 jobs finished on other burrows) were runtime invariants, not plan
+discards or settle differences. No item closed: tonight's builds restarted glucose again; items 3, 4, 5, 8, 9, 11,
+12 wait for a boot that holds for hours.
 **P3 READING 12-21 21:2x local (glucose on 83386acb, the op-named capture boot since 20:56).** settle_checks 2,851,
 differences 0, refusals 0, errors 0; discards 0 on every op in the snapshot record since 12-20 06:29Z and 0
 `template discarded` / `[plan]` warning or error lines in this boot's log. Template share in the record: tagger 100%,

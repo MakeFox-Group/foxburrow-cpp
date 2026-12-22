@@ -44,10 +44,11 @@
 
 namespace foxburrow::plan::store {
 
-// A variant's serving proof (9f (B)): its regions' runs in SHADOW across every key it answered, on this build's
-// store -- runs that walked the program, those defective (a conflict, a loss, an unplanned put-back, a held range, a
-// failed region) and the largest residual run-only peak of a clean run. `revoked`: a served run was defective, so
-// the variant is back in shadow for this build. Kept with the variant, never in memory alone.
+// A variant's serving proof (9f (B)): its regions' runs (shadow or served) across every key it answered, on this
+// build's store -- runs that walked the program, those defective (a conflict, a loss, an unplanned put-back, a held
+// range, a failed region: record_kept_run's rule) and the largest residual run-only peak of a clean run.
+// `revoked`: a served run was defective, so the variant is back in shadow for this build. Kept with the variant,
+// never in memory alone.
 struct VariantProof {
     std::uint64_t runs = 0, defective = 0;
     std::uint64_t residual_max = 0;   // bytes
@@ -59,7 +60,7 @@ struct StoredVariant {
     std::vector<std::uint16_t> class_seen;
     std::vector<std::set<std::int64_t>> verified;
     std::string created_by;   // why the variant was made (VariantState::created_by)
-    VariantProof proof;
+    VariantProof proof = {};
 };
 struct StoredKey {
     bool exact_only = false;
@@ -75,6 +76,10 @@ void configure(const std::filesystem::path& cache_directory, int budget_gib);
 std::optional<StoredKey> load(const std::string& key);
 // Written in the background (the latest state per key wins).
 void save(const std::string& key, StoredKey state);
+// 9f (B): one region run added to the proof of a stored variant (named by its body's digest) of a key whose entry
+// is not in memory. Applied by the writer, never on the caller's thread: to the key's queued state when one waits,
+// else to its key file alone (no body read).
+void add_proof_run(const std::string& key, const std::string& digest, bool defective, std::uint64_t residual);
 
 // One key file (k/<digest>.key) with the bodies it names (beside it, in ../v): its key and state. Throws
 // naming what does not read, a body included. (plan_eval_bench's reader; load is the one that repairs.)
@@ -82,6 +87,9 @@ std::pair<std::string, StoredKey> read_file(const std::filesystem::path& path);
 
 // The serialised form of one variant, and back (a body's payload; also the tests' round trip).
 std::string encode_variant(const PlanVariant& variant);
+// A proof through a key file's variant record and back, as the store writes and reads it (the tests' round trip;
+// throws as the key file's reader refuses a proof that cannot be).
+VariantProof proof_round_trip(const VariantProof& proof);
 std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes);
 // A file's frame around a payload, and back (the tests'): `magic` is 4 characters. unframe throws naming
 // what is wrong (magic, format, length, checksum).

@@ -374,10 +374,6 @@ struct PlanOpStats {
     // (plan_each's requests of this op that a plan-pool thread answered, and that the asking thread did)
     std::uint64_t fanout_tasks = 0, fanout_inline = 0;
     std::size_t keys = 0, variants = 0;   // (the template keys of this op the cache holds now, their variants)
-    // 9f (B): those variants' serving proofs (store::VariantProof): variants with region runs, revoked variants, and
-    // their runs, defective runs and largest clean residual run-only peak (bytes)
-    std::size_t proof_variants = 0, proof_revoked = 0;
-    std::uint64_t proof_runs = 0, proof_defective = 0, proof_residual_max = 0;
     // (the answering variant's evaluation by phase, mean ms: values and guards, library uses without their
     //  preparation, replay, plans; what `answered` holds beyond their sum is variants tried that did not apply)
     std::array<double, 4> phase_mean_ms{};
@@ -402,6 +398,10 @@ struct PlanOpStats {
     //  trace over jobs' outcomes less "unbuilt" and "unprepared" (misses asked again). A probe refused
     //  (PlanProbeRefused, wherever thrown) is counted in `probes` only.)
     std::vector<std::pair<std::string, std::uint64_t>> probe_traces, job_outcomes, probe_outcomes;
+    // 9f (B): those variants' serving proofs (store::VariantProof): variants with region runs, revoked variants, and
+    // their runs, defective runs and largest clean residual run-only peak (bytes)
+    std::size_t proof_variants = 0, proof_revoked = 0;
+    std::uint64_t proof_runs = 0, proof_defective = 0, proof_residual_max = 0;
 };
 // For tests and the log: the cache's counts.
 // Published outputs checked against their plans' forecasts, per stage op tag: `misses` differed (or were

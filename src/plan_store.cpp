@@ -360,7 +360,7 @@ struct VariantRecord {
     std::vector<std::uint16_t> class_seen;
     std::string created_by;
     std::vector<std::set<std::int64_t>> verified;
-    VariantProof proof;
+    VariantProof proof = {};
 };
 struct KeyRecord {
     std::string key;
@@ -437,8 +437,12 @@ KeyRecord decode_key(std::string_view payload) {
         v.proof.runs = r.u64();
         v.proof.defective = r.u64();
         v.proof.residual_max = r.u64();
-        v.proof.revoked = r.u64() != 0;
+        const auto revoked = r.u64();
+        if (revoked > 1) throw std::runtime_error("a proof's revoked flag is not a flag");
+        v.proof.revoked = revoked != 0;
         if (v.proof.defective > v.proof.runs) throw std::runtime_error("a proof with more defective runs than runs");
+        if (v.proof.runs == 0 && (v.proof.revoked || v.proof.residual_max != 0))
+            throw std::runtime_error("a proof with no runs holds a verdict");
         k.variants.push_back(std::move(v));
     });
     if (!r.done()) throw std::runtime_error("trailing bytes");
@@ -446,6 +450,17 @@ KeyRecord decode_key(std::string_view payload) {
 }
 
 KeyRecord read_key_record(const std::filesystem::path& path) { return decode_key(unframe(kKeyMagic, read_whole(path))); }
+
+}  // namespace
+
+VariantProof proof_round_trip(const VariantProof& proof) {
+    KeyRecord record;
+    record.key = "proof";
+    record.variants.push_back(VariantRecord{std::string(64, '0'), {}, {}, "", {}, proof});
+    return decode_key(encode_key(record)).variants.at(0).proof;
+}
+
+namespace {
 
 // A body by its name, checked (frame, checksum, name, decode) and given its digest.
 std::shared_ptr<PlanVariant> read_body(const std::filesystem::path& dir, const std::string& digest) {
@@ -476,10 +491,21 @@ StoredVariant stored_variant(VariantRecord&& record, std::shared_ptr<PlanVariant
 
 // The background writer: the latest state per key. (Never destroyed: the detached writer may still be
 // waiting on them while static objects are torn down at exit.)
+struct ProofRun {
+    std::string digest;
+    bool defective = false;
+    std::uint64_t residual = 0;
+};
+void add_run(VariantProof& proof, const ProofRun& run) {
+    ++proof.runs;
+    if (run.defective) ++proof.defective;
+    else proof.residual_max = std::max(proof.residual_max, run.residual);
+}
 struct WriterState {
     std::mutex mu;
     std::condition_variable cv;
     std::map<std::string, StoredKey> pending;
+    std::map<std::string, std::vector<ProofRun>> proof_runs;   // (add_proof_run: keys with no queued state)
     bool boot_sweep = false;   // configure asks for one: the first thing the writer does
     bool started = false;
 };
@@ -654,6 +680,38 @@ void write_now(const std::string& key, const StoredKey& state) {
     if (cap != 0 && store_bytes > cap) sweep(dir, cap, true);
 }
 
+// (the writer's: runs added to a key file's own variant records -- the file read and written alone, its bodies
+//  never decoded; a key no longer stored, or a variant it no longer names, takes none)
+void add_proof_runs_to_file(const std::string& key, const std::vector<ProofRun>& runs) {
+    std::filesystem::path dir;
+    {
+        std::lock_guard lock(mu);
+        dir = directory;
+    }
+    if (dir.empty()) return;
+    const auto target = key_path(dir, key);
+    const auto lock = gc_lock(dir, LOCK_SH);
+    if (!lock.held()) throw std::runtime_error("cannot lock " + (dir / "gc.lock").string());
+    std::error_code missing;
+    if (!std::filesystem::exists(target, missing)) return;
+    auto record = read_key_record(target);
+    if (record.key != key) throw std::runtime_error("the key file holds another key");
+    bool changed = false;
+    for (const auto& run : runs)
+        for (auto& v : record.variants)
+            if (v.digest == run.digest) {
+                add_run(v.proof, run);
+                changed = true;
+            }
+    if (!changed) return;
+    const auto bytes = frame(kKeyMagic, encode_key(record));
+    const auto before = size_of(target);
+    const auto write = [&](std::ostream& out) { out.write(bytes.data(), static_cast<std::streamsize>(bytes.size())); };
+    publish_file(target, write, false);
+    store_bytes += bytes.size();
+    store_bytes -= std::min(store_bytes, before);
+}
+
 void writer() {
     auto& w = writer_state();
     for (;;) {
@@ -661,10 +719,22 @@ void writer() {
         bool boot = false;
         {
             std::unique_lock lock(w.mu);
-            w.cv.wait(lock, [&] { return w.boot_sweep || !w.pending.empty(); });
+            w.cv.wait(lock, [&] { return w.boot_sweep || !w.pending.empty() || !w.proof_runs.empty(); });
             if (w.boot_sweep) {
                 boot = true;
                 w.boot_sweep = false;
+            } else if (w.pending.empty()) {
+                auto it = w.proof_runs.begin();
+                auto runs = std::move(it->second);
+                const auto key = it->first;
+                w.proof_runs.erase(it);
+                lock.unlock();
+                try {
+                    add_proof_runs_to_file(key, runs);
+                } catch (const std::exception& e) {
+                    spdlog::warn("[plan-store] a proof's runs for a stored key were not written: {}", e.what());
+                }
+                continue;
             } else {
                 auto it = w.pending.begin();
                 job = {it->first, std::move(it->second)};
@@ -1168,7 +1238,32 @@ void save(const std::string& key, StoredKey state) {
     if (store_directory().empty()) return;
     auto& w = writer_state();
     std::lock_guard lock(w.mu);
+    // (runs queued for a key read from its file while it waited: carried into the state that replaces it)
+    if (const auto runs = w.proof_runs.find(key); runs != w.proof_runs.end()) {
+        for (const auto& run : runs->second)
+            for (auto& v : state.variants)
+                if (const auto* name = v.variant ? v.variant->stored_digest() : nullptr; name && *name == run.digest)
+                    add_run(v.proof, run);
+        w.proof_runs.erase(runs);
+    }
     w.pending.insert_or_assign(key, std::move(state));
+    wake_writer(w);
+}
+
+void add_proof_run(const std::string& key, const std::string& digest, bool defective, std::uint64_t residual) {
+    if (store_directory().empty()) return;
+    auto& w = writer_state();
+    std::lock_guard lock(w.mu);
+    const ProofRun run{digest, defective, residual};
+    if (const auto queued = w.pending.find(key); queued != w.pending.end()) {
+        for (auto& v : queued->second.variants)
+            if (const auto* name = v.variant ? v.variant->stored_digest() : nullptr; name && *name == digest) {
+                add_run(v.proof, run);
+                return;
+            }
+        return;   // (not in the state that will be written: a variant since discarded)
+    }
+    w.proof_runs[key].push_back(run);
     wake_writer(w);
 }
 

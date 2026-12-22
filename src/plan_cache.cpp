@@ -420,7 +420,7 @@ struct VariantState {
     // per symbol: an evaluation of the variant reads it (PlanVariant::read_symbols(true)); shared, as the variants
     // are copied out of the entry on every evaluation
     std::shared_ptr<const std::vector<bool>> read;
-    store::VariantProof proof;   // (9f (B): its regions' shadow runs, kept with it -- note_variant_run)
+    store::VariantProof proof = {};   // (9f (B): its regions' runs, kept with it -- note_variant_run)
 };
 constexpr std::size_t kCreatedByLimit = 240;
 VariantState variant_state(std::shared_ptr<const PlanVariant> variant, std::string created_by,
@@ -1220,29 +1220,23 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
             if (defective) ++proof.defective;
             else proof.residual_max = std::max<std::uint64_t>(proof.residual_max, residual);
         };
-        // (the entry in memory: its variant by address, the proof persisted with the entry's state)
+        const auto* digest = variant->stored_digest();
+        // (the entry in memory: its variant by address, or -- the entry forgotten and made again from the store
+        //  while the stage ran -- by its body's name; the proof persisted with the entry's state)
         if (const auto entry = Cache::instance().known_entry(key)) {
             std::lock_guard lock(entry->mu);
             for (auto& state : entry->variants) {
-                if (state.variant != variant) continue;
+                const auto* name = state.variant->stored_digest();
+                if (state.variant != variant && !(digest && name && *name == *digest)) continue;
                 add(state.proof);
                 persist(*entry, key);
                 return;
             }
-            return;   // (a variant the entry no longer holds -- discarded since: its proof goes with it)
+            if (entry->loaded) return;   // (a variant the entry no longer holds -- discarded: its proof goes with it)
         }
-        // (an entry forgotten in memory: its stored state, the variant by its body's name -- never memory-only)
-        const auto* digest = variant->stored_digest();
-        if (!digest) return;   // (never stored: a store that is off keeps no proof either, said at startup)
-        auto stored = store::load(key);
-        if (!stored) return;
-        for (auto& v : stored->variants) {
-            const auto* name = v.variant ? v.variant->stored_digest() : nullptr;
-            if (!name || *name != *digest) continue;
-            add(v.proof);
-            store::save(key, std::move(*stored));
-            return;
-        }
+        // (an entry not in memory: the run queued for the store's writer, the variant by its body's name -- never
+        //  memory-only, never a read on this thread)
+        if (digest) store::add_proof_run(key, *digest, defective, residual);
     } catch (const std::exception& e) {
         try {
             spdlog::warn("[plan-proof] {}: a run's proof could not be recorded: {}", key, e.what());

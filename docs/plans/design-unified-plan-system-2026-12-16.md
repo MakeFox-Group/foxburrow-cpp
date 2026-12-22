@@ -2012,6 +2012,18 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   forgotten in memory through its stored key, the variant by its body's digest -- the cache's locks and the store's
   reads never under the arena's. The offsets source and the cursor carry the template key (attach_stage_offsets).
   GET /plan per op: `proof` {variants, revoked, runs, defective, residual_max_mib}. Not deployed (P3's boot held).
+  AUDIT (65b934f4, sonnet) -- the build confirmed its CRITICAL (exit 1): FIXED all. CRITICAL -- PlanOpStats' new
+  members broke its positional initializer: moved to the struct's end. HIGH -- regions that walked no program (a
+  merge's pool, a lost start: record_kept_run's own exclusion) counted as clean runs, inflating n: now only regions
+  that matched. MEDIUM -- an entry forgotten and reloaded while the stage ran holds new variant objects: matched by
+  the body's digest too, the store fallback only for an entry not loaded. MEDIUM x2 -- the fallback read every body
+  on the retiring thread and raced the writer's queue: replaced by store::add_proof_run -- the run added to the
+  key's queued state if one waits, else queued for the WRITER, which adds it to the key file alone (no body read);
+  a state saved meanwhile carries the queued runs. MEDIUM -- missing initializers under -Werror (confirmed by the
+  build): default member initializers. LOW -- the decoder accepted a revoked flag of any value and a verdict with
+  no runs, untested: refused, and plan_rules_check's store form round-trips a proof and the three refusals.
+  LOW (kept) -- a proof run rides its region report, flushed at the arena's next retirement; one key file write
+  per region run (coalesced while the writer is busy). Rebuilt: exit 0.
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

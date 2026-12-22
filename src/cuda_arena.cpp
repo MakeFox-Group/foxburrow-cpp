@@ -3230,7 +3230,11 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                 //  and a measured one's measurement; an unplanned one -- another site's instance holding it: a
                 //  kernel's workspace, unmatched -- neither; a lost cursor or a failed region is a defect either
                 //  way)
-                (!r.shadow && c.conflicts != 0) || lost || r.failed, r.cursor->template_key(), r.cursor->variant(),
+                (!r.shadow && c.conflicts != 0) || lost || r.failed,
+                // (a run for the proof only where the region walked the program -- record_kept_run's own rule: a
+                //  merge's pool or a lost start matched nothing and proves nothing)
+                c.matched ? r.cursor->template_key() : std::string(),
+                c.matched ? r.cursor->variant() : nullptr,
                 c.conflicts || c.lost || c.unplanned || c.held || r.failed,
                 static_cast<std::size_t>(c.run_only_peak_bytes)};
     } catch (...) {

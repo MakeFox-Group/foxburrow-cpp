@@ -1784,8 +1784,8 @@ private:
         bool error = false;   // (a lost cursor, a conflict or a failed region: a defect, logged at error)
         // (9f (B): the run for its variant's serving proof, recorded with the line AFTER the lock -- the cache's
         //  locks and the store's reads never under the arena's)
-        std::string proof_key;
-        std::shared_ptr<const foxburrow::plan::PlanVariant> proof_variant;
+        std::string proof_key = {};
+        std::shared_ptr<const foxburrow::plan::PlanVariant> proof_variant = {};
         bool proof_defective = false;
         std::size_t proof_residual = 0;
     };

@@ -1,7 +1,7 @@
 // plan_rules_check — §12's unit tests of the plan system (design-unified-plan-system-2026-12-16.md §12, P4a-c).
 //
 //   plan_rules_check [--seed N] [--trials T] [--only SUBSTRING] [--operators]
-//   (--only rebound: the rebound-weight case alone)
+//   (--only rebound / --only store: the rebound-weight case / the store's form alone)
 //
 // --operators: prints every operator the selected cases run (name, inputs, outputs as RecordFunction hands them
 // to an observer), to see what a rule is given.
@@ -1222,6 +1222,21 @@ void check_store_form() {
     refused("another kind's magic", "not a FBPK file", [&] { (void)plan::store::unframe("FBPK", framed); });
     refused("a cut file", "length", [&] { (void)plan::store::unframe("FBPV", framed.substr(0, framed.size() - 1)); });
     refused("another format", "format", [&] { auto f = framed; f[4] ^= 1; (void)plan::store::unframe("FBPV", f); });
+    // (9f (B): a variant's serving proof through its key record and back, and the records the reader refuses)
+    {
+        const plan::store::VariantProof proof{12345, 6, std::uint64_t(3) << 33, true};
+        const auto back = plan::store::proof_round_trip(proof);
+        if (back.runs != proof.runs || back.defective != proof.defective || back.residual_max != proof.residual_max ||
+            back.revoked != proof.revoked)
+            fail("store form: a variant's proof does not read back");
+        const auto empty = plan::store::proof_round_trip({});
+        if (empty.runs || empty.defective || empty.residual_max || empty.revoked)
+            fail("store form: an empty proof does not read back empty");
+        refused("more defective runs than runs", "more defective",
+                [&] { (void)plan::store::proof_round_trip({2, 3, 0, false}); });
+        refused("a verdict with no runs", "no runs", [&] { (void)plan::store::proof_round_trip({0, 0, 0, true}); });
+        refused("a residual with no runs", "no runs", [&] { (void)plan::store::proof_round_trip({0, 0, 1, false}); });
+    }
     try {
         plan::PlanTrace trace("input", 64, false);
         const auto rows = trace.declare({"rows", 2, 4096}, 48);
@@ -1729,8 +1744,9 @@ int main(int argc, char** argv) {
         foxburrow::install_meta_operator_planning();
         foxburrow::initialize_lora_preparation_planner();
         torch::NoGradGuard no_grad;
-        if (only == "rebound") {   // (the rebound-weight case alone: a quick proof before a build reaches a card)
-            check_rebound_weight();
+        if (only == "rebound" || only == "store") {   // (one quick check alone, before a build reaches a card)
+            if (only == "rebound") check_rebound_weight();
+            else check_store_form();
             if (observer) at::removeCallback(*observer);
             std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
             return failures ? 1 : 0;

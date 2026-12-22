@@ -3288,6 +3288,20 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-22 05:1x local (glucose on 75495ecd since 01:51, ~3.4 h, the held boot).** settle_checks 13,142,
+differences 0, refusals 0, errors 0; 0 discards on every op (snapshot record since 12-20 06:29Z) and 0 `template
+discarded` / 0 `[plan]` warning or error lines in this boot's log. Full traces per boot hour (h1 01:52-02:52, h2
+-03:52, h3 03:52-05:1x, ~1.4 h): vae_decode 638 / 618 / 226, moss_vae_decode 419 / 337 / 397, vae_encode 168 / 57 /
+60, rrdb 100 / 76 / 79, moss_init_latent 78 / 68 / 50, moss_text_encode 72 / 70 / 58, moss_dit_sample 72 / 77 / 60,
+denoise_base 41 / 18 / 11, denoise_hires 23 / 8 / 13, text_encode 23 / 19 / 14, moss_hires_encode 40 / 18 / 40.
+SDXL vae_decode, vae_encode and denoise_base fall (the cold store filling); the MOSS ops and rrdb hold near flat, their
+last-hour kinds R3 coverage ("a symbol's range" 193 of moss_vae_decode's, "a division entry") and "periodic check"
+(vae_decode 127 of 152 in the last hour: the periodic re-check, not a coverage gap). The early-morning traffic fall
+(fleet done30m 382 -> 244) confounds raw rates, so the next reading divides traces by runs. Template share: tagger
+100%, moss_dit_sample 98%, moss_text_encode 89%, moss_init_latent 73%, moss_vae_decode 64%, ltx_text_encode 64%,
+gemma4_vision 54%, vae_encode 51%, vae_decode 50%, denoise_base 49%, rrdb 44%, text_encode 7%. No item closed:
+items 3, 4, 5, 8, 9, 11, 12 show 0 discards but their trace rates have not settled (MOSS/rrdb R3 "symbol's range"
+still the leading kind). The boot stays held.
 **P3 READING 12-22 03:1x local (glucose on 75495ecd since 01:51, 80 min, the held boot).** settle_checks 6,362,
 differences 0, refusals 0, errors 0; discards 0 on every op in the snapshot record and 0 `template discarded` / 0
 `[plan]` warning or error lines in this boot's log. The boot's store is NEW (each build id its own store), so its

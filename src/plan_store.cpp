@@ -503,6 +503,14 @@ void merge_runs(VariantProof& proof, const VariantProof& queued) {
     proof.residual_max = std::max(proof.residual_max, queued.residual_max);
 }
 using QueuedRuns = std::map<std::string, VariantProof>;   // body digest -> its runs since queued
+// (held by load from its read of a key file to its fold of that key's queued runs, and by the writer from taking a
+//  key's queued runs to writing them into its file: neither sees the other half done -- a load that read the file
+//  without runs the writer had taken but not yet written would have saved a state without them over the writer's;
+//  taken before the writer state's lock wherever both are held)
+std::mutex& proof_file_mu() {
+    static std::mutex m;
+    return m;
+}
 struct WriterState {
     std::mutex mu;
     std::condition_variable cv;
@@ -725,6 +733,11 @@ void writer() {
                 boot = true;
                 w.boot_sweep = false;
             } else if (w.pending.empty()) {
+                // (the file mutex first, then this lock again: the runs taken and written as one step)
+                lock.unlock();
+                std::lock_guard file_lock(proof_file_mu());
+                lock.lock();
+                if (w.proof_runs.empty()) continue;   // (a load took them meanwhile)
                 auto it = w.proof_runs.begin();
                 auto runs = std::move(it->second);
                 const auto key = it->first;
@@ -1163,6 +1176,8 @@ void configure(const std::filesystem::path& cache_directory, int budget_gib) {
 std::optional<StoredKey> load(const std::string& key) {
     const auto dir = store_directory();
     if (dir.empty()) return std::nullopt;
+    // (the file read and the fold of its queued proof runs as one step against the writer's: proof_file_mu)
+    std::unique_lock file_lock(proof_file_mu());
     const auto path = key_path(dir, key);
     StoredKey state;
     bool dropped = false;

@@ -2033,6 +2033,10 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   (the writer is one thread; bounded per key now); a process exit before the writer's turn loses the queued runs
   (as any state not yet written); two processes sharing a store merge no proof runs between them (one process a
   store on every burrow).
+  (Read before the audit returned:) one interleaving remained -- the writer takes a key's queued runs and, before
+  its file write, a load reads the file without them and finds the queue empty: its state, saved, would overwrite
+  the writer's runs. FIXED: a store mutex (proof_file_mu) held by load from its file read to its fold and by the
+  writer from taking a key's runs to writing them, taken before the writer state's lock wherever both are held.
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

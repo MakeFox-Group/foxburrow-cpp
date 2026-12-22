@@ -2681,6 +2681,10 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
             if (text) {
                 pipeline.impl_->text = shape_text(text_config_of(prepared.bundle.text_encoder));
                 (void)restore_module_from_host(*pipeline.impl_->text, text_master->weights, torch::kMeta, dtype);
+                // (the embedding table the run gathers its rows from: the plan gathers the same ones, its
+                //  inputs at the token count -- Qwen35TextEncoderImpl::embed)
+                pipeline.impl_->text->set_embedding_source(
+                    std::shared_ptr<const Weights>(text_master, &text_master->weights));
             }
             if (denoise) {
                 pipeline.impl_->dit = shape_dit(dit_config);

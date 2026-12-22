@@ -531,8 +531,16 @@ at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string
         throw std::invalid_argument("fb::interpolate: align_corners is for bilinear and bicubic only");
     const auto values = traced_values(size);
     if (mode == "nearest") {
+        // (the CUDA kernel's own input copy, made here on both sides so the plan holds it: UpSampleNearest2d.cu's
+        //  channels-last path takes input.contiguous(ChannelsLast) when the input suggests channels-last and has
+        //  4+ channels, else input.contiguous() -- a narrowed NCHW strip copied inside the kernel, a temporary the
+        //  Meta kernel never makes; 9.6 (c10'): moss_vae_decode's upsample_rows, ~600 run-only copies a decode.
+        //  Already dense in that format: no copy, here or in the kernel)
+        const bool channels_last = fb::suggest_memory_format(t) == at::MemoryFormat::ChannelsLast &&
+                                   fb::rank(t) == 4 && fb::dim(t, 1) >= 4;
+        const auto input = channels_last ? t.contiguous(at::MemoryFormat::ChannelsLast) : t.contiguous();
         stash_all({"aten::upsample_nearest2d"}, size);
-        return at::upsample_nearest2d(t, values, std::nullopt, std::nullopt);
+        return at::upsample_nearest2d(input, values, std::nullopt, std::nullopt);
     }
     if (mode == "bilinear") {
         if (antialias) {

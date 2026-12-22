@@ -18,6 +18,7 @@
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/weights.hpp"
 
+#include <ranges>
 #include <cmath>
 #include <stdexcept>
 
@@ -172,17 +173,10 @@ torch::Tensor Qwen35TextEncoderImpl::embed(const std::vector<int64_t>& ids, cons
     // (a plain exception, never a c10::Error, which a withdrawn job's runner reads as the card's)
     if (tokens.traced_value() != static_cast<int64_t>(ids.size()))
         throw std::logic_error("Qwen3.5 token count differs from its ids");
-    if (device.is_meta()) {
-        if (config.representation == "I8" || config.representation == "W4A8") {
-            // The gathered INT8 rows and scales upload, then dequantise in fp32.
-            auto rows = fb::empty({tokens, config.hidden}, torch::TensorOptions().device(device).dtype(torch::kInt8));
-            auto scales = fb::empty({tokens, 1}, torch::TensorOptions().device(device).dtype(torch::kFloat32));
-            auto wide = fb::empty({tokens, config.hidden}, torch::TensorOptions().device(device).dtype(torch::kFloat32));
-            auto rotated = fb::empty({tokens, config.hidden}, wide.options());
-            return fb::empty({tokens, config.hidden}, torch::TensorOptions().device(device).dtype(dtype));
-        }
-        return fb::empty({tokens, config.hidden}, torch::TensorOptions().device(device).dtype(dtype));
-    }
+    // (one path on both sides: the rows gathered on the host, ARRIVING as the stage's inputs (fb::prepared_input:
+    //  the plan's meta_input at the token count, the run's upload into its input sites), then the same
+    //  dequantisation -- the plan once imitated it with five allocations of its own, which the card's path did not
+    //  make in that order or kind: moss_text_encode's run-only residual and its loop stops, 9.6 (c10'))
     if (!embedding_) throw std::logic_error("Qwen3.5 text encoder has no embedding source");
     const auto* table = embedding_->get("embed_tokens.weight");
     if (!table || !table->defined()) throw std::logic_error("Qwen3.5 master has no embedding table");
@@ -193,14 +187,18 @@ torch::Tensor Qwen35TextEncoderImpl::embed(const std::vector<int64_t>& ids, cons
     const auto index = torch::from_blob(const_cast<int64_t*>(ids.data()), {static_cast<int64_t>(ids.size())},
                                         torch::TensorOptions().dtype(torch::kInt64));
     auto rows = table->index_select(0, index);
+    const plan::Dim hidden(fb::weight_sizes(*table).at(1));
     if (rows.scalar_type() == torch::kInt8) {
         const auto* scale = embedding_->get("embed_tokens.weight_scale");
         if (!scale || !scale->defined()) throw std::logic_error("Qwen3.5 INT8 embedding has no scale");
         auto scales = scale->index_select(0, index);
-        return int8cr::dequantize_weight(transfer_prepared_tensor(rows, device),
-                                         transfer_prepared_tensor(scales, device), int8cr::kGroupSize, dtype);
+        // (the gathered scales' sizes: the token count, then the table's own trailing sizes)
+        plan::Shape scale_sizes{tokens};
+        for (const auto size : fb::weight_sizes(*scale) | std::views::drop(1)) scale_sizes.emplace_back(size);
+        return int8cr::dequantize_weight(fb::prepared_input(rows, device, {tokens, hidden}),
+                                         fb::prepared_input(scales, device, scale_sizes), int8cr::kGroupSize, dtype);
     }
-    return transfer_prepared_tensor(rows, device).to(dtype);
+    return fb::prepared_input(rows, device, {tokens, hidden}).to(dtype);
 }
 
 torch::Tensor Qwen35TextEncoderImpl::encode(const std::vector<int64_t>& ids, const plan::Dim& tokens,

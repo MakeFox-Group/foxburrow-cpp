@@ -1911,6 +1911,30 @@ denoise_base. Defective: 2 runs in 553 --
   encode) -- foxburrowd is a fixed-address executable (ET_EXEC, `file`: "LSB executable"), whose addresses
   addr2line takes as they are, while the resolver wrote them less the object's base as for a shared object.
   FIXED: an ET_EXEC object's frames written as addresses (the ELF header at dli_fbase read for its type).
+  READ BY CALLER (capture 13, 12-22 01:03-01:18): moss_vae_decode's run-only -- 608 a decode, up to 9 MiB -- all from
+  `upsample_rows` (flux2_vae.cpp, the row-streamed decoder): per strip, after the upsample's output, an `aten::empty`
+  of a QUARTER its size made and freed at once, before the conv's own contiguous copy (matched). It is the source
+  rows' copy INSIDE the CUDA nearest-upsample kernel: PyTorch aten/src/ATen/native/cuda/UpSampleNearest2d.cu
+  (main), upsample_nearest2d_out_cuda_template -- channels-last path `input_.contiguous(ChannelsLast)` when the
+  input suggests channels-last, 4+ channels and a channels-last output; else `Tensor input = input_.contiguous();`
+  (and a non-contiguous output's temporary + copy back). A strip narrowed along H of an NCHW tensor is not
+  contiguous: copied there; the Meta kernel copies nothing, so the plan never held it. FIXED (generic, every
+  caller): fb::interpolate's nearest path makes that same decision itself, on both sides -- the plan traces the
+  copy, the card's kernel then finds its input dense. To check by the same reading: bilinear / bicubic (bicubic's
+  CUDA forward copies nothing: read for (c10)); the output side (a non-contiguous `out` never passed here).
+  moss_text_encode's residual: allocations made in MossPipeline::stage_text_encode itself (mm, mul, add,
+  empty_strided: 1-8 MiB) with 2 loop_stops a run -- read next.
+  READ (moss_text_encode, the plan-store-off capture's traced plan beside its run): the plan's embedding was an
+  IMITATION on Meta (Qwen35TextEncoderImpl::embed: five allocations -- int8 rows, scales, fp32 "wide", fp32
+  "rotated", the output) while the card gathered the rows on the host, uploaded rows and scales and ran
+  int8cr::dequantize_weight (to(float), mul, the Hadamard mm, to(dtype)): other kinds, another order, the uploads
+  program allocations, and the packed context unmatched before the first match. dequantize_weight read its sizes as
+  a weight's (fb::weight_sizes) -- a gathered embedding's row count is a symbol, so the plan could not run it.
+  FIXED (one path): dequantize_weight reads its sizes as traced code does (fb::dim / fb::reshape -- constants for a
+  weight, unchanged); embed gathers the rows on the host on BOTH sides and declares rows and scales as the stage's
+  inputs (fb::prepared_input: meta_input at the token count / the run's arriving input), then the same
+  dequantisation; the MOSS planning replay gives its shape text encoder the prepared embedding table
+  (set_embedding_source, an aliasing pointer on the master). The imitation removed.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op

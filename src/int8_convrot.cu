@@ -667,16 +667,17 @@ torch::Tensor dequantize_weight(const torch::Tensor& weight_i8,
                                 const torch::Tensor& weight_scale,
                                 int64_t group_size, c10::ScalarType dtype) {
     TORCH_CHECK(weight_i8.dim() == 2, "int8-convrot: weight must be [N, K]");
-    const auto stored = fb::weight_sizes(weight_i8);
-    const int64_t N = stored[0], K = stored[1];
-    TORCH_CHECK(K % group_size == 0,
-                "int8-convrot: K ", K, " not divisible by group size ", group_size);
+    // (the sizes as traced code reads them: a weight's are constants, an embedding's gathered rows a symbol in
+    //  the token count -- one dequantisation for both, so a plan's trace makes what the card makes; 9.6 (c10'))
+    const auto N = fb::dim(weight_i8, 0), K = fb::dim(weight_i8, 1);
+    TORCH_CHECK(K.value() % group_size == 0,
+                "int8-convrot: K ", K.value(), " not divisible by group size ", group_size);
     auto w = weight_i8.to(torch::kFloat32) *
-             weight_scale.to(torch::kFloat32).reshape({N, 1}).to(weight_i8.device());
+             fb::reshape(weight_scale.to(torch::kFloat32), {N, plan::Dim(1)}).to(weight_i8.device());
     // R is symmetric, so rotating again returns the original basis.
     const auto& h = hadamard_regular(group_size, weight_i8.device(), torch::kFloat32);
-    return fb::matmul(w.reshape({N, K / group_size, group_size}), h)
-               .reshape({N, K}).to(dtype);
+    return fb::reshape(fb::matmul(fb::reshape(w, {N, K / plan::Dim(group_size), plan::Dim(group_size)}), h),
+                       {N, K}).to(dtype);
 }
 
 

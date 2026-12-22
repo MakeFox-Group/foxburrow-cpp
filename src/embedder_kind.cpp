@@ -96,11 +96,13 @@ StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepa
                     const MetaAllocationTracePause unpooled;
                     tower = shape_tower();
                 }
-                MetaAllocationTraceScope weights(512);
-                const auto loaded = restore_module_from_host(*tower, *source, torch::kMeta, c10::kBFloat16);
+                LoadStats loaded;
+                const auto weights = measure_meta_load(
+                    [&] { loaded = restore_module_from_host(*tower, *source, torch::kMeta, c10::kBFloat16); });
                 if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
                     throw std::logic_error("vision tower prepared source does not match its module");
-                plan.resident_weights_bytes = weights.live_bytes();
+                plan.resident_weights_bytes = weights.live;
+                plan.transient_load_bytes = weights.transient();
             }
             plan.initial_h2d_bytes = source->bytes();
             return std::vector<plan::PlanDraft>{

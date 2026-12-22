@@ -117,6 +117,21 @@ public:
 private:
     std::shared_ptr<MetaAllocationTraceState> previous_, state_;
 };
+// A component's load measured on Meta in its own simulation (its own MetaAllocationTraceScope: never the stage
+// program's sites), at the device tensor alignment: what it keeps (`live`: its resident weights), its peak, and the
+// bytes it allocated. `transient()` is its scratch past what it keeps -- a dtype conversion's temporary, a packing
+// copy -- which a load inside a stage holds in the stage's pool beside its program: every family declares it as
+// transient_load_bytes (E35: families that kept only `live` ran their loads' scratch undeclared).
+struct MetaLoadMeasure {
+    std::size_t live = 0, peak = 0, allocated = 0;
+    std::size_t transient() const noexcept { return peak > live ? peak - live : 0; }
+};
+template <class Load>
+MetaLoadMeasure measure_meta_load(Load&& load) {
+    MetaAllocationTraceScope scope(512);
+    std::forward<Load>(load)();
+    return {scope.live_bytes(), scope.peak_bytes(), scope.allocated_bytes()};
+}
 // Descriptor-only library queries allocate Meta descriptors, not GPU storage.
 class MetaAllocationTracePause {
 public:

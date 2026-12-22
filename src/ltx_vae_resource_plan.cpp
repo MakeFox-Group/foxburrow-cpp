@@ -19,11 +19,13 @@ LtxVaeShape ltx_vae_shape(const ModelSource& source, c10::ScalarType dtype) {
     const auto weights = ltx_vae_host_weights(source, dtype);
     LtxVaeShape shape;
     { ShapeModuleConstructionScope shapes; shape.model = LtxVideoVAE(); }
-    MetaAllocationTraceScope trace(512);
-    const auto loaded = restore_module_from_host(*shape.model, weights, torch::kMeta, dtype);
+    LoadStats loaded;
+    const auto measured = measure_meta_load(
+        [&] { loaded = restore_module_from_host(*shape.model, weights, torch::kMeta, dtype); });
     FB_CHECK_REASON(loaded.missing.empty() && loaded.shape_mismatches.empty(), ::foxburrow::ErrorReason::ModelUnusable,
                     "LTX VAE prepared storage does not match its module");
-    shape.resident = trace.live_bytes();
+    shape.resident = measured.live;
+    shape.transient = measured.transient();
     return shape;
 }
 
@@ -52,6 +54,7 @@ plan::PlanDraft ltx_vae_plan_draft(const LtxVaeShape& shape, const Gpu& card, co
     plan.representation = encode ? "ltx-vae-encode" : "ltx-vae-decode";
     plan.resident_weights_bytes = shape.resident;
     plan.initial_h2d_bytes = shape.resident;
+    plan.transient_load_bytes = shape.transient;
     plan.tile_width = tiling.tile; plan.tile_height = tiling.tile; plan.tile_frames = tiling.frames;
     MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
     MetaAllocationTraceScope trace(512, true);

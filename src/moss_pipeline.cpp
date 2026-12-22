@@ -2517,8 +2517,10 @@ std::vector<ContentKey> MossPipeline::plan_components(const Stage& stage, const 
 // key's layouts, measured once by the first candidate's trace and read by the others (plan item 2.4-c).
 struct MossPipeline::PlanMeasurement {
     std::once_flag made;
-    std::size_t text_resident = 0, text_upload = 0;
-    std::size_t dit_resident = 0, dit_upload = 0, dit_blocks = 0, dit_block_upload = 0;
+    // (each load's transient: measure_meta_load's scratch past what the restore keeps -- the pool's while the load
+    //  runs in the stage: the plan's transient_load_bytes, E35)
+    std::size_t text_resident = 0, text_upload = 0, text_transient = 0;
+    std::size_t dit_resident = 0, dit_upload = 0, dit_blocks = 0, dit_block_upload = 0, dit_transient = 0;
     std::size_t vae_resident = 0, vae_upload = 0;
     MossDitConfig dit_config;
     std::vector<StreamingLayoutPlan> block_layouts;
@@ -2577,22 +2579,25 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     // measurement (`measured`), the first to ask making it and the others waiting for it.
     PlanMeasurement own_measurement;
     auto& measurement = measured ? *measured : own_measurement;
-    auto& [made, text_resident, text_upload, dit_resident, dit_upload, dit_blocks, dit_block_upload, vae_resident,
-           vae_upload, dit_config, block_layouts] = measurement;
+    auto& [made, text_resident, text_upload, text_transient, dit_resident, dit_upload, dit_blocks, dit_block_upload,
+           dit_transient, vae_resident, vae_upload, dit_config, block_layouts] = measurement;
     std::call_once(made, [&] {
         // (from nothing: a throw leaves the flag unset, and the candidate that asks next measures again)
-        text_resident = text_upload = dit_resident = dit_upload = dit_blocks = dit_block_upload = 0;
+        text_resident = text_upload = text_transient = 0;
+        dit_resident = dit_upload = dit_blocks = dit_block_upload = dit_transient = 0;
         vae_resident = vae_upload = 0;
         block_layouts.clear();
         dit_config = {};
         const plan::PlanTracePause untraced;
         if (text) {
-            MetaAllocationTraceScope weights(512);
             auto shape = shape_text(text_config_of(prepared.bundle.text_encoder));
-            const auto loaded = restore_module_from_host(*shape, text_master->weights, torch::kMeta, dtype);
+            LoadStats loaded;
+            const auto weights = measure_meta_load(
+                [&] { loaded = restore_module_from_host(*shape, text_master->weights, torch::kMeta, dtype); });
             if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
                 throw std::logic_error("MOSS text master does not match its module");
-            text_resident = weights.live_bytes();
+            text_resident = weights.live;
+            text_transient = weights.transient();
             text_upload = text_master->weights.bytes_under("") - text_master->weights.bytes_under("embed_tokens.");
         }
         if (denoise) {
@@ -2605,12 +2610,14 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
                         throw std::runtime_error("MOSS config: [moss] uncond_skip_layers / edit_uncond_skip_layers block " +
                                                  std::to_string(layer) + " is outside the DiT's " +
                                                  std::to_string(dit_config.layers) + " blocks");
-            MetaAllocationTraceScope weights(512);
             auto shape = shape_dit(dit_config);
-            const auto loaded = restore_module_from_host(*shape, dit_master->weights, torch::kMeta, dtype);
+            LoadStats loaded;
+            const auto weights = measure_meta_load(
+                [&] { loaded = restore_module_from_host(*shape, dit_master->weights, torch::kMeta, dtype); });
             if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
                 throw std::logic_error("MOSS DiT master does not match its module");
-            dit_resident = weights.live_bytes();
+            dit_resident = weights.live;
+            dit_transient = weights.transient();
             dit_upload = dit_master->weights.bytes_under("");
             dit_block_upload = dit_master->weights.bytes_under("layers.");
             for (std::size_t index = 0; index < shape->layers->size(); ++index) {
@@ -2649,10 +2656,12 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         if (text) {
             plan.resident_weights_bytes = text_resident;
             plan.initial_h2d_bytes = text_upload;
+            plan.transient_load_bytes = text_transient;
         }
         if (denoise) {
             plan.resident_weights_bytes = dit_resident;
             plan.initial_h2d_bytes = dit_upload;
+            plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes, dit_transient);
             if (factors) {
                 // Factors upload per stage, to fold on the card at run time or
                 // to merge as the DiT loads: the replay's trace prices the fold's

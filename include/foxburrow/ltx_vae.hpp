@@ -172,7 +172,7 @@ TORCH_MODULE(LtxVideoVAE);
 // is traced): the module and its resident bytes.
 struct LtxVaeShape {
     LtxVideoVAE model{nullptr};
-    std::size_t resident = 0;
+    std::size_t resident = 0, transient = 0;   // (its load's measure_meta_load: kept, and scratch past it)
 };
 LtxVaeShape ltx_vae_shape(const ModelSource& source, c10::ScalarType dtype);
 // A decode's tiling candidates for `latent` ([1, T, 128, h, w], the job's: plain arithmetic per job, §5.2a), the

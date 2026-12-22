@@ -37,12 +37,14 @@ StageResourcePlan bgremover_resource_plan(const std::shared_ptr<ModelBase>& prep
                 ShapeModuleConstructionScope shapes;
                 metadata = BiRefNet();
             }
-            MetaAllocationTraceScope weights(512);
-            const auto loaded = restore_module_from_host(*metadata, *source, torch::kMeta, c10::kHalf);
+            LoadStats loaded;
+            const auto weights = measure_meta_load(
+                [&] { loaded = restore_module_from_host(*metadata, *source, torch::kMeta, c10::kHalf); });
             FB_CHECK_REASON(loaded.missing.empty() && loaded.shape_mismatches.empty(),
                             ::foxburrow::ErrorReason::ModelUnusable,
                             "BiRefNet prepared source does not match its module");
-            plan.resident_weights_bytes = weights.live_bytes();
+            plan.resident_weights_bytes = weights.live;
+            plan.transient_load_bytes = weights.transient();
         }
         metadata->eval();
         plan.initial_h2d_bytes = source->bytes();

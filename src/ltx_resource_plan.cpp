@@ -40,11 +40,10 @@ ContentKey component_key(const Stage& stage, const std::string& payload,
 // The resident load of a model's weights, measured on Meta.
 template <class Load>
 void measure_load(StageResourcePlan& plan, Load&& load) {
-    MetaAllocationTraceScope weights(512);
-    load();
-    plan.resident_weights_bytes = weights.live_bytes();
-    plan.transient_load_bytes = weights.peak_bytes() - weights.live_bytes();
-    plan.initial_h2d_bytes = weights.allocated_bytes();
+    const auto weights = measure_meta_load(std::forward<Load>(load));
+    plan.resident_weights_bytes = weights.live;
+    plan.transient_load_bytes = weights.transient();
+    plan.initial_h2d_bytes = weights.allocated;
 }
 
 // `positive`, `negative`: the prompts as the trace reads them (Meta stand-ins at the template's sizes).

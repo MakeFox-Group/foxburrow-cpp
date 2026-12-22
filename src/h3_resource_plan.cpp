@@ -102,11 +102,11 @@ void identify(StageResourcePlan& plan, const Stage& stage, const PreparedGenerat
         dtype, component_kind(component))}};
 }
 // The resident alternative first, then the streamed ones (each block streamed through a ring `depth + 1`
-// deep). Their shape-dependent fields are the resident trace's, or `streamed_workspace`'s (a forward traced
-// from an empty pool, as a ring loader runs it). Which of them a job is offered is finish's (short videos).
+// deep). Their shape-dependent fields are the resident trace's (a forward traced from an empty pool, as a ring
+// loader runs it: no family traces a load into its program). Which of them a job is offered is finish's (short
+// videos).
 std::vector<plan::PlanDraft> modes(plan::PlanDraft resident, ModelSubkind component,
-    const std::vector<Storage>& blocks, StreamingDepths depths, std::size_t loader_entry_bytes = 0,
-    const plan::PlanDraft* streamed_workspace = nullptr) {
+    const std::vector<Storage>& blocks, StreamingDepths depths, std::size_t loader_entry_bytes = 0) {
     std::size_t streamed_bytes = 0;
     ModuleLayout maximum;
     for (const auto& block : blocks) {
@@ -124,11 +124,6 @@ std::vector<plan::PlanDraft> modes(plan::PlanDraft resident, ModelSubkind compon
     for (int depth = std::min(depths.first(), maximum_depth); depth <= maximum_depth; ++depth) {
         if (!maximum.bytes || streamed_bytes > resident.plan.resident_weights_bytes) break;
         auto streamed = resident;
-        if (streamed_workspace) {
-            for (const auto field : {plan::PlanField::workspace_reuse_bytes, plan::PlanField::activation_bytes,
-                                     plan::PlanField::output_bytes})
-                streamed.set(field, streamed_workspace->get(field));
-        }
         auto& p = streamed.plan;
         p.streamed = true; p.prefetch_depth = depth;
         p.representation += ":stream:" + std::to_string(depth);
@@ -462,30 +457,25 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             config.include_vision = !text.images.empty();
             plan.representation += config.include_vision ? ":vision" : ":text-only";
             { ShapeModuleConstructionScope shape; model = MinimaxH3TextEncoder(config); }
-            // Trace load scratch and the forward in the same execution pool. Final weight allocations are
-            // excluded by the loader and declared separately below; freed conversion buffers may be reused
-            // by the forward exactly as they are during physical execution.
+            // The load is the stage's work OUTSIDE its traced program (at run ModelLoader's OffProgram scope: never
+            // walked on the plan's offsets): measured in its own simulation (measure_meta_load), its scratch declared
+            // as transient_load_bytes as every family's is; the forward is traced from an empty pool. (Traced together,
+            // the load's 1,126 scratch instances were program sites no run walks -- skipped -- while the run's scratch,
+            // off-program and undeclared, went to the pool beside them: E35.) Final weight allocations are excluded by
+            // the loader and declared below.
+            plan.transient_load_bytes =
+                measure_meta_load([&] { model->load(weights, meta, dtype, false, 0); }).transient();
             MetaAllocationTraceScope trace(512, true);
-            model->load(weights, meta, dtype, false, 0);
             const auto resident_layout = h3_text_resident_layout(*model);
             plan.resident_weights_bytes = resident_layout.bytes;
             plan.resident_load_layouts.push_back({"h3-text", resident_layout.hash, resident_layout.bytes});
             std::vector<Storage> blocks;
             for (const auto& layer : *model->llm->layers) { Storage block; block.module(*layer); blocks.push_back(std::move(block)); }
             const auto output = model->encode(meta_text);
+            // (the forward from an empty pool -- the load's scratch is not the program's -- so the resident trace is
+            //  also the ring loaders' forward: no second trace for the streamed alternatives)
             auto resident = fb::draft_of(plan);
             fb::finish_trace(resident, trace, {output.states, output.tags});
-            // Ring loaders never seed the execution workspace with resident scale-conversion buffers. Trace
-            // the forward from an empty pool; best-fit reuse depends on that initial allocation history.
-            auto& streamed_plan = traced.emplace_back(plan);
-            std::optional<plan::PlanDraft> streamed_workspace;
-            {
-                MetaOperatorPlanningScope forward_operators(card.cuda_index(), streamed_plan, workspace);
-                MetaAllocationTraceScope forward_trace(512, true);
-                const auto streamed_output = model->encode(meta_text);
-                streamed_workspace = fb::draft_of(streamed_plan);
-                fb::finish_trace(*streamed_workspace, forward_trace, {streamed_output.states, streamed_output.tags});
-            }
             Qwen3StreamingSource streamed_source;
             streamed_source.host = std::make_shared<Weights>(host);
             streamed_source.device = meta;
@@ -497,8 +487,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             for (std::size_t index = 0; index < model->llm->layers->size(); ++index)
                 loader_entry_bytes = std::max(loader_entry_bytes,
                     qwen3_stream_layer_bytes(*model->llm->layers[index], static_cast<int>(index), streamed_source));
-            return modes(std::move(resident), ModelSubkind::H3Text, blocks, text_depths,
-                         loader_entry_bytes, &*streamed_workspace);
+            return modes(std::move(resident), ModelSubkind::H3Text, blocks, text_depths, loader_entry_bytes);
         };
         return plan::plan_stage(request);
     }

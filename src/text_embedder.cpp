@@ -400,14 +400,16 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
                     const MetaAllocationTracePause unpooled;
                     traced_model = shape_model(facts.shape);
                 }
-                MetaAllocationTraceScope weights(512);
-                const auto loaded = restore_module_from_host(*traced_model, *source, torch::kMeta,
-                                                             c10::kBFloat16);
+                LoadStats loaded;
+                const auto weights = measure_meta_load([&] {
+                    loaded = restore_module_from_host(*traced_model, *source, torch::kMeta, c10::kBFloat16);
+                    if (facts.shape.int8)
+                        for (auto& [name, linear] : decoder_linears(traced_model)) linear->hold_int8_transposed();
+                });
                 if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
                     throw std::logic_error("text embedder prepared source does not match its module");
-                if (facts.shape.int8)
-                    for (auto& [name, linear] : decoder_linears(traced_model)) linear->hold_int8_transposed();
-                plan.resident_weights_bytes = weights.live_bytes();
+                plan.resident_weights_bytes = weights.live;
+                plan.transient_load_bytes = std::max(plan.transient_load_bytes, weights.transient());
             }
             plan.initial_h2d_bytes = source->bytes();
             const auto& g = facts.shape.geometry;

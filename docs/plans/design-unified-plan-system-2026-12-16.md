@@ -1715,6 +1715,19 @@ denoise_base. Defective: 2 runs in 553 --
   (ProgramUse::drafts against draft_sim), or a loop holding either, nested loops read once a loop); another
   simulation's ops after it never hide its trailing frees. A single-simulation program is unchanged: every op is
   its own but frees, as the old rule counted. Expected: streamed h3_text_encode held 0.
+  AUDIT (b3c6bd87, sonnet): no critical or high. MEDIUM -- a use no draft attributed to any simulation counted as
+  EVERY simulation's own, so a use made outside any draft's scope after the streamed forward (H3's per-layer
+  streaming-size scopes, if they trace an operator) would still hide sim 2's trailing frees -- the fix defeated:
+  FIXED, a use not attributed to this simulation is another's, unless the program captures only one simulation
+  (the old rule's, kept exactly there). MEDIUM -- in a multi-simulation program an EARLIER simulation's tail
+  temporaries (freed after its last own op) now go to_end with its outputs: the pool's, not the region's -- correct
+  but imprecise (finish_trace marks outputs by no op of their own); OPEN as (c9): record a trace's outputs as such
+  (a site flag beside `input`), and make only their frees, and never-freed sites, to_end. LOW (a free-only loop or
+  a non-capturing simulation's allocations no longer stop the scan in a one-capture program): consistent with
+  "dropped after the trace's last own op"; accepted. NITs (dead check, the member's comment): FIXED.
+- [ ] **(c9) A trace's outputs as such (from (c8)'s audit):** a site flag `output` (finish_trace's outputs, stored with
+  the variant as `input` is), the to_end rule exact (an output's free, or never freed) rather than positional, so a
+  simulation's tail temporaries keep their region offsets. Research the store format's versioning first.
 - [ ] **(c5g) RECURRED as denoise_hires (1 run in 33):** 2,105 conflicts and 20 unplanned, first `site 3680 aten::empty
   +14745600 meets site 3672 aten::empty +7372800, placed 2 before at pass 6 body 12 op 0; at sampler_steps 0/5->0
   blocks 7/9->7 body 13 next op 10` -- the same rare SDXL class as (c5g)'s denoise_base: a capture of that run owed.

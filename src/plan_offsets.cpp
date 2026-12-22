@@ -270,22 +270,28 @@ private:
     std::vector<std::vector<std::uint32_t>> site_loops_;  // per site: its enclosing loop nodes, outermost first
     std::vector<std::uint8_t> reached_;
     std::map<std::uint32_t, std::int64_t> counts_;
-    std::uint32_t trailing_ = 0;   // (the root's first trailing free for this simulation: walk)
+    std::uint32_t trailing_ = 0;   // (the root's position after this simulation's last own op: walk)
     std::vector<std::int8_t> loop_own_;   // (per loop: -1 unread, else whether it holds this simulation's allocation)
+    int capturing_sims_ = -1;   // (the program's capturing simulations, counted once)
+    int capturing_sims() {
+        if (capturing_sims_ < 0) {
+            capturing_sims_ = 0;
+            for (const auto& body : p_.sims) capturing_sims_ += body.capture ? 1 : 0;
+        }
+        return capturing_sims_;
+    }
     // An op of this simulation's own for the trailing position: its allocation, an operator use of a draft that
     // runs it (ProgramUse::drafts; a use of no such draft is another simulation's), or a loop holding one
     // (nested loops' included).
     bool own_op(const ProgramOp& op) {
         if (op.kind == ProgramOp::Kind::Alloc) return p_.sites.at(op.a).sim == sim_;
         if (op.kind == ProgramOp::Kind::Use) {
-            // (a use no draft attributes to a simulation counts as this one's: the old rule's, never a guess)
-            bool attributed = false;
-            for (const auto d : p_.uses.at(op.a).drafts) {
-                const auto sim = v_.draft_sim(d);
-                if (sim == sim_) return true;
-                attributed = attributed || sim.has_value();
-            }
-            return !attributed;
+            for (const auto d : p_.uses.at(op.a).drafts)
+                if (v_.draft_sim(d) == sim_) return true;
+            // (a use no draft attributes to this simulation is another's -- unless the program captures only one
+            //  simulation, where every use is its, the old rule's: a use made outside any draft's scope, H3's
+            //  per-layer streaming-size scopes among them, never hides a later simulation's trailing frees)
+            return capturing_sims() <= 1;
         }
         if (op.kind != ProgramOp::Kind::Loop) return false;
         if (loop_own_.empty()) loop_own_.assign(p_.loops.size(), -1);
@@ -294,8 +300,7 @@ private:
             own = 0;
             for (const auto b : p_.loops.at(op.a).bodies)
                 for (const auto& inner : p_.bodies.at(b))
-                    if (inner.kind != ProgramOp::Kind::Free && inner.kind != ProgramOp::Kind::FreeRange &&
-                        own_op(inner)) {
+                    if (own_op(inner)) {
                         own = 1;
                         break;
                     }

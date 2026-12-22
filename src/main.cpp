@@ -2497,16 +2497,23 @@ int main(int argc, char** argv) {
                              dev, tenant);
                 continue;
             }
-            // (the slot holds the constant's bytes -- named at begin_fill, so a name alone proves nothing -- and
-            //  is pinned for the process)
+            // (the slot holds the constant itself -- named at begin_fill, so a name alone proves nothing, and a bump
+            //  only that something was placed: the cached matrix's storage lies inside the slot's span -- and is
+            //  pinned for the process)
+            const auto at = reinterpret_cast<std::uintptr_t>(
+                foxburrow::int8cr::hadamard_regular(foxburrow::int8cr::kGroupSize, device, torch::kFloat32)
+                    .data_ptr());
             bool held = false;
             for (const auto& slot : arena->slot_inventory())
-                if (slot.tenant == tenant && slot.used > 0) held = true;
+                if (slot.tenant == tenant && at >= slot.base && at < slot.base + slot.capacity) held = true;
             if (!held) throw std::runtime_error("'" + tenant + "' is not in its weight slot");
             if (arena->pin_tenant(tenant, /*policy=*/true) == 0)
                 throw std::runtime_error("'" + tenant + "' could not be pinned");
         } catch (const std::exception& e) {
             constants_failed = "cuda:" + std::to_string(dev) + ": " + e.what();
+            break;
+        } catch (...) {
+            constants_failed = "cuda:" + std::to_string(dev) + ": a non-standard exception";
             break;
         }
     }

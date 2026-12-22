@@ -294,13 +294,14 @@ private:
         auto& own = loop_own_.at(op.a);
         if (own < 0) {
             own = 0;
-            for (const auto b : p_.loops.at(op.a).bodies)
+            for (const auto b : p_.loops.at(op.a).bodies) {
                 for (const auto& inner : p_.bodies.at(b))
                     if (own_op(inner)) {
                         own = 1;
                         break;
                     }
                 if (own) break;
+            }
         }
         return own != 0;
     }

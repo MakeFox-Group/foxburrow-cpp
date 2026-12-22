@@ -2018,7 +2018,10 @@ public:
             const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
             if (!prepared || (!prepared->unet_representation && !prepared->unet_blocks))
                 throw std::logic_error("training preparation preceded base model preparation");
-            auto shape = sdxl_unet_shape(*prepared);
+            auto shape = prepared->unet_blocks
+                ? make_sdxl_unet_shape(*prepared->unet_blocks, prepared->inference_dtype, prepared->unet_tuning)
+                : make_sdxl_unet_shape(*prepared->unet_representation, prepared->inference_dtype,
+                                       prepared->unet_tuning);
             if (train::trains_text_encoders(params)) {
                 auto clips = make_sdxl_clip_shapes(prepared->inference_dtype);
                 train::layout_adapters(train::TrainModules{&*shape, &*clips.clip_l, &*clips.clip_g}, params, state);
@@ -2414,15 +2417,42 @@ private:
 
 // Weight bookkeeping of the resident UNet for a training-side plan: the same
 // figures a denoise plan declares for the same prepared representation.
-SDXLUNet sdxl_train_unet_model(const PreparedSdxlWeights& prepared, const Gpu& card,
-                               StageResourcePlan& plan) {
-    auto unet = foxburrow::sdxl_unet_plan_model(prepared, plan);
-    plan.representation = "layout:" + std::to_string(unet.layout_hash);
+SDXLUNet sdxl_unet_plan_model(const PreparedSdxlWeights& prepared, const Gpu& card,
+                              StageResourcePlan& plan) {
+    auto model = prepared.unet_blocks
+        ? make_sdxl_unet_shape(*prepared.unet_blocks, prepared.inference_dtype, prepared.unet_tuning)
+        : make_sdxl_unet_shape(*prepared.unet_representation, prepared.inference_dtype, prepared.unet_tuning);
+    const auto unet_layout = sdxl_unet_layout(model);
+    plan.representation = "layout:" + std::to_string(unet_layout.hash);
     plan.retained_components = {prepared.unet_key};
-    // (a training step's UNet is the resident one: its convolutions packed as the loader packs them)
-    sdxl_unet_plan_card_weights(unet.model, prepared, card, plan, true);
-    plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes, unet.repack_bytes);
-    return unet.model;
+    plan.resident_weights_bytes = unet_layout.bytes;
+    if (prepared.unet_blocks) {
+        for (const auto& block : prepared.unet_blocks->blocks())
+            for (const auto& tensor : block.tensors)
+                plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, tensor.bytes);
+    } else {
+        for (const auto& entry : prepared.unet_representation->keys())
+            plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes,
+                prepared.unet_representation->get(entry)->nbytes());
+    }
+    if (!fp8::has_fp8_tensorcores(card.device())) {
+        for (const auto& entry : model->named_modules()) {
+            auto* linear = dynamic_cast<nn::LinearImpl*>(entry.value().get());
+            auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
+            const bool fp8_linear = linear && linear->weight_fp8.defined() && linear->weight_fp8.numel();
+            if (!fp8_linear && !(convolution && convolution->fp8_ready())) continue;
+            MetaAllocationTraceScope expansion(512);
+            if (fp8_linear) linear->expand_fp8_to_dense(prepared.inference_dtype);
+            else convolution->expand_fp8_to_dense(prepared.inference_dtype);
+            const auto retained = expansion.live_bytes();
+            plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, retained);
+            plan.transient_load_bytes = std::max(plan.transient_load_bytes,
+                expansion.peak_bytes() - retained);
+        }
+    }
+    plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes,
+        sdxl_unet_convolution_repack_bytes(model));
+    return model;
 }
 
 // ---------------------------------------------------------------------------
@@ -3009,7 +3039,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
              train_graph_shapes(*run.dataset, begin, end).size())) {
         MicroBatchScope micro_batches(micro);
         StageResourcePlan plan;
-        auto model = sdxl_train_unet_model(prepared, card, plan);
+        auto model = sdxl_unet_plan_model(prepared, card, plan);
         plan.representation = "sdxl-train:" + plan.representation
             + ":adapter=" + params.adapter.type + ":rank=" + std::to_string(params.adapter.rank)
             + kCheckpointTag + std::to_string(checkpoint) + kGraphTag + (graph ? "1" : "0")
@@ -3380,7 +3410,7 @@ public:
                .flag("text_encoders", text_encoders_).flag("weighted", weighted);
         }, [&] {
             StageResourcePlan plan;
-            auto model = sdxl_train_unet_model(*prepared, card, plan);
+            auto model = sdxl_unet_plan_model(*prepared, card, plan);
             plan.representation = "sdxl-train-preview:" + plan.representation;
             plan.forward_count = static_cast<std::uint64_t>(sample.steps);
             const auto dtype = prepared->inference_dtype;
@@ -3798,7 +3828,7 @@ public:
             key_validation(key, params);
         }, [&] {
             StageResourcePlan plan;
-            auto model = sdxl_train_unet_model(*prepared, card, plan);
+            auto model = sdxl_unet_plan_model(*prepared, card, plan);
             plan.representation = "sdxl-train-validate:" + plan.representation;
             plan.forward_count = static_cast<std::uint64_t>(sequence.size() * levels);
             const auto dtype = prepared->inference_dtype;

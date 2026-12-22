@@ -78,9 +78,6 @@ SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dty
                              const SdxlTuning& tuning);
 ModuleLayout sdxl_unet_layout(SDXLUNet& model);
 std::size_t sdxl_unet_convolution_repack_bytes(SDXLUNet& model);
-// Each half / bf16 convolution weight repacked channels-last in place of its storage (the resident loader's finish,
-// once, instead of a copy on every forward; on Meta, a plan's model made as the card holds it).
-void pack_sdxl_convolutions_channels_last(SDXLUNet& unet);
 ContentKey sdxl_unet_streamed_key(ContentKey resident);
 
 

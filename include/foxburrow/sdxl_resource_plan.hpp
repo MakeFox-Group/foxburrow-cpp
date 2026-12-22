@@ -8,21 +8,6 @@ namespace foxburrow {
 struct PreparedSdxlWeights;
 struct PreparedSdxlPrompts;
 struct GenerateParams;
-// The UNet's Meta model for a plan (denoise and training alike): its layout's hash, its resident bytes and first
-// upload set in `plan`, and the bytes the resident loader's channels-last repack makes (a load transient, the
-// caller's to declare where the plan is resident).
-struct SdxlUnetPlanModel {
-    SDXLUNet model;
-    std::uint64_t layout_hash = 0;
-    std::size_t repack_bytes = 0;
-};
-SDXLUNet sdxl_unet_shape(const PreparedSdxlWeights& prepared);
-SdxlUnetPlanModel sdxl_unet_plan_model(const PreparedSdxlWeights& prepared, StageResourcePlan& plan);
-// The weights made as the loader leaves them on `card`, outside the stage's trace: fp8 expanded to dense on a card
-// without fp8 tensor cores (resident and transient bytes declared in `plan`) and, `resident`, every convolution
-// packed channels-last as the resident loader's finish packs it.
-void sdxl_unet_plan_card_weights(SDXLUNet& model, const PreparedSdxlWeights& prepared, const Gpu& card,
-                                 StageResourcePlan& plan, bool resident);
 struct SdxlVaeTransferBytes {
     std::size_t resident_upload = 0;
     std::size_t streamed_forward = 0;

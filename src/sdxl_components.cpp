@@ -880,21 +880,6 @@ ModuleLayout sdxl_unet_layout(SDXLUNet& model) {
     return tensor_layout(entries);
 }
 
-void pack_sdxl_convolutions_channels_last(SDXLUNet& unet) {
-    for (const auto& entry : unet->named_modules()) {
-        auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
-        if (!convolution) continue;
-        auto& weight = convolution->weight;
-        if (!fb::weight_numel(weight)) continue;   // (an fp8 convolution's: empty)
-        if ((weight.scalar_type() != at::kHalf && weight.scalar_type() != at::kBFloat16)
-            || fb::is_contiguous(weight, at::MemoryFormat::ChannelsLast)) continue;
-        auto packed = weight.contiguous(at::MemoryFormat::ChannelsLast);
-        auto destination = weight.as_strided(fb::weight_sizes(packed), fb::weight_strides(packed));
-        destination.copy_(packed);
-        bind_inference_tensor(weight, destination);
-    }
-}
-
 std::size_t sdxl_unet_convolution_repack_bytes(SDXLUNet& model) {
     std::size_t pending = 0;
     for (const auto& entry : model->named_modules()) {
@@ -979,7 +964,18 @@ std::shared_ptr<Model<SDXLUNet>> sdxl_unet_model(const ContentKey& key, c10::Sca
             // until their completion fences retire.
             {
                 fb::LifetimeScope temporary(fb::Lifetime::Transient);
-                pack_sdxl_convolutions_channels_last(unet);
+                for (const auto& entry : unet->named_modules()) {
+                    auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
+                    if (!convolution) continue;
+                    auto& weight = convolution->weight;
+                    if (!fb::weight_numel(weight)) continue;   // (an fp8 convolution's: empty)
+                    if ((weight.scalar_type() != at::kHalf && weight.scalar_type() != at::kBFloat16)
+                        || fb::is_contiguous(weight, at::MemoryFormat::ChannelsLast)) continue;
+                    auto packed = weight.contiguous(at::MemoryFormat::ChannelsLast);
+                    auto destination = weight.as_strided(fb::weight_sizes(packed), fb::weight_strides(packed));
+                    destination.copy_(packed);
+                    bind_inference_tensor(weight, destination);
+                }
             }
             // An fp8 representation: its activation settings, and on a card without fp8 tensor cores its weights
             // expanded to dense.

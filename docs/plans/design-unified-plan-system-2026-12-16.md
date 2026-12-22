@@ -3393,6 +3393,16 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-22 11:13 local (glucose on 75495ecd since 01:51, 9.4 h, the held boot).** settle_checks 40,734,
+differences 0, refusals 0, errors 0; 0 discards on every op; 0 `template discarded` / 0 `[plan]` warning or error
+lines this boot. R3 traces / runs in the last three full hours (14:52-17:52Z... read to 16:52Z): vae_decode 172/40,439,
+423/70,982, 120/27,307 (0.4-0.6%); vae_encode 58/9,165, 84/21,501, 6/8,037 (to 0.07%); rrdb 48/4,443, 34/10,946,
+56/5,319 (0.3-1%); denoise_base 7/919, 9/1,566, 6/550 (0.6-1.1%); denoise_hires 5/243, 0/532, 3/260; MOSS FALLING
+at last: moss_dit_sample 31/409, 20/182, 6/220 (7.6% -> 2.7%), moss_text_encode 7.5% -> 1.9%, moss_init_latent
+4.9% -> 1.1%, moss_vae_decode 6.3% -> 2.3%, moss_hires_encode 0; H3 ops 0-1 an hour; LTX ops 0 or one busy hour
+(ltx_vae_decode 40/1,280). CLOSED: item 4 (video lengths) and item 8 (h3_audio_decode, ltx_vae_decode). OPEN: item
+3 (moss_vae_decode 2.3%, falling; E32 changes its keys at the deploy), items 5 and 9 (moss_dit_sample's first falling
+hour: confirm at the next reading). P3 stays open with items 3, 5, 9.
 **P3 READING 12-22 09:13 local (glucose on 75495ecd since 01:51, 7.4 h, the held boot).** settle_checks 31,359,
 differences 0, refusals 0, errors 0; 0 `template discarded` / 0 `[plan]` warning or error lines this boot. The
 snapshot record since 12-20 holds two discards, both before this boot and both fixed: ltx_dit_sample "variant
@@ -5852,7 +5862,8 @@ equal-stride traces, Remaining work 2). Scaled by that share, with the ordered m
    32,190, 39,262 and 40,534 tokens: inner loops of 8 against 16 passes fold, but count-2 loops and the
    untiled tail after the grid do not). These are the template's separate cases by design (2, 3, 4-or-more),
    each needing its own 5 or more sizes in the new capture.
-4. **Video lengths:** prod uses four length classes (121, 241, 361, 481 frames; 361 is never traced yet).
+4. *P3 CLOSED 12-22 11:13 (held boot 75495ecd, 9.4 h: H3 and LTX ops 0 discards; R3 0-1 traces an hour on the
+   H3 ops, LTX's under 3% of runs in its busiest hour).* **Video lengths:** prod uses four length classes (121, 241, 361, 481 frames; 361 is never traced yet).
    Trace H3 and LTX at all four at 8 or more sizes each, plus four more lengths of the model's `8k + 1` form
    (e.g. 49, 81, 161, 201) so a held-out length has 8 lengths behind it; predict each held-out length.
 5. **Token counts:** MOSS and Anima DiT with per-prompt token counts as symbols (the tool must take them from
@@ -5865,7 +5876,8 @@ equal-stride traces, Remaining work 2). Scaled by that share, with the ordered m
    sha256-verified): qwen3_text and gemma4_vision templated with 0 discards after E8; bgremove one exact plan;
    Z-Image and Flux unused (owner), so no template needed until one is served.
 7. **Code audit** of commit 04269546: DONE (see item 1); its minor findings fixed in 6716034f.
-8. **Reruns with the corrected tools:** `qc` on H3 and LTX with the pool and the card split: DONE (Q-C);
+8. *P3 CLOSED 12-22 11:13 (held boot 75495ecd, 9.4 h: h3_audio_decode 0 R3 traces for 8 hours, ltx_vae_decode
+   0-3% of runs, 0 discards).* **Reruns with the corrected tools:** `qc` on H3 and LTX with the pool and the card split: DONE (Q-C);
    `qsim` over all 610: DONE (4,396 of 4,396 exact); `qa`, `qdet` and `qfix` over all 610: running; H3 audio decode and LTX VAE decode's
    later traces (5-7 sizes today: one 146 MiB under, two over the bar) traced at 8 or more sizes and settled.
 9. **Step counts and samplers:** the sets run 1-2 steps; trace SDXL, Anima and MOSS at prod's 20/30/40/50

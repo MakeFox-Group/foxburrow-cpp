@@ -1781,6 +1781,22 @@ denoise_base. Defective: 2 runs in 553 --
   blocks arrive unpacked from the host, as the card's do (training requires a resident UNet: packed). Expected:
   denoise skipped -> 0, (c5g) gone with its bait, the plan no longer holding a weight copy per convolution.
   (2) the cursor's disambiguation stays open as a question: with the plan exact, a size coincidence has no bait.
+  AUDITS of e6ee5a89 (no defect read) and 63de2bda (a post-condition on the pack's real strides: no defect read).
+  INCIDENT -- REVERTED (12-21 22:24, 2dc0e5c3 / 19e3e2c9): on glucose (prod traffic) every SDXL denoise failed
+  `convolution geometry omitted from stage plan` (18 in the log, retryable/invariant: re-queued). The plan declared
+  every UNet convolution with CONTIGUOUS weight strides ([320,4,3,3]: [36,9,3,1]) where the card's are channels-last
+  ([36,1,12,4]). Why (meta_operator_plan.cpp, the convolution's planned use): a weight already in the suggested
+  format is its own normalised operand, so its layout is `trace->layout_of(weight)` -- the layout the TRACE recorded
+  for that tensor when the plan's load made it (body 0, `aten::empty`, contiguous). The pack ran outside the trace
+  (PlanTracePause) and rebound the same TensorImpl: its real strides became channels-last, its trace entry stayed
+  contiguous. Before, the per-forward copy was a NEW tensor the trace explained as dense channels-last, so the
+  declaration matched the card through the copy. The post-condition (real strides) could not see it; neither audit
+  read the trace's layout table. LESSON: a plan's weights are what its LOAD program makes; changing them beside the
+  trace desynchronises the trace's layouts from the tensors. FIX DESIGN (next): the planned load runs the loader's
+  own finish (the pack) INSIDE the trace's load body, so each weight's entry is the packed one (the repack's
+  transient then the load program's own, measured). To read first: how the denoise plan's body 0 makes the UNet
+  weights (which call, which module) and whether training and cohort plans share it. A test BEFORE any build
+  reaches glucose: a Meta plan of one SDXL key whose declared convolution geometry is compared with the card's.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on

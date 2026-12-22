@@ -544,8 +544,13 @@ at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string
         auto input = t;
         if (!suggests_last) {
             if (!fb::is_contiguous(t)) input = t.contiguous();
-        } else if (fb::dim(t, 1) >= 4 && !fb::is_contiguous(t, at::MemoryFormat::ChannelsLast)) {
-            input = t.contiguous(at::MemoryFormat::ChannelsLast);
+        } else if (fb::dim(t, 1) >= 4) {
+            if (!fb::is_contiguous(t, at::MemoryFormat::ChannelsLast))
+                input = t.contiguous(at::MemoryFormat::ChannelsLast);
+        } else if (auto* trace = PlanTrace::active()) {
+            // (said, never assumed: the kernel's path for this one copies input and output, which this plan does
+            //  not model -- no caller makes it; one that did would trace no template)
+            trace->fail("fb::interpolate: a nearest upsample of a channels-last input under 4 channels");
         }
         stash_all({"aten::upsample_nearest2d"}, size);
         return at::upsample_nearest2d(input, values, std::nullopt, std::nullopt);

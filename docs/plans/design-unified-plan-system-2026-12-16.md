@@ -1942,6 +1942,9 @@ denoise_base. Defective: 2 runs in 553 --
   two inputs' arrival order rested on argument evaluation order: named statements, rows then scales. Verified: the
   only Meta caller of the text encode (the replay at ~2682) sets the embedding source; prepare / measure paths never
   encode; scales [V] / [V,1] both handled; dequantize_weight's card behaviour unchanged (fb::reshape = reshape).
+  RE-AUDIT (08fa033e / 064bf010, sonnet): no critical/high; every changed file read to compile (and BUILT: exit 0,
+  plan_rules_check --only rebound PASSED). LOW -- the channels-last-under-4-channels case passes unmodelled: now
+  said, a trace that meets it fails (no caller makes one).
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op

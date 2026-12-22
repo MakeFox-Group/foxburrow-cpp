@@ -270,7 +270,38 @@ private:
     std::vector<std::vector<std::uint32_t>> site_loops_;  // per site: its enclosing loop nodes, outermost first
     std::vector<std::uint8_t> reached_;
     std::map<std::uint32_t, std::int64_t> counts_;
-    std::uint32_t trailing_ = 0;   // (the root's first trailing free: walk)
+    std::uint32_t trailing_ = 0;   // (the root's first trailing free for this simulation: walk)
+    std::vector<std::int8_t> loop_own_;   // (per loop: -1 unread, else whether it holds this simulation's allocation)
+    // An op of this simulation's own for the trailing position: its allocation, an operator use of a draft that
+    // runs it (ProgramUse::drafts; a use of no such draft is another simulation's), or a loop holding one
+    // (nested loops' included).
+    bool own_op(const ProgramOp& op) {
+        if (op.kind == ProgramOp::Kind::Alloc) return p_.sites.at(op.a).sim == sim_;
+        if (op.kind == ProgramOp::Kind::Use) {
+            // (a use no draft attributes to a simulation counts as this one's: the old rule's, never a guess)
+            bool attributed = false;
+            for (const auto d : p_.uses.at(op.a).drafts) {
+                const auto sim = v_.draft_sim(d);
+                if (sim == sim_) return true;
+                attributed = attributed || sim.has_value();
+            }
+            return !attributed;
+        }
+        if (op.kind != ProgramOp::Kind::Loop) return false;
+        if (loop_own_.empty()) loop_own_.assign(p_.loops.size(), -1);
+        auto& own = loop_own_.at(op.a);
+        if (own < 0) {
+            own = 0;
+            for (const auto b : p_.loops.at(op.a).bodies)
+                for (const auto& inner : p_.bodies.at(b))
+                    if (inner.kind != ProgramOp::Kind::Free && inner.kind != ProgramOp::Kind::FreeRange &&
+                        own_op(inner)) {
+                        own = 1;
+                        break;
+                    }
+        }
+        return own != 0;
+    }
     std::vector<std::vector<std::pair<std::int64_t, std::int64_t>>> running_;   // (passes_running's, per loop)
     std::vector<std::uint8_t> running_made_;
 
@@ -434,12 +465,14 @@ private:
         reached_[body] = 1;
         const auto& ops = p_.bodies[body];
         if (body == kRoot) {
-            // (the root's trailing frees: after its last other op, the stage's end -- its outputs dropped after the
-            //  trace finished, alive past the stage at run; every instance they free is to_end, the pool's)
+            // (the root's trailing frees FOR THIS SIMULATION: after its last own op -- an allocation of its, or a
+            //  loop holding one -- the stage's end: its outputs dropped after its trace finished, alive past the
+            //  stage at run; every instance they free is to_end, the pool's. Another simulation's ops after it --
+            //  H3 text's per-layer streaming-size scopes traced after the streamed forward -- never hide them: the
+            //  position counted over every op put the forward's outputs in the region, held past the pool at
+            //  run, 9.6 (c8))
             trailing_ = static_cast<std::uint32_t>(ops.size());
-            while (trailing_ > 0 && (ops[trailing_ - 1].kind == ProgramOp::Kind::Free ||
-                                     ops[trailing_ - 1].kind == ProgramOp::Kind::FreeRange))
-                --trailing_;
+            while (trailing_ > 0 && !own_op(ops[trailing_ - 1])) --trailing_;
         }
         for (std::uint32_t j = 0; j < ops.size(); ++j) {
             const auto& op = ops[j];

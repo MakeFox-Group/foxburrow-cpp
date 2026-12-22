@@ -1703,6 +1703,18 @@ denoise_base. Defective: 2 runs in 553 --
   MiB, site 4964 aten::empty 0 MiB; matched 4,182, 0 conflicts) -- most likely the stage's published outputs (states,
   tags) placed in the region where the plan should keep them to the stage's end (sim 2, the forward_trace's draft):
   read the stored program's rules for those two sites (plan_eval_bench --sites) before any change.
+  READ AND FIXED (12-21 19:0x): site 4963 (sim 2) is made in loop body 64 -- the last layer's residual add, which
+  encode_embeds_mrope returns as the states output -- and freed at the root, outside its body; site 4964 (the tags'
+  0-byte upload) at root op 4822, freed at 4838 of 9,302. The root's trailing frees (plan_offsets.cpp walk: an
+  instance they free is to_end, the pool's -- outputs dropped after the trace) were found from the root body's END
+  over every op of every simulation; after the streamed forward (sim 2) the H3 text plan traces
+  qwen3_stream_layer_bytes's per-layer scopes (h3_resource_plan.cpp, the loader's entry bytes), whose allocations
+  come after sim 2's output frees -- so those frees were not trailing, the outputs got region offsets, and the run
+  (whose outputs outlive the stage, published) held them past the pool. FIX: the trailing position is the
+  SIMULATION's -- after its last own op (an allocation of its, an operator use of a draft that runs it
+  (ProgramUse::drafts against draft_sim), or a loop holding either, nested loops read once a loop); another
+  simulation's ops after it never hide its trailing frees. A single-simulation program is unchanged: every op is
+  its own but frees, as the old rule counted. Expected: streamed h3_text_encode held 0.
 - [ ] **(c5g) RECURRED as denoise_hires (1 run in 33):** 2,105 conflicts and 20 unplanned, first `site 3680 aten::empty
   +14745600 meets site 3672 aten::empty +7372800, placed 2 before at pass 6 body 12 op 0; at sampler_steps 0/5->0
   blocks 7/9->7 body 13 next op 10` -- the same rare SDXL class as (c5g)'s denoise_base: a capture of that run owed.

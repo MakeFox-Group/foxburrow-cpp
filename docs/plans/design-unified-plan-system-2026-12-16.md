@@ -3288,6 +3288,20 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-22 09:13 local (glucose on 75495ecd since 01:51, 7.4 h, the held boot).** settle_checks 31,359,
+differences 0, refusals 0, errors 0; 0 `template discarded` / 0 `[plan]` warning or error lines this boot. The
+snapshot record since 12-20 holds two discards, both before this boot and both fixed: ltx_dit_sample "variant
+limit" x2 at 12-20 13:08 (E30, 06374347) and moss_text_encode "no template" at 12-22 01:40 (aten::kron, 19e1bc64,
+the boot before this one). Untraced share of runs (memo + template): 74-100% per op. R3 traces per hour (h1..h8)
+and % of runs: vae_decode 231, 354, 39, 202, 135, 324, 189, 122 (0.4-4.2%, its keys saturated: 0-8 new/h since h3:
+the per-key range records' log tail, traffic-driven); rrdb 48 .. 26 (0.4-8%); denoise_base 10, 4, 1, 0, 1, 4, 10, 4
+(0-2.2%); denoise_hires 0-11; H3 ops 0-5 each; LTX ops 0-8 each (ltx_vae_decode's 82 "other" in h6: new lengths'
+first traces); MOSS: moss_dit_sample 7-18% of runs, moss_text_encode 6-18%, moss_init_latent 6-15%,
+moss_vae_decode 4-15%, moss_hires_encode 3-21% -- not falling (E32: built, not deployed). CLOSED: item 11
+(h3_vae_decode) and item 12 (denoise_base). OPEN: item 3 (moss_vae_decode: E32's deploy), items 5 and 9
+(moss_dit_sample: its R3 is READ symbols -- division entries, latent_h, prompt tokens -- on keys still arriving
+(7-32/h); read again after E32's deploy changes the MOSS key mix), items 4 and 8 (the video ops: 0-8 R3/h, too few
+runs an hour to read a fall; read over a full day of this boot).
 **P3 READING 12-22 07:13 local (glucose on 75495ecd since 01:51, 5.4 h, the held boot).** settle_checks 22,050,
 differences 0, refusals 0, errors 0; 0 discards on every op; 0 `template discarded` / 0 `[plan]` warning or error
 lines. MEASURE CORRECTED: the template share counted answered/(answered+traces) and left out memo answers; counted
@@ -5781,10 +5795,12 @@ equal-stride traces, Remaining work 2). Scaled by that share, with the ordered m
    the memo-hit return before the count, captures and types verified. Fixed: the full-trace kind capped at 48
    characters like the discard kind; qb's docstring. Kept (intended, documented): a trace that throws is
    counted (traces started).
-11. **Nested loops and H3's temporal chunks:** capture equal-stride H3 VAE decode traces (the A/B build) and
+11. *P3 CLOSED 12-22 09:13 (held boot 75495ecd, 7.4 h: h3_vae_decode 0 discards, R3 0-1 traces/h, 96% of runs
+   untraced).* **Nested loops and H3's temporal chunks:** capture equal-stride H3 VAE decode traces (the A/B build) and
    run `qfix` on them (§5.2a nested loops); confirm the temporal chunk loop's first, middle and last bodies
    (§5.8).
-12. **Workspaces in the tool:** `qc` takes 1-D byte `aten::empty` buffers as workspaces by shape (12.7% of
+12. *P3 CLOSED 12-22 09:13 (held boot 75495ecd, 7.4 h: denoise_base 0 discards, R3 0.0-2.2% of runs an hour,
+   91% untraced).* **Workspaces in the tool:** `qc` takes 1-D byte `aten::empty` buffers as workspaces by shape (12.7% of
    SDXL denoise's allocations); classify them from the trace's operator records instead (inside a library
    operator's planning scope) so a formula buffer of that shape is fitted, not exempted.
    *WRITTEN (12-17):* the trace file had no record of a library operator's use (begin_use/end_use go to the

@@ -3393,6 +3393,13 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-22 17:13 local (glucose HELD on d19f49de since 16:19, 0.9 h, cold start).** settle_checks 3,393,
+differences 0, refusals 0, errors 0; 0 discards, 0 `[plan]` warning / error lines, 0 errors; 9f(B): 493 served
+runs, 0 overdrawn, 0 undeclared on every op (E35 holding), 0 revocations. First hour from an empty store (each
+key's first trace): untraced 68-99.8% per op; R3 per run vae_decode 2.9% (48,620 runs), vae_encode 1.6%, rrdb 2.2%,
+denoise_base 2.7%, text_encode 0; MOSS moss_vae_decode 2.6% (1,420), moss_init_latent 0.6%, moss_hires_encode 0,
+moss_dit_sample 8.0% (137), moss_text_encode 15.5% (142); H3 / LTX ops 0-14% on 12-70 runs. No item closed: the
+first hour of a cold store cannot show settling; read hourly from here.
 **P3 READING 12-22 15:2x local (glucose: NINE boots since 13:16 -- E32 + 9f(B), then E33 / E34 / E35's fixes, each
 a fresh build id and so an EMPTY plan store: every boot started cold).** Discards 0, `[plan]` warning / error lines
 0 and error lines 0 in every one of the nine boot logs (19:16Z-21:19Z); settle_checks summed over the five boots the

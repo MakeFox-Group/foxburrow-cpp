@@ -3370,8 +3370,15 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   input IS; both the probed template and its structure use it (one make_template). LOW -- moss_edit_layout and the
   adapter flag keyed on every step on a wrong premise (only run_sampler's prepare_references reads the layout; no
   replay reads the adapter test): FIXED, keyed with Guidance. NITs: a stale parameter name in a comment;
-  ImageSizeLayout's pairs default unbound (set only by add_image_template_sizes). Rebuilding; audit of the fix
-  running.
+  ImageSizeLayout's pairs default unbound (set only by add_image_template_sizes).
+  AUDIT 8ad8cf7f (Sonnet, 12-22): HIGH -- the fix moved the defect one level down: a probe plans PHANTOM inputs at
+  the probe's sizes by recursing, and the recursion read the decode's kind off the phantom against the UNPROBED
+  base (base latent read as hires, planned as a hires decode). FIXED dbead6c8: the kind is decided once, at the stage's
+  own inputs against its own request (ImageTemplate::decode_hires), and carried into the phantoms' planning
+  (image_family_plans' known_decode_hires); the phantoms take the template's own shapes at the probe's sizes;
+  the structure template and its names check removed (both agreed by construction: LOW, dead); the unprobed
+  request is copied only under a probe that has not yet decided (LOW: a second GenerateParams copy per plan).
+  Rebuilding; audit of the fix running.
 **P3 READING 12-22 05:1x local (glucose on 75495ecd since 01:51, ~3.4 h, the held boot).** settle_checks 13,142,
 differences 0, refusals 0, errors 0; 0 discards on every op (snapshot record since 12-20 06:29Z) and 0 `template
 discarded` / 0 `[plan]` warning or error lines in this boot's log. Full traces per boot hour (h1 01:52-02:52, h2

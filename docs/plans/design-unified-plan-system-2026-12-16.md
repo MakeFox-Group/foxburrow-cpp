@@ -2053,6 +2053,43 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   writer (and, folding, saved it back over that state): a queued state is now load's answer. LOW -- runs for a key
   file a sweep removed were dropped unsaid: said at debug. NIT -- the stripes leaked as the writer's state is (a
   detached writer at exit).
+  **STEPS (3)-(5) DESIGN (12-22 10:xx, read from the code before writing):**
+  - THEY SHIP TOGETHER. Charging the region in admission (3) while the arena still runs it in shadow (the pool
+    serving every allocation) would under-fund the stage by pool - region; serving it (4) without the charge would
+    double-fund. And (5)'s gate must hold before either reaches a card. One change, one deploy.
+  - ONE DECISION POINT, PER ANSWER, FROM THE STORED PROOF: every answer leaves plan_cache through one exit
+    (finished(): a memo hit, a template answer, a trace's alike); there, for each plan whose source names a
+    capturing simulation, `serve_proven` reads its variant's proof (the entry's VariantState, under its lock,
+    copied) and decides. The memo then needs no invalidation on a proof's change -- a revocation takes effect at
+    the very next answer, memo or not (a generation bump would also retire every memo answer of the key: rejected).
+  - THE NUMBER OF RUNS, FROM THE ANSWER'S OWN NUMBERS (no constant): at the answer, P = the pool figure
+    (workspace_reuse_bytes: the Pool atom), R = the region at these bindings (plan_offsets: the source's kept
+    offsets, made now if not kept -- the stage's start then reuses them, 1-3 ms paid once), r = the proof's
+    residual_max. The saving per served run S = P - (R + r); a served run that diverges costs at most the pool it
+    falls back to beside the region, about P (9f(A)'s overdraft, bounded by the arena's reclaim ladder). With n
+    clean runs and none defective, the per-run defect rate is below 3/n at 95% (the rule of three: Hanley &
+    Lippman-Hand, JAMA 249(13) 1983; Jovanovic & Levy, Am. Stat. 51(2) 1997), so the expected overdraft per run is
+    below 3P/n: serving pays when 3P/n < S, i.e. n >= ceil(3P / S). S <= 0: never served (the region saves nothing
+    at these bindings). Each answer decides at its own P, R, r -- one variant may serve its large sizes first.
+  - WHAT A SERVED ANSWER CARRIES: workspace_reuse_bytes = R + r (the declared terms -- input copies, transient
+    loads, library workspaces -- are already their own fields of workspace_bytes()); workspace_prewarm cleared
+    (a prewarmed pool of the old figure would hold the bytes the region now saves); the source marked `serve`,
+    its workspace_reuse_bytes the new figure (StageOffsetsRun's `changed` check compares the two).
+  - THE ARENA SERVES IT: StageOffsetsRun offers the offsets with shadow = !source->serve (the arena's region branch,
+    9.4's, which 9.6 put in shadow: a range met live or past the region's end goes to the pool, counted -- no
+    overlap is possible). A served region's run is recorded as before (note_variant_run).
+  - REVOCATION: a run of a SERVED region that is defective (a conflict, loss, held range or unplanned put-back --
+    record_kept_run's count) or whose run-only peak passes r (the stage drew past its funding) sets the proof's
+    `revoked`, persisted with the entry, said at warning once a variant; a revoked variant answers with the pool
+    figure in shadow for the rest of the build (a new build id is a new store: re-proved).
+  - (5) THE DECLARED TERMS, IN THE PROOF: a run is also defective when its off-program peak passes the plan's
+    declared off-program terms (transient_load_bytes: model loads' temporaries, the MOSS merge's term) or its kept
+    peak passes output_bytes (what the stage keeps past its program is its outputs): either is an allocation
+    neither placed nor declared, which a served run would draw past its funding. So the gate (5) is the proof's
+    own clause: a variant with such runs is never proven. The source carries the two declared terms for the check.
+  WRITING (12-22 10:xx): plan_offsets.hpp/.cpp (source: serve, declared terms; serve_proven), plan_cache.cpp
+  (finished: the decision; note_variant_run: revocation), gpu_runner.cpp (shadow = !serve), cuda_arena.cpp
+  (the report's off-program / kept peaks against the declared terms; the served flag in the report).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

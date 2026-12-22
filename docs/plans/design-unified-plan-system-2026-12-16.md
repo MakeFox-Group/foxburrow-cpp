@@ -2024,6 +2024,15 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   no runs, untested: refused, and plan_rules_check's store form round-trips a proof and the three refusals.
   LOW (kept) -- a proof run rides its region report, flushed at the arena's next retirement; one key file write
   per region run (coalesced while the writer is busy). Rebuilt: exit 0.
+  AUDIT (6d1ac121, sonnet): MEDIUM -- runs queued for a key not in memory were lost when the entry loaded the file
+  before the writer applied them and later saved a state read without them (a lost DEFECTIVE run: no revocation):
+  FIXED, store::load takes the key's queued runs into the state it returns and writes it again at once. MEDIUM -- a
+  failed or lost region that matched nothing was dropped from the proof: counted again (only a clean empty region,
+  a merge's pool, proves nothing). LOW -- the queue held one entry a run: coalesced per key and body into one proof
+  delta. LOW -- a digest-less run dropped silently: said at debug. Kept: queued runs wait behind pending states
+  (the writer is one thread; bounded per key now); a process exit before the writer's turn loses the queued runs
+  (as any state not yet written); two processes sharing a store merge no proof runs between them (one process a
+  store on every burrow).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

@@ -1237,6 +1237,7 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
         // (an entry not in memory: the run queued for the store's writer, the variant by its body's name -- never
         //  memory-only, never a read on this thread)
         if (digest) store::add_proof_run(key, *digest, defective, residual);
+        else spdlog::debug("[plan-proof] {}: a run of a variant never stored, its entry not in memory: not kept", key);
     } catch (const std::exception& e) {
         try {
             spdlog::warn("[plan-proof] {}: a run's proof could not be recorded: {}", key, e.what());

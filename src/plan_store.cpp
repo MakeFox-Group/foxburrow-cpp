@@ -491,21 +491,23 @@ StoredVariant stored_variant(VariantRecord&& record, std::shared_ptr<PlanVariant
 
 // The background writer: the latest state per key. (Never destroyed: the detached writer may still be
 // waiting on them while static objects are torn down at exit.)
-struct ProofRun {
-    std::string digest;
-    bool defective = false;
-    std::uint64_t residual = 0;
-};
-void add_run(VariantProof& proof, const ProofRun& run) {
+// (runs queued for a stored variant, coalesced: its runs, defective runs and largest clean residual since queued)
+void add_run(VariantProof& proof, bool defective, std::uint64_t residual) {
     ++proof.runs;
-    if (run.defective) ++proof.defective;
-    else proof.residual_max = std::max(proof.residual_max, run.residual);
+    if (defective) ++proof.defective;
+    else proof.residual_max = std::max(proof.residual_max, residual);
 }
+void merge_runs(VariantProof& proof, const VariantProof& queued) {
+    proof.runs += queued.runs;
+    proof.defective += queued.defective;
+    proof.residual_max = std::max(proof.residual_max, queued.residual_max);
+}
+using QueuedRuns = std::map<std::string, VariantProof>;   // body digest -> its runs since queued
 struct WriterState {
     std::mutex mu;
     std::condition_variable cv;
     std::map<std::string, StoredKey> pending;
-    std::map<std::string, std::vector<ProofRun>> proof_runs;   // (add_proof_run: keys with no queued state)
+    std::map<std::string, QueuedRuns> proof_runs;   // (add_proof_run: keys with no queued state)
     bool boot_sweep = false;   // configure asks for one: the first thing the writer does
     bool started = false;
 };
@@ -682,7 +684,7 @@ void write_now(const std::string& key, const StoredKey& state) {
 
 // (the writer's: runs added to a key file's own variant records -- the file read and written alone, its bodies
 //  never decoded; a key no longer stored, or a variant it no longer names, takes none)
-void add_proof_runs_to_file(const std::string& key, const std::vector<ProofRun>& runs) {
+void add_proof_runs_to_file(const std::string& key, const QueuedRuns& runs) {
     std::filesystem::path dir;
     {
         std::lock_guard lock(mu);
@@ -697,12 +699,11 @@ void add_proof_runs_to_file(const std::string& key, const std::vector<ProofRun>&
     auto record = read_key_record(target);
     if (record.key != key) throw std::runtime_error("the key file holds another key");
     bool changed = false;
-    for (const auto& run : runs)
-        for (auto& v : record.variants)
-            if (v.digest == run.digest) {
-                add_run(v.proof, run);
-                changed = true;
-            }
+    for (auto& v : record.variants)
+        if (const auto queued = runs.find(v.digest); queued != runs.end()) {
+            merge_runs(v.proof, queued->second);
+            changed = true;
+        }
     if (!changed) return;
     const auto bytes = frame(kKeyMagic, encode_key(record));
     const auto before = size_of(target);
@@ -1212,8 +1213,23 @@ std::optional<StoredKey> load(const std::string& key) {
         std::error_code touched;
         std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), touched);
     }
+    // (runs queued for this key that the file does not hold yet: taken into the state read, and the state written
+    //  again at once -- a loaded entry that later saved a state read before them would have overwritten them)
+    bool folded = false;
+    {
+        auto& w = writer_state();
+        std::lock_guard lock(w.mu);
+        if (const auto runs = w.proof_runs.find(key); runs != w.proof_runs.end()) {
+            for (auto& v : state.variants)
+                if (const auto* name = v.variant ? v.variant->stored_digest() : nullptr)
+                    if (const auto queued = runs->second.find(*name); queued != runs->second.end())
+                        merge_runs(v.proof, queued->second);
+            w.proof_runs.erase(runs);
+            folded = true;
+        }
+    }
     // The key file written again at once without what was dropped, so it names only bodies that exist.
-    if (dropped) save(key, state);
+    if (dropped || folded) save(key, state);
     return state;
 }
 
@@ -1240,10 +1256,10 @@ void save(const std::string& key, StoredKey state) {
     std::lock_guard lock(w.mu);
     // (runs queued for a key read from its file while it waited: carried into the state that replaces it)
     if (const auto runs = w.proof_runs.find(key); runs != w.proof_runs.end()) {
-        for (const auto& run : runs->second)
-            for (auto& v : state.variants)
-                if (const auto* name = v.variant ? v.variant->stored_digest() : nullptr; name && *name == run.digest)
-                    add_run(v.proof, run);
+        for (auto& v : state.variants)
+            if (const auto* name = v.variant ? v.variant->stored_digest() : nullptr)
+                if (const auto queued = runs->second.find(*name); queued != runs->second.end())
+                    merge_runs(v.proof, queued->second);
         w.proof_runs.erase(runs);
     }
     w.pending.insert_or_assign(key, std::move(state));
@@ -1254,16 +1270,15 @@ void add_proof_run(const std::string& key, const std::string& digest, bool defec
     if (store_directory().empty()) return;
     auto& w = writer_state();
     std::lock_guard lock(w.mu);
-    const ProofRun run{digest, defective, residual};
     if (const auto queued = w.pending.find(key); queued != w.pending.end()) {
         for (auto& v : queued->second.variants)
             if (const auto* name = v.variant ? v.variant->stored_digest() : nullptr; name && *name == digest) {
-                add_run(v.proof, run);
+                add_run(v.proof, defective, residual);
                 return;
             }
         return;   // (not in the state that will be written: a variant since discarded)
     }
-    w.proof_runs[key].push_back(run);
+    add_run(w.proof_runs[key][digest], defective, residual);
     wake_writer(w);
 }
 

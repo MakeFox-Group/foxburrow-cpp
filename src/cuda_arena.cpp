@@ -3231,10 +3231,10 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                 //  kernel's workspace, unmatched -- neither; a lost cursor or a failed region is a defect either
                 //  way)
                 (!r.shadow && c.conflicts != 0) || lost || r.failed,
-                // (a run for the proof only where the region walked the program -- record_kept_run's own rule: a
-                //  merge's pool or a lost start matched nothing and proves nothing)
-                c.matched ? r.cursor->template_key() : std::string(),
-                c.matched ? r.cursor->variant() : nullptr,
+                // (a run for the proof where the region walked the program -- a clean region that matched nothing,
+                //  a merge's pool, proves nothing -- and every failed or lost one, a defect matched or not)
+                c.matched || lost || r.failed ? r.cursor->template_key() : std::string(),
+                c.matched || lost || r.failed ? r.cursor->variant() : nullptr,
                 c.conflicts || c.lost || c.unplanned || c.held || r.failed,
                 static_cast<std::size_t>(c.run_only_peak_bytes)};
     } catch (...) {

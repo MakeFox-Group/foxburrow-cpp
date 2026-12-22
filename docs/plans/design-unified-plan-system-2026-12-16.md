@@ -3561,6 +3561,20 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   time for: that duplicate trace and modes()'s streamed_workspace parameter removed. A family whose loads never run
   inside its stage now declares a scratch it does not pay: an over-bound, never under; E36 makes it the max with the
   program phase. Proof on glucose: moss_text_encode and h3_text_encode undeclared 0, h3_text_encode skipped 0.
+  AUDIT of 7f4f5650 (CORRECTS the fix's claim): a plain restore (restore_module_from_host) makes NO scratch -- on
+  Meta it binds empty_strided storage and copies in place, on CUDA it DMAs through the pinned staging ring into the
+  bound tensor -- so for BiRefNet, the vision tower, the LTX VAE, MOSS text and DiT and the bf16 text embedder the
+  measured transient is 0 by construction: the conversion unifies the measurement (one primitive) but declares
+  nothing new there. Real load scratch is in H3 text (unswizzle, conversions), the int8 text embedder's transposed
+  hold, LoRA attaches and the MOSS merge. So moss_text_encode's 0.2 MiB is NOT its restore: the 7f4f5650 boot
+  confirmed it (undeclared, declared 0). The H3 VAE / audio / image-encode loads, still inside their traces: no
+  defect -- their weights are paused out of the trace (allocate_h3_weight) and last night's 52-53 runs each show
+  skipped 0, off_program 0. FIXES (9eb43e5f): measure_meta_load pauses the plan trace itself (H3 text measured
+  without a pause, its load recorded as a non-capturing body); the H3 LoRA attach and the SDXL fp8 expansion -- the
+  last hand-written copies -- on the primitive; its peak-minus-final-live semantics stated (exact where the scratch
+  peaks with every kept tensor bound, an under-bound otherwise); off_program_by now gives the allocation's lifetime
+  and size beside its tenant, to name the 0.2 MiB from the run itself. LOW kept: H3's streamed alternatives carry
+  the resident load's transient (an over-bound: the streamed load packs the same non-layer weights).
 - [ ] **E36** (FOUND 12-22 14:3x, E35's audit) **Admission sums a stage's LOAD phase and its PROGRAM phase.**
   workspace_bytes() = input_copy + transient_load + pool + library: a stage's in-stage loads (ModelLoader's build /
   pour / finish, the MOSS merge) run BEFORE its program's first allocation and their scratch is freed into the same

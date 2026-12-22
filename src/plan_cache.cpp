@@ -1113,8 +1113,9 @@ struct AnswerKind {
 // runs, S = P - (R + r + K) > 0 (the rule of three: a defect rate under 3/n at 95%, a defect costing about the pool
 // beside the region). A served plan is funded R + r + K (its other declared terms are their own fields), prewarms
 // nothing, and its source holds the offsets and variant its stage will run; every other keeps the pool figure in
-// shadow. Decided again at every answer, a memo hit's too (a revocation takes effect at once). A decision that
-// throws leaves the plan as it was answered, in shadow, said.
+// shadow. Decided again at every answer, a memo hit's too (a revocation takes effect at once), by plan_stage with
+// no plan-cache lock held (it takes the key's entry lock). A decision that throws leaves the plan as it was
+// answered, in shadow, said.
 void serve_proven(std::vector<StageResourcePlan>& plans) {
     for (auto& plan : plans) {
         const auto& source = plan.offsets;
@@ -1175,9 +1176,6 @@ std::vector<StageResourcePlan> finished(const PlanRequest& request, std::vector<
         book->answers.insert_or_assign(memo_key_of(request), std::move(kept));
     }
     if (request.finish) request.finish(plans);
-    // (after the request's finish: a plan it rewrote keeps no served figure -- serve_proven decides only where the
-    //  plan's figure is still its source's)
-    serve_proven(plans);
     return plans;
 }
 
@@ -1537,7 +1535,12 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
     };
     try {
-        return plan_stage_counted(request, end);
+        // (decided here, past every answer's return: finished() may run under the key's entry lock, which
+        //  serve_proven takes to read the variant's proof; after the request's finish, so a plan it rewrote keeps
+        //  no served figure -- serve_proven decides only where the plan's figure is still its source's)
+        auto plans = plan_stage_counted(request, end);
+        serve_proven(plans);
+        return plans;
     } catch (const std::exception& e) {
         count(end_word(e));
         throw;

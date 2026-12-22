@@ -3147,7 +3147,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
         foxburrow::plan::record_kept_run(r.cursor->kept_key(), c, r.failed);
         return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
                             "run_only={} run_only_peak_mib={:.1f} kept_peak_mib={:.1f} input_peak_mib={:.1f} "
-                            "off_peak_mib={:.1f} "
+                            "off_program_peak_mib={:.1f} "
                             "skipped={} other_stream={} "
                             "other_thread={} "
                             "fenced={} conflicts={} unplanned={} inputs={} unscoped_inputs={} off_program={} held={} "
@@ -3777,6 +3777,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     // (a matched program instance the pool serves: run-only; an input: its own class)
                     r.unserved_class = input ? PoolClass::Input : PoolClass::RunOnly;
                     t_pool_class = r.unserved_class;
+                    arrived = input;   // (an input the pool serves at its matched site: an arrival, never run-only)
                 }
             }
             if (!served && !shadowed && !arrived && !off) ++r.counts.run_only;

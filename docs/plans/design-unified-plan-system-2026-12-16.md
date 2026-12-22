@@ -1687,6 +1687,11 @@ after its region (a kept output) subtracted from the NEXT region's run-only coun
 from the region that filed the block (by base). LOW -- the pool paths' off-program test lacked the region
 branch's thread test: FIXED, the same predicate. NIT (a duplicate base would double-count): FIXED (an existing base
 is filed run-only, never added twice).
+AUDIT 2 (44a9a92c, sonnet): no MEDIUM+; every removed name has no user left; each path's class verified. LOW -- the
+run line's `off_peak_mib` against GET /plan's `off_program_peak_mib`: FIXED (one name). LOW -- an input the pool
+serves at its matched site was counted run-only (its bytes filed Input): FIXED (an arrival). NIT (a block that
+cannot be filed stays in the run-only live count: the residual overstated, bounded, unreachable in practice):
+accepted.
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

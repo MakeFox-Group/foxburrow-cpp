@@ -324,7 +324,8 @@ void stage_cursor_end_loop() noexcept;
 // - OffProgram: work the stage does that its plan accounts outside the traced program -- the MOSS LoRA bake's merge
 //   before the first forward (the plan holds the larger of the merge's working set and the sampling's; its trace
 //   replays a shape DiT), and every model load inside a stage (ModelLoader: build, pour, finish -- declared as the
-//   plan's resident weights and transient load). Never matched, never run-only, the cursor's state untouched: counted `off_program`
+//   plan's resident weights and transient load). Never matched, never run-only, the cursor's state untouched:
+//   counted `off_program`
 //   (9.6 (c7''): a merge's 6,300 / 8,514 allocations were run-only lines of moss_dit_sample).
 enum class StageAllocation : std::uint8_t { Program, Input, OffProgram };
 class StageAllocationScope {

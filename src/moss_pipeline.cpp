@@ -2742,11 +2742,14 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         // (the one output / pool / activation arithmetic; each storage once)
         auto draft = fb::draft_of(plan);
         fb::finish_trace(draft, trace, {output, inpaint_output.clean, inpaint_output.keep});
-        // The merge runs as the DiT loads, before any forward: the larger of the two.
+        // The merge runs as the DiT loads, before any forward, outside the traced program (its allocations are
+        // OffProgram: StageAllocationScope in the merge): the plan's declared off-program term, transient_load_bytes,
+        // beside the load's own transient. (It was folded into activation_bytes, which a plan with a pool figure
+        // never funds -- workspace_bytes -- so the merge ran on the pool's slack, and a SERVED plan, funded its
+        // region + residual + kept, would have run it unfunded: E35.)
         if (merging)
-            draft.set(plan::PlanField::activation_bytes,
-                      plan::max(draft.get(plan::PlanField::activation_bytes),
-                                plan::Dim(static_cast<std::int64_t>(pending_bake->plan.device_bytes))));
+            draft.plan.transient_load_bytes =
+                checked_resource_add(draft.plan.transient_load_bytes, pending_bake->plan.device_bytes);
         if (denoise) {
             const auto replayed = pipeline.impl_->dit->metadata_forward_count;
             if (!replayed) throw std::logic_error("MOSS metadata sampling executed no forwards");

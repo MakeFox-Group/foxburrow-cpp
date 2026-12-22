@@ -3538,6 +3538,27 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   block is outside the restore. Rather than guess it, an undeclared run now names the load whose work set its
   off-program peak (`off_program_by=[tenant]`, from fb::WeightTenantScope, fe08aab4); declared from the named
   load's own code at the next reading.
+  AUDIT of fe08aab4 / 653f3fa6: no defect above MEDIUM. MEDIUM (an over-count, kept and stated): the merge is now
+  SUMMED beside the pool (workspace_bytes adds transient_load_bytes) where its scratch retires before the first
+  forward, so the true peak is the larger -- the same sum every family's load transient already pays; the phase
+  model that would take the max is E36, for every family at once. LOWs fixed in 9c2fc196: off_program_by stores the
+  tenant only (no string built under the arena's lock but the copy at a new peak; the merge inside the DiT's load is
+  attributed to the DiT tenant, as it should be -- the comment said otherwise); the bake plan line prints its
+  transient_load. NIT kept: the suffix prints exactly when the off-program term is past its declaration.
+- [ ] **E36** (FOUND 12-22 14:3x, E35's audit) **Admission sums a stage's LOAD phase and its PROGRAM phase.**
+  workspace_bytes() = input_copy + transient_load + pool + library: a stage's in-stage loads (ModelLoader's build /
+  pour / finish, the MOSS merge) run BEFORE its program's first allocation and their scratch is freed into the same
+  execution pool (the arena files it Off, then the program's blocks reuse the pool), so the stage's peak is
+  max(load phase, program phase), not the sum. The plan's own pool figure is already a heap simulation's peak
+  (max over time of the live sum: the XLA convention -- its compiler reports the program's peak and what is live
+  at it, openxla.org/xprof/memory_viewer; HloLiveRange / GlobalDecreasingSizeBestFitHeap in memory space
+  assignment); the load phase is the one term outside that timeline. Serving research: dLLM-Serve
+  (arXiv 2512.17077, 2025) shows a phase-multiplexed scheduler admitting per phase recovers the headroom a
+  black-box worst-phase reservation wastes -- the same over-reservation, inside one stage. DESIGN TO DECIDE (after
+  E35's declarations are complete, so every load's term is real): the stage's figure as max(load terms, program
+  terms) where the arena PROVES the phases disjoint (the Off class's live bytes 0 at the region's first program
+  allocation -- measured per run like the kept class, a run where they overlap defective), the sum otherwise.
+  Not before: a max over an undeclared load would underfund it.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

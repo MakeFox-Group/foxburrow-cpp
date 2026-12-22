@@ -2983,6 +2983,14 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-21 21:2x local (glucose on 83386acb, the op-named capture boot since 20:56).** settle_checks 2,851,
+differences 0, refusals 0, errors 0; discards 0 on every op in the snapshot record since 12-20 06:29Z and 0
+`template discarded` / `[plan]` warning or error lines in this boot's log. Template share in the record: tagger 100%,
+moss_dit_sample 98%, moss_text_encode 92%, moss_ref_encode0 73%, moss_init_latent 59%, sdxl vae_decode 41%,
+vae_encode 40%, denoise_base 38%, moss_vae_decode 38%, gemma4_vision 33%, rrdb 27%; 0% (every run traced, "no
+variant yet") for text_encode, denoise_hires, the H3 and LTX ops and the MOSS hires/enhance ops. The last-hour trace
+rates are negative -- the counters restarted with tonight's (c10)/(c11) boots -- so no rate can be read. No item
+closed: items 3, 4, 5, 8, 9, 11, 12 still wait for a boot that holds for hours.
 **P3 READING 12-21 19:13 local (glucose on 2f435630 since 19:10, three minutes).** settle_checks 0 (the boot is
 three minutes old), differences 0, refusals 0, errors 0; discards 0 in the snapshot record and this boot's log; 0
 `[plan]` warning or error lines. No item closed: today's (c8) / 9f (B) builds restarted glucose eight times since

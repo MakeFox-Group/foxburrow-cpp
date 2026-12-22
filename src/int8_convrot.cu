@@ -676,8 +676,8 @@ torch::Tensor dequantize_weight(const torch::Tensor& weight_i8,
              fb::reshape(weight_scale.to(torch::kFloat32), {N, plan::Dim(1)}).to(weight_i8.device());
     // R is symmetric, so rotating again returns the original basis.
     const auto& h = hadamard_regular(group_size, weight_i8.device(), torch::kFloat32);
-    return fb::reshape(fb::matmul(fb::reshape(w, {N, plan::floordiv(K, plan::Dim(group_size)), plan::Dim(group_size)}), h),
-                       {N, K}).to(dtype);
+    const auto groups = plan::floordiv(K, plan::Dim(group_size));
+    return fb::reshape(fb::matmul(fb::reshape(w, {N, groups, plan::Dim(group_size)}), h), {N, K}).to(dtype);
 }
 
 

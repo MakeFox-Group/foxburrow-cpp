@@ -1897,6 +1897,14 @@ denoise_base. Defective: 2 runs in 553 --
   address resolved once. LOW (script) -- `--build DIR` form ignored, a return address resolved as itself, a missing
   addr2line, unresolved modules crowding out the frames: FIXED (argparse, address - 1 for every return address,
   a clear exit, unresolved frames left out).
+  AUDIT (a6e2d1ad, sonnet): no critical/high. Is ::backtrace itself loader-lock free? On this host YES: glibc 2.43 /
+  gcc 16 -- libgcc's _Unwind_Find_FDE uses _dl_find_object (lock-free, glibc >= 2.35, GCC >= 12) and only falls back
+  to dl_iterate_phdr (dl_load_write_lock) for an address in no loaded object (JIT / anonymous code: the chain ends
+  there anyway); ::dladdr, which takes the loader lock, now runs only after mu_. The file write is after the lock on
+  every path (both retire_execution_pool_ callers). LOW (script) -- frame 0 not decremented, a walk per module and a
+  silent first match: FIXED (every frame less one; one directory walk; several matches noted, a binary newer than
+  the trace warned). LOW -- a comment naming a function that does not exist: fixed. A throw mid-write leaves a file
+  without its `E` line: unreachable with this writer's own lines; the reader takes the last `T` block.
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op

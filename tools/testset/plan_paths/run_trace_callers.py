@@ -30,26 +30,33 @@ for i, l in enumerate(lines):
     if matched and not a.all: continue
     allocs.append((int(l.split('/')[1]), op, callers))
 dirs = [a.build] + a.lib + ['/usr/lib64', '/usr/lib']
+index = collections.defaultdict(list)   # (one walk: basename -> paths, in the directories' order)
+for d in dirs:
+    for root, _, files in os.walk(d):
+        for f in files: index[f].append(os.path.join(root, f))
+trace_time = os.path.getmtime(a.trace)
 def find(mod):
-    for d in dirs:
-        for root, _, files in os.walk(d):
-            if mod in files: return os.path.join(root, mod)
-    return None
+    paths = index.get(mod)
+    if not paths: return None
+    if len(paths) > 1: print(f'note: {mod} found at {len(paths)} paths, {paths[0]} used', file=sys.stderr)
+    if os.path.getmtime(paths[0]) > trace_time:
+        print(f'WARNING: {paths[0]} is newer than the trace: its names may not be the run\'s', file=sys.stderr)
+    return paths[0]
 wanted = collections.defaultdict(set)
 for _, _, cs in allocs:
-    for k, c in enumerate(cs):
+    for c in cs:
         if '+' not in c: continue
         mod, off = c.rsplit('+', 1)
-        wanted[mod].add((off, k > 0))
+        wanted[mod].add(off)
 names = {}
 for mod, offs in wanted.items():
     path = find(mod) if mod != '?' else None
     if not path: continue   # (unresolved: left out of the chains, never crowding out the frames that name code)
     offs = sorted(offs)
-    query = [hex(int(o, 16) - (1 if ret else 0)) for o, ret in offs]
+    query = [hex(int(o, 16) - 1) for o in offs]   # (every frame a return address: the call is the byte before)
     out = subprocess.run(['addr2line', '-f', '-C', '-e', path] + query, capture_output=True, text=True).stdout
     out = out.split('\n')
-    for k, (o, ret) in enumerate(offs): names[(mod, o)] = out[2 * k] if 2 * k < len(out) else '??'
+    for k, o in enumerate(offs): names[(mod, o)] = out[2 * k] if 2 * k < len(out) else '??'
 skip = re.compile(r'note_run_allocation|Arena::|FbCudaAllocator|c10::|at::native::empty|at::detail::empty|'
                   r'at::_ops::|at::empty|torch::autograd|__libc|backtrace|std::|wrapper_|at::\(anonymous|'
                   r'CUDACachingAllocator|\?\?')

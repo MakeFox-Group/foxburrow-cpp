@@ -3333,7 +3333,7 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
             pool.run_trace.push_back(std::string("o ") + t_run_ops.back());
         // (and its callers: the native return addresses, raw here -- only ::backtrace under the lock, primed at
         //  startup so its first call's loading never happens here -- made `module+offset` when the file is written,
-        //  outside the lock (run_trace_callers_resolved); resolved offline by tools/testset/plan_paths/
+        //  outside the lock (retire_execution_pool_'s `resolve`); resolved offline by tools/testset/plan_paths/
         //  run_trace_callers.py. An allocation's op names no caller when the code calls at::empty itself, a
         //  kernel's workspace or a helper's temporary: 9.6 (c10'))
         if (pool.run_trace.size() < foxburrow::kRunTraceMaxLines) {

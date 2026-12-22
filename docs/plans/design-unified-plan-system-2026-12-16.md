@@ -3620,6 +3620,11 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (probes and CpuMeter stopped, exit 2) with a critical line, not a bare throw; the all_pinned comment (policy pins
   count); the prefix constant above the comment it had split. LOW kept: the ceiling loses the slot's granule (2 MiB
   a card), the honest cost of a permanent block.
+  AUDIT of d19f49de: no defect above LOW; the exit at that point is safe (the lint exit's own: no stage, runner,
+  listener or bus started; the reaper and monitors join by RAII). LOWs fixed in fcc655bf (built; deployed at the
+  next allowed restart, the hold stands): the constant proven inside its slot by its storage's address (a bump
+  proves only that something was placed); a non-standard exception takes the same teardown. NIT kept: the slots-off
+  line's "durable band block" holds while weights are always arena-served (g_serve_weights has no reader).
   HOLD: glucose stays on d19f49de (16:19) for the P3 reading of items 3, 5, 9 and E35's close (undeclared 0 on every
   op over the held boot); no restart until that reading unless a defect is found.
 - [ ] **E36** (FOUND 12-22 14:3x, E35's audit) **Admission sums a stage's LOAD phase and its PROGRAM phase.**

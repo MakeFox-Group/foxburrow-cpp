@@ -3586,6 +3586,20 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   peaks with every kept tensor bound, an under-bound otherwise); off_program_by now gives the allocation's lifetime
   and size beside its tenant, to name the 0.2 MiB from the run itself. LOW kept: H3's streamed alternatives carry
   the resident load's transient (an over-bound: the streamed load packs the same non-layer weights).
+  FOUND (8e4e0c77 / f88337cc, the run line's own callers, 15:50): moss_text_encode's 0.25 MiB is
+  int8cr::hadamard_regular (int8_convrot.cu) -> transfer_prepared_tensor, called by dequantize_weight from
+  Qwen35TextEncoderImpl::embed in stage_text_encode: the ConvRot rotation, a PROCESS constant cached per (size,
+  card, dtype) forever, made by the first stage on each card that dequantised an embedding -- inside that stage
+  (its OffProgram scope), so a block of that stage's execution pool held for the process, and the run undeclared
+  (its variant's proof defective for good: never served). It is no stage's work and no plan should declare it.
+  FIX (1c9524ce): each card's process constant made AT BOOT (main, after warm_pinned_models, before any stage) in a
+  named weight slot of its own ("card-constants:int8cr-hadamard:cudaN": Lifetime::Weights, its tenant, an open
+  fill of its aligned bytes -- the slot path every boot-time load takes), by int8cr::make_card_constants; every
+  CUDA caller asks (kGroupSize, fp32); a CUDA key not made at boot throws (never made in a stage again); host and
+  Meta keys made on first use as before. The audit (f88337cc's): ::backtrace primed at startup in every
+  configuration (it was primed only with a trace dir, and the capture ran it under the arena's lock), the capture
+  gated on a peak past the declared term, caller resolution in its own try. Proof on glucose: moss_text_encode
+  undeclared 0 on runs that load the encoder; `undeclared=1` 0 on every op.
 - [ ] **E36** (FOUND 12-22 14:3x, E35's audit) **Admission sums a stage's LOAD phase and its PROGRAM phase.**
   workspace_bytes() = input_copy + transient_load + pool + library: a stage's in-stage loads (ModelLoader's build /
   pour / finish, the MOSS merge) run BEFORE its program's first allocation and their scratch is freed into the same

@@ -3150,6 +3150,11 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-22 01:0x local (glucose on 09f533ea, a 15-minute caller capture boot since 01:03).** settle_checks
+3,793, differences 0, refusals 0, errors 0; discards 0 on every op in the snapshot record; 0 `template discarded` and
+0 `[plan]` warning or error lines in each of tonight's six boots since 23:54. No item closed: the capture boots
+restart glucose every 15-40 minutes; items 3, 4, 5, 8, 9, 11, 12 wait for a boot that holds for hours (after the
+captures end).
 **P3 READING 12-21 22:5x local (glucose on 0cf29b2a, the op-named capture boot since 22:45).** settle_checks 4,538,
 differences 0, refusals 0, errors 0; discards 0 on every op in the snapshot record and 0 `template discarded` /
 `[plan]` warning or error lines in this boot's log. Template answers vs traces in the record: tagger 5,044 / 0,

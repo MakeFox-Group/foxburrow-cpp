@@ -1104,6 +1104,52 @@ struct AnswerKind {
     bool unshared = false;
 };
 
+// 9f (B) steps (3)-(4): whether each plan's region SERVES its run, decided per answer from its variant's stored
+// proof (the design file's STEPS (3)-(5)): P the answer's pool figure, R the region at its bindings (the offsets the
+// stage's start then reuses), r the proof's residual bound; served when the variant is unrevoked with no defective
+// run and n >= ceil(3P / S) clean runs, S = P - (R + r) > 0 (the rule of three: a defect rate under 3/n at 95%, a
+// defect costing about the pool beside the region). A served plan is funded R + r (its declared terms are their
+// own fields), prewarms nothing, and its source says so; every other keeps the pool figure in shadow. Decided again
+// at every answer, a memo hit's too (a revocation takes effect at once), from the source's pool figure.
+void serve_proven(std::vector<StageResourcePlan>& plans) {
+    for (auto& plan : plans) {
+        const auto& source = plan.offsets;
+        if (!source) continue;
+        // (a plan changed after its answer keeps no offsets: StageOffsetsRun's `changed`)
+        if (plan.workspace_reuse_bytes != source->workspace_reuse_bytes) continue;
+        const auto variant = source->variant.lock();
+        const auto entry = variant ? Cache::instance().known_entry(source->template_key) : nullptr;
+        std::optional<store::VariantProof> proof;
+        if (entry) {
+            std::lock_guard lock(entry->mu);
+            for (const auto& state : entry->variants)
+                if (state.variant == variant) proof = state.proof;
+        }
+        std::size_t funded = 0;
+        if (proof && !proof->revoked && proof->defective == 0 && proof->runs > 0 && source->pool_bytes > 0) {
+            if (const auto offsets = source->offsets(false)) {
+                const auto region = static_cast<std::uint64_t>(offsets->plan.region);
+                const auto pool = static_cast<std::uint64_t>(source->pool_bytes);
+                const auto need = region + proof->residual_max;
+                if (need < pool) {
+                    const auto saving = pool - need;
+                    const auto runs_needed = (3 * pool + saving - 1) / saving;
+                    if (proof->runs >= runs_needed) funded = static_cast<std::size_t>(need);
+                }
+            }
+        }
+        const bool serve = funded != 0;
+        if (serve == source->serve && plan.workspace_reuse_bytes == (serve ? funded : source->pool_bytes)) continue;
+        auto decided = std::make_shared<StageOffsetsSource>(*source);
+        decided->serve = serve;
+        decided->residual = serve ? static_cast<std::size_t>(proof->residual_max) : 0;
+        decided->workspace_reuse_bytes = serve ? funded : source->pool_bytes;
+        plan.workspace_reuse_bytes = decided->workspace_reuse_bytes;
+        if (serve) plan.workspace_prewarm.clear();
+        plan.offsets = std::move(decided);
+    }
+}
+
 std::vector<StageResourcePlan> finished(const PlanRequest& request, std::vector<StageResourcePlan> plans,
                                         AnswerKind answer = {}) {
     // (a plan worker's build keeps what it was answered, before this request's finish: PlanBook)
@@ -1122,6 +1168,9 @@ std::vector<StageResourcePlan> finished(const PlanRequest& request, std::vector<
         book->answers.insert_or_assign(memo_key_of(request), std::move(kept));
     }
     if (request.finish) request.finish(plans);
+    // (after the request's finish: a plan it rewrote keeps no served figure -- serve_proven decides only where the
+    //  plan's figure is still its source's)
+    serve_proven(plans);
     return plans;
 }
 
@@ -1212,14 +1261,13 @@ PlanProbeScope::~PlanProbeScope() { active_probe = previous_; }
 const PlanProbe* PlanProbeScope::current() { return active_probe; }
 
 void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVariant>& variant, bool defective,
-                      std::size_t residual) noexcept {
+                      std::size_t residual, bool revoke) noexcept {
     if (!variant || key.empty()) return;
     try {
-        const auto add = [&](store::VariantProof& proof) {
-            ++proof.runs;
-            if (defective) ++proof.defective;
-            else proof.residual_max = std::max<std::uint64_t>(proof.residual_max, residual);
-        };
+        if (revoke)
+            spdlog::warn("[plan-proof] {}: a served region's run was {}: its variant is revoked (shadow, on the pool "
+                         "figure, for the rest of the build)", key,
+                         defective ? "defective" : "past the residual it was funded with");
         const auto* digest = variant->stored_digest();
         // (no entry in memory: the run queued for the store's writer -- the decision and the queueing under the
         //  store's proof lock, so a load (which holds it from its file read to its fold of the queue) is wholly
@@ -1229,7 +1277,7 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
             auto proof = store::proof_lock(key);
             entry = Cache::instance().known_entry(key);
             if (!entry) {
-                if (digest) store::add_proof_run(key, *digest, defective, residual);
+                if (digest) store::add_proof_run(key, *digest, defective, residual, revoke);
                 else spdlog::debug("[plan-proof] {}: a run of a variant never stored, its entry not in memory", key);
                 return;
             }
@@ -1242,13 +1290,13 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
             for (auto& state : entry->variants) {
                 const auto* name = state.variant->stored_digest();
                 if (state.variant != variant && !(digest && name && *name == *digest)) continue;
-                add(state.proof);
+                store::add_run(state.proof, defective, residual, revoke);
                 persist(*entry, key);
                 return;
             }
             if (entry->loaded) return;   // (a variant the entry no longer holds -- discarded: its proof goes with it)
             // (an entry made, its store not read yet -- that load comes under this entry's lock and folds the queue)
-            if (digest) store::add_proof_run(key, *digest, defective, residual);
+            if (digest) store::add_proof_run(key, *digest, defective, residual, revoke);
         }
     } catch (const std::exception& e) {
         try {
@@ -2264,7 +2312,7 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
                                  memo_key, request.key.text(), std::string(request.key.family()),
                                  std::string(request.key.op()));
         else
-            for (auto& plan : served) plan.offsets.reset();
+            for (auto& plan : served) plan.drop_offsets();
         if (request.memoize) {
             cache.remember(memo_key, Memo{entry->generation, served, own_plans ? own_nonzero : traced.nonzero,
                                           served_traced});

@@ -4645,6 +4645,10 @@ public:
             };
             auto plans = AnimaPipeline::component_plans(*this, card, request, 0, 0, components);
             for (auto& plan : plans) {
+                // (a training segment's steps and its workspace are this stage's own, rewritten below: the
+                //  component's simulation does not describe its run, so it takes no static offsets -- its pool
+                //  figure, before any use of it)
+                plan.drop_offsets();
                 if (graph) {
                     // Everything replayed lives in the pool the captured
                     // steps share (and the libraries' workspace for its
@@ -4657,9 +4661,6 @@ public:
                 plan.external_bytes = graph_driver;
                 plan.workspace_prewarm = prewarm;
                 plan.forward_count = static_cast<std::uint64_t>(std::max(1, end_ - begin_));
-                // (a training segment's steps and its workspace are this stage's own, rewritten above: the
-                //  component's simulation does not describe its run, so it takes no static offsets)
-                plan.offsets.reset();
                 alternatives.push_back(std::move(plan));
             }
             }

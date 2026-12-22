@@ -85,10 +85,10 @@ public:
             cursor_ = source->cursor();
             if (!cursor_) return;
             foxburrow::plan::set_stage_cursor(cursor_);
-            // (measured in shadow: 9.6 found that a run diverging from its plan used the region and the pool at
-            //  once and overdrew its plan by a GiB; regions are served again only where the measurement shows
-            //  runs that follow their plan, with admission funding region and run-only together, 9f)
-            arena->offer_stage_offsets(*owner, cursor_, source->family, source->op, true);
+            // (measured in shadow -- 9.6 found that a run diverging from its plan used the region and the pool at
+            //  once and overdrew its plan by a GiB -- unless its variant is proven at this answer and admission
+            //  funded region + residual: 9f (B), plan_cache's serve_proven)
+            arena->offer_stage_offsets(*owner, cursor_, source->family, source->op, !source->serve);
         } catch (...) {
             cursor_.reset();
             foxburrow::plan::set_stage_cursor({});

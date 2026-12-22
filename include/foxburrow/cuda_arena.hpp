@@ -1788,6 +1788,7 @@ private:
         std::shared_ptr<const foxburrow::plan::PlanVariant> proof_variant = {};
         bool proof_defective = false;
         std::size_t proof_residual = 0;
+        bool proof_revoke = false;   // (a SERVED run defective or past the residual it was funded with)
     };
     std::vector<RegionReport> region_reports_;   // (runs reported under the lock, logged after the next one)
     // (shadow regions: each placement by the pool block that served it)

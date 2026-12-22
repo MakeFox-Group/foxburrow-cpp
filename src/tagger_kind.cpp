@@ -596,7 +596,11 @@ std::size_t tagger_input_copy_bytes(const Tagger& tagger, c10::ScalarType dtype)
 // Every grid of one tagger has the same layout of working memory (StageResourcePlan::workspace_bytes: reused or
 // not), so the raised plan's working memory is at least every grid's own; grids that differ there are a defect
 // of the trace, said at once, never summed into a figure below one of them.
-void raise_seat_plan(StageResourcePlan& into, const StageResourcePlan& grid, int cuda) {
+void raise_seat_plan(StageResourcePlan& into, StageResourcePlan grid, int cuda) {
+    // (a seat plan serves every grid: no one grid's simulation describes its run, so it takes no static offsets --
+    //  each grid funded with its pool figure before the raise)
+    into.drop_offsets();
+    grid.drop_offsets();
     if ((into.workspace_reuse_bytes == 0) != (grid.workspace_reuse_bytes == 0))
         throw std::logic_error("tagger seat: token grids plan working memory in different layouts "
                                "(reused in one, not in another)");
@@ -607,8 +611,6 @@ void raise_seat_plan(StageResourcePlan& into, const StageResourcePlan& grid, int
                        &StageResourcePlan::library_workspace_bytes, &StageResourcePlan::transient_load_bytes,
                        &StageResourcePlan::external_bytes, &StageResourcePlan::first_run_code_bytes})
         into.*field = std::max(into.*field, grid.*field);
-    // (a seat plan serves every grid: no one grid's simulation describes its run, so it takes no static offsets)
-    into.offsets.reset();
     const auto merge = [](auto& mine, const auto& theirs, const auto& same) {
         for (const auto& plan : theirs)
             if (std::none_of(mine.begin(), mine.end(), [&](const auto& held) { return same(*held, *plan); }))

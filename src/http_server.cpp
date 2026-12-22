@@ -8423,7 +8423,8 @@ void handle_one_request(
                                           {"other_stream", r.other_stream}, {"other_thread", r.other_thread},
                                           {"fenced", r.fenced}, {"held", r.held},
                                           {"region_refused", r.region_refused}, {"folded", r.folded},
-                                          {"skipped", r.skipped}, {"loop_stops", r.loop_stops}};
+                                          {"skipped", r.skipped}, {"loop_stops", r.loop_stops},
+                                          {"served", r.served}, {"overdrawn", r.overdrawn}};
                 };
                 const auto run_of = [&](const std::string& family, const std::string& op) {
                     const auto it = runs.find({family, op});

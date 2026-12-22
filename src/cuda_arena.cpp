@@ -3098,7 +3098,7 @@ void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
         } catch (...) {}
         if (report.proof_variant)
             foxburrow::plan::note_variant_run(report.proof_key, report.proof_variant, report.proof_defective,
-                                              report.proof_residual);
+                                              report.proof_residual, report.proof_revoke);
     }
 }
 
@@ -3201,6 +3201,15 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     c.folded = r.folded_at_end - r.folded_before;
     const bool lost = r.lost_at_end;
     c.lost = lost ? 1 : 0;
+    // 9f (B): a served region's run, and whether it drew past the residual it was funded with; any run past the plan's
+    // declared terms beside its program (off-program work past transient_load_bytes, kept instances past
+    // output_bytes) is defective for the proof -- an allocation neither placed nor declared (step (5)'s gate)
+    const auto& terms = r.cursor->terms();
+    const bool served = !r.shadow && terms.served;
+    c.served = served ? 1 : 0;
+    c.overdrawn = served && c.run_only_peak_bytes > terms.residual ? 1 : 0;
+    const bool undeclared = c.off_program_peak_bytes > terms.off_program || c.kept_peak_bytes > terms.kept;
+    const bool defective = c.conflicts || c.lost || c.unplanned || c.held || r.failed || undeclared;
     try {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         foxburrow::plan::record_kept_run(*r.cursor, c, r.failed);
@@ -3210,7 +3219,8 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             "skipped={} loop_stops={} other_stream={} "
                             "other_thread={} "
                             "fenced={} conflicts={} unplanned={} inputs={} unscoped_inputs={} off_program={} held={} "
-                            "region_refused={} folded={} detached={} loops={} passes={} failed={} lost={}{}",
+                            "region_refused={} folded={} detached={} loops={} passes={} failed={} lost={} "
+                            "served={} overdrawn={} undeclared={}{}",
                             device_, r.family,
                             r.op, static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
                             r.to_end_at_end - r.to_end_before, c.run_only,
@@ -3223,7 +3233,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             c.off_program, c.held, c.region_refused, c.folded, r.cursor->detached(),
                             r.cursor->loops_entered(),
                             r.cursor->passes_begun(),
-                            r.failed ? 1 : 0, c.lost,
+                            r.failed ? 1 : 0, c.lost, c.served, c.overdrawn, undeclared ? 1 : 0,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict,
                 // (a conflict -- a range past the region's end, or one the placed site's own earlier instance
                 //  holds (9h''), or another site's whose unmatch could not be made -- is a served region's defect
@@ -3235,8 +3245,9 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                 //  a merge's pool, proves nothing -- and every failed or lost one, a defect matched or not)
                 c.matched || lost || r.failed ? r.cursor->template_key() : std::string(),
                 c.matched || lost || r.failed ? r.cursor->variant() : nullptr,
-                c.conflicts || c.lost || c.unplanned || c.held || r.failed,
-                static_cast<std::size_t>(c.run_only_peak_bytes)};
+                defective,
+                static_cast<std::size_t>(c.run_only_peak_bytes),
+                served && (defective || c.overdrawn != 0)};
     } catch (...) {
         return {};
     }

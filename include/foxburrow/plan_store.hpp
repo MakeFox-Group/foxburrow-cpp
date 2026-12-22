@@ -79,7 +79,12 @@ void save(const std::string& key, StoredKey state);
 // 9f (B): one region run added to the proof of a stored variant (named by its body's digest) of a key whose entry
 // is not in memory. Applied by the writer, never on the caller's thread: to the key's queued state when one waits,
 // else to its key file alone (no body read).
-void add_proof_run(const std::string& key, const std::string& digest, bool defective, std::uint64_t residual);
+void add_proof_run(const std::string& key, const std::string& digest, bool defective, std::uint64_t residual,
+                   bool revoke);
+// One run added to a proof (the one rule, the store's queue and the cache's entries alike): counted, a defective
+// one counted as such, a clean one's residual into the bound; `revoke` revokes it (9f (B): a served run defective or
+// past its funding).
+void add_run(VariantProof& proof, bool defective, std::uint64_t residual, bool revoke);
 // The lock a load holds from reading a key file to taking in its queued proof runs: a caller that decides "this
 // key's entry is not in memory, so its run goes to the queue" holds it across the decision and the queueing, so no
 // load falls between them (plan::note_variant_run). Striped by the key. Never held while taking a template entry's

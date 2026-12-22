@@ -221,9 +221,11 @@ private:
 bool would_trace(const std::string& key, std::span<const std::int64_t> bindings);
 // 9f (B): one region run of `variant` (a template of `key`, the template key's text) recorded in its serving proof
 // (store::VariantProof) -- runs, a defective one, the residual run-only peak of a clean one -- and persisted with
-// the entry's state, or into the stored key when the entry is no longer in memory.
+// the entry's state, or into the stored key when the entry is no longer in memory. `revoke`: a SERVED run that was
+// defective or drew past the residual it was funded with -- the variant is revoked (answers on the pool figure in
+// shadow for the rest of the build), said at warning.
 void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVariant>& variant, bool defective,
-                      std::size_t residual) noexcept;
+                      std::size_t residual, bool revoke) noexcept;
 // The binding history (<cache dir>/plan_bindings.tsv): the sizes this burrow's jobs have asked of each
 // (family, op, symbol names), with their counts. It does not depend on the build, so a new build, cold in the
 // plan store, still knows which sizes to cover first. Sizes only: no user text.

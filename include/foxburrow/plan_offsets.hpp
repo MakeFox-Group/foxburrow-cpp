@@ -156,9 +156,23 @@ struct StageOffsetsSource {
     std::string template_key;   // (the variant's template key's text: its serving proof's entry, 9f (B))
     std::string family, op;
     std::size_t workspace_reuse_bytes = 0;
-    // A cursor over the offsets, kept or made now (on the stage's thread, before its first allocation: never under
-    // the arena's lock); null when they could not be made (said at error the first time, counted `refused` each
-    // time) or the simulation allocates nothing at these bindings.
+    // 9f (B) steps (3)-(5): the answer's pool figure (the Pool atom, before any serving decision), the plan's declared
+    // off-program and kept terms (transient_load_bytes, output_bytes: what a run may allocate beside the program),
+    // and the decision (plan_cache's serve_proven): `serve` -- the region SERVES the run, funded as region + the
+    // proof's residual bound (`residual`), workspace_reuse_bytes then that figure; otherwise the run is measured in
+    // shadow on the pool figure.
+    std::size_t pool_bytes = 0;
+    std::size_t declared_off_program = 0;
+    std::size_t declared_kept = 0;
+    bool serve = false;
+    std::size_t residual = 0;
+    // The offsets, kept or made now (never under the arena's lock); null when they could not be made (`as_run`: a
+    // stage's own ask, said at error the first time and counted `refused` each time; an answer's ask for its
+    // serving decision says and counts nothing -- its stage then asks as the run) or the simulation allocates
+    // nothing at these bindings.
+    std::shared_ptr<const StageOffsets> offsets(bool as_run) const;
+    // A cursor over offsets(true), carrying the source's keys and serving terms (on the stage's thread, before its
+    // first allocation).
     std::shared_ptr<StageCursor> cursor() const;
 };
 
@@ -207,6 +221,15 @@ public:
     void set_template_key(std::string key) { template_key_ = std::move(key); }
     const std::string& template_key() const noexcept { return template_key_; }
     const std::shared_ptr<const PlanVariant>& variant() const noexcept { return variant_; }
+    // 9f (B): what the run was funded with and may allocate beside its program (StageOffsetsSource's terms): a
+    // served run's region retirement revokes its variant past them; every run's proof counts a run past the declared
+    // terms defective.
+    struct Terms {
+        bool served = false;
+        std::size_t residual = 0, off_program = 0, kept = 0;
+    };
+    void set_terms(Terms terms) noexcept { terms_ = terms; }
+    const Terms& terms() const noexcept { return terms_; }
     // Whether the last match() consumed an input site (an offset or one kept to the stage's end); reset by every
     // match() and unmatch().
     bool last_match_input() const noexcept { return last_match_input_; }
@@ -290,6 +313,7 @@ private:
     std::vector<Frame> frames_;   // root first
     std::string kept_key_;
     std::string template_key_;
+    Terms terms_;
     std::vector<std::int64_t> passes_;
     std::atomic<bool> lost_{false};
     std::string lost_why_;   // (written once, before lost_ is set)
@@ -386,6 +410,8 @@ struct StageRunCounts {
     std::uint64_t region_refused = 0;
     std::uint64_t skipped = 0;       // planned instances the runs did not make
     std::uint64_t loop_stops = 0;    // allocations stopped at an own loop the run never announced (StageCursor)
+    std::uint64_t served = 0;        // 9f (B): runs whose region SERVED (a proven variant's), not measured in shadow
+    std::uint64_t overdrawn = 0;     // 9f (B): served runs whose run-only peak passed the residual they were funded
 };
 void record_stage_run(const std::string& family, const std::string& op, const StageRunCounts& counts);
 std::map<std::pair<std::string, std::string>, StageRunCounts> stage_run_counts();

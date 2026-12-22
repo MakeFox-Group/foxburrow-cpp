@@ -493,15 +493,11 @@ StoredVariant stored_variant(VariantRecord&& record, std::shared_ptr<PlanVariant
 // The background writer: the latest state per key. (Never destroyed: the detached writer may still be
 // waiting on them while static objects are torn down at exit.)
 // (runs queued for a stored variant, coalesced: its runs, defective runs and largest clean residual since queued)
-void add_run(VariantProof& proof, bool defective, std::uint64_t residual) {
-    ++proof.runs;
-    if (defective) ++proof.defective;
-    else proof.residual_max = std::max(proof.residual_max, residual);
-}
 void merge_runs(VariantProof& proof, const VariantProof& queued) {
     proof.runs += queued.runs;
     proof.defective += queued.defective;
     proof.residual_max = std::max(proof.residual_max, queued.residual_max);
+    proof.revoked = proof.revoked || queued.revoked;
 }
 using QueuedRuns = std::map<std::string, VariantProof>;   // body digest -> its runs since queued
 // (held by load from its read of a key file to its fold of that key's queued runs, and by the writer from taking a
@@ -1299,19 +1295,27 @@ void save(const std::string& key, StoredKey state) {
 
 std::unique_lock<std::mutex> proof_lock(const std::string& key) { return std::unique_lock(proof_file_mu(key)); }
 
-void add_proof_run(const std::string& key, const std::string& digest, bool defective, std::uint64_t residual) {
+void add_run(VariantProof& proof, bool defective, std::uint64_t residual, bool revoke) {
+    ++proof.runs;
+    if (defective) ++proof.defective;
+    else proof.residual_max = std::max(proof.residual_max, residual);
+    proof.revoked = proof.revoked || revoke;
+}
+
+void add_proof_run(const std::string& key, const std::string& digest, bool defective, std::uint64_t residual,
+                   bool revoke) {
     if (store_directory().empty()) return;
     auto& w = writer_state();
     std::lock_guard lock(w.mu);
     if (const auto queued = w.pending.find(key); queued != w.pending.end()) {
         for (auto& v : queued->second.variants)
             if (const auto* name = v.variant ? v.variant->stored_digest() : nullptr; name && *name == digest) {
-                add_run(v.proof, defective, residual);
+                add_run(v.proof, defective, residual, revoke);
                 return;
             }
         return;   // (not in the state that will be written: a variant since discarded)
     }
-    add_run(w.proof_runs[key][digest], defective, residual);
+    add_run(w.proof_runs[key][digest], defective, residual, revoke);
     wake_writer(w);
 }
 

@@ -732,7 +732,8 @@ namespace foxburrow::fp8 {
 // forcing a conversion that would allocate on a hot path. On Meta (a plan's trace) it makes what the run makes --
 // the copy of a tensor not dense in any order, nothing else -- and launches nothing.
 void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad) {
-    if (!t.defined() || !(t.is_cuda() || t.is_meta()) || fb::launch_numel(t) == 0 || !first_bad.defined()) return;
+    // (emptiness read as traced code reads it, fb::numel: the plan and the run take one branch)
+    if (!t.defined() || !(t.is_cuda() || t.is_meta()) || !first_bad.defined() || fb::numel(t) == 0) return;
     const auto dt = t.scalar_type();
     if (dt == at::kFloat8_e4m3fn) {
         auto x8 = scan_storage(t);

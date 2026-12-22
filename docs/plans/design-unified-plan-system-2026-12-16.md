@@ -1813,6 +1813,14 @@ to the allocation the plan neither places nor declares; KEPT against output_byte
   both sides and read the flag on the card only -- no caller mimics it. LOW (aliasing: a dense input is now read
   in place) -- verified no caller lets the tensor go before the kernel; NIT blank line fixed. No other order-free
   scan fed by a copy in src/*.cu (nvfp4 blockamax, fused_norm and anima_fused are row-structured).
+  AUDIT (5fe3216f, sonnet): CRITICAL -- nan_flag_first's first line read fb::launch_numel(t), which REFUSES a Meta
+  tensor (E12: a launch's geometry never reaches a template): every VAE decode and upscale trace would have thrown.
+  Caught before any build finished (the capture's build was stopped). FIXED: emptiness is read as traced code reads
+  it, fb::numel(t) == 0 (ltx_pipeline's check does the same), so plan and run take one branch; launch_numel only
+  after the Meta return. LOW -- pipeline.cpp's four checks still skipped Meta (text conditioning, the conditioning
+  sweep, the weighted-guidance pair, the final latent): converted to the both-sides pattern (the guidance pair's
+  second check runs on the card only when the first is clean; on Meta both are made, the plan holding the possible).
+  The no_init_layers.hpp checks stay card-only: a debug trace armed at runtime (fp8 nan_trace), no plan's program.
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

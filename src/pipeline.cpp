@@ -631,14 +631,13 @@ EncodedSide encode_prepared_prompt(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
     auto seq_l = torch::cat(l_pieces, /*dim=*/1);   // [1, 77N, 768]
     auto seq_g = torch::cat(g_pieces, /*dim=*/1);   // [1, 77N, 1280]
     auto seq   = torch::cat({seq_l, seq_g}, /*dim=*/-1);  // [1, 77N, 2048]
-    // The finite check, at the point of production (a plan's trace allocates its flag and reads nothing).
+    // The finite check, at the point of production (on both sides: a plan's trace makes what the check makes --
+    // its flag, a copy only of a tensor not dense in any order -- and reads nothing).
     auto first_bad = torch::full({1}, std::numeric_limits<int>::max(), seq.options().dtype(torch::kInt32));
-    if (!seq.is_meta()) {
-        fp8::nan_flag_first(seq, 0, first_bad);
-        fp8::nan_flag_first(first_pooled, 0, first_bad);
-        if (transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
-            throw NonFiniteConditioning("text encoder produced nonfinite conditioning");
-    }
+    fp8::nan_flag_first(seq, 0, first_bad);
+    fp8::nan_flag_first(first_pooled, 0, first_bad);
+    if (!seq.is_meta() && transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
+        throw NonFiniteConditioning("text encoder produced nonfinite conditioning");
     return {seq, first_pooled, N};
 }
 
@@ -673,13 +672,14 @@ void check_conditioning_finite(
         torch::TensorOptions().dtype(torch::kInt32).device(device));
     for (const auto& [name, value] : ts) {
         if (!value.defined() || !value.is_floating_point()) continue;
+        // (on both sides: the check makes on Meta what it makes on the card; read on the card only)
+        fp8::nan_flag_first(value, 0, flag);
         if (!value.is_meta()) {
-            flag.fill_(std::numeric_limits<int>::max());
-            fp8::nan_flag_first(value, 0, flag);
             if (transfer_prepared_scalar<int>(flag) != std::numeric_limits<int>::max()) {
                 if (!bad.empty()) bad += ", ";
                 bad += name;
             }
+            flag.fill_(std::numeric_limits<int>::max());
         }
     }
     if (bad.empty()) return;
@@ -1655,13 +1655,15 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             // too, so the plan holds it.)
             if (std::abs(largest) > 1.0f && weight_overflow == 0.0f) {
                 auto bad = torch::full({1}, std::numeric_limits<int>::max(), mo.options().dtype(torch::kInt32));
-                if (!mo.is_meta()) {
-                    fp8::nan_flag_first(mo, 0, bad);
-                    if (transfer_prepared_scalar<int>(bad) == std::numeric_limits<int>::max()) {
-                        fp8::nan_flag_first(out, 0, bad);
-                        if (transfer_prepared_scalar<int>(bad) != std::numeric_limits<int>::max())
-                            weight_overflow = largest;
-                    }
+                // (on both sides: a plan's trace makes what the checks make, both of them -- the second runs on
+                //  the card only when the first is clean -- and reads nothing)
+                fp8::nan_flag_first(mo, 0, bad);
+                if (mo.is_meta()) {
+                    fp8::nan_flag_first(out, 0, bad);
+                } else if (transfer_prepared_scalar<int>(bad) == std::numeric_limits<int>::max()) {
+                    fp8::nan_flag_first(out, 0, bad);
+                    if (transfer_prepared_scalar<int>(bad) != std::numeric_limits<int>::max())
+                        weight_overflow = largest;
                 }
             }
             return apply_inpaint_blend(calc_denoised(out.to(x_in.dtype())), sigma);
@@ -1960,7 +1962,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
 
     auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
         x_final.options().dtype(torch::kInt32));
-    if (!x_final.is_meta()) fp8::nan_flag_first(x_final, 0, first_bad);
+    fp8::nan_flag_first(x_final, 0, first_bad);   // (on both sides: Meta makes what the card makes)
     if (!x_final.is_meta() && transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max()) {
         // A step whose model outputs were finite and whose weighted guidance
         // was not (weight_overflow, set by the step itself): the prompt's

@@ -1092,6 +1092,21 @@ public:
     // opening a second slot, whose end_fill would leave the outer one's filler count behind for good), and for
     // which tenant (empty when none).
     static bool filling_on_this_thread() noexcept;
+    // The run trace's op names (9.6 (c11)): while a scope lives on a thread (a stage's, with a run trace directory
+    // set), a thread-local RecordFunction callback keeps the innermost ATen operator's name, and the run trace
+    // writes it after each execution-pool allocation (`o <op>`, a line readers that do not know it skip) -- as the
+    // plan trace names each of its allocations' makers. Without a directory the scope registers nothing.
+    class RunOpNamesScope {
+    public:
+        RunOpNamesScope() noexcept;
+        ~RunOpNamesScope();
+        RunOpNamesScope(const RunOpNamesScope&) = delete;
+        RunOpNamesScope& operator=(const RunOpNamesScope&) = delete;
+
+    private:
+        std::uint64_t handle_ = 0;
+        bool on_ = false;
+    };
     static const std::string& filling_tenant_on_this_thread() noexcept;
 
     // ---- block streaming, for any component -------------------------------

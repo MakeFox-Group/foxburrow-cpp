@@ -102,6 +102,9 @@ public:
         if (cursor_) foxburrow::plan::set_stage_cursor({});
         if (arena_ && owner_) arena_->close_stage_offsets(*owner_);
     }
+    // (9.6 (c11): the run trace names its allocations' operators while the stage runs -- only with a trace
+    //  directory set)
+    fb::Arena::RunOpNamesScope op_names_;
     StageOffsetsRun(const StageOffsetsRun&) = delete;
     StageOffsetsRun& operator=(const StageOffsetsRun&) = delete;
 

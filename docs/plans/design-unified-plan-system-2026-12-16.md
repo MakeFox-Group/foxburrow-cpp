@@ -1774,6 +1774,12 @@ to the allocation the plan neither places nor declares; KEPT against output_byte
   current op on the stage thread -- read how PlanTrace's operator stack learns it on Meta, and whether
   at::RecordFunction or a thread-local set by the same dispatch hook serves on CUDA at no cost when no trace dir is
   set). Research before writing; then (c10)(ii) and every future residual read op by op.
+  READ AND WRITTEN (12-21 20:5x): the plan trace learns its operators from a thread-local at::RecordFunction
+  callback (plan_trace.cpp: on_begin / on_end, RecordScope::FUNCTION) -- the same mechanism serves the run: an
+  Arena::RunOpNamesScope (a member of the runner's StageOffsetsRun, so the stage thread's whole run) registers a
+  thread-local callback ONLY when a run trace directory is set, keeping a stack of the operators' schema names; the
+  run trace writes `o <op>` after each execution-pool allocation (its own line: plan_vs_run.py matches `a<n>/<n>`
+  exactly, and readers skip lines they do not know). No directory: nothing registered, nothing paid.
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

@@ -8,6 +8,7 @@
 #include "foxburrow/stage_profiler.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
+#include <ATen/record_function.h>
 #include <c10/util/Backtrace.h>
 #include <spdlog/spdlog.h>
 
@@ -1767,6 +1768,42 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
 }
 
 bool Arena::filling_on_this_thread() noexcept { return t_filling_key != 0; }
+
+namespace {
+// (the stage thread's operator stack while a RunOpNamesScope lives: names from the operators' schemas, static)
+thread_local std::vector<const char*> t_run_ops;
+thread_local int t_run_ops_scopes = 0;
+}  // namespace
+
+Arena::RunOpNamesScope::RunOpNamesScope() noexcept {
+    if (foxburrow::stage_run_trace_directory.empty() || t_run_ops_scopes++ != 0) return;
+    try {
+        auto callback = at::RecordFunctionCallback(
+            [](const at::RecordFunction& function) -> std::unique_ptr<at::ObserverContext> {
+                try {
+                    t_run_ops.push_back(function.name());
+                } catch (...) {}
+                return nullptr;
+            },
+            [](const at::RecordFunction&, at::ObserverContext*) {
+                if (!t_run_ops.empty()) t_run_ops.pop_back();
+            }).scopes({at::RecordScope::FUNCTION});
+        handle_ = at::addThreadLocalCallback(std::move(callback));
+        on_ = true;
+    } catch (...) {
+        try {
+            spdlog::error("[run-trace] the operator names could not be observed: the run trace names none");
+        } catch (...) {}
+    }
+}
+
+Arena::RunOpNamesScope::~RunOpNamesScope() {
+    if (on_) {
+        at::removeCallback(handle_);
+        t_run_ops.clear();
+    }
+    if (!foxburrow::stage_run_trace_directory.empty() && t_run_ops_scopes > 0) --t_run_ops_scopes;
+}
 const std::string& Arena::filling_tenant_on_this_thread() noexcept { return t_filling_tenant; }
 std::size_t Arena::fill_record_mark() noexcept { return t_fill_record.size(); }
 std::vector<Arena::SlotIdent> Arena::fill_record_since(std::size_t mark) {
@@ -3252,6 +3289,9 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
         // (the line first: a line that could not be added indexes nothing)
         pool.run_trace.push_back("a" + std::to_string(asked) + "/" + std::to_string(span.bytes));
         pool.run_index[span.base] = {++pool.run_count, pool.run_trace.size() - 1};
+        // (its operator, when the stage thread observes them -- RunOpNamesScope)
+        if (!t_run_ops.empty() && pool.run_trace.size() < foxburrow::kRunTraceMaxLines)
+            pool.run_trace.push_back(std::string("o ") + t_run_ops.back());
         // (the cursor's match of it, on the stage's thread: `m<kind> <site> <pass>.<body>.<op>`; the trace's
         //  readers skip lines they do not know; an allocation the region branch never walked is no match)
         if (program && pool.region && pool.region->trace_match && std::this_thread::get_id() == pool.region->thread &&

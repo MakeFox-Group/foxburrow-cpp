@@ -3482,6 +3482,34 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   today -- a short output_bytes is an admission defect of its own), or the class narrowed to what the plan declares.
   With 4c9be107: queue_region_report_locked_ says a report queued outside a ReportingLock (the audit's LOW of
   50de0af0: the guard instead of the call-graph's luck), and a report whose line failed still feeds its proof.
+  READ (4c9be107's boot, 13:38): kept vs declared output_bytes -- h3_vae_decode 826.9 / 399.7 MiB, h3_text_encode
+  60.4 / 6.6, h3_dit_sample 18.4 / 4.1, h3_audio_decode 21.9 / 1.3, h3_image_encode 0.7 / 0.1: 2-17x. CAUSE (the
+  audit of 4c9be107, read in the code): a site is `to_end` when its instance is freed at the root AFTER the program's
+  last own op (plan_offsets.cpp `trailing_`, add_rule) -- the stage's outputs AND the last op's inputs and any tail
+  temporary (a decode's last full-size feature map beside its RGB output; a list of chunks a final cat read, every
+  chunk beside the cat). output_bytes is the returned outputs only. Also two unit faults: the arena filed the pool
+  block's span bytes (a cached block's slack) against 512-aligned storage; an input site's instance allocated outside
+  an Input scope was filed Kept. DECISION (98e205ac): the kept term is the OFFSETS' OWN figure, OffsetPlan::kept_to_end
+  -- every to_end instance of a non-input site (a trailing free's, a never-freed one's), at its unit times its
+  instances. EXACT, not a bound: each is made before the program's last own op (nothing is made after it) and freed
+  after it, so all are alive at once there and the sum is their peak. It is the cursor's judged term and
+  serve_proven's K (a served plan is funded region + residual + kept_to_end); StageOffsetsSource::declared_kept
+  removed. The arena files each class at the allocation's aligned bytes (the instance the plan counts; a cached
+  block's slack is the pool's, which the claim's overdraft reads -- `overdrawn`), and an unscoped input as Input
+  (input_copy_bytes; `unscoped_inputs` still counted). Report faults (a report queued outside a ReportingLock, one
+  lost to a failed queue) are counted under the lock and said after it by the next ReportingLock (no file work under
+  the arena's lock; the audit's LOWs of 4c9be107). ALTERNATIVE REJECTED: narrowing Kept to the returned outputs -- it
+  would hide the tail instances' real pool bytes from the proof, which a served plan must fund. Proof on glucose:
+  undeclared falls to 0 on clean runs (kept_peak <= declared_kept_mib); audit running.
+- [ ] **E35** (FOUND 12-22 13:38, the same run lines) **Off-program work past its declared transient_load_bytes.**
+  h3_text_encode: off_program_peak 23.4 MiB in 1,050 off-program allocations every run, declared 0; denoise_base
+  56.2 MiB (40 allocations) on the first boot. Off-program work is a ModelLoader load inside the stage (build, pour,
+  finish: model_loader.hpp's StageAllocationScope) or the MOSS bake's merge; the plan must declare its transient
+  (transient_load_bytes) -- H3's plan declares only the LoRA attach's (h3_resource_plan.cpp ~691), SDXL's the
+  resident pack's expansion (sdxl_resource_plan.cpp ~612, 777). Each such op's runs stay undeclared (defective: never
+  served -- safe, the shadow pool figure funds the run) until its plan declares the load. NEXT: one boot's run lines
+  per op (measured vs declared off-program), then each family's load transient declared from its loader's own
+  computation (no guessed sizes: the loader's plan, as LTX's weights.peak_bytes() - live_bytes()).
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

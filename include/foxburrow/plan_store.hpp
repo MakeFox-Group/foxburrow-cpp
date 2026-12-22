@@ -82,8 +82,9 @@ void save(const std::string& key, StoredKey state);
 void add_proof_run(const std::string& key, const std::string& digest, bool defective, std::uint64_t residual);
 // The lock a load holds from reading a key file to taking in its queued proof runs: a caller that decides "this
 // key's entry is not in memory, so its run goes to the queue" holds it across the decision and the queueing, so no
-// load falls between them (plan::note_variant_run). Never held while taking a template entry's lock.
-std::unique_lock<std::mutex> proof_lock();
+// load falls between them (plan::note_variant_run). Striped by the key. Never held while taking a template entry's
+// lock (a load takes it under its entry's lock: the order is entry, then this).
+std::unique_lock<std::mutex> proof_lock(const std::string& key);
 
 // One key file (k/<digest>.key) with the bodies it names (beside it, in ../v): its key and state. Throws
 // naming what does not read, a body included. (plan_eval_bench's reader; load is the one that repairs.)

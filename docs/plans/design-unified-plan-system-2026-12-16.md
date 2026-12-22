@@ -2045,6 +2045,14 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   yet loaded queues the run for its coming load. LOW -- a fold with no matching variant rewrote the file: only on a
   merge. LOW (kept) -- runs whose file write throws are dropped, said at warning (a retry would spin on a lasting
   failure).
+  AUDIT (5401d618 + 136b862c, sonnet): the whole lock-order graph read (entry -> proof -> writer -> leaves; Cache::mu_
+  never held taking an entry or the proof lock; the gc flock's waits acyclic): NO deadlock. MEDIUM -- one global
+  proof mutex held across all of load (reads, decode, a blocking flock behind another process's sweep) stalled
+  every key's load and every stage end's proof note: STRIPED by the key (64 stripes), so only one key's load,
+  writer apply and decision serialise. LOW -- load read an older file over a newer state still queued for the
+  writer (and, folding, saved it back over that state): a queued state is now load's answer. LOW -- runs for a key
+  file a sweep removed were dropped unsaid: said at debug. NIT -- the stripes leaked as the writer's state is (a
+  detached writer at exit).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

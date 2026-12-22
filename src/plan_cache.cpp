@@ -1226,7 +1226,7 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
         //  before the decision, its entry then seen here, or wholly after the queueing, folding the run in)
         std::shared_ptr<TemplateEntry> entry;
         {
-            auto proof = store::proof_lock();
+            auto proof = store::proof_lock(key);
             entry = Cache::instance().known_entry(key);
             if (!entry) {
                 if (digest) store::add_proof_run(key, *digest, defective, residual);

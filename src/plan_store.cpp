@@ -4,6 +4,7 @@
 #include "foxburrow/file_publish.hpp"
 #include "foxburrow/varint.hpp"
 
+#include <array>
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 #include <cudnn.h>
@@ -507,9 +508,12 @@ using QueuedRuns = std::map<std::string, VariantProof>;   // body digest -> its 
 //  key's queued runs to writing them into its file: neither sees the other half done -- a load that read the file
 //  without runs the writer had taken but not yet written would have saved a state without them over the writer's;
 //  taken before the writer state's lock wherever both are held)
-std::mutex& proof_file_mu() {
-    static std::mutex m;
-    return m;
+// (striped by the key: one key's load and writer serialise, other keys' never wait on them; leaked as the writer's
+//  state is, the writer thread being detached)
+std::mutex& proof_file_mu(const std::string& key) {
+    static constexpr std::size_t kStripes = 64;
+    static auto* stripes = new std::array<std::mutex, kStripes>;
+    return (*stripes)[std::hash<std::string>{}(key) % kStripes];
 }
 struct WriterState {
     std::mutex mu;
@@ -703,7 +707,11 @@ void add_proof_runs_to_file(const std::string& key, const QueuedRuns& runs) {
     const auto lock = gc_lock(dir, LOCK_SH);
     if (!lock.held()) throw std::runtime_error("cannot lock " + (dir / "gc.lock").string());
     std::error_code missing;
-    if (!std::filesystem::exists(target, missing)) return;
+    if (!std::filesystem::exists(target, missing)) {
+        spdlog::debug("[plan-store] {}: proof runs for a key no longer stored were dropped",
+                      target.filename().string());
+        return;
+    }
     auto record = read_key_record(target);
     if (record.key != key) throw std::runtime_error("the key file holds another key");
     bool changed = false;
@@ -733,14 +741,14 @@ void writer() {
                 boot = true;
                 w.boot_sweep = false;
             } else if (w.pending.empty()) {
-                // (the file mutex first, then this lock again: the runs taken and written as one step)
+                // (the key's file mutex first, then this lock again: the runs taken and written as one step)
+                const auto key = w.proof_runs.begin()->first;
                 lock.unlock();
-                std::lock_guard file_lock(proof_file_mu());
+                std::lock_guard file_lock(proof_file_mu(key));
                 lock.lock();
-                if (w.proof_runs.empty()) continue;   // (a load took them meanwhile)
-                auto it = w.proof_runs.begin();
+                const auto it = w.proof_runs.find(key);
+                if (it == w.proof_runs.end()) continue;   // (a load took them meanwhile)
                 auto runs = std::move(it->second);
-                const auto key = it->first;
                 w.proof_runs.erase(it);
                 lock.unlock();
                 try {
@@ -1176,8 +1184,15 @@ void configure(const std::filesystem::path& cache_directory, int budget_gib) {
 std::optional<StoredKey> load(const std::string& key) {
     const auto dir = store_directory();
     if (dir.empty()) return std::nullopt;
-    // (the file read and the fold of its queued proof runs as one step against the writer's: proof_file_mu)
-    std::unique_lock file_lock(proof_file_mu());
+    // (the file read and the fold of its queued proof runs as one step against the writer's: the key's
+    //  proof_file_mu)
+    std::unique_lock file_lock(proof_file_mu(key));
+    // (a state of this key still waiting to be written is newer than its file: that state is the key's)
+    {
+        auto& w = writer_state();
+        std::lock_guard lock(w.mu);
+        if (const auto queued = w.pending.find(key); queued != w.pending.end()) return queued->second;
+    }
     const auto path = key_path(dir, key);
     StoredKey state;
     bool dropped = false;
@@ -1282,7 +1297,7 @@ void save(const std::string& key, StoredKey state) {
     wake_writer(w);
 }
 
-std::unique_lock<std::mutex> proof_lock() { return std::unique_lock(proof_file_mu()); }
+std::unique_lock<std::mutex> proof_lock(const std::string& key) { return std::unique_lock(proof_file_mu(key)); }
 
 void add_proof_run(const std::string& key, const std::string& digest, bool defective, std::uint64_t residual) {
     if (store_directory().empty()) return;

@@ -1237,10 +1237,11 @@ std::optional<StoredKey> load(const std::string& key) {
         if (const auto runs = w.proof_runs.find(key); runs != w.proof_runs.end()) {
             for (auto& v : state.variants)
                 if (const auto* name = v.variant ? v.variant->stored_digest() : nullptr)
-                    if (const auto queued = runs->second.find(*name); queued != runs->second.end())
+                    if (const auto queued = runs->second.find(*name); queued != runs->second.end()) {
                         merge_runs(v.proof, queued->second);
+                        folded = true;
+                    }
             w.proof_runs.erase(runs);
-            folded = true;
         }
     }
     // The key file written again at once without what was dropped, so it names only bodies that exist.
@@ -1280,6 +1281,8 @@ void save(const std::string& key, StoredKey state) {
     w.pending.insert_or_assign(key, std::move(state));
     wake_writer(w);
 }
+
+std::unique_lock<std::mutex> proof_lock() { return std::unique_lock(proof_file_mu()); }
 
 void add_proof_run(const std::string& key, const std::string& digest, bool defective, std::uint64_t residual) {
     if (store_directory().empty()) return;

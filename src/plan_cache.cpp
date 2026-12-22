@@ -1221,9 +1221,23 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
             else proof.residual_max = std::max<std::uint64_t>(proof.residual_max, residual);
         };
         const auto* digest = variant->stored_digest();
-        // (the entry in memory: its variant by address, or -- the entry forgotten and made again from the store
-        //  while the stage ran -- by its body's name; the proof persisted with the entry's state)
-        if (const auto entry = Cache::instance().known_entry(key)) {
+        // (no entry in memory: the run queued for the store's writer -- the decision and the queueing under the
+        //  store's proof lock, so a load (which holds it from its file read to its fold of the queue) is wholly
+        //  before the decision, its entry then seen here, or wholly after the queueing, folding the run in)
+        std::shared_ptr<TemplateEntry> entry;
+        {
+            auto proof = store::proof_lock();
+            entry = Cache::instance().known_entry(key);
+            if (!entry) {
+                if (digest) store::add_proof_run(key, *digest, defective, residual);
+                else spdlog::debug("[plan-proof] {}: a run of a variant never stored, its entry not in memory", key);
+                return;
+            }
+        }
+        // (the entry in memory, the store's lock released first -- a load holds the entry's lock and then the
+        //  store's: its variant by address, or -- the entry forgotten and made again from the store while the
+        //  stage ran -- by its body's name; the proof persisted with the entry's state)
+        {
             std::lock_guard lock(entry->mu);
             for (auto& state : entry->variants) {
                 const auto* name = state.variant->stored_digest();
@@ -1233,11 +1247,9 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
                 return;
             }
             if (entry->loaded) return;   // (a variant the entry no longer holds -- discarded: its proof goes with it)
+            // (an entry made, its store not read yet -- that load comes under this entry's lock and folds the queue)
+            if (digest) store::add_proof_run(key, *digest, defective, residual);
         }
-        // (an entry not in memory: the run queued for the store's writer, the variant by its body's name -- never
-        //  memory-only, never a read on this thread)
-        if (digest) store::add_proof_run(key, *digest, defective, residual);
-        else spdlog::debug("[plan-proof] {}: a run of a variant never stored, its entry not in memory: not kept", key);
     } catch (const std::exception& e) {
         try {
             spdlog::warn("[plan-proof] {}: a run's proof could not be recorded: {}", key, e.what());

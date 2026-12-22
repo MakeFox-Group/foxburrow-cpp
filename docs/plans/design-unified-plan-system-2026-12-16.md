@@ -2037,6 +2037,14 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   its file write, a load reads the file without them and finds the queue empty: its state, saved, would overwrite
   the writer's runs. FIXED: a store mutex (proof_file_mu) held by load from its file read to its fold and by the
   writer from taking a key's runs to writing them, taken before the writer state's lock wherever both are held.
+  AUDIT (2a830f75, sonnet; its HIGH is the interleaving proof_file_mu closed in 5401d618): MEDIUM -- note_variant_run
+  saw no entry, then a load ran (finding no queue), then the run was queued and written to the file, and the loaded
+  entry's next save overwrote it: FIXED, the "no entry -> queue" decision and the queueing held under the store's
+  proof lock (store::proof_lock), so a load is wholly before (its entry seen) or wholly after (the run folded); the
+  lock released before the entry's own is taken (a load holds the entry's, then the store's). An entry made but not
+  yet loaded queues the run for its coming load. LOW -- a fold with no matching variant rewrote the file: only on a
+  merge. LOW (kept) -- runs whose file write throws are dropped, said at warning (a retry would spin on a lasting
+  failure).
 - [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its

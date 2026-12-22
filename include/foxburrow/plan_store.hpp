@@ -80,6 +80,10 @@ void save(const std::string& key, StoredKey state);
 // is not in memory. Applied by the writer, never on the caller's thread: to the key's queued state when one waits,
 // else to its key file alone (no body read).
 void add_proof_run(const std::string& key, const std::string& digest, bool defective, std::uint64_t residual);
+// The lock a load holds from reading a key file to taking in its queued proof runs: a caller that decides "this
+// key's entry is not in memory, so its run goes to the queue" holds it across the decision and the queueing, so no
+// load falls between them (plan::note_variant_run). Never held while taking a template entry's lock.
+std::unique_lock<std::mutex> proof_lock();
 
 // One key file (k/<digest>.key) with the bodies it names (beside it, in ../v): its key and state. Throws
 // naming what does not read, a body included. (plan_eval_bench's reader; load is the one that repairs.)

@@ -536,9 +536,17 @@ at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string
         //  4+ channels, else input.contiguous() -- a narrowed NCHW strip copied inside the kernel, a temporary the
         //  Meta kernel never makes; 9.6 (c10'): moss_vae_decode's upsample_rows, ~600 run-only copies a decode.
         //  Already dense in that format: no copy, here or in the kernel)
-        const bool channels_last = fb::suggest_memory_format(t) == at::MemoryFormat::ChannelsLast &&
-                                   fb::rank(t) == 4 && fb::dim(t, 1) >= 4;
-        const auto input = channels_last ? t.contiguous(at::MemoryFormat::ChannelsLast) : t.contiguous();
+        //  (a channels-last input of fewer than 4 channels is passed as it is: the kernel's own path for it
+        //   copies into a temporary output as well, and no caller makes one; the decision read as traced code
+        //   reads it, fb::is_contiguous, so a strip whose density depends on a size is guarded)
+        const bool suggests_last = fb::rank(t) == 4 &&
+                                   fb::suggest_memory_format(t) == at::MemoryFormat::ChannelsLast;
+        auto input = t;
+        if (!suggests_last) {
+            if (!fb::is_contiguous(t)) input = t.contiguous();
+        } else if (fb::dim(t, 1) >= 4 && !fb::is_contiguous(t, at::MemoryFormat::ChannelsLast)) {
+            input = t.contiguous(at::MemoryFormat::ChannelsLast);
+        }
         stash_all({"aten::upsample_nearest2d"}, size);
         return at::upsample_nearest2d(input, values, std::nullopt, std::nullopt);
     }

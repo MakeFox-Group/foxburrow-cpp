@@ -1935,6 +1935,13 @@ denoise_base. Defective: 2 runs in 553 --
   inputs (fb::prepared_input: meta_input at the token count / the run's arriving input), then the same
   dequantisation; the MOSS planning replay gives its shape text encoder the prepared embedding table
   (set_embedding_source, an aliasing pointer on the master). The imitation removed.
+  AUDIT (10c6dee9, sonnet) -- caught BEFORE any build: CRITICAL -- `K / Dim` (no Dim division) would not compile:
+  plan::floordiv. MEDIUM -- a channels-last input of < 4 channels would have been passed NCHW, changing its output's
+  format: now passed as it is (no caller makes one). MEDIUM -- the copy decision read real strides
+  (t.contiguous()): now fb::is_contiguous, guarded in a trace (a strip's density can depend on a size). LOW -- the
+  two inputs' arrival order rested on argument evaluation order: named statements, rows then scales. Verified: the
+  only Meta caller of the text encode (the replay at ~2682) sets the embedding source; prepare / measure paths never
+  encode; scales [V] / [V,1] both handled; dequantize_weight's card behaviour unchanged (fb::reshape = reshape).
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op

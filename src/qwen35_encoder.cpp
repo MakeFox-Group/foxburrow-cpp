@@ -18,7 +18,6 @@
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/weights.hpp"
 
-#include <ranges>
 #include <cmath>
 #include <stdexcept>
 
@@ -193,10 +192,13 @@ torch::Tensor Qwen35TextEncoderImpl::embed(const std::vector<int64_t>& ids, cons
         if (!scale || !scale->defined()) throw std::logic_error("Qwen3.5 INT8 embedding has no scale");
         auto scales = scale->index_select(0, index);
         // (the gathered scales' sizes: the token count, then the table's own trailing sizes)
+        const auto table_sizes = fb::weight_sizes(*scale);
         plan::Shape scale_sizes{tokens};
-        for (const auto size : fb::weight_sizes(*scale) | std::views::drop(1)) scale_sizes.emplace_back(size);
-        return int8cr::dequantize_weight(fb::prepared_input(rows, device, {tokens, hidden}),
-                                         fb::prepared_input(scales, device, scale_sizes), int8cr::kGroupSize, dtype);
+        for (std::size_t d = 1; d < table_sizes.size(); ++d) scale_sizes.emplace_back(table_sizes[d]);
+        // (rows first, then scales: the order both sides' inputs arrive in, fixed by these statements)
+        const auto device_rows = fb::prepared_input(rows, device, {tokens, hidden});
+        const auto device_scales = fb::prepared_input(scales, device, scale_sizes);
+        return int8cr::dequantize_weight(device_rows, device_scales, int8cr::kGroupSize, dtype);
     }
     return fb::prepared_input(rows, device, {tokens, hidden}).to(dtype);
 }

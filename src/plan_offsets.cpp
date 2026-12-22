@@ -665,8 +665,11 @@ private:
             h.freed = {{static_cast<std::uint32_t>(p_.bodies[kRoot].size()), -1}};
             h.item = std::make_unique<Item>();
             h.item->bytes = checked_product(rule.unit, multiplicity(rule.passes, 0));
-            plan_.never_freed = checked_sum(plan_.never_freed, h.item->bytes);
-            if (!p_.sites[site].input) plan_.kept_to_end = checked_sum(plan_.kept_to_end, h.item->bytes);
+            // (the instances no free rule covers: those the site's earlier rules match first are not this
+            //  rule's -- the home spans the whole range, its count is the remainder)
+            const auto uncovered = checked_product(rule.unit, total - covered_[site]);
+            plan_.never_freed = checked_sum(plan_.never_freed, uncovered);
+            if (!p_.sites[site].input) plan_.kept_to_end = checked_sum(plan_.kept_to_end, uncovered);
             auto& rules = plan_.rules[site];
             rules.push_back(std::move(rule));
             h.rule = rules.size() - 1;

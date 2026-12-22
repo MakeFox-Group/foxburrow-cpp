@@ -2981,15 +2981,19 @@ struct Arena::StageRegion {
                                          holder_text, position);
         } catch (...) {}
     }
-    // A pool block beside the region, filed by its class at its allocation's aligned bytes (the instance the plan
-    // counts; a cached block's slack is the pool's, read by the claim's overdraft) -- remembered by base; a block
-    // that cannot be remembered is counted run-only and never subtracted, the residual overstated, never under.
-    void note_pool_block(std::uintptr_t base, std::size_t bytes, PoolClass kind) noexcept {
+    // A pool block beside the region, filed by its class -- the kept, input and off-program classes at the
+    // allocation's aligned ask (`ask`: the instance the plan declares, judged against its terms), the run-only class
+    // at the block's own bytes (`held`: the residual is funding, so a cached block's slack is in it) -- remembered by
+    // base; a block that cannot be remembered is counted run-only and never subtracted, the residual overstated,
+    // never under.
+    void note_pool_block(std::uintptr_t base, std::size_t ask, std::size_t held, PoolClass kind) noexcept {
         try {
-            if (!pool_blocks.emplace(base, std::pair{bytes, kind}).second) kind = PoolClass::RunOnly;
+            const auto filed = kind == PoolClass::RunOnly ? held : ask;
+            if (!pool_blocks.emplace(base, std::pair{filed, kind}).second) kind = PoolClass::RunOnly;
         } catch (...) {
             kind = PoolClass::RunOnly;
         }
+        const auto bytes = kind == PoolClass::RunOnly ? held : ask;
         auto& live = class_live[static_cast<int>(kind)];
         live += bytes;
         auto& peak = kind == PoolClass::Kept  ? counts.kept_peak_bytes
@@ -4004,7 +4008,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                  foxburrow::plan::StageAllocationScope::current() ==
                                      foxburrow::plan::StageAllocation::OffProgram;
                 if (off || !shadow_place_locked_(*pool.region, pool.region, block.span.base))
-                    pool.region->note_pool_block(block.span.base, align_up(bytes), t_pool_class);
+                    pool.region->note_pool_block(block.span.base, align_up(bytes), block.span.bytes, t_pool_class);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
@@ -4269,7 +4273,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                  foxburrow::plan::StageAllocationScope::current() ==
                                      foxburrow::plan::StageAllocation::OffProgram;
                 if (off || !shadow_place_locked_(*pool.region, pool.region, s.base))
-                    pool.region->note_pool_block(s.base, align_up(bytes), t_pool_class);
+                    pool.region->note_pool_block(s.base, align_up(bytes), s.bytes, t_pool_class);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }

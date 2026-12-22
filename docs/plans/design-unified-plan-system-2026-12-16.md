@@ -1821,6 +1821,12 @@ to the allocation the plan neither places nor declares; KEPT against output_byte
   sweep, the weighted-guidance pair, the final latent): converted to the both-sides pattern (the guidance pair's
   second check runs on the card only when the first is clean; on Meta both are made, the plan holding the possible).
   The no_init_layers.hpp checks stay card-only: a debug trace armed at runtime (fp8 nan_trace), no plan's program.
+  AUDIT (83386acb, sonnet): no critical/high/medium. LOW -- would `fb::numel(t) == 0` add a guard to every traced
+  check? Read: ExprPool::prove (plan_expr.cpp) decides a comparison by the operands' ranges, and a symbol's range
+  excludes 0 and 1 (S3), so a product of sizes is provably non-zero: no guard (a constant shape none either). NITs:
+  the sweep's fill_ after the last read is one 1-element launch more (kept: it keeps each check's seed in one place);
+  video_encoder / image_ops / pipeline:2330 call the check and read unconditionally, never on Meta (pre-existing,
+  untraced paths) -- unchanged.
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

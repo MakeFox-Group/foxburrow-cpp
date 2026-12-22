@@ -1757,6 +1757,23 @@ to the allocation the plan neither places nor declares; KEPT against output_byte
   an unseen input; why the run's upload took no site -- and why (ii) none -- needs the plan TRACE of the job's own key
   (this job's plan was a template answer: no trace file written; a stored key of another shape numbers its sites
   otherwise). NEXT: a capture whose rrdb plan is TRACED (an exact build of the job's key), read site by site.
+  CAPTURE 7 (12-21 19:30-20:30, the plan store off for one boot so plans TRACE: logs/plan_traces_rrdb2, 11
+  sdxl_esrgan plan traces and their run traces). Stage 35718773~37.0#5 (cuda:1, 1024x576 -> 2048x1152 fp16, untiled):
+  run 639 allocations, 634 matched, 5 not -- the input upload (#3, 3.5 MB) and four at the end. The plan's end (its
+  trace's descriptors): `aten::to(Half)` (no allocation: the forward's output is Half), `aten::clamp` (14.1 MB, the
+  [1,3,2048,1152] fp16 picture), the NaN flag (`aten::full`, 512 B), unit_to_bytes's `aten::mul` (14.1 MB) /
+  round_ / clamp_ in place, and `aten::to(uint8)` (_to_copy into a channels-last empty_strided, 7.1 MB). The run's
+  end: 14.1 MB (matched, site 984), 14.1 MB (NOT matched), the flag (matched, 987), 14.1, 14.1, 7.1 (not matched):
+  the run makes one 14.1 MB copy more before the flag and one more before the bytes than the plan -- a CUDA-side copy
+  the Meta trace does not make (a memory-format or dtype divergence: channels-last outputs from cuDNN where the Meta
+  kernel's are contiguous, or the reverse, would make `.to` / `.contiguous` copy on one side only). The run trace
+  names no op, so which call copies cannot be read from it.
+- [ ] **(c11) The run trace names its allocations' ops (from (c10)):** the plan trace names each allocation's maker
+  (D descriptors); the run trace (`a<asked>/<bytes>` lines) does not, so a run-only allocation's op is guessed. FIX:
+  the run trace records the innermost ATen operator active at each execution-pool allocation (the dispatcher's
+  current op on the stage thread -- read how PlanTrace's operator stack learns it on Meta, and whether
+  at::RecordFunction or a thread-local set by the same dispatch hook serves on CUDA at no cost when no trace dir is
+  set). Research before writing; then (c10)(ii) and every future residual read op by op.
 - [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;

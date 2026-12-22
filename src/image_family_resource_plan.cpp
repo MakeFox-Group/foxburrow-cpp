@@ -831,9 +831,11 @@ std::vector<StageResourcePlan> image_family_plans(const Stage& stage, const Gpu&
         auto own = job_params();
         own.prepared_host = prepared;
         if (storage) own.prepared_anima_image = storage->anima_image;
-        // (the job's request unprobed, under a probe that has not yet read what its inputs are: own elsewhere)
+        // (what a decode's input IS is read against the job's own request: under a probe, whose request carries
+        //  the probe's sizes, the unprobed one, until the kind is decided and carried; `own` otherwise, which is
+        //  the job's request itself)
         std::optional<GenerateParams> unprobed;
-        if (plan::PlanProbeScope::current() && !known_decode_hires) {
+        if (plan::PlanProbeScope::current() && !known_decode_hires && op.step == StageStep::VaeDecode) {
             unprobed = owner->params();
             unprobed->prepared_host = prepared;
             if (storage) unprobed->prepared_anima_image = storage->anima_image;

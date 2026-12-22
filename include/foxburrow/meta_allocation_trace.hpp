@@ -120,7 +120,8 @@ private:
     std::shared_ptr<MetaAllocationTraceState> previous_, state_;
 };
 // A component's load measured on Meta in its own simulation (its own MetaAllocationTraceScope) with the plan trace
-// paused (never a stage program's sites or operators), at the device tensor alignment: what it keeps (`live`: its
+// paused (never a stage program's sites, nor operators in its PlanTrace -- a MetaOperatorPlanningScope the caller
+// holds still prices any library operator the load calls), at the device tensor alignment: what it keeps (`live`: its
 // resident weights), its peak, and the bytes it allocated. `transient()` is its scratch past what it keeps -- a
 // dtype conversion's temporary, a packing copy, an adapter's reconstruction -- which a load inside a stage holds in
 // the stage's pool beside its program: every family declares it as transient_load_bytes (E35). Peak minus the

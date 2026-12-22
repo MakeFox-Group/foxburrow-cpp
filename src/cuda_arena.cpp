@@ -3304,7 +3304,8 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             static_cast<double>(terms.off_program) / 1048576.0,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict +
                             (c.off_program_peak_bytes > terms.off_program
-                                 ? " off_program_by=[" + r.off_program_by + "]"
+                                 ? " off_program_by=[" + (r.off_program_by.empty() ? std::string("unattributed")
+                                                                                   : r.off_program_by) + "]"
                                  : std::string()),
                 // (a conflict -- a range past the region's end, or one the placed site's own earlier instance
                 //  holds (9h''), or another site's whose unmatch could not be made -- is a served region's defect

@@ -3454,8 +3454,19 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   plan_stage_counted returns (no plan-cache lock is held there; every answer, unbuilt's and memo hits' too, leaves
   through it, after request.finish, so the decision's ordering is unchanged). Audited for every other lock re-entry or
   inversion the 9f(B) commits added (arena locks into store / note_variant_run, VmmSpace overdraft reads). Glucose was
-  down 13:16-13:3x (the bot's worker 43 retried; the other burrows served). LESSON for every audit brief: a function
-  that takes a lock is audited at each of its callers' lock scopes.
+  down 13:16-13:27 (the hung daemon ignored SIGTERM; killed by its exact pid; the bot's worker 43 retried; the other
+  burrows served); the fixed build answered 10 s after its start. LESSON for every audit brief: a function that takes
+  a lock is audited at each of its callers' lock scopes.
+  AUDIT of f4372ec5: no lock re-entry or inversion left in the 9f(B) commits (arena -> run_records / kept leaf locks;
+  note_variant_run only after the arena lock; proof lock released before entry->mu; VmmSpace a leaf). Two LOWs, fixed
+  in 50de0af0: (1) a region held past its end and released by a FREE (release_if_done_locked_, record_use's stream
+  conflict) queued its report until the next stage's close or retirement -- a defective served run could reach its
+  proof late, or never, leaving its variant served (fail open). FIX: Arena::ReportingLock, the one lock of every path
+  that may end a region (allocate, deallocate, record_use, close_stage_offsets, retire_execution_pool_; the last two's
+  hand-written swap-and-log removed): reports queued under it are said by it after the unlock. (2) a probe's
+  unremembered recursion decides serving twice (its own plan_stage and the outer one): idempotent (a served plan is
+  skipped, a shadow one decided again from the same proof), stated. NIT not adopted: a thread_local "entry lock held"
+  assert in finished() -- serve_proven no longer runs there, and the assert would guard a call that no longer exists.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

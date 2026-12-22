@@ -3288,6 +3288,14 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-22 03:1x local (glucose on 75495ecd since 01:51, 80 min, the held boot).** settle_checks 6,362,
+differences 0, refusals 0, errors 0; discards 0 on every op in the snapshot record and 0 `template discarded` / 0
+`[plan]` warning or error lines in this boot's log. The boot's store is NEW (each build id its own store), so its
+first hour re-traces every key: traces this boot by op (answers / traces) -- vae_decode 611 / 873, moss_vae_decode
+833 / 564, vae_encode 80 / 168, rrdb 48 / 100, moss_init_latent 211 / 117, moss_text_encode 1,054 / 107,
+moss_dit_sample 6,332 / 108, denoise_base 38 / 48, text_encode 2 / 30; "no variant yet" and R3 coverage the kinds
+(the cold store's fill). The rates' fall is the reading items 3, 4, 5, 8, 9, 11, 12 wait for: the next readings
+of this same boot (no build deployed until then).
 **P3 READING 12-22 01:0x local (glucose on 09f533ea, a 15-minute caller capture boot since 01:03).** settle_checks
 3,793, differences 0, refusals 0, errors 0; discards 0 on every op in the snapshot record; 0 `template discarded` and
 0 `[plan]` warning or error lines in each of tonight's six boots since 23:54. No item closed: the capture boots

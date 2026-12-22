@@ -3286,7 +3286,29 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                           foxburrow::trace_file_name(owner + ".cuda" + std::to_string(device_) + ".run.trace");
         std::ofstream out(path, std::ios::binary | std::ios::app);
         out << "H stage=" << owner << " cuda=" << device_ << " side=run\nT\n";
-        for (const auto& line : run_trace) out << line << '\n';
+        // (a caller line's raw addresses as `module+offset`, each address resolved once: ::dladdr outside the lock)
+        std::unordered_map<std::uintptr_t, std::string> resolved;
+        const auto resolve = [&resolved](std::uintptr_t address) -> const std::string& {
+            if (const auto it = resolved.find(address); it != resolved.end()) return it->second;
+            Dl_info info{};
+            std::string text;
+            if (::dladdr(reinterpret_cast<void*>(address), &info) != 0 && info.dli_fname) {
+                const char* name = std::strrchr(info.dli_fname, '/');
+                text = fmt::format("{}+{:#x}", name ? name + 1 : info.dli_fname,
+                                   address - reinterpret_cast<std::uintptr_t>(info.dli_fbase));
+            } else {
+                text = fmt::format("?+{:#x}", address);
+            }
+            return resolved.emplace(address, std::move(text)).first->second;
+        };
+        for (const auto& line : run_trace) {
+            if (!line.starts_with("c ")) { out << line << '\n'; continue; }
+            out << 'c';
+            std::istringstream addresses(line.substr(2));
+            std::string word;
+            while (addresses >> word) out << ' ' << resolve(std::stoull(word, nullptr, 16));
+            out << '\n';
+        }
         out << "E 0 0\n";
         out.close();   // (flushed here, so a full disk is seen by the check below)
         static std::atomic<bool> warned{false};
@@ -3309,21 +3331,17 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
         // (its operator, when the stage thread observes them -- RunOpNamesScope)
         if (!t_run_ops.empty() && t_run_ops.back() && pool.run_trace.size() < foxburrow::kRunTraceMaxLines)
             pool.run_trace.push_back(std::string("o ") + t_run_ops.back());
-        // (and its callers, `c module+offset ...` -- the native return addresses as offsets in their objects, for
-        //  addr2line offline (tools/testset/plan_paths/run_trace_callers.py): an allocation's op names no caller when
-        //  the code calls at::empty itself, a kernel's workspace or a helper's temporary; 9.6 (c10'))
+        // (and its callers: the native return addresses, raw here -- only ::backtrace under the lock, primed at
+        //  startup so its first call's loading never happens here -- made `module+offset` when the file is written,
+        //  outside the lock (run_trace_callers_resolved); resolved offline by tools/testset/plan_paths/
+        //  run_trace_callers.py. An allocation's op names no caller when the code calls at::empty itself, a
+        //  kernel's workspace or a helper's temporary: 9.6 (c10'))
         if (pool.run_trace.size() < foxburrow::kRunTraceMaxLines) {
             std::array<void*, 16> frames{};
             const int depth = ::backtrace(frames.data(), static_cast<int>(frames.size()));
             std::string line = "c";
-            for (int i = 0; i < depth; ++i) {
-                Dl_info info{};
-                if (::dladdr(frames[static_cast<std::size_t>(i)], &info) == 0 || !info.dli_fname) continue;
-                const char* name = std::strrchr(info.dli_fname, '/');
-                line += fmt::format(" {}+{:#x}", name ? name + 1 : info.dli_fname,
-                                    reinterpret_cast<std::uintptr_t>(frames[static_cast<std::size_t>(i)]) -
-                                        reinterpret_cast<std::uintptr_t>(info.dli_fbase));
-            }
+            for (int i = 0; i < depth; ++i)
+                line += fmt::format(" {:#x}", reinterpret_cast<std::uintptr_t>(frames[static_cast<std::size_t>(i)]));
             pool.run_trace.push_back(std::move(line));
         }
         // (the cursor's match of it, on the stage's thread: `m<kind> <site> <pass>.<body>.<op>`; the trace's

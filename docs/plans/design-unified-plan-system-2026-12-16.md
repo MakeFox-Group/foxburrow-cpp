@@ -1890,6 +1890,13 @@ denoise_base. Defective: 2 runs in 553 --
   dladdr, only then), and tools/testset/plan_paths/run_trace_callers.py resolves the unmatched ones with addr2line
   (-f -C) and prints them by caller chain (the first frames outside the allocator and the dispatcher). The rollback
   removes `c` lines with its own. NEXT: a capture read with it -- moss_vae_decode, moss_text_encode, the H3 ops.
+  AUDIT (2de8c2d0, sonnet): no critical/high. LOW -- ::dladdr (and backtrace's first call, which loads its unwinder)
+  take the loader's lock while the arena's mu_ is held: a dlopen on another thread whose library allocates through
+  the arena could deadlock (capture boots only). FIXED: only ::backtrace under the lock, raw addresses; primed once
+  at startup when a trace directory is set; module+offset made when the file is written, outside the lock, each
+  address resolved once. LOW (script) -- `--build DIR` form ignored, a return address resolved as itself, a missing
+  addr2line, unresolved modules crowding out the frames: FIXED (argparse, address - 1 for every return address,
+  a clear exit, unresolved frames left out).
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op

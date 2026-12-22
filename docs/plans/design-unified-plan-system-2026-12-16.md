@@ -3499,8 +3499,18 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (input_copy_bytes; `unscoped_inputs` still counted). Report faults (a report queued outside a ReportingLock, one
   lost to a failed queue) are counted under the lock and said after it by the next ReportingLock (no file work under
   the arena's lock; the audit's LOWs of 4c9be107). ALTERNATIVE REJECTED: narrowing Kept to the returned outputs -- it
-  would hide the tail instances' real pool bytes from the proof, which a served plan must fund. Proof on glucose:
-  undeclared falls to 0 on clean runs (kept_peak <= declared_kept_mib); audit running.
+  would hide the tail instances' real pool bytes from the proof, which a served plan must fund.
+  PROVEN on glucose (98e205ac, 13:49): the first 15 runs -- text_encode, denoise_base, denoise_hires, vae_decode x3,
+  rrdb, vae_encode, ltx_image_encode, ltx_text_encode, ltx_connect, ltx_dit_sample, ltx_vae_decode -- kept_peak_mib
+  EQUALS declared_kept_mib on every one (5.4/5.4, 21.0/21.0, 84.0/84.0, 66.0/66.0, 212.7/212.7 ...), undeclared 0;
+  denoise_base's off-program 56.2 MiB is within its declared 610 (E35 is narrower than its first reading). AUDIT of
+  98e205ac: MEDIUM -- complete_rules added a never-freed home's whole range (never_freed and now kept_to_end) where
+  free rules already covered part of it (first match wins at run): FIXED b33934d8, the uncovered remainder
+  (total - covered). LOW -- filing the run-only class at the aligned ask dropped a cached block's slack from the
+  residual, which is FUNDING: FIXED b33934d8, run-only at the block's held bytes, the declared classes (kept, input,
+  off-program: judged against plan terms) at the ask. LOW (kept_to_end counts tail workspaces freed right after
+  their op, an over-bound): the runs above show equality, no slack; watched as a drop in served stages. NIT (the
+  unsaid-report count waits for the next ReportingLock): as designed, no file work under the arena's lock.
 - [ ] **E35** (FOUND 12-22 13:38, the same run lines) **Off-program work past its declared transient_load_bytes.**
   h3_text_encode: off_program_peak 23.4 MiB in 1,050 off-program allocations every run, declared 0; denoise_base
   56.2 MiB (40 allocations) on the first boot. Off-program work is a ModelLoader load inside the stage (build, pour,

@@ -1817,8 +1817,12 @@ private:
         std::unique_lock<std::mutex> lock_;
     };
     bool reporting_ = false;   // (under mu_: the lock held is a ReportingLock)
-    // A run's report queued under the lock (its ReportingLock says it); under another lock, said at once as a
-    // defect of the path (its proof run waits for the next ReportingLock).
+    // (under mu_: reports queued under a lock that does not say them, and reports lost to a failed queue -- each
+    //  said, after the lock, by the next ReportingLock; never file work under the arena's lock)
+    std::uint64_t unsaid_reports_ = 0, lost_reports_ = 0;
+    // A run's report queued under the lock (its ReportingLock says it); under another lock, counted a defect of the
+    // path (its proof run waits for the next ReportingLock, which says the count); a report that cannot be queued,
+    // counted lost (its proof run with it), said the same way.
     void queue_region_report_locked_(RegionReport report) noexcept;
     // (shadow regions: each placement by the pool block that served it)
     std::unordered_map<std::uintptr_t, RegionSpan> shadow_spans_;

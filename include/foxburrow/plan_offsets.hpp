@@ -73,6 +73,13 @@ struct OffsetPlan {
     std::size_t axis = 0;
     std::vector<LoopLaid> loops;
     std::size_t never_freed = 0;
+    // (9f (B), E34) the bytes the stage keeps to its end beside the region -- every instance of a to_end rule (a
+    // trailing free's or a never-freed one's) of a site that is no stage input: each is made before the program's
+    // last own op and freed after it, so all are alive at once there, and this sum is their peak. The run's kept
+    // class (the arena's PoolClass::Kept, the same instances at their aligned bytes) is judged against it, and a
+    // served plan is funded it beside its region. (An input site's instances are the stage's inputs, funded as
+    // input_copy_bytes, filed Input at run.)
+    std::size_t kept_to_end = 0;
     // the bytes of the home classes that stand for several instances (one block alive from the first making to the
     // last free), and how many such classes
     std::size_t multiplied = 0, multiplied_classes = 0;
@@ -157,14 +164,14 @@ struct StageOffsetsSource {
     std::string family, op;
     std::size_t workspace_reuse_bytes = 0;
     // 9f (B) steps (3)-(5): the answer's pool figure (the Pool atom, before any serving decision), the plan's declared
-    // off-program and kept terms (transient_load_bytes, output_bytes: what a run may allocate beside the program),
-    // and the decision (plan_cache's serve_proven): `serve` -- the region SERVES the run, funded as region + the
-    // proof's residual bound (`residual`) + the declared kept bytes, workspace_reuse_bytes then that figure;
+    // off-program term (transient_load_bytes; the kept term is the offsets' own, OffsetPlan::kept_to_end -- what a
+    // run may allocate beside the program), and the decision (plan_cache's serve_proven): `serve` -- the region
+    // SERVES the run, funded as region + the proof's residual bound (`residual`) + the offsets' kept bytes,
+    // workspace_reuse_bytes then that figure;
     // otherwise the run is measured in shadow on the pool figure.
     std::size_t pool_bytes = 0;
     std::vector<std::size_t> pool_prewarm;   // (the answer's workspace_prewarm, which a served plan clears)
     std::size_t declared_off_program = 0;
-    std::size_t declared_kept = 0;
     bool serve = false;
     std::size_t residual = 0;
     // (a served source holds what its stage will run on -- the offsets the decision read and their variant -- so
@@ -388,9 +395,11 @@ struct StageRunCounts {
     // The pool's live bytes beside the region, by class, each the largest of any one run: RUN-ONLY (program
     // instances the region does not serve, other threads' blocks -- 9f (B)'s residual); KEPT (instances of sites
     // kept to the stage's end: its outputs, and any temporary the trace holds to its end -- compared against the
-    // plan's output_bytes, the difference undeclared); INPUT (arriving inputs: input_copy_bytes); OFF-PROGRAM
-    // (work outside the traced program: the merge's term). 9f (B)'s first reading counted all four as residual
-    // (h3_vae_decode's 5.8 GiB of frames).
+    // offsets' kept_to_end, the difference undeclared, E34); INPUT (arriving inputs, an input site's instance
+    // allocated outside an Input scope too: input_copy_bytes); OFF-PROGRAM (work outside the traced program: a load's
+    // or the merge's, against transient_load_bytes). Each at the allocations' aligned bytes, the instances the plan
+    // counts (a cached block larger than its ask is the pool's, which the claim's overdraft reads). 9f (B)'s first
+    // reading counted all four as residual (h3_vae_decode's 5.8 GiB of frames).
     std::uint64_t run_only_peak_bytes = 0;
     std::uint64_t kept_peak_bytes = 0;
     std::uint64_t input_peak_bytes = 0;
@@ -422,8 +431,9 @@ struct StageRunCounts {
 void record_stage_run(const std::string& family, const std::string& op, const StageRunCounts& counts);
 // 9f (B)'s one defect rule (the proof's and the kept set's measurement alike): a run is defective with a conflict, a
 // loss, an unplanned put-back, a held range, a failed region, or past its declared terms beside the program
-// (run_undeclared: off-program work past transient_load_bytes, kept instances past output_bytes -- both in pool block
-// bytes, the memory they hold); a SERVED run also when its region was refused (its run went to the pool unfunded).
+// (run_undeclared: off-program work past transient_load_bytes, kept instances past the offsets' kept_to_end -- both
+// at the allocations' aligned bytes); a SERVED run also when its region was refused (its run went to the pool
+// unfunded).
 bool run_undeclared(const StageRunCounts& c, const StageCursor& cursor) noexcept;
 bool run_defective(const StageRunCounts& c, const StageCursor& cursor, bool failed) noexcept;
 std::map<std::pair<std::string, std::string>, StageRunCounts> stage_run_counts();

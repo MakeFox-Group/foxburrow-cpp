@@ -2981,8 +2981,9 @@ struct Arena::StageRegion {
                                          holder_text, position);
         } catch (...) {}
     }
-    // A pool block beside the region, filed by its class (remembered by base; a block that cannot be remembered is
-    // counted run-only and never subtracted -- the residual overstated, never under).
+    // A pool block beside the region, filed by its class at its allocation's aligned bytes (the instance the plan
+    // counts; a cached block's slack is the pool's, read by the claim's overdraft) -- remembered by base; a block
+    // that cannot be remembered is counted run-only and never subtracted, the residual overstated, never under.
     void note_pool_block(std::uintptr_t base, std::size_t bytes, PoolClass kind) noexcept {
         try {
             if (!pool_blocks.emplace(base, std::pair{bytes, kind}).second) kind = PoolClass::RunOnly;
@@ -3109,24 +3110,29 @@ void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
 
 Arena::ReportingLock::~ReportingLock() {
     std::vector<RegionReport> reports;
+    std::uint64_t unsaid = 0, lost = 0;
     if (lock_.owns_lock()) {
         reports.swap(arena_.region_reports_);
+        std::swap(unsaid, arena_.unsaid_reports_);
+        std::swap(lost, arena_.lost_reports_);
         arena_.reporting_ = false;
         lock_.unlock();
     }
+    if (unsaid || lost) try {
+        spdlog::error("[plan-offsets-run] dev={}: {} run report(s) were queued under a lock that does not say them "
+                      "(a path missing its ReportingLock: their proof runs waited until now), {} lost to a failed "
+                      "queue (their proof runs with them)", arena_.device_, unsaid, lost);
+    } catch (...) {}
     arena_.log_region_reports_(std::move(reports));
 }
 
 void Arena::queue_region_report_locked_(RegionReport report) noexcept {
-    if (!reporting_) {
-        try {
-            spdlog::error("[plan-offsets-run] dev={}: a run's report queued under a lock that does not say it (a path "
-                          "missing its ReportingLock): its proof run waits for the next one", device_);
-        } catch (...) {}
-    }
     try {
         region_reports_.push_back(std::move(report));
-    } catch (...) {}
+        if (!reporting_) ++unsaid_reports_;
+    } catch (...) {
+        ++lost_reports_;
+    }
 }
 
 void Arena::release_if_done_locked_(StageRegion& r) noexcept {
@@ -3227,8 +3233,8 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     const bool lost = r.lost_at_end;
     c.lost = lost ? 1 : 0;
     // 9f (B): a served region's run, and whether it drew past the residual it was funded with; any run past the plan's
-    // declared terms beside its program (off-program work past transient_load_bytes, kept instances past
-    // output_bytes) is defective for the proof -- an allocation neither placed nor declared (step (5)'s gate)
+    // declared terms beside its program (off-program work past transient_load_bytes, kept instances past the
+    // offsets' kept_to_end) is defective for the proof -- an allocation neither placed nor declared (step (5)'s gate)
     // (a served region is a run of its variant when it walked any program allocation -- placed, the pool's
     //  run-only, a conflict, an unplanned put-back, a refused region block -- or was lost or failed: a merge's
     //  pool (off-program work only) is none; the kept set's measurement (record_kept_run) still counts only
@@ -3835,9 +3841,12 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 if (r.cursor->to_end() != to_end_before) {
                     r.unserved = aligned;
                     r.unserved_input = input;
-                    r.unserved_class = input ? PoolClass::Input : PoolClass::Kept;   // (kept to the end)
+                    // (kept to the end; an input site's instance outside an Input scope is still an arrival: the
+                    //  stage's input, input_copy_bytes, never the plan's kept_to_end)
+                    const bool unscoped = !input && r.cursor->last_match_input();
+                    r.unserved_class = input || unscoped ? PoolClass::Input : PoolClass::Kept;
                     t_pool_class = r.unserved_class;
-                    if (!input && r.cursor->last_match_input()) ++r.counts.unscoped_inputs;
+                    if (unscoped) ++r.counts.unscoped_inputs;
                 }
                 if (input) t_pool_class = PoolClass::Input;   // (an arriving input: input_copy_bytes)
                 // (an input -- its site kept to the stage's end, or none of its size here: data the stage receives,
@@ -3995,7 +4004,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                  foxburrow::plan::StageAllocationScope::current() ==
                                      foxburrow::plan::StageAllocation::OffProgram;
                 if (off || !shadow_place_locked_(*pool.region, pool.region, block.span.base))
-                    pool.region->note_pool_block(block.span.base, block.span.bytes, t_pool_class);
+                    pool.region->note_pool_block(block.span.base, align_up(bytes), t_pool_class);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
@@ -4260,7 +4269,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                  foxburrow::plan::StageAllocationScope::current() ==
                                      foxburrow::plan::StageAllocation::OffProgram;
                 if (off || !shadow_place_locked_(*pool.region, pool.region, s.base))
-                    pool.region->note_pool_block(s.base, s.bytes, t_pool_class);
+                    pool.region->note_pool_block(s.base, align_up(bytes), t_pool_class);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }

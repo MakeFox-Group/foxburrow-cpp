@@ -1104,18 +1104,18 @@ struct AnswerKind {
     bool unshared = false;
 };
 
-// 9f (B) steps (3)-(4): whether each plan's region SERVES its run, decided per answer from its variant's stored
-// proof (the design file's STEPS (3)-(5)): P the answer's pool figure, R the region at its bindings (the kept
-// offsets its key's earlier runs made -- nothing is made here, which may be a placement thread: a first answer at
-// new bindings runs in shadow and its stage makes them), r the proof's residual bound, K the declared kept bytes
-// (output_bytes: instances kept to the stage's end are the pool's, beside the region; the proof holds every run's
-// kept peak within it). Served when the variant is unrevoked with no defective run and n >= ceil(3P / S) clean
-// runs, S = P - (R + r + K) > 0 (the rule of three: a defect rate under 3/n at 95%, a defect costing about the pool
-// beside the region). A served plan is funded R + r + K (its other declared terms are their own fields), prewarms
-// nothing, and its source holds the offsets and variant its stage will run; every other keeps the pool figure in
-// shadow. Decided again at every answer, a memo hit's too (a revocation takes effect at once), by plan_stage with
-// no plan-cache lock held (it takes the key's entry lock). A decision that throws leaves the plan as it was
-// answered, in shadow, said.
+// 9f (B) steps (3)-(4): whether each plan's region SERVES its run, decided per answer from its variant's stored proof
+// (the design file's STEPS (3)-(5)): P the answer's pool figure, R the region at its bindings (the kept offsets its
+// key's earlier runs made -- nothing is made here, which may be a placement thread: a first answer at new bindings runs
+// in shadow and its stage makes them), r the proof's residual bound, K the offsets' kept bytes
+// (OffsetPlan::kept_to_end: instances kept to the stage's end are the pool's, beside the region -- outputs, the last
+// op's inputs, tail temporaries, E34; the proof holds every run's kept peak within it). Served when the variant is
+// unrevoked with no defective run and n >= ceil(3P / S) clean runs, S = P - (R + r + K) > 0 (the rule of three: a
+// defect rate under 3/n at 95%, a defect costing about the pool beside the region). A served plan is funded R + r + K
+// (its other declared terms are their own fields), prewarms nothing, and its source holds the offsets and variant its
+// stage will run; every other keeps the pool figure in shadow. Decided again at every answer, a memo hit's too (a
+// revocation takes effect at once), by plan_stage with no plan-cache lock held (it takes the key's entry lock). A
+// decision that throws leaves the plan as it was answered, in shadow, said.
 void serve_proven(std::vector<StageResourcePlan>& plans) {
     for (auto& plan : plans) {
         const auto& source = plan.offsets;
@@ -1136,7 +1136,7 @@ void serve_proven(std::vector<StageResourcePlan>& plans) {
             if (!offsets) continue;
             const auto pool = static_cast<std::uint64_t>(source->pool_bytes);
             const auto need = static_cast<std::uint64_t>(offsets->plan.region) + proof->residual_max +
-                              static_cast<std::uint64_t>(source->declared_kept);
+                              static_cast<std::uint64_t>(offsets->plan.kept_to_end);
             if (need >= pool) continue;
             const auto saving = pool - need;
             if (proof->runs < (3 * pool + saving - 1) / saving) continue;

@@ -469,8 +469,10 @@ private:
         const auto& ops = p_.bodies[body];
         if (body == kRoot) {
             // (the root's trailing frees FOR THIS SIMULATION: after its last own op -- an allocation of its, or a
-            //  loop holding one -- the stage's end: its outputs dropped after its trace finished, alive past the
-            //  stage at run; every instance they free is to_end, the pool's. Another simulation's ops after it --
+            //  loop holding one -- the stage's end: its outputs dropped after its trace finished, and the last
+            //  op's inputs and any tail temporaries (a decode's last feature map, a list of chunks a final cat
+            //  read: E34), all alive past the program at run; every instance they free is to_end, the pool's,
+            //  summed in kept_to_end. Another simulation's ops after it --
             //  H3 text's per-layer streaming-size scopes traced after the streamed forward -- never hide them: the
             //  position counted over every op put the forward's outputs in the region, held past the pool at
             //  run, 9.6 (c8))
@@ -611,6 +613,9 @@ private:
             rule.kind = OffsetRule::Kind::Home;
             rule.depth = shared;
             rule.to_end = free_body == kRoot && op >= trailing_;
+            if (rule.to_end && !p_.sites[site].input)
+                plan_.kept_to_end = checked_sum(plan_.kept_to_end,
+                                                checked_product(rule.unit, multiplicity(t.passes, 0)));
             Home h;
             h.site = site;
             h.body = home;
@@ -661,6 +666,7 @@ private:
             h.item = std::make_unique<Item>();
             h.item->bytes = checked_product(rule.unit, multiplicity(rule.passes, 0));
             plan_.never_freed = checked_sum(plan_.never_freed, h.item->bytes);
+            if (!p_.sites[site].input) plan_.kept_to_end = checked_sum(plan_.kept_to_end, h.item->bytes);
             auto& rules = plan_.rules[site];
             rules.push_back(std::move(rule));
             h.rule = rules.size() - 1;
@@ -986,8 +992,10 @@ std::string OffsetPlan::describe(std::size_t limit) const {
     std::sort(sorted.begin(), sorted.end(), [&](const LoopLaid& a, const LoopLaid& b) {
         return weight(a) != weight(b) ? weight(a) > weight(b) : a.node < b.node;
     });
-    std::string out = fmt::format("never_freed_mib={:.1f} multiplied_mib={:.1f} multiplied_classes={} axis={} loops={}",
+    std::string out = fmt::format("never_freed_mib={:.1f} kept_to_end_mib={:.1f} multiplied_mib={:.1f} "
+                                  "multiplied_classes={} axis={} loops={}",
                                   static_cast<double>(never_freed) / 1048576.0,
+                                  static_cast<double>(kept_to_end) / 1048576.0,
                                   static_cast<double>(multiplied) / 1048576.0, multiplied_classes, axis, loops.size());
     for (std::size_t i = 0; i < sorted.size() && i < limit; ++i)
         out += fmt::format(" [loop {} slots={} placements={}]", sorted[i].node, sorted[i].slots, sorted[i].placements);
@@ -1177,10 +1185,12 @@ std::shared_ptr<StageCursor> StageOffsetsSource::cursor() const {
                           "the pool, funded for its region", family, op);
         return nullptr;
     }
+    // (the kept term is the offsets' own: kept_to_end, E34)
+    const auto kept = made->plan.kept_to_end;
     auto made_cursor = std::make_shared<StageCursor>(held, std::move(made));
     made_cursor->set_kept_key(key);
     made_cursor->set_template_key(template_key);
-    made_cursor->set_terms({serve, residual, declared_off_program, declared_kept});
+    made_cursor->set_terms({serve, residual, declared_off_program, kept});
     return made_cursor;
 }
 
@@ -1303,7 +1313,6 @@ void attach_stage_offsets(std::vector<StageResourcePlan>& plans, const std::vect
         source->pool_bytes = evaluated[d].workspace_reuse_bytes;
         source->pool_prewarm = evaluated[d].workspace_prewarm;
         source->declared_off_program = evaluated[d].transient_load_bytes;
-        source->declared_kept = evaluated[d].output_bytes;
         plans[d].offsets = std::move(source);
     }
 }

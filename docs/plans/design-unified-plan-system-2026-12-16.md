@@ -1713,8 +1713,7 @@ denoise_base. Defective: 2 runs in 553 --
   (whose outputs outlive the stage, published) held them past the pool. FIX: the trailing position is the
   SIMULATION's -- after its last own op (an allocation of its, an operator use of a draft that runs it
   (ProgramUse::drafts against draft_sim), or a loop holding either, nested loops read once a loop); another
-  simulation's ops after it never hide its trailing frees. A single-simulation program is unchanged: every op is
-  its own but frees, as the old rule counted. Expected: streamed h3_text_encode held 0.
+  simulation's ops after it never hide its trailing frees. Expected: streamed h3_text_encode held 0.
   AUDIT (b3c6bd87, sonnet): no critical or high. MEDIUM -- a use no draft attributed to any simulation counted as
   EVERY simulation's own, so a use made outside any draft's scope after the streamed forward (H3's per-layer
   streaming-size scopes, if they trace an operator) would still hide sim 2's trailing frees -- the fix defeated:
@@ -1725,6 +1724,17 @@ denoise_base. Defective: 2 runs in 553 --
   (a site flag beside `input`), and make only their frees, and never-freed sites, to_end. LOW (a free-only loop or
   a non-capturing simulation's allocations no longer stop the scan in a one-capture program): consistent with
   "dropped after the trace's last own op"; accepted. NITs (dead check, the member's comment): FIXED.
+  AUDIT 2 (4a65d575, sonnet): MEDIUM (PLAUSIBLE) -- a use's drafts do not say which simulation made it: H3's
+  streamed alternatives are COPIES of the resident draft (modes(): traced_plan the outer plan's), so every use the
+  outer scope records -- the per-layer streaming-size scopes' after the forward among them -- is attributed to
+  sim 2's drafts and would still stop sim 2's scan: FIXED, in a program that captures several simulations a use is
+  nobody's own (a simulation's uses precede the allocations they write, so its last own allocation or loop is past
+  them); in a one-capture program every use is its own, as before. Read across every family's resource plan: no
+  one-capture program has a non-capturing body after its forward (SDXL's, MOSS's, LTX's, the H3 DiT's weight
+  scopes all run paused or before the forward), so the one-capture rule is the old one in practice; the doc's
+  "unchanged" claim removed (a free-only loop or another body's allocation at a one-capture root's tail no longer
+  stops the scan: more frees to_end, the pool's -- conservative). NIT (a loop already found own scanned its other
+  bodies): FIXED.
 - [ ] **(c9) A trace's outputs as such (from (c8)'s audit):** a site flag `output` (finish_trace's outputs, stored with
   the variant as `input` is), the to_end rule exact (an output's free, or never freed) rather than positional, so a
   simulation's tail temporaries keep their region offsets. Research the store format's versioning first.

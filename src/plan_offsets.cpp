@@ -271,7 +271,7 @@ private:
     std::vector<std::uint8_t> reached_;
     std::map<std::uint32_t, std::int64_t> counts_;
     std::uint32_t trailing_ = 0;   // (the root's position after this simulation's last own op: walk)
-    std::vector<std::int8_t> loop_own_;   // (per loop: -1 unread, else whether it holds this simulation's allocation)
+    std::vector<std::int8_t> loop_own_;   // (per loop: -1 unread, else whether it holds an own op of this simulation)
     int capturing_sims_ = -1;   // (the program's capturing simulations, counted once)
     int capturing_sims() {
         if (capturing_sims_ < 0) {
@@ -280,19 +280,15 @@ private:
         }
         return capturing_sims_;
     }
-    // An op of this simulation's own for the trailing position: its allocation, an operator use of a draft that
-    // runs it (ProgramUse::drafts; a use of no such draft is another simulation's), or a loop holding one
-    // (nested loops' included).
+    // An op of this simulation's own for the trailing position: its allocation, a loop holding one (nested loops'
+    // included), or -- in a program that captures one simulation only -- an operator use.
     bool own_op(const ProgramOp& op) {
         if (op.kind == ProgramOp::Kind::Alloc) return p_.sites.at(op.a).sim == sim_;
-        if (op.kind == ProgramOp::Kind::Use) {
-            for (const auto d : p_.uses.at(op.a).drafts)
-                if (v_.draft_sim(d) == sim_) return true;
-            // (a use no draft attributes to this simulation is another's -- unless the program captures only one
-            //  simulation, where every use is its, the old rule's: a use made outside any draft's scope, H3's
-            //  per-layer streaming-size scopes among them, never hides a later simulation's trailing frees)
-            return capturing_sims() <= 1;
-        }
+        // (an operator use: in a program that captures ONE simulation, its own -- the old rule exactly; in one that
+        //  captures several, nobody's: a use's drafts do not say which simulation made it (a copied draft -- H3's
+        //  streamed alternatives copy the resident one -- lists every use of the scope it copied), and a
+        //  simulation's uses precede the allocations they write, so its last own allocation or loop is past them)
+        if (op.kind == ProgramOp::Kind::Use) return capturing_sims() <= 1;
         if (op.kind != ProgramOp::Kind::Loop) return false;
         if (loop_own_.empty()) loop_own_.assign(p_.loops.size(), -1);
         auto& own = loop_own_.at(op.a);
@@ -304,6 +300,7 @@ private:
                         own = 1;
                         break;
                     }
+                if (own) break;
         }
         return own != 0;
     }

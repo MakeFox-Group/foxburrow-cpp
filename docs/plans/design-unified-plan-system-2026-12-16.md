@@ -3345,7 +3345,11 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   and safer than a per-field list. Kept over-keyed on purpose: the text op keeps key_moss_text whole (its schedule
   part, steps' 20/30/40/50, a handful of keys). The net: the periodic and settle checks (any difference a defect,
   read in every P3 reading).
-  STATUS 12-22 08:xx: WRITING (stage_resource_plan.hpp/.cpp, image_family_resource_plan.cpp).
+  STATUS 12-22 08:xx: WRITTEN 2fe2a997 (registry groups, stage_param_reads, image_family_resource_plan.cpp:
+  the key's groups, LoRAs / text factors / prompt structure only with Prompt, ImageSizeLayout.canvas and the
+  prompt symbols by the table). Building (no deploy: glucose's P3 boot held); audit running. Expected at deploy:
+  moss_vae_decode / moss_hires_encode / moss_init_latent new keys per hour fall to the canvas mix (vae_decode's
+  pattern: 0-6/h after 2 h), their "(unread)" R3 reasons gone, 0 settle differences.
 **P3 READING 12-22 05:1x local (glucose on 75495ecd since 01:51, ~3.4 h, the held boot).** settle_checks 13,142,
 differences 0, refusals 0, errors 0; 0 discards on every op (snapshot record since 12-20 06:29Z) and 0 `template
 discarded` / 0 `[plan]` warning or error lines in this boot's log. Full traces per boot hour (h1 01:52-02:52, h2

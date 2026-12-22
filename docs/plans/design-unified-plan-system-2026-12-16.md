@@ -1871,6 +1871,10 @@ denoise_base. Defective: 2 runs in 553 --
   OFF against its declared terms (transient_load, the merge term) per op, as KEPT against output_bytes. LOW -- the
   loop_stops tail scan ignored `input` and could see past a second own loop: FIXED (both, as match's own scan).
   LOW -- the LTX pass-count check's removal leaves a short tile list caught by the per-pass offset check only: kept.
+  DEPLOYED to glucose 12-21 23:35 (78a9b463; plan_rules_check --only rebound PASSED first): the first four
+  denoise_base runs run_only_peak 0.0 (was 56.2), off_program_peak 56.2 / off_program 40 (the UNet load's pack,
+  where it belongs), skipped 0, loop_stops 0, conflicts 0, no failure. The LTX text encode's reading waits for its
+  next job (LTX is a few an hour).
 NEXT for 9f (B): the residuals above, largest first (rrdb, denoise_hires, denoise_base's varying keys), each read
 to the allocation the plan neither places nor declares; KEPT against output_bytes per op (an excess undeclared).
 ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared off-program terms per op

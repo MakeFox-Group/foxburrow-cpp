@@ -410,7 +410,6 @@ struct ParamReads {
     [[nodiscard]] constexpr bool has(ParamGroup group) const {
         return group == ParamGroup::None || (bits >> static_cast<unsigned>(group) & 1u) != 0;
     }
-    [[nodiscard]] constexpr bool all_read() const { return bits == all().bits; }
     constexpr ParamReads operator|(ParamGroup group) const { return {bits | 1u << static_cast<unsigned>(group)}; }
 };
 // The groups a family stage of `step` reads of its request, read from the stage bodies of MOSS, Anima, Z-Image
@@ -419,14 +418,15 @@ struct ParamReads {
 // job's own request (a difference is a defect, raised).
 ParamReads stage_param_reads(StageStep step);
 // The settings of a generation request, as typed PlanKey fields, for builders that read the request broadly
-// (the Anima and MOSS stage replays, SDXL's non-plain denoise): every setting EXCEPT the prompt text, the
+// (the Anima, MOSS, Z-Image and Flux2 stage replays): every setting EXCEPT the prompt text, the
 // seeds, the pictures' bytes (their presence and count are in), and what the family keys from the prepared
 // bundle instead (the model, VAE and text encoder files: their layouts; the LoRAs: their resolved files,
 // plan::key_loras). A plan whose shape follows the prompt or a picture keys that through its own inputs.
 // `reads`: only the groups the op's step reads (stage_param_reads, E32). Generated from the plan registry
 // (FB_GENERATE_PARAMS_PLAN, stage_resource_plan.cpp: every field a key field, a size or irrelevant with its
-// reason, and its group; a field left unclassed does not compile). `sizes` false: the picture's and the hires target's width and height are only
-// keyed as set or not, for a family whose template takes them as symbols (PlanRequest::size).
+// reason, and its group; a field left unclassed does not compile). `sizes` false: the picture's and the hires
+// target's width and height are only keyed as set or not, for a family whose template takes them as symbols
+// (PlanRequest::size).
 void key_generate_request(plan::PlanKey& key, const GenerateParams& request, bool sizes = true,
                           ParamReads reads = ParamReads::all());
 // A prompt's step schedule in the key: its (end step, prompt) entries, the prompt as the family identifies

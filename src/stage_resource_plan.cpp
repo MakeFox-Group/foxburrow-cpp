@@ -365,6 +365,8 @@ namespace {
 //              key the job itself (Anima and MOSS, image_family_resource_plan.cpp), which key what such a
 //              field selects from their prepared bundle, LoRAs and prompt (key_source, key_loras,
 //              key_anima_text, key_moss_text); H3, LTX and SDXL key their own requests.
+// Its third column is the field's read group (ParamGroup, E32): who consumes it, so a stage step keys only the
+// groups it reads (stage_param_reads); None exactly for an Irrelevant field (checked below).
 // The list is checked against the struct below: every name is a field, no name twice, and as many entries as
 // the struct has fields (aggregate_fields). A field added to GenerateParams does not compile until it is
 // classed here.
@@ -413,6 +415,12 @@ namespace {
 
 // Word: a parsed vocabulary and the word it was given as, keyed together by key_word (below).
 enum class ParamPlan { Key, Size, Word, Irrelevant };
+// (an Irrelevant field has no reader, group None; every other field names the group that reads it)
+#define FB_PARAM_GROUP_CHECK(name, how, group)                                                              \
+    static_assert((ParamPlan::how == ParamPlan::Irrelevant) == (ParamGroup::group == ParamGroup::None),     \
+                  #name ": an Irrelevant field's group is None, and only an Irrelevant field's");
+FB_GENERATE_PARAMS_PLAN(FB_PARAM_GROUP_CHECK)
+#undef FB_PARAM_GROUP_CHECK
 
 #define FB_PARAM_NAME(name, how, group) std::string_view{#name},
 constexpr std::string_view kGenerateParamNames[] = {FB_GENERATE_PARAMS_PLAN(FB_PARAM_NAME)};

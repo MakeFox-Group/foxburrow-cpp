@@ -3393,6 +3393,17 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-22 15:2x local (glucose: NINE boots since 13:16 -- E32 + 9f(B), then E33 / E34 / E35's fixes, each
+a fresh build id and so an EMPTY plan store: every boot started cold).** Discards 0, `[plan]` warning / error lines
+0 and error lines 0 in every one of the nine boot logs (19:16Z-21:19Z); settle_checks summed over the five boots the
+10-minute snapshots caught: 1,816, differences 0, refusals 0, errors 0. Per op over those boots (cold starts, so
+traces are each key's first): untraced share 71-99.8%; R3 per run vae_decode 2.8% (42,621 runs), vae_encode 2.3%,
+rrdb 2.5%, denoise_base 2.3%, tagger 0.1%, text_encode 0 (no variant yet: by design); MOSS -- the E32 deploy --
+moss_vae_decode 1.4% R3 per run over 806 runs FROM COLD against 3.5-4.3% on the warm held boot (the over-keying's
+range records gone: E32's first evidence), moss_dit_sample 10.5% and moss_text_encode 9.9% over 76-81 runs (too
+few cold runs to read). No item closed: items 3, 5, 9 need one boot held long enough on the final build to read
+settled rates. PLAN: hold glucose on the build that closes E35 (the moss_text_encode 0.25 MiB allocation, its
+callers on the run line since 8e4e0c77), then read hourly as on the 12-22 held boot.
 **P3 READING 12-22 13:1x local (glucose on 75495ecd since 01:51, 11.2 h, the held boot; THE HOLD ENDS).**
 settle_checks 49,897, differences 0, refusals 0, errors 0; 0 discards on every op; 0 `template discarded` / 0
 `[plan]` warning or error lines this boot. R3 / full traces / runs in the last three hours (h-3, h-2, h-1):

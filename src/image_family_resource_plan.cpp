@@ -114,6 +114,9 @@ void key_moss_text(plan::PlanKey& key, const PreparedMossText& text, bool length
 // sizes), or at its own size (`picture`: an enhance source, a reference); an "only masked" paste reads the
 // box (`box`).
 struct ImageSizeLayout {
+    // (E32: the sizes the op's step reads, stage_param_reads -- the canvas's latent and hires sizes with Canvas,
+    //  the prompt lengths with Prompt; a size the step never reads is no symbol of its template)
+    bool canvas = true;
     std::size_t prompts = 0;   // (MOSS: prompts; Anima: prompts, each with a Qwen3 and a T5 count)
     std::size_t references = 0;   // (MOSS's denoise: its reference latents, an h and a w each)
     bool box = false, picture = false;
@@ -164,10 +167,19 @@ void read_picture_sizes(Sizes& sizes, const std::vector<plan::Dim>& flat, std::s
 // MOSS: latent h, w, hires h, w (patched, /16), then each prompt's tokens, then each reference latent's h and w,
 // then the picture sizes.
 MossStageSizes moss_sizes(const std::vector<plan::Dim>& flat, const ImageSizeLayout& layout) {
-    MossStageSizes sizes{flat.at(0), flat.at(1), flat.at(2), flat.at(3), {}, {}, {}, {}, {}};
-    const auto prompts = static_cast<std::ptrdiff_t>(layout.prompts);
-    sizes.prompt_tokens.assign(flat.begin() + 4, flat.begin() + 4 + prompts);
-    auto at = 4 + layout.prompts;
+    MossStageSizes sizes;
+    std::size_t at = 0;
+    if (layout.canvas) {
+        sizes.latent_h = flat.at(0);
+        sizes.latent_w = flat.at(1);
+        sizes.hires_h = flat.at(2);
+        sizes.hires_w = flat.at(3);
+        at = 4;
+    }
+    if (flat.size() < at + layout.prompts) throw std::logic_error("an image template's sizes do not match its layout");
+    const auto from = flat.begin() + static_cast<std::ptrdiff_t>(at);
+    sizes.prompt_tokens.assign(from, from + static_cast<std::ptrdiff_t>(layout.prompts));
+    at += layout.prompts;
     for (std::size_t r = 0; r < layout.references; ++r, at += 2) sizes.references.emplace_back(flat.at(at), flat.at(at + 1));
     read_picture_sizes(sizes, flat, at, layout);
     return sizes;
@@ -239,13 +251,17 @@ ImageTemplate moss_template(const StageOp& op, const GenerateParams& request,
         shapes = [=](const MossStageSizes& s) { return std::vector<plan::Shape>{base(s)}; };
     }
     if (!t.templated) return {};
-    t.add("moss.latent_h", sizes.latent_h);
-    t.add("moss.latent_w", sizes.latent_w);
-    t.add("moss.hires_h", sizes.hires_h);
-    t.add("moss.hires_w", sizes.hires_w);
-    for (std::size_t i = 0; i < sizes.prompt_tokens.size(); ++i)
+    const auto reads = stage_param_reads(op.step);
+    t.layout.canvas = reads.has(ParamGroup::Canvas);
+    if (t.layout.canvas) {
+        t.add("moss.latent_h", sizes.latent_h);
+        t.add("moss.latent_w", sizes.latent_w);
+        t.add("moss.hires_h", sizes.hires_h);
+        t.add("moss.hires_w", sizes.hires_w);
+    }
+    t.layout.prompts = reads.has(ParamGroup::Prompt) ? sizes.prompt_tokens.size() : 0;
+    for (std::size_t i = 0; i < t.layout.prompts; ++i)
         t.add("moss.prompt." + std::to_string(i) + ".tokens", sizes.prompt_tokens[i]);
-    t.layout.prompts = sizes.prompt_tokens.size();
     for (std::size_t r = 0; r < references.size(); ++r) {
         t.add("moss.reference." + std::to_string(r) + ".h", plan::Dim(references[r].first));
         t.add("moss.reference." + std::to_string(r) + ".w", plan::Dim(references[r].second));
@@ -259,11 +275,22 @@ ImageTemplate moss_template(const StageOp& op, const GenerateParams& request,
 // Anima: grid h, w, hires grid h, w (latent / 2), then each prompt's Qwen3 tokens, then each prompt's T5 tokens,
 // then the picture sizes.
 AnimaStageSizes anima_sizes(const std::vector<plan::Dim>& flat, const ImageSizeLayout& layout) {
-    AnimaStageSizes sizes{flat.at(0), flat.at(1), flat.at(2), flat.at(3), {}, {}, {}, {}, {}};
+    AnimaStageSizes sizes;
+    std::size_t at = 0;
+    if (layout.canvas) {
+        sizes.grid_h = flat.at(0);
+        sizes.grid_w = flat.at(1);
+        sizes.hires_grid_h = flat.at(2);
+        sizes.hires_grid_w = flat.at(3);
+        at = 4;
+    }
+    if (flat.size() < at + 2 * layout.prompts)
+        throw std::logic_error("an image template's sizes do not match its layout");
     const auto prompts = static_cast<std::ptrdiff_t>(layout.prompts);
-    sizes.qwen_tokens.assign(flat.begin() + 4, flat.begin() + 4 + prompts);
-    sizes.t5_tokens.assign(flat.begin() + 4 + prompts, flat.begin() + 4 + 2 * prompts);
-    read_picture_sizes(sizes, flat, 4 + 2 * layout.prompts, layout);
+    const auto from = flat.begin() + static_cast<std::ptrdiff_t>(at);
+    sizes.qwen_tokens.assign(from, from + prompts);
+    sizes.t5_tokens.assign(from + prompts, from + 2 * prompts);
+    read_picture_sizes(sizes, flat, at + 2 * layout.prompts, layout);
     return sizes;
 }
 ImageTemplate anima_template(const StageOp& op, const GenerateParams& request,
@@ -317,15 +344,21 @@ ImageTemplate anima_template(const StageOp& op, const GenerateParams& request,
         shapes = [=](const AnimaStageSizes& s) { return std::vector<plan::Shape>{base(s)}; };
     }
     if (!t.templated) return {};
-    t.add("anima.grid_h", sizes.grid_h);
-    t.add("anima.grid_w", sizes.grid_w);
-    t.add("anima.hires_grid_h", sizes.hires_grid_h);
-    t.add("anima.hires_grid_w", sizes.hires_grid_w);
-    for (std::size_t i = 0; i < sizes.qwen_tokens.size(); ++i)
+    const auto reads = stage_param_reads(op.step);
+    t.layout.canvas = reads.has(ParamGroup::Canvas);
+    if (t.layout.canvas) {
+        t.add("anima.grid_h", sizes.grid_h);
+        t.add("anima.grid_w", sizes.grid_w);
+        t.add("anima.hires_grid_h", sizes.hires_grid_h);
+        t.add("anima.hires_grid_w", sizes.hires_grid_w);
+    }
+    t.layout.prompts = reads.has(ParamGroup::Prompt) ? sizes.qwen_tokens.size() : 0;
+    if (sizes.t5_tokens.size() != sizes.qwen_tokens.size())
+        throw std::logic_error("an Anima prompt has no T5 length beside its Qwen3 length");
+    for (std::size_t i = 0; i < t.layout.prompts; ++i)
         t.add("anima.prompt." + std::to_string(i) + ".qwen", sizes.qwen_tokens[i]);
-    for (std::size_t i = 0; i < sizes.t5_tokens.size(); ++i)
+    for (std::size_t i = 0; i < t.layout.prompts; ++i)
         t.add("anima.prompt." + std::to_string(i) + ".t5", sizes.t5_tokens[i]);
-    t.layout.prompts = sizes.qwen_tokens.size();
     add_picture_sizes(t, "anima", sizes.box, sizes.picture_h, sizes.picture_w);
     t.inputs = [shapes, layout = t.layout](const std::vector<plan::Dim>& flat) { return shapes(anima_sizes(flat, layout)); };
     return t;
@@ -684,10 +717,18 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     plan::key_source(key, "primary", prepared->bundle.primary);
     plan::key_source(key, "text_encoder", prepared->bundle.text_encoder);
     plan::key_source(key, "vae", prepared->bundle.vae);
-    key.count("tokens", static_cast<std::int64_t>(prepared->text_tokens.size()));
-    key.flag("text_lora_factors", factors != nullptr).layout("text_lora_factors.layout", plan::layout_of(factors));
+    // What the op's step reads of the request (E32, stage_param_reads): a step without Prompt (a VAE's, a
+    // latent's) keys no LoRA, text factor or prompt structure -- its stage reads none of them.
+    const auto reads = stage_param_reads(op.step);
+    const bool reads_prompt = reads.has(ParamGroup::Prompt);
+    key.flag("reads_prompt", reads_prompt).count("reads", reads.bits);
+    if (reads_prompt) {
+        key.count("tokens", static_cast<std::int64_t>(prepared->text_tokens.size()));
+        key.flag("text_lora_factors", factors != nullptr)
+           .layout("text_lora_factors.layout", plan::layout_of(factors));
+        plan::key_loras(key, prepared->loras);
+    }
     key.count("inputs", static_cast<std::int64_t>(inputs.size()));
-    plan::key_loras(key, prepared->loras);
     // The prepared masters the replays restore their modules from, each only for the stages whose plans read
     // it (another stage's key would change, and miss, as the master is published or released mid-job): one
     // snapshot each, the trace's layout and the finish's components alike.
@@ -801,9 +842,9 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         return std::pair{flat, metadata};
     };
     key.flag("reads_job", reads_job);
-    if (reads_job) key_generate_request(key, job_params(), !image_template.templated);
+    if (reads_job) key_generate_request(key, job_params(), !image_template.templated, reads);
     key.flag("anima_text", prepared->anima_text != nullptr);
-    if (prepared->anima_text) key_anima_text(key, *prepared->anima_text, !image_template.templated);
+    if (prepared->anima_text && reads_prompt) key_anima_text(key, *prepared->anima_text, !image_template.templated);
     key_anima_image(plan_request, storage ? storage->anima_image.get() : nullptr, image_template.templated);
     if (prepared->family == ModelFamily::Moss) {
         // The DiT the stage runs (MossPipeline::masters, taken once: the key, the trace, the finish's components
@@ -819,7 +860,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
            .count("moss_merge_bytes", selection.merging
                                        ? static_cast<std::int64_t>(selection.pending->plan.device_bytes) : 0);
         key.flag("moss_text", prepared->moss_text != nullptr);
-        if (prepared->moss_text) key_moss_text(key, *prepared->moss_text, !image_template.templated);
+        if (prepared->moss_text && reads_prompt) key_moss_text(key, *prepared->moss_text, !image_template.templated);
         key.flag("moss_stream", runtime_tuning().stream_always("moss_dit"));
         // The daemon's MOSS settings shape the replay (attention path, negative
         // branch skip, guided steps) and the distilled variant swaps the sampler.

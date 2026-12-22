@@ -395,16 +395,40 @@ private:
 
 struct GenerateParams;
 namespace plan { class PlanKey; }
+enum class StageStep : std::uint8_t;
+// Who consumes a request setting (plan DESIGN E32): every FB_GENERATE_PARAMS_PLAN field names its group, and a
+// stage step names the groups its stage body reads (stage_param_reads), so a key holds only what its replay can
+// read. Prompt also stands for what a family keys of the prompt beside the request: the LoRAs, the text factors,
+// the prepared text's structure and the prompt-length symbols; Canvas for the latent and hires symbols.
+// None: an Irrelevant field (keyed by no one).
+enum class ParamGroup : std::uint8_t {
+    None, Canvas, Prompt, Schedule, Guidance, Noise, Sources, Mask, Vae, Upscale, Video, Count
+};
+struct ParamReads {
+    std::uint32_t bits = 0;
+    [[nodiscard]] static constexpr ParamReads all() { return {(1u << static_cast<unsigned>(ParamGroup::Count)) - 1}; }
+    [[nodiscard]] constexpr bool has(ParamGroup group) const {
+        return group == ParamGroup::None || (bits >> static_cast<unsigned>(group) & 1u) != 0;
+    }
+    [[nodiscard]] constexpr bool all_read() const { return bits == all().bits; }
+    constexpr ParamReads operator|(ParamGroup group) const { return {bits | 1u << static_cast<unsigned>(group)}; }
+};
+// The groups a family stage of `step` reads of its request, read from the stage bodies of MOSS, Anima, Z-Image
+// and Flux2 (one meaning per step in every family); ALL for the steps that read the request broadly (the DiT, the
+// denoise, the connect). The net for a read the table misses: the periodic and settle checks re-trace with the
+// job's own request (a difference is a defect, raised).
+ParamReads stage_param_reads(StageStep step);
 // The settings of a generation request, as typed PlanKey fields, for builders that read the request broadly
 // (the Anima and MOSS stage replays, SDXL's non-plain denoise): every setting EXCEPT the prompt text, the
 // seeds, the pictures' bytes (their presence and count are in), and what the family keys from the prepared
 // bundle instead (the model, VAE and text encoder files: their layouts; the LoRAs: their resolved files,
 // plan::key_loras). A plan whose shape follows the prompt or a picture keys that through its own inputs.
-// Over-specific for any one op, never wrong. Generated from the plan registry (FB_GENERATE_PARAMS_PLAN,
-// stage_resource_plan.cpp: every field a key field, a size or irrelevant with its reason; a field left
-// unclassed does not compile). `sizes` false: the picture's and the hires target's width and height are only
+// `reads`: only the groups the op's step reads (stage_param_reads, E32). Generated from the plan registry
+// (FB_GENERATE_PARAMS_PLAN, stage_resource_plan.cpp: every field a key field, a size or irrelevant with its
+// reason, and its group; a field left unclassed does not compile). `sizes` false: the picture's and the hires target's width and height are only
 // keyed as set or not, for a family whose template takes them as symbols (PlanRequest::size).
-void key_generate_request(plan::PlanKey& key, const GenerateParams& request, bool sizes = true);
+void key_generate_request(plan::PlanKey& key, const GenerateParams& request, bool sizes = true,
+                          ParamReads reads = ParamReads::all());
 // A prompt's step schedule in the key: its (end step, prompt) entries, the prompt as the family identifies
 // its structure (Anima/MOSS: the prepared prompt's index; SDXL: the text's chunk count). One form for
 // every family's scheduled prompts.

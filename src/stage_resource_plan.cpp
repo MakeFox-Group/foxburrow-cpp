@@ -18,6 +18,7 @@
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/pcie_topology.hpp"
 #include "foxburrow/stage.hpp"
+#include "foxburrow/stage_op.hpp"
 #include "foxburrow/train_job.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/scheduler.hpp"
@@ -369,47 +370,51 @@ namespace {
 // classed here.
 #define FB_GENERATE_PARAMS_PLAN(X)                                                                         \
     /* the asking namespace: which files the names resolve to, never a shape (they are keyed as files) */  \
-    X(ns, Irrelevant)                                                                                       \
+    X(ns, Irrelevant, None)                                                                                 \
     /* the prompt text: each family keys its prepared prompts (token counts; a template's symbols) */      \
-    X(positive_prompt, Irrelevant) X(negative_prompt, Irrelevant)                                          \
+    X(positive_prompt, Irrelevant, None) X(negative_prompt, Irrelevant, None)                              \
     /* the files chosen: the families key the prepared models' layouts (and their own content keys) */    \
-    X(model, Irrelevant) X(model_sha256, Irrelevant) X(vae_override, Irrelevant)                          \
-    X(vae_dtype, Key)                                                                                       \
-    X(text_encoder_override, Irrelevant)                                                                   \
-    X(fbcache_override, Key)                                                                                \
+    X(model, Irrelevant, None) X(model_sha256, Irrelevant, None) X(vae_override, Irrelevant, None)        \
+    X(vae_dtype, Key, Vae)                                                                                  \
+    X(text_encoder_override, Irrelevant, None)                                                             \
+    X(fbcache_override, Key, Guidance)                                                                      \
     /* the LoRA names: resolved_loras are keyed by the families (plan::key_loras: their layouts) */        \
-    X(loras, Irrelevant)                                                                                    \
-    X(embeddings, Key)                                                                                      \
+    X(loras, Irrelevant, None)                                                                              \
+    X(embeddings, Key, Prompt)                                                                              \
     /* the embeddings' vectors: selected by `embeddings`, keyed above */                                   \
-    X(embedding_vectors, Irrelevant)                                                                        \
-    X(resolved_loras, Irrelevant)                                                                           \
+    X(embedding_vectors, Irrelevant, None)                                                                  \
+    X(resolved_loras, Irrelevant, None)                                                                     \
     /* the per-attempt preparation handoff: each family keys what its plans read of it */                  \
-    X(prepared_sdxl, Irrelevant) X(prepared_inpaint, Irrelevant) X(prepared_anima_image, Irrelevant)       \
-    X(prepared_prompts, Irrelevant) X(prepared_host, Irrelevant)                                           \
-    X(width, Size) X(height, Size)                                                                          \
-    X(frames, Key) X(fps, Key) X(video_cq, Key) X(flow_shift, Key) X(passes, Key) X(refine_steps, Key)     \
-    X(refine_sigma, Key) X(steps, Key) X(cfg_scale, Key)                                                    \
+    X(prepared_sdxl, Irrelevant, None) X(prepared_inpaint, Irrelevant, None)                               \
+    X(prepared_anima_image, Irrelevant, None) X(prepared_prompts, Irrelevant, None)                        \
+    X(prepared_host, Irrelevant, None)                                                                      \
+    X(width, Size, Canvas) X(height, Size, Canvas)                                                          \
+    X(frames, Key, Video) X(fps, Key, Video) X(video_cq, Key, Video) X(flow_shift, Key, Schedule)          \
+    X(passes, Key, Guidance) X(refine_steps, Key, Guidance) X(refine_sigma, Key, Guidance)                 \
+    X(steps, Key, Schedule) X(cfg_scale, Key, Guidance)                                                     \
     /* the seeds: the noise's values, never its shape (the variation's strength is keyed) */               \
-    X(seed, Irrelevant) X(subseed, Irrelevant)                                                              \
-    X(subseed_strength, Key) X(regional_mode, Key) X(regional_base_ratio, Key)                             \
-    X(init_image, Key) X(end_image, Key) X(ref_images, Key) X(ref_max_edge, Key) X(denoising_strength, Key) \
-    X(init_mask, Key) X(inpaint_fill, Key) X(mask_blur, Key) X(inpaint_full_res, Key)                      \
-    X(inpaint_full_res_padding, Key) X(mask_invert, Key) X(soft_inpainting, Key)                           \
-    X(soft_mask_blend_power, Key) X(soft_mask_blend_scale, Key) X(soft_inpaint_detail_preservation, Key)   \
-    X(soft_composite_mask_influence, Key) X(soft_composite_difference_threshold, Key)                      \
-    X(soft_composite_difference_contrast, Key)                                                              \
-    X(vae_tile_size, Key) X(vae_tile_overlap, Key) X(vae_tile_batch, Key) X(vae_enc_tile_batch, Key)       \
-    X(upscale_tile_batch, Key)                                                                              \
-    X(hires_upscale, Key) X(hires_width, Size) X(hires_height, Size) X(hires_steps, Key)                   \
-    X(hires_denoise, Key) X(hires_upscaler, Key)                                                            \
-    X(cache_interval, Key) X(cache_branch_id, Key) X(hires_cache_interval, Key)                            \
-    X(prediction, Key) X(zsnr, Key) X(sampler, Word) X(sampler_word, Word) X(scheduler, Word)              \
-    X(scheduler_word, Word)
+    X(seed, Irrelevant, None) X(subseed, Irrelevant, None)                                                  \
+    X(subseed_strength, Key, Noise) X(regional_mode, Key, Guidance) X(regional_base_ratio, Key, Guidance)  \
+    X(init_image, Key, Sources) X(end_image, Key, Sources) X(ref_images, Key, Sources)                     \
+    X(ref_max_edge, Key, Sources) X(denoising_strength, Key, Schedule)                                     \
+    X(init_mask, Key, Mask) X(inpaint_fill, Key, Mask) X(mask_blur, Key, Mask)                             \
+    X(inpaint_full_res, Key, Mask) X(inpaint_full_res_padding, Key, Mask) X(mask_invert, Key, Mask)        \
+    X(soft_inpainting, Key, Mask) X(soft_mask_blend_power, Key, Mask) X(soft_mask_blend_scale, Key, Mask)  \
+    X(soft_inpaint_detail_preservation, Key, Mask) X(soft_composite_mask_influence, Key, Mask)             \
+    X(soft_composite_difference_threshold, Key, Mask) X(soft_composite_difference_contrast, Key, Mask)     \
+    X(vae_tile_size, Key, Vae) X(vae_tile_overlap, Key, Vae) X(vae_tile_batch, Key, Vae)                   \
+    X(vae_enc_tile_batch, Key, Vae) X(upscale_tile_batch, Key, Upscale)                                    \
+    X(hires_upscale, Key, Canvas) X(hires_width, Size, Canvas) X(hires_height, Size, Canvas)                \
+    X(hires_steps, Key, Schedule) X(hires_denoise, Key, Schedule) X(hires_upscaler, Key, Upscale)          \
+    X(cache_interval, Key, Guidance) X(cache_branch_id, Key, Guidance)                                     \
+    X(hires_cache_interval, Key, Guidance) X(prediction, Key, Guidance) X(zsnr, Key, Guidance)             \
+    X(sampler, Word, Schedule) X(sampler_word, Word, Schedule) X(scheduler, Word, Schedule)                \
+    X(scheduler_word, Word, Schedule)
 
 // Word: a parsed vocabulary and the word it was given as, keyed together by key_word (below).
 enum class ParamPlan { Key, Size, Word, Irrelevant };
 
-#define FB_PARAM_NAME(name, how) std::string_view{#name},
+#define FB_PARAM_NAME(name, how, group) std::string_view{#name},
 constexpr std::string_view kGenerateParamNames[] = {FB_GENERATE_PARAMS_PLAN(FB_PARAM_NAME)};
 #undef FB_PARAM_NAME
 constexpr bool names_distinct() {
@@ -462,15 +467,41 @@ void key_field(plan::PlanKey& key, std::string_view name, const T& value, bool s
 }
 }  // namespace
 
-void key_generate_request(plan::PlanKey& key, const GenerateParams& r, bool sizes) {
+void key_generate_request(plan::PlanKey& key, const GenerateParams& r, bool sizes, ParamReads reads) {
     key.flag("sizes", sizes);
-#define FB_PARAM_KEY(name, how) key_field<ParamPlan::how>(key, #name, r.name, sizes);
+#define FB_PARAM_KEY(name, how, group) \
+    if (reads.has(ParamGroup::group)) key_field<ParamPlan::how>(key, #name, r.name, sizes);
     FB_GENERATE_PARAMS_PLAN(FB_PARAM_KEY)
 #undef FB_PARAM_KEY
-    key_word(key, "sampler", r.sampler, r.sampler_word, Sampler::EulerA);
-    key_word(key, "scheduler", r.scheduler, r.scheduler_word, SigmaScheduler::Karras);
+    if (reads.has(ParamGroup::Schedule)) {
+        key_word(key, "sampler", r.sampler, r.sampler_word, Sampler::EulerA);
+        key_word(key, "scheduler", r.scheduler, r.scheduler_word, SigmaScheduler::Karras);
+    }
 }
 #undef FB_GENERATE_PARAMS_PLAN
+
+ParamReads stage_param_reads(StageStep step) {
+    using G = ParamGroup;
+    const auto canvas = ParamReads{} | G::Canvas;
+    switch (step) {
+        // (the prepared prompts and the text factors only: MOSS's stage_text_encode)
+        case StageStep::TextEncode: return ParamReads{} | G::Prompt;
+        // (the noise at the canvas and its variation, a source's encode, the mask's fill and blur, the first sigma)
+        case StageStep::InitLatent: return canvas | G::Sources | G::Mask | G::Schedule | G::Noise | G::Vae;
+        // (the source and mask at the canvas; a decode's "only masked" paste reads the mask's blur and box)
+        case StageStep::InpaintEncode:
+        case StageStep::VaeDecode:
+        case StageStep::VaeDecodeFinal: return canvas | G::Sources | G::Mask | G::Vae;
+        // (the hires picture's encode and the hires pass's first sigma)
+        case StageStep::HiresEncode: return canvas | G::Schedule | G::Vae;
+        case StageStep::HiresLatent: return canvas | G::Schedule;
+        // (a source or reference picture at its own size, and its encode)
+        case StageStep::EnhanceSource:
+        case StageStep::EnhanceEncode:
+        case StageStep::RefEncode: return canvas | G::Sources | G::Vae;
+        default: return ParamReads::all();
+    }
+}
 
 void key_schedule(plan::PlanKey& key, const std::string& name, const std::vector<std::pair<int, std::size_t>>& entries) {
     key.count(name, static_cast<std::int64_t>(entries.size()));

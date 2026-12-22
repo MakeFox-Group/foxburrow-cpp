@@ -126,6 +126,9 @@ struct ImageSizeLayout {
 };
 struct ImageTemplate {
     bool templated = false;
+    // (a decode: which latent it decodes -- decided once, at the stage's own inputs against its own request, and
+    //  carried into a coverage probe's planning of phantom inputs: canvas_pairs)
+    bool decode_hires = false;
     ImageSizeLayout layout;
     std::vector<std::string> names;
     std::vector<std::int64_t> values;
@@ -247,15 +250,16 @@ MossStageSizes moss_sizes(const std::vector<plan::Dim>& flat, const ImageSizeLay
     read_picture_sizes(sizes, flat, at, layout);
     return sizes;
 }
-// `structure`: the stage's own request, unprobed (what each input IS -- a decode's base or hires latent -- is
-// read off the real inputs against it; `request` may carry a coverage probe's sizes).
+// `structure`: the stage's own request, unprobed: what each input IS (a decode's base or hires latent) is read
+// off the stage's own inputs against it, or given (`known_decode_hires`) to a probe's planning of phantom
+// inputs; `request` may carry a coverage probe's sizes.
 ImageTemplate moss_template(const StageOp& op, ParamReads reads, const GenerateParams& request,
-                            const GenerateParams& structure, const std::vector<torch::Tensor>& real) {
+                            const GenerateParams& structure, std::optional<bool> known_decode_hires,
+                            const std::vector<torch::Tensor>& real) {
     const auto sizes = MossPipeline::request_sizes(request);
     const auto base = [](const MossStageSizes& s) { return plan::Shape{1, 128, s.latent_h, s.latent_w}; };
     const auto high = [](const MossStageSizes& s) { return plan::Shape{1, 128, s.hires_h, s.hires_w}; };
     ImageTemplate t;
-    bool decode_hires = false;   // (a decode: which latent it decodes, canvas_pairs)
     std::function<std::vector<plan::Shape>(const MossStageSizes&)> shapes = [](const MossStageSizes&) {
         return std::vector<plan::Shape>{};
     };
@@ -302,11 +306,12 @@ ImageTemplate moss_template(const StageOp& op, ParamReads reads, const GenerateP
         };
     } else if (op.step == StageStep::VaeDecode) {
         if (real.size() != 1) return {};
-        // (the base's first; against the stage's own sizes, so a probe's template binds the same pair)
-        const bool is_hires =
-            plan::traced_values(base(MossPipeline::request_sizes(structure))) != real[0].sizes().vec();
+        // (the base's first: the stage's own input against its own request's base, unless a probe carries the
+        //  kind its stage's own inputs had)
+        const bool is_hires = known_decode_hires ? *known_decode_hires
+            : plan::traced_values(base(MossPipeline::request_sizes(structure))) != real[0].sizes().vec();
         t.templated = true;
-        decode_hires = is_hires;
+        t.decode_hires = is_hires;
         t.layout.box = inpaint_only_masked(request) && sizes.box.has_value();   // (the "only masked" paste)
         t.counts.emplace_back("moss.decode_hires", is_hires);
         shapes = [=](const MossStageSizes& s) { return std::vector<plan::Shape>{is_hires ? high(s) : base(s)}; };
@@ -322,7 +327,7 @@ ImageTemplate moss_template(const StageOp& op, ParamReads reads, const GenerateP
     if (!t.templated) return {};
     add_image_template_sizes(t, "moss", {"latent_h", "latent_w", "hires_h", "hires_w"},
                              {sizes.latent_h, sizes.latent_w, sizes.hires_h, sizes.hires_w},
-                             canvas_pairs(op.step, decode_hires), reads, {{"tokens", &sizes.prompt_tokens}});
+                             canvas_pairs(op.step, t.decode_hires), reads, {{"tokens", &sizes.prompt_tokens}});
     for (std::size_t r = 0; r < references.size(); ++r) {
         t.add("moss.reference." + std::to_string(r) + ".h", plan::Dim(references[r].first));
         t.add("moss.reference." + std::to_string(r) + ".w", plan::Dim(references[r].second));
@@ -353,14 +358,14 @@ AnimaStageSizes anima_sizes(const std::vector<plan::Dim>& flat, const ImageSizeL
     return sizes;
 }
 ImageTemplate anima_template(const StageOp& op, ParamReads reads, const GenerateParams& request,
-                             const GenerateParams& structure, const std::vector<torch::Tensor>& real) {
+                             const GenerateParams& structure, std::optional<bool> known_decode_hires,
+                             const std::vector<torch::Tensor>& real) {
     const auto sizes = AnimaPipeline::request_sizes(request);
     const auto base = [](const AnimaStageSizes& s) { return plan::Shape{1, 16, s.grid_h * 2, s.grid_w * 2}; };
     const auto high = [](const AnimaStageSizes& s) {
         return plan::Shape{1, 16, s.hires_grid_h * 2, s.hires_grid_w * 2};
     };
     ImageTemplate t;
-    bool decode_hires = false;   // (a decode: which latent it decodes, canvas_pairs)
     std::function<std::vector<plan::Shape>(const AnimaStageSizes&)> shapes = [](const AnimaStageSizes&) {
         return std::vector<plan::Shape>{};
     };
@@ -389,11 +394,12 @@ ImageTemplate anima_template(const StageOp& op, ParamReads reads, const Generate
         };
     } else if (op.step == StageStep::VaeDecode) {
         if (real.size() != 1) return {};
-        // (the base's first; against the stage's own sizes, so a probe's template binds the same pair)
-        const bool is_hires =
-            plan::traced_values(base(AnimaPipeline::request_sizes(structure))) != real[0].sizes().vec();
+        // (the base's first: the stage's own input against its own request's base, unless a probe carries the
+        //  kind its stage's own inputs had)
+        const bool is_hires = known_decode_hires ? *known_decode_hires
+            : plan::traced_values(base(AnimaPipeline::request_sizes(structure))) != real[0].sizes().vec();
         t.templated = true;
-        decode_hires = is_hires;
+        t.decode_hires = is_hires;
         t.layout.box = inpaint_only_masked(request) && sizes.box.has_value();   // (the "only masked" paste)
         t.counts.emplace_back("anima.decode_hires", is_hires);
         shapes = [=](const AnimaStageSizes& s) { return std::vector<plan::Shape>{is_hires ? high(s) : base(s)}; };
@@ -409,7 +415,7 @@ ImageTemplate anima_template(const StageOp& op, ParamReads reads, const Generate
     if (!t.templated) return {};
     add_image_template_sizes(t, "anima", {"grid_h", "grid_w", "hires_grid_h", "hires_grid_w"},
                              {sizes.grid_h, sizes.grid_w, sizes.hires_grid_h, sizes.hires_grid_w},
-                             canvas_pairs(op.step, decode_hires), reads,
+                             canvas_pairs(op.step, t.decode_hires), reads,
                              {{"qwen", &sizes.qwen_tokens}, {"t5", &sizes.t5_tokens}});
     add_picture_sizes(t, "anima", sizes.box, sizes.picture_h, sizes.picture_w);
     t.inputs = [shapes, layout = t.layout](const std::vector<plan::Dim>& flat) { return shapes(anima_sizes(flat, layout)); };
@@ -721,11 +727,10 @@ std::vector<StageResourcePlan> candidate_plans(const plan::PlanRequest& base,
         plans.insert(plans.end(), std::make_move_iterator(answer.begin()), std::make_move_iterator(answer.end()));
     return plans;
 }
-}  // namespace
-
-std::vector<StageResourcePlan> image_family_resource_plans(
-    const Stage& stage, const Gpu& card, const std::vector<torch::Tensor>& inputs,
-    int width, int height) {
+// `known_decode_hires`: a coverage probe's planning of phantom inputs, the kind its stage's own inputs had.
+std::vector<StageResourcePlan> image_family_plans(const Stage& stage, const Gpu& card,
+                                                  const std::vector<torch::Tensor>& inputs, int width, int height,
+                                                  std::optional<bool> known_decode_hires) {
     const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage.model_identity());
     const auto prepared = identity ? identity->snapshot() : nullptr;
     if (!prepared) throw std::logic_error("image resource planning preceded host metadata preparation");
@@ -826,15 +831,17 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         auto own = job_params();
         own.prepared_host = prepared;
         if (storage) own.prepared_anima_image = storage->anima_image;
-        // (the job's request unprobed: what each input IS, for the probed template and its structure alike)
-        auto unprobed = owner->params();
-        unprobed.prepared_host = prepared;
-        if (storage) unprobed.prepared_anima_image = storage->anima_image;
-        const auto make_template = [&](const GenerateParams& request) {
-            return prepared->family == ModelFamily::Moss ? moss_template(op, reads, request, unprobed, inputs)
-                                                         : anima_template(op, reads, request, unprobed, inputs);
-        };
-        image_template = make_template(own);
+        // (the job's request unprobed, under a probe that has not yet read what its inputs are: own elsewhere)
+        std::optional<GenerateParams> unprobed;
+        if (plan::PlanProbeScope::current() && !known_decode_hires) {
+            unprobed = owner->params();
+            unprobed->prepared_host = prepared;
+            if (storage) unprobed->prepared_anima_image = storage->anima_image;
+        }
+        const auto& structure = unprobed ? *unprobed : own;
+        image_template = prepared->family == ModelFamily::Moss
+            ? moss_template(op, reads, own, structure, known_decode_hires, inputs)
+            : anima_template(op, reads, own, structure, known_decode_hires, inputs);
         if (image_template.templated) {
             std::vector<plan::Dim> values(image_template.values.begin(), image_template.values.end());
             const auto shapes = image_template.inputs(values);
@@ -844,12 +851,10 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             // (a coverage probe: the stage's inputs are its own job's, the sizes planned another's. Planned
             //  from inputs of those sizes with nothing in them, as a stage planned ahead of its inputs is.)
             // What each input IS (a base or a hires latent: a template reads that off the inputs' sizes) is
-            // the stage's own, so it is read from the job's unprobed request and its real inputs; the sizes
-            // are then the probe's.
+            // the stage's own, read from the job's unprobed request and its real inputs (`structure`), and
+            // carried into the planning of the phantoms; the sizes are the probe's: the template's own shapes.
             if (!matches && plan::PlanProbeScope::current()) {
-                const auto structure = make_template(unprobed);
-                const auto probed_shapes = structure.templated && structure.names == image_template.names
-                    ? structure.inputs(values) : std::vector<plan::Shape>{};
+                const auto& probed_shapes = shapes;
                 if (probed_shapes.size() != inputs.size() || inputs.empty() ||
                     !std::ranges::all_of(inputs, [](const torch::Tensor& input) { return input.defined(); }))
                     throw plan::PlanProbeRefused("not_plannable");
@@ -862,7 +867,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
                 }
                 // (likenesses of the very inputs it was given would come back here: not this planner's sizes)
                 if (!differs) throw plan::PlanProbeRefused("not_plannable");
-                return image_family_resource_plans(stage, card, probed, width, height);
+                return image_family_plans(stage, card, probed, width, height, image_template.decode_hires);
             }
             if (!matches) {
                 spdlog::warn("[plan] {}: the stage's inputs differ from the request's sizes; planned exactly", tag);
@@ -1033,6 +1038,13 @@ std::vector<StageResourcePlan> image_family_resource_plans(
                                std::string(family_to_string(prepared->family)));
     }
     return plans;
+}
+}  // namespace
+
+std::vector<StageResourcePlan> image_family_resource_plans(
+    const Stage& stage, const Gpu& card, const std::vector<torch::Tensor>& inputs,
+    int width, int height) {
+    return image_family_plans(stage, card, inputs, width, height, std::nullopt);
 }
 
 }  // namespace foxburrow

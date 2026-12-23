@@ -40,6 +40,7 @@ class ModelSource;
 namespace foxburrow::plan {
 
 struct RunVerification;   // (plan_offsets.hpp: E38)
+class StageCursor;        // (plan_offsets.hpp)
 
 // A plan's key: typed fields only (§5.6). The constructor adds what every plan depends on: the family and
 // op, the card's MODEL (identical cards share), the workspace grant, cuDNN determinism and TF32, cuBLAS TF32.
@@ -226,13 +227,15 @@ bool would_trace(const std::string& key, std::span<const std::int64_t> bindings)
 // the entry's state, or into the stored key when the entry is no longer in memory. `revoke`: a SERVED run that was
 // defective or drew past the residual it was funded with -- the variant is revoked (answers on the pool figure in
 // shadow for the rest of the build), said at warning.
-// E38: `verify`, the verification the run was to make (its answer left R3's gap to it), and `verified`, whether it
-// made it (run_verifies): verified, the bindings enter the variant's R3 state as a trace's would (r3_pass); not, the
-// proof counts a run miss, the variant's gaps are traced from then on, and the template's memo is renewed (its
-// generation: no answer the run did not verify is served again from it).
 void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVariant>& variant, bool defective,
-                      std::size_t residual, bool revoke, const RunVerification* verify = nullptr,
-                      bool verified = false) noexcept;
+                      std::size_t residual, bool revoke) noexcept;
+// E38: a stage's run's verdict on the answer that left R3's gap to it (`cursor`'s run_verify), read once when the
+// stage ends, its regions released (`completed`: it ended normally). VERIFIED -- it completed, no region open, at
+// least one region proved, none missed or was disturbed: the bindings enter the variant's R3 state as a trace's
+// agreement would (r3_pass). MISSED -- a region's program left its plan: the proof counts a run miss (stored) and
+// the variant's gaps are traced from then on (its memo answers awaiting a run are not served again). Anything
+// else settles nothing (counted unsettled): the next answer at those bindings is its run's to verify again.
+void settle_run_verification(const StageCursor& cursor, bool completed) noexcept;
 // The binding history (<cache dir>/plan_bindings.tsv): the sizes this burrow's jobs have asked of each
 // (family, op, symbol names), with their counts. It does not depend on the build, so a new build, cold in the
 // plan store, still knows which sizes to cover first. Sizes only: no user text.
@@ -401,7 +404,8 @@ struct PlanOpStats {
     //  (PlannedBeforePreparation, AheadAllocationRefused under PlanAheadScope or a coverage probe: planned
     //  before its weights or allocation where that is expected), each a miss its caller plans again, else "threw" (a failure, an ordinary build's unprepared
     //  weights among them):
-    //  answered with no trace: "template", "memo", "exact-memo", "book"; answered and verified by a trace:
+    //  answered with no trace: "template", "memo", "exact-memo", "book", "template+run-verify" (E38: R3's gap left
+    //  to the run, settle_run_verification); answered and verified by a trace:
     //  "template+verify", "template+check", "exact-memo+check", "exact-memo+mismatch"; traced: "trace",
     //  "trace-shared", "exact", "exact-unshared". The P3 reading's answer share is jobs' answered-with-no-
     //  trace over jobs' outcomes less "unbuilt" and "unprepared" (misses asked again). A probe refused
@@ -435,9 +439,10 @@ struct PlanCacheStats {
     // E23: fresh answers whose static offsets were checked by an every-pass replay, and those found defective
     // (an overlap, an instance past its region, one no rule placed, or a plan that could not be made).
     std::uint64_t offset_checks = 0, offset_errors = 0;
-    // E38: answers whose R3 gap was left to their run ("template+run-verify"), runs that verified one, runs that
-    // did not (each a run miss: its variant traces again).
-    std::uint64_t run_verify_answers = 0, run_verified = 0, run_verify_misses = 0;
+    // E38: answers whose R3 gap was left to their run ("template+run-verify"), runs that verified one, runs whose
+    // program left its plan (each a run miss: its variant traces again), runs that settled nothing (not completed,
+    // a region open or disturbed, or no region walked the program).
+    std::uint64_t run_verify_answers = 0, run_verified = 0, run_verify_misses = 0, run_verify_unsettled = 0;
     std::vector<PlanOpStats> ops;   // (GET /plan)
     std::vector<PlanForecastStats> forecasts;   // (per stage op that published under a plan with planned outputs)
     std::vector<PlanAheadStats> ahead;           // (per stage op considered for planning ahead of its inputs)

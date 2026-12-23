@@ -974,7 +974,7 @@ void* FbCudaAllocator::raw_alloc_with_stream(size_t nbytes, cudaStream_t stream)
                 const auto st = a->space_stats();
                 spdlog::warn("[execution-plan] dev={} raw_alloc {} MiB refused after reclaim ({}): budget={} MiB "
                              "committed={} MiB (idle {} MiB) external={} MiB", dev, nbytes >> 20,
-                             a->refusal_cause(), st.budget >> 20, st.committed >> 20,
+                             VmmSpace::last_refusal_cause(), st.budget >> 20, st.committed >> 20,
                              st.committed_idle >> 20, st.external >> 20);
             } else {
                 spdlog::warn("[fb-alloc] dev={} raw_alloc {} MiB refused ({})",

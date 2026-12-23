@@ -39,7 +39,9 @@ namespace foxburrow::plan::store {
 namespace {
 
 // (4: once-a-stage work, design B17; 6: count classes 4-8, one a settle period that may skip, 16-bit seen sets)
-constexpr std::uint32_t kFormat = 10;   // (10: each variant's serving proof, 9f (B))
+// (10: each variant's serving proof, 9f (B), and its run misses, E38 -- the store is the build's, so a field added
+//  in a build is never read by another)
+constexpr std::uint32_t kFormat = 10;
 
 // ---- fields: varints (signed ones zigzag), doubles as 8 little-endian bytes ---------------------------------
 // (fixed 8-byte integers made the store 5.45 times larger: nearly every field is a small index)

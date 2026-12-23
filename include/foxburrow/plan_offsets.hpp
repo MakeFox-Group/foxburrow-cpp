@@ -247,6 +247,19 @@ public:
     // E38: the verification its run makes, when its answer left R3's gap to it (StageOffsetsSource::run_verify).
     void set_run_verify(std::shared_ptr<const RunVerification> verify) { run_verify_ = std::move(verify); }
     const std::shared_ptr<const RunVerification>& run_verify() const noexcept { return run_verify_; }
+    // E38: the run's verdict, gathered over EVERY region that walks this cursor (a stage's pool may close and a
+    // later pool take the cursor again: MOSS's merge, then its sampling) and read once, when the stage ends
+    // (settle_run_verification). Each region, released, adds its own (region_verdict); a region open counts until
+    // it is destroyed, so a stage whose region outlives it settles nothing.
+    enum class RegionVerdict { silent, proves, misses, disturbed };
+    void note_region_open() noexcept { regions_open_.fetch_add(1, std::memory_order_relaxed); }
+    void note_region_closed() noexcept { regions_open_.fetch_sub(1, std::memory_order_relaxed); }
+    void note_region_verdict(RegionVerdict verdict) noexcept;
+    struct RunVerdict {
+        std::int64_t open = 0;
+        std::uint64_t proving = 0, missing = 0, disturbed = 0;
+    };
+    RunVerdict run_verdict() const noexcept;
     // 9f (B): what the run was funded with and may allocate beside its program (StageOffsetsSource's terms): a
     // served run's region retirement revokes its variant past them; every run's proof counts a run past the declared
     // terms defective.
@@ -340,6 +353,8 @@ private:
     std::string kept_key_;
     std::string template_key_;
     std::shared_ptr<const RunVerification> run_verify_;
+    std::atomic<std::int64_t> regions_open_{0};
+    std::atomic<std::uint64_t> regions_proving_{0}, regions_missing_{0}, regions_disturbed_{0};
     Terms terms_;
     std::vector<std::int64_t> passes_;
     std::atomic<bool> lost_{false};
@@ -450,12 +465,19 @@ void record_stage_run(const std::string& family, const std::string& op, const St
 // unfunded).
 bool run_undeclared(const StageRunCounts& c, const StageCursor& cursor) noexcept;
 bool run_defective(const StageRunCounts& c, const StageCursor& cursor, bool failed) noexcept;
-// E38: whether a run verifies its answer at its bindings -- it matched its plan IN FULL: not defective, a program
-// allocation matched, no planned instance skipped, no loop the run announced and the plan did not (loop_stops) or
-// walked outside its plan (detached), and nothing of the run went unchecked (another stream's or thread's
-// allocations, a fenced range, a refused region block, a served run past its funding). What a trace checks of a
-// template at a value -- every allocation the program makes, in order, at its size -- the run checked on the card.
-bool run_verifies(const StageRunCounts& c, const StageCursor& cursor, bool failed) noexcept;
+// E38: what one region's run says of its answer at its bindings. MISSES: the program left its plan -- a conflict, a
+// lost walk, an unplanned put-back, a range held past the program, a peak past the declared terms, an allocation
+// no planned site took (run_only past the instances kept to the end, or any run-only peak), a loop the plan lacks
+// (loop_stops, detached). DISTURBED: what was not the program's to decide went unchecked -- the region's own
+// bookkeeping failed, allocations on another stream or thread, a fenced range, a refused region block, a run past
+// its funding (a served run's residual, or its claim's overdraft growing while it ran: `overdraft_grew`).
+// PROVES: it walked the program (`proves`) and every allocation it made was a planned instance at its size. A
+// planned instance the run did not make (skipped) is neither: the plan over-reaches there (MOSS's first-block cache
+// decides per step from the data), which never under-funds; R3 exists to catch the under-plan (a size frozen at
+// its traced value, a branch the trace did not take), and that always shows as an allocation no site takes.
+// SILENT: a region that walked nothing.
+StageCursor::RegionVerdict region_verdict(const StageRunCounts& c, const StageCursor& cursor, bool failed,
+                                          bool proves, std::uint64_t to_end, bool overdraft_grew) noexcept;
 std::map<std::pair<std::string, std::string>, StageRunCounts> stage_run_counts();
 
 // 9f (B)'s measurement: per KEPT key (the kept set's: memo key, card, simulation, variant) its runs -- the unit is

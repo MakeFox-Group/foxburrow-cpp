@@ -1207,10 +1207,30 @@ bool run_defective(const StageRunCounts& c, const StageCursor& cursor, bool fail
     return c.conflicts || c.lost || c.unplanned || c.held || failed || run_undeclared(c, cursor) ||
            (c.served && c.region_refused);
 }
-bool run_verifies(const StageRunCounts& c, const StageCursor& cursor, bool failed) noexcept {
-    return !run_defective(c, cursor, failed) && c.matched != 0 && c.skipped == 0 && c.loop_stops == 0 &&
-           cursor.detached() == 0 && c.other_stream == 0 && c.other_thread == 0 && c.fenced == 0 &&
-           c.region_refused == 0 && c.overdrawn == 0;
+StageCursor::RegionVerdict region_verdict(const StageRunCounts& c, const StageCursor& cursor, bool failed,
+                                          bool proves, std::uint64_t to_end, bool overdraft_grew) noexcept {
+    using V = StageCursor::RegionVerdict;
+    if (!proves) return V::silent;
+    if (c.conflicts || c.lost || c.unplanned || c.held || run_undeclared(c, cursor) || c.run_only != to_end ||
+        c.run_only_peak_bytes != 0 || c.loop_stops || cursor.detached())
+        return V::misses;
+    if (failed || c.other_stream || c.other_thread || c.fenced || c.region_refused || c.overdrawn || overdraft_grew)
+        return V::disturbed;
+    return V::proves;
+}
+
+void StageCursor::note_region_verdict(RegionVerdict verdict) noexcept {
+    switch (verdict) {
+    case RegionVerdict::proves: regions_proving_.fetch_add(1, std::memory_order_relaxed); break;
+    case RegionVerdict::misses: regions_missing_.fetch_add(1, std::memory_order_relaxed); break;
+    case RegionVerdict::disturbed: regions_disturbed_.fetch_add(1, std::memory_order_relaxed); break;
+    case RegionVerdict::silent: break;
+    }
+}
+
+StageCursor::RunVerdict StageCursor::run_verdict() const noexcept {
+    return {regions_open_.load(std::memory_order_relaxed), regions_proving_.load(std::memory_order_relaxed),
+            regions_missing_.load(std::memory_order_relaxed), regions_disturbed_.load(std::memory_order_relaxed)};
 }
 
 void record_kept_run(const StageCursor& cursor, const StageRunCounts& c, bool failed) noexcept {

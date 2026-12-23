@@ -2867,6 +2867,14 @@ enum class PoolClass : std::uint8_t { RunOnly = 0, Kept = 1, Input = 2, Off = 3 
 thread_local PoolClass t_pool_class = PoolClass::RunOnly;
 
 struct Arena::StageRegion {
+    StageRegion() = default;
+    StageRegion(const StageRegion&) = delete;
+    StageRegion& operator=(const StageRegion&) = delete;
+    // (E38: the open region a cursor counts, from on() to its release -- its verdict given -- or, never released, to
+    //  here: its run's verdict waits for none open)
+    ~StageRegion() {
+        if (cursor && !released) cursor->note_region_closed();
+    }
     std::shared_ptr<foxburrow::plan::StageCursor> cursor;
     std::string family, op;
     std::string owner;   // (its execution's: 9f (B) reads the claim's overdraft at a served run's end)
@@ -3045,6 +3053,7 @@ struct Arena::StageRegion {
         region->folded_before = cursor->folded();
         region->lost_before = cursor->lost();
         region->cursor = std::move(cursor);
+        region->cursor->note_region_open();   // (E38: closed by the region's destruction, whatever ends it)
         region->family = std::move(family);
         region->op = std::move(op);
         region->thread = thread;
@@ -3162,8 +3171,7 @@ void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
         }
         if (report.proof_variant)
             foxburrow::plan::note_variant_run(report.proof_key, report.proof_variant, report.proof_defective,
-                                              report.proof_residual, report.proof_revoke, report.proof_verify.get(),
-                                              report.proof_verified);
+                                              report.proof_residual, report.proof_revoke);
     }
 }
 
@@ -3312,6 +3320,12 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     // (a run for the proof: a region that walked the program, or failed or was lost -- a shadow region that matched
     //  nothing, a merge's pool, proves nothing; a served one that walked any of it does, matched or not)
     const bool proves = c.matched || lost || r.failed || served;
+    // (E38: this region's word on its answer, gathered on the cursor, and the region closed -- before anything that
+    //  can throw; the stage's end reads them all)
+    r.cursor->note_region_verdict(foxburrow::plan::region_verdict(c, *r.cursor, r.failed, proves,
+                                                                  r.to_end_at_end - r.to_end_before,
+                                                                  r.overdraft_end > r.overdraft_at));
+    r.cursor->note_region_closed();
     try {
         // (an undeclared off-program peak's callers, as raw addresses: resolved when the report is said)
         std::vector<std::uintptr_t> callers;
@@ -3360,9 +3374,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                 defective,
                 static_cast<std::size_t>(c.run_only_peak_bytes),
                 served && (defective || c.overdrawn != 0),
-                std::move(callers),
-                proves ? r.cursor->run_verify() : nullptr,
-                proves && foxburrow::plan::run_verifies(c, *r.cursor, r.failed)};
+                std::move(callers)};
     } catch (...) {
         return {};
     }

@@ -48,7 +48,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace foxburrow::plan { class PlanVariant; struct RunVerification; }
+namespace foxburrow::plan { class PlanVariant; }
 
 namespace foxburrow::plan {
 class StageCursor;   // (plan_offsets.hpp: E23 step 9's walk of a stage's program)
@@ -1806,9 +1806,6 @@ private:
         bool proof_revoke = false;   // (a SERVED run defective or past the residual it was funded with)
         // (E35: an undeclared off-program peak's native callers, raw under the lock, resolved when said)
         std::vector<std::uintptr_t> callers = {};
-        // (E38: the verification the run was to make, and whether it made it: plan::run_verifies)
-        std::shared_ptr<const foxburrow::plan::RunVerification> proof_verify = {};
-        bool proof_verified = false;
     };
     std::vector<RegionReport> region_reports_;   // (runs reported under the lock, said by its ReportingLock)
     // The arena lock of every path whose work may end a stage's region (a stage's close or retirement, an

@@ -23,6 +23,7 @@
 #include "foxburrow/fp8_quant.hpp"         // quantize_dynamic: warm the per-thread scratch
 
 #include <chrono>
+#include <exception>   // std::uncaught_exceptions (E38)
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -43,6 +44,7 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
 #include "foxburrow/plan_offsets.hpp"
+#include "foxburrow/plan_cache.hpp"   // settle_run_verification (E38)
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/stage_profiler.hpp"
 #include "foxburrow/plan_access.hpp"
@@ -101,6 +103,10 @@ public:
     ~StageOffsetsRun() {
         if (cursor_) foxburrow::plan::set_stage_cursor({});
         if (arena_ && owner_) arena_->close_stage_offsets(*owner_);
+        // (E38: after the close -- its regions released, their verdicts on the cursor -- the run's verdict on an
+        //  answer that left R3's gap to it, once; a stage left by an exception completed nothing)
+        if (cursor_ && cursor_->run_verify())
+            foxburrow::plan::settle_run_verification(*cursor_, std::uncaught_exceptions() == exceptions_);
     }
     // (9.6 (c11): the run trace names its allocations' operators while the stage runs -- only with a trace
     //  directory set)
@@ -110,6 +116,7 @@ public:
 
 private:
     std::shared_ptr<foxburrow::plan::StageCursor> cursor_;
+    int exceptions_ = std::uncaught_exceptions();   // (E38: the stage ended normally when none more at the end)
     fb::Arena* arena_ = nullptr;
     std::shared_ptr<const std::string> owner_;
 };

@@ -3393,6 +3393,23 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-22 19:13 local (glucose HELD on d19f49de since 16:19, 2.9 h).** settle_checks 17,852, differences
+0, refusals 0, errors 0; 0 discards on every op; 0 `template discarded`, 0 `[plan]` warning / error lines; 9f(B):
+1,469 served runs, 0 overdrawn, 0 undeclared on every op, 0 `[plan-proof]` revocations. The boot's one `[error]`
+line (18:27:35, `[execution-plan]` dev=1 REFUSED a 45 MiB fb-ring for ltx_text_encode, 4 MiB past the 5080's
+budget at its edge granules) is the ring-rescue path: the ring was served 14.3 ms later and job 35751135 finished;
+not a plan defect. R3 / full / runs per hour (h-3, h-2, h-1): vae_decode 2.9%, 1.2%, 1.8%; vae_encode 1.7%, 0.7%,
+1.4%; rrdb 2.3%, 1.5%, 1.6%; denoise_base 2.9%, 0.4%, 0.4%; denoise_hires 5.6%, 1.5%, 0.5%; text_encode 0;
+moss_init_latent 0.7%, 0.6%, 0.1%; moss_hires_encode 0; moss_vae_decode 31/77/1,052, 33/138/3,887, 56/201/6,904
+(2.9%, 0.8%, 0.8%): ITEM 3 CLOSED. MOSS DiT and text NOT SETTLED: moss_dit_sample 8.8%, 14.3%, 10.8% (81 R3 in 752
+runs the last hour), moss_text_encode 13.2%, 14.3%, 10.8%. Cause read, not a defect: their R3 is about two traces
+per NEW KEY (moss_text_encode 90 keys, 87 "a division entry" + 93 "a symbol's range", the range being
+moss.prompt.0.tokens widening; moss_dit_sample 137 keys, 162 R3), and keys still arrive with traffic (dit +43, +39,
++55 an hour; text +30, +24, +36), unlike moss_vae_decode's (+80, +36, +14). So their per-run R3 tracks the new-key
+rate and falls when the key mix saturates, as on the 75495ecd boot (7.6% -> 2.7% by hour 9). Items 5 and 9 stay
+open; E35's undeclared count stays 0 over the held boot (read again at the next reading, then closed). THE HOLD
+STAYS: a restart empties the store (build id) and restarts items 5 and 9 from cold; fcc655bf waits for the hold's
+end.
 **P3 READING 12-22 17:13 local (glucose HELD on d19f49de since 16:19, 0.9 h, cold start).** settle_checks 3,393,
 differences 0, refusals 0, errors 0; 0 discards, 0 `[plan]` warning / error lines, 0 errors; 9f(B): 493 served
 runs, 0 overdrawn, 0 undeclared on every op (E35 holding), 0 revocations. First hour from an empty store (each
@@ -6053,7 +6070,9 @@ equal-stride traces, Remaining work 2). Scaled by that share, with the ordered m
    [prometheus.io/docs/practices/histograms]); GET /plan reports the cache's counts and each op's count, p50,
    p99 and max. PlanCacheStats had no consumer before (it has one now). evalbench.cpp and prove.py's `dump`
    (its only feeder) deleted. Measured with the targeted tests: every op's p99 read from /plan.
-3. **Tiled decodes' prediction** (Q-B, Q-C): the tool must fold the tile grid (first, repeated middle, last
+3. *P3 CLOSED 12-22 19:13 (held boot d19f49de, 2.9 h from cold, E32 deployed: moss_vae_decode 0 discards, R3
+   2.9% -> 0.8% -> 0.8% of runs an hour at 3,887 and 6,904 runs/h, under the 3.5-4.3% the pre-E32 warm boot held
+   at like traffic; its keys saturating, +80, +36, +14 an hour).* **Tiled decodes' prediction** (Q-B, Q-C): the tool must fold the tile grid (first, repeated middle, last
    per axis) so traces of different tile counts compare; then SDXL, Anima, MOSS, H3 VAE decode and ESRGAN
    are predicted at held-out sizes, and LTX `decode_tiled` and the upscaler by their own count formulas (§5.8).
    *Tool WRITTEN (12-17):* prove.py's folded(): every tandem repeat (repeats(), innermost inside each kept

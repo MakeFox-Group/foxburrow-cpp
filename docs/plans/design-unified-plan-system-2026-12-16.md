@@ -3393,6 +3393,10 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**DEPLOY 12-22 23:24:25 local: glucose on c3935a71 (E37's widened diagnostics after three audits: b919ff7f,
+6f98e7a8, dd9e8823, c3935a71). Boot clean: answering 23:24:38, 0 error lines. A refusal the granule floor decided
+(execution_held_locked_ with floor=false would have admitted it) and every claim's first overdraft on a band whose
+granules outrun its bytes by more than a granule now name the slack's holders. The store is cold again.**
 **P3 READING 12-22 23:13 local (glucose on 389bbbe1 since 21:52, 1.3 h, cold).** settle_checks 5,825,
 differences 0, refusals 0, errors 0; 0 discards; 0 `[plan]` warning / error lines; 9f(B): 243 served, 0 overdrawn,
 0 undeclared. E38 WORKS ON PROD TRAFFIC: run_verify_answers 88, run_verified 51, run_verify_misses 0,

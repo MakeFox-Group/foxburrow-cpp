@@ -1667,7 +1667,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         //  plans carry the word of the answer they remember, answered_as; every other answer's plans carry none)
         if (!end.outcome.empty()) {
             for (auto& plan : plans) {
-                // (a memo's plans carry a bare word, answered_as: prefixed once, never "memo<memo<")
+                // (a memo's plans carry a bare word, answered_as; prefixed once, so a plan_stage that meets plans
+                //  already prefixed -- none does today -- never makes "memo<memo<")
                 if (end.outcome != "memo") plan.answer = end.outcome;
                 else if (!plan.answer.starts_with("memo<"))
                     plan.answer.insert(0, plan.answer.empty() ? "memo<unnamed" : "memo<");

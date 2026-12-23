@@ -3393,6 +3393,11 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**DEPLOY 12-22 21:52:48 local: glucose on 389bbbe1 (E37's diagnostics, E38 after four audits, fcc655bf). THE HOLD
+ENDED (E37, a defect). Boot clean: answering 21:53:01, 0 error lines, both cards' card-constants made. The store is
+cold (a new build id): items 5 and 9 are read from here on E38's counters (GET /plan run_verify_answers / run_verified
+/ run_verify_misses / run_verify_unsettled) and the MOSS ops' R3 traces per hour; E37 on execution-fit's
+granule_slack_peak_mib per op.**
 **P3 READING 12-22 21:13 local (glucose HELD on d19f49de since 16:19, 4.9 h).** settle_checks 29,447, differences
 0, refusals 0, errors 0; 0 discards on every op; 0 `template discarded`, 0 `[plan]` warning / error lines; 9f(B):
 2,230 served runs, 0 overdrawn, 0 undeclared, 0 revocations (E35 holds: closes once its fix is on the next boot's

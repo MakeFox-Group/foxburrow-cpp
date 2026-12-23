@@ -3162,7 +3162,8 @@ void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
         }
         if (report.proof_variant)
             foxburrow::plan::note_variant_run(report.proof_key, report.proof_variant, report.proof_defective,
-                                              report.proof_residual, report.proof_revoke);
+                                              report.proof_residual, report.proof_revoke, report.proof_verify.get(),
+                                              report.proof_verified);
     }
 }
 
@@ -3359,7 +3360,9 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                 defective,
                 static_cast<std::size_t>(c.run_only_peak_bytes),
                 served && (defective || c.overdrawn != 0),
-                std::move(callers)};
+                std::move(callers),
+                proves ? r.cursor->run_verify() : nullptr,
+                proves && foxburrow::plan::run_verifies(c, *r.cursor, r.failed)};
     } catch (...) {
         return {};
     }

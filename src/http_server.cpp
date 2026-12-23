@@ -8382,6 +8382,9 @@ void handle_one_request(
                 j["settle_errors"] = stats.settle_errors;
                 j["offset_checks"] = stats.offset_checks;
                 j["offset_errors"] = stats.offset_errors;
+                j["run_verify_answers"] = stats.run_verify_answers;
+                j["run_verified"] = stats.run_verified;
+                j["run_verify_misses"] = stats.run_verify_misses;
                 j["exact_hits"] = stats.exact_hits;
                 j["failures"] = stats.failures;
                 const auto quantiles = [](const foxburrow::plan::PlanEvaluationQuantiles& q) {

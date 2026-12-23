@@ -1195,6 +1195,7 @@ std::shared_ptr<StageCursor> StageOffsetsSource::cursor() const {
     made_cursor->set_kept_key(key);
     made_cursor->set_template_key(template_key);
     made_cursor->set_terms({serve, residual, declared_off_program, kept});
+    made_cursor->set_run_verify(run_verify);
     return made_cursor;
 }
 
@@ -1205,6 +1206,11 @@ bool run_undeclared(const StageRunCounts& c, const StageCursor& cursor) noexcept
 bool run_defective(const StageRunCounts& c, const StageCursor& cursor, bool failed) noexcept {
     return c.conflicts || c.lost || c.unplanned || c.held || failed || run_undeclared(c, cursor) ||
            (c.served && c.region_refused);
+}
+bool run_verifies(const StageRunCounts& c, const StageCursor& cursor, bool failed) noexcept {
+    return !run_defective(c, cursor, failed) && c.matched != 0 && c.skipped == 0 && c.loop_stops == 0 &&
+           cursor.detached() == 0 && c.other_stream == 0 && c.other_thread == 0 && c.fenced == 0 &&
+           c.region_refused == 0 && c.overdrawn == 0;
 }
 
 void record_kept_run(const StageCursor& cursor, const StageRunCounts& c, bool failed) noexcept {

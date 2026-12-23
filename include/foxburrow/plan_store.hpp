@@ -54,6 +54,9 @@ struct VariantProof {
     std::uint64_t runs = 0, defective = 0;
     std::uint64_t residual_max = 0;   // bytes
     bool revoked = false;
+    // E38: runs of an answer R3's gap left to its run (plan_stage: "template+run-verify") that did not verify it --
+    // the run did not match its plan in full. Any: the variant's gaps are traced again, as before E38.
+    std::uint64_t run_misses = 0;
 };
 struct StoredVariant {
     std::shared_ptr<const PlanVariant> variant;

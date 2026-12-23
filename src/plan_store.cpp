@@ -396,6 +396,7 @@ std::string encode_key(const KeyRecord& k) {
         w.u64(v.proof.defective);
         w.u64(v.proof.residual_max);
         w.u64(v.proof.revoked);
+        w.u64(v.proof.run_misses);
     });
     return std::move(w.bytes());
 }
@@ -441,7 +442,9 @@ KeyRecord decode_key(std::string_view payload) {
         const auto revoked = r.u64();
         if (revoked > 1) throw std::runtime_error("a proof's revoked flag is not a flag");
         v.proof.revoked = revoked != 0;
+        v.proof.run_misses = r.u64();
         if (v.proof.defective > v.proof.runs) throw std::runtime_error("a proof with more defective runs than runs");
+        if (v.proof.run_misses > v.proof.runs) throw std::runtime_error("a proof with more run misses than runs");
         if (v.proof.runs == 0 && (v.proof.revoked || v.proof.residual_max != 0))
             throw std::runtime_error("a proof with no runs holds a verdict");
         k.variants.push_back(std::move(v));
@@ -498,6 +501,7 @@ void merge_runs(VariantProof& proof, const VariantProof& queued) {
     proof.defective += queued.defective;
     proof.residual_max = std::max(proof.residual_max, queued.residual_max);
     proof.revoked = proof.revoked || queued.revoked;
+    proof.run_misses += queued.run_misses;
 }
 using QueuedRuns = std::map<std::string, VariantProof>;   // body digest -> its runs since queued
 // (held by load from its read of a key file to its fold of that key's queued runs, and by the writer from taking a

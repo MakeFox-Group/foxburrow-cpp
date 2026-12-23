@@ -1266,7 +1266,7 @@ PlanProbeScope::~PlanProbeScope() { active_probe = previous_; }
 const PlanProbe* PlanProbeScope::current() { return active_probe; }
 
 void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVariant>& variant, bool defective,
-                      std::size_t residual, bool revoke) noexcept {
+                      std::size_t residual, bool revoke, const RunVerification* verify, bool verified) noexcept {
     if (!variant || key.empty()) return;
     try {
         // (said once a variant: at its revocation in memory; a run queued for an entry not in memory says it at
@@ -1299,6 +1299,7 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
         // (said after the entry's lock: a variant revoked now, or a run queued for an entry not read yet)
         bool found = false, newly_revoked = false, queued = false;
         bool unpersisted = false;   // (a revocation is said even when its write failed: it holds in memory)
+        bool missed = false, first_miss = false;   // (E38: the run did not verify its answer; the variant's first)
         {
             std::lock_guard lock(entry->mu);
             for (auto& state : entry->variants) {
@@ -1306,6 +1307,17 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
                 if (state.variant != variant && !(digest && name && *name == *digest)) continue;
                 newly_revoked = revoke && !state.proof.revoked;
                 store::add_run(state.proof, defective, residual, revoke);
+                // E38: the run's verdict on the answer that left R3's gap to it -- the bindings verified as a
+                // trace's agreement would be, or a miss: the variant traces its gaps again, and the template's
+                // memo is renewed, so no answer this run did not verify is served again from it
+                if (verify && verified) {
+                    r3_pass(state, verify->signature, verify->bindings);
+                } else if (verify) {
+                    first_miss = state.proof.run_misses == 0;
+                    ++state.proof.run_misses;
+                    ++entry->generation;
+                    missed = true;
+                }
                 found = true;
                 try {
                     persist(*entry, key);
@@ -1321,6 +1333,14 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
                 queued = true;
             }
         }
+        if (verify && found) {
+            auto& cache = Cache::instance();
+            std::lock_guard lock(cache.mu_);
+            ++(missed ? cache.stats_.run_verify_misses : cache.stats_.run_verified);
+        }
+        if (first_miss)
+            spdlog::warn("[plan-proof] {}: a run did not verify the answer R3's gap was left to (bindings {}): the "
+                         "variant's gaps are traced from here", key, bindings_text(verify->bindings));
         if (newly_revoked || (queued && revoke)) say_revoked();
         if (unpersisted)
             spdlog::warn("[plan-proof] {}: a run's proof is held in memory but could not be written (written with "
@@ -1903,6 +1923,38 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
             throw;
         }
     }
+    // E38: R3's gap left to the run. A symbol's range, a division entry or a loop count class not yet verified
+    // asks a full trace for what the run itself checks: every allocation the program makes, in order, at its size,
+    // matched against this answer's offsets (StageCursor, run_verifies). A variant whose runs have proven its plans
+    // (one or more, none defective, never revoked, no run miss) answers without the trace; the bindings enter its R3
+    // state when its run matches in full (note_variant_run), and a run that does not counts a miss, after which
+    // the variant traces as before. Only an answer of one plan with offsets: its run is the one that verifies, and
+    // a variant's R3 state covers every alternative it plans. The values rule (kR3Values distinct values) and an
+    // unproven variant keep the trace.
+    std::shared_ptr<const RunVerification> run_verify;
+    if (!verify.empty() && !check_due && answer && answer->size() == 1 && (*answer)[0].offsets &&
+        (*verify.kind == TraceReason::R3SymbolRange || *verify.kind == TraceReason::R3DivisionEntry ||
+         *verify.kind == TraceReason::R3LoopCountClass)) {
+        bool proven = false;
+        {
+            std::lock_guard lock(entry->mu);
+            if (used_index < entry->variants.size() && entry->variants[used_index].variant == used) {
+                const auto& proof = entry->variants[used_index].proof;
+                proven = proof.runs != 0 && proof.defective == 0 && !proof.revoked && proof.run_misses == 0;
+            }
+        }
+        if (proven) {
+            run_verify = std::make_shared<const RunVerification>(RunVerification{request.bindings, used_signature});
+            auto source = std::make_shared<StageOffsetsSource>(*(*answer)[0].offsets);
+            source->run_verify = run_verify;
+            (*answer)[0].offsets = std::move(source);
+            trace_reason = std::string(word_of(kTraceReasonWords, *verify.kind)) +
+                           (verify.why.empty() ? "" : ": " + verify.why);
+            verify = {};
+            std::lock_guard lock(cache.mu_);
+            ++cache.stats_.run_verify_answers;
+        }
+    }
     // The settle check (E19): a fresh answer whose replay skipped passes by the settle extrapolation (a fit of
     // the pool's rise over the last periods, Replay::settled) is replayed again with every pass run; the two must
     // agree as R4 agrees a template with a trace. R3 covers a value inside its verified range (two values), so
@@ -2362,7 +2414,7 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
         return finished(request, std::move(served), AnswerKind{entry->generation, served_traced});
     }
     if (used && request.memoize) cache.remember(answer_key, Memo{generation, *answer, answer_nonzero, false});
-    log(used ? "template" : "memo");
+    log(!used ? "memo" : run_verify ? "template+run-verify" : "template");
     return finished(request, std::move(*answer), AnswerKind{generation, answer_traced});   // (false for a variant's)
 }
 

@@ -154,6 +154,14 @@ class StageCursor;
 // discarded variant alive (its offsets are then not made: `refused`, said). Its op's counters (GET /plan
 // offsets.run) and the workspace_reuse_bytes of the variant's own evaluation (a plan whose figure differs -- changed
 // after its answer, or a trace's plans within R4's tolerance of the variant's -- takes none: 9h).
+// E38: what an answer's run verifies when R3's gap -- a symbol's range, a division entry, a loop count class -- was
+// left to the run instead of a full trace: the bindings and the evaluation's signature r3_pass records when the run
+// matches its plan in full (run_verifies), exactly as a trace that agreed would.
+struct RunVerification {
+    std::vector<std::int64_t> bindings;
+    Signature signature;
+};
+
 struct StageOffsetsSource {
     std::weak_ptr<const PlanVariant> variant;
     std::vector<std::int64_t> bindings;
@@ -178,6 +186,8 @@ struct StageOffsetsSource {
     //  the region its admission funded cannot vanish before the stage starts: a discard or the kept set's trim)
     std::shared_ptr<const StageOffsets> served_offsets;
     std::shared_ptr<const PlanVariant> served_variant;
+    // E38: set when this answer's R3 gap is its run's to verify (plan_stage); its cursor carries it to the report.
+    std::shared_ptr<const RunVerification> run_verify;
     // The offsets: kept, or (Ask::Run: a stage's own ask, on its thread before its first allocation, never under the
     // arena's lock) made now -- null when they could not be made (said at error the first time, counted `refused`
     // each time) or the simulation allocates nothing at these bindings. Ask::Kept (an answer's serving decision,
@@ -234,6 +244,9 @@ public:
     void set_template_key(std::string key) { template_key_ = std::move(key); }
     const std::string& template_key() const noexcept { return template_key_; }
     const std::shared_ptr<const PlanVariant>& variant() const noexcept { return variant_; }
+    // E38: the verification its run makes, when its answer left R3's gap to it (StageOffsetsSource::run_verify).
+    void set_run_verify(std::shared_ptr<const RunVerification> verify) { run_verify_ = std::move(verify); }
+    const std::shared_ptr<const RunVerification>& run_verify() const noexcept { return run_verify_; }
     // 9f (B): what the run was funded with and may allocate beside its program (StageOffsetsSource's terms): a
     // served run's region retirement revokes its variant past them; every run's proof counts a run past the declared
     // terms defective.
@@ -326,6 +339,7 @@ private:
     std::vector<Frame> frames_;   // root first
     std::string kept_key_;
     std::string template_key_;
+    std::shared_ptr<const RunVerification> run_verify_;
     Terms terms_;
     std::vector<std::int64_t> passes_;
     std::atomic<bool> lost_{false};
@@ -436,6 +450,12 @@ void record_stage_run(const std::string& family, const std::string& op, const St
 // unfunded).
 bool run_undeclared(const StageRunCounts& c, const StageCursor& cursor) noexcept;
 bool run_defective(const StageRunCounts& c, const StageCursor& cursor, bool failed) noexcept;
+// E38: whether a run verifies its answer at its bindings -- it matched its plan IN FULL: not defective, a program
+// allocation matched, no planned instance skipped, no loop the run announced and the plan did not (loop_stops) or
+// walked outside its plan (detached), and nothing of the run went unchecked (another stream's or thread's
+// allocations, a fenced range, a refused region block, a served run past its funding). What a trace checks of a
+// template at a value -- every allocation the program makes, in order, at its size -- the run checked on the card.
+bool run_verifies(const StageRunCounts& c, const StageCursor& cursor, bool failed) noexcept;
 std::map<std::pair<std::string, std::string>, StageRunCounts> stage_run_counts();
 
 // 9f (B)'s measurement: per KEPT key (the kept set's: memo key, card, simulation, variant) its runs -- the unit is

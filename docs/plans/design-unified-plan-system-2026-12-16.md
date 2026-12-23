@@ -3394,6 +3394,13 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**DEPLOY 12-23 09:37:20 local: glucose on 148092aa (E39's memo naming, 0129dd9e; E37's pending-free diagnostic,
+94701b83 through 148092aa, five audits, every finding fixed; 76804063 after it changes comments only). Built exit 0,
+plan_rules_check --only store PASSED; answering 09:37:33, plan store build id 15015e948062d5dd (the old build's
+removed: the store starts cold, so items 5 and 9 read again from this boot), 0 error lines. THE HOLD FOR E40 ENDED:
+E37's overdrafts recurred on cuda0 (four in 13 minutes) and only this diagnostic can read them; E40's self-arming
+trace is in this build too. From now, P3 reads `[stage-plan] answer=memo<word` (E39) and execution-fit's
+pending_free_peak_mib beside the slack (E37).**
 **DEPLOY 12-22 23:24:25 local: glucose on c3935a71 (E37's widened diagnostics after three audits: b919ff7f,
 6f98e7a8, dd9e8823, c3935a71). Boot clean: answering 23:24:38, 0 error lines. A refusal the granule floor decided
 (execution_held_locked_ with floor=false would have admitted it) and every claim's first overdraft on a band whose

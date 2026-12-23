@@ -2536,19 +2536,29 @@ void VmmSpace::refuse_execution_locked_(const char* why, const std::shared_ptr<c
     // unspent commitment (external charges with kind 2) and its granule floor, rounded up to a granule; plus
     // frees the driver failed. Not a sum of the figures recorded.
     // (recorded quiet or not, and paced or not: a walk over this card's open claims, one per stage running on it)
-    std::size_t unspent = 0;
+    const auto add = [](std::size_t a, std::size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
+    std::size_t unspent = 0, owner_remaining = 0;
     ExecutionBudget demand = funded_span_bytes_;   // (per band: bytes and unspent claims, the granules aside)
     for (const auto& [name, claim] : execution_claims_) {
-        (void)name;
         const auto remaining = execution_remaining_locked_(claim);
-        unspent += remaining.total();
-        for (std::size_t k = 0; k != demand.bytes.size(); ++k) demand.bytes[k] += remaining.bytes[k];
+        unspent = add(unspent, remaining.total());
+        for (std::size_t k = 0; k != funded_granule_bytes_.size(); ++k)
+            demand.bytes[k] = add(demand.bytes[k], remaining.bytes[k]);
+        if (owner && name == *owner && kind < remaining.bytes.size()) owner_remaining = remaining.bytes[kind];
     }
-    // (E37: the granules' refusal is also any whose held a band's granule floor decided -- its granules past its
-    //  bytes and unspent claims: 12-22 23:11, a stage refused past its plan while the 5080's workspace granules held
-    //  4,389 MiB for 1,882 MiB of spans)
-    for (std::size_t k = 0; k != funded_granule_bytes_.size(); ++k)
-        on_granules = on_granules || funded_granule_bytes_[k] > align_up_(demand.bytes[k], gran_);
+    // E37: the granules' refusal is also any the granule floor DECIDED -- held as execution_held_locked_ makes it
+    // but without each band's floor (its bytes and unspent claims alone, rounded up) would have admitted it: under
+    // the budget for a refusal of held past it, room for the excess past the owner's plan for an overdraft's
+    // (12-22 23:11: a stage refused past its plan while the 5080's workspace granules held 4,389 MiB for 1,882 MiB
+    // of spans). Slack present but not deciding is no such refusal.
+    if (!on_granules && gran_) {
+        std::size_t without = add(external_bytes_.load(std::memory_order_relaxed),
+                                  failed_release_bytes_.load(std::memory_order_relaxed));
+        for (std::size_t k = 0; k != funded_granule_bytes_.size(); ++k)
+            without = add(without, demand.bytes[k] > SIZE_MAX - gran_ ? SIZE_MAX : align_up_(demand.bytes[k], gran_));
+        const auto excess = held > budget() ? 0 : bytes - std::min(bytes, owner_remaining);
+        on_granules = without < held && without <= budget() && excess <= budget() - without;
+    }
     t_last_refusal = RefusalRecord{why, true, held, budget(), funded_span_bytes_.bytes[0], funded_span_bytes_.bytes[1],
                                    external_bytes_.load(std::memory_order_relaxed), funded_granule_bytes_[0],
                                    funded_granule_bytes_[1], unspent, execution_claims_.size(),
@@ -2741,12 +2751,15 @@ void VmmSpace::note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, s
         for (std::size_t i = 0; i < held.size() && i < 24; ++i)
             listed += fmt::format("{}{}{}", i ? ", " : "", held[i].first,
                                   held[i].second->resource.empty() ? "" : "(" + held[i].second->resource + ")");
-        // (E37: and who holds the card's granule slack: a stage past its plan on a card whose granules outrun its
-        //  bytes is the 12-22 failures' shape; once a claim, at its first overdraft)
-        std::string slack = "(not walked: out of memory)";
-        try { slack = granule_slack_locked_(); } catch (...) {}
-        spdlog::warn("[execution-overdraft] dev={} owner={} holds {} {} span(s), {} byte(s), the largest: {}; granule "
-                     "slack held by {}",
+        // (E37: and who holds the card's granule slack, when the overdrawn band's granules outrun its bytes by more
+        //  than a granule -- the 12-22 failures' shape; once a claim, at its first overdraft, under the lock)
+        std::string slack;
+        if (kind < funded_granule_bytes_.size() && funded_granule_bytes_[kind] > funded_span_bytes_.bytes[kind] &&
+            funded_granule_bytes_[kind] - funded_span_bytes_.bytes[kind] > gran_) {
+            slack = "; granule slack held by (not walked: out of memory)";
+            try { slack = "; granule slack held by " + granule_slack_locked_(); } catch (...) {}
+        }
+        spdlog::warn("[execution-overdraft] dev={} owner={} holds {} {} span(s), {} byte(s), the largest: {}{}",
             device_, claim.owner ? *claim.owner : std::string{}, held.size(), kind < 3 ? kKinds[kind] : "?",
             total, listed, slack);
     } catch (...) {}

@@ -6072,7 +6072,8 @@ equal-stride traces, Remaining work 2). Scaled by that share, with the ordered m
    (its only feeder) deleted. Measured with the targeted tests: every op's p99 read from /plan.
 3. *P3 CLOSED 12-22 19:13 (held boot d19f49de, 2.9 h from cold, E32 deployed: moss_vae_decode 0 discards, R3
    2.9% -> 0.8% -> 0.8% of runs an hour at 3,887 and 6,904 runs/h, under the 3.5-4.3% the pre-E32 warm boot held
-   at like traffic; its keys saturating, +80, +36, +14 an hour).* **Tiled decodes' prediction** (Q-B, Q-C): the tool must fold the tile grid (first, repeated middle, last
+   at like traffic; its keys saturating, +80, +36, +14 an hour).*
+   **Tiled decodes' prediction** (Q-B, Q-C): the tool must fold the tile grid (first, repeated middle, last
    per axis) so traces of different tile counts compare; then SDXL, Anima, MOSS, H3 VAE decode and ESRGAN
    are predicted at held-out sizes, and LTX `decode_tiled` and the upscaler by their own count formulas (§5.8).
    *Tool WRITTEN (12-17):* prove.py's folded(): every tandem repeat (repeats(), innermost inside each kept

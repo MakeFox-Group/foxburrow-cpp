@@ -3770,6 +3770,17 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   for the current value by note_claim_peaks_locked_), sampled also before a claim opens (the earlier high goes to
   the claims already open) and at its release. NITs FIXED: the abandon reset's by-value subtraction commented;
   the granule walk's reliance on funded_spans_'s base order said.
+  MORE DATA (12-23 09:17-09:20, the 09:24 prod sweep; 4cc01754): THREE more overdrafts on cuda0, all
+  moss_text_encode on remembered answers (plan 266-268 MiB workspace): 35768365 (09:17:08, 9,347,584 B over in 37
+  allocations, workspace slack peak 219.7 MiB), 35768472 and 35768471 RUNNING TOGETHER on two lanes (09:20:26;
+  48,480,768 B in 235 and 1,185,280 B in 8; the card's workspace slack 1,347.0 MiB). Each time the overdrawing
+  stage's OWN spans hold the slack: 35768471's 379 spans hold 268.1 MiB of bytes and 686.7 MiB of slack (1.8 MiB a
+  span: nearly every span alone in its granules), 35768365's 123 spans 266.1 MiB with 154.5 MiB slack; every
+  other holder under 15 MiB. So since 09:07 cuda0's workspace allocations land scattered, one granule run each,
+  where through 09:06 the same stages packed (slack under 8 MiB). Four overdrafts in 13 minutes, all cuda0, after
+  one in the 7.7 hours before: a state the card entered, not a per-stage plan error. The diagnostic (94701b83,
+  4fd34944: the spans' VA runs and granules, retiring spans, pending frees) is built for exactly this reading;
+  deployed as soon as its build and audit pass.
 - [x] **E38** (CLOSED 12-23 05:13: on 4cc01754, 3.7 h from cold, run_verify_answers 166, run_verified 107, misses 0,
   unsettled 0; moss_dit_sample 1.7 R3 a key against ~29 a key before E38, the recurrence on existing keys gone, R3
   following the new-key rate as the proof below asked; 0 discards, 0 settle differences in 11,222 checks, 0

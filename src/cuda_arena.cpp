@@ -2810,7 +2810,7 @@ bool Arena::wait_events_(const std::vector<cudaEvent_t>& evs, int ms) noexcept {
                             auto pending = pending_blocks_.find(base);
                             if (pending == pending_blocks_.end()) continue;
                             quarantine_locked_(Span{base, pending->second.bytes});
-                            pending_bytes_ -= std::min(pending_bytes_, pending->second.bytes);
+                            pending_sub_locked_(pending->second.bytes);
                             pending_blocks_.erase(pending);
                         }
                     }
@@ -4820,7 +4820,7 @@ std::size_t Arena::drain_pending_locked_(bool block) noexcept {
         capture_deferred_head_ = record.next_deferred;
         record.next_deferred = 0;
         record.capture_deferred = false;
-        pending_bytes_ -= std::min(pending_bytes_, space_.live_bytes_at(base));
+        pending_sub_locked_(space_.live_bytes_at(base));
         (void)deallocate_locked_(base);
     }
     if (deferred_ring_retirement_) {
@@ -4859,8 +4859,7 @@ std::size_t Arena::drain_pending_locked_(bool block) noexcept {
                     auto pit = pending_blocks_.find(base);
                     if (pit != pending_blocks_.end()) {
                         quarantine_locked_(Span{pit->second.base, pit->second.bytes});
-                        pending_bytes_  -=
-                            std::min(pending_bytes_, pit->second.bytes);
+                        pending_sub_locked_(pit->second.bytes);
                         pending_blocks_.erase(pit);
                     }
                     spdlog::error(
@@ -4884,7 +4883,7 @@ std::size_t Arena::drain_pending_locked_(bool block) noexcept {
                                           !pool_block->second.retiring;
             release_immediate_locked_(bit->second.base);
             if (!retained_by_pool) freed += bit->second.bytes;
-            pending_bytes_ -= std::min(pending_bytes_, bit->second.bytes);
+            pending_sub_locked_(bit->second.bytes);
             pending_blocks_.erase(bit);
         }
         // Drop stream queues that have emptied, so the outer loop stays
@@ -4895,6 +4894,16 @@ std::size_t Arena::drain_pending_locked_(bool block) noexcept {
     }
     drain_pool_caches_locked_();
     return freed;
+}
+
+void Arena::pending_add_locked_(std::size_t bytes) noexcept {
+    pending_bytes_ += bytes;
+    space_.note_pending_free_bytes(pending_bytes_);
+}
+
+void Arena::pending_sub_locked_(std::size_t bytes) noexcept {
+    pending_bytes_ -= std::min(pending_bytes_, bytes);
+    space_.note_pending_free_bytes(pending_bytes_);
 }
 
 std::size_t Arena::pending_free_bytes() const noexcept {
@@ -4970,7 +4979,7 @@ Span Arena::abandon() noexcept {
     slot_fences_.clear();   // vacate-fence events dropped unqueried, same rule
     event_pool_.clear();
     const std::size_t parked = pending_bytes_ + poisoned_bytes_;
-    pending_bytes_  = 0;
+    pending_sub_locked_(pending_bytes_);
     poisoned_bytes_ = 0;
     // PROPAGATE (audit CRITICAL): without this the space still answers
     // initialised-and-healthy, and plan_fill/ensure_ring — which only
@@ -5077,7 +5086,7 @@ bool Arena::deallocate_locked_(std::uintptr_t base) noexcept try {
         record->second.capture_deferred = true;
         record->second.next_deferred = capture_deferred_head_;
         capture_deferred_head_ = base;
-        pending_bytes_ += space_.live_bytes_at(base);
+        pending_add_locked_(space_.live_bytes_at(base));
         logical_release_locked_(base);
         return true;
     }
@@ -5146,7 +5155,7 @@ bool Arena::deallocate_locked_(std::uintptr_t base) noexcept try {
         // drops at release_immediate, when the events retire).
         logical_release_locked_(base);
         pending_blocks_[base] = PendingBlock{base, bytes, outstanding};
-        pending_bytes_ += bytes;
+        pending_add_locked_(bytes);
         ++sstats_.deferred;
         return true;
     }

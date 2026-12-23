@@ -3749,6 +3749,20 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   holder list names owners, not the spans' places. NEXT: a diagnostic that at a stage's first overdraft lists its
   workspace spans' VA runs and granule counts (where they lie against the band frontier and the vacated H3 span),
   then the fix where the extra spans are made. Rare (1 in 5,966 stages), never a failure this boot.
+  READ FURTHER (code, 12-23 09:4x): each Arena::allocate outside a private pool is its own VMM span (VmmSpace::alloc
+  per allocation), and EVERY free records an event on each stream that used the span (stream_uses_ holds the
+  allocating stream itself) and waits in pending_blocks_ -- still funded, its VA held -- until the card has run
+  past it; nothing reuses a pending block. So a stage's held bytes are its live bytes plus what the CPU has freed
+  ahead of the GPU, and a pending span's VA is not reusable, so the next allocation takes fresh VA (granule slack).
+  One cause would make both of this run's symptoms; the card was at sw_power_cap (a slower GPU, a longer CPU
+  lead). RULED OUT: a capture deferring frees (the process-wide capture gate) -- LTX's graph is off by default
+  (LtxConfig::cuda_graph), no training ran, gemma4 is not on glucose. DIAGNOSTIC (written): Arena::pending_bytes_
+  changes only through pending_add_locked_ / pending_sub_locked_, which mirror it lock-free into the space
+  (VmmSpace::note_pending_free_bytes); every open claim samples it with the slack (note_claim_peaks_locked_, the
+  renamed note_slack_peak_locked_), and `[execution-fit]` adds pending_free_peak_mib; the first-overdraft line adds
+  the owner's spans' VA runs, the granules they touch, its retiring (fenced or vacant) spans and the card's pending
+  frees. The 5,966 normal stages then show whether pending frees are ever large, and the next overdraft or slack
+  peak shows whether they caused it.
 - [x] **E38** (CLOSED 12-23 05:13: on 4cc01754, 3.7 h from cold, run_verify_answers 166, run_verified 107, misses 0,
   unsettled 0; moss_dit_sample 1.7 R3 a key against ~29 a key before E38, the recurrence on existing keys gone, R3
   following the new-key rate as the proof below asked; 0 discards, 0 settle differences in 11,222 checks, 0

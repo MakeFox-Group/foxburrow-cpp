@@ -1895,6 +1895,10 @@ private:
     std::unordered_map<cudaStream_t,
                        std::deque<std::pair<cudaEvent_t, std::uintptr_t>>> pending_events_;
     std::size_t              pending_bytes_ = 0;
+    // Every change of pending_bytes_ goes through these, which mirror it into the space (E37: the execution
+    // claims' pending-free peak, VmmSpace::note_pending_free_bytes).
+    void pending_add_locked_(std::size_t bytes) noexcept;
+    void pending_sub_locked_(std::size_t bytes) noexcept;
     // D52: bytes quarantined because their event errored with something other
     // than NotReady — a poisoned context, not a retired event. A dying DMA may
     // still touch these blocks, so they are withdrawn from the pending flow

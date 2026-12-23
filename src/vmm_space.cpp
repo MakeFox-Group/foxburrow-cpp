@@ -2698,7 +2698,7 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
     for (const auto va : granules_of_(span.base, span.end()))
         if (granules_[static_cast<std::size_t>(gindex_(va))].funding_refs++ == 0)
             funded_granule_bytes_[index] += gran_;
-    note_slack_peak_locked_();   // (E37: after the charge, so a refused span's slack is in the peak too)
+    note_claim_peaks_locked_();   // (E37: after the charge, so a refused span's slack is in the peak too)
     // Recheck the actual selected VA, including its edge granules, while
     // the same mutex still excludes every other admission/allocation.
     if (const auto held = execution_held_locked_(); held > budget()) {
@@ -2734,11 +2734,25 @@ void VmmSpace::note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, s
         // warning alone named a defect and nothing to look at.)
         std::vector<std::pair<std::size_t, const FundedSpan*>> held;
         std::size_t total = 0;
+        // (E37: where those spans lie -- VA runs of adjacent spans and the distinct granules they touch, in base
+        //  order -- and how many are freed but still funded behind a vacate fence or as vacant slots)
+        std::size_t runs = 0, granules = 0, retiring = 0, retiring_bytes = 0;
+        std::uintptr_t run_end = 0, granule_end = 0;
         for (const auto& [base, span] : funded_spans_) {
-            (void)base;
             if (span.owner != claim.owner || static_cast<std::size_t>(span.kind) != kind) continue;
             held.emplace_back(span.bytes, &span);
             total += span.bytes;
+            if (base != run_end) ++runs;
+            run_end = base + span.bytes;
+            for (const auto va : granules_of_(base, run_end))
+                if (va >= granule_end) {
+                    ++granules;
+                    granule_end = va + gran_;
+                }
+            if (retiring_spans_.count(base) || vacant_spans_.count(base)) {
+                ++retiring;
+                retiring_bytes += span.bytes;
+            }
         }
         std::sort(held.begin(), held.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         std::string listed;
@@ -2753,9 +2767,12 @@ void VmmSpace::note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, s
             slack = "; granule slack held by (not walked: out of memory)";
             try { slack = "; granule slack held by " + granule_slack_locked_(); } catch (...) {}
         }
-        spdlog::warn("[execution-overdraft] dev={} owner={} holds {} {} span(s), {} byte(s), the largest: {}{}",
+        spdlog::warn("[execution-overdraft] dev={} owner={} holds {} {} span(s), {} byte(s), the largest: {}; "
+                     "in {} VA run(s) touching {:.1f} MiB of granules, {} retiring span(s) {} byte(s); the card's "
+                     "pending frees {:.1f} MiB{}",
             device_, claim.owner ? *claim.owner : std::string{}, held.size(), kind < 3 ? kKinds[kind] : "?",
-            total, listed, slack);
+            total, listed, runs, static_cast<double>(granules * gran_) / 1048576.0, retiring, retiring_bytes,
+            static_cast<double>(arena_pending_bytes_.load(std::memory_order_relaxed)) / 1048576.0, slack);
     } catch (...) {}
 }
 
@@ -2783,7 +2800,7 @@ void VmmSpace::refund_span_locked_(std::uintptr_t base) noexcept {
         if (--granule.funding_refs == 0) funded_granule_bytes_[kind] -= gran_;
     }
     funded_spans_.erase(found);
-    note_slack_peak_locked_();   // (a refund raises the slack when its granules stay funded by a neighbour)
+    note_claim_peaks_locked_();   // (a refund raises the slack when its granules stay funded by a neighbour)
 }
 
 void VmmSpace::refund_settled_span_locked_(Span span) noexcept {
@@ -2843,7 +2860,7 @@ bool VmmSpace::claim_execution(std::shared_ptr<const std::string> owner, Executi
             const auto held = execution_held_locked_(&claim);
             if (held <= budget()) {
                 execution_claims_.emplace(*owner, std::move(claim));
-                note_slack_peak_locked_();   // (E37: the slack the claim opens on, before its first charge)
+                note_claim_peaks_locked_();   // (E37: the slack the claim opens on, before its first charge)
                 return true;
             }
             deficit = held - budget();
@@ -2867,13 +2884,14 @@ void VmmSpace::note_usage_peak_locked_(const std::string& owner) noexcept {
         claim->second.peak.bytes[k] = std::max(claim->second.peak.bytes[k], usage->second.bytes[k]);
 }
 
-void VmmSpace::note_slack_peak_locked_() noexcept {
-    for (std::size_t k = 0; k < funded_granule_bytes_.size(); ++k) {
-        const auto slack = funded_granule_bytes_[k] - std::min(funded_granule_bytes_[k], funded_span_bytes_.bytes[k]);
-        for (auto& [name, claim] : execution_claims_) {
-            (void)name;
-            claim.slack_peak[k] = std::max(claim.slack_peak[k], slack);
-        }
+void VmmSpace::note_claim_peaks_locked_() noexcept {
+    const auto pending = arena_pending_bytes_.load(std::memory_order_relaxed);
+    for (auto& [name, claim] : execution_claims_) {
+        (void)name;
+        for (std::size_t k = 0; k < funded_granule_bytes_.size(); ++k)
+            claim.slack_peak[k] = std::max(claim.slack_peak[k], funded_granule_bytes_[k] -
+                                           std::min(funded_granule_bytes_[k], funded_span_bytes_.bytes[k]));
+        claim.pending_peak = std::max(claim.pending_peak, pending);
     }
 }
 
@@ -2922,12 +2940,13 @@ void VmmSpace::release_execution(const std::string& owner) noexcept {
             // cross-check of every plan in service (design A2).
             // (E37: granule_slack_peak, the card's per band, MiB: what its granules held past its spans' bytes)
             spdlog::info("[execution-fit] dev={} owner={} planned={}/{}/{} peak={}/{}/{} unused={} "
-                         "granule_slack_peak_mib={:.1f}/{:.1f}",
+                         "granule_slack_peak_mib={:.1f}/{:.1f} pending_free_peak_mib={:.1f}",
                 device_, owner, claim.budget.bytes[0], claim.budget.bytes[1], claim.budget.bytes[2],
                 claim.peak.bytes[0], claim.peak.bytes[1], claim.peak.bytes[2],
                 static_cast<long long>(claim.budget.total()) - static_cast<long long>(claim.peak.total()),
                 static_cast<double>(claim.slack_peak[0]) / 1048576.0,
-                static_cast<double>(claim.slack_peak[1]) / 1048576.0);
+                static_cast<double>(claim.slack_peak[1]) / 1048576.0,
+                static_cast<double>(claim.pending_peak) / 1048576.0);
         } catch (...) {}
     }
     execution_claims_.erase(owner);

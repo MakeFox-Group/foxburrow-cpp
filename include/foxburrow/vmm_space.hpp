@@ -425,6 +425,11 @@ public:
     // `quiet`: a refusal is not logged here -- an attempt the caller's reclaim
     // ladder will retry; the ladder's final refusal is the one reported.
     AllocResult alloc(std::size_t bytes, Band band, const std::string& resource = {}, bool quiet = false) noexcept;
+    // E37: the owning arena's frees awaiting their streams' events (Arena::pending_bytes_), given at each change;
+    // sampled into every open execution claim (pending_peak, the execution-fit line).
+    void note_pending_free_bytes(std::size_t bytes) noexcept {
+        arena_pending_bytes_.store(bytes, std::memory_order_relaxed);
+    }
     // Why this thread's latest execution-plan refusal was refused ("" if none), with what the card's commitment was
     // made of at that moment when the refusal was measured against it (E29: the ladder's attempts are quiet, so
     // the standing refusal's own report has to carry the breakdown).
@@ -1032,6 +1037,10 @@ private:
         // granules its funded spans cover exceeded those spans' bytes. Admission funds bytes; a card refuses
         // on granules, so a stage that leaves its granules part-filled is read here (the execution-fit line).
         std::array<std::size_t, 2> slack_peak{};
+        // E37: the arena's frees awaiting their streams' events while the claim was held (arena_pending_bytes_, the
+        // card's): spans still funded here, so a stage's held bytes outrun its live ones by what the card has not
+        // yet run past -- read beside the slack, as both rise when freed VA is not yet reusable.
+        std::size_t pending_peak = 0;
     };
     struct FundedSpan {
         std::uint64_t id;
@@ -1050,9 +1059,13 @@ private:
     std::uint64_t next_span_id_ = 0;
     [[nodiscard]] ExecutionBudget execution_remaining_locked_(const ExecutionClaim& claim) const noexcept;
     void note_usage_peak_locked_(const std::string& owner) noexcept;
-    // E37: the card's granule slack per band (granules its funded spans cover less those spans' bytes) taken into
-    // every open claim's slack_peak; after each charge and each refund, the two moves that change it.
-    void note_slack_peak_locked_() noexcept;
+    // E37: the card's granule slack per band (granules its funded spans cover less those spans' bytes) and the
+    // arena's pending frees, taken into every open claim's slack_peak and pending_peak; after each charge and each
+    // refund, the two moves that change the slack (the pending bytes are read as they stand then).
+    void note_claim_peaks_locked_() noexcept;
+    // E37: Arena::pending_bytes_, mirrored by note_pending_free_bytes (lock-free: the arena holds its own mutex,
+    // never this space's, when it changes)
+    std::atomic<std::size_t> arena_pending_bytes_{0};
     // E37: who holds each band's granule slack -- every funded span's share of the granules it covers (a granule
     // funded by n spans split n ways) less its bytes, summed per owner and resource, the largest first.
     [[nodiscard]] std::string granule_slack_locked_() const;

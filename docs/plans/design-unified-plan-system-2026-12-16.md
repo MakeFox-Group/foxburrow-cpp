@@ -3799,6 +3799,39 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   template+run-verify with the gap as its reason (said_reason, one sanitiser for both paths). PROOF TO READ on the
   deploy: MOSS ops' R3 full traces per hour fall toward the new-key rate, run_verified >> run_verify_unsettled,
   run_verify_misses 0, 0 discards, 0 settle differences, 0 overdrawn.
+- [ ] **E39** (FOUND 12-23 00:3x, reading E37's new lines) **Unrecorded stage overdrafts on prod traffic: the P3
+  method never counted them.** The P3 reading counted `overdrawn=1` (a SERVED region's overdraft, 9f(B)) and
+  discards; an `[execution-overdraft] ... kind=` warning on a stage that ran on a fresh trace, a memo or a
+  template answer was in no count. Every one since 12-21 (all glucose; job: op, card, kind, over plan):
+  35723529 moss_dit_sample cuda1 workspace 10,245,120 B in 2 allocations (plan 723,517,440; 12-21 21:59);
+  35728081 moss_text_encode cuda1 workspace 65,024 B in 1 (plan 320,864,256; 12-22 01:00); 35735175
+  moss_dit_sample cuda0 workspace 8,287,232 B in 1 (plan 687,865,856; 12-22 07:59); 35746721 moss_text_encode
+  cuda0 workspace 60,416 B in 3 (plan 182,452,224; 12-22 15:50); the two LTX ones (E37); and E40's ten. MOSS: 4
+  in roughly 5,000 MOSS stage runs -- a rare path, not a constant term. Which answer each stage ran on is not in
+  the info log (the `[plan]` and `[plan-offsets-run]` lines are debug), so the four cannot be attributed after
+  the fact. METHOD FIXED NOW: the P3 reading counts `grep -a 'execution-overdraft.*kind='` per op (the stage's
+  `[stage-plan]` op joined by owner) and every one is a defect. NEXT: the first-overdraft warning names the
+  answer the stage ran on (outcome, variant, trace or memo) and its region's run counters, so the next MOSS one
+  is attributable from the line itself.
+- [ ] **E40** (FOUND 12-23 00:3x, the same lines) **train_sdxl_segment's captured-graph pool outgrows its plan on
+  every segment.** LoRA job 35757942 (SDXL, rank 16, 38 pictures in 9 buckets, 10 segments of 190 steps, cuda1,
+  plan alternative checkpoint=0 graph=1 micro=0): every segment planned durable 11,976,835,072 B and went over by
+  19,223,040 (4 segments), 59,386,880, 100,979,200, 101,470,720 (2) or 142,758,400 (2) in 21-25 allocations
+  (40 MiB and 160 MiB spans); real peaks 6.86-6.98 GB against an identical plan. NOT granule slack (E37's walk:
+  5-11 MiB). The job finished (rtt 488 s). Job 35655139 (12-20, same layout and alternative, 220 pictures in 12
+  buckets) fitted every segment. What the code does: the plan's durable is the Meta replay's simulated pool
+  (replay_training_plan: segment_pool_prewarm largest-first, then replay_segment_schedule in schedule order,
+  each shape until it leaves the pool unchanged) plus the libraries' workspace; the stage runs everything --
+  state, eager steps, each shape's first (eager) step, its captured second, its replays -- in the graph
+  session's pool (CudaGraphSession::run_in_pool), prewarmed with the plan's workspace_prewarm. The spread
+  between segments with one plan says the real pool depends on something the replay holds fixed. THE EXISTING
+  DIAGNOSTIC CANNOT SEE IT: `[train-pool]` reads the stage's EXECUTION pool (execution_pool_block_sizes), not
+  the session's, and is gated on `[training] pool_trace`, whose growth backtraces slowed a prod job (12-19,
+  above). DIAGNOSTIC (written next): the stage's real pool read from the pool it ran in (the session's pool in
+  graph mode, one Arena helper for both), and the plan's simulated pool kept by the plan, both logged as
+  `[train-pool]` histograms at the segment's end whenever the real pool outgrew the simulated one -- one line
+  pair per overdrawn segment, nothing otherwise, no switch. The next SDXL training job on glucose names the
+  blocks the replay did not grow.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

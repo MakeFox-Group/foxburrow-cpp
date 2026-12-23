@@ -456,6 +456,7 @@ struct StageRunCounts {
     //  and allocations retried after the pool refused them, each counted again)
     std::uint64_t to_end_inputs = 0;
     std::uint64_t retries = 0;
+    std::uint64_t detached = 0;      // (the run's own loops walked outside its plan in this region: StageCursor)
     std::uint64_t skipped = 0;       // planned instances the runs did not make
     std::uint64_t loop_stops = 0;    // allocations stopped at an own loop the run never announced (StageCursor)
     std::uint64_t served = 0;        // 9f (B): runs whose region SERVED (a proven variant's), not measured in shadow

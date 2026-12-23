@@ -2904,6 +2904,7 @@ struct Arena::StageRegion {
     // (and when it ended: a region held past its end is reported later, the cursor gone on with the next one)
     std::uint64_t skipped_at_end = 0, to_end_at_end = 0, folded_before = 0, folded_at_end = 0;
     std::uint64_t loop_stops_before = 0, loop_stops_at_end = 0;
+    std::uint64_t detached_before = 0, detached_at_end = 0;   // (E38: per region, as loop_stops)
     bool lost_at_end = false;
     std::string lost_why;
     std::string held_what;   // (at its end, its live sub-spans: how many, their bytes, the largest by site)
@@ -3049,6 +3050,7 @@ struct Arena::StageRegion {
         auto region = std::make_shared<StageRegion>();
         region->skipped_before = cursor->skipped();
         region->loop_stops_before = cursor->loop_stops();
+        region->detached_before = cursor->detached();
         region->to_end_before = cursor->to_end();
         region->folded_before = cursor->folded();
         region->lost_before = cursor->lost();
@@ -3101,6 +3103,7 @@ void Arena::end_region_locked_(StageRegion& r) noexcept {
     r.overdraft_end = r.owner.empty() ? 0 : space_.execution_overdraft(r.owner);
     r.skipped_at_end = r.cursor->skipped();
     r.loop_stops_at_end = r.cursor->loop_stops();
+    r.detached_at_end = r.cursor->detached();
     r.to_end_at_end = r.cursor->to_end();
     r.folded_at_end = r.cursor->folded();
     r.lost_at_end = r.cursor->lost() && !r.lost_before;
@@ -3296,6 +3299,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     c.stages = r.first ? 1 : 0;
     c.skipped = r.skipped_at_end - r.skipped_before;
     c.loop_stops = r.loop_stops_at_end - r.loop_stops_before;
+    c.detached = r.detached_at_end - r.detached_before;
     c.folded = r.folded_at_end - r.folded_before;
     const bool lost = r.lost_at_end;
     c.lost = lost ? 1 : 0;
@@ -3353,7 +3357,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             static_cast<double>(c.off_program_peak_bytes) / 1048576.0, c.skipped, c.loop_stops,
                             c.other_stream,
                             c.other_thread, c.fenced, c.conflicts, c.unplanned, c.inputs, c.unscoped_inputs,
-                            c.off_program, c.held, c.region_refused, c.retries, c.folded, r.cursor->detached(),
+                            c.off_program, c.held, c.region_refused, c.retries, c.folded, c.detached,
                             r.cursor->loops_entered(),
                             r.cursor->passes_begun(),
                             r.failed ? 1 : 0, c.lost, c.served, c.overdrawn, undeclared ? 1 : 0,

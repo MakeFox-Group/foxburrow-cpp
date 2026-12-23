@@ -1203,6 +1203,8 @@ bool run_undeclared(const StageRunCounts& c, const StageCursor& cursor) noexcept
     const auto& terms = cursor.terms();
     return c.off_program_peak_bytes > terms.off_program || c.kept_peak_bytes > terms.kept;
 }
+// (A refused region block is defective for a SERVED run's proof -- its run went to the pool unfunded -- and for
+//  E38 only a disturbance: what the block's refusal sent to the pool says nothing of the program.)
 bool run_defective(const StageRunCounts& c, const StageCursor& cursor, bool failed) noexcept {
     return c.conflicts || c.lost || c.unplanned || c.held || failed || run_undeclared(c, cursor) ||
            (c.served && c.region_refused);
@@ -1212,8 +1214,7 @@ StageCursor::RegionVerdict region_verdict(const StageRunCounts& c, const StageCu
     using V = StageCursor::RegionVerdict;
     if (!proves) return V::silent;
     // (what the program itself did, seen whatever else happened: first)
-    if (c.conflicts || c.lost || c.unplanned || c.held || run_undeclared(c, cursor) || c.loop_stops ||
-        cursor.detached())
+    if (c.conflicts || c.lost || c.unplanned || c.held || run_undeclared(c, cursor) || c.loop_stops || c.detached)
         return V::misses;
     // (what can swell the pool's run-only count and peak without the program leaving its plan: before them)
     if (failed || c.other_stream || c.other_thread || c.fenced || c.region_refused || c.retries || c.overdrawn ||
@@ -1690,6 +1691,7 @@ void record_stage_run(const std::string& family, const std::string& op, const St
     into.region_refused += c.region_refused;
     into.to_end_inputs += c.to_end_inputs;
     into.retries += c.retries;
+    into.detached += c.detached;
     into.skipped += c.skipped;
     into.loop_stops += c.loop_stops;
     into.served += c.served;

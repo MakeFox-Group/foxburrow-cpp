@@ -109,7 +109,8 @@ public:
             foxburrow::plan::settle_run_verification(*cursor_, succeeded_ && attempts_ == 1);
     }
     // E38: each attempt of the stage on these offsets (run_and_finish: the first, then any in-place retry), and
-    // its success (the runner's own success path, no member failed): only from run_and_finish and run_work.
+    // its success (run_work's success path, no member failed): note_attempt only from run_and_finish, note_success
+    // only from run_work's end.
     void note_attempt() noexcept { ++attempts_; }
     void note_success() noexcept { succeeded_ = true; }
     // (9.6 (c11): the run trace names its allocations' operators while the stage runs -- only with a trace

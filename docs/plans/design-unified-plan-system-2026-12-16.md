@@ -3972,6 +3972,18 @@ DiT reads ALL, the text encoder Prompt -- LoRAs, steps, cfg). Template answer sh
 moss_text_encode 71%, moss_init_latent 69%, vae_decode 49%. E38 CLOSED (below). Items 5 and 9 stay open: 0
 discards, their R3 now one-to-two per new key, closing when new keys per hour saturate (as moss_vae_decode's did,
 +80, +36, +14 an hour, item 3) -- read at the next readings on this boot.
+**P3 READING 12-23 07:13 (4cc01754, 5.7 h since 01:26).** GET /plan: settle_checks 17,739, differences 0, refusals
+0, errors 0. 0 discards on every op, 0 undeclared, 0 overdrawn (1,585 regions served), 0 plan-proof, 0 [plan]
+warnings or errors, 0 [error] lines. E38: run_verify_answers 324, run_verified 187, misses 0, unsettled 0. E39:
+`[execution-overdraft] kind=` 0. R3 / full / runs per hour (h-2, h-1, h0): moss_dit_sample 58/85/774 (7.5%),
+44/69/880 (5.0%), 32/51/514 (6.2%); moss_text_encode 3.9%, 3.2%, 2.5%; moss_vae_decode 0.7%, 0.2%, 0.5%; vae_decode
+2.9%, 0.5%, 1.3%; rrdb 9.3%, 1.5%, 3.2%; denoise_base 0.2%, 0.6%, 0.2%. Key growth per hour (new keys / R3):
+moss_dit_sample +20/+29, +11/+20, +15/+43, +27/+50, +18/+48, then +8/+15 in the last 40 min (109 keys, 207 R3:
+1.9 a key over the boot, 2.7 in the morning's busiest hours); moss_text_encode +12/+23, +8/+8, +10/+39, +16/+26,
++18/+27, +6/+6 (78 keys, 133 R3: 1.7 a key). Both ops' traces track their key arrival, which has not saturated
+(+18 keys an hour at the morning's traffic): items 5 and 9 OPEN, 0 discards, read again at the next readings.
+Template answer share: moss_dit_sample 98%, moss_text_encode 74%, moss_vae_decode 47%, vae_decode 55%,
+denoise_base 53%, rrdb 53%.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

@@ -3432,6 +3432,20 @@ an hour; read again). E41 found and fixed (61b72b5a), building, audit running.
 comments-only 6e776651 after it), answering 13:30:45, 0 error lines; plan store build id 0e38f3f8d1c5b531 (cold:
 items 5 and 9 read again from this boot). E41 closes when the store's served runs show 0 overdrawn on the prepared-
 input ops (sdxl vae_encode img2img, MOSS / Anima / H3 encodes) through a warm store.**
+**P3 READING 12-23 14:2x (ef182a4e, 0.9 h since 13:30, the store cold).** GET /plan: settle_checks 8,407,
+differences 0, refusals 0, errors 0. 0 discards on every op, 0 undeclared, 928 regions served, 0 overdrawn, 0
+plan-proof, 0 [plan] warnings or errors, 0 [error] lines, 0 overdrafts. E38: run_verify_answers 124, run_verified 80,
+misses 0, unsettled 0. E39 answer field: memo<trace 748, none 501, memo<template+check 454, memo<template 433,
+memo<template+verify 230, memo<template+run-verify 79, book 1 (a plan worker's book answer, plan_cache's own word,
+named). E41 READ ON PROD: the sdxl vae_encode region that overdrew at 12:47 (663.97 MiB) now declares kept 42.6 MiB
+(22.4 + the 20.2 MiB prepared picture) and its runs keep exactly that, input class 0; the 4,341 MiB region of the
+same op declares and keeps 42.2 MiB (21.9 + 20.2), served 4 times, 0 overdrawn -- the prepared picture is in the
+kept term, judged and funded; every input-class peak left is a stage input's (gemma4_vision, LTX, MOSS DiT / VAE),
+0 overdrawn. E37: 2,480 execution-fit lines, workspace slack at most 49.2 MiB. Keys (disk store): 1,380, moss_dit_sample
+50, moss_text_encode 38. R3 / full / runs per hour (h-1, h0): moss_dit_sample 6.1%, 5.1% (37/56/719); moss_text_encode
+6.5%, 2.8%; moss_vae_decode 0.8%, 0.7%; vae_decode 10.2%, 1.1%; vae_encode 11.2%, 0.7%; rrdb 11.8%, 0.5%;
+denoise_base 0.0%, 0.4%. Template answer share: moss_dit_sample 98%, moss_text_encode 68%, moss_vae_decode 55%,
+vae_decode 58%, vae_encode 57%, rrdb 57%, denoise_base 50%. Items 5 and 9 OPEN (a cold store again; read as it fills).
 **DEPLOY 12-22 23:24:25 local: glucose on c3935a71 (E37's widened diagnostics after three audits: b919ff7f,
 6f98e7a8, dd9e8823, c3935a71). Boot clean: answering 23:24:38, 0 error lines. A refusal the granule floor decided
 (execution_held_locked_ with floor=false would have admitted it) and every claim's first overdraft on a band whose

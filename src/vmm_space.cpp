@@ -2540,7 +2540,7 @@ void VmmSpace::refuse_execution_locked_(const char* why, const std::shared_ptr<c
     for (const auto& [name, claim] : execution_claims_) {
         (void)name;
         const auto remaining = execution_remaining_locked_(claim);
-        unspent += remaining.total();
+        unspent = remaining.total() > SIZE_MAX - unspent ? SIZE_MAX : unspent + remaining.total();
         if (owner && claim.owner == owner && kind < remaining.bytes.size()) owner_remaining = remaining.bytes[kind];
     }
     // E37: the granules' refusal is also any the granule floor DECIDED -- held as execution_held_locked_ makes it

@@ -2774,7 +2774,7 @@ void VmmSpace::note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, s
                      "pending frees {:.1f} MiB{}",
             device_, claim.owner ? *claim.owner : std::string{}, held.size(), kind < 3 ? kKinds[kind] : "?",
             total, listed, runs, static_cast<double>(granules * gran_) / 1048576.0, retiring, retiring_bytes,
-            static_cast<double>(arena_pending_bytes_.load(std::memory_order_relaxed)) / 1048576.0, slack);
+            static_cast<double>(arena_pending_bytes_.load()) / 1048576.0, slack);
     } catch (...) {}
 }
 

@@ -3742,18 +3742,40 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   attempt, retried with a trace) -- the same bet serve_proven already makes on residuals; never a wrong result
   (the plan governs memory, not values). To settle in the implementation: the binding's path to note_variant_run,
   where the pending value lives (the variant state, under entry->mu, not after the lock), and the store's record.
-  IMPLEMENTED 43e02466 (building; audit running): the answer's StageOffsetsSource carries a RunVerification
-  (bindings, the evaluation's Signature) to its StageCursor and the arena's RegionReport; plan::run_verifies is
-  the full-match rule (not defective, a program allocation matched, nothing skipped, no loop stop or detached loop,
-  nothing on another stream or thread, no fenced range or refused region block, not overdrawn); note_variant_run
-  r3_passes the bindings on a verifying run, else counts store::VariantProof::run_misses (stored), bumps the
-  template's generation (every memo answer of it re-evaluated: none the run did not verify is served again) and
-  warns once a variant; the variant then traces as before E38. Only an answer of ONE plan with offsets (its run is
-  the one that verifies; a variant's R3 state covers every alternative). The settle and offset checks still run on
-  such an answer (they need an empty gap, which it now has). GET /plan: run_verify_answers, run_verified,
-  run_verify_misses; the [plan] line's outcome template+run-verify with the gap as its reason. PROOF TO READ on
-  the deploy: MOSS ops' R3 full traces per hour fall to the new-key rate, run_verify_misses 0, 0 discards, 0
-  settle differences, 0 overdrawn.
+  IMPLEMENTED 43e02466, REDESIGNED by two audits (d76b8c4f, 46fc56a7). AUDIT 1 (sonnet, 43e02466): HIGH a
+  partial run verified (nothing said the stage completed); HIGH each region verified the whole run, though one
+  cursor walks several (MOSS closes its pool between the merge and the sampling); MEDIUM unmatched allocations
+  (run_only) ignored; MEDIUM the values rule bypassed and one run counted as proof; MEDIUM answers whose run can
+  never report; MEDIUM the miss's generation bump swallowed in-flight discards; MEDIUM would_trace disagreed with
+  plan_stage; LOWs. AUDIT 2 (d76b8c4f): HIGH `completed` read from std::uncaught_exceptions was always true (the
+  runner catches every stage failure inside the offsets' scope); HIGH a stage input taking a site kept to the end
+  counted in to_end, never in run_only: a false miss; MEDIUM disturbances (other threads', retried allocations)
+  read as misses; MEDIUM a declared run-only peak read as a miss; LOWs. THE DESIGN AS BUILT: a template answer
+  whose only R3 gap is a symbol's range, a division entry or a loop count class goes without the trace
+  (template+run-verify) when run_verifiable holds: kRunVerifyRuns = 3 clean region runs (the rule of three), none
+  defective, never revoked, no run miss, no run-only peak in its clean runs (residual_max 0), and every symbol's
+  VALUES rule met (the second value proves a size not frozen, and only a trace that agreed may give it); and only
+  an answer a run will check -- one plan whose offsets make a cursor (pool_bytes, the source's own workspace
+  figure), never a coverage probe's, never a periodic check. would_trace uses the same gate. The answer's
+  StageOffsetsSource carries a RunVerification (bindings, the evaluation's Signature) to its StageCursor. EVERY
+  region that walks the cursor adds its verdict when released (plan::region_verdict: DISTURBED first -- its
+  bookkeeping failed, another stream or thread, a fenced range, a refused region block, a retried allocation, a
+  run past its funding; then MISSES -- a conflict, a lost walk, an unplanned put-back, a held range, a peak past
+  the declared terms, an allocation no planned site took, a run-only peak, a loop the plan lacks; else PROVES when
+  it walked the program) and counts open from StageRegion::on() to its release. Planned instances the run did not
+  make are allowed: MOSS DiT's first-block cache skips planned instances in 38% of its clean runs (measured, 400
+  runs) -- an over-plan, never an under-fund, while R3's object, the under-plan (a frozen size, an untaken
+  branch), always shows as an allocation no site takes. The runner says the stage's success itself
+  (StageOffsetsRun::note_attempt at each run_and_finish, note_success on its success path); after the offsets
+  close, settle_run_verification decides once: VERIFIED (one attempt that succeeded, no region open, one or more
+  proved, none missed or disturbed) -> r3_pass, as a trace's agreement; MISSED (a completed stage a region of
+  which left its plan) -> store::VariantProof::run_misses (stored), the variant's gaps traced from then on, its
+  remembered answers awaiting a run withdrawn at the memo (run_verify_withdrawn); anything else unsettled.
+  One state_of (address or body digest) serves the memo check, the verdict and note_variant_run's proof. GET
+  /plan: run_verify_answers, run_verified, run_verify_misses, run_verify_unsettled; the [plan] line's outcome
+  template+run-verify with the gap as its reason (said_reason, one sanitiser for both paths). PROOF TO READ on the
+  deploy: MOSS ops' R3 full traces per hour fall toward the new-key rate, run_verified >> run_verify_unsettled,
+  run_verify_misses 0, 0 discards, 0 settle differences, 0 overdrawn.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

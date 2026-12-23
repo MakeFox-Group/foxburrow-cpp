@@ -361,14 +361,18 @@ PlanInputArrival::Carried::Carried(const PlanInputArrival* arrival) : previous_(
 }
 PlanInputArrival::Carried::~Carried() { current_arrival = previous_; }
 
+std::optional<at::Device> PlanInputArrival::arrival_of(const at::Tensor& t) {
+    for (auto* scope = current_arrival; scope; scope = scope->previous_)
+        for (const auto& [impl, device] : scope->arrivals_)
+            if (impl == t.unsafeGetTensorImpl()) return device;
+    return std::nullopt;
+}
+
 InputLayout input_layout(const at::Tensor& t) {
     using How = InputLayout::How;
     InputLayout layout;
     // (the layout it arrives in: copy_stage_tensor's rule, see the header)
-    std::optional<at::Device> destination;
-    for (auto* scope = current_arrival; scope && !destination; scope = scope->previous_)
-        for (const auto& [impl, device] : scope->arrivals_)
-            if (impl == t.unsafeGetTensorImpl()) { destination = device; break; }
+    auto destination = PlanInputArrival::arrival_of(t);
     if (!destination && t.is_cpu()) destination = at::Device(at::kCUDA);   // (a CPU-prepared input)
     // (moved: a card's tensor arrives contiguous; a host tensor keeps a dense layout, else row-major)
     if (destination && *destination != t.device() && (t.is_cuda() || !t.is_non_overlapping_and_dense())) return layout;
@@ -422,9 +426,11 @@ at::Tensor meta_input(const at::Tensor& like, const Shape& sizes) {
         throw std::logic_error("plan: a declared input shape does not match the job's tensor");
     const auto options = like.options().device(at::kMeta);
     const auto layout = input_layout(like);
-    // (the input's own storage: made at its sizes, which only what the trace does with it reads, C2)
-    const auto noted = [](at::Tensor t) {
-        if (auto* trace = PlanTrace::active()) trace->note_input(t);
+    // (the input's own storage: made at its sizes, which only what the trace does with it reads, C2; a host
+    //  tensor that is no stage input is CPU-prepared, the stage's own upload: E41)
+    const bool prepared = like.is_cpu() && !PlanInputArrival::arrival_of(like);
+    const auto noted = [prepared](at::Tensor t) {
+        if (auto* trace = PlanTrace::active()) trace->note_input(t, prepared);
         return t;
     };
     if (layout.contiguous) return noted(empty(sizes, options));

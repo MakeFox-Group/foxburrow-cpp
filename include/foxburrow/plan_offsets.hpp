@@ -77,8 +77,10 @@ struct OffsetPlan {
     // trailing free's or a never-freed one's) of a site that is no stage input: each is made before the program's
     // last own op and freed after it, so all are alive at once there, and this sum is their peak. The run's kept
     // class (the arena's PoolClass::Kept, the same instances at their aligned bytes) is judged against it, and a
-    // served plan is funded it beside its region. (An input site's instances are the stage's inputs, funded as
-    // input_copy_bytes, filed Input at run.)
+    // served plan is funded it beside its region. (A stage input's site's instances are its inputs, funded as
+    // input_copy_bytes, filed Input at run. A CPU-prepared input's -- ProgramSite::prepared, the stage's own upload,
+    // which no input_copy_bytes holds -- are the stage's own: counted here, filed Kept at run. E41: counted as a
+    // stage input's, a served SDXL img2img encode kept its 20.25 MiB picture to its end unfunded.)
     std::size_t kept_to_end = 0;
     // the bytes of the home classes that stand for several instances (one block alive from the first making to the
     // last free), and how many such classes
@@ -272,6 +274,9 @@ public:
     // Whether the last match() consumed an input site (an offset or one kept to the stage's end); reset by every
     // match() and unmatch().
     bool last_match_input() const noexcept { return last_match_input_; }
+    // Whether that input site is a CPU-prepared input's (ProgramSite::prepared: kept to the end, the stage's kept
+    // bytes, E41); reset with it.
+    bool last_match_prepared() const noexcept { return last_match_prepared_; }
     // Undoes the last match(), when nothing walked since: the arena found its range live, so the allocation is
     // one the program does not make (a CUDA kernel's own workspace -- a reduction's buffer and semaphores, which
     // the Meta trace never allocates -- made while the op's output lives), and the planned instance is still to
@@ -365,7 +370,7 @@ private:
     // the run's own, its allocations the pool's; when it ends the walk resumes where it was.
     std::uint32_t nest_ = 0;
     std::uint32_t last_site_ = 0;
-    bool last_match_input_ = false;
+    bool last_match_input_ = false, last_match_prepared_ = false;
     // (the last match, for unmatch(): the frame it moved, where that frame stood, the instances it passed, the
     //  site matched before it; cleared by any walk)
     struct Undo {

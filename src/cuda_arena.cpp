@@ -3934,21 +3934,25 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
                 shadowed = r.shadow_pending;   // (a shadow placement's retry: still that placement)
                 arrived = input;   // (an input's retry: still an arrival, never run-only)
-                t_pool_class = input ? PoolClass::Input : r.unserved_class;
+                t_pool_class = r.unserved_class;   // (every pending match's: an input's Input, unless Kept, E41)
             } else if (const auto at = r.cursor->match(aligned, input); !at) {
                 // (an op kept to the stage's end was consumed: its retry must not take the next op)
                 if (r.cursor->to_end() != to_end_before) {
                     r.unserved = aligned;
                     r.unserved_input = input;
-                    // (kept to the end; an input site's instance outside an Input scope is still an arrival: the
-                    //  stage's input, input_copy_bytes, never the plan's kept_to_end)
+                    // (kept to the end; an input site's instance outside an Input scope is still an arrival: a
+                    //  stage input's is input_copy_bytes, never the plan's kept_to_end. A CPU-prepared input's is
+                    //  the stage's own upload, which kept_to_end holds: Kept, arriving or not, E41)
                     const bool unscoped = !input && r.cursor->last_match_input();
-                    r.unserved_class = input || unscoped ? PoolClass::Input : PoolClass::Kept;
+                    r.unserved_class = r.cursor->last_match_prepared() ? PoolClass::Kept
+                                     : input || unscoped                ? PoolClass::Input
+                                                                        : PoolClass::Kept;
                     t_pool_class = r.unserved_class;
                     if (unscoped) ++r.counts.unscoped_inputs;
                     if (input) ++r.counts.to_end_inputs;   // (E38: a to_end site an arrival took, never run-only)
+                } else if (input) {
+                    t_pool_class = PoolClass::Input;   // (an arrival no site of its size takes: input_copy_bytes)
                 }
-                if (input) t_pool_class = PoolClass::Input;   // (an arriving input: input_copy_bytes)
                 // (an input -- its site kept to the stage's end, or none of its size here: data the stage receives,
                 //  the pool's, never run-only)
                 arrived = input;

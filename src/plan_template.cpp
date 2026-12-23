@@ -825,6 +825,7 @@ private:
                     if (a.maker < trace_.names().size()) site.maker = trace_.names()[a.maker];
                     if (a.use >= 0) site.maker += "/" + trace_.uses()[a.use].kind;
                     site.input = a.input;
+                    site.prepared = a.prepared;
                     p_.sites.push_back(std::move(site));
                     p_.bodies[body].push_back({ProgramOp::Kind::Alloc, static_cast<std::uint32_t>(p_.sites.size() - 1)});
                     break;

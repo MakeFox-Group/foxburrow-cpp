@@ -839,7 +839,8 @@ std::string encode_variant(const PlanVariant& v) {
     w.list(p.bodies, [&](const std::vector<ProgramOp>& body) {
         w.list(body, [&](const ProgramOp& op) { w.u64(static_cast<std::uint64_t>(op.kind)); w.u64(op.a); });
     });
-    w.list(p.sites, [&](const ProgramSite& s) { w.u64(s.bytes); w.u64(s.sim); w.u64(s.use); w.u64(s.workspace); w.u64(s.input); });
+    w.list(p.sites, [&](const ProgramSite& s) { w.u64(s.bytes); w.u64(s.sim); w.u64(s.use); w.u64(s.workspace);
+                                                 w.u64(s.input ? (s.prepared ? 2 : 1) : 0); });
     w.list(p.refs, [&](const ProgramRef& r) {
         w.u64(r.shared);
         w.u64(r.ordinal);
@@ -947,9 +948,10 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
         ProgramSite s;
         s.bytes = r.u32(); s.sim = r.u32(); s.use = r.u32(); s.workspace = r.u32();
         const auto input = r.u64();
-        // (a stage input's storage is an allocation, never an operator's workspace)
-        if (input > 1 || (input && s.use != kNoIndex)) throw std::runtime_error("plan store: a site's input flag");
+        // (a stage input's storage is an allocation, never an operator's workspace; 2: a CPU-prepared one, E41)
+        if (input > 2 || (input && s.use != kNoIndex)) throw std::runtime_error("plan store: a site's input flag");
         s.input = input != 0;
+        s.prepared = input == 2;
         p.sites.push_back(s);
     });
     r.list([&] {

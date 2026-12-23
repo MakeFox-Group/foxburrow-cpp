@@ -125,6 +125,7 @@ struct TraceAllocation {
     bool explained = false;
     bool freed = false;
     bool input = false;           // a stage input's own storage (fb::meta_input): its sizes are not read by it
+    bool prepared = false;        // that input CPU-prepared: no stage input, the stage's own upload (E41)
 };
 
 // A library operator's use (§5.3): its kind, its geometry as Dims, its flags. Evaluation prepares the
@@ -239,7 +240,9 @@ public:
     void note_workspace(std::uint32_t allocation);
     // fb::meta_input calls this with the input it built: making an input at its sizes is not reading them
     // (design C2: an input's symbol must be read by what the trace does with it).
-    void note_input(const at::Tensor& input);
+    // `prepared`: the input is CPU-prepared (no stage input: fb::prepared_input / fb::arriving_input upload it
+    // inside the stage, so its bytes are the stage's own, never input_copy_bytes: E41).
+    void note_input(const at::Tensor& input, bool prepared);
 
     // Repeats and regions (§5.2a), opened by fb::plan_repeat / fb::plan_region.
     std::uint32_t begin_repeat(std::string name, const Dim& count);

@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -134,6 +135,9 @@ public:
     PlanInputArrival& operator=(const PlanInputArrival&) = delete;
     // The thread's innermost one, if any.
     static const PlanInputArrival* current() noexcept;
+    // Where `t` arrives as a stage input, from this thread's boundaries (innermost first); none: no stage input
+    // (a host tensor so is CPU-prepared: input_layout, meta_input).
+    static std::optional<at::Device> arrival_of(const at::Tensor& t);
     // While alive, `arrival` (may be null) and those around it are this thread's: a plan-pool thread answering
     // one of the asking thread's requests (plan::plan_each) reads the asker's stage boundary, which outlives it.
     class Carried {
@@ -148,7 +152,6 @@ public:
 private:
     std::vector<std::pair<const void*, at::Device>> arrivals_;
     const PlanInputArrival* previous_;
-    friend InputLayout input_layout(const at::Tensor& t);
 };
 InputLayout input_layout(const at::Tensor& t);
 // A plan's input: a Meta tensor of `like`'s dtype whose sizes are `sizes` (the job's symbols inside a trace)

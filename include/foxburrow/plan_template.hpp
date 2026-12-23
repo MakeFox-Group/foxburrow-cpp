@@ -121,6 +121,13 @@ struct ProgramSite {               // one allocation of a body
     // with the variant (it was not: a variant read from the store then counted such a symbol as read, wrote
     // its value into the memo key where a fresh one writes `*`, and so missed the memo after every restart).
     bool input = false;
+    // (E41) that input CPU-prepared -- no stage input (Stage::input_device), uploaded by the stage itself
+    // (fb::prepared_input, fb::arriving_input) -- so input_copy_bytes does not hold it: kept to the stage's end it
+    // is the stage's own kept bytes (OffsetPlan::kept_to_end), a stage input's are its input copies'.
+    bool prepared = false;
+    // Whether its instances kept to the stage's end are the stage's own (OffsetPlan::kept_to_end): every site
+    // but a stage input's.
+    bool kept_own() const noexcept { return !input || prepared; }
 };
 
 // Where an allocation freed by a Free is, relative to the free (§5.2a's "lined up" rule, generalised):

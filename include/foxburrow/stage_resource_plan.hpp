@@ -148,6 +148,15 @@ struct StageResourcePlan {
     // never splits a block otherwise ends up holding a full set per shape
     // whenever a smaller shape happens to run first.
     std::vector<std::size_t> workspace_prewarm;
+    // E40: every block the plan's pool simulation grew, at the end of a training segment's replay (its captured
+    // graphs' pool, or its workspace pool): what the stage's real pool is compared with at the segment's end, the
+    // two named block by block when the real one outgrew it. Set only by replay_training_plan, after any answer, so
+    // never stored or compared (plan_store, settle); empty for every other plan.
+    std::vector<std::size_t> simulated_pool;
+    // E39: the plan system's word for the answer this plan came from (plan_stage's [plan] outcome: memo, template,
+    // template+verify, trace, ...), said on the stage's [stage-plan] line so a stage that outgrows its plan names
+    // the answer it ran on. Empty for a plan built outside plan_stage; never stored or compared.
+    std::string answer;
     // E23 step 9: where this stage's static offsets come from (plan_offsets.hpp: the answer's variant, bindings,
     // card and simulation), set by the plan cache on an answer a variant evaluated; null for every other plan, and
     // dropped where plans are combined into one stage (one simulation no longer describes its run). The execution

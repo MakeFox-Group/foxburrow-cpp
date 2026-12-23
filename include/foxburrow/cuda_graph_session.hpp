@@ -40,6 +40,8 @@ public:
     // (the arena maps no memory while one is in progress), so work is ready
     // to be captured once running it in the pool leaves this unchanged.
     std::size_t pool_block_count() const noexcept;
+    // Diagnostic: the sizes of those blocks (E40: the segment's real pool, against its plan's simulated one).
+    std::vector<std::size_t> pool_block_sizes() const;
     // Runs `work` on the capture stream with this thread's allocations taken
     // from the session's pool: operator-by-operator work that shares storage
     // with the captured graphs, or tensors the graphs read that must live as

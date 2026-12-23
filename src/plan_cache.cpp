@@ -1614,6 +1614,7 @@ namespace {
 // before is counted in `probes`), `logged` once its [plan] line has counted its outcome word.
 struct PlanEnd {
     bool counted = false, logged = false;
+    std::string outcome;   // (E39: the word the [plan] line said, for the plans' `answer`)
 };
 
 // The word a request that ended in `e` is counted under (E28 audits 2-5): what its caller recovers from is
@@ -1655,6 +1656,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         //  unremembered recursion is decided by its own plan_stage, and again here: a plan served already is skipped,
         //  one in shadow decided again from the same proof, idempotent)
         auto plans = plan_stage_counted(request, end);
+        // (E39; a probe's unremembered recursion said its own, and this request's line none)
+        if (!end.outcome.empty())
+            for (auto& plan : plans) plan.answer = end.outcome;
         serve_proven(plans);
         return plans;
     } catch (const std::exception& e) {
@@ -1724,6 +1728,7 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
         if (probe) evaluated += " probe=1";
         cache.count_outcome(request, outcome, probe != nullptr);
         end.logged = true;   // (after the count: a throw before it is counted by plan_stage, one after it is not)
+        end.outcome = outcome;
         // (a sweep's answers, never remembered, are its caller's to summarise: the tagger seat's thousands)
         // (a template evaluation over the 2 ms bar is said, whatever the stage's whole time)
         if ((outcome == "memo" || outcome == "template" || outcome == "exact-memo" || outcome == "book" ||

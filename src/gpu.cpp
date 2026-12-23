@@ -32,6 +32,7 @@
 #include <cuda_runtime.h>
 #include <nvml.h>
 #include "foxburrow/runtime_tuning.hpp"
+#include "foxburrow/plan_offsets.hpp"   // [stage-plan]'s served= (StageOffsetsSource::serve)
 #include <filesystem>
 
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -1580,7 +1581,7 @@ bool Gpu::try_claim_stage(const Stage& stage, WorkClass work,
                          "shared_weight_mib={:.3f} initial_h2d_mib={:.3f} "
                          "forward_h2d_mib={:.3f} forwards={} compute_reference={} "
                          "demand_h2d_ms={:.3f} producer_wait_ms={:.3f} demand_consumers={} "
-                         "demand_minimum_forward_bound={}",
+                         "demand_minimum_forward_bound={} answer={} served={}",
                          stage.job_id(), stage.id(), stage.op_tag(), cuda_index_,
                          committed.representation, committed.tile_width,
                          committed.tile_height, committed.tile_frames, committed.tile_batch,
@@ -1594,7 +1595,9 @@ bool Gpu::try_claim_stage(const Stage& stage, WorkClass work,
                          committed.h2d_bytes_per_forward / (1024.0 * 1024.0),
                          committed.forward_count, committed.compute_reference,
                          selection->demand_h2d_ms, selection->producer_wait_ms,
-                         selection->demand_consumers, selection->demand_minimum_forward_bound);
+                         selection->demand_consumers, selection->demand_minimum_forward_bound,
+                         committed.answer.empty() ? std::string_view("-") : std::string_view(committed.answer),
+                         committed.offsets && committed.offsets->serve);
             // A baked model's use, under the label its residency carries: placement's heat and the
             // eviction market's demand both look it up by that label, and the claim only ever
             // recorded the bare checkpoint. Once per job, at its first claimed stage that carries

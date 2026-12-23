@@ -433,6 +433,10 @@ std::size_t CudaGraphSession::pool_block_count() const noexcept {
     return impl_->arena.pool_block_count(impl_->pool);
 }
 
+std::vector<std::size_t> CudaGraphSession::pool_block_sizes() const {
+    return impl_->arena.pool_block_sizes(impl_->pool);
+}
+
 std::size_t CudaGraphSession::graph_count() const noexcept {
     return impl_->earlier.size() + (impl_->ended ? 1 : 0);
 }

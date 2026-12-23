@@ -71,6 +71,7 @@
 #include <deque>
 #include <fstream>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <set>
 #include <thread>
@@ -1729,10 +1730,24 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
         report_step(index + 1 - begin, end - begin);   // of the whole segment, a resumed one included
     }
 
-    if (training_tuning().pool_trace)
-        if (const auto& owner = fb::ExecutionScope::current())
-            if (auto* arena = fb::FbCudaAllocator::instance().arena(device.index()))
-                log_pool_histogram("stage", job.id(), begin, end, arena->execution_pool_block_sizes(*owner));
+    {
+        // E40: the segment's real pool -- the captured steps' pool when it ran in one, else its workspace pool --
+        // against the plan's simulation of it, both named block by block when the real one outgrew it (every
+        // segment under [training] pool_trace).
+        std::vector<std::size_t> real;
+        if (session) real = session->pool_block_sizes();
+        else if (const auto& owner = fb::ExecutionScope::current())
+            if (auto* pools = fb::FbCudaAllocator::instance().arena(device.index()))
+                real = pools->execution_pool_block_sizes(*owner);
+        const auto plan = StageResourcePlanScope::current();
+        const auto bytes = [](const std::vector<std::size_t>& sizes) {
+            return std::accumulate(sizes.begin(), sizes.end(), std::size_t{0});
+        };
+        if (training_tuning().pool_trace || (plan && bytes(real) > bytes(plan->simulated_pool))) {
+            log_pool_histogram(session ? "stage-graph" : "stage", job.id(), begin, end, real);
+            if (plan) log_pool_histogram(session ? "plan-graph" : "plan", job.id(), begin, end, plan->simulated_pool);
+        }
+    }
 
     commit();
     // (a segment that ends with an epoch: that epoch's LoRA)
@@ -2945,6 +2960,8 @@ void replay_training_plan(const TrainDataset& dataset, int begin, int end,
         }
         replayed += variants;
     });
+    // (E40: the whole simulated pool, for the stage to compare its real one with)
+    plan.simulated_pool = current_meta_pool_slot_sizes();
     if (training_tuning().pool_trace) {
         // Free slots only: the state vectors hold theirs for the whole stage.
         const auto pool = current_meta_pool_state();
@@ -4594,7 +4611,7 @@ public:
             components.record_gradients = true;
             components.resident_only = true;
             std::size_t graph_driver = 0;
-            std::vector<std::size_t> prewarm;
+            std::vector<std::size_t> prewarm, simulated;
             components.body = [&](AnimaPipeline& pipeline, torch::Tensor&, AnimaPipeline::InpaintConditioning&) {
                 train::CheckpointingScope checkpointing(checkpoint);
                 MicroBatchScope micro_batches(micro);
@@ -4642,6 +4659,7 @@ public:
                                      llm && longest != most_padded ? 2 : 1);
                 graph_driver = MetaOperatorPlanningScope::current()->plan().external_bytes;
                 prewarm = MetaOperatorPlanningScope::current()->plan().workspace_prewarm;
+                simulated = MetaOperatorPlanningScope::current()->plan().simulated_pool;
             };
             auto plans = AnimaPipeline::component_plans(*this, card, request, 0, 0, components);
             for (auto& plan : plans) {
@@ -4660,6 +4678,7 @@ public:
                 }
                 plan.external_bytes = graph_driver;
                 plan.workspace_prewarm = prewarm;
+                plan.simulated_pool = simulated;
                 plan.forward_count = static_cast<std::uint64_t>(std::max(1, end_ - begin_));
                 alternatives.push_back(std::move(plan));
             }

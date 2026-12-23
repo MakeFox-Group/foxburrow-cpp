@@ -741,6 +741,9 @@ public:
     // How many blocks a private pool holds (live or cached). A pool that held
     // the same number before and after some work did not grow for it.
     [[nodiscard]] std::size_t pool_block_count(PoolId id) const noexcept;
+    // Diagnostic: the sizes of the blocks a private pool holds right now (live and cached, or live only).
+    // Empty for a pool the arena does not hold.
+    [[nodiscard]] std::vector<std::size_t> pool_block_sizes(PoolId id, bool live_only = false) const;
     // How many private pools the arena holds (in use, or finished and not
     // yet retired). It stays near the number of stages running: one that
     // climbs with uptime is pools that are never erased, and every pool free
@@ -1869,6 +1872,7 @@ private:
     RegionReport release_region_locked_(StageRegion& region) noexcept;
     void drain_pool_caches_locked_() noexcept;
     bool free_pool_block_locked_(std::uintptr_t base) noexcept;
+    [[nodiscard]] std::vector<std::size_t> pool_block_sizes_locked_(PoolId id, bool live_only) const;
     // Call before setting block.cached: enters the block in its pool's reuse
     // index unless it is already cached (and so already indexed).
     void index_cached_block_locked_(PrivatePool& pool, const PoolBlock& block) noexcept;

@@ -2646,6 +2646,11 @@ bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& 
     return false;
 }
 
+template <class F> void VmmSpace::for_each_granule_(std::uintptr_t base, std::size_t bytes, F&& f) const {
+    for (auto va = base & ~(gran_ - 1); va < align_up_(base + bytes, gran_); va += gran_)
+        f(static_cast<std::size_t>(gindex_(va)));
+}
+
 bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
                                  std::optional<ExecutionKind> requested_kind, bool quiet) noexcept {
     // (whatever refuses below, the cause reported is this call's own; a funded span leaves the thread's last
@@ -2692,19 +2697,20 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
     usage->bytes[index] += span.bytes;
     note_usage_peak_locked_(key);
     funded_span_bytes_.bytes[index] += span.bytes;
-    for (auto va = span.base & ~(gran_ - 1); va < align_up_(span.end(), gran_); va += gran_) {
-        auto& granule = granules_[static_cast<std::size_t>(gindex_(va))];
-        if (granule.funding_refs++ == 0) funded_granule_bytes_[index] += gran_;
-    }
+    for_each_granule_(span.base, span.bytes, [&](std::size_t g) {
+        if (granules_[g].funding_refs++ == 0) funded_granule_bytes_[index] += gran_;
+    });
+    note_slack_peak_locked_();   // (E37: after the charge, so a refused span's slack is in the peak too)
     // Recheck the actual selected VA, including its edge granules, while
     // the same mutex still excludes every other admission/allocation.
     if (const auto held = execution_held_locked_(); held > budget()) {
         // Refused after the charge: this span's edge granules, or another
         // population's granule floor, took held past the budget.
-        // (E37: the holders of this band's granule slack, read before the refund drops this span from them;
+        // (E37: the holders of both bands' granule slack -- either band's floor can be the cause -- read before
+        //  the refund drops this span from them;
         //  the record is this thread's, so the line logged here or the ladder's final one carries it)
         std::string slack;
-        try { slack = granule_slack_locked_(index); } catch (...) {}
+        try { slack = granule_slack_locked_(); } catch (...) {}
         refuse_execution_locked_("funding the span and its edge granules passes the budget", owner, index,
                                  span.bytes, held, quiet, std::move(slack));
         refund_span_locked_(span.base);
@@ -2768,12 +2774,13 @@ void VmmSpace::refund_span_locked_(std::uintptr_t base) noexcept {
     }
     assert(funded_span_bytes_.bytes[kind] >= span.bytes);
     funded_span_bytes_.bytes[kind] -= span.bytes;
-    for (auto va = base & ~(gran_ - 1); va < align_up_(base + span.bytes, gran_); va += gran_) {
-        auto& granule = granules_[static_cast<std::size_t>(gindex_(va))];
+    for_each_granule_(base, span.bytes, [&](std::size_t g) {
+        auto& granule = granules_[g];
         assert(granule.funding_refs != 0);
         if (--granule.funding_refs == 0) funded_granule_bytes_[kind] -= gran_;
-    }
+    });
     funded_spans_.erase(found);
+    note_slack_peak_locked_();   // (a refund raises the slack when its granules stay funded by a neighbour)
 }
 
 void VmmSpace::refund_settled_span_locked_(Span span) noexcept {
@@ -2854,37 +2861,52 @@ void VmmSpace::note_usage_peak_locked_(const std::string& owner) noexcept {
     if (claim == execution_claims_.end() || usage == execution_usage_.end()) return;
     for (std::size_t k = 0; k < usage->second.bytes.size(); ++k)
         claim->second.peak.bytes[k] = std::max(claim->second.peak.bytes[k], usage->second.bytes[k]);
+}
+
+void VmmSpace::note_slack_peak_locked_() noexcept {
     for (std::size_t k = 0; k < funded_granule_bytes_.size(); ++k) {
         const auto slack = funded_granule_bytes_[k] - std::min(funded_granule_bytes_[k], funded_span_bytes_.bytes[k]);
-        claim->second.slack_peak[k] = std::max(claim->second.slack_peak[k], slack);
+        for (auto& [name, claim] : execution_claims_) {
+            (void)name;
+            claim.slack_peak[k] = std::max(claim.slack_peak[k], slack);
+        }
     }
 }
 
-std::string VmmSpace::granule_slack_locked_(std::size_t kind) const {
-    struct Holder { double slack = 0; std::size_t spans = 0, bytes = 0; };
-    std::map<std::string, Holder> by;
-    for (const auto& [base, span] : funded_spans_) {
-        if (static_cast<std::size_t>(span.kind) != kind) continue;
-        double share = 0;
-        for (auto va = base & ~(gran_ - 1); va < align_up_(base + span.bytes, gran_); va += gran_) {
-            const auto refs = granules_[static_cast<std::size_t>(gindex_(va))].funding_refs;
-            share += static_cast<double>(gran_) / static_cast<double>(refs ? refs : 1);
+std::string VmmSpace::granule_slack_locked_() const {
+    const auto now = std::chrono::steady_clock::now();
+    if (!slack_text_.empty() && now - slack_at_ < std::chrono::seconds(1)) return slack_text_ + " (under 1 s old)";
+    // (signed: a span sharing its granules can hold less than its bytes' worth of them)
+    struct Holder { long long slack = 0; std::size_t spans = 0, bytes = 0; };
+    static constexpr const char* kBands[] = {"durable", "workspace"};
+    std::string out;
+    for (std::size_t kind = 0; kind != funded_granule_bytes_.size(); ++kind) {
+        std::map<std::string, Holder> by;
+        for (const auto& [base, span] : funded_spans_) {
+            if (static_cast<std::size_t>(span.kind) != kind) continue;
+            std::size_t share = 0;
+            for_each_granule_(base, span.bytes, [&](std::size_t g) {
+                share += gran_ / (granules_[g].funding_refs ? granules_[g].funding_refs : 1);
+            });
+            auto& h = by[(span.owner ? *span.owner : std::string("-")) + " " +
+                         (span.resource.empty() ? std::string("-") : span.resource)];
+            h.slack += static_cast<long long>(share) - static_cast<long long>(span.bytes);
+            ++h.spans;
+            h.bytes += span.bytes;
         }
-        auto& h = by[(span.owner ? *span.owner : std::string("-")) + " " +
-                     (span.resource.empty() ? std::string("-") : span.resource)];
-        h.slack += share - static_cast<double>(span.bytes);
-        ++h.spans;
-        h.bytes += span.bytes;
+        std::vector<std::pair<std::string, Holder>> sorted(by.begin(), by.end());
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const auto& a, const auto& b) { return a.second.slack > b.second.slack; });
+        out += fmt::format("{}{} [", kind ? "; " : "", kBands[kind]);
+        for (std::size_t i = 0; i < sorted.size() && i < 8; ++i)
+            out += fmt::format("{}{}: {} span(s) {:.1f} MiB, slack {:.1f} MiB", i ? ", " : "", sorted[i].first,
+                               sorted[i].second.spans, static_cast<double>(sorted[i].second.bytes) / 1048576.0,
+                               static_cast<double>(sorted[i].second.slack) / 1048576.0);
+        out += fmt::format("] of {} holder(s)", sorted.size());
     }
-    std::vector<std::pair<std::string, Holder>> sorted(by.begin(), by.end());
-    std::sort(sorted.begin(), sorted.end(),
-              [](const auto& a, const auto& b) { return a.second.slack > b.second.slack; });
-    std::string out = "[";
-    for (std::size_t i = 0; i < sorted.size() && i < 8; ++i)
-        out += fmt::format("{}{}: {} span(s) {:.1f} MiB, slack {:.1f} MiB", i ? ", " : "", sorted[i].first,
-                           sorted[i].second.spans, static_cast<double>(sorted[i].second.bytes) / 1048576.0,
-                           sorted[i].second.slack / 1048576.0);
-    return out + fmt::format("] of {} holder(s)", sorted.size());
+    slack_text_ = out;
+    slack_at_ = now;
+    return out;
 }
 
 void VmmSpace::release_execution(const std::string& owner) noexcept {

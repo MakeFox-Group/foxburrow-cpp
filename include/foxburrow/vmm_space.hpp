@@ -1045,9 +1045,16 @@ private:
     std::uint64_t next_span_id_ = 0;
     [[nodiscard]] ExecutionBudget execution_remaining_locked_(const ExecutionClaim& claim) const noexcept;
     void note_usage_peak_locked_(const std::string& owner) noexcept;
-    // E37: who holds a band's granule slack -- each funded span's share of the granules it covers (a granule
-    // funded by n spans split n ways) less its bytes, summed per owner and resource, the largest first.
-    [[nodiscard]] std::string granule_slack_locked_(std::size_t kind) const;
+    // E37: the card's granule slack per band (granules its funded spans cover less those spans' bytes) taken into
+    // every open claim's slack_peak; after each charge and each refund, the two moves that change it.
+    void note_slack_peak_locked_() noexcept;
+    // E37: who holds each band's granule slack -- every funded span's share of the granules it covers (a granule
+    // funded by n spans split n ways) less its bytes, summed per owner and resource, the largest first; the span
+    // just charged included. Built at most once a second a card (a refusal ladder's probes reuse it).
+    [[nodiscard]] std::string granule_slack_locked_() const;
+    // Calls f(index) with the granules_ index of every granule [base, base + bytes) covers, a span inside this
+    // space: the one walk funding, refunds and E37 share (defined in vmm_space.cpp, its only user).
+    template <class F> void for_each_granule_(std::uintptr_t base, std::size_t bytes, F&& f) const;
     [[nodiscard]] std::size_t execution_held_locked_(const ExecutionClaim* candidate = nullptr,
         const std::vector<std::shared_ptr<const std::string>>* completed = nullptr) const noexcept;
     bool prepare_execution_claim_locked_(ExecutionClaim& claim,
@@ -1075,6 +1082,9 @@ private:
     // past its budget refuses every allocation, so one line a second, with
     // the count of refusals since the last.
     mutable std::chrono::steady_clock::time_point last_refusal_log_{};
+    // granule_slack_locked_'s pace (guarded by mu_): its last text and when it was built.
+    mutable std::string slack_text_;
+    mutable std::chrono::steady_clock::time_point slack_at_{};
     mutable std::size_t refusals_unlogged_ = 0;
 
     std::atomic<DeferredRelease*> deferred_releases_{nullptr};

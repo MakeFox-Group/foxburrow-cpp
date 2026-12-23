@@ -3446,6 +3446,18 @@ kept term, judged and funded; every input-class peak left is a stage input's (ge
 6.5%, 2.8%; moss_vae_decode 0.8%, 0.7%; vae_decode 10.2%, 1.1%; vae_encode 11.2%, 0.7%; rrdb 11.8%, 0.5%;
 denoise_base 0.0%, 0.4%. Template answer share: moss_dit_sample 98%, moss_text_encode 68%, moss_vae_decode 55%,
 vae_decode 58%, vae_encode 57%, rrdb 57%, denoise_base 50%. Items 5 and 9 OPEN (a cold store again; read as it fills).
+**P3 READING 12-23 16:2x (ef182a4e, 3.5 h since 13:30).** GET /plan: settle_checks 15,472, differences 0, refusals
+0, errors 0. 0 discards on every op (31 ops), 0 undeclared, 2,509 regions served, 0 overdrawn, 0 plan-proof, 0
+[plan] warnings or errors, 0 [error] lines, 0 overdrafts. E38: run_verify_answers 271, run_verified 168, misses 0,
+unsettled 0. E39 answer field: memo<trace 1,384, memo<template+check 1,336, memo<template 1,217, none 1,159,
+memo<template+verify 412, memo<template+run-verify 167, book 3. E41: sdxl vae_encode 279 offsets runs, 125 served,
+0 overdrawn (input peak 0.0 on all; the prepared picture rides in declared kept). E37: 5,761 execution-fit lines,
+granule slack at most 70.5 MiB, 0 overdrafts. Keys (disk store): 2,029; moss_dit_sample 79 (50 at 14:2x),
+moss_text_encode 44 (38). R3 / full / runs per hour (h-2, h-1, h0 partial): moss_dit_sample 5.3%, 4.8%, 7.4%;
+moss_text_encode 2.9%, 3.7%, 2.5%; moss_vae_decode 0.7%, 0.2%, 0.7%; vae_decode 1.1%, 0.4%, 0.5%; vae_encode 0.7%,
+0.5%, 0.7%; rrdb 0.6%, 0.1%, 0.6%. Template answer share: moss_dit_sample 98%, moss_text_encode 76%, moss_vae_decode
+59%, vae_decode 62%, vae_encode 59%, rrdb 60%. Items 5 and 9 OPEN: their keys still grow (moss_dit_sample +29 in
+two hours), so R3 traces are new shapes, not repeats; read again as the key growth flattens.
 **DEPLOY 12-22 23:24:25 local: glucose on c3935a71 (E37's widened diagnostics after three audits: b919ff7f,
 6f98e7a8, dd9e8823, c3935a71). Boot clean: answering 23:24:38, 0 error lines. A refusal the granule floor decided
 (execution_held_locked_ with floor=false would have admitted it) and every claim's first overdraft on a band whose

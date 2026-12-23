@@ -3557,6 +3557,13 @@ bool Arena::trace_pool_growth(PoolId id, const std::vector<std::size_t>& sizes) 
     return true;
 }
 
+std::vector<std::size_t> Arena::traced_pool_growth(PoolId id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto pool = private_pools_.find(id);
+    return pool == private_pools_.end() ? std::vector<std::size_t>{}
+        : std::vector<std::size_t>(pool->second.traced_growth.begin(), pool->second.traced_growth.end());
+}
+
 std::vector<std::size_t> Arena::pool_block_sizes(PoolId id, bool live_only) const {
     std::lock_guard<std::mutex> lk(mu_);
     return pool_block_sizes_locked_(id, live_only);
@@ -4143,9 +4150,12 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 }
                 spdlog::info("[pool-growth] side=stage{} bytes={} fitting:{} stack:\n{}", traced ? " traced=1" : "",
                              bytes, held.empty() ? std::string(" none") : held, c10::get_backtrace(1, 40));
-                // (a traced size is done once said: a record that failed stays armed for its next growth)
                 if (traced) pool.traced_growth.erase(align_up(bytes));
-            } catch (...) {}
+            } catch (...) {
+                // (one attempt per traced size, under the arena's lock: a record that cannot be made is lost, and
+                //  the segment's end names the traced sizes never said -- Arena::traced_pool_growth)
+                if (traced) pool.traced_growth.erase(align_up(bytes));
+            }
         if (!pool.execution_workspace) lt = Lifetime::Pool;
     }
 

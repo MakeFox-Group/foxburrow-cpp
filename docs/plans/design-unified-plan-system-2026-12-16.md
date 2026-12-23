@@ -3871,6 +3871,11 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   FIXED, a graph segment's word replaces the last one's, only graph segments write it; LOW -- arming comes after
   the first on_card (the pool is made there): accepted, the warm-up and captures it reads all come after; NIT
   (the arming warning inside the swallowing catch): the file's pattern, accepted.
+  AUDIT 2 (2763de78): no medium or high; every LOW and NIT FIXED (next commit): a log that throws every time no
+  longer retries under the arena's lock on each growth (one attempt per size); the run's sizes are cleared first,
+  so a comparison that throws leaves nothing stale armed; the never-grown filter is a set, not a scan per block;
+  a segment whose armed sizes never grew says so (`[train-pool] side=traced-not-grown`, Arena::traced_pool_growth),
+  so a silent trace is not read as one that found nothing; <algorithm> included.
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

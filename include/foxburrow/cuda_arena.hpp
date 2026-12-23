@@ -748,6 +748,8 @@ public:
     // `id` is logged with its stack and the pool's blocks that could have served it, once per size -- exact sizes,
     // so a pool that grows thousands of blocks logs only the few asked for. False for a pool the arena does not hold.
     bool trace_pool_growth(PoolId id, const std::vector<std::size_t>& sizes);
+    // The sizes trace_pool_growth armed in pool `id` that no growth has said yet (ascending).
+    [[nodiscard]] std::vector<std::size_t> traced_pool_growth(PoolId id) const;
     // How many private pools the arena holds (in use, or finished and not
     // yet retired). It stays near the number of stages running: one that
     // climbs with uptime is pools that are never erased, and every pool free

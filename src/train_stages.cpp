@@ -61,6 +61,7 @@
 #include <torch/csrc/autograd/autograd.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -702,7 +703,9 @@ void write_preview(const TrainJob& job, const std::string& tag, int sample, int 
 // plan-graph (the replay's free slots, [training] pool_trace), stage or
 // stage-graph (the segment's real pool at its end), simulated (the plan's
 // whole simulated pool, StageResourcePlan::simulated_pool), unsimulated (the
-// real pool's blocks the simulation did not grow, E40).
+// real pool's blocks the simulation did not grow, E40), traced-not-grown (the
+// sizes an earlier segment found unsimulated that this one's pool never grew:
+// the trace armed for them said nothing).
 void log_pool_histogram(const char* side, const std::string& job, int begin, int end,
                         const std::vector<std::size_t>& sizes) {
     std::map<std::size_t, int> histogram;
@@ -1748,6 +1751,15 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
     // grow names both pools and the blocks it missed (every segment under [training] pool_trace). Before the
     // commit and with the session alive, so a diagnostic that cannot be made is lost, never the segment.
     try {
+        if (session) {
+            // (this graph segment's word replaces the last one's: cleared first, so a comparison that throws
+            //  leaves nothing stale armed)
+            std::lock_guard lock(run->mu);
+            run->unsimulated_pool.clear();
+        }
+        if (session)
+            if (const auto unsaid = session->traced_pool_growth(); !unsaid.empty())
+                log_pool_histogram("traced-not-grown", job.id(), begin, end, unsaid);
         std::vector<std::size_t> real;
         if (session) real = session->pool_block_sizes();
         else if (const auto& owner = fb::ExecutionScope::current())
@@ -1766,19 +1778,16 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
             if (plan) log_pool_histogram("simulated", job.id(), begin, end, plan->simulated_pool);
             log_pool_histogram("unsimulated", job.id(), begin, end, missed);
         }
-        if (session && plan) {
+        if (session && plan && !missed.empty()) {
             // (for the next segment's graph pool to trace: each size once, and only sizes the simulation never
             //  grew -- of a size it grew too, the first growth is one it planned, and which of them is the extra
-            //  no order says; this segment's word replaces the last one's, nothing when it missed nothing)
-            std::vector<std::size_t> untraced;
+            //  no order says)
+            const std::set<std::size_t> grown(plan->simulated_pool.begin(), plan->simulated_pool.end());
+            std::set<std::size_t> untraced;
             for (const auto size : missed)
-                if (std::find(plan->simulated_pool.begin(), plan->simulated_pool.end(), size) ==
-                    plan->simulated_pool.end())
-                    untraced.push_back(size);
-            std::sort(untraced.begin(), untraced.end());
-            untraced.erase(std::unique(untraced.begin(), untraced.end()), untraced.end());
+                if (!grown.contains(size)) untraced.insert(size);
             std::lock_guard lock(run->mu);
-            run->unsimulated_pool = std::move(untraced);
+            run->unsimulated_pool.assign(untraced.begin(), untraced.end());
         }
     } catch (...) {
         // (said, so a comparison that could not be made is not read as one that found nothing)

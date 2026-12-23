@@ -426,9 +426,13 @@ public:
     // ladder will retry; the ladder's final refusal is the one reported.
     AllocResult alloc(std::size_t bytes, Band band, const std::string& resource = {}, bool quiet = false) noexcept;
     // E37: the owning arena's frees awaiting their streams' events (Arena::pending_bytes_), given at each change;
-    // sampled into every open execution claim (pending_peak, the execution-fit line).
+    // the highest since the last sample is kept too, so a burst that drains between two charges still reaches
+    // every open execution claim (pending_peak, the execution-fit line). Lock-free: the arena calls it under its
+    // own mutex, never this space's.
     void note_pending_free_bytes(std::size_t bytes) noexcept {
         arena_pending_bytes_.store(bytes, std::memory_order_relaxed);
+        auto high = arena_pending_high_.load(std::memory_order_relaxed);
+        while (bytes > high && !arena_pending_high_.compare_exchange_weak(high, bytes, std::memory_order_relaxed)) {}
     }
     // Why this thread's latest execution-plan refusal was refused ("" if none), with what the card's commitment was
     // made of at that moment when the refusal was measured against it (E29: the ladder's attempts are quiet, so
@@ -1061,11 +1065,12 @@ private:
     void note_usage_peak_locked_(const std::string& owner) noexcept;
     // E37: the card's granule slack per band (granules its funded spans cover less those spans' bytes) and the
     // arena's pending frees, taken into every open claim's slack_peak and pending_peak; after each charge and each
-    // refund, the two moves that change the slack (the pending bytes are read as they stand then).
+    // refund (the two moves that change the slack), around a claim's opening and at its release. The pending
+    // figure is the highest since the previous sample (arena_pending_high_, reset to the current value by it).
     void note_claim_peaks_locked_() noexcept;
-    // E37: Arena::pending_bytes_, mirrored by note_pending_free_bytes (lock-free: the arena holds its own mutex,
-    // never this space's, when it changes)
-    std::atomic<std::size_t> arena_pending_bytes_{0};
+    // E37: Arena::pending_bytes_ as it stands and its highest since the last note_claim_peaks_locked_, both given by
+    // note_pending_free_bytes
+    std::atomic<std::size_t> arena_pending_bytes_{0}, arena_pending_high_{0};
     // E37: who holds each band's granule slack -- every funded span's share of the granules it covers (a granule
     // funded by n spans split n ways) less its bytes, summed per owner and resource, the largest first.
     [[nodiscard]] std::string granule_slack_locked_() const;

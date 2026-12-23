@@ -4979,7 +4979,7 @@ Span Arena::abandon() noexcept {
     slot_fences_.clear();   // vacate-fence events dropped unqueried, same rule
     event_pool_.clear();
     const std::size_t parked = pending_bytes_ + poisoned_bytes_;
-    pending_sub_locked_(pending_bytes_);
+    pending_sub_locked_(pending_bytes_);   // (to nothing: all of it, by value, mirrored like every change)
     poisoned_bytes_ = 0;
     // PROPAGATE (audit CRITICAL): without this the space still answers
     // initialised-and-healthy, and plan_fill/ensure_ring — which only

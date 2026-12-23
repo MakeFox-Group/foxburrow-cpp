@@ -3763,6 +3763,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the owner's spans' VA runs, the granules they touch, its retiring (fenced or vacant) spans and the card's pending
   frees. The 5,966 normal stages then show whether pending frees are ever large, and the next overdraft or slack
   peak shows whether they caused it.
+  AUDIT 94701b83 (Sonnet, 12-23): no CRITICAL/HIGH/MEDIUM (every pending_bytes_ write through the helpers, the
+  clamps kept, the mirror a relaxed store under the arena's mutex only, the walk on the first overdraft only). LOW
+  -- pending_peak sampled only at charges and refunds missed a burst that drained between them: FIXED, the space
+  keeps the highest value since its last sample (arena_pending_high_, a lock-free max at each change, exchanged
+  for the current value by note_claim_peaks_locked_), sampled also before a claim opens (the earlier high goes to
+  the claims already open) and at its release. NITs FIXED: the abandon reset's by-value subtraction commented;
+  the granule walk's reliance on funded_spans_'s base order said.
 - [x] **E38** (CLOSED 12-23 05:13: on 4cc01754, 3.7 h from cold, run_verify_answers 166, run_verified 107, misses 0,
   unsettled 0; moss_dit_sample 1.7 R3 a key against ~29 a key before E38, the recurrence on existing keys gone, R3
   following the new-key rate as the proof below asked; 0 discards, 0 settle differences in 11,222 checks, 0

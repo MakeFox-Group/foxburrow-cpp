@@ -3851,6 +3851,18 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   not be made left no trace: FIXED, warned (ede06b02); LOW -- exact size matching would be noisy if the arena
   rounded differently from the Meta pool: both align with the same rule (audit 1 verified), read on the first
   segment; NITs (an empty simulation is silent by design; answers never hold a comma) accepted, stated here.
+  FIRST READING (12-23 00:45-00:53, job 35758969 on ede06b02, SDXL LoRA, 3 captured shapes per segment, 10
+  segments, every one over its plan again): the real graph pool equals the simulation block for block (2,692
+  blocks, 6.82 GB) EXCEPT six 512 B blocks and ONE BLOCK PER CAPTURED SHAPE of exactly [level-1 tokens, 5120]
+  bf16 -- 41,943,040 B for 1024x1024 (4,096 tokens), 41,287,680 for 896x1152 (4,032), 40,468,480 for 832x1216
+  (3,952): the size of SDXL's 640-channel GEGLU projection output. How many stay is the capture order: largest
+  first leaves one (its block serves the smaller shapes, within pool_block_serves' 4x), ascending leaves all
+  three (segments 0..200: 1; 1000..1200: 3). So each shape's warm-up or capture asks one GEGLU-sized tensor the
+  Meta replay never asks. Which allocation it is the stack says: SELF-ARMING TRACE (written next) -- a segment
+  that finds unsimulated blocks leaves their sizes on the run (TrainRun::unsimulated_pool), and the next
+  segment's graph pool logs the first growth of each exact size with its stack and the blocks that could have
+  served it (Arena::trace_pool_growth: a pool's traced sizes, each once; CudaGraphSession forwards it). Exact
+  sizes in one pool: a handful of backtraces per job, never the 12-19 MOSS flood.
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

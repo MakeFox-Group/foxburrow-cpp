@@ -42,6 +42,9 @@ public:
     std::size_t pool_block_count() const noexcept;
     // Diagnostic: the sizes of those blocks (E40: the segment's real pool, against its plan's simulated one).
     std::vector<std::size_t> pool_block_sizes() const;
+    // Diagnostic (E40): Arena::trace_pool_growth on the session's pool. False before the pool exists (the first
+    // run_in_pool makes it).
+    bool trace_pool_growth(const std::vector<std::size_t>& sizes);
     // Runs `work` on the capture stream with this thread's allocations taken
     // from the session's pool: operator-by-operator work that shares storage
     // with the captured graphs, or tensors the graphs read that must live as

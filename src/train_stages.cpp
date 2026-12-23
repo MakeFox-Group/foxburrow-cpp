@@ -1490,6 +1490,17 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
         if (const auto plan = StageResourcePlanScope::current())
             prewarm_pool(plan->workspace_prewarm, at::TensorOptions().device(device));
     });
+    // E40: the sizes an earlier segment of this run found unsimulated, traced where this one grows them (the pool
+    // exists now; a diagnostic that cannot be armed is said, never the segment's failure).
+    if (session) try {
+        std::vector<std::size_t> traced;
+        {
+            std::lock_guard lock(run->mu);
+            traced = run->unsimulated_pool;
+        }
+        if (!traced.empty() && !session->trace_pool_growth(traced))
+            spdlog::warn("[train-pool] job={} the graph pool's growth could not be traced", job.id());
+    } catch (...) {}
     const int checkpointed = train::CheckpointingScope::period();
     // Driver memory for a graph, charged to this stage's execution so the
     // arena gives that much back to the driver. False when it cannot.
@@ -1754,6 +1765,13 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
             log_pool_histogram(session ? "stage-graph" : "stage", job.id(), begin, end, real);
             if (plan) log_pool_histogram("simulated", job.id(), begin, end, plan->simulated_pool);
             log_pool_histogram("unsimulated", job.id(), begin, end, missed);
+        }
+        if (!missed.empty()) {
+            // (each size once, for the next segment to trace)
+            std::sort(missed.begin(), missed.end());
+            missed.erase(std::unique(missed.begin(), missed.end()), missed.end());
+            std::lock_guard lock(run->mu);
+            run->unsimulated_pool = std::move(missed);
         }
     } catch (...) {
         // (said, so a comparison that could not be made is not read as one that found nothing)

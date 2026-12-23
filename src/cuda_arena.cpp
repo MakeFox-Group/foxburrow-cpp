@@ -3549,6 +3549,14 @@ std::vector<std::size_t> Arena::pool_block_sizes_locked_(PoolId id, bool live_on
     return sizes;
 }
 
+bool Arena::trace_pool_growth(PoolId id, const std::vector<std::size_t>& sizes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto pool = private_pools_.find(id);
+    if (pool == private_pools_.end()) return false;
+    for (const auto size : sizes) pool->second.traced_growth.insert(align_up(size));
+    return true;
+}
+
 std::vector<std::size_t> Arena::pool_block_sizes(PoolId id, bool live_only) const {
     std::lock_guard<std::mutex> lk(mu_);
     return pool_block_sizes_locked_(id, live_only);
@@ -4109,9 +4117,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 }
             return out;
         }
-        if (pool.execution_workspace)
-            if (const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
-                threshold && bytes >= threshold) try {
+        // (an execution pool's growths past [training] pool_trace's threshold, or a size this pool was asked to
+        //  trace, E40: once)
+        const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
+        const bool traced = !pool.traced_growth.empty() && pool.traced_growth.erase(align_up(bytes)) != 0;
+        if ((pool.execution_workspace && threshold && bytes >= threshold) || traced) try {
                 // Every block of the pool that holds the request, and why it could not serve it: a growth the
                 // plan's simulation (pool_simulation.hpp, the same rule) did not make is one of these. A block
                 // the reuse rule refuses (more than kPoolReuseRatio times the request) is listed as too-large.
@@ -4131,8 +4141,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                         : !block.cached ? "uncached" : "cached";
                     held += fmt::format(" {}:{}", block.span.bytes, state);
                 }
-                spdlog::info("[pool-growth] side=stage bytes={} fitting:{} stack:\n{}", bytes,
-                             held.empty() ? std::string(" none") : held, c10::get_backtrace(1, 40));
+                spdlog::info("[pool-growth] side=stage{} bytes={} fitting:{} stack:\n{}", traced ? " traced=1" : "",
+                             bytes, held.empty() ? std::string(" none") : held, c10::get_backtrace(1, 40));
             } catch (...) {}
         if (!pool.execution_workspace) lt = Lifetime::Pool;
     }

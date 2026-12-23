@@ -744,6 +744,10 @@ public:
     // Diagnostic: the sizes of the blocks a private pool holds right now (live and cached, or live only).
     // Empty for a pool the arena does not hold.
     [[nodiscard]] std::vector<std::size_t> pool_block_sizes(PoolId id, bool live_only = false) const;
+    // Diagnostic (E40): the next growth of a block of each of `sizes` (aligned as the pool carves them) in pool
+    // `id` is logged with its stack and the pool's blocks that could have served it, once per size -- exact sizes,
+    // so a pool that grows thousands of blocks logs only the few asked for. False for a pool the arena does not hold.
+    bool trace_pool_growth(PoolId id, const std::vector<std::size_t>& sizes);
     // How many private pools the arena holds (in use, or finished and not
     // yet retired). It stays near the number of stages running: one that
     // climbs with uptime is pools that are never erased, and every pool free
@@ -1744,6 +1748,9 @@ private:
         // stream. Unlike a graph pool, its dead blocks can retire while a
         // published output still owns another block from the same pool.
         bool execution_workspace = false;
+        // E40: block sizes (aligned) whose next growth in this pool is logged with its stack, each once
+        // (trace_pool_growth): a block a plan's simulation did not grow, named where the run asks for it.
+        std::set<std::size_t> traced_growth;
         std::set<std::uintptr_t> blocks;
         // Blocks that were cached when indexed, by size: where a reuse looks.
         // Candidates only -- the block's own state decides whether it is

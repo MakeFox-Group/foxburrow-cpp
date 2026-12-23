@@ -513,8 +513,11 @@ bool run_verifiable(const VariantState& s, const R3Gap& gap) {
     if (gap.empty() || (*gap.kind != TraceReason::R3SymbolRange && *gap.kind != TraceReason::R3DivisionEntry &&
                         *gap.kind != TraceReason::R3LoopCountClass))
         return false;
+    // (and no run-only peak in its clean runs, residual_max 0: the run's verdict counts any as a departure)
     const auto& proof = s.proof;
-    if (proof.runs < kRunVerifyRuns || proof.defective != 0 || proof.revoked || proof.run_misses != 0) return false;
+    if (proof.runs < kRunVerifyRuns || proof.defective != 0 || proof.revoked || proof.run_misses != 0 ||
+        proof.residual_max != 0)
+        return false;
     const auto& symbols = s.variant->pool().symbols();
     if (s.verified.size() != symbols.size()) return false;
     for (std::size_t k = 0; k < symbols.size(); ++k)
@@ -524,14 +527,26 @@ bool run_verifiable(const VariantState& s, const R3Gap& gap) {
 
 // E38: a remembered answer that left R3's gap to its run, whose variant has since had a run miss (or is gone): not
 // served again -- the job evaluates afresh, and its gap is traced. Takes the entry's lock.
+// The entry's state of `variant`: by address, or -- the entry forgotten and made again from the store meanwhile --
+// by its body's name. Null when the entry no longer holds it (discarded). With the entry's lock held.
+VariantState* state_of(TemplateEntry& entry, const std::shared_ptr<const PlanVariant>& variant) {
+    const auto* digest = variant->stored_digest();
+    for (auto& state : entry.variants) {
+        const auto* name = state.variant->stored_digest();
+        if (state.variant == variant || (digest && name && *name == *digest)) return &state;
+    }
+    return nullptr;
+}
+
+// (Plans already handed out -- a PlanBook's, a job's own -- keep their run_verify: their runs still settle, and a
+// miss only ends the variant's E38 answers.)
 bool run_verify_withdrawn(TemplateEntry& entry, const std::vector<StageResourcePlan>& plans) {
     if (plans.size() != 1 || !plans[0].offsets || !plans[0].offsets->run_verify) return false;
     const auto variant = plans[0].offsets->variant.lock();
     if (!variant) return true;
     std::lock_guard lock(entry.mu);
-    for (const auto& state : entry.variants)
-        if (state.variant == variant) return state.proof.run_misses != 0;
-    return true;
+    const auto* state = state_of(entry, variant);
+    return !state || state->proof.run_misses != 0;
 }
 
 // A reason as the [plan] line says it (one quoted field): quotes become apostrophes and control characters spaces,
@@ -1344,18 +1359,15 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
         bool unpersisted = false;   // (a revocation is said even when its write failed: it holds in memory)
         {
             std::lock_guard lock(entry->mu);
-            for (auto& state : entry->variants) {
-                const auto* name = state.variant->stored_digest();
-                if (state.variant != variant && !(digest && name && *name == *digest)) continue;
-                newly_revoked = revoke && !state.proof.revoked;
-                store::add_run(state.proof, defective, residual, revoke);
+            if (auto* state = state_of(*entry, variant)) {
+                newly_revoked = revoke && !state->proof.revoked;
+                store::add_run(state->proof, defective, residual, revoke);
                 found = true;
                 try {
                     persist(*entry, key);
                 } catch (...) {
                     unpersisted = true;
                 }
-                break;
             }
             // (a variant the entry no longer holds -- discarded: its proof goes with it; an entry made, its store
             //  not read yet -- that load comes under this entry's lock and folds the queue)
@@ -1383,8 +1395,10 @@ void settle_run_verification(const StageCursor& cursor, bool completed) noexcept
         auto& cache = Cache::instance();
         const auto v = cursor.run_verdict();
         enum class Verdict { verified, missed, unsettled };
-        const auto verdict = v.missing != 0 ? Verdict::missed
-                           : completed && v.open == 0 && v.disturbed == 0 && v.proving != 0 ? Verdict::verified
+        // (a miss only of a completed stage: one cut short by a failure, a cancel or a retry vouches for nothing)
+        const auto verdict = !completed ? Verdict::unsettled
+                           : v.missing != 0 ? Verdict::missed
+                           : v.open == 0 && v.disturbed == 0 && v.proving != 0 ? Verdict::verified
                            : Verdict::unsettled;
         const auto count = [&](Verdict counted) {
             std::lock_guard lock(cache.mu_);
@@ -1398,18 +1412,15 @@ void settle_run_verification(const StageCursor& cursor, bool completed) noexcept
             count(Verdict::unsettled);
             return;
         }
-        const auto* digest = variant->stored_digest();
         bool found = false, first_miss = false, unpersisted = false;
         {
             std::lock_guard lock(entry->mu);
-            for (auto& state : entry->variants) {
-                const auto* name = state.variant->stored_digest();
-                if (state.variant != variant && !(digest && name && *name == *digest)) continue;
+            if (auto* state = state_of(*entry, variant)) {
                 if (verdict == Verdict::verified) {
-                    r3_pass(state, verify->signature, verify->bindings);
+                    r3_pass(*state, verify->signature, verify->bindings);
                 } else {
-                    first_miss = state.proof.run_misses == 0;
-                    ++state.proof.run_misses;
+                    first_miss = state->proof.run_misses == 0;
+                    ++state->proof.run_misses;
                 }
                 found = true;
                 try {
@@ -1417,7 +1428,6 @@ void settle_run_verification(const StageCursor& cursor, bool completed) noexcept
                 } catch (...) {
                     unpersisted = true;
                 }
-                break;
             }
         }
         count(found ? verdict : Verdict::unsettled);

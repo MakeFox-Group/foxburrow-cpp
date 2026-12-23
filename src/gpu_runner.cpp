@@ -23,7 +23,6 @@
 #include "foxburrow/fp8_quant.hpp"         // quantize_dynamic: warm the per-thread scratch
 
 #include <chrono>
-#include <exception>   // std::uncaught_exceptions (E38)
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -104,10 +103,15 @@ public:
         if (cursor_) foxburrow::plan::set_stage_cursor({});
         if (arena_ && owner_) arena_->close_stage_offsets(*owner_);
         // (E38: after the close -- its regions released, their verdicts on the cursor -- the run's verdict on an
-        //  answer that left R3's gap to it, once; a stage left by an exception completed nothing)
+        //  answer that left R3's gap to it, once: completed only when the stage succeeded at its one attempt -- a
+        //  failure, a cancel or an in-place retry, all handled inside the runner, completed nothing it can vouch for)
         if (cursor_ && cursor_->run_verify())
-            foxburrow::plan::settle_run_verification(*cursor_, std::uncaught_exceptions() == exceptions_);
+            foxburrow::plan::settle_run_verification(*cursor_, succeeded_ && attempts_ == 1);
     }
+    // E38: each attempt of the stage on these offsets (run_and_finish: the first, then any in-place retry), and
+    // its success (the runner's own success path).
+    void note_attempt() noexcept { ++attempts_; }
+    void note_success() noexcept { succeeded_ = true; }
     // (9.6 (c11): the run trace names its allocations' operators while the stage runs -- only with a trace
     //  directory set)
     fb::Arena::RunOpNamesScope op_names_;
@@ -116,7 +120,8 @@ public:
 
 private:
     std::shared_ptr<foxburrow::plan::StageCursor> cursor_;
-    int exceptions_ = std::uncaught_exceptions();   // (E38: the stage ended normally when none more at the end)
+    int attempts_ = 0;
+    bool succeeded_ = false;
     fb::Arena* arena_ = nullptr;
     std::shared_ptr<const std::string> owner_;
 };
@@ -550,7 +555,7 @@ void GpuRunner::loop() {
             w->committed_resource_plan(lane_.card().cuda_index()), w->op_tag());
         // E23 step 9: the stage's static offsets, taken now -- before its first allocation, outside the arena's lock
         // -- offered to its execution pool, the cursor this thread's for the stage's run.
-        const StageOffsetsRun stage_offsets(lane_.card().arena(), w->op_tag());
+        StageOffsetsRun stage_offsets(lane_.card().arena(), w->op_tag());
         lane_.set_busy();
         foxburrow::StageCtx stage_ctx_storage;   // R2: outlives the block below
         // Record the checkpoint this unit of work is on so the status frame can
@@ -1051,6 +1056,7 @@ void GpuRunner::loop() {
                 // CUDA completion is established, the physical claim is released,
                 // and this lane is eligible for the dependent stage.
                 claim_completion.success = true;
+                stage_offsets.note_success();
                 lane_.card().record_execution_success();
             }
         };
@@ -1065,6 +1071,7 @@ void GpuRunner::loop() {
         // says something about the card, so it keeps its own path: the offline
         // gate, the dead-card bounce and the health score need it.
         auto run_and_finish = [&]() {
+            stage_offsets.note_attempt();
             try {
                 run_work();
             } catch (const foxburrow::CancelledSignal&) {

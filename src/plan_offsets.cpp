@@ -1211,11 +1211,13 @@ StageCursor::RegionVerdict region_verdict(const StageRunCounts& c, const StageCu
                                           bool proves, std::uint64_t to_end, bool overdraft_grew) noexcept {
     using V = StageCursor::RegionVerdict;
     if (!proves) return V::silent;
-    if (c.conflicts || c.lost || c.unplanned || c.held || run_undeclared(c, cursor) || c.run_only != to_end ||
-        c.run_only_peak_bytes != 0 || c.loop_stops || cursor.detached())
-        return V::misses;
-    if (failed || c.other_stream || c.other_thread || c.fenced || c.region_refused || c.overdrawn || overdraft_grew)
+    if (failed || c.other_stream || c.other_thread || c.fenced || c.region_refused || c.retries || c.overdrawn ||
+        overdraft_grew)
         return V::disturbed;
+    if (c.conflicts || c.lost || c.unplanned || c.held || run_undeclared(c, cursor) ||
+        c.run_only != to_end - std::min(to_end, c.to_end_inputs) || c.run_only_peak_bytes != 0 || c.loop_stops ||
+        cursor.detached())
+        return V::misses;
     return V::proves;
 }
 

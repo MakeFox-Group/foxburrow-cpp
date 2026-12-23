@@ -156,7 +156,7 @@ class StageCursor;
 // after its answer, or a trace's plans within R4's tolerance of the variant's -- takes none: 9h).
 // E38: what an answer's run verifies when R3's gap -- a symbol's range, a division entry, a loop count class -- was
 // left to the run instead of a full trace: the bindings and the evaluation's signature r3_pass records when the run
-// matches its plan in full (run_verifies), exactly as a trace that agreed would.
+// matches its plan (region_verdict, settle_run_verification), exactly as a trace that agreed would.
 struct RunVerification {
     std::vector<std::int64_t> bindings;
     Signature signature;
@@ -452,6 +452,10 @@ struct StageRunCounts {
     std::uint64_t folded = 0;        // run passes walked on another planned pass (9.6 (c2))
     // (region blocks the card refused when first matched: that allocation the pool's, a later match tries again)
     std::uint64_t region_refused = 0;
+    // (E38: stage inputs that took a site kept to the stage's end -- counted in the cursor's to_end, never run-only;
+    //  and allocations retried after the pool refused them, each counted again)
+    std::uint64_t to_end_inputs = 0;
+    std::uint64_t retries = 0;
     std::uint64_t skipped = 0;       // planned instances the runs did not make
     std::uint64_t loop_stops = 0;    // allocations stopped at an own loop the run never announced (StageCursor)
     std::uint64_t served = 0;        // 9f (B): runs whose region SERVED (a proven variant's), not measured in shadow
@@ -465,12 +469,14 @@ void record_stage_run(const std::string& family, const std::string& op, const St
 // unfunded).
 bool run_undeclared(const StageRunCounts& c, const StageCursor& cursor) noexcept;
 bool run_defective(const StageRunCounts& c, const StageCursor& cursor, bool failed) noexcept;
-// E38: what one region's run says of its answer at its bindings. MISSES: the program left its plan -- a conflict, a
-// lost walk, an unplanned put-back, a range held past the program, a peak past the declared terms, an allocation
-// no planned site took (run_only past the instances kept to the end, or any run-only peak), a loop the plan lacks
-// (loop_stops, detached). DISTURBED: what was not the program's to decide went unchecked -- the region's own
-// bookkeeping failed, allocations on another stream or thread, a fenced range, a refused region block, a run past
-// its funding (a served run's residual, or its claim's overdraft growing while it ran: `overdraft_grew`).
+// E38: what one region's run says of its answer at its bindings. DISTURBED, decided first: what was not the
+// program's to decide went unchecked -- the region's own bookkeeping failed, allocations on another stream or
+// thread, a fenced range, a refused region block, a retried allocation (counted twice), a run past its funding (a
+// served run's residual, or its claim's overdraft growing while it ran: `overdraft_grew`). MISSES: the program
+// left its plan -- a conflict, a lost walk, an unplanned put-back, a range held past the program, a peak past the
+// declared terms, an allocation no planned site took (run_only past the program's instances kept to the end, the
+// inputs that took such sites apart; or any run-only peak: run_verifiable admits only variants whose clean runs
+// had none), a loop the plan lacks (loop_stops, detached).
 // PROVES: it walked the program (`proves`) and every allocation it made was a planned instance at its size. A
 // planned instance the run did not make (skipped) is neither: the plan over-reaches there (MOSS's first-block cache
 // decides per step from the data), which never under-funds; R3 exists to catch the under-plan (a size frozen at

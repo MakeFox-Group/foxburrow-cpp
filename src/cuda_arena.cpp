@@ -3901,6 +3901,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 ++r.counts.off_program;
                 t_pool_class = PoolClass::Off;
             } else if (retry) {
+                ++r.counts.retries;   // (E38: a retried allocation is counted again: the run's verdict is disturbed)
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
                 shadowed = r.shadow_pending;   // (a shadow placement's retry: still that placement)
                 arrived = input;   // (an input's retry: still an arrival, never run-only)
@@ -3916,6 +3917,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     r.unserved_class = input || unscoped ? PoolClass::Input : PoolClass::Kept;
                     t_pool_class = r.unserved_class;
                     if (unscoped) ++r.counts.unscoped_inputs;
+                    if (input) ++r.counts.to_end_inputs;   // (E38: a to_end site an arrival took, never run-only)
                 }
                 if (input) t_pool_class = PoolClass::Input;   // (an arriving input: input_copy_bytes)
                 // (an input -- its site kept to the stage's end, or none of its size here: data the stage receives,

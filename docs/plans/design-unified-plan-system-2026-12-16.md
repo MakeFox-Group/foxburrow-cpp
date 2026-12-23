@@ -3887,6 +3887,10 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.
+**DEPLOY 12-23 01:26:47 local: glucose on 4cc01754 (E40's self-arming growth trace after four audits).** The plan
+store restarts cold again; the P3 window restarts at 01:26. The next SDXL LoRA job on glucose: its first segment
+names the unsimulated blocks, the second's graph pool logs each one's growth with its stack (`[pool-growth]
+side=stage traced=1`), and from that stack E40's fix is designed.
 **P3 READING 12-23 01:13 (ede06b02, 0.5 h cold since 00:42).** GET /plan: settle_checks 2,991, differences 0,
 refusals 0, errors 0. 0 discards, 0 undeclared, 0 overdrawn (124 regions served), 0 [plan] warnings or errors,
 0 [error] lines. E38: run_verify_answers 8, run_verified 12, misses 0, unsettled 0 (verified exceeds answers by

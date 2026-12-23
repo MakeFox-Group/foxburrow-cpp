@@ -150,12 +150,15 @@ struct StageResourcePlan {
     std::vector<std::size_t> workspace_prewarm;
     // E40: every block the plan's pool simulation grew, at the end of a training segment's replay (its captured
     // graphs' pool, or its workspace pool): what the stage's real pool is compared with at the segment's end, the
-    // two named block by block when the real one outgrew it. Set only by replay_training_plan, after any answer, so
-    // never stored or compared (plan_store, settle); empty for every other plan.
+    // blocks the simulation did not grow named. Set only by replay_training_plan (inside the training stage's
+    // trace, so the in-memory memo keeps it with the plan); not written by plan_store (training plans are not
+    // stored: write_plan refuses a plan that carries one) nor compared by settle; empty for every other plan, and
+    // the stage compares nothing against an empty one.
     std::vector<std::size_t> simulated_pool;
-    // E39: the plan system's word for the answer this plan came from (plan_stage's [plan] outcome: memo, template,
-    // template+verify, trace, ...), said on the stage's [stage-plan] line so a stage that outgrows its plan names
-    // the answer it ran on. Empty for a plan built outside plan_stage; never stored or compared.
+    // E39: the plan system's word for how THIS request was answered (plan_stage's [plan] outcome: memo, template,
+    // template+verify, trace, ...; a memo hit says memo, not how the remembered plan was first made), said on the
+    // stage's [stage-plan] line so a stage that outgrows its plan names the answer it ran on. A merged stage names
+    // each of its plans' words, comma-separated. Empty for a plan built outside plan_stage; never stored or compared.
     std::string answer;
     // E23 step 9: where this stage's static offsets come from (plan_offsets.hpp: the answer's variant, bindings,
     // card and simulation), set by the plan cache on an answer a variant evaluated; null for every other plan, and

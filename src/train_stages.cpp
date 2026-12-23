@@ -698,9 +698,11 @@ void write_preview(const TrainJob& job, const std::string& tag, int sample, int 
     publish_train_preview(preview);
 }
 
-// [training] pool_trace: the block sizes of a segment's workspace pool as a
-// histogram, once from the plan's replay and once from the stage's real pool,
-// so a plan that came up short can be diffed against what the stage built.
+// The block sizes of a training segment's pool as a histogram. `side`: plan or
+// plan-graph (the replay's free slots, [training] pool_trace), stage or
+// stage-graph (the segment's real pool at its end), simulated (the plan's
+// whole simulated pool, StageResourcePlan::simulated_pool), unsimulated (the
+// real pool's blocks the simulation did not grow, E40).
 void log_pool_histogram(const char* side, const std::string& job, int begin, int end,
                         const std::vector<std::size_t>& sizes) {
     std::map<std::size_t, int> histogram;
@@ -1730,24 +1732,30 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
         report_step(index + 1 - begin, end - begin);   // of the whole segment, a resumed one included
     }
 
-    {
-        // E40: the segment's real pool -- the captured steps' pool when it ran in one, else its workspace pool --
-        // against the plan's simulation of it, both named block by block when the real one outgrew it (every
-        // segment under [training] pool_trace).
+    // E40: the segment's real pool -- the captured steps' pool when it ran in one, else its workspace pool --
+    // against the plan's simulation of it, compared block size by block size: any block the simulation did not
+    // grow names both pools and the blocks it missed (every segment under [training] pool_trace). Before the
+    // commit and with the session alive, so a diagnostic that cannot be made is lost, never the segment.
+    try {
         std::vector<std::size_t> real;
         if (session) real = session->pool_block_sizes();
         else if (const auto& owner = fb::ExecutionScope::current())
             if (auto* pools = fb::FbCudaAllocator::instance().arena(device.index()))
                 real = pools->execution_pool_block_sizes(*owner);
         const auto plan = StageResourcePlanScope::current();
-        const auto bytes = [](const std::vector<std::size_t>& sizes) {
-            return std::accumulate(sizes.begin(), sizes.end(), std::size_t{0});
-        };
-        if (training_tuning().pool_trace || (plan && bytes(real) > bytes(plan->simulated_pool))) {
-            log_pool_histogram(session ? "stage-graph" : "stage", job.id(), begin, end, real);
-            if (plan) log_pool_histogram(session ? "plan-graph" : "plan", job.id(), begin, end, plan->simulated_pool);
+        std::vector<std::size_t> missed;   // (the real pool's blocks past the simulation's count of their size)
+        if (plan && !plan->simulated_pool.empty()) {
+            std::map<std::size_t, long long> count;
+            for (const auto size : plan->simulated_pool) ++count[size];
+            for (const auto size : real)
+                if (--count[size] < 0) missed.push_back(size);
         }
-    }
+        if (training_tuning().pool_trace || !missed.empty()) {
+            log_pool_histogram(session ? "stage-graph" : "stage", job.id(), begin, end, real);
+            if (plan) log_pool_histogram("simulated", job.id(), begin, end, plan->simulated_pool);
+            log_pool_histogram("unsimulated", job.id(), begin, end, missed);
+        }
+    } catch (...) {}
 
     commit();
     // (a segment that ends with an epoch: that epoch's LoRA)

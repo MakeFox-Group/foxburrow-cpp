@@ -28,11 +28,11 @@
 #include "foxburrow/scheduler.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/dit_fit_record.hpp"   // member_lanes_: a DiT that never fits a card
+#include "foxburrow/plan_offsets.hpp"   // [stage-plan]'s served= (StageOffsetsSource::serve)
 
 #include <cuda_runtime.h>
 #include <nvml.h>
 #include "foxburrow/runtime_tuning.hpp"
-#include "foxburrow/plan_offsets.hpp"   // [stage-plan]'s served= (StageOffsetsSource::serve)
 #include <filesystem>
 
 #include <c10/cuda/CUDACachingAllocator.h>

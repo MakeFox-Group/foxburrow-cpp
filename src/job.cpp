@@ -681,6 +681,9 @@ StageResourcePlan text_embed_plan(const std::shared_ptr<ModelBase>& prepared, co
         unite(into.nvfp4_plans, plan.nvfp4_plans);
         unite(into.sage_plans, plan.sage_plans);
         unite(into.workspace_prewarm, plan.workspace_prewarm);
+        // (E39: every answer the merged stage runs on)
+        if (!plan.answer.empty() && ("," + into.answer + ",").find("," + plan.answer + ",") == std::string::npos)
+            into.answer += (into.answer.empty() ? "" : ",") + plan.answer;
     }
     merged->text_embed_batch_tokens = budget;
     return std::move(*merged);

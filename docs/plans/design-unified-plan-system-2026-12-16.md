@@ -3902,6 +3902,16 @@ Per op, R3 / full traces / runs in the first half hour: moss_dit_sample 22/50/26
 22/45/261 (8.4%), moss_vae_decode 20/68/1,722 (1.2%), vae_decode 227/520/5,634 (4.0%), vae_encode 62/110/1,628,
 rrdb 26/76/486, denoise_base 1/14/181, denoise_hires 2/5/32 -- a cold store's first half hour, comparable with
 the earlier boots' first hours, not yet a trend. No item closes: items 5 and 9 read at the next readings.
+**P3 READING 12-23 02:2x (4cc01754, 1.0 h cold since 01:26).** GET /plan: settle_checks 4,092, differences 0,
+refusals 0, errors 0. 0 discards on every op, 0 undeclared, 0 overdrawn (221 regions served), 0 plan-proof lines,
+0 [plan] warnings or errors, 0 [error] lines. E38: run_verify_answers 25, run_verified 13, misses 0, unsettled 0.
+E39: `[execution-overdraft] kind=` 0 (no training job ran; no inference op overdrew). [stage-plan] answer field:
+memo 554 (43 served), none 137. Full traces per hour, hour 1 -> hour 2 (R3/full/runs): moss_dit_sample 27/45/201 ->
+22/29/187, moss_text_encode 21/37/199 -> 10/17/192, moss_vae_decode 6/43/1,582 -> 18/46/1,227, vae_decode
+312/745/9,866 -> 52/128/6,843, vae_encode 32/126/1,197 -> 48/85/2,605, denoise_base 11/40/321 -> 1/12/215, ltx ops
+5-8 full traces -> 0-8 -- full traces falling on every high-volume op as the cold store fills. Template answer share:
+moss_dit_sample 98%, moss_text_encode 54%, moss_init_latent 70%, vae_decode 42%, denoise_base 49%. No item closes
+yet: one hour of a cold store is not settled; items 5 and 9 (MOSS) read again at the next reading.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

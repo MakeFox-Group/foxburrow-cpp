@@ -2952,7 +2952,8 @@ struct Arena::StageRegion {
     std::size_t unserved = 0;
     bool unserved_input = false;
     // (and that consumed match's class: its retry's pool block is filed the same, and counted the same -- an
-    //  arrival unless RunOnly. A CPU-prepared input's site: Kept to the end, else RunOnly, E41)
+    //  input's retry is an arrival unless RunOnly, a non-input's never is. A CPU-prepared input's site: Kept to the
+    //  end, else RunOnly, E41)
     PoolClass unserved_class = PoolClass::RunOnly;
     // The pool's blocks beside the region, by base, with their bytes and class (so a free subtracts from the count
     // that holds it, and a block of another region's -- a kept output freed after it -- from none), and the live

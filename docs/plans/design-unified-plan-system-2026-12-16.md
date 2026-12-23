@@ -3393,6 +3393,16 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-22 21:13 local (glucose HELD on d19f49de since 16:19, 4.9 h).** settle_checks 29,447, differences
+0, refusals 0, errors 0; 0 discards on every op; 0 `template discarded`, 0 `[plan]` warning / error lines; 9f(B):
+2,230 served runs, 0 overdrawn, 0 undeclared, 0 revocations (E35 holds: closes once its fix is on the next boot's
+first hours too, as E37's deploy restarts the store). ONE JOB FAILURE: plan_overdraft on the 5080 at 20:30 (job
+35754000, ltx_dit_sample inside its plan, refused on granule slack): E37 above, a defect, so THE HOLD ENDS with its
+diagnostics' deploy. R3 per run (h-3, h-2, h-1): vae_decode 1.9%, 0.7%, 0.4%; rrdb 1.6%, 0.8%, 0; denoise_base
+0.4-0.9%; moss_vae_decode 0.9%, 0.5%, 1.0% (item 3 stays closed); moss_init_latent 0.1-3.7%; moss_dit_sample 11.5%,
+12.5%, 11.8%; moss_text_encode 11.3%, 8.8%, 7.9%. Items 5 and 9 OPEN, and the 19:13 reading's cause is CORRECTED:
+the traces recur on existing keys as the range rule meets record values (E38): waiting cannot close them; E38's
+run verification is the forward step.
 **P3 READING 12-22 19:13 local (glucose HELD on d19f49de since 16:19, 2.9 h).** settle_checks 17,852, differences
 0, refusals 0, errors 0; 0 discards on every op; 0 `template discarded`, 0 `[plan]` warning / error lines; 9f(B):
 1,469 served runs, 0 overdrawn, 0 undeclared on every op, 0 `[plan-proof]` revocations. The boot's one `[error]`
@@ -3665,6 +3675,65 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   terms) where the arena PROVES the phases disjoint (the Off class's live bytes 0 at the region's first program
   allocation -- measured per run like the kept class, a run where they overlap defective), the sum otherwise.
   Not before: a max over an undeclared load would underfund it.
+- [ ] **E37** (FOUND 12-22 21:13, the P3 reading; DIAGNOSTICS 8e1b9788 + edbf043a, built, to deploy) **A funded stage
+  failed plan_overdraft on granule slack.** Job 35754000 (LTX video, 5080, ltx_dit_sample, 20:30:00): a 520 KiB
+  transient ask refused "after reclaim: funding the span and its edge granules passes the budget" with held
+  15,812,526,080 against budget 15,810,428,928 (2 MiB over). The stage was INSIDE its plan: claim 4,000 MiB
+  workspace, its peak 2,323 MiB, unspent 1,871 MiB. What took the card past its budget is GRANULE SLACK: the
+  workspace band's funded spans held 2,369 MiB of bytes but covered 4,439 MiB of 2 MiB granules (durable: 11,353
+  in 11,373 -- tight). execution_held_locked_ takes per band max(bytes + unspent claims, granules), so 2,070 MiB of
+  part-filled granules outweighed every byte the plan funded. The same card at 18:27 (ltx_text_encode) held
+  workspace 1,361 MiB in 1,363 MiB of granules: the slack is not a constant of the card, it is made by a stage
+  (or by what it follows). The job was retried and then cancelled by its user while waiting (55 s); the one
+  `[error]` failure this boot, the first `plan_overdraft` failure in the logs since 12-18. Admission funds BYTES
+  (a plan's figure, the claim's unspent) and the card refuses on GRANULES; nothing between them charges a stage
+  for the granules its spans leave part-filled. The log could not say who held the slack: granule figures are
+  printed only on a refusal, with no holders. DIAGNOSTICS (first, the cause before the fix): every
+  `[execution-fit]` line now carries granule_slack_peak_mib=durable/workspace (the card's slack, sampled after
+  every charge and every refund into every open claim, so each stage's line shows the worst slack while it ran),
+  and the edge-granule refusal names both bands' slack holders (per owner and resource: each span's share of its
+  granules, a granule split among the spans funding it, less its bytes; the 8 largest; built at most once a
+  second a card, so a ladder's quiet probes reuse it). AUDIT (8e1b9788, sonnet): MEDIUM the slack was sampled
+  BEFORE the charge, missing the refused state -- fixed, sampled after; MEDIUM the holder walk ran on every quiet
+  ladder probe under mu_ -- fixed, paced; LOW refunds raise slack unsampled -- fixed; LOW only the refused band
+  listed though either band's floor can refuse -- fixed, both named; LOW three hand-written granule walks --
+  fixed, one for_each_granule_; NIT integer shares -- fixed. Second audit (edbf043a) running. NEXT: deploy (ends
+  the hold; a defect found), read which ops' execution-fit lines carry slack, then design the fix where the slack
+  is made (a placement that packs a band's spans into shared granules, or admission that charges a stage's
+  granule footprint): decided on the measurement, not before.
+- [ ] **E38** (FOUND 12-22 21:13, the P3 reading; DESIGN) **R3's range rule cannot settle on a continuous size: items
+  5 and 9 wait on record values.** CORRECTION of the 19:13 reading: MOSS's R3 is NOT two traces per new key. From
+  19:13 to 21:13 moss_text_encode gained 10 keys and 111 R3 traces, moss_dit_sample 5 keys and 144: the traces
+  recur on EXISTING keys. This boot's R3 reasons (log, both cards): moss_dit_sample "a division entry" 729,
+  moss.latent_h outside its verified range 453, moss.prompt.0.tokens 206, moss.latent_w 203, prompt.1.tokens 88;
+  moss_text_encode division entry 145, prompt.0.tokens 101, prompt.1.tokens 47. r3_symbol_missing (plan_cache.cpp)
+  traces any value outside the hull of the variant's verified values. For a size drawn from a wide distribution
+  (prompt token counts, MOSS's free aspect sizes) a run sets a new extreme with probability about 2/n after n
+  runs (record values of an i.i.d. sequence: P(new max or min at n) = 2/n), so a key's range traces fall only
+  harmonically, per variant (new variants -- moss_dit_sample 228 for 142 keys -- start empty), four range symbols
+  at once: ~27 runs a key today gives 4 x 2/27, the order of the 8-12% read. The rule settles fast on discrete
+  values (steps, fixed sizes: the owner's 12-18 premise) and never on these. RESEARCH: PyTorch's dynamic shapes
+  make a compiled graph valid for every value its recorded GUARDS admit, [-inf, inf] unless `mark_dynamic(min,
+  max)` narrows it; a value recompiles only when it breaks a guard, never for lying outside the values seen
+  (docs.pytorch.org dynamic_shapes_core_concepts: "by default ... it can range from [-inf, inf]", the x > 5
+  guard example). JAX export states the same contract: an export with symbolic shapes produces the native result
+  for ANY concrete shape fitting the symbolic spec and its constraints (docs.jax.dev/en/latest/export/
+  shape_poly.html). Both can because every concretisation of a symbolic size is itself a guard; ours keeps the
+  hull because a host-side read the expressions missed (a branch on a size the trace never saw: E9, E10, E18's
+  frozen numbers) is not trusted past the values verified (safety (d)). WHAT WE HAVE THAT THEY DO NOT NEED: the
+  run itself is checked. Since 9f(B), every region run walks the stage's real program allocations through the
+  StageCursor against the variant's offsets (matched / unplanned / conflicts / undeclared / overdrawn): a run at
+  value v that matches its plan in full IS a verification at v, by the card's real program -- what a Meta trace
+  checks, at no cost. DESIGN (to implement next): R3's range and division gaps may be answered "template, verified
+  by its run" when the variant is PROVEN (9f(B)'s proof: runs >= the rule of three, 0 defective, not revoked);
+  the binding is held with the run and, on a run that matches in full, enters the variant's verified set exactly
+  as r3_pass does after a trace (stored with it); a run that does not match is defective (9f(B) already revokes
+  serving on it) and the value is marked so its next request traces. The values rule (kR3Values distinct values)
+  and every unproven variant keep the trace. Cost of being wrong: a run outside a hidden threshold overdraws its
+  funding -- admitted when the card has room (an `[execution-overdraft]` warning), refused otherwise (one failed
+  attempt, retried with a trace) -- the same bet serve_proven already makes on residuals; never a wrong result
+  (the plan governs memory, not values). To settle in the implementation: the binding's path to note_variant_run,
+  where the pending value lives (the variant state, under entry->mu, not after the lock), and the store's record.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

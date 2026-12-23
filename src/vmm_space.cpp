@@ -1855,7 +1855,7 @@ bool VmmSpace::reclaim_span(Span s) noexcept {
     // cost in this rare shape is accepted.
     if (auto git = vacate_guards_.find(s.base); git != vacate_guards_.end()) {
         VacateGuard& g = git->second;
-        if (!g.fenced || (g.lo >= lo && g.hi <= hi)) {
+        if (!g.fenced || (g.lo >= cover.lo && g.hi <= cover.hi)) {
             if (g.fenced && fenced_guard_count_ > 0) --fenced_guard_count_;
             vacate_guards_.erase(git);
             refresh_guard_bounds_locked_();

@@ -1023,6 +1023,10 @@ private:
         // The owner's highest usage while the claim was held, per kind: the plan's accuracy, logged when
         // the claim is released (a plan larger than what its stage used is the Meta trace's error too).
         ExecutionBudget peak{};
+        // E37: the card's granule slack while the claim was held, per band (durable, workspace): the most the
+        // granules its funded spans cover exceeded those spans' bytes. Admission funds bytes; a card refuses
+        // on granules, so a stage that leaves its granules part-filled is read here (the execution-fit line).
+        std::array<std::size_t, 2> slack_peak{};
     };
     struct FundedSpan {
         std::uint64_t id;
@@ -1041,6 +1045,9 @@ private:
     std::uint64_t next_span_id_ = 0;
     [[nodiscard]] ExecutionBudget execution_remaining_locked_(const ExecutionClaim& claim) const noexcept;
     void note_usage_peak_locked_(const std::string& owner) noexcept;
+    // E37: who holds a band's granule slack -- each funded span's share of the granules it covers (a granule
+    // funded by n spans split n ways) less its bytes, summed per owner and resource, the largest first.
+    [[nodiscard]] std::string granule_slack_locked_(std::size_t kind) const;
     [[nodiscard]] std::size_t execution_held_locked_(const ExecutionClaim* candidate = nullptr,
         const std::vector<std::shared_ptr<const std::string>>* completed = nullptr) const noexcept;
     bool prepare_execution_claim_locked_(ExecutionClaim& claim,
@@ -1055,9 +1062,10 @@ private:
                            std::optional<ExecutionKind> kind = std::nullopt, bool quiet = false) noexcept;
     // Records why execution_fits_locked_ or fund_span_locked_ refused `bytes` to `owner`, with the card-wide
     // commitment `held` it was refused against and what held is made of (last_refusal_cause reads it), and
-    // logs it unless `quiet`.
+    // logs it unless `quiet`. `slack`: E37's holders of the band's granule slack, for the edge-granule cause.
     void refuse_execution_locked_(const char* why, const std::shared_ptr<const std::string>& owner,
-                                  std::size_t kind, std::size_t bytes, std::size_t held, bool quiet) const noexcept;
+                                  std::size_t kind, std::size_t bytes, std::size_t held, bool quiet,
+                                  std::string slack = {}) const noexcept;
     // Records `bytes` charged against `planned` remaining plan (bytes > planned).
     void note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, std::size_t bytes,
                                 std::size_t planned) noexcept;

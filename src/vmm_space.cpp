@@ -59,6 +59,7 @@ struct RefusalRecord {
     bool measured = false;   // (false: refused before held was measured against: the figures are not this refusal's)
     std::size_t held = 0, budget = 0, funded_durable = 0, funded_workspace = 0, external = 0, granule_durable = 0,
                 granule_workspace = 0, unspent = 0, claims = 0, failed_release = 0;
+    std::string slack;   // (E37: the edge-granule refusal's holders of the band's granule slack; empty otherwise)
 };
 static thread_local RefusalRecord t_last_refusal;
 // A refusal with no measurement (the card abandoned, a span that could not be recorded).
@@ -2546,7 +2547,7 @@ std::size_t VmmSpace::execution_held_locked_(const ExecutionClaim* candidate,
 
 void VmmSpace::refuse_execution_locked_(const char* why, const std::shared_ptr<const std::string>& owner,
                                         std::size_t kind, std::size_t bytes, std::size_t held,
-                                        bool quiet) const noexcept {
+                                        bool quiet, std::string slack) const noexcept {
     // What held is made of (execution_held_locked_): per kind, the larger of its funded spans plus every claim's
     // unspent commitment (external charges with kind 2) and its granule floor, rounded up to a granule; plus
     // frees the driver failed. Not a sum of the figures recorded.
@@ -2559,7 +2560,7 @@ void VmmSpace::refuse_execution_locked_(const char* why, const std::shared_ptr<c
     t_last_refusal = RefusalRecord{why, true, held, budget(), funded_span_bytes_.bytes[0], funded_span_bytes_.bytes[1],
                                    external_bytes_.load(std::memory_order_relaxed), funded_granule_bytes_[0],
                                    funded_granule_bytes_[1], unspent, execution_claims_.size(),
-                                   failed_release_bytes_.load(std::memory_order_relaxed)};
+                                   failed_release_bytes_.load(std::memory_order_relaxed), std::move(slack)};
     if (quiet) return;
     const auto now = std::chrono::steady_clock::now();
     if (now - last_refusal_log_ < std::chrono::seconds(1)) {
@@ -2581,9 +2582,10 @@ std::string VmmSpace::last_refusal_cause() noexcept {
     try {
         if (!r.measured) return r.cause;
         return fmt::format("{}; bytes: held={} budget={} funded durable={} workspace={} external={} "
-                           "granule durable={} workspace={} unspent_claims={} across {} claim(s) failed_release={}",
+                           "granule durable={} workspace={} unspent_claims={} across {} claim(s) failed_release={}{}",
                            r.cause, r.held, r.budget, r.funded_durable, r.funded_workspace, r.external,
-                           r.granule_durable, r.granule_workspace, r.unspent, r.claims, r.failed_release);
+                           r.granule_durable, r.granule_workspace, r.unspent, r.claims, r.failed_release,
+                           r.slack.empty() ? std::string{} : "; granule slack held by " + r.slack);
     } catch (...) {}
     // (out of host memory: the cause alone, or nothing if even that cannot be made)
     try { return r.cause; } catch (...) { return {}; }
@@ -2699,8 +2701,12 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
     if (const auto held = execution_held_locked_(); held > budget()) {
         // Refused after the charge: this span's edge granules, or another
         // population's granule floor, took held past the budget.
+        // (E37: the holders of this band's granule slack, read before the refund drops this span from them;
+        //  the record is this thread's, so the line logged here or the ladder's final one carries it)
+        std::string slack;
+        try { slack = granule_slack_locked_(index); } catch (...) {}
         refuse_execution_locked_("funding the span and its edge granules passes the budget", owner, index,
-                                 span.bytes, held, quiet);
+                                 span.bytes, held, quiet, std::move(slack));
         refund_span_locked_(span.base);
         return false;
     }
@@ -2848,6 +2854,37 @@ void VmmSpace::note_usage_peak_locked_(const std::string& owner) noexcept {
     if (claim == execution_claims_.end() || usage == execution_usage_.end()) return;
     for (std::size_t k = 0; k < usage->second.bytes.size(); ++k)
         claim->second.peak.bytes[k] = std::max(claim->second.peak.bytes[k], usage->second.bytes[k]);
+    for (std::size_t k = 0; k < funded_granule_bytes_.size(); ++k) {
+        const auto slack = funded_granule_bytes_[k] - std::min(funded_granule_bytes_[k], funded_span_bytes_.bytes[k]);
+        claim->second.slack_peak[k] = std::max(claim->second.slack_peak[k], slack);
+    }
+}
+
+std::string VmmSpace::granule_slack_locked_(std::size_t kind) const {
+    struct Holder { double slack = 0; std::size_t spans = 0, bytes = 0; };
+    std::map<std::string, Holder> by;
+    for (const auto& [base, span] : funded_spans_) {
+        if (static_cast<std::size_t>(span.kind) != kind) continue;
+        double share = 0;
+        for (auto va = base & ~(gran_ - 1); va < align_up_(base + span.bytes, gran_); va += gran_) {
+            const auto refs = granules_[static_cast<std::size_t>(gindex_(va))].funding_refs;
+            share += static_cast<double>(gran_) / static_cast<double>(refs ? refs : 1);
+        }
+        auto& h = by[(span.owner ? *span.owner : std::string("-")) + " " +
+                     (span.resource.empty() ? std::string("-") : span.resource)];
+        h.slack += share - static_cast<double>(span.bytes);
+        ++h.spans;
+        h.bytes += span.bytes;
+    }
+    std::vector<std::pair<std::string, Holder>> sorted(by.begin(), by.end());
+    std::sort(sorted.begin(), sorted.end(),
+              [](const auto& a, const auto& b) { return a.second.slack > b.second.slack; });
+    std::string out = "[";
+    for (std::size_t i = 0; i < sorted.size() && i < 8; ++i)
+        out += fmt::format("{}{}: {} span(s) {:.1f} MiB, slack {:.1f} MiB", i ? ", " : "", sorted[i].first,
+                           sorted[i].second.spans, static_cast<double>(sorted[i].second.bytes) / 1048576.0,
+                           sorted[i].second.slack / 1048576.0);
+    return out + fmt::format("] of {} holder(s)", sorted.size());
 }
 
 void VmmSpace::release_execution(const std::string& owner) noexcept {
@@ -2860,10 +2897,14 @@ void VmmSpace::release_execution(const std::string& owner) noexcept {
                     device_, owner, claim.overdraft, claim.overdraft_allocations);
             // The plan against what the stage used, per kind (durable, workspace, external): the
             // cross-check of every plan in service (design A2).
-            spdlog::info("[execution-fit] dev={} owner={} planned={}/{}/{} peak={}/{}/{} unused={}",
+            // (E37: granule_slack_peak, the card's per band, MiB: what its granules held past its spans' bytes)
+            spdlog::info("[execution-fit] dev={} owner={} planned={}/{}/{} peak={}/{}/{} unused={} "
+                         "granule_slack_peak_mib={:.1f}/{:.1f}",
                 device_, owner, claim.budget.bytes[0], claim.budget.bytes[1], claim.budget.bytes[2],
                 claim.peak.bytes[0], claim.peak.bytes[1], claim.peak.bytes[2],
-                static_cast<long long>(claim.budget.total()) - static_cast<long long>(claim.peak.total()));
+                static_cast<long long>(claim.budget.total()) - static_cast<long long>(claim.peak.total()),
+                static_cast<double>(claim.slack_peak[0]) / 1048576.0,
+                static_cast<double>(claim.slack_peak[1]) / 1048576.0);
         } catch (...) {}
     }
     execution_claims_.erase(owner);

@@ -3866,6 +3866,17 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.
+**P3 READING 12-23 01:13 (ede06b02, 0.5 h cold since 00:42).** GET /plan: settle_checks 2,991, differences 0,
+refusals 0, errors 0. 0 discards, 0 undeclared, 0 overdrawn (124 regions served), 0 [plan] warnings or errors,
+0 [error] lines. E38: run_verify_answers 8, run_verified 12, misses 0, unsettled 0 (verified exceeds answers by
+design: a memo answer of a run-verify plan carries its verification and its run verifies again; r3_pass records
+values in sets, so a repeat changes nothing). E39 (the new method): `[execution-overdraft] kind=` 10, all one
+LoRA job's train_sdxl_segment (E40, read above, its trace written); no inference op overdrew. The [stage-plan]
+answer field (E39) reads: memo 284 (13 served), exact-memo 52 (7 served), none (built outside plan_stage) 73.
+Per op, R3 / full traces / runs in the first half hour: moss_dit_sample 22/50/267 (8.2%), moss_text_encode
+22/45/261 (8.4%), moss_vae_decode 20/68/1,722 (1.2%), vae_decode 227/520/5,634 (4.0%), vae_encode 62/110/1,628,
+rrdb 26/76/486, denoise_base 1/14/181, denoise_hires 2/5/32 -- a cold store's first half hour, comparable with
+the earlier boots' first hours, not yet a trend. No item closes: items 5 and 9 read at the next readings.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

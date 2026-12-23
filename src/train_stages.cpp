@@ -1766,12 +1766,19 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
             if (plan) log_pool_histogram("simulated", job.id(), begin, end, plan->simulated_pool);
             log_pool_histogram("unsimulated", job.id(), begin, end, missed);
         }
-        if (!missed.empty()) {
-            // (each size once, for the next segment to trace)
-            std::sort(missed.begin(), missed.end());
-            missed.erase(std::unique(missed.begin(), missed.end()), missed.end());
+        if (session && plan) {
+            // (for the next segment's graph pool to trace: each size once, and only sizes the simulation never
+            //  grew -- of a size it grew too, the first growth is one it planned, and which of them is the extra
+            //  no order says; this segment's word replaces the last one's, nothing when it missed nothing)
+            std::vector<std::size_t> untraced;
+            for (const auto size : missed)
+                if (std::find(plan->simulated_pool.begin(), plan->simulated_pool.end(), size) ==
+                    plan->simulated_pool.end())
+                    untraced.push_back(size);
+            std::sort(untraced.begin(), untraced.end());
+            untraced.erase(std::unique(untraced.begin(), untraced.end()), untraced.end());
             std::lock_guard lock(run->mu);
-            run->unsimulated_pool = std::move(missed);
+            run->unsimulated_pool = std::move(untraced);
         }
     } catch (...) {
         // (said, so a comparison that could not be made is not read as one that found nothing)

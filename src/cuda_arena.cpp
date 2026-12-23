@@ -4120,7 +4120,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         // (an execution pool's growths past [training] pool_trace's threshold, or a size this pool was asked to
         //  trace, E40: once)
         const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
-        const bool traced = !pool.traced_growth.empty() && pool.traced_growth.erase(align_up(bytes)) != 0;
+        const bool traced = !pool.traced_growth.empty() && pool.traced_growth.count(align_up(bytes)) != 0;
         if ((pool.execution_workspace && threshold && bytes >= threshold) || traced) try {
                 // Every block of the pool that holds the request, and why it could not serve it: a growth the
                 // plan's simulation (pool_simulation.hpp, the same rule) did not make is one of these. A block
@@ -4143,6 +4143,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 }
                 spdlog::info("[pool-growth] side=stage{} bytes={} fitting:{} stack:\n{}", traced ? " traced=1" : "",
                              bytes, held.empty() ? std::string(" none") : held, c10::get_backtrace(1, 40));
+                // (a traced size is done once said: a record that failed stays armed for its next growth)
+                if (traced) pool.traced_growth.erase(align_up(bytes));
             } catch (...) {}
         if (!pool.execution_workspace) lt = Lifetime::Pool;
     }

@@ -530,8 +530,9 @@ struct TrainRun {
         std::size_t bytes = 0;
     };
     std::vector<Saved> saved;
-    // E40 (guarded by mu): the block sizes the last segment's real pool held past its plan's simulation; the next
-    // segment traces their growth in its graph pool (Arena::trace_pool_growth), so the allocation is named.
+    // E40 (guarded by mu): the block sizes the last graph segment's real pool held and its plan's simulation never
+    // grew at all; the next segment traces their growth in its graph pool (Arena::trace_pool_growth), so the
+    // allocation is named. (A size the simulation also grew is not traced: which growth is the extra no order says.)
     std::vector<std::size_t> unsimulated_pool;
     std::shared_ptr<const TrainDataset> dataset;
     // Per image, in bucket geometry. Pixels are dropped once their latent exists.

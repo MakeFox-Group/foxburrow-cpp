@@ -3863,6 +3863,14 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   segment's graph pool logs the first growth of each exact size with its stack and the blocks that could have
   served it (Arena::trace_pool_growth: a pool's traced sizes, each once; CudaGraphSession forwards it). Exact
   sizes in one pool: a handful of backtraces per job, never the 12-19 MOSS flood.
+  WRITTEN (cca205c4). AUDIT (sonnet): MEDIUM -- a size the simulation ALSO grows (the six 512 B blocks) would
+  log its first growth, a planned one, naming the wrong allocation: FIXED, only sizes the simulation never grew
+  are traced (which growth of a shared size is the extra no order says; the 512 B extras are left untraced,
+  stated); LOW -- the size was erased before the log was made: FIXED, erased once said; LOW -- a segment that
+  missed nothing kept the last one's sizes, and a segment without graphs wrote its workspace pool's sizes:
+  FIXED, a graph segment's word replaces the last one's, only graph segments write it; LOW -- arming comes after
+  the first on_card (the pool is made there): accepted, the warm-up and captures it reads all come after; NIT
+  (the arming warning inside the swallowing catch): the file's pattern, accepted.
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

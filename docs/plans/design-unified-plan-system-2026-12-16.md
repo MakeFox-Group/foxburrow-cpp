@@ -3786,6 +3786,12 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   reworded); the mark reset from a relaxed, possibly stale load (now release/acquire, the exchange acq_rel); the
   opening comment said "never to this one" though a rise during the admission is the new claim's (reworded). NIT
   FIXED: release_execution samples only when the claim exists. Kept: the empty CAS loop body (the idiom).
+  AUDIT b36488e9 (Sonnet, 12-23): no CRITICAL/HIGH/MEDIUM. LOW -- the acquire/release orders do no work (the
+  atomics publish nothing; a store-then-load is not ordered by them; the CAS, the exchange and the closing load of
+  the current value make a rise at most a sample late under any order), so the note above overstated them: FIXED,
+  relaxed throughout with that reasoning at the notifier. LOW -- the race comment named only the CAS retry, not a
+  CAS skipped on a stale mark (recovered by the closing load): FIXED. NIT -- one load left relaxed among acquires:
+  moot, all relaxed.
 - [x] **E38** (CLOSED 12-23 05:13: on 4cc01754, 3.7 h from cold, run_verify_answers 166, run_verified 107, misses 0,
   unsettled 0; moss_dit_sample 1.7 R3 a key against ~29 a key before E38, the recurrence on existing keys gone, R3
   following the new-key rate as the proof below asked; 0 discards, 0 settle differences in 11,222 checks, 0

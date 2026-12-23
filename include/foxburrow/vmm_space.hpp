@@ -430,9 +430,12 @@ public:
     // every open execution claim (pending_peak, the execution-fit line). Lock-free: the arena calls it under its
     // own mutex, never this space's.
     void note_pending_free_bytes(std::size_t bytes) noexcept {
-        arena_pending_bytes_.store(bytes, std::memory_order_release);
-        auto high = arena_pending_high_.load(std::memory_order_acquire);
-        while (bytes > high && !arena_pending_high_.compare_exchange_weak(high, bytes, std::memory_order_acq_rel)) {}
+        // (relaxed throughout: the two atomics publish nothing else, the CAS and the sampler's exchange act on
+        //  the latest value in the mark's modification order, and the sampler's closing load of the current value
+        //  covers a CAS skipped on a stale mark -- a rise is at most one sample late, whatever the orders)
+        arena_pending_bytes_.store(bytes, std::memory_order_relaxed);
+        auto high = arena_pending_high_.load(std::memory_order_relaxed);
+        while (bytes > high && !arena_pending_high_.compare_exchange_weak(high, bytes, std::memory_order_relaxed)) {}
     }
     // Why this thread's latest execution-plan refusal was refused ("" if none), with what the card's commitment was
     // made of at that moment when the refusal was measured against it (E29: the ladder's attempts are quiet, so

@@ -608,6 +608,13 @@ struct Traced {
 
 enum class MemoKind { Templated, Exact, Stage };
 
+// (E39: a templated memo's copy of an answer's plans, named by that answer's outcome word: a later hit says
+//  "memo<word", plan_stage)
+std::vector<StageResourcePlan> answered_as(std::vector<StageResourcePlan> plans, std::string_view word) {
+    for (auto& plan : plans) plan.answer = word;
+    return plans;
+}
+
 struct Memo {
     std::uint64_t generation = 0;        // 0: the exact tier's
     std::vector<StageResourcePlan> plans;
@@ -1656,9 +1663,11 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         //  unremembered recursion is decided by its own plan_stage, and again here: a plan served already is skipped,
         //  one in shadow decided again from the same proof, idempotent)
         auto plans = plan_stage_counted(request, end);
-        // (E39; a probe's unremembered recursion said its own, and this request's line none)
+        // (E39; a probe's unremembered recursion said its own, and this request's line none. A templated memo's
+        //  plans carry the word of the answer they remember, answered_as; every other answer's plans carry none)
         if (!end.outcome.empty())
-            for (auto& plan : plans) plan.answer = end.outcome;
+            for (auto& plan : plans)
+                plan.answer = end.outcome == "memo" && !plan.answer.empty() ? "memo<" + plan.answer : end.outcome;
         serve_proven(plans);
         return plans;
     } catch (const std::exception& e) {
@@ -2488,26 +2497,31 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
                                  std::string(request.key.op()));
         else
             for (auto& plan : served) plan.drop_offsets();
+        const std::string_view word =
+            answer ? (check_due ? "template+check" : "template+verify") : own_plans ? "trace-shared" : "trace";
         if (request.memoize) {
-            cache.remember(memo_key, Memo{entry->generation, served, own_plans ? own_nonzero : traced.nonzero,
-                                          served_traced});
+            cache.remember(memo_key, Memo{entry->generation, answered_as(served, word),
+                                          own_plans ? own_nonzero : traced.nonzero, served_traced});
             // Where unread symbols leave the key (recomputed: this trace's verification may have just starred one),
             // the variant's answer R4 just passed serves their every value; the trace's plans are this binding's
             // alone. (A new variant has one verified value of each symbol, so it stars nothing a store could serve.)
             if (answer && r4_diff.empty() && entry->generation == generation && !entry->exact_only) {
                 const auto shared_key = templated_memo_key(request, entry->variants);
-                if (shared_key != memo_key) cache.remember(shared_key, Memo{generation, *answer, answer_nonzero, false});
+                if (shared_key != memo_key)
+                    cache.remember(shared_key, Memo{generation, answered_as(*answer, word), answer_nonzero, false});
             }
         }
-        log(answer ? (check_due ? "template+check" : "template+verify") : own_plans ? "trace-shared" : "trace");
+        log(word);
         return finished(request, std::move(served), AnswerKind{entry->generation, served_traced});
     }
-    if (used && request.memoize) cache.remember(answer_key, Memo{generation, *answer, answer_nonzero, false});
+    const std::string_view word = !used ? "memo" : run_verify ? "template+run-verify" : "template";
+    if (used && request.memoize)
+        cache.remember(answer_key, Memo{generation, answered_as(*answer, word), answer_nonzero, false});
     if (run_verify) {
         std::lock_guard lock(cache.mu_);
         ++cache.stats_.run_verify_answers;
     }
-    log(!used ? "memo" : run_verify ? "template+run-verify" : "template");
+    log(word);
     return finished(request, std::move(*answer), AnswerKind{generation, answer_traced});   // (false for a variant's)
 }
 

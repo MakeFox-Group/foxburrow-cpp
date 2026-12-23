@@ -156,9 +156,10 @@ struct StageResourcePlan {
     // the stage compares nothing against an empty one.
     std::vector<std::size_t> simulated_pool;
     // E39: the plan system's word for how THIS request was answered (plan_stage's [plan] outcome: memo, template,
-    // template+verify, trace, ...; a memo hit says memo, not how the remembered plan was first made), said on the
-    // stage's [stage-plan] line so a stage that outgrows its plan names the answer it ran on. A merged stage names
-    // each of its plans' words, comma-separated. Empty for a plan built outside plan_stage; never stored or compared.
+    // template+verify, trace, ...), said on the stage's [stage-plan] line so a stage that outgrows its plan names
+    // the answer it ran on. A templated memo hit names the answer that made the remembered plan too, "memo<word"
+    // (most stages are answered at admission and hit the memo at their own request). A merged stage names each of
+    // its plans' words, comma-separated. Empty for a plan built outside plan_stage; never stored or compared.
     std::string answer;
     // E23 step 9: where this stage's static offsets come from (plan_offsets.hpp: the answer's variant, bindings,
     // card and simulation), set by the plan cache on an answer a variant evaluated; null for every other plan, and

@@ -3732,8 +3732,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the hold; a defect found), read which ops' execution-fit lines carry slack, then design the fix where the slack
   is made (a placement that packs a band's spans into shared granules, or admission that charges a stage's
   granule footprint): decided on the measurement, not before.
-- [ ] **E38** (FOUND 12-22 21:13, the P3 reading; DESIGN) **R3's range rule cannot settle on a continuous size: items
-  5 and 9 wait on record values.** CORRECTION of the 19:13 reading: MOSS's R3 is NOT two traces per new key. From
+- [x] **E38** (CLOSED 12-23 05:13: on 4cc01754, 3.7 h from cold, run_verify_answers 166, run_verified 107, misses 0,
+  unsettled 0; moss_dit_sample 1.7 R3 a key against ~29 a key before E38, the recurrence on existing keys gone, R3
+  following the new-key rate as the proof below asked; 0 discards, 0 settle differences in 11,222 checks, 0
+  overdrawn in 837 served. run_verified (runs) and run_verify_answers (evaluations) count different things: an
+  answer made at admission for a card that does not run it settles nothing, and one remembered answer verifies at
+  each of its runs. FOUND 12-22 21:13, the P3 reading) **R3's range rule cannot settle on a continuous size:
+  items 5 and 9 wait on record values.** CORRECTION of the 19:13 reading: MOSS's R3 is NOT two traces per new key. From
   19:13 to 21:13 moss_text_encode gained 10 keys and 111 R3 traces, moss_dit_sample 5 keys and 144: the traces
   recur on EXISTING keys. This boot's R3 reasons (log, both cards): moss_dit_sample "a division entry" 729,
   moss.latent_h outside its verified range 453, moss.prompt.0.tokens 206, moss.latent_w 203, prompt.1.tokens 88;
@@ -3817,6 +3822,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   outcome; a probe's unremembered recursion keeps its own), and `[stage-plan] ... answer=<word> served=<bool>`
   (served: the region funded from its proof, 9f(B)). A memo hit says memo (how this request was answered, not
   how the remembered plan was first made); the region's counters stay on the debug run line. Audits: with E40's.
+  GAP READ 12-23 05:13 (4cc01754, 3.7 h): answer= said memo 1,698, none 448, and NOTHING ELSE -- most stages are
+  planned at admission (scheduler_driver's build, the job's resource_plans) and their own request hits that
+  answer's memo, so "memo" named the stage's request, never what made its plan: the attribution E39 exists for was
+  blind. FIXED (written 12-23 05:3x): every templated memo stores its plans named by the answer that made them
+  (answered_as: trace, trace-shared, template, template+verify, template+check, template+run-verify), and a memo
+  hit says `memo<word`. The exact tier's hits keep "exact-memo" (that word already says an exact trace made it).
+  The field stays outside the store and every comparison.
 - [ ] **E40** (FOUND 12-23 00:3x, the same lines) **train_sdxl_segment's captured-graph pool outgrows its plan on
   every segment.** LoRA job 35757942 (SDXL, rank 16, 38 pictures in 9 buckets, 10 segments of 190 steps, cuda1,
   plan alternative checkpoint=0 graph=1 micro=0): every segment planned durable 11,976,835,072 B and went over by
@@ -3919,10 +3931,17 @@ E39: `[execution-overdraft] kind=` 0. [stage-plan] answer: memo 1,698 (313 serve
 (hours -2, -1, 0) against runs -- load rose 3x into the morning, so the rate per run is the reading: moss_dit_sample
 25/171 (14.6%), 44/496 (8.9%), 90/829 (10.9%); moss_text_encode 13/176 (7.4%), 42/488 (8.6%), 56/816 (6.9%);
 moss_vae_decode 3.5%, 3.2%, 2.3%; vae_decode 1.9%, 2.8%, 4.5%; rrdb 25%, 16%, 10%; denoise_base 5.6%, 7.6%, 5.4%.
-The MOSS rates hold near 7-11% per run instead of falling: the over-keying E32 records (every MOSS op's key holds
-the whole job) leaves each new job's combination a new key, so the store does not settle for these ops while E32 is
-open. Template answer share: moss_dit_sample 98%, moss_text_encode 71%, moss_init_latent 69%, vae_decode 49%. No
-item closes: 0 discards everywhere, but items 5 and 9's MOSS traces are not settled and wait on E32.
+CORRECTED the same hour (the first draft blamed E32, which is deployed since 12-22 13:16 and closed item 3): the
+MOSS rates are NEW-KEY traces. Per 40-minute snapshot window, moss_dit_sample new keys / R3 traces: +20/+27,
++4/+12, +7/+10, +11/+22, +16/+47, +8/+11 (76 keys, 131 R3 in 3.7 h: 1.7 R3 a key, each new key's division entry and
+first range gaps before its variant is proven by 3 runs); moss_text_encode +12/+21, +2/+2, +6/+8, +6/+27, +14/+26,
++4/+4 (52 keys, 92 R3). Before E38 (held boot d19f49de, 19:13-21:13) the same op took +5 keys and +144 R3: ~29 R3 a
+key, recurring on existing keys as record values arrived. The recurrence is gone; what remains follows the key
+arrival rate, and the key arrival follows the job mix the DiT and text keys hold by design (stage_param_reads: the
+DiT reads ALL, the text encoder Prompt -- LoRAs, steps, cfg). Template answer share: moss_dit_sample 98%,
+moss_text_encode 71%, moss_init_latent 69%, vae_decode 49%. E38 CLOSED (below). Items 5 and 9 stay open: 0
+discards, their R3 now one-to-two per new key, closing when new keys per hour saturate (as moss_vae_decode's did,
++80, +36, +14 an hour, item 3) -- read at the next readings on this boot.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

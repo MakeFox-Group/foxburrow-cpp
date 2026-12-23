@@ -3401,6 +3401,20 @@ removed: the store starts cold, so items 5 and 9 read again from this boot), 0 e
 E37's overdrafts recurred on cuda0 (four in 13 minutes) and only this diagnostic can read them; E40's self-arming
 trace is in this build too. From now, P3 reads `[stage-plan] answer=memo<word` (E39) and execution-fit's
 pending_free_peak_mib beside the slack (E37).**
+**P3 READING 12-23 10:2x (148092aa, 1.5 h since 09:37, the store cold).** GET /plan: settle_checks 6,382,
+differences 0, refusals 0, errors 0. 0 discards on every op, 0 undeclared, 0 overdrawn (664 regions served), 0
+plan-proof, 0 [plan] warnings or errors, 0 [error] lines. E38: run_verify_answers 80, run_verified 45, misses 0,
+unsettled 0. E39: `[execution-overdraft] kind=` 0; the [stage-plan] answer field now names each memo's origin:
+memo<trace 620, memo<template+check 251, memo<template+verify 228, memo<template 187, memo<template+run-verify 45,
+none (built outside plan_stage) 352, memo<unnamed 0 (every remember site stamped). E37: 789 execution-fit lines,
+workspace slack at most 37.4 MiB, no overdraft; pending_free_peak_mib over 100 MiB on 618 of them, up to 8,982.8
+MiB -- frees awaiting their events are the card's ordinary state (a weight eviction's bytes among them) and made
+neither slack nor overdraft: the pending bytes alone do not explain 09:07-09:20, read at the next overdraft with
+its span layout. Keys (disk store, the method since 09:2x): 1,255 in all, moss_dit_sample 49, moss_text_encode
+32. R3 / full / runs per hour (h-1, h0; the store refilling): moss_dit_sample 12/24/120 (10.0%), 34/55/247
+(13.8%); moss_text_encode 11.8%, 9.6%; moss_vae_decode 0.4%, 2.8%; vae_decode 4.2%, 1.9%; rrdb 4.9%, 2.1%;
+denoise_base 3.3%, 0.6%. Template answer share: moss_dit_sample 98%, moss_text_encode 52%, moss_vae_decode 55%,
+vae_decode 56%, denoise_base 51%, rrdb 51%. Items 5 and 9 OPEN (a cold store: read again as it fills).
 **DEPLOY 12-22 23:24:25 local: glucose on c3935a71 (E37's widened diagnostics after three audits: b919ff7f,
 6f98e7a8, dd9e8823, c3935a71). Boot clean: answering 23:24:38, 0 error lines. A refusal the granule floor decided
 (execution_held_locked_ with floor=false would have admitted it) and every claim's first overdraft on a band whose

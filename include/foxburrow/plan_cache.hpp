@@ -402,8 +402,8 @@ struct PlanOpStats {
     //  Every request's outcome, by who asked, is its [plan] line's word, or, when it ended in an exception, the
     //  word plan_stage names it by (end_word): "unbuilt" (PlanNotBuilt under PlanNoTraceScope), "unprepared"
     //  (PlannedBeforePreparation, AheadAllocationRefused under PlanAheadScope or a coverage probe: planned
-    //  before its weights or allocation where that is expected), each a miss its caller plans again, else "threw" (a failure, an ordinary build's unprepared
-    //  weights among them):
+    //  before its weights or allocation where that is expected), each a miss its caller plans again, else
+    //  "threw" (a failure, an ordinary build's unprepared weights among them):
     //  answered with no trace: "template", "memo", "exact-memo", "book", "template+run-verify" (E38: R3's gap left
     //  to the run, settle_run_verification); answered and verified by a trace:
     //  "template+verify", "template+check", "exact-memo+check", "exact-memo+mismatch"; traced: "trace",
@@ -455,8 +455,8 @@ struct PlanCacheStats {
 // "asked" (queued), "built" (its build ended with plans), then of the ordinary build that follows it when the
 // stage is ready "hit" (it traced nothing: the forecast planned the sizes the stage got) or "retraced"; or why
 // it was not planned ahead: "producer_not_placed",
-// "producer_outputs_undeclared", "not_prepared" (its weights are prepared by a producer still running), "no_plan" (the planner returned none: it reads a product that is not on the
-// bus), "allocation_refused" (the planner read a phantom's data: PlanAheadScope), "failed" (it threw).
+// "producer_outputs_undeclared", "not_prepared" (its weights are prepared by a producer still running),
+// "no_plan" (the planner returned none: it reads a product that is not on the bus), "allocation_refused" (the planner read a phantom's data: PlanAheadScope), "failed" (it threw).
 // A cohort's composite planned while it waits for peers (op "sdxl_cohort", SchedulerDriver::plan_cohort_ahead)
 // counts "asked", then "built", "unshared" (built, but every answer its own trace's: none a formed cohort
 // reads), "no_plan", "not_prepared", "allocation_refused", "failed", "dropped" (its

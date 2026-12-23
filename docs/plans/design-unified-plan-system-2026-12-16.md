@@ -2478,7 +2478,8 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   outcomes sum to the requests past a probe's checks (a probe refused before planning stays in `probes`); (3) the
   outcome count allocated a string per request under the cache's mutex: the maps look the word up by its view;
   (4) the outcome words are listed exactly (answered with no trace / answered and verified / traced, the exact
-  tier's "exact", "exact-memo+check", "exact-memo+mismatch" among them); a job's stage planned ahead of its inputs
+  tier's "exact", "exact-memo+check", "exact-memo+mismatch" among them; "exact-memo+check-failed" and
+  "template+trace-failed" since 12-23, E39); a job's stage planned ahead of its inputs
   (PlanAheadScope) counts as a job's, by design; (5) lock order (entry, then the cache's mutex) unchanged.
   AUDIT 2 (of 19a4a812 at bea133ff; all fixed): the catch-all "threw" also counted (MEDIUM) a probe's `exact_tier`
   refusal, thrown after the guard, and (MEDIUM) every PlanNotBuilt, a normal miss under PlanNoTraceScope that
@@ -3843,6 +3844,10 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   "exact-memo+check": FIXED, "exact-memo+check-failed", the same group. NITs kept (by design, as every answer
   path): a caller's finish callback that throws after the line is counted under the line's word; the warning
   with the exception's text and the outcome line both said.
+  AUDIT 4a76a89b + 8736e6fb (Sonnet, 12-23): no CRITICAL/HIGH/MEDIUM (lifetimes literal, `fresh` empty exactly
+  when the trace threw, nothing keys on the old word). NITs FIXED: plan_cache.hpp's two older lines past 120
+  columns rewrapped; the outcome-word list (the E28 entry) names the two new words. Kept: the new exact word
+  logs at info like "exact-memo+check" (a failed check is warned too).
 - [ ] **E40** (FOUND 12-23 00:3x, the same lines) **train_sdxl_segment's captured-graph pool outgrows its plan on
   every segment.** LoRA job 35757942 (SDXL, rank 16, 38 pictures in 9 buckets, 10 segments of 190 steps, cuda1,
   plan alternative checkpoint=0 graph=1 micro=0): every segment planned durable 11,976,835,072 B and went over by

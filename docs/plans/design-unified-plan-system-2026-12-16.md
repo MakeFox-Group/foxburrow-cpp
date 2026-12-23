@@ -3697,7 +3697,15 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   BEFORE the charge, missing the refused state -- fixed, sampled after; MEDIUM the holder walk ran on every quiet
   ladder probe under mu_ -- fixed, paced; LOW refunds raise slack unsampled -- fixed; LOW only the refused band
   listed though either band's floor can refuse -- fixed, both named; LOW three hand-written granule walks --
-  fixed, one for_each_granule_; NIT integer shares -- fixed. Second audit (edbf043a) running. NEXT: deploy (ends
+  fixed, one for_each_granule_; NIT integer shares -- fixed. AUDIT 2 (edbf043a): MEDIUM a cached text could omit
+  the refused span -- LOW a claim opened between charges began at slack 0 (claim_execution samples it) -- LOW
+  eighteen hand-written granule covers and walks left (the owner's rule: every case) -- fixed in 59faf457: ONE
+  GranuleRange (granules_of_(base, end), iterable by granule address) at every site, the bodies unchanged.
+  AUDIT 3 (59faf457): all eighteen sites equivalent; MEDIUM the cache key (spans, bytes, granules per band) could
+  match while the holders differ -- a key exact enough would never hit on a ladder's probes, so b17b92b7 drops
+  the cache: a refusal only MARKS the granules' cause (last_refusal_on_granules) and the line that reports it
+  (VmmSpace's own when not quiet, else the allocator's standing refusal through Arena::refusal_cause, one place
+  for both its sites) names the holders by one walk of the card as it stands. NEXT: deploy (ends
   the hold; a defect found), read which ops' execution-fit lines carry slack, then design the fix where the slack
   is made (a placement that packs a band's spans into shared granules, or admission that charges a stage's
   granule footprint): decided on the measurement, not before.
@@ -3734,6 +3742,18 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   attempt, retried with a trace) -- the same bet serve_proven already makes on residuals; never a wrong result
   (the plan governs memory, not values). To settle in the implementation: the binding's path to note_variant_run,
   where the pending value lives (the variant state, under entry->mu, not after the lock), and the store's record.
+  IMPLEMENTED 43e02466 (building; audit running): the answer's StageOffsetsSource carries a RunVerification
+  (bindings, the evaluation's Signature) to its StageCursor and the arena's RegionReport; plan::run_verifies is
+  the full-match rule (not defective, a program allocation matched, nothing skipped, no loop stop or detached loop,
+  nothing on another stream or thread, no fenced range or refused region block, not overdrawn); note_variant_run
+  r3_passes the bindings on a verifying run, else counts store::VariantProof::run_misses (stored), bumps the
+  template's generation (every memo answer of it re-evaluated: none the run did not verify is served again) and
+  warns once a variant; the variant then traces as before E38. Only an answer of ONE plan with offsets (its run is
+  the one that verifies; a variant's R3 state covers every alternative). The settle and offset checks still run on
+  such an answer (they need an empty gap, which it now has). GET /plan: run_verify_answers, run_verified,
+  run_verify_misses; the [plan] line's outcome template+run-verify with the gap as its reason. PROOF TO READ on
+  the deploy: MOSS ops' R3 full traces per hour fall to the new-key rate, run_verify_misses 0, 0 discards, 0
+  settle differences, 0 overdrawn.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

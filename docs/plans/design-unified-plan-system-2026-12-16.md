@@ -4075,12 +4075,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   allocation outside an Input scope matched by size to an input site takes that site's class (a stage input's and a
   prepared input's sites of one aligned size could trade classes: the size-matching every site lives with).
   AUDIT 2 (7b2ffef7): no medium or high. FIXED: a retry's `arrived` was `input`, so a prepared input's pool-served
-  program site was counted run-only on its first attempt but not on its retry (a plain program instance is counted
-  on both, E38) -- an input's retry now counts as its class says (an arrival unless RunOnly; a non-input's never is); the retry and to_end comments,
-  the `inputs` counter's and the unserved class's comments, and kept_to_end's (a prepared site not kept to the end
-  is the region's, run-only when the pool serves it) now say so. CHECKED, no defect: a prepared upload allocates on
-  the stage's current stream (transfer_prepared_tensor), so a routine run never takes the other-stream path that
-  would carry its bytes into the residual proof; the probe's phantom keys the same layout as the real stage's input.
+  program site was counted run-only on its first attempt but not on its retry (a plain program instance is counted on
+  both, E38) -- an input's retry now counts as its class says (an arrival unless RunOnly; a non-input's never is); the
+  retry and to_end comments, the `inputs` counter's and the unserved class's comments, and kept_to_end's (a prepared
+  site not kept to the end is the region's, run-only when the pool serves it) now say so. CHECKED, no defect: a
+  prepared upload allocates on the stage's current stream (transfer_prepared_tensor), so a routine run never takes the
+  other-stream path that would carry its bytes into the residual proof; the probe's phantom keys the same layout as
+  the real stage's input.
   AUDIT 3 (ef182a4e): no medium or high; two NITs (the retry rule's comment and this entry said it of every retry,
   true of an input's only) FIXED, comments only. E41's code is complete.
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,

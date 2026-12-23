@@ -609,7 +609,7 @@ struct Traced {
 enum class MemoKind { Templated, Exact, Stage };
 
 // (E39: a templated memo's copy of an answer's plans, named by that answer's outcome word: a later hit says
-//  "memo<word", plan_stage)
+//  "memo<word", plan_stage; a templated memo stored without its word says "memo<unnamed", a defect to name)
 std::vector<StageResourcePlan> answered_as(std::vector<StageResourcePlan> plans, std::string_view word) {
     for (auto& plan : plans) plan.answer = word;
     return plans;
@@ -1667,7 +1667,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         //  plans carry the word of the answer they remember, answered_as; every other answer's plans carry none)
         if (!end.outcome.empty())
             for (auto& plan : plans)
-                plan.answer = end.outcome == "memo" && !plan.answer.empty() ? "memo<" + plan.answer : end.outcome;
+                if (end.outcome != "memo") plan.answer = end.outcome;
+                else plan.answer.insert(0, plan.answer.empty() ? "memo<unnamed" : "memo<");
         serve_proven(plans);
         return plans;
     } catch (const std::exception& e) {
@@ -2269,6 +2270,8 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
             spdlog::warn("[plan] family={} op={} cuda={} {}: the full trace for {} failed: {}", request.key.family(),
                          request.key.op(), request.key.cuda_index(), request.detail,
                          check_due ? "the periodic check" : "verification", e.what());
+            // (its own outcome word: the template's answer, its trace failed -- counted and on the [stage-plan] line)
+            log("template+trace-failed");
             return finished(request, std::move(*answer), AnswerKind{served_generation, false});
         }
         const auto& traced = *traced_ptr;

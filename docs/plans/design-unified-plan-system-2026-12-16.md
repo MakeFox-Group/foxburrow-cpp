@@ -3820,8 +3820,8 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   is attributable from the line itself.
   WRITTEN (f5d92c6e): StageResourcePlan::answer, set by plan_stage from the word its [plan] line said (PlanEnd::
   outcome; a probe's unremembered recursion keeps its own), and `[stage-plan] ... answer=<word> served=<bool>`
-  (served: the region funded from its proof, 9f(B)). A memo hit says memo (how this request was answered, not
-  how the remembered plan was first made); the region's counters stay on the debug run line. Audits: with E40's.
+  (served: the region funded from its proof, 9f(B)). A memo hit said memo (until 12-23 05:3x, below); the
+  region's counters stay on the debug run line. Audits: with E40's.
   GAP READ 12-23 05:13 (4cc01754, 3.7 h): answer= said memo 1,698, none 448, and NOTHING ELSE -- most stages are
   planned at admission (scheduler_driver's build, the job's resource_plans) and their own request hits that
   answer's memo, so "memo" named the stage's request, never what made its plan: the attribution E39 exists for was
@@ -3829,6 +3829,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (answered_as: trace, trace-shared, template, template+verify, template+check, template+run-verify), and a memo
   hit says `memo<word`. The exact tier's hits keep "exact-memo" (that word already says an exact trace made it).
   The field stays outside the store and every comparison.
+  AUDIT 3b1b8a49 (Sonnet, 12-23): no CRITICAL/HIGH/MEDIUM; every remember site stamped with its line's word, no
+  reader compares the field, copies unchanged. LOW (pre-existing) -- the answer left when a check's or
+  verification's trace fails logged no outcome: uncounted, and `answer=-` on its stage: FIXED, its own word
+  "template+trace-failed" (counted, documented with the outcome words, plan_cache.hpp). NITs -- the stale "a memo
+  hit says memo" sentence: marked as history; a temporary string per memo hit: prefixed in place; a memo hit
+  without a stamp fell silently to "memo": says "memo<unnamed" (none reachable today; one would name a new
+  unstamped remember site).
 - [ ] **E40** (FOUND 12-23 00:3x, the same lines) **train_sdxl_segment's captured-graph pool outgrows its plan on
   every segment.** LoRA job 35757942 (SDXL, rank 16, 38 pictures in 9 buckets, 10 segments of 190 steps, cuda1,
   plan alternative checkpoint=0 graph=1 micro=0): every segment planned durable 11,976,835,072 B and went over by

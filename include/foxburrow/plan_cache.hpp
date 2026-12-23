@@ -405,7 +405,8 @@ struct PlanOpStats {
     //  before its weights or allocation where that is expected), each a miss its caller plans again, else "threw" (a failure, an ordinary build's unprepared
     //  weights among them):
     //  answered with no trace: "template", "memo", "exact-memo", "book", "template+run-verify" (E38: R3's gap left
-    //  to the run, settle_run_verification); answered and verified by a trace:
+    //  to the run, settle_run_verification), "template+trace-failed" (the check's or verification's trace failed:
+    //  the template's answer stands, warned); answered and verified by a trace:
     //  "template+verify", "template+check", "exact-memo+check", "exact-memo+mismatch"; traced: "trace",
     //  "trace-shared", "exact", "exact-unshared". The P3 reading's answer share is jobs' answered-with-no-
     //  trace over jobs' outcomes less "unbuilt" and "unprepared" (misses asked again). A probe refused

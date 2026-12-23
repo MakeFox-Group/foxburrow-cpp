@@ -3876,6 +3876,9 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   so a comparison that throws leaves nothing stale armed; the never-grown filter is a set, not a scan per block;
   a segment whose armed sizes never grew says so (`[train-pool] side=traced-not-grown`, Arena::traced_pool_growth),
   so a silent trace is not read as one that found nothing; <algorithm> included.
+  AUDIT 3 (5a5d64ad): no medium or high. FIXED: the traced-not-grown line shared the comparison's try (its throw
+  skipped the comparison) -- its own now; a segment that unwound kept the word armed -- consumed at arming; the
+  erase written twice -- once, before the record; the two `if (session)` blocks -- one.
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

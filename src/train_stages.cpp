@@ -1498,8 +1498,10 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
     if (session) try {
         std::vector<std::size_t> traced;
         {
+            // (consumed: a segment that unwinds before its end leaves no word armed for the next)
             std::lock_guard lock(run->mu);
-            traced = run->unsimulated_pool;
+            traced = std::move(run->unsimulated_pool);
+            run->unsimulated_pool.clear();
         }
         if (!traced.empty() && !session->trace_pool_growth(traced))
             spdlog::warn("[train-pool] job={} the graph pool's growth could not be traced", job.id());
@@ -1751,15 +1753,12 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
     // grow names both pools and the blocks it missed (every segment under [training] pool_trace). Before the
     // commit and with the session alive, so a diagnostic that cannot be made is lost, never the segment.
     try {
-        if (session) {
-            // (this graph segment's word replaces the last one's: cleared first, so a comparison that throws
-            //  leaves nothing stale armed)
-            std::lock_guard lock(run->mu);
-            run->unsimulated_pool.clear();
-        }
-        if (session)
+        // (the sizes armed at the segment's start that its pool never grew; the run's word was consumed there,
+        //  so a comparison that throws leaves nothing stale; a line that cannot be said costs only itself)
+        if (session) try {
             if (const auto unsaid = session->traced_pool_growth(); !unsaid.empty())
                 log_pool_histogram("traced-not-grown", job.id(), begin, end, unsaid);
+        } catch (...) {}
         std::vector<std::size_t> real;
         if (session) real = session->pool_block_sizes();
         else if (const auto& owner = fb::ExecutionScope::current())

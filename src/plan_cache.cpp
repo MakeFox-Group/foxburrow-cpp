@@ -1667,8 +1667,10 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         //  plans carry the word of the answer they remember, answered_as; every other answer's plans carry none)
         if (!end.outcome.empty()) {
             for (auto& plan : plans) {
+                // (a memo's plans carry a bare word, answered_as: prefixed once, never "memo<memo<")
                 if (end.outcome != "memo") plan.answer = end.outcome;
-                else plan.answer.insert(0, plan.answer.empty() ? "memo<unnamed" : "memo<");
+                else if (!plan.answer.starts_with("memo<"))
+                    plan.answer.insert(0, plan.answer.empty() ? "memo<unnamed" : "memo<");
             }
         }
         serve_proven(plans);
@@ -2503,10 +2505,10 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
                                  std::string(request.key.op()));
         else
             for (auto& plan : served) plan.drop_offsets();
-        const std::string_view word =
+        const std::string_view traced_word =
             answer ? (check_due ? "template+check" : "template+verify") : own_plans ? "trace-shared" : "trace";
         if (request.memoize) {
-            cache.remember(memo_key, Memo{entry->generation, answered_as(served, word),
+            cache.remember(memo_key, Memo{entry->generation, answered_as(served, traced_word),
                                           own_plans ? own_nonzero : traced.nonzero, served_traced});
             // Where unread symbols leave the key (recomputed: this trace's verification may have just starred one),
             // the variant's answer R4 just passed serves their every value; the trace's plans are this binding's
@@ -2514,10 +2516,11 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
             if (answer && r4_diff.empty() && entry->generation == generation && !entry->exact_only) {
                 const auto shared_key = templated_memo_key(request, entry->variants);
                 if (shared_key != memo_key)
-                    cache.remember(shared_key, Memo{generation, answered_as(*answer, word), answer_nonzero, false});
+                    cache.remember(shared_key, Memo{generation, answered_as(*answer, traced_word), answer_nonzero,
+                                                    false});
             }
         }
-        log(word);
+        log(traced_word);
         return finished(request, std::move(served), AnswerKind{entry->generation, served_traced});
     }
     const std::string_view word = !used ? "memo" : run_verify ? "template+run-verify" : "template";

@@ -1755,7 +1755,13 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
             if (plan) log_pool_histogram("simulated", job.id(), begin, end, plan->simulated_pool);
             log_pool_histogram("unsimulated", job.id(), begin, end, missed);
         }
-    } catch (...) {}
+    } catch (...) {
+        // (said, so a comparison that could not be made is not read as one that found nothing)
+        try {
+            spdlog::warn("[train-pool] job={} steps={}..{} the real pool could not be compared with the plan's",
+                         job.id(), begin, end);
+        } catch (...) {}
+    }
 
     commit();
     // (a segment that ends with an epoch: that epoch's LoRA)

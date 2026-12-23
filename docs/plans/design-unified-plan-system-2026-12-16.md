@@ -3857,6 +3857,8 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   idempotent (a plan already "memo<..." is not prefixed again; unreachable today).
   AUDIT 4f724ae0 (Sonnet, 12-23): no defect; the rename complete, starts_with C++20 (the target's standard).
   NIT FIXED: the guard's comment says it covers a re-entry no path makes today.
+  BUILT 0129dd9e (exit 0, plan_rules_check --only store PASSED): E39's memo naming complete, audited five times,
+  held for deploy with E40's fix.
 - [ ] **E40** (FOUND 12-23 00:3x, the same lines) **train_sdxl_segment's captured-graph pool outgrows its plan on
   every segment.** LoRA job 35757942 (SDXL, rank 16, 38 pictures in 9 buckets, 10 segments of 190 steps, cuda1,
   plan alternative checkpoint=0 graph=1 micro=0): every segment planned durable 11,976,835,072 B and went over by

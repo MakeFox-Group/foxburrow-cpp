@@ -3813,6 +3813,10 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   `[stage-plan]` op joined by owner) and every one is a defect. NEXT: the first-overdraft warning names the
   answer the stage ran on (outcome, variant, trace or memo) and its region's run counters, so the next MOSS one
   is attributable from the line itself.
+  WRITTEN (f5d92c6e): StageResourcePlan::answer, set by plan_stage from the word its [plan] line said (PlanEnd::
+  outcome; a probe's unremembered recursion keeps its own), and `[stage-plan] ... answer=<word> served=<bool>`
+  (served: the region funded from its proof, 9f(B)). A memo hit says memo (how this request was answered, not
+  how the remembered plan was first made); the region's counters stay on the debug run line. Audits: with E40's.
 - [ ] **E40** (FOUND 12-23 00:3x, the same lines) **train_sdxl_segment's captured-graph pool outgrows its plan on
   every segment.** LoRA job 35757942 (SDXL, rank 16, 38 pictures in 9 buckets, 10 segments of 190 steps, cuda1,
   plan alternative checkpoint=0 graph=1 micro=0): every segment planned durable 11,976,835,072 B and went over by
@@ -3832,6 +3836,21 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   `[train-pool]` histograms at the segment's end whenever the real pool outgrew the simulated one -- one line
   pair per overdrawn segment, nothing otherwise, no switch. The next SDXL training job on glucose names the
   blocks the replay did not grow.
+  WRITTEN (f5d92c6e, with E39's): StageResourcePlan::simulated_pool (replay_training_plan's whole Meta pool;
+  Anima's component plans take it with the prewarm); Arena::pool_block_sizes(PoolId) (one locked walk, which
+  execution_pool_block_sizes now uses) and CudaGraphSession::pool_block_sizes(); at the segment's end, before the
+  commit and with the session alive, the real pool against the simulation SIZE BY SIZE (a multiset: every real
+  block past the simulation's count of its size is `unsimulated`), logged as `[train-pool] side=stage-graph|stage`,
+  `simulated` and `unsimulated` when any block was missed (every segment under pool_trace). AUDIT 1 (sonnet): MEDIUM
+  -- the always-on block before commit() could throw and lose the segment: FIXED, guarded; LOW -- the field's
+  comment claimed it is set after any answer (it is in the training trace's in-memory memo): FIXED, and
+  plan_store::write_plan refuses a plan carrying one (unreachable: training requests are untemplated, never
+  stored); LOW -- totals only, firing on an empty simulation: FIXED, the multiset, nothing against an empty one;
+  LOW -- E39's merged text-embed stage kept the first answer: FIXED, every answer comma-joined; NITs (labels, the
+  stale comment, include order): FIXED (b8b1ce14). AUDIT 2: no medium or high; LOW -- a comparison that could
+  not be made left no trace: FIXED, warned (ede06b02); LOW -- exact size matching would be noisy if the arena
+  rounded differently from the Meta pool: both align with the same rule (audit 1 verified), read on the first
+  segment; NITs (an empty simulation is silent by design; answers never hold a comma) accepted, stated here.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

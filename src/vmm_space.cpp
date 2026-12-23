@@ -422,16 +422,18 @@ std::size_t VmmSpace::band_frontier_free_locked_(Band b,
 // figure must be clipped this way or the tile/batch sizers are promised a run
 // one refusal ahead of the carve. Granules outside the table (gindex_ < 0)
 // are clean by definition. Zero cost when nothing is quarantined.
+VmmSpace::GranuleRange VmmSpace::granules_of_(std::uintptr_t base, std::uintptr_t end) const noexcept {
+    return {base & ~(gran_ - 1), align_up_(end, gran_), gran_};
+}
+
 std::size_t VmmSpace::longest_clean_run_locked_(std::uintptr_t lo,
                                                 std::uintptr_t hi) const noexcept {
     if (hi <= lo) return 0;
     if (quarantined_bytes_ == 0) return hi - lo;
-    const std::uintptr_t glo = lo & ~(gran_ - 1);
-    const std::uintptr_t ghi = align_up_(hi, gran_);
     std::size_t best = 0;
     std::uintptr_t run_lo = lo;
     bool in_run = false;
-    for (std::uintptr_t g = glo; g < ghi; g += gran_) {
+    for (const std::uintptr_t g : granules_of_(lo, hi)) {
         const long gi = gindex_(g);
         const bool bad = gi >= 0 &&
                          granules_[static_cast<std::size_t>(gi)].quarantined;
@@ -779,9 +781,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band, const std::s
             res.fail = Fail::refused; res.reason = Reason::execution_plan;
             return res;
         }
-        const auto lo = span.base & ~(gran_ - 1);
-        const auto hi = align_up_(span.end(), gran_);
-        for (auto va = lo; va < hi; va += gran_) {
+        for (const auto va : granules_of_(span.base, span.end())) {
             const auto gi = static_cast<std::size_t>(gindex_(va));
             auto& gr = granules_[gi];
             assert(!gr.quarantined &&
@@ -833,8 +833,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band, const std::s
         }
         assert(in_flight_bytes_ >= charged);
         in_flight_bytes_ -= charged;
-        for (auto va = span.base & ~(gran_ - 1);
-             va < align_up_(span.end(), gran_); va += gran_) {
+        for (const auto va : granules_of_(span.base, span.end())) {
             const auto gi = static_cast<std::size_t>(gindex_(va));
             assert(granules_[gi].refs > 0);
             --granules_[gi].refs;
@@ -1110,9 +1109,7 @@ std::vector<std::uintptr_t> VmmSpace::vacant_cover_locked_() const noexcept {
     for (const std::uintptr_t vb : vacant_spans_) {
         const auto lit = live_spans_.find(vb);
         if (lit == live_spans_.end()) continue;
-        const std::uintptr_t lo = vb & ~(gran_ - 1);
-        const std::uintptr_t hi = align_up_(vb + lit->second, gran_);
-        for (std::uintptr_t g = lo; g < hi; g += gran_) {
+        for (const std::uintptr_t g : granules_of_(vb, vb + lit->second)) {
             const long gi = gindex_(g);
             // A base of 0 is not a legal VA here (chunks come from
             // cuMemAddressReserve), so 0 is safe as the "not covered" value.
@@ -1429,8 +1426,8 @@ const char* VmmSpace::reason_name(Reason r) noexcept {
 std::size_t VmmSpace::fenced_idle_now_(bool have_kept, const Span& kept) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     if (fenced_guard_count_ == 0) return 0;
-    const std::uintptr_t fx_lo = have_kept ? (kept.base & ~(gran_ - 1)) : 0;
-    const std::uintptr_t fx_hi = have_kept ? align_up_(kept.end(), gran_) : 0;
+    const auto fx = have_kept ? granules_of_(kept.base, kept.end()) : GranuleRange{0, 0, gran_};
+    const std::uintptr_t fx_lo = fx.lo, fx_hi = fx.hi;
     // Fresh fences only (per guard, on first_fenced_ms): a leaked fence ages
     // out of the classification on its own.
     return fenced_idle_locked_(fx_lo, fx_hi, 4 * kVacateAuditWindowMs);
@@ -1455,8 +1452,9 @@ std::size_t VmmSpace::fenced_idle_locked_(std::uintptr_t ex_lo,
         cov.emplace_back(g.lo, g.hi);
     }
     std::sort(cov.begin(), cov.end());
+    // (lo and hi are guard covers, granule-aligned: the range walks them as they are)
     const auto count_range = [&](std::uintptr_t lo, std::uintptr_t hi) noexcept {
-        for (std::uintptr_t g = lo; g < hi; g += gran_) {
+        for (const std::uintptr_t g : granules_of_(lo, hi)) {
             // The caller's own retry window is excluded exactly as the
             // harvest excludes it: those granules are idle only because the
             // ask unwound to get here, and counting them credited the ask
@@ -1495,8 +1493,8 @@ void VmmSpace::va_give_clean_locked_(std::uintptr_t base,
     // walking granules_ (whose quarantine flags survive abandon) would only
     // count leaks and log for a dead device.
     if (abandoned()) return;
-    const std::uintptr_t lo   = base & ~(gran_ - 1);
-    const std::uintptr_t hi   = align_up_(base + bytes, gran_);
+    const auto cover = granules_of_(base, base + bytes);
+    const std::uintptr_t hi = cover.hi;
     const std::uintptr_t s_lo = base, s_hi = base + bytes;
     const auto give_run = [&](std::uintptr_t rlo, std::uintptr_t rhi) {
         const std::uintptr_t a = std::max(rlo, s_lo);
@@ -1505,7 +1503,7 @@ void VmmSpace::va_give_clean_locked_(std::uintptr_t base,
     };
     std::uintptr_t run_lo = 0;
     bool in_run = false;
-    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+    for (const std::uintptr_t g : cover) {
         const long gi = gindex_(g);
         const bool bad = gi >= 0 &&
                          granules_[static_cast<std::size_t>(gi)].quarantined;
@@ -1646,14 +1644,12 @@ bool VmmSpace::release_span_(Span s, bool vacate_fence,
     if (it == live_spans_.end()) return false;
     const std::size_t bytes = it->second;   // STORED extent, never the ask
     live_spans_.erase(it);
-    const std::uintptr_t lo = s.base & ~(gran_ - 1);
-    const std::uintptr_t hi = align_up_(s.base + bytes, gran_);
     // A VACANT span already dropped its refs at idle_span — decrementing
     // again would zero a shared edge granule TWICE and let the harvest
     // cuMemUnmap under a live neighbour's weights (audit F1).
     const bool was_vacant = vacant_spans_.erase(s.base) > 0;
     if (!was_vacant) {
-        for (std::uintptr_t g = lo; g < hi; g += gran_) {
+        for (const std::uintptr_t g : granules_of_(s.base, s.base + bytes)) {
             const long gi = gindex_(g);
             if (gi < 0) continue;
             Granule& gr = granules_[static_cast<std::size_t>(gi)];
@@ -1728,9 +1724,7 @@ bool VmmSpace::idle_span(Span s, bool vacate_fence,
                           "rests on (occurrence {})",
                           device_, s.base, bytes >> 20, k + 1);
     }
-    const std::uintptr_t lo = s.base & ~(gran_ - 1);
-    const std::uintptr_t hi = align_up_(s.base + bytes, gran_);
-    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+    for (const std::uintptr_t g : granules_of_(s.base, s.base + bytes)) {
         const long gi = gindex_(g);
         if (gi < 0) continue;
         Granule& gr = granules_[static_cast<std::size_t>(gi)];
@@ -1776,9 +1770,8 @@ bool VmmSpace::recarve_vacant_spans(const std::vector<Span>& sources, std::size_
     }
     if (bytes > end - base) return false;
     const auto prefix_end = base + bytes;
-    const auto lo = base & ~(gran_ - 1);
-    const auto hi = align_up_(prefix_end, gran_);
-    for (auto address = lo; address < hi; address += gran_) {
+    const auto cover = granules_of_(base, prefix_end);
+    for (const auto address : cover) {
         const auto index = gindex_(address);
         if (index < 0) return false;
         const auto& granule = granules_[static_cast<std::size_t>(index)];
@@ -1811,7 +1804,7 @@ bool VmmSpace::recarve_vacant_spans(const std::vector<Span>& sources, std::size_
         live_spans_.insert(tail_span.extract(tail_span.begin()));
         vacant_spans_.insert(tail_vacancy.extract(tail_vacancy.begin()));
     }
-    for (auto address = lo; address < hi; address += gran_)
+    for (const auto address : cover)
         ++granules_[static_cast<std::size_t>(gindex_(address))].refs;
     refresh_guard_bounds_locked_();
     return true;
@@ -1824,12 +1817,11 @@ bool VmmSpace::reclaim_span(Span s) noexcept {
     if (it == live_spans_.end()) return false;
     const std::size_t bytes = it->second;
     if (span_fenced_locked_(Span{s.base, bytes})) return false;
-    const std::uintptr_t lo = s.base & ~(gran_ - 1);
-    const std::uintptr_t hi = align_up_(s.base + bytes, gran_);
+    const auto cover = granules_of_(s.base, s.base + bytes);
     // Pass 1 — VERIFY before touching anything: every granule still mapped.
     // committing/draining/unmapped all mean "not ours any more" (a harvester
     // claimed or took it) and the whole reclaim fails atomically.
-    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+    for (const std::uintptr_t g : cover) {
         const long gi = gindex_(g);
         if (gi < 0) return false;
         const Granule& gr = granules_[static_cast<std::size_t>(gi)];
@@ -1844,7 +1836,7 @@ bool VmmSpace::reclaim_span(Span s) noexcept {
     // Pass 2 — re-ref, mirroring idle_span's decrement one-for-one. Edge
     // granules shared with a live neighbour go N -> N+1, symmetric with
     // their N -> N-1 at idle_span.
-    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+    for (const std::uintptr_t g : cover) {
         const long gi = gindex_(g);
         ++granules_[static_cast<std::size_t>(gi)].refs;
     }
@@ -1900,8 +1892,8 @@ void VmmSpace::register_vacate_guard_locked_(std::uintptr_t base,
                                              std::string label) noexcept {
     const std::int64_t now = steady_ms_();
     prune_vacate_guards_locked_(now);
-    const std::uintptr_t lo = base & ~(gran_ - 1);
-    const std::uintptr_t hi = align_up_(base + bytes, gran_);
+    const auto cover = granules_of_(base, base + bytes);
+    const std::uintptr_t lo = cover.lo, hi = cover.hi;
     // Registered covers only ever union upward, so the running max is exact.
     vacate_guard_max_bytes_ = std::max<std::size_t>(vacate_guard_max_bytes_, hi - lo);
     auto& g = vacate_guards_[base];
@@ -2080,9 +2072,7 @@ void VmmSpace::unmap_audit_(std::uintptr_t va) noexcept {
 
 void VmmSpace::pin(Span s, std::uint8_t bits) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    const std::uintptr_t lo = s.base & ~(gran_ - 1);
-    const std::uintptr_t hi = align_up_(s.end(), gran_);
-    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+    for (const std::uintptr_t g : granules_of_(s.base, s.end())) {
         const long gi = gindex_(g);
         if (gi >= 0) granules_[static_cast<std::size_t>(gi)].pins |= bits;
     }
@@ -2090,9 +2080,7 @@ void VmmSpace::pin(Span s, std::uint8_t bits) noexcept {
 
 void VmmSpace::unpin(Span s, std::uint8_t bits) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    const std::uintptr_t lo = s.base & ~(gran_ - 1);
-    const std::uintptr_t hi = align_up_(s.end(), gran_);
-    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+    for (const std::uintptr_t g : granules_of_(s.base, s.end())) {
         const long gi = gindex_(g);
         if (gi >= 0) granules_[static_cast<std::size_t>(gi)].pins &=
             static_cast<std::uint8_t>(~bits);
@@ -2377,9 +2365,7 @@ VmmSpace::TrimReport VmmSpace::empty_cache() noexcept {
 
 void VmmSpace::quarantine(Span s) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    const std::uintptr_t lo = s.base & ~(gran_ - 1);
-    const std::uintptr_t hi = align_up_(s.end(), gran_);
-    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+    for (const std::uintptr_t g : granules_of_(s.base, s.end())) {
         const long gi = gindex_(g);
         if (gi < 0) continue;
         Granule& gr = granules_[static_cast<std::size_t>(gi)];
@@ -2392,9 +2378,7 @@ void VmmSpace::quarantine(Span s) noexcept {
 
 void VmmSpace::quarantine_idle(Span s) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    const std::uintptr_t lo = s.base & ~(gran_ - 1);
-    const std::uintptr_t hi = align_up_(s.end(), gran_);
-    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+    for (const std::uintptr_t g : granules_of_(s.base, s.end())) {
         const long gi = gindex_(g);
         if (gi < 0) continue;
         Granule& gr = granules_[static_cast<std::size_t>(gi)];
@@ -2646,11 +2630,6 @@ bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& 
     return false;
 }
 
-template <class F> void VmmSpace::for_each_granule_(std::uintptr_t base, std::size_t bytes, F&& f) const {
-    for (auto va = base & ~(gran_ - 1); va < align_up_(base + bytes, gran_); va += gran_)
-        f(static_cast<std::size_t>(gindex_(va)));
-}
-
 bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
                                  std::optional<ExecutionKind> requested_kind, bool quiet) noexcept {
     // (whatever refuses below, the cause reported is this call's own; a funded span leaves the thread's last
@@ -2697,9 +2676,9 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
     usage->bytes[index] += span.bytes;
     note_usage_peak_locked_(key);
     funded_span_bytes_.bytes[index] += span.bytes;
-    for_each_granule_(span.base, span.bytes, [&](std::size_t g) {
-        if (granules_[g].funding_refs++ == 0) funded_granule_bytes_[index] += gran_;
-    });
+    for (const auto va : granules_of_(span.base, span.end()))
+        if (granules_[static_cast<std::size_t>(gindex_(va))].funding_refs++ == 0)
+            funded_granule_bytes_[index] += gran_;
     note_slack_peak_locked_();   // (E37: after the charge, so a refused span's slack is in the peak too)
     // Recheck the actual selected VA, including its edge granules, while
     // the same mutex still excludes every other admission/allocation.
@@ -2774,18 +2753,18 @@ void VmmSpace::refund_span_locked_(std::uintptr_t base) noexcept {
     }
     assert(funded_span_bytes_.bytes[kind] >= span.bytes);
     funded_span_bytes_.bytes[kind] -= span.bytes;
-    for_each_granule_(base, span.bytes, [&](std::size_t g) {
-        auto& granule = granules_[g];
+    for (const auto va : granules_of_(base, base + span.bytes)) {
+        auto& granule = granules_[static_cast<std::size_t>(gindex_(va))];
         assert(granule.funding_refs != 0);
         if (--granule.funding_refs == 0) funded_granule_bytes_[kind] -= gran_;
-    });
+    }
     funded_spans_.erase(found);
     note_slack_peak_locked_();   // (a refund raises the slack when its granules stay funded by a neighbour)
 }
 
 void VmmSpace::refund_settled_span_locked_(Span span) noexcept {
     if (span_fenced_locked_(span)) return;
-    for (auto va = span.base & ~(gran_ - 1); va < align_up_(span.end(), gran_); va += gran_) {
+    for (const auto va : granules_of_(span.base, span.end())) {
         const auto gi = gindex_(va);
         if (gi >= 0 && granules_[static_cast<std::size_t>(gi)].quarantined) return;
     }
@@ -2840,6 +2819,7 @@ bool VmmSpace::claim_execution(std::shared_ptr<const std::string> owner, Executi
             const auto held = execution_held_locked_(&claim);
             if (held <= budget()) {
                 execution_claims_.emplace(*owner, std::move(claim));
+                note_slack_peak_locked_();   // (E37: the slack the claim opens on, before its first charge)
                 return true;
             }
             deficit = held - budget();
@@ -2874,8 +2854,10 @@ void VmmSpace::note_slack_peak_locked_() noexcept {
 }
 
 std::string VmmSpace::granule_slack_locked_() const {
-    const auto now = std::chrono::steady_clock::now();
-    if (!slack_text_.empty() && now - slack_at_ < std::chrono::seconds(1)) return slack_text_ + " (under 1 s old)";
+    const std::array<std::size_t, 5> state{funded_spans_.size(), funded_span_bytes_.bytes[0],
+                                           funded_span_bytes_.bytes[1], funded_granule_bytes_[0],
+                                           funded_granule_bytes_[1]};
+    if (!slack_text_.empty() && state == slack_state_) return slack_text_;
     // (signed: a span sharing its granules can hold less than its bytes' worth of them)
     struct Holder { long long slack = 0; std::size_t spans = 0, bytes = 0; };
     static constexpr const char* kBands[] = {"durable", "workspace"};
@@ -2885,9 +2867,10 @@ std::string VmmSpace::granule_slack_locked_() const {
         for (const auto& [base, span] : funded_spans_) {
             if (static_cast<std::size_t>(span.kind) != kind) continue;
             std::size_t share = 0;
-            for_each_granule_(base, span.bytes, [&](std::size_t g) {
-                share += gran_ / (granules_[g].funding_refs ? granules_[g].funding_refs : 1);
-            });
+            for (const auto va : granules_of_(base, base + span.bytes)) {
+                const auto refs = granules_[static_cast<std::size_t>(gindex_(va))].funding_refs;
+                share += gran_ / (refs ? refs : 1);
+            }
             auto& h = by[(span.owner ? *span.owner : std::string("-")) + " " +
                          (span.resource.empty() ? std::string("-") : span.resource)];
             h.slack += static_cast<long long>(share) - static_cast<long long>(span.bytes);
@@ -2905,7 +2888,7 @@ std::string VmmSpace::granule_slack_locked_() const {
         out += fmt::format("] of {} holder(s)", sorted.size());
     }
     slack_text_ = out;
-    slack_at_ = now;
+    slack_state_ = state;
     return out;
 }
 
@@ -3378,15 +3361,15 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     for (const std::uintptr_t base : vacant_spans_) {
         const auto lit = live_spans_.find(base);
         if (lit == live_spans_.end()) continue;
-        const std::uintptr_t lo = base & ~(gran_ - 1);
-        const std::uintptr_t hi = align_up_(base + lit->second, gran_);
         bool all_backed = true;
-        for (std::uintptr_t g = lo; g < hi && all_backed; g += gran_) {
+        for (const std::uintptr_t g : granules_of_(base, base + lit->second)) {
             const long gi = gindex_(g);
             if (gi < 0) { all_backed = false; break; }
             const Granule& gr = granules_[static_cast<std::size_t>(gi)];
-            if (gr.state != GState::mapped || gr.quarantined)
+            if (gr.state != GState::mapped || gr.quarantined) {
                 all_backed = false;
+                break;
+            }
         }
         if (all_backed) vbacked += lit->second;
     }

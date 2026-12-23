@@ -3848,6 +3848,10 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   when the trace threw, nothing keys on the old word). NITs FIXED: plan_cache.hpp's two older lines past 120
   columns rewrapped; the outcome-word list (the E28 entry) names the two new words. Kept: the new exact word
   logs at info like "exact-memo+check" (a failed check is warned too).
+  BUILD 24bcfe5a FAILED (-Werror=dangling-else on 14c24938's braceless if/else in plan_stage, which no audit
+  caught and the earlier builds, stopped for the audits' fixes, never reached): FIXED c34c97ea (braces; the last
+  plan_cache.hpp line past 120 columns rewrapped). BUILT c34c97ea, exit 0, plan_rules_check --only store PASSED.
+  DEPLOY HELD with E40's fix: a deploy empties the plan store, restarting items 5 and 9's readings on 4cc01754.
 - [ ] **E40** (FOUND 12-23 00:3x, the same lines) **train_sdxl_segment's captured-graph pool outgrows its plan on
   every segment.** LoRA job 35757942 (SDXL, rank 16, 38 pictures in 9 buckets, 10 segments of 190 steps, cuda1,
   plan alternative checkpoint=0 graph=1 micro=0): every segment planned durable 11,976,835,072 B and went over by

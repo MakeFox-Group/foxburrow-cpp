@@ -3781,6 +3781,11 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   one in the 7.7 hours before: a state the card entered, not a per-stage plan error. The diagnostic (94701b83,
   4fd34944: the spans' VA runs and granules, retiring spans, pending frees) is built for exactly this reading;
   deployed as soon as its build and audit pass.
+  AUDIT 4fd34944 (Sonnet, 12-23): no CRITICAL/HIGH/MEDIUM; the CAS max correct, the sample before the emplace on
+  the success path only. LOWs FIXED: the race comment said a rise could be lost (it is only delayed a sample:
+  reworded); the mark reset from a relaxed, possibly stale load (now release/acquire, the exchange acq_rel); the
+  opening comment said "never to this one" though a rise during the admission is the new claim's (reworded). NIT
+  FIXED: release_execution samples only when the claim exists. Kept: the empty CAS loop body (the idiom).
 - [x] **E38** (CLOSED 12-23 05:13: on 4cc01754, 3.7 h from cold, run_verify_answers 166, run_verified 107, misses 0,
   unsettled 0; moss_dit_sample 1.7 R3 a key against ~29 a key before E38, the recurrence on existing keys gone, R3
   following the new-key rate as the proof below asked; 0 discards, 0 settle differences in 11,222 checks, 0

@@ -2861,7 +2861,8 @@ bool VmmSpace::claim_execution(std::shared_ptr<const std::string> owner, Executi
             if (!prepare_execution_claim_locked_(claim, resources)) return false;
             const auto held = execution_held_locked_(&claim);
             if (held <= budget()) {
-                // (E37: the pending frees' high mark so far goes to the claims already open, never to this one)
+                // (E37: the pending frees' high mark so far goes to the claims already open; one landing between
+                //  this sample and the next, during the admission, is the new claim's too)
                 note_claim_peaks_locked_();
                 execution_claims_.emplace(*owner, std::move(claim));
                 note_claim_peaks_locked_();   // (E37: the slack the claim opens on, before its first charge)
@@ -2890,10 +2891,10 @@ void VmmSpace::note_usage_peak_locked_(const std::string& owner) noexcept {
 
 void VmmSpace::note_claim_peaks_locked_() noexcept {
     // (the highest since the last sample, the mark brought back to the value as it stands; a rise racing the
-    //  exchange is kept by the next sample or lost to an equal-or-higher one already taken)
-    const auto pending = std::max(arena_pending_high_.exchange(arena_pending_bytes_.load(std::memory_order_relaxed),
-                                                               std::memory_order_relaxed),
-                                  arena_pending_bytes_.load(std::memory_order_relaxed));
+    //  exchange reaches this sample or the next -- the notifier's CAS fails against the exchange and retries)
+    const auto pending = std::max(arena_pending_high_.exchange(arena_pending_bytes_.load(std::memory_order_acquire),
+                                                               std::memory_order_acq_rel),
+                                  arena_pending_bytes_.load(std::memory_order_acquire));
     for (auto& [name, claim] : execution_claims_) {
         (void)name;
         for (std::size_t k = 0; k < funded_granule_bytes_.size(); ++k)
@@ -2938,8 +2939,8 @@ std::string VmmSpace::granule_slack_locked_() const {
 
 void VmmSpace::release_execution(const std::string& owner) noexcept {
     std::lock_guard lock(mu_);
-    note_claim_peaks_locked_();   // (E37: what rose since the claim's last charge or refund, before it is said)
     if (const auto found = execution_claims_.find(owner); found != execution_claims_.end()) {
+        note_claim_peaks_locked_();   // (E37: what rose since the claim's last charge or refund, before it is said)
         const auto& claim = found->second;
         try {
             if (claim.overdraft)

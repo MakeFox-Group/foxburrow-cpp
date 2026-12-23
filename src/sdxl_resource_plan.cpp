@@ -1174,6 +1174,9 @@ void sdxl_request_pixel_ceiling(std::shared_ptr<const PreparedSdxlWeights> prepa
             if (hires)
                 inputs.push_back(torch::empty({1, 4, height / 8, width / 8},
                     torch::TensorOptions().dtype(prepared->inference_dtype)));
+            // (the phantom latent is the stage input the real hires stage receives on its card, never a
+            //  CPU-prepared upload: meta_input reads that from its stage boundary)
+            const fb::PlanInputArrival arriving(inputs, std::vector<at::Device>(inputs.size(), on.device()));
             const auto plans = sdxl_denoise_resource_plans(*prepared, conditioning, sized,
                 on, hires, width, height, inputs, *tokenizer);
             std::size_t smallest = 0;

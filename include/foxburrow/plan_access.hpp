@@ -157,6 +157,8 @@ InputLayout input_layout(const at::Tensor& t);
 // A plan's input: a Meta tensor of `like`'s dtype whose sizes are `sizes` (the job's symbols inside a trace)
 // and whose strides are input_layout(like)'s, as formulas of those sizes. Throws when the sizes or strides at the trace's values are not
 // `like`'s (the family declared them wrong).
+// `like` is the stage's own tensor (PlanInputArrival matches it by identity): a host tensor no stage boundary lists
+// is CPU-prepared (ProgramSite::prepared), so a planner's phantom input stands inside a PlanInputArrival of its own.
 at::Tensor meta_input(const at::Tensor& like, const Shape& sizes);
 // A CPU-prepared host tensor (a source picture, a mask) moved to `device` for a stage, its sizes declared by
 // the caller as formulas of the stage's sizes: on Meta (a plan's trace) it is meta_input(host, sizes), so the

@@ -79,8 +79,7 @@ struct OffsetPlan {
     // class (the arena's PoolClass::Kept, the same instances at their aligned bytes) is judged against it, and a
     // served plan is funded it beside its region. (A stage input's site's instances are its inputs, funded as
     // input_copy_bytes, filed Input at run. A CPU-prepared input's -- ProgramSite::prepared, the stage's own upload,
-    // which no input_copy_bytes holds -- are the stage's own: counted here, filed Kept at run. E41: counted as a
-    // stage input's, a served SDXL img2img encode kept its 20.25 MiB picture to its end unfunded.)
+    // which no input_copy_bytes holds -- are the stage's own: counted here, filed Kept at run, E41.)
     std::size_t kept_to_end = 0;
     // the bytes of the home classes that stand for several instances (one block alive from the first making to the
     // last free), and how many such classes

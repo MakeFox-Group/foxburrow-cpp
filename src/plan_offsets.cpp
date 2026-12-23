@@ -1498,7 +1498,7 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) n
             }
             const auto& rule = offsets_->plan.rule_at(op.a, passes_);
             last_match_input_ = p.sites[op.a].input;
-            last_match_prepared_ = p.sites[op.a].input && p.sites[op.a].prepared;
+            last_match_prepared_ = p.sites[op.a].prepared;   // (only ever an input site's)
             undo_ = Undo{frames_.size() - 1, f.op, passed, last_site_, !rule.to_end};
             f.op = static_cast<std::uint32_t>(j + 1);
             skipped_.fetch_add(passed, std::memory_order_relaxed);

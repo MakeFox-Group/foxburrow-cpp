@@ -3879,6 +3879,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     std::shared_ptr<StageRegion> making;
     std::size_t making_offset = 0, making_bytes = 0;
     bool making_input = false;   // (the match making the region was an arriving input's)
+    bool making_prepared = false;   // (and its site a CPU-prepared input's: a program instance, E41)
     // (a call that set out to make the region and returns without it -- the card refused it now, the pool closed
     //  meanwhile -- leaves that allocation to the pool: the caller's retry (its reclaim ladder, a capture's wait)
     //  takes the pool, the cursor already past its op; a later first match makes the region)
@@ -3886,15 +3887,18 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         std::shared_ptr<StageRegion>& making;
         const std::size_t& bytes;
         const bool& input;
+        const bool& prepared;
         ~MakingRefused() {
             if (!making || !making->span.empty()) return;
             making->unserved = bytes;
             making->unserved_input = input;
-            making->unserved_class = input ? PoolClass::Input : PoolClass::RunOnly;   // (its retry's class)
+            // (its retry's class; a stage input's arrival is never run-only, a CPU-prepared one's is the program's)
+            const bool arrival = input && !prepared;
+            making->unserved_class = arrival ? PoolClass::Input : PoolClass::RunOnly;
             ++making->counts.region_refused;
-            if (!input) ++making->counts.run_only;   // (an arriving input is never run-only)
+            if (!arrival) ++making->counts.run_only;
         }
-    } making_refused{making, making_bytes, making_input};
+    } making_refused{making, making_bytes, making_input, making_prepared};
     // (the region branch walked this allocation, on the stage's thread: only such a one may carry the cursor's
     //  pending match line into the run trace; any other leaves it pending for the stage's own allocation)
     bool walked = false;
@@ -4021,6 +4025,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     making_offset = *at;
                     making_bytes = aligned;
                     making_input = input;
+                    making_prepared = r.cursor->last_match_prepared();
                     bytes = region_bytes;   // (this call grows the pool by the region; the match is served in it)
                     served = true;
                 } else {
@@ -4049,10 +4054,13 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 if (!served) {
                     r.unserved = aligned;
                     r.unserved_input = input;
-                    // (a matched program instance the pool serves: run-only; an input: its own class)
-                    r.unserved_class = input ? PoolClass::Input : PoolClass::RunOnly;
+                    // (a matched program instance the pool serves: run-only; a stage input: its own class, an
+                    //  arrival, never run-only. A CPU-prepared input's site is the stage's own program instance,
+                    //  which the region holds and nothing beside it: run-only, E41)
+                    const bool arrival = input && !r.cursor->last_match_prepared();
+                    r.unserved_class = arrival ? PoolClass::Input : PoolClass::RunOnly;
                     t_pool_class = r.unserved_class;
-                    arrived = input;   // (an input the pool serves at its matched site: an arrival, never run-only)
+                    arrived = arrival;
                 }
             }
             if (!served && !shadowed && !arrived && !off) ++r.counts.run_only;

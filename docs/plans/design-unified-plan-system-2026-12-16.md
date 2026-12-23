@@ -4060,7 +4060,20 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the old rule. Considered and rejected: counting every input site in kept_to_end (double-funds each bus input,
   which input_copy_bytes already funds, and leaves the Input class unjudged); having each family declare its
   prepared uploads as input_copy_bytes, as the tagger seat does (a declaration at each of 35 call sites,
-  that the trace already knows). Audit and deploy: below.
+  that the trace already knows).
+  AUDIT 1 (61b72b5a): no critical or high. FIXED (next commit): MEDIUM -- SDXL's pixel-ceiling probe passed its
+  phantom hires latent (a host tensor) to the planner outside any stage boundary, so it read as CPU-prepared and
+  raised kept_to_end by a latent: it now stands in a PlanInputArrival on the probed card, as the real stage's input
+  does (Anima's and MOSS's probes build Meta tensors: no host input). LOW -- a CPU-prepared input whose site is NOT
+  kept to the end, served by the pool (region refused, another stream, fenced, shadow) was filed Input, which no term
+  holds: it is the stage's own program instance, so it is filed run-only and counted run-only, as every program
+  instance the region does not serve is (the auditor's Kept would judge it against kept_to_end, which rightly lacks
+  it); both paths (MakingRefused, the unserved branch) take the site's mark. NITs: meta_input asks the arrival once
+  for the layout and the mark (input_layout's body is layout_arriving); the redundant `input &&`; the header's
+  incident narrative trimmed to the rule. BY DESIGN, stated: meta_input's `like` must be the stage's own tensor
+  (PlanInputArrival matches by identity; every caller passes it, the audit checked each) -- said in the header; an
+  allocation outside an Input scope matched by size to an input site takes that site's class (a stage input's and a
+  prepared input's sites of one aligned size could trade classes: the size-matching every site lives with).
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

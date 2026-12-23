@@ -368,11 +368,13 @@ std::optional<at::Device> PlanInputArrival::arrival_of(const at::Tensor& t) {
     return std::nullopt;
 }
 
-InputLayout input_layout(const at::Tensor& t) {
+namespace {
+// input_layout's body, given where `t` arrives as a stage input (PlanInputArrival::arrival_of): meta_input asks that
+// once for both the layout and its prepared mark.
+InputLayout layout_arriving(const at::Tensor& t, std::optional<at::Device> destination) {
     using How = InputLayout::How;
     InputLayout layout;
     // (the layout it arrives in: copy_stage_tensor's rule, see the header)
-    auto destination = PlanInputArrival::arrival_of(t);
     if (!destination && t.is_cpu()) destination = at::Device(at::kCUDA);   // (a CPU-prepared input)
     // (moved: a card's tensor arrives contiguous; a host tensor keeps a dense layout, else row-major)
     if (destination && *destination != t.device() && (t.is_cuda() || !t.is_non_overlapping_and_dense())) return layout;
@@ -420,15 +422,20 @@ InputLayout input_layout(const at::Tensor& t) {
     return layout;
 }
 
+}  // namespace
+
+InputLayout input_layout(const at::Tensor& t) { return layout_arriving(t, PlanInputArrival::arrival_of(t)); }
+
 at::Tensor meta_input(const at::Tensor& like, const Shape& sizes) {
     using How = InputLayout::How;
     if (traced_values(sizes) != like.sizes().vec())
         throw std::logic_error("plan: a declared input shape does not match the job's tensor");
     const auto options = like.options().device(at::kMeta);
-    const auto layout = input_layout(like);
+    const auto arrival = PlanInputArrival::arrival_of(like);
+    const auto layout = layout_arriving(like, arrival);
     // (the input's own storage: made at its sizes, which only what the trace does with it reads, C2; a host
     //  tensor that is no stage input is CPU-prepared, the stage's own upload: E41)
-    const bool prepared = like.is_cpu() && !PlanInputArrival::arrival_of(like);
+    const bool prepared = like.is_cpu() && !arrival;
     const auto noted = [prepared](at::Tensor t) {
         if (auto* trace = PlanTrace::active()) trace->note_input(t, prepared);
         return t;

@@ -3428,6 +3428,10 @@ overdraft. Keys (disk store): 1,652 in all, moss_dit_sample 89, moss_text_encode
 rrdb 2.1%, 1.5%, 0.6% -- falling as the store fills. Template answer share: moss_dit_sample 98%, moss_text_encode
 69%, moss_vae_decode 58%, vae_decode 61%, denoise_base 55%, rrdb 53%. Items 5 and 9 OPEN (R3 still 6.8% and 3.1%
 an hour; read again). E41 found and fixed (61b72b5a), building, audit running.
+**DEPLOY 12-23 13:30:32 local: glucose on ef182a4e (E41 after three audits: 61b72b5a, 7b2ffef7, ef182a4e; the
+comments-only 6e776651 after it), answering 13:30:45, 0 error lines; plan store build id 0e38f3f8d1c5b531 (cold:
+items 5 and 9 read again from this boot). E41 closes when the store's served runs show 0 overdrawn on the prepared-
+input ops (sdxl vae_encode img2img, MOSS / Anima / H3 encodes) through a warm store.**
 **DEPLOY 12-22 23:24:25 local: glucose on c3935a71 (E37's widened diagnostics after three audits: b919ff7f,
 6f98e7a8, dd9e8823, c3935a71). Boot clean: answering 23:24:38, 0 error lines. A refusal the granule floor decided
 (execution_held_locked_ with floor=false would have admitted it) and every claim's first overdraft on a band whose

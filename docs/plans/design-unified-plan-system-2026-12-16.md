@@ -3879,6 +3879,11 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   AUDIT 3 (5a5d64ad): no medium or high. FIXED: the traced-not-grown line shared the comparison's try (its throw
   skipped the comparison) -- its own now; a segment that unwound kept the word armed -- consumed at arming; the
   erase written twice -- once, before the record; the two `if (session)` blocks -- one.
+  AUDIT 4 (43b5982f): no medium or high. FIXED: the traced-not-grown read that failed was silent -- warned.
+  BY DESIGN, stated: a traced size is spent on its first growth even if that allocation then fails and is
+  retried (one attempt; the plain growth record follows any retry); a segment without graphs leaves the word
+  alone (graphs are the committed plan's, one decision per run); a block's span is the aligned request
+  (the unsimulated histogram matched the simulation block for block), so the armed keys match the asks.
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

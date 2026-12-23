@@ -1758,7 +1758,12 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
         if (session) try {
             if (const auto unsaid = session->traced_pool_growth(); !unsaid.empty())
                 log_pool_histogram("traced-not-grown", job.id(), begin, end, unsaid);
-        } catch (...) {}
+        } catch (...) {
+            try {
+                spdlog::warn("[train-pool] job={} steps={}..{} the traced sizes not grown could not be read",
+                             job.id(), begin, end);
+            } catch (...) {}
+        }
         std::vector<std::size_t> real;
         if (session) real = session->pool_block_sizes();
         else if (const auto& owner = fb::ExecutionScope::current())

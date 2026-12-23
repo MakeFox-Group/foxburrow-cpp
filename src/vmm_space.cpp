@@ -2892,7 +2892,8 @@ void VmmSpace::note_usage_peak_locked_(const std::string& owner) noexcept {
 void VmmSpace::note_claim_peaks_locked_() noexcept {
     // (the highest since the last sample, the mark brought back to the value as it stands; a rise racing the
     //  exchange reaches this sample or the next, none lost: why the orders are sequentially consistent, see
-    //  note_pending_free_bytes)
+    //  note_pending_free_bytes. The closing load of the current value is not needed for that: it reports a
+    //  notifier that has stored but not yet raised the mark one sample earlier.)
     const auto pending = std::max(arena_pending_high_.exchange(arena_pending_bytes_.load()),
                                   arena_pending_bytes_.load());
     for (auto& [name, claim] : execution_claims_) {

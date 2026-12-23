@@ -3794,10 +3794,17 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   moot, all relaxed.
   AUDIT 207f70e3 (Sonnet, 12-23): no CRITICAL/HIGH/MEDIUM. LOW -- "at most a sample late" held only while the
   rise persists: a stale read of the mark skips the CAS, the drain lowers the current value before the next
-  sample, and a short burst is lost: FIXED, the four operations sequentially consistent (one total order: the
+  sample, and a short burst is lost: FIXED, the mark's operations sequentially consistent (one total order: the
   notifier's read of the mark either follows the sampler's exchange and raises the reset value, or precedes it
   and the exchange returns a mark at least that high), the reasoning at the notifier. NIT -- a garbled comment
   tail: FIXED.
+  AUDIT 3fe801e0 + 148092aa (Sonnet, 12-23): no CRITICAL/HIGH/MEDIUM; the SC argument confirmed, no interleaving
+  (two notifier calls, the CAS loop's retries) loses a rise. LOW -- the comment's "reset value, below bytes" and
+  "what the exchange returns" were loose (the reset value can be at least bytes; it is the first exchange after
+  the load that returns the mark): FIXED, reworded. NITs FIXED: the closing load's purpose said; "the four
+  operations" corrected; the store's cost (a full fence, under the arena's mutex) said. Kept: the overdraft
+  line's read in the same order as the rest (a cold path; consistency). Comments only: the binary being built is
+  unchanged by them.
 - [x] **E38** (CLOSED 12-23 05:13: on 4cc01754, 3.7 h from cold, run_verify_answers 166, run_verified 107, misses 0,
   unsettled 0; moss_dit_sample 1.7 R3 a key against ~29 a key before E38, the recurrence on existing keys gone, R3
   following the new-key rate as the proof below asked; 0 discards, 0 settle differences in 11,222 checks, 0

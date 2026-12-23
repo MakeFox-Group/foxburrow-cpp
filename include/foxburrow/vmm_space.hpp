@@ -431,10 +431,12 @@ public:
     // own mutex, never this space's.
     void note_pending_free_bytes(std::size_t bytes) noexcept {
         // (sequentially consistent, so no rise is missed: in the single order of these operations either this
-        //  load of the mark follows the sampler's exchange -- it reads the reset value, below `bytes`, and the CAS
-        //  raises it -- or it precedes it, and then the mark it read, at least `bytes` when the CAS is skipped,
-        //  is what the exchange returns. Relaxed or acquire/release orders allow a stale read that skips the CAS
-        //  and a drain before the next sample, losing a short burst.)
+        //  load of the mark follows the sampler's last exchange -- it reads the reset value or a later raise, and
+        //  either that is at least `bytes` or the CAS raises it -- or it precedes the next exchange, and then the
+        //  mark it read (at least `bytes` when the CAS is skipped; between exchanges the mark only rises) is at
+        //  most what that exchange returns. Relaxed or acquire/release orders allow a stale read that skips the
+        //  CAS and a drain before the next sample, losing a short burst. The cost, a full fence a store, is paid
+        //  under the arena's mutex at each pending change.)
         arena_pending_bytes_.store(bytes);
         auto high = arena_pending_high_.load();
         while (bytes > high && !arena_pending_high_.compare_exchange_weak(high, bytes)) {}

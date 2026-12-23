@@ -3836,6 +3836,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   hit says memo" sentence: marked as history; a temporary string per memo hit: prefixed in place; a memo hit
   without a stamp fell silently to "memo": says "memo<unnamed" (none reachable today; one would name a new
   unstamped remember site).
+  AUDIT 14c24938 (Sonnet, 12-23): no CRITICAL/HIGH/MEDIUM; every return of plan_stage_counted logs exactly once
+  (the new line the first and only), probes counted apart, GET /plan passes any word. LOW -- the new word was
+  listed under "answered with no trace" though its trace ran (counted in full_traces): FIXED, its own group
+  ("answered after the verifying trace failed"). LOW -- the exact tier's failed check still said
+  "exact-memo+check": FIXED, "exact-memo+check-failed", the same group. NITs kept (by design, as every answer
+  path): a caller's finish callback that throws after the line is counted under the line's word; the warning
+  with the exception's text and the outcome line both said.
 - [ ] **E40** (FOUND 12-23 00:3x, the same lines) **train_sdxl_segment's captured-graph pool outgrows its plan on
   every segment.** LoRA job 35757942 (SDXL, rank 16, 38 pictures in 9 buckets, 10 segments of 190 steps, cuda1,
   plan alternative checkpoint=0 graph=1 micro=0): every segment planned durable 11,976,835,072 B and went over by

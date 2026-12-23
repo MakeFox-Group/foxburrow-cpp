@@ -1852,7 +1852,8 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
                              "kept: {}", request.key.family(), request.key.op(), request.key.cuda_index(),
                              request.detail, e.what());
             }
-            outcome = "exact-memo+check";
+            // (a check whose trace failed is said apart from one that agreed, as the templated tier's)
+            outcome = fresh ? "exact-memo+check" : "exact-memo+check-failed";
             if (fresh) {
                 if (const auto diff = compare_plans(plans, *fresh, 0, 0, kExactComparison); !diff.empty()) {
                     spdlog::error("[plan] family={} op={} cuda={} {}: the remembered plan differs from a fresh "

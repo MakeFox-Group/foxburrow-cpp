@@ -3415,6 +3415,19 @@ its span layout. Keys (disk store, the method since 09:2x): 1,255 in all, moss_d
 (13.8%); moss_text_encode 11.8%, 9.6%; moss_vae_decode 0.4%, 2.8%; vae_decode 4.2%, 1.9%; rrdb 4.9%, 2.1%;
 denoise_base 3.3%, 0.6%. Template answer share: moss_dit_sample 98%, moss_text_encode 52%, moss_vae_decode 55%,
 vae_decode 56%, denoise_base 51%, rrdb 51%. Items 5 and 9 OPEN (a cold store: read again as it fills).
+**P3 READING 12-23 13:2x (148092aa, 3.8 h since 09:37).** GET /plan: settle_checks 15,247, differences 0,
+refusals 0, errors 0. 0 discards on every op; 0 undeclared; 1,661 regions served, ONE OVERDRAWN (E41, above: job
+35773797's sdxl_vae_encode on the 5080, 2.6 MiB over, its variant revoked -- the one `[plan-proof]` line, the one
+`[plan]` warning, the one `[execution-overdraft] kind=` line); 0 [error] lines. E38: run_verify_answers 202,
+run_verified 126, misses 0, unsettled 0. E39 answer field: memo<trace 970, memo<template+check 806, none 756,
+memo<template 698, memo<template+verify 409, memo<template+run-verify 126. E37: 3,829 execution-fit lines, workspace
+slack at most 40.8 MiB; the one overdraft was not slack (E41) -- the 09:07-09:20 cause still awaits its own
+overdraft. Keys (disk store): 1,652 in all, moss_dit_sample 89, moss_text_encode 56. R3 / full / runs per hour
+(h-2, h-1, h0): moss_dit_sample 13.8%, 13.7%, 6.8% (52/77/765); moss_text_encode 9.6%, 6.0%, 3.1%; moss_vae_decode
+2.8%, 1.2%, 0.1%; moss_init_latent 2.2%, 0.5%, 0.1%; vae_decode 1.9%, 0.6%, 0.7%; denoise_base 0.6%, 0.1%, 0.8%;
+rrdb 2.1%, 1.5%, 0.6% -- falling as the store fills. Template answer share: moss_dit_sample 98%, moss_text_encode
+69%, moss_vae_decode 58%, vae_decode 61%, denoise_base 55%, rrdb 53%. Items 5 and 9 OPEN (R3 still 6.8% and 3.1%
+an hour; read again). E41 found and fixed (61b72b5a), building, audit running.
 **DEPLOY 12-22 23:24:25 local: glucose on c3935a71 (E37's widened diagnostics after three audits: b919ff7f,
 6f98e7a8, dd9e8823, c3935a71). Boot clean: answering 23:24:38, 0 error lines. A refusal the granule floor decided
 (execution_held_locked_ with floor=false would have admitted it) and every claim's first overdraft on a band whose
@@ -4022,6 +4035,32 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   retried (one attempt; the plain growth record follows any retry); a segment without graphs leaves the word
   alone (graphs are the committed plan's, one decision per run); a block's span is the aligned request
   (the unsimulated histogram matched the simulation block for block), so the armed keys match the asks.
+- [ ] **E41** (FOUND 12-23 13:2x, the P3 reading below) **a CPU-prepared input kept to its stage's end is funded by
+  nobody in a served plan.** Job 35773797, sdxl_vae_encode on cuda1 (the 5080), 12:47:09: img2img, prepared pixels
+  1x3x2304x1536 fp16 (20.25 MiB), tile 64, tile batch 2, answered memo<template+check and SERVED at 702.3 MiB (region
+  663.97 + kept_to_end 22.4 + the plan's other terms 15.9); peak 706.6 MiB = region + kept 22.4 + input 20.2 --
+  2,699,776 B over across 4 allocations, the overdraft's growth marked the region overdrawn and revoked its variant
+  (`[plan-proof]`, correct). The same region ran 20 times in shadow on its pool figure (957.4 MiB, 16.6 MiB to spare)
+  and the run itself was otherwise clean (matched 1,507, unplanned 0, conflicts 0). E37's new holds line read it
+  exactly: 3 spans in 1 VA run, 0 retiring, 0 pending frees -- no granule slack; a planning term was missing.
+  CAUSE: OffsetPlan::kept_to_end left out every INPUT site's to_end instances, on the rule "an input site's instances
+  are the stage's inputs, funded as input_copy_bytes" -- but input_copy_bytes (Stage::resource_plans_for_inputs)
+  counts only STAGE (bus) inputs. A host tensor that is no stage input -- fb::prepared_input / fb::arriving_input:
+  SDXL's prepared pixels and inpaint masks, MOSS's and Anima's pictures and masks, H3's frames and references, the
+  Qwen 3.5 and H3 text rows, the trainer's pictures -- is uploaded by the stage itself, so in a served plan it is in
+  neither the region nor kept_to_end nor input_copy_bytes. The pool figure (shadow) holds it (the simulation counts
+  every site), which is why only served runs could overdraw, and only where the plan's other terms were too small
+  to absorb it (the 5080's tight tiled encode; the 5090's 4,341 MiB region of the same op had 108 MiB of other terms).
+  FIX (61b72b5a): fb::meta_input marks an input CPU-prepared when its tensor is on the host and no stage boundary
+  (PlanInputArrival) lists it -- the rule input_layout already used for the arrival layout, now one helper,
+  PlanInputArrival::arrival_of; the mark is stored with the site (ProgramSite::prepared, the store's input flag
+  0/1/2). kept_to_end counts a prepared site's to_end instances (ProgramSite::kept_own), so serve_proven funds
+  them, and the arena files such an arrival in the Kept class, judged against kept_to_end as every kept instance
+  is (E34), never the Input class, which stays the stage inputs' (input_copy_bytes). A stage input's site keeps
+  the old rule. Considered and rejected: counting every input site in kept_to_end (double-funds each bus input,
+  which input_copy_bytes already funds, and leaves the Input class unjudged); having each family declare its
+  prepared uploads as input_copy_bytes, as the tagger seat does (a declaration at each of 35 call sites,
+  that the trace already knows). Audit and deploy: below.
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

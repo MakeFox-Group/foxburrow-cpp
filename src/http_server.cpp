@@ -8427,6 +8427,7 @@ void handle_one_request(
                                           {"other_stream", r.other_stream}, {"other_thread", r.other_thread},
                                           {"fenced", r.fenced}, {"held", r.held},
                                           {"region_refused", r.region_refused}, {"folded", r.folded},
+                                          {"to_end_inputs", r.to_end_inputs}, {"retries", r.retries},
                                           {"skipped", r.skipped}, {"loop_stops", r.loop_stops},
                                           {"served", r.served}, {"overdrawn", r.overdrawn}};
                 };

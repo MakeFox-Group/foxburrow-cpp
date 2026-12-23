@@ -1211,13 +1211,15 @@ StageCursor::RegionVerdict region_verdict(const StageRunCounts& c, const StageCu
                                           bool proves, std::uint64_t to_end, bool overdraft_grew) noexcept {
     using V = StageCursor::RegionVerdict;
     if (!proves) return V::silent;
+    // (what the program itself did, seen whatever else happened: first)
+    if (c.conflicts || c.lost || c.unplanned || c.held || run_undeclared(c, cursor) || c.loop_stops ||
+        cursor.detached())
+        return V::misses;
+    // (what can swell the pool's run-only count and peak without the program leaving its plan: before them)
     if (failed || c.other_stream || c.other_thread || c.fenced || c.region_refused || c.retries || c.overdrawn ||
         overdraft_grew)
         return V::disturbed;
-    if (c.conflicts || c.lost || c.unplanned || c.held || run_undeclared(c, cursor) ||
-        c.run_only != to_end - std::min(to_end, c.to_end_inputs) || c.run_only_peak_bytes != 0 || c.loop_stops ||
-        cursor.detached())
-        return V::misses;
+    if (c.run_only != to_end - std::min(to_end, c.to_end_inputs) || c.run_only_peak_bytes != 0) return V::misses;
     return V::proves;
 }
 
@@ -1686,6 +1688,8 @@ void record_stage_run(const std::string& family, const std::string& op, const St
     into.held += c.held;
     into.folded += c.folded;
     into.region_refused += c.region_refused;
+    into.to_end_inputs += c.to_end_inputs;
+    into.retries += c.retries;
     into.skipped += c.skipped;
     into.loop_stops += c.loop_stops;
     into.served += c.served;

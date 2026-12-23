@@ -109,7 +109,7 @@ public:
             foxburrow::plan::settle_run_verification(*cursor_, succeeded_ && attempts_ == 1);
     }
     // E38: each attempt of the stage on these offsets (run_and_finish: the first, then any in-place retry), and
-    // its success (the runner's own success path).
+    // its success (the runner's own success path, no member failed): only from run_and_finish and run_work.
     void note_attempt() noexcept { ++attempts_; }
     void note_success() noexcept { succeeded_ = true; }
     // (9.6 (c11): the run trace names its allocations' operators while the stage runs -- only with a trace
@@ -1039,7 +1039,9 @@ void GpuRunner::loop() {
                 // The accounting scope closes after stage-local cleanup on both
                 // paths. A member may already be terminal when that work is recorded.
                 // ClaimCompletion skips failed members and completes finite survivors.
+                bool members_failed = false;   // (E38: a member that failed vouches for no part of the run)
                 for (auto& [member_id, failure] : stage.take_execution_member_failures()) {
+                    members_failed = true;
                     try {
                         WorkQueue::instance().on_stage_failed(member_id, std::move(failure));
                     } catch (const std::exception& publication_error) {
@@ -1056,7 +1058,7 @@ void GpuRunner::loop() {
                 // CUDA completion is established, the physical claim is released,
                 // and this lane is eligible for the dependent stage.
                 claim_completion.success = true;
-                stage_offsets.note_success();
+                if (!members_failed) stage_offsets.note_success();
                 lane_.card().record_execution_success();
             }
         };

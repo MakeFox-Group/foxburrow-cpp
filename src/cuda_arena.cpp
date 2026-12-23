@@ -3335,24 +3335,25 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         foxburrow::plan::record_kept_run(*r.cursor, c, r.failed);
         return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
-                            "run_only={} run_only_peak_mib={:.1f} kept_peak_mib={:.1f} input_peak_mib={:.1f} "
+                            "to_end_inputs={} run_only={} run_only_peak_mib={:.1f} kept_peak_mib={:.1f} "
+                            "input_peak_mib={:.1f} "
                             "off_program_peak_mib={:.1f} "
                             "skipped={} loop_stops={} other_stream={} "
                             "other_thread={} "
                             "fenced={} conflicts={} unplanned={} inputs={} unscoped_inputs={} off_program={} held={} "
-                            "region_refused={} folded={} detached={} loops={} passes={} failed={} lost={} "
+                            "region_refused={} retries={} folded={} detached={} loops={} passes={} failed={} lost={} "
                             "served={} overdrawn={} undeclared={} declared_kept_mib={:.1f} "
                             "declared_off_program_mib={:.1f}{}",
                             device_, r.family,
                             r.op, static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
-                            r.to_end_at_end - r.to_end_before, c.run_only,
+                            r.to_end_at_end - r.to_end_before, c.to_end_inputs, c.run_only,
                             static_cast<double>(c.run_only_peak_bytes) / 1048576.0,
                             static_cast<double>(c.kept_peak_bytes) / 1048576.0,
                             static_cast<double>(c.input_peak_bytes) / 1048576.0,
                             static_cast<double>(c.off_program_peak_bytes) / 1048576.0, c.skipped, c.loop_stops,
                             c.other_stream,
                             c.other_thread, c.fenced, c.conflicts, c.unplanned, c.inputs, c.unscoped_inputs,
-                            c.off_program, c.held, c.region_refused, c.folded, r.cursor->detached(),
+                            c.off_program, c.held, c.region_refused, c.retries, c.folded, r.cursor->detached(),
                             r.cursor->loops_entered(),
                             r.cursor->passes_begun(),
                             r.failed ? 1 : 0, c.lost, c.served, c.overdrawn, undeclared ? 1 : 0,

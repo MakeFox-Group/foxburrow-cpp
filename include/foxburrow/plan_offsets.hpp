@@ -469,14 +469,15 @@ void record_stage_run(const std::string& family, const std::string& op, const St
 // unfunded).
 bool run_undeclared(const StageRunCounts& c, const StageCursor& cursor) noexcept;
 bool run_defective(const StageRunCounts& c, const StageCursor& cursor, bool failed) noexcept;
-// E38: what one region's run says of its answer at its bindings. DISTURBED, decided first: what was not the
-// program's to decide went unchecked -- the region's own bookkeeping failed, allocations on another stream or
-// thread, a fenced range, a refused region block, a retried allocation (counted twice), a run past its funding (a
-// served run's residual, or its claim's overdraft growing while it ran: `overdraft_grew`). MISSES: the program
-// left its plan -- a conflict, a lost walk, an unplanned put-back, a range held past the program, a peak past the
-// declared terms, an allocation no planned site took (run_only past the program's instances kept to the end, the
-// inputs that took such sites apart; or any run-only peak: run_verifiable admits only variants whose clean runs
-// had none), a loop the plan lacks (loop_stops, detached).
+// E38: what one region's run says of its answer at its bindings, in this order. MISSES by what the program did,
+// whatever else happened: a conflict, a lost walk, an unplanned put-back, a range held past the program, a peak past
+// the declared terms, a loop the plan lacks (loop_stops, detached). DISTURBED: what can swell the pool's run-only
+// count and peak without the program leaving its plan -- the region's own bookkeeping failed, allocations on
+// another stream or thread, a fenced range, a refused region block, a retried allocation (counted twice), a run
+// past its funding (a served run's residual, or its claim's overdraft growing while it ran: `overdraft_grew`).
+// MISSES by the pool's count: an allocation no planned site took (run_only past the program's instances kept to
+// the end, the inputs that took such sites apart; or any run-only peak: run_verifiable admits only variants whose
+// clean runs had none).
 // PROVES: it walked the program (`proves`) and every allocation it made was a planned instance at its size. A
 // planned instance the run did not make (skipped) is neither: the plan over-reaches there (MOSS's first-block cache
 // decides per step from the data), which never under-funds; R3 exists to catch the under-plan (a size frozen at

@@ -525,8 +525,6 @@ bool run_verifiable(const VariantState& s, const R3Gap& gap) {
     return true;
 }
 
-// E38: a remembered answer that left R3's gap to its run, whose variant has since had a run miss (or is gone): not
-// served again -- the job evaluates afresh, and its gap is traced. Takes the entry's lock.
 // The entry's state of `variant`: by address, or -- the entry forgotten and made again from the store meanwhile --
 // by its body's name. Null when the entry no longer holds it (discarded). With the entry's lock held.
 VariantState* state_of(TemplateEntry& entry, const std::shared_ptr<const PlanVariant>& variant) {
@@ -538,8 +536,10 @@ VariantState* state_of(TemplateEntry& entry, const std::shared_ptr<const PlanVar
     return nullptr;
 }
 
-// (Plans already handed out -- a PlanBook's, a job's own -- keep their run_verify: their runs still settle, and a
-// miss only ends the variant's E38 answers.)
+// E38: a remembered answer that left R3's gap to its run, whose variant has since had a run miss (or is gone): not
+// served again -- the job evaluates afresh, and its gap is traced. Takes the entry's lock (call without it). Plans
+// already handed out -- a PlanBook's, a job's own -- keep their run_verify: their runs still settle, and a miss only
+// ends the variant's E38 answers.
 bool run_verify_withdrawn(TemplateEntry& entry, const std::vector<StageResourcePlan>& plans) {
     if (plans.size() != 1 || !plans[0].offsets || !plans[0].offsets->run_verify) return false;
     const auto variant = plans[0].offsets->variant.lock();

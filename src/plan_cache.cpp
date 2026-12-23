@@ -1665,10 +1665,12 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         auto plans = plan_stage_counted(request, end);
         // (E39; a probe's unremembered recursion said its own, and this request's line none. A templated memo's
         //  plans carry the word of the answer they remember, answered_as; every other answer's plans carry none)
-        if (!end.outcome.empty())
-            for (auto& plan : plans)
+        if (!end.outcome.empty()) {
+            for (auto& plan : plans) {
                 if (end.outcome != "memo") plan.answer = end.outcome;
                 else plan.answer.insert(0, plan.answer.empty() ? "memo<unnamed" : "memo<");
+            }
+        }
         serve_proven(plans);
         return plans;
     } catch (const std::exception& e) {

@@ -456,7 +456,8 @@ struct PlanCacheStats {
 // stage is ready "hit" (it traced nothing: the forecast planned the sizes the stage got) or "retraced"; or why
 // it was not planned ahead: "producer_not_placed",
 // "producer_outputs_undeclared", "not_prepared" (its weights are prepared by a producer still running),
-// "no_plan" (the planner returned none: it reads a product that is not on the bus), "allocation_refused" (the planner read a phantom's data: PlanAheadScope), "failed" (it threw).
+// "no_plan" (the planner returned none: it reads a product that is not on the bus), "allocation_refused" (the
+// planner read a phantom's data: PlanAheadScope), "failed" (it threw).
 // A cohort's composite planned while it waits for peers (op "sdxl_cohort", SchedulerDriver::plan_cohort_ahead)
 // counts "asked", then "built", "unshared" (built, but every answer its own trace's: none a formed cohort
 // reads), "no_plan", "not_prepared", "allocation_refused", "failed", "dropped" (its

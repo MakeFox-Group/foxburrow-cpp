@@ -3733,6 +3733,22 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the hold; a defect found), read which ops' execution-fit lines carry slack, then design the fix where the slack
   is made (a placement that packs a band's spans into shared granules, or admission that charges a stage's
   granule footprint): decided on the measurement, not before.
+  FIRST DATA (12-23 09:07, 4cc01754; the P3 reading of 09:2x): of 5,966 execution-fit lines this boot, 5,958 show
+  workspace slack under 50 MiB, six 50-78 MiB (MOSS DiT and VAE stages on cuda0), and ONE stage made 833.9 MiB
+  (the next stage's line carries the same card peak): job 35768064 ltx_dit_sample on cuda0, 536x536 x 121 frames,
+  a remembered template answer. Its holders at its first overdraft: its own 456 workspace spans, 1,148.2 MiB in
+  bytes with 630.2 MiB slack (each other holder under 3.1 MiB, the durable band tight). The same shape and card at
+  01:46 and 02:27 peaked 1,019.4 MiB, exactly its simulated pool, under the same plan (1,148 MiB, the 128.6 MiB
+  unspent every cuda0 ltx_dit_sample run leaves; cuda1's 64.4 MiB): this run peaked 1,182.3 MiB, about 163 MiB
+  more, and its offsets region was identical (matched 174,450, unplanned 0, off_program 0, retries 0), so the
+  extra bytes and the slack are both in its spans outside the region. What was different: the stage evicted the
+  13.9 GB H3-DiT to load LTX-DiT cold (reserve evict at 09:07:38.937; cuda0's workspace territory 1,226 MiB with
+  0 idle at 09:07:25, so its spans funded by crossing granules from the durable band: xband +610 in that minute,
+  the largest of the window), and the card was at sw_power_cap during its compute. The cause (which allocations
+  sat outside the pool the plan simulates, and why they did not share granules) is not in the info log: the
+  holder list names owners, not the spans' places. NEXT: a diagnostic that at a stage's first overdraft lists its
+  workspace spans' VA runs and granule counts (where they lie against the band frontier and the vacated H3 span),
+  then the fix where the extra spans are made. Rare (1 in 5,966 stages), never a failure this boot.
 - [x] **E38** (CLOSED 12-23 05:13: on 4cc01754, 3.7 h from cold, run_verify_answers 166, run_verified 107, misses 0,
   unsettled 0; moss_dit_sample 1.7 R3 a key against ~29 a key before E38, the recurrence on existing keys gone, R3
   following the new-key rate as the proof below asked; 0 discards, 0 settle differences in 11,222 checks, 0
@@ -3859,6 +3875,9 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   NIT FIXED: the guard's comment says it covers a re-entry no path makes today.
   BUILT 0129dd9e (exit 0, plan_rules_check --only store PASSED): E39's memo naming complete, audited five times,
   held for deploy with E40's fix.
+  ATTRIBUTED 12-23 09:2x: the first overdraft since 12-23 00:42 -- job 35768064 ltx_dit_sample cuda0, workspace,
+  36,007,424 B in 122 allocations, on a remembered template answer (the 08:18 [plan] line), its region clean: E37's
+  first data (above), the same stage that made the boot's one large granule slack.
 - [ ] **E40** (FOUND 12-23 00:3x, the same lines) **train_sdxl_segment's captured-graph pool outgrows its plan on
   every segment.** LoRA job 35757942 (SDXL, rank 16, 38 pictures in 9 buckets, 10 segments of 190 steps, cuda1,
   plan alternative checkpoint=0 graph=1 micro=0): every segment planned durable 11,976,835,072 B and went over by
@@ -3984,6 +4003,26 @@ moss_dit_sample +20/+29, +11/+20, +15/+43, +27/+50, +18/+48, then +8/+15 in the 
 (+18 keys an hour at the morning's traffic): items 5 and 9 OPEN, 0 discards, read again at the next readings.
 Template answer share: moss_dit_sample 98%, moss_text_encode 74%, moss_vae_decode 47%, vae_decode 55%,
 denoise_base 53%, rrdb 53%.
+**P3 READING 12-23 09:2x (4cc01754, 7.7 h since 01:26).** GET /plan: settle_checks 24,747, differences 0, refusals
+0, errors 0. 0 discards on every op, 0 undeclared, 0 overdrawn (2,495 regions served), 0 plan-proof, 0 [plan]
+warnings or errors, 0 [error] lines. E38: run_verify_answers 435, run_verified 269, misses 0, unsettled 0. E39:
+`[execution-overdraft] kind=` ONE, a defect: job 35768064 ltx_dit_sample cuda0 09:07:46, workspace, 36,007,424 B
+over plan across 122 allocations (plan 1,203,765,248; peak 1,239,772,672), on a remembered TEMPLATE answer (the
+08:18 [plan] line for 536x536 on cuda0 said template; 4cc01754's answer field says only "memo"). Read with E37
+(below, the first data on the fix): the same run's workspace granule slack peaked at 833.9 MiB -- 630.2 MiB of it
+on the stage's own 456 workspace spans (1,148.2 MiB) -- where every other ltx_dit_sample run peaked 1.8-7.1 MiB.
+METHOD CHANGE: GET /plan's `keys` is the in-memory template table (Cache::templates_, an LruMap of
+kTemplateEntries = 2048), FULL by 09:00 (keys 2048, memo_entries 4096): a key forgotten there is read
+again from the disk store with its variants and proof (Cache::entry), so nothing is lost, but the per-op `keys`
+FELL (moss_dit_sample 127 at 08:50 to 115 at 09:10) and no longer counts key arrival. Key arrival is read from
+the disk store from now on (models/cache/plans/<build>/k, one file a key, its op in the key text): moss_dit_sample
+131, moss_text_encode 90 (of 2,219). R3 / full / runs per hour (h-2, h-1, h0): moss_dit_sample 32/51/476 (6.7%),
+21/32/431 (4.9%), 36/55/650 (5.5%); moss_text_encode 2.8%, 2.3%, 1.8%; moss_vae_decode 0.6%, 0.3%, 0.4%; vae_decode
+1.5%, 1.0%, 1.9%; rrdb 5.2%, 1.1%, 5.5%. moss_dit_sample since 07:13: +22 keys (disk) and +57 job R3, 2.6 a key,
+as before; its coverage probes ran 1,265 R3 traces this boot against 264 jobs' (probes are never run-verified,
+by design: no run checks a probe's answer). New keys an hour fell to about 11 (from 18): items 5 and 9 OPEN, 0
+discards, read again at the next reading. Template answer share: moss_dit_sample 98%, moss_text_encode 77%,
+moss_vae_decode 50%, vae_decode 60%, denoise_base 53%, rrdb 60%.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

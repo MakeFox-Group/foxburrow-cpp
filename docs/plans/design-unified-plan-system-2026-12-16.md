@@ -3393,6 +3393,20 @@ anima_dit_sample 90%, sdxl vae_decode 47%, vae_encode 43%, denoise_base 52%, den
 (58 "no variant yet"), ltx_vae_decode 0% (80 "no variant yet"). The per-hour trace rates are one hour of a fresh boot
 (counters restart with the daemon), so they cannot show settling yet. No item closed: items 3, 4, 5, 8, 9, 11, 12 wait
 for a boot that stays up long enough for their trace rates to fall.
+**P3 READING 12-22 23:13 local (glucose on 389bbbe1 since 21:52, 1.3 h, cold).** settle_checks 5,825,
+differences 0, refusals 0, errors 0; 0 discards; 0 `[plan]` warning / error lines; 9f(B): 243 served, 0 overdrawn,
+0 undeclared. E38 WORKS ON PROD TRAFFIC: run_verify_answers 88, run_verified 51, run_verify_misses 0,
+run_verify_unsettled 0 (the rest awaiting their runs). R3 per run, the first hour from cold: moss_dit_sample 49 in 829
+runs (5.9%; the cold hours before E38 read 8.0-14.3%), moss_text_encode 49 in 943 (5.2%; before 13.2-15.5%),
+moss_vae_decode 23 in 9,346 (0.25%), moss_init_latent 3 in 866; template+run-verify answers: moss_text_encode 45,
+moss_dit_sample 29, moss_vae_decode 9. Items 5 and 9 read at the next readings, as the store warms. E37 AGAIN: job
+35757146 (ltx_dit_sample, the 5080, 23:11:05) failed plan_overdraft, this time "past its plan": planned workspace
+1,116 MiB, peak 1,832 MiB (716 MiB over across 1,413 allocations) with granule_slack_peak_mib 2,391.1 -- the card's
+workspace granules 4,389 MiB for 1,882 MiB of spans. Per op this boot (execution-fit): every other stage's slack
+peak 1.4-30 MiB, the two other LTX DiT stages 1.9-2.0 MiB: the slack is made by THIS run, not by the op's normal
+path. Both failures are LTX DiT on the 5080 (a 13 GB model on a 16 GB card). The holders were not named (only the
+edge-granule cause was marked): b919ff7f names them whenever a band's granule floor decided a refusal, and at every
+claim's first overdraft. Building; deployed next.
 **DEPLOY 12-22 21:52:48 local: glucose on 389bbbe1 (E37's diagnostics, E38 after four audits, fcc655bf). THE HOLD
 ENDED (E37, a defect). Boot clean: answering 21:53:01, 0 error lines, both cards' card-constants made. The store is
 cold (a new build id): items 5 and 9 are read from here on E38's counters (GET /plan run_verify_answers / run_verified

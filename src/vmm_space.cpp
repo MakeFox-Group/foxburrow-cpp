@@ -2496,7 +2496,7 @@ VmmSpace::ExecutionBudget VmmSpace::execution_remaining_locked_(const ExecutionC
 }
 
 std::size_t VmmSpace::execution_held_locked_(const ExecutionClaim* candidate,
-    const std::vector<std::shared_ptr<const std::string>>* completed) const noexcept {
+    const std::vector<std::shared_ptr<const std::string>>* completed, bool floor) const noexcept {
     const auto add = [](std::size_t a, std::size_t b) {
         return b > SIZE_MAX - a ? SIZE_MAX : a + b;
     };
@@ -2521,7 +2521,7 @@ std::size_t VmmSpace::execution_held_locked_(const ExecutionClaim* candidate,
     // those same granules can satisfy future spans of that population, so it
     // is covered once. Actual covered granules provide the fragmentation floor.
     for (std::size_t kind = 0; kind != funded_granule_bytes_.size(); ++kind) {
-        demand.bytes[kind] = std::max(demand.bytes[kind], funded_granule_bytes_[kind]);
+        if (floor) demand.bytes[kind] = std::max(demand.bytes[kind], funded_granule_bytes_[kind]);
         if (gran_ && demand.bytes[kind] <= SIZE_MAX - (gran_ - 1))
             demand.bytes[kind] = align_up_(demand.bytes[kind], gran_);
         else if (demand.bytes[kind]) return SIZE_MAX;
@@ -2531,31 +2531,25 @@ std::size_t VmmSpace::execution_held_locked_(const ExecutionClaim* candidate,
 
 void VmmSpace::refuse_execution_locked_(const char* why, const std::shared_ptr<const std::string>& owner,
                                         std::size_t kind, std::size_t bytes, std::size_t held,
-                                        bool quiet, bool on_granules) const noexcept {
+                                        bool quiet, bool on_granules, bool budget_cause) const noexcept {
     // What held is made of (execution_held_locked_): per kind, the larger of its funded spans plus every claim's
     // unspent commitment (external charges with kind 2) and its granule floor, rounded up to a granule; plus
     // frees the driver failed. Not a sum of the figures recorded.
     // (recorded quiet or not, and paced or not: a walk over this card's open claims, one per stage running on it)
-    const auto add = [](std::size_t a, std::size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
     std::size_t unspent = 0, owner_remaining = 0;
-    ExecutionBudget demand = funded_span_bytes_;   // (per band: bytes and unspent claims, the granules aside)
     for (const auto& [name, claim] : execution_claims_) {
+        (void)name;
         const auto remaining = execution_remaining_locked_(claim);
-        unspent = add(unspent, remaining.total());
-        for (std::size_t k = 0; k != funded_granule_bytes_.size(); ++k)
-            demand.bytes[k] = add(demand.bytes[k], remaining.bytes[k]);
-        if (owner && name == *owner && kind < remaining.bytes.size()) owner_remaining = remaining.bytes[kind];
+        unspent += remaining.total();
+        if (owner && claim.owner == owner && kind < remaining.bytes.size()) owner_remaining = remaining.bytes[kind];
     }
     // E37: the granules' refusal is also any the granule floor DECIDED -- held as execution_held_locked_ makes it
     // but without each band's floor (its bytes and unspent claims alone, rounded up) would have admitted it: under
     // the budget for a refusal of held past it, room for the excess past the owner's plan for an overdraft's
     // (12-22 23:11: a stage refused past its plan while the 5080's workspace granules held 4,389 MiB for 1,882 MiB
     // of spans). Slack present but not deciding is no such refusal.
-    if (!on_granules && gran_) {
-        std::size_t without = add(external_bytes_.load(std::memory_order_relaxed),
-                                  failed_release_bytes_.load(std::memory_order_relaxed));
-        for (std::size_t k = 0; k != funded_granule_bytes_.size(); ++k)
-            without = add(without, demand.bytes[k] > SIZE_MAX - gran_ ? SIZE_MAX : align_up_(demand.bytes[k], gran_));
+    if (!on_granules && budget_cause) {
+        const auto without = execution_held_locked_(nullptr, nullptr, /*floor=*/false);
         const auto excess = held > budget() ? 0 : bytes - std::min(bytes, owner_remaining);
         on_granules = without < held && without <= budget() && excess <= budget() - without;
     }
@@ -2618,7 +2612,7 @@ bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& 
     const auto found = execution_claims_.find(*owner);
     if (found == execution_claims_.end() || found->second.owner != owner) {
         refuse_execution_locked_("owner holds no execution claim on this card", owner,
-                                 static_cast<std::size_t>(kind), bytes, held, quiet);
+                                 static_cast<std::size_t>(kind), bytes, held, quiet, false, /*budget_cause=*/false);
         return false;
     }
     const auto remaining = execution_remaining_locked_(found->second);

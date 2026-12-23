@@ -1070,8 +1070,11 @@ private:
         iterator end() const noexcept { return {hi, step}; }
     };
     [[nodiscard]] GranuleRange granules_of_(std::uintptr_t base, std::uintptr_t end) const noexcept;
+    // `floor`: each band's granule floor taken (the commitment); false, the same without it (E37: whether the floor
+    // decided a refusal).
     [[nodiscard]] std::size_t execution_held_locked_(const ExecutionClaim* candidate = nullptr,
-        const std::vector<std::shared_ptr<const std::string>>* completed = nullptr) const noexcept;
+        const std::vector<std::shared_ptr<const std::string>>* completed = nullptr,
+        bool floor = true) const noexcept;
     bool prepare_execution_claim_locked_(ExecutionClaim& claim,
         const std::vector<SharedAllocation>& resources) const;
     // `quiet`: a probe whose caller falls back on refusal (reclaim_span) logs
@@ -1084,10 +1087,12 @@ private:
                            std::optional<ExecutionKind> kind = std::nullopt, bool quiet = false) noexcept;
     // Records why execution_fits_locked_ or fund_span_locked_ refused `bytes` to `owner`, with the card-wide
     // commitment `held` it was refused against and what held is made of (last_refusal_cause reads it), and
-    // logs it unless `quiet`. `on_granules`: the edge-granule cause (E37: its logged line names the slack's holders).
+    // logs it unless `quiet`. `on_granules`: the edge-granule cause (E37: its logged line names the slack's holders);
+    // `budget_cause`: a refusal the card's commitment decided (one the granule floor may have decided too), false for
+    // a refusal of another cause (an owner with no claim).
     void refuse_execution_locked_(const char* why, const std::shared_ptr<const std::string>& owner,
                                   std::size_t kind, std::size_t bytes, std::size_t held, bool quiet,
-                                  bool on_granules = false) const noexcept;
+                                  bool on_granules = false, bool budget_cause = true) const noexcept;
     // Records `bytes` charged against `planned` remaining plan (bytes > planned).
     void note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, std::size_t bytes,
                                 std::size_t planned) noexcept;

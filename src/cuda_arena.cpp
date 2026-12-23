@@ -2951,7 +2951,8 @@ struct Arena::StageRegion {
     // non-zero `unserved` (allocate returns before this for zero bytes), so a clear of `unserved` alone suffices.
     std::size_t unserved = 0;
     bool unserved_input = false;
-    // (and that consumed match's class: its retry's pool block is filed the same)
+    // (and that consumed match's class: its retry's pool block is filed the same, and counted the same -- an
+    //  arrival unless RunOnly. A CPU-prepared input's site: Kept to the end, else RunOnly, E41)
     PoolClass unserved_class = PoolClass::RunOnly;
     // The pool's blocks beside the region, by base, with their bytes and class (so a free subtracts from the count
     // that holds it, and a block of another region's -- a kept output freed after it -- from none), and the live
@@ -3937,8 +3938,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 ++r.counts.retries;   // (E38: a retried allocation is counted again: the run's verdict is disturbed)
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
                 shadowed = r.shadow_pending;   // (a shadow placement's retry: still that placement)
-                arrived = input;   // (an input's retry: still an arrival, never run-only)
-                t_pool_class = r.unserved_class;   // (every pending match's: an input's Input, unless Kept, E41)
+                // (the pending match's class and counting, again: a stage input's Input and a prepared input's Kept
+                //  are arrivals, never run-only; a prepared input's pool-served program site is run-only, counted
+                //  again as every retried program instance is, E41)
+                t_pool_class = r.unserved_class;
+                arrived = input && r.unserved_class != PoolClass::RunOnly;
             } else if (const auto at = r.cursor->match(aligned, input); !at) {
                 // (an op kept to the stage's end was consumed: its retry must not take the next op)
                 if (r.cursor->to_end() != to_end_before) {
@@ -3957,8 +3961,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 } else if (input) {
                     t_pool_class = PoolClass::Input;   // (an arrival no site of its size takes: input_copy_bytes)
                 }
-                // (an input -- its site kept to the stage's end, or none of its size here: data the stage receives,
-                //  the pool's, never run-only)
+                // (an input -- its site kept to the stage's end (a prepared one's Kept, E41), or none of its size
+                //  here: data the stage receives, the pool's, never run-only)
                 arrived = input;
             } else {
                 // (a program allocation on an input site; taken back if the match is put back, below)

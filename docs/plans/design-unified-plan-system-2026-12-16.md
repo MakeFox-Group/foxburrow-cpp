@@ -4074,6 +4074,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (PlanInputArrival matches by identity; every caller passes it, the audit checked each) -- said in the header; an
   allocation outside an Input scope matched by size to an input site takes that site's class (a stage input's and a
   prepared input's sites of one aligned size could trade classes: the size-matching every site lives with).
+  AUDIT 2 (7b2ffef7): no medium or high. FIXED: a retry's `arrived` was `input`, so a prepared input's pool-served
+  program site was counted run-only on its first attempt but not on its retry (a plain program instance is counted
+  on both, E38) -- the retry now counts as its class says (an arrival unless RunOnly); the retry and to_end comments,
+  the `inputs` counter's and the unserved class's comments, and kept_to_end's (a prepared site not kept to the end
+  is the region's, run-only when the pool serves it) now say so. CHECKED, no defect: a prepared upload allocates on
+  the stage's current stream (transfer_prepared_tensor), so a routine run never takes the other-stream path that
+  would carry its bytes into the residual proof; the probe's phantom keys the same layout as the real stage's input.
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

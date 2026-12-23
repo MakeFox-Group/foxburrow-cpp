@@ -79,7 +79,9 @@ struct OffsetPlan {
     // class (the arena's PoolClass::Kept, the same instances at their aligned bytes) is judged against it, and a
     // served plan is funded it beside its region. (A stage input's site's instances are its inputs, funded as
     // input_copy_bytes, filed Input at run. A CPU-prepared input's -- ProgramSite::prepared, the stage's own upload,
-    // which no input_copy_bytes holds -- are the stage's own: counted here, filed Kept at run, E41.)
+    // which no input_copy_bytes holds -- are the stage's own: counted here, filed Kept at run; a prepared site's
+    // instance NOT kept to the end is a program instance like any other, the region's, run-only when the pool
+    // serves it, E41.)
     std::size_t kept_to_end = 0;
     // the bytes of the home classes that stand for several instances (one block alive from the first making to the
     // last free), and how many such classes
@@ -444,7 +446,9 @@ struct StageRunCounts {
     // (matched ranges the region's latest placement, another site's, held (9h'''): a kernel's workspace the
     //  program does not make, unmatched, served from the pool, the cursor kept)
     std::uint64_t unplanned = 0;
-    std::uint64_t inputs = 0;        // a stage input's arrivals (StageAllocation::Input; calls, retries again)
+    // (allocations in an Input scope: a stage input's arrivals and a CPU-prepared input's uploads, the latter's
+    //  pool-served program site also counted run_only, E41; calls, retries again)
+    std::uint64_t inputs = 0;
     std::uint64_t off_program = 0;   // allocations of work outside the traced program (StageAllocation::OffProgram)
     // (program allocations matched to an input site: an upload outside an Input scope whose trace makes it with
     //  fb::meta_input -- a site to move to fb::prepared_input / an input scope, 9.6 (c5f)'s sweep)

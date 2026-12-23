@@ -409,8 +409,9 @@ struct PlanOpStats {
     //  "template+verify", "template+check", "exact-memo+check", "exact-memo+mismatch"; traced: "trace",
     //  "trace-shared", "exact", "exact-unshared"; answered after the verifying trace failed (the trace counted in
     //  full_traces, the remembered or template answer standing, warned): "template+trace-failed",
-    //  "exact-memo+check-failed" -- in neither the no-trace nor the verified group. The P3 reading's answer share is jobs' answered-with-no-
-    //  trace over jobs' outcomes less "unbuilt" and "unprepared" (misses asked again). A probe refused
+    //  "exact-memo+check-failed" -- in neither the no-trace nor the verified group. The P3 reading's answer share
+    //  is jobs' answered-with-no-trace over jobs' outcomes less "unbuilt" and "unprepared" (misses asked again).
+    //  A probe refused
     //  (PlanProbeRefused, wherever thrown) is counted in `probes` only.)
     std::vector<std::pair<std::string, std::uint64_t>> probe_traces, job_outcomes, probe_outcomes;
     // 9f (B): those variants' serving proofs (store::VariantProof): variants with region runs, revoked variants, and

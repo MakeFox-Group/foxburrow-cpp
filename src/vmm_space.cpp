@@ -2891,12 +2891,10 @@ void VmmSpace::note_usage_peak_locked_(const std::string& owner) noexcept {
 
 void VmmSpace::note_claim_peaks_locked_() noexcept {
     // (the highest since the last sample, the mark brought back to the value as it stands; a rise racing the
-    //  exchange reaches this sample or the next -- the notifier's CAS fails against the exchange and retries, or,
-    //  skipped on a stale mark, the rise is in the current value this sample or the next one loads last; the
-    //  orders, note_pending_free_bytes)
-    const auto pending = std::max(arena_pending_high_.exchange(arena_pending_bytes_.load(std::memory_order_relaxed),
-                                                               std::memory_order_relaxed),
-                                  arena_pending_bytes_.load(std::memory_order_relaxed));
+    //  exchange reaches this sample or the next, none lost: why the orders are sequentially consistent, see
+    //  note_pending_free_bytes)
+    const auto pending = std::max(arena_pending_high_.exchange(arena_pending_bytes_.load()),
+                                  arena_pending_bytes_.load());
     for (auto& [name, claim] : execution_claims_) {
         (void)name;
         for (std::size_t k = 0; k < funded_granule_bytes_.size(); ++k)

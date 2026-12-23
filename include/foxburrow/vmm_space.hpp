@@ -429,6 +429,11 @@ public:
     // made of at that moment when the refusal was measured against it (E29: the ladder's attempts are quiet, so
     // the standing refusal's own report has to carry the breakdown).
     static std::string last_refusal_cause() noexcept;
+    // E37: whether this thread's latest refusal was the card's granules past its budget (the edge-granule cause),
+    // and who holds each band's granule slack NOW -- the ladder's standing refusal names them (granule_slack takes
+    // the space's lock and walks every funded span: once a reported refusal, never on a quiet probe).
+    static bool last_refusal_on_granules() noexcept;
+    [[nodiscard]] std::string granule_slack() const;
 
     // Return a span's bytes to the VA free list and drop each overlapped
     // granule's refcount. CALLED AT EVENT-SETTLE TIME by the arena's parked-
@@ -1049,8 +1054,7 @@ private:
     // every open claim's slack_peak; after each charge and each refund, the two moves that change it.
     void note_slack_peak_locked_() noexcept;
     // E37: who holds each band's granule slack -- every funded span's share of the granules it covers (a granule
-    // funded by n spans split n ways) less its bytes, summed per owner and resource, the largest first; the span
-    // just charged included. Rebuilt only when the funded state changed (a refusal ladder's probes reuse it).
+    // funded by n spans split n ways) less its bytes, summed per owner and resource, the largest first.
     [[nodiscard]] std::string granule_slack_locked_() const;
     // The driver granules [base, end) touches: lo rounded down and hi up to a granule, iterable by granule
     // address. Every granule cover and walk in vmm_space.cpp is one of these (E37: each site wrote its own).
@@ -1080,10 +1084,10 @@ private:
                            std::optional<ExecutionKind> kind = std::nullopt, bool quiet = false) noexcept;
     // Records why execution_fits_locked_ or fund_span_locked_ refused `bytes` to `owner`, with the card-wide
     // commitment `held` it was refused against and what held is made of (last_refusal_cause reads it), and
-    // logs it unless `quiet`. `slack`: E37's holders of the band's granule slack, for the edge-granule cause.
+    // logs it unless `quiet`. `on_granules`: the edge-granule cause (E37: its logged line names the slack's holders).
     void refuse_execution_locked_(const char* why, const std::shared_ptr<const std::string>& owner,
                                   std::size_t kind, std::size_t bytes, std::size_t held, bool quiet,
-                                  std::string slack = {}) const noexcept;
+                                  bool on_granules = false) const noexcept;
     // Records `bytes` charged against `planned` remaining plan (bytes > planned).
     void note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, std::size_t bytes,
                                 std::size_t planned) noexcept;
@@ -1093,10 +1097,6 @@ private:
     // past its budget refuses every allocation, so one line a second, with
     // the count of refusals since the last.
     mutable std::chrono::steady_clock::time_point last_refusal_log_{};
-    // granule_slack_locked_'s last text and the funded state it was built from (guarded by mu_): spans funded,
-    // then per band their bytes and their granules.
-    mutable std::string slack_text_;
-    mutable std::array<std::size_t, 5> slack_state_{};
     mutable std::size_t refusals_unlogged_ = 0;
 
     std::atomic<DeferredRelease*> deferred_releases_{nullptr};

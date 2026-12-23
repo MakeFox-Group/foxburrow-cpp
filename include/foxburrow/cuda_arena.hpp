@@ -1275,6 +1275,15 @@ public:
     [[nodiscard]] VmmSpace::Stats space_stats() const noexcept {
         return space_.stats();
     }
+    // This thread's standing execution-plan refusal on this card, said: VmmSpace::last_refusal_cause, and for the
+    // granules' cause (E37) who holds the card's granule slack as it stands now (one walk, at the report).
+    [[nodiscard]] std::string refusal_cause() const noexcept {
+        auto cause = VmmSpace::last_refusal_cause();
+        if (VmmSpace::last_refusal_on_granules()) try {
+            cause += "; granule slack held by " + space_.granule_slack();
+        } catch (...) {}
+        return cause;
+    }
     // emptyCache contract (2.9.f): settle what events allow, reap free
     // slots, then release pooled handles and decommit idle granules.
     VmmSpace::TrimReport empty_cache() noexcept;

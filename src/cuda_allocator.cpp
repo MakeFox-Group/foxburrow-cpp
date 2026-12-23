@@ -483,7 +483,7 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
         // (the cause names which test refused: the stage past its plan, or the card's commitment past its budget
         // with the stage inside its plan, E29; the job's error carries it too)
         const auto st = a->space_stats();
-        const auto cause = VmmSpace::last_refusal_cause();
+        const auto cause = a->refusal_cause();
         spdlog::error("[execution-plan] dev={} lane={} lifetime={} ask={} MiB REFUSED after reclaim ({}): "
                       "budget={} MiB committed={} MiB (idle {} MiB) external={} MiB", dev, current_lane(),
                       lifetime_name(lt), n >> 20, cause,
@@ -974,7 +974,7 @@ void* FbCudaAllocator::raw_alloc_with_stream(size_t nbytes, cudaStream_t stream)
                 const auto st = a->space_stats();
                 spdlog::warn("[execution-plan] dev={} raw_alloc {} MiB refused after reclaim ({}): budget={} MiB "
                              "committed={} MiB (idle {} MiB) external={} MiB", dev, nbytes >> 20,
-                             VmmSpace::last_refusal_cause(), st.budget >> 20, st.committed >> 20,
+                             a->refusal_cause(), st.budget >> 20, st.committed >> 20,
                              st.committed_idle >> 20, st.external >> 20);
             } else {
                 spdlog::warn("[fb-alloc] dev={} raw_alloc {} MiB refused ({})",

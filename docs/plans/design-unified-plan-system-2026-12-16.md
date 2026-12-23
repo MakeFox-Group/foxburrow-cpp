@@ -3851,6 +3851,9 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   not be made left no trace: FIXED, warned (ede06b02); LOW -- exact size matching would be noisy if the arena
   rounded differently from the Meta pool: both align with the same rule (audit 1 verified), read on the first
   segment; NITs (an empty simulation is silent by design; answers never hold a comma) accepted, stated here.
+**DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
+0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
+from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

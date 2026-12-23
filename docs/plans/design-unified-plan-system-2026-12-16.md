@@ -3912,6 +3912,17 @@ memo 554 (43 served), none 137. Full traces per hour, hour 1 -> hour 2 (R3/full/
 5-8 full traces -> 0-8 -- full traces falling on every high-volume op as the cold store fills. Template answer share:
 moss_dit_sample 98%, moss_text_encode 54%, moss_init_latent 70%, vae_decode 42%, denoise_base 49%. No item closes
 yet: one hour of a cold store is not settled; items 5 and 9 (MOSS) read again at the next reading.
+**P3 READING 12-23 05:13 (4cc01754, 3.7 h since 01:26).** GET /plan: settle_checks 11,222, differences 0, refusals
+0, errors 0. 0 discards on every op (23 ops, 79k runs), 0 undeclared, 0 overdrawn (837 regions served), 0 plan-proof,
+0 [plan] warnings or errors, 0 [error] lines. E38: run_verify_answers 166, run_verified 107, misses 0, unsettled 0.
+E39: `[execution-overdraft] kind=` 0. [stage-plan] answer: memo 1,698 (313 served), none 448. Full traces per hour
+(hours -2, -1, 0) against runs -- load rose 3x into the morning, so the rate per run is the reading: moss_dit_sample
+25/171 (14.6%), 44/496 (8.9%), 90/829 (10.9%); moss_text_encode 13/176 (7.4%), 42/488 (8.6%), 56/816 (6.9%);
+moss_vae_decode 3.5%, 3.2%, 2.3%; vae_decode 1.9%, 2.8%, 4.5%; rrdb 25%, 16%, 10%; denoise_base 5.6%, 7.6%, 5.4%.
+The MOSS rates hold near 7-11% per run instead of falling: the over-keying E32 records (every MOSS op's key holds
+the whole job) leaves each new job's combination a new key, so the store does not settle for these ops while E32 is
+open. Template answer share: moss_dit_sample 98%, moss_text_encode 71%, moss_init_latent 69%, vae_decode 49%. No
+item closes: 0 discards everywhere, but items 5 and 9's MOSS traces are not settled and wait on E32.
 - [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`

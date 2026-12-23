@@ -48,7 +48,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace foxburrow::plan { class PlanVariant; }
+namespace foxburrow::plan { class PlanVariant; struct RunVerification; }
 
 namespace foxburrow::plan {
 class StageCursor;   // (plan_offsets.hpp: E23 step 9's walk of a stage's program)

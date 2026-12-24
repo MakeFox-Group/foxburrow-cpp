@@ -4939,6 +4939,14 @@ moss_vae_decode 50%, vae_decode 60%, denoise_base 53%, rrdb 60%.
   steps 1-2): (a) new keys per hour for moss_vae_decode / moss_hires_encode / moss_init_latent fall to the canvas
   mix; (b) no "(unread)" R3 reason on a step that binds no such size; (c) 0 settle differences (the net for a read
   the table misses); (d) the probe outcomes above. Then E32 closes.
+  READING 12-24 16:4x (glucose's logs since 12-23 20:00): (c) 0 settle differences on every reading (holds); (a) new
+  keys an hour for moss_vae_decode 4-138, moss_hires_encode 18-99, moss_init_latent 2-102 -- the canvas mix, E47's
+  layout split gone since 05:22; (b) FAILS on one step: moss_dit_sample_hires traced 324 times today, 811 in 40 logs,
+  for "symbol moss.latent_h / latent_w (unread) outside its verified range" -- the hires denoise's key still bound the
+  BASE canvas pair (canvas_pairs' default {true, true} for every step not listed), which its program never reads (its
+  inputs are the hires latent: moss_template's shapes). The base denoise reports no unread hires size in the same
+  logs: left as it is. FIX (c27a001f): canvas_pairs gives DitSampleHires the hires pair only. To read: 0 unread
+  reasons on moss_dit_sample_hires, then E32 closes.
 **P3 READING 12-22 05:1x local (glucose on 75495ecd since 01:51, ~3.4 h, the held boot).** settle_checks 13,142,
 differences 0, refusals 0, errors 0; 0 discards on every op (snapshot record since 12-20 06:29Z) and 0 `template
 discarded` / 0 `[plan]` warning or error lines in this boot's log. Full traces per boot hour (h1 01:52-02:52, h2

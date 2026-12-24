@@ -2312,11 +2312,20 @@ int main(int argc, char** argv) {
             // (E53: and the card's fill streams, which write slots: a fill abandoned mid-copy is fenced too)
             return foxburrow::PinnedStagingRing::instance().fill_streams(device, out);
         });
-        // (E53) the committing lane's fill stream (its current stream's), for commit_fill to order a slot's prior
-        // users onto
-        fb::set_fill_stream_of([](int device, cudaStream_t* lane) {
+        // (E53) the committing lane's fill stream (the lane whose stream is current), for commit_fill to order a
+        // slot's prior users onto -- one per lane, so the ring keeps no stream per stray handle; a stream no lane
+        // owns (an external or graph stream) gets none: its fill copies on it, fenced there
+        fb::set_fill_stream_of([](int device, cudaStream_t* lane) -> cudaStream_t {
             *lane = at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(device)).stream();
-            return foxburrow::PinnedStagingRing::instance().fill_stream(device, *lane);
+            if (!foxburrow::Gpus::initialised()) return nullptr;
+            auto& gpus = foxburrow::Gpus::instance();
+            bool owned = false;
+            for (std::size_t i = 0; i < gpus.lane_count() && !owned; ++i) {
+                auto& each = gpus.lane(static_cast<int>(i));
+                owned = each.card().cuda_index() == device && each.stream().stream() == *lane;
+            }
+            if (auto* tagger = gpus.tagger_lane(device); !owned && tagger) owned = tagger->stream().stream() == *lane;
+            return owned ? foxburrow::PinnedStagingRing::instance().fill_stream(device, *lane) : nullptr;
         });
         fb::set_arena_verify(ini.defaults.arena_verify);
         // The NaN birthplace trace. Off by default: it is a reproducer's tool,

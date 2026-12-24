@@ -1818,12 +1818,12 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant, const c
     std::uintptr_t fill_end = 0;
     cudaStream_t fill = nullptr;
     if (g_fill_stream_of != nullptr) {
-        cudaStream_t lane = nullptr;
+        cudaStream_t lane = nullptr;   // (null: the legacy default stream -- an unsplit card's lanes -- a stream too)
         try {
             fill = g_fill_stream_of(device_, &lane);
-        } catch (...) {}
-        // (a null `lane` is the legacy default stream -- an unsplit card's lanes -- a stream like any other)
-        if (fill == nullptr) return refuse("the card's fill stream could not be made");
+        } catch (...) {
+            return refuse("the lane's fill stream could not be made");
+        }
         bool degraded = false;
         std::vector<cudaEvent_t> recorded;
         if (!plan.claimed) recorded = record_vacate_events_locked_(&degraded);
@@ -1838,15 +1838,17 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant, const c
             return refuse("no device context to order the fill after the slot's readers");
         }
         bool ordered = true;
+        // (no fill stream -- the committing stream is no lane's -- the copies run on that stream, fenced there)
         for (cudaEvent_t e : recorded)
-            if (cudaStreamWaitEvent(fill, e, 0) != cudaSuccess || cudaStreamWaitEvent(lane, e, 0) != cudaSuccess)
+            if ((fill != nullptr && cudaStreamWaitEvent(fill, e, 0) != cudaSuccess) ||
+                cudaStreamWaitEvent(lane, e, 0) != cudaSuccess)
                 ordered = false;
         give_back();   // (a wait captures its event's state when enqueued: the events are free again)
         if (!ordered) {
             (void)cudaGetLastError();
             return refuse("the fill could not be ordered after the slot's readers");
         }
-        fill_end = plan.base + sl.span().bytes;
+        if (fill != nullptr) fill_end = plan.base + sl.span().bytes;
     }
     if (!space_.adopt_span(sl.span(), tenant)) return refuse("the space refused to adopt the span for the tenant");
     (void)sl.begin_fill(tenant);

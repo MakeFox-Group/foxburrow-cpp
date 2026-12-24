@@ -5154,6 +5154,14 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   (reclaim_span / recarve_vacant_spans refuse a fenced span); the release-not-vacated slot is non-claimed and so
   fenced; every record_vacate_events_locked_ caller handles the lister's degraded return; the hand-off pool is
   safe (re-recording an event a pending wait captured is legal), no lock inversion.
+  AUDIT (88438e93): no high or medium (the null lane verified: every stream here is non-blocking, so the legacy
+  default stream's wait is an ordinary one). FIXED (this commit): LOW -- the ring made a fill stream per distinct
+  current-stream handle and never trimmed them (an external or graph stream recycled by the driver adds one): the
+  hook now gives a fill stream only to a LANE's stream (or the tagger lane's), the ring's fill streams bounded by
+  the card's lanes; a commit on a stream no lane owns gets none -- its copies run on that stream, which waits on
+  the fence. A fill stream that cannot be made still refuses. NIT -- the hook's comment says null is the default
+  stream. LOW, kept by design: a non-claimed commit waits behind every lane's work (the shared ring buffers then
+  wait in turn) -- the price of fencing a refill; ev_block_ns / freelist_waits read after rollout.
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

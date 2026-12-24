@@ -5164,6 +5164,18 @@ SDXL vae_encode 1 (1 of 6 runs) -- the sweep's first two sites. (c5e) and (c5f) 
 **READING (40fc6ab6, glucose 14:19-14:49 local, 592 stage runs, 29 ops -- anima's three among them): 0 conflicts,
 0 unplanned, 0 unscoped_inputs in every run; 0 discards.** (c5g) did not recur (32 denoise_base runs). Glucose stays
 on this build from here: P3's settling window (items 3, 4, 5, 8, 9, 11, 12) starts 14:19.
+  READING 12-24 17:0x (a day of glucose logs, 12,346 stage runs, 32 ops): unscoped_inputs 0 on every op but
+  h3_dit_sample, 4 of 89 runs (12-23 19:22, 19:56; 12-24 05:19, 05:35), all shadow, and every one of its 89 runs
+  inputs=0 -- its stage inputs are already on the card (handed over from the stage before), so no arrival happens
+  and the plan's input sites stay unclaimed (skipped=2); in 4 runs a program allocation of an input site's size
+  TOOK that site (StageCursor::match let a program allocation match any site). Not a missed upload site: the
+  sweep's uploads are complete. STEP 2 (this commit), the other direction the sweep named: a program allocation
+  never takes an input site -- it passes it (match: `!input && site.input` -> passed; the loop-stop scan counts
+  each kind against its own kind's sites), and a pass at the input site's own size sets last_passed_input, which
+  the arena counts as unscoped_inputs: the counter is now the defect alarm the design meant (an upload outside its
+  StageInputScope makes a program allocation of the input's size), and its class is its own site's (a program
+  instance), no longer Input. To read: unscoped_inputs 0 on h3_dit_sample (its input sites passed, never taken),
+  then (c5f) closes.
 - [x] **(c5h) SDXL training latent cache walked one image of N (found by the audit of 05512725; WRITTEN 12-21 13:2x,
   built with the next build):** its plan traced ONE encode (sdxl_vae_resource_plans, source_prepared_pixels), its run
   encoded every image of the bucket and each flipped copy in a plain loop: the cursor walked the first encode on the

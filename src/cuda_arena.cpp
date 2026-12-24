@@ -4042,9 +4042,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     // (kept to the end; an input site's instance outside an Input scope is still an arrival: a
                     //  stage input's is input_copy_bytes, never the plan's kept_to_end. A CPU-prepared input's is
                     //  the stage's own upload, which kept_to_end holds: Kept, arriving or not, E41)
-                    const bool unscoped = !input && r.cursor->last_match_input();
+                    // ((c5f) a program allocation that passed an input site of its size: the unscoped alarm -- its
+                    //  own class is its own site's, a program instance kept to the end)
+                    const bool unscoped = !input && r.cursor->last_passed_input();
                     r.unserved_class = r.cursor->last_match_prepared() ? PoolClass::Kept
-                                     : input || unscoped                ? PoolClass::Input
+                                     : input                            ? PoolClass::Input
                                                                         : PoolClass::Kept;
                     t_pool_class = r.unserved_class;
                     if (unscoped) ++r.counts.unscoped_inputs;
@@ -4056,8 +4058,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 //  here: data the stage receives, the pool's, never run-only)
                 arrived = input;
             } else {
-                // (a program allocation on an input site; taken back if the match is put back, below)
-                const bool unscoped = !input && r.cursor->last_match_input();
+                // (a program allocation that passed an input site of its size, (c5f); taken back if the match is put
+                //  back, below)
+                const bool unscoped = !input && r.cursor->last_passed_input();
                 if (unscoped) ++r.counts.unscoped_inputs;
                 r.trace_match = true;
                 r.trace_kind = 'p';

@@ -1419,7 +1419,7 @@ void StageCursor::end_loop() noexcept {
 bool StageCursor::unmatch() noexcept {
     if (!undo_.valid || lost() || nest_ > 0 || undo_.frame + 1 != frames_.size()) return false;
     frames_.back().op = undo_.op;
-    last_match_input_ = last_match_prepared_ = false;
+    last_match_input_ = last_match_prepared_ = last_passed_input_ = false;
     skipped_.fetch_sub(undo_.passed, std::memory_order_relaxed);
     matched_.fetch_sub(1, std::memory_order_relaxed);
     last_site_ = undo_.site;
@@ -1466,7 +1466,7 @@ std::uint64_t StageCursor::planned_from(const Frame& f, bool to_loop) const {
 
 std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) noexcept {
     undo_.valid = false;
-    last_match_input_ = last_match_prepared_ = false;
+    last_match_input_ = last_match_prepared_ = last_passed_input_ = false;
     if (lost() || nest_ > 0) return std::nullopt;
     try {
         auto& f = frames_.back();
@@ -1492,6 +1492,12 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) n
             ++scanned;
             // (an input arriving takes an input site only, never passing a program site to reach one)
             if (input && !p.sites[op.a].input) return std::nullopt;
+            // ((c5f) and a program allocation never takes an input site: it passes one, noting a pass at its own size)
+            if (!input && p.sites[op.a].input) {
+                if (bytes == aligned) last_passed_input_ = true;
+                ++passed;
+                continue;
+            }
             if (bytes != aligned) {
                 ++passed;
                 continue;
@@ -1518,7 +1524,8 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) n
             // (past that loop only: a second own loop ends it too, as it ends the match's own scan)
             if (op.kind == ProgramOp::Kind::Loop && offsets_->loop_served.at(op.a)) break;
             if (op.kind != ProgramOp::Kind::Alloc || p.sites.at(op.a).sim != offsets_->plan.sim) continue;
-            if (input && !p.sites[op.a].input) continue;   // (an input counts against input sites only)
+            // (an input counts against input sites only, a program allocation against program sites only, (c5f))
+            if (input != p.sites[op.a].input) continue;
             const auto bytes = offsets_->site_bytes.at(op.a);
             if (bytes == 0) continue;
             ++scanned;

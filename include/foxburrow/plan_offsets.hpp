@@ -278,6 +278,11 @@ public:
     // Whether that input site is a CPU-prepared input's (ProgramSite::prepared: kept to the end, the stage's kept
     // bytes, E41); reset with it.
     bool last_match_prepared() const noexcept { return last_match_prepared_; }
+    // ((c5f) Whether the last match() -- a program allocation's -- passed an input site of its own size: a program
+    // allocation never takes an input site, it passes one (the input's site stays the input's: a stage input already
+    // on the card, handed over, arrives with no allocation), and a pass at the input's size is what an upload made
+    // outside its StageInputScope looks like: the arena's unscoped_inputs alarm. Reset by every match() and unmatch().)
+    bool last_passed_input() const noexcept { return last_passed_input_; }
     // Undoes the last match(), when nothing walked since: the arena found its range live, so the allocation is
     // one the program does not make (a CUDA kernel's own workspace -- a reduction's buffer and semaphores, which
     // the Meta trace never allocates -- made while the op's output lives), and the planned instance is still to
@@ -371,7 +376,7 @@ private:
     // the run's own, its allocations the pool's; when it ends the walk resumes where it was.
     std::uint32_t nest_ = 0;
     std::uint32_t last_site_ = 0;
-    bool last_match_input_ = false, last_match_prepared_ = false;
+    bool last_match_input_ = false, last_match_prepared_ = false, last_passed_input_ = false;
     // (the last match, for unmatch(): the frame it moved, where that frame stood, the instances it passed, the
     //  site matched before it; cleared by any walk)
     struct Undo {

@@ -4598,6 +4598,19 @@ E45/E46: none in 5.7 h; open.
   slot. FIX DIRECTION (to research and decide): commit_fill names its refusal; a refused plan gives back a slot
   it carved (its span vacated, not charged), so the fallback holds one copy; and why this commit was refused at
   all (a lone filler on a slot it just carved should not be refusable), then why the fallback's H2D is that slow.
+  WATCH NOTE: the log watch missed this overdraft too: its truncating stage (`stdbuf -oL cut`) never flushed in
+  this environment (tested 12-24 12:5x: tail|grep delivers, the stdbuf cut stage delivers nothing) -- every watch
+  window since 01:13 was blind; the readings came from the log itself. The watch now truncates with a second
+  `grep --line-buffered -o`, tested, and also flags `commit refused`.
+  STEP 1 (this commit): commit_fill names every refusal (seven paths: abandoned, no tenant, no slot at the base,
+  a peer mid-fill, generation moved, occupant changed, pinned, fresh-unpinned, vacated-unreclaimable, adopt
+  refused) through an optional out-parameter; both callers (module_load.hpp's layout fill and begin_weight_fill)
+  say it, and on refusal run a soft reap first (reap_free_slots: every unoccupied, unpinned slot not mid-fill is
+  vacated, its VA kept for a zero-call reclaim -- the plan's own unfilled slot among them), so the band path's copy
+  is the only one held. REJECTED: a one-slot vacate helper factored out of reap_free_slots_locked_ (its fence and
+  vacancy accounting are the delicate part of the file; a refusal is rare, and the reap vacates only slots nobody
+  holds, which the next pressure would vacate anyway). NEXT: the reason of the next refusal names the cause; then
+  the cause's fix, and the fallback's 0.18 GB/s.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

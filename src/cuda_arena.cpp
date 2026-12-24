@@ -1689,9 +1689,16 @@ thread_local std::uintptr_t t_filling_base = 0;
 thread_local std::string t_filling_tenant;
 thread_local std::vector<Arena::SlotIdent> t_fill_record;
 
-bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcept {
+bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant, const char** refusal) noexcept {
+    // (E48: each refusal names itself for the caller's line)
+    const auto refuse = [refusal](const char* why) {
+        if (refusal != nullptr) *refusal = why;
+        return false;
+    };
+    if (refusal != nullptr) *refusal = nullptr;
     std::lock_guard<std::mutex> lk(mu_);
-    if (abandoned_.load(std::memory_order_relaxed) || tenant.empty()) return false;
+    if (abandoned_.load(std::memory_order_relaxed)) return refuse("the device is abandoned");
+    if (tenant.empty()) return refuse("no tenant");
     // RESOLVE BY SPAN BASE, NOT BY KEY. There are now several slots per layout,
     // so slot_index_(key) — first match — would begin_fill on a slot the plan
     // never chose: the bump cursor of one model's slot reset while another
@@ -1705,7 +1712,7 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
             idx = static_cast<int>(i);
             break;
         }
-    if (idx < 0) return false;
+    if (idx < 0) return refuse("no slot of the plan's key at its base any more");
     // REFUSE A DOUBLE COMMIT (r3 F3): plan_fill's one-filler test runs under
     // mu_ but nothing is marked until here, so two lanes racing the gap can
     // both select this base — two interleaved bump cursors is two torn
@@ -1716,13 +1723,15 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
         spdlog::warn("[fb-slot] commit_fill REFUSED: base {:#x} already "
                      "mid-fill by a peer lane (plan raced the unlocked gap) "
                      "— this fill takes the band path", plan.base);
-        return false;
+        return refuse("a peer lane is mid-fill on the base");
     }
     auto& sl = slots_[static_cast<std::size_t>(idx)];
     // The plan may outlive another complete fill, a rename, or a recarve at
     // the same address. Only the exact observed occupant can be replaced.
-    if (sl.generation() != plan.generation || sl.tenant() != plan.must_evict ||
-        sl.pins() != 0 || sl.fresh_unpinned()) return false;
+    if (sl.generation() != plan.generation) return refuse("the slot's generation moved since the plan");
+    if (sl.tenant() != plan.must_evict) return refuse("the slot's occupant changed since the plan");
+    if (sl.pins() != 0) return refuse("the slot is pinned by a live stage");
+    if (sl.fresh_unpinned()) return refuse("the slot is freshly filled, awaiting its first pin");
     // THE SAME RE-CHECK plan_fill MAKES (audit F2), here too: the lock was down
     // between plan and commit while the caller evicted plan.must_evict, and a
     // concurrent soft reap can VACATE this slot in that window — unoccupied,
@@ -1738,7 +1747,7 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
                          "the band path", plan.base);
             // Keep a fenced slot's address for later identity reuse. A later
             // plan discards it only if its backing was actually harvested.
-            return false;
+            return refuse("the slot was vacated in the plan/commit gap and is not yet reclaimable");
         }
         space_.pin(vsp, VmmSpace::kPinSpan);
         sl.set_vacant(false);
@@ -1746,7 +1755,7 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
         spdlog::info("[fb-slot] dev={} key=0x{:x} vacant slot re-reclaimed at commit "
                      "({} MiB)", device_, plan.key, vsp.bytes >> 20);
     }
-    if (!space_.adopt_span(sl.span(), tenant)) return false;
+    if (!space_.adopt_span(sl.span(), tenant)) return refuse("the space refused to adopt the span for the tenant");
     (void)sl.begin_fill(tenant);
     sl.touch(++slot_clock_);        // a fill is a use — seeds the LRU order
     t_filling_key  = plan.key;

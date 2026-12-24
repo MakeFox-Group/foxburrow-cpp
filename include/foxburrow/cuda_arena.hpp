@@ -1103,7 +1103,10 @@ public:
     // F3-CALLER-BLIND): false when the plan's base vanished or a peer lane
     // already holds the fill. A refused caller MUST NOT claim the slot in
     // its logs or arm its end_fill guard — its walk takes the band path.
-    [[nodiscard]] bool commit_fill(const FillPlan& plan, const std::string& tenant) noexcept;
+    // `refusal`, when given, receives why it refused (a static string; null on success) -- every refusal path names
+    // itself, the caller says it (E48: a silent refusal sent a load to the band path with no word why).
+    [[nodiscard]] bool commit_fill(const FillPlan& plan, const std::string& tenant,
+                                   const char** refusal = nullptr) noexcept;
     void end_fill() noexcept;
     // Whether this thread is filling a weight slot now (a fill open: a nested begin_weight_fill joins it rather than
     // opening a second slot, whose end_fill would leave the outer one's filler count behind for good), and for

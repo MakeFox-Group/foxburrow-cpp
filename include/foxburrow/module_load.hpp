@@ -172,7 +172,8 @@ inline void allocate_storage_on(torch::nn::Module& m,
                 // A refused commit (peer lane mid-fill, or the base vanished)
                 // means this walk takes the band path: no end_fill guard, and
                 // the log must not claim the slot (r4 F3-CALLER-BLIND).
-                if (may_fill && arena->commit_fill(*plan, tenant)) {
+                const char* refusal = nullptr;
+                if (may_fill && arena->commit_fill(*plan, tenant, &refusal)) {
                     _fb_fill.a = arena;
                     // SAY WHO WAS DISPLACED, FROM WHERE, AND AT WHAT
                     // GENERATION. A refill is the moment a slot's bytes stop
@@ -206,12 +207,15 @@ inline void allocate_storage_on(torch::nn::Module& m,
                     // already GRANTED above — its row is gone and its slot
                     // orphaned until the absent-row reclaim finds it. This
                     // line is the only place in the process that can say so.
+                    // (E48: why, and the plan's unfilled slot vacated before the band path loads the model again
+                    //  -- a soft reap, as begin_weight_fill's refusal does)
                     spdlog::info("[fb-slot] dev={} key=0x{:x} '{}' commit "
-                                 "refused — loading via the band path"
-                                 " (displaced '{}' already forgotten)",
-                                 dev.index(), plan->key, tenant,
+                                 "refused ({}) — loading via the band path"
+                                 " (displaced '{}' already forgotten; {} MiB of unfilled slots vacated)",
+                                 dev.index(), plan->key, tenant, refusal ? refusal : "?",
                                  plan->must_evict.empty() ? "-"
-                                                          : plan->must_evict);
+                                                          : plan->must_evict,
+                                 arena->reap_free_slots() >> 20);
                 }
             }
         }
@@ -338,7 +342,8 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
                 || res.forget_label(plan->must_evict);
     }
     if (may_fill) {
-        if (arena->commit_fill(*plan, tenant)) {
+        const char* refusal = nullptr;
+        if (arena->commit_fill(*plan, tenant, &refusal)) {
             g.a = arena;
             spdlog::info("[weight-fill] dev={} '{}' contiguous slot {} MiB "
                          "(evicted '{}')", dev.index(), tenant, total_bytes >> 20,
@@ -346,11 +351,15 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
         } else {
             // Truthful on refusal (r4 F3-CALLER-BLIND, r6 ARF-1): no guard,
             // no slot claim — the load proceeds per-tensor in the band, and
-            // the tenant this plan already displaced is named.
-            spdlog::info("[weight-fill] dev={} '{}' commit refused — "
-                         "per-tensor band fallback (displaced '{}')",
-                         dev.index(), tenant,
-                         plan->must_evict.empty() ? "-" : plan->must_evict);
+            // the tenant this plan already displaced is named. E48: the refusal says why, and the slot the plan
+            // carved or chose, unfilled, is vacated before the per-tensor walk allocates the model again -- a held
+            // empty slot beside the band copy was the model twice (gemma4-vision, glucose 12-24 12:23: 1.14 GB over
+            // its durable plan). A soft reap vacates every unoccupied, unpinned slot not mid-fill (its VA kept for a
+            // zero-call reclaim): the plan's own is one of them.
+            spdlog::info("[weight-fill] dev={} '{}' commit refused ({}) — "
+                         "per-tensor band fallback (displaced '{}'; {} MiB of unfilled slots vacated)",
+                         dev.index(), tenant, refusal ? refusal : "?",
+                         plan->must_evict.empty() ? "-" : plan->must_evict, arena->reap_free_slots() >> 20);
         }
     }
     return g;

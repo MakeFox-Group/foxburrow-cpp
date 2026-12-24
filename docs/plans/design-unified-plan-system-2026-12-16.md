@@ -3773,6 +3773,25 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   terms) where the arena PROVES the phases disjoint (the Off class's live bytes 0 at the region's first program
   allocation -- measured per run like the kept class, a run where they overlap defective), the sum otherwise.
   Not before: a max over an undeclared load would underfund it.
+  RE-READ 12-24 17:4x (the owner: finish the remaining design work): E36's premise is no longer the arena's. Since
+  E42 (12-23) an Off block serves only Off asks of its own phase (StageRegion::block_serves), and a freed block stays
+  CACHED in the stage's execution pool until the pool retires (the caching rule pool_block_serves simulates): the
+  load phase's carve is held through the whole program, never reused by it -- so the stage's real peak IS
+  load + program today, and the sum admission takes is exact. A max now would underfund every stage that loads.
+  DECIDED DESIGN (to build): the saving needs the arena to give the load phase's bytes back at the phase boundary,
+  then admission may take max(load, program). (1) At a region's first program allocation after an off phase
+  (t_pool_class != Off, the region holding Off blocks of a phase no OffProgram scope still runs), the arena releases
+  that phase's CACHED Off blocks from the pool (the ordinary pool-release path: stream-fenced like any freed
+  block), so the program's carve draws from the same granules -- the XLA-style timeline the plan's pool figure
+  already models, now with the load phase on it. (2) The proof: the Off class's LIVE bytes at that allocation must
+  be 0 (every load temporary freed before the program starts); a run where a load's tensor is still live then
+  keeps its block, is counted (a new run-defect counter, `off_live_at_program`), and its variant's figure stays the
+  sum. (3) Admission: workspace_bytes() takes input_copy + max(transient_load, pool + library) for a stage whose
+  variant has proven (2) on its runs (the 9f(B) serve_proven pattern: a proof per variant, revoked on a defect),
+  the sum otherwise. Prerequisite unchanged: E35's declarations complete (the one undeclared off-program case of
+  the day, stablemondaiSDG's 58 MiB at 12-23 22:18, is read first) -- a max over an undeclared load underfunds.
+  Research basis: XLA memory-space assignment's live-range peak (openxla.org/xprof/memory_viewer, HloLiveRange) for
+  (1); dLLM-Serve's phase-multiplexed admission (arXiv 2512.17077) for (3).
 - [ ] **E37** (FOUND 12-22 21:13, the P3 reading; DIAGNOSTICS 8e1b9788 + edbf043a, built, to deploy) **A funded stage
   failed plan_overdraft on granule slack.** Job 35754000 (LTX video, 5080, ltx_dit_sample, 20:30:00): a 520 KiB
   transient ask refused "after reclaim: funding the span and its edge granules passes the budget" with held

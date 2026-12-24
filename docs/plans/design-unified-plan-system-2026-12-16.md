@@ -4473,6 +4473,17 @@ kind since 22:42 (pool-refusals: other-class only, in load runs); stays open. P3
   from a right plan under concurrency), with the program's order changed, not only its blocks' reuse. NEXT: E45 and
   E46 are one question -- what in a concurrent run changes its allocations -- read together at the next occurrence
   (both now carry [pool-refusals]; the offsets line names the first conflict's site and op).
+**P3 READING 12-24 03:1x (glucose ae22bd884b6a8744, 1.2 h since the 01:51:42 restart -- three restarts for E46's
+repro, the store kept on disk; p3c.py window from 07:51Z):** GET /plan settle_checks 2,462, differences 0,
+refusals 0, errors 0; run_verify 73 answers, 49 verified, 0 misses, 0 unsettled. since.log: 0 template discards, 0
+undeclared, 0 overdrawn, 0 execution overdrafts (any kind), 0 plan-proof, 0 [error], 0 plan warnings; 339 served
+regions; 15 h3_dit_sample lines. Answers: template 325, template+check 141, template+run-verify 49, template+verify
+43, trace 65, none 138. Disk keys 1,567. [pool-refusals]: 636 none, 12 other-class, no other state. MOSS this hour
+(R3/full/runs): moss_dit_sample 16/20/483 (was 31/51/365 at 01:1x), moss_text_encode 8/16/499 (12/28/390),
+moss_init_latent 0/6/488 (1/12/394), moss_vae_decode 1/58/3824 (20/117/3085), moss_hires_encode 0/0/72 with its
+template share now 100% (0% at 01:1x: its first hour's every run was a trace). Every op 0 discards. Items 5 and 9:
+full traces falling as R3's coverage fills (moss_dit_sample 4% of runs, text 3%, init 1%, vae 1.5%), not yet
+settled -- OPEN, read again next hour. E45/E46 open (no occurrence since 00:22). P3 OPEN.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

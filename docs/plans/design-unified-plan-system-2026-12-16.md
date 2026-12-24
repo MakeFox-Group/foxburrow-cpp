@@ -4859,6 +4859,17 @@ E45/E46: none in 5.7 h; open.
   proving runs by that one instance. NEXT: read the proving runs' counts for this key (record_kept_run's proof per
   variant) and make the prepared input's program site a declared term (E41's kept) or never served -- after a
   repro of an H3 img2img vision job served on glucose (the keyframe path).
+  (b) READ 2, 12-24 17:3x, the 11:37:32 served line in full: matched 354, to_end 6, to_end_inputs 1, run_only 6,
+  run_only_peak 1.7 MiB, kept_peak 0.6 = declared 0.6, INPUTS 2, conflicts / unplanned / other_stream / fenced /
+  region_refused / retries 0. The verdict's own arithmetic (run_only == to_end - to_end_inputs: 6 vs 5) misses, so
+  one instance beyond the five non-input to_end ones went to the pool -- and with no conflict, fence, stream or
+  refusal on the line, the serve branch would have served any matched program instance, so the sixth is an
+  allocation the cursor did NOT match as a program instance yet counted run-only: the second input arrival is the
+  candidate (inputs 2, to_end_inputs 1). The counts cannot name it. CAPTURE (17:3x): conf plan_trace_dir =
+  /tmp/fb_traces_e49 (tmpfs), glucose restarted, six identical H3 keyframe jobs (tenErosMaxCompact_v10 img2img
+  704x416x49, LCM 8 steps; scratchpad e46/fb_e49.jsonl) so the variant proves and a run is served; the served run's
+  .run.trace beside its plan trace names the allocation. (The restart starts P3's window again; E49(b)'s fix needs
+  a deploy regardless.)
 **DEPLOY 12-24 13:03:00 local: glucose on 02ebac3f's code (E48 step 1 and its two audits; 073a9ba5's log-string
 NIT rides the next build), build id 071efcd5213c9e10, MainPID 3994935, answering 13:03:12. The store is cold. To
 read: a refused slot commit's named reason and "the plan's slot vacated, N MiB" (E48); E45/E46/E49 at their next

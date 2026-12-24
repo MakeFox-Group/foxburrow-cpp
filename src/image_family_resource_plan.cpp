@@ -184,7 +184,11 @@ CanvasPairs canvas_pairs(StageStep step, bool decode_hires) {
         case StageStep::InitLatent:
         case StageStep::EnhanceEncode: return {true, false};
         case StageStep::InpaintEncode:
-        case StageStep::HiresEncode: return {false, true};
+        case StageStep::HiresEncode:
+        // (E32: the hires denoise samples at the hires canvas -- its inputs are the hires latent (moss_template's
+        //  shapes) and its program reads no base size: 811 "symbol moss.latent_h / latent_w (unread)" R3 traces in
+        //  40 logs, each a full trace for a size it never reads; the base denoise reports no unread hires size)
+        case StageStep::DitSampleHires: return {false, true};
         case StageStep::VaeDecode: return {!decode_hires, decode_hires};
         default: return {true, true};
     }

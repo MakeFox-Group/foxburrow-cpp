@@ -4657,6 +4657,13 @@ E45/E46: none in 5.7 h; open.
 NIT rides the next build), build id 071efcd5213c9e10, MainPID 3994935, answering 13:03:12. The store is cold. To
 read: a refused slot commit's named reason and "the plan's slot vacated, N MiB" (E48); E45/E46/E49 at their next
 occurrence (the watch now delivers).**
+**P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
+settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
+discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot
+commits refused; 28 served regions. Answers: trace 95, template+verify 34, template 6, template+check 5, none 25.
+[pool-refusals] 142 none, 6 other-class. Every op 0 discards; a cold store's first minutes (moss_dit_sample 12 full
+of 38, moss_text_encode 9 of 45). The previous build's last window (630d09c3, 11:13-13:03) held E49's three proof
+failures (11:37, 12:57, 12:58), recorded above. Items 5 and 9, E45, E46, E48, E49 OPEN. P3 OPEN.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

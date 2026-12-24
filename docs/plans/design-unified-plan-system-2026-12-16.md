@@ -4291,6 +4291,11 @@ moss_dit_sample 98%. Items 5 and 9 OPEN (cold store).
   scope, only on the first adaLN hit (clear_loras resets it) -- the card holds it exactly when the plan counts it.
   REJECTED: counting the grid in the durable plan for every LoRA stack (funds 11 MB a stack without adaLN never
   uses); freeing it after the attach (the band still holds it through the factors' uploads).
+  AUDIT 1 (4b63ad0f): no medium or high. CHECKED: apply_lora reads only the grid's definedness and width before its
+  end (a host tensor serves); H3AdalnProj captures only its factors; the planner's Meta grid is kept as is, counted
+  exactly when the run uploads it (same shape, fp32); a stack uploads once (the first adaLN hit), clear_loras resets
+  it. NITs (b677e760, comments): the header states the grid's contract (host or card, uploaded once a stack only on
+  an adaLN hit).
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

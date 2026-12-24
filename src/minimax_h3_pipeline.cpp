@@ -551,16 +551,17 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                     load_h3_vdn(*model, sources.h3_vdn_branch,
                         sources.h3_vdn_adapter, device, dtype);
                 torch::Tensor grid;
-                // (the checkpoint's own curve when it carries one, else the stock model's grid file)
+                // (the checkpoint's own curve when it carries one, else the stock model's grid file -- on the host:
+                //  apply_lora uploads it only when an adaLN adapter takes it, the one case the plan holds it, E44)
                 if (!loras.empty()) {
                     if (auto own = minimax_h3_curve_grid_from_dit(source); own.defined()) {
                         spdlog::info("[minimax-h3] adaLN LoRA curve rebuilt from the checkpoint's own basis");
-                        grid = transfer_prepared_tensor(own, device);
+                        grid = own;
                     } else if (sources.h3_adaln_curve_grid) {
                         const auto file = sources.h3_adaln_curve_grid.read();
                         const auto keys = file->keys();
                         if (keys.size() != 1) throw std::logic_error("H3 adaLN grid must contain one tensor");
-                        grid = transfer_prepared_tensor(file->materialize_ready(keys.front(), torch::kFloat32), device);
+                        grid = file->materialize_ready(keys.front(), torch::kFloat32);
                     }
                 }
                 for (const auto& [weights, scale] : loras)

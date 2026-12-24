@@ -2107,7 +2107,11 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
         }, "minimax-h3", unmatched);
     applied += lyco;
 
-    if (adaln_hits > 0) adaln_curve_grid_ = adaln_curve_grid;
+    // (the curve on the card only when an adaLN adapter takes it -- the plan counts it then, and only then: a grid
+    //  uploaded for a LoRA without one held 11 MB of the weights band through the attach, no term's, E44)
+    if (adaln_hits > 0 && !adaln_curve_grid_.defined())
+        adaln_curve_grid_ = adaln_curve_grid.device() == device ? adaln_curve_grid
+                                                                : transfer_prepared_tensor(adaln_curve_grid, device);
     spdlog::info("[minimax-h3] LoRA: {} modules attached ({} adaLN curve-mode, {} full-delta), "
                  "{} unmatched, {} skipped (scale {:.3f})",
                  applied, adaln_hits, lyco, unmatched, skipped, scale);

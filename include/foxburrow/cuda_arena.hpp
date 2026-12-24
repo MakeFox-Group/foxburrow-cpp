@@ -1732,8 +1732,10 @@ private:
     struct StageRegion;   // (E23 step 9, below and cuda_arena.cpp)
     // E45: why a block that fits a request (the reuse rule's sizes) did not serve it when the pool grew past it --
     // [pool-growth]'s list names each block's, and the pool counts its growths by each (said at its retirement):
-    // a growth the plan's simulation did not make is one of these. `cached` is a block the request never looked at
-    // (the region's own fresh block).
+    // a growth the plan's simulation did not make is one of these. The count sees the cached blocks the reuse walked
+    // (quarantined, other-class, other-stream) and the pool's blocks behind their events (pending-events); the
+    // listing names every block (live, retiring, uncached too). `cached` is a block the reuse would have taken --
+    // never a refusal, never counted.
     enum class BlockRefusal : std::uint8_t { live, quarantined, retiring, pending, other_stream, uncached, other_class,
                                              cached };
     static constexpr std::size_t kBlockRefusals = 8;
@@ -1805,7 +1807,7 @@ private:
         bool retiring = false;
     };
     // (E45) why `block`, which fits, does not serve a request of this thread's class on `stream` -- the reuse's own
-    // tests, in its order
+    // tests, a class refusal named before the states that pass (behind events, another stream's)
     BlockRefusal fitting_block_state_locked_(const PrivatePool& pool, std::uintptr_t base, const PoolBlock& block,
                                              cudaStream_t stream) const noexcept;
     std::uint64_t next_pool_generation_ = 1;

@@ -4319,6 +4319,16 @@ peaks against their plan (0 overdrafts), and E42/E43 as before.**
   events, which the reuse never sees), said at the pool's retirement as `[pool-refusals] ... growths=N/MiB past a
   fitting block: state=count/MiB`; [pool-growth]'s traced listing names the same states through the same helper
   (one classifier, not two). Then: read the overdrawn runs' refusals against their solo twins', and fix the cause.
+  AUDIT 1 (7e701573): no critical or high. FIXED (this commit): a growth was counted before the carve -- a refused
+  attempt the shim retries, or one the unlocked window abandons, counted again; now counted once the block is the
+  pool's. The pending-events lookup walked the card's whole pending table on every growth; now skipped when it is
+  empty and walked from the smaller side (this pool's blocks or the card's pending ones). A block of another class
+  behind its events was named pending; the classifier now names the class first (a block that never serves this
+  request whatever its events). The count can see only quarantined, other-class, other-stream (the cached blocks the
+  reuse walked) and pending-events; live, retiring and uncached appear only in the traced listing -- said so in the
+  header. `cached` (a block the reuse would have taken) is never counted. The line is said for every pool that grew
+  (`none` when no growth passed a fitting block), so a solo run's none is read, not inferred. The redundant size test
+  is gone.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

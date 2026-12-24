@@ -960,9 +960,9 @@ std::vector<StageResourcePlan> image_family_plans(const Stage& stage, const Gpu&
         request.prepared_host = prepared;
         request.resolved_loras = prepared->loras;
         if (storage) request.prepared_anima_image = storage->anima_image;
-        // Every answer: a denoise draft is its replay's work, scaled to the run's forwards (the reference pass,
-        // once a stage, kept); the components are the job's; the prepared masters (and the DiT's LoRA factors)
-        // ride each attempt's plans, the loaders reading them from the committed plan.
+        // Every answer: a denoise draft is its trace's work (the run's own steps); the components are the job's;
+        // the prepared masters (and the DiT's LoRA factors) ride each attempt's plans, the loaders reading them from
+        // the committed plan.
         std::vector<std::shared_ptr<ModelBase>> owners;
         if (op.step == StageStep::TextEncode) {
             if (!moss_masters.text) throw std::logic_error("MOSS plan lost prepared text ownership");
@@ -973,7 +973,6 @@ std::vector<StageResourcePlan> image_family_plans(const Stage& stage, const Gpu&
             if (factors_moss) owners.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors_moss));
         }
         plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
-            if (dit_op) MossPipeline::scale_denoise_plans(plans, request, op.step == StageStep::DitSampleHires);
             for (auto& plan : plans) {
                 plan.retained_components = MossPipeline::plan_components(stage, request, selection, plan);
                 for (const auto& held : owners) plan.prepared_models.push_back(held);

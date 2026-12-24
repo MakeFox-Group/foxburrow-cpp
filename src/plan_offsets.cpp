@@ -1392,10 +1392,10 @@ void StageCursor::lose(std::string_view why) noexcept {
     lost_.store(true, std::memory_order_release);
 }
 
-void StageCursor::begin_loop(const std::string& name, std::int64_t passes) noexcept {
+void StageCursor::begin_loop(const std::string& name, std::int64_t passes, bool independent) noexcept {
     loops_.fetch_add(1, std::memory_order_relaxed);
     try {
-        walk_loop(name, passes);
+        walk_loop(name, passes, independent);
     } catch (...) {
         lose("the cursor failed entering a loop");
     }
@@ -1541,7 +1541,7 @@ std::optional<std::size_t> StageCursor::match(std::size_t aligned, bool input) n
     }
 }
 
-void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
+void StageCursor::walk_loop(const std::string& name, std::int64_t passes, bool independent) {
     undo_.valid = false;
     if (lost()) return;
     if (nest_ > 0) {
@@ -1559,8 +1559,9 @@ void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
     const auto& ops = p.bodies.at(f.body);
     // (the body's next loop of this name: a loop of another name before it is one the run did not make -- work
     //  the trace did that the run took elsewhere, a cache -- and its planned instances are skipped)
-    //  (the first of that name, a run's count may differ from its plan's; but a later one of that name whose
-    //  planned count is the run's, where the first's is not, is the one: the first is a loop the run did not make)
+    //  (the first of that name -- a count not the run's loses the walk at its first pass, walk_pass --; but a later
+    //  one of that name whose planned count is the run's, where the first's is not, is the one: the first is a loop
+    //  the run did not make)
     const auto next_named = [&](std::size_t from) {
         auto j = from;
         // (the simulation's own loops only: another simulation's loop of the same name is not the run's)
@@ -1586,7 +1587,7 @@ void StageCursor::walk_loop(const std::string& name, std::int64_t passes) {
     const auto node = ops[j].a;
     skipped_.fetch_add(planned_from(f, true), std::memory_order_relaxed);
     f.op = static_cast<std::uint32_t>(j + 1);
-    frames_.push_back(Frame{kNoIndex, 0, node, passes});
+    frames_.push_back(Frame{kNoIndex, 0, node, passes, -1, independent});
     passes_.push_back(-1);
 }
 
@@ -1603,13 +1604,16 @@ void StageCursor::walk_pass(std::int64_t pass) {
     // (a run walks its plan pass for pass: a loop whose run count is not the plan's has no placement -- a carried
     //  instance (a sampler's update) is placed for the planned count's passes, and no fold of another count keeps
     //  every carry where the next pass reads it (E51: MOSS's representative replay, folded, met its tail's input))
-    if (f.run != n)
+    //  -- an Independent loop on a plan of one pass excepted: every pass is that pass's program, nothing carried)
+    const bool one_pass = f.independent && n == 1;
+    if (f.run != n && !one_pass)
         return lose("loop " + loop.name + " runs " + std::to_string(f.run) + " passes, its plan " + std::to_string(n));
+    const auto planned = one_pass ? 0 : pass;
     skipped_.fetch_add(planned_from(f, false), std::memory_order_relaxed);
-    f.body = loop_body_for(loop, pass, n);
+    f.body = loop_body_for(loop, planned, n);
     f.pass = pass;
     f.op = 0;
-    passes_.back() = pass;
+    passes_.back() = planned;
 }
 
 void StageCursor::walk_end() {
@@ -1647,8 +1651,8 @@ StageAllocationScope::~StageAllocationScope() {
 StageAllocation StageAllocationScope::current() noexcept { return t_allocation; }
 std::uint64_t StageAllocationScope::off_phase() noexcept { return t_off_phase; }
 
-void stage_cursor_begin_loop(const std::string& name, std::int64_t passes) noexcept {
-    if (const auto cursor = t_cursor.lock()) cursor->begin_loop(name, passes);
+void stage_cursor_begin_loop(const std::string& name, std::int64_t passes, bool independent) noexcept {
+    if (const auto cursor = t_cursor.lock()) cursor->begin_loop(name, passes, independent);
 }
 void stage_cursor_begin_pass(std::int64_t pass) noexcept {
     if (const auto cursor = t_cursor.lock()) cursor->begin_pass(pass);

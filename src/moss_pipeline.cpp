@@ -2323,25 +2323,6 @@ torch::Tensor MossPipeline::stage_encode_init_only(const GenerateParams& req) {
 
 // ---- resource planning ------------------------------------------------------------
 
-namespace {
-// The run's DiT forwards of a denoise stage: every step's branches (one prompt, or each composed part), and the
-// negative branch on the steps inside the guidance interval (run_sampler: step i's fraction is i / steps).
-std::uint64_t denoise_forwards(const GenerateParams& request, bool hires) {
-    const auto& text = *request.prepared_host->moss_text;
-    const auto& schedule = hires ? text.hires : text.base;
-    const std::uint64_t branches = text.composable ? text.composable_prompts.size() : 1;
-    const bool guided = std::abs(moss_cfg(request) - 1.0f) > 1e-3f && !distilled_request(request);
-    const auto steps = static_cast<std::uint64_t>(std::max(1, schedule.steps));
-    std::uint64_t guided_steps = 0;
-    if (guided) {
-        const auto settings = moss_settings();
-        for (std::uint64_t i = 0; i < steps; ++i)
-            if (settings.guides_step(i, steps)) ++guided_steps;
-    }
-    return steps * branches + guided_steps;
-}
-}  // namespace
-
 // (packed in order: PreparedMossPrompt::offset)
 plan::Dim MossStageSizes::offset(std::size_t prompt) const { return plan::prefix_sum(prompt_tokens, prompt); }
 
@@ -2364,26 +2345,6 @@ MossStageSizes MossPipeline::request_sizes(const GenerateParams& req) {
         sizes.box = inpaint_box(b.x1, b.y1, b.x2, b.y2);
     }
     return sizes;
-}
-
-void MossPipeline::scale_denoise_plans(std::vector<StageResourcePlan>& plans, const GenerateParams& request,
-                                       bool hires) {
-    const auto forwards = denoise_forwards(request, hires);
-    for (auto& plan : plans) {
-        const auto replayed = plan.forward_count;
-        if (!replayed) throw std::logic_error("MOSS metadata sampling executed no forwards");
-        const double scale = static_cast<double>(forwards) / static_cast<double>(replayed);
-        if (plan.once_operator_invocations > plan.operator_invocations ||
-            plan.once_compute_operations > plan.compute_operations)
-            throw std::logic_error("MOSS plan: its once-a-stage work exceeds its whole work");
-        // (the reference pass, plan::OnceWorkScope, runs once a stage: only the forwards' part scales)
-        plan.compute_operations = (plan.compute_operations - plan.once_compute_operations) * scale +
-                                  plan.once_compute_operations;
-        plan.operator_invocations = static_cast<std::uint64_t>(
-            static_cast<double>(plan.operator_invocations - plan.once_operator_invocations) * scale) +
-            plan.once_operator_invocations;
-        plan.forward_count = forwards;
-    }
 }
 
 namespace {
@@ -2716,8 +2677,9 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         if (denoise) {
             const auto replayed = pipeline.impl_->dit->metadata_forward_count;
             if (!replayed) throw std::logic_error("MOSS metadata sampling executed no forwards");
-            // The replay's own work and forwards: scale_denoise_plans scales them to the run in the plan's
-            // finish, a fresh trace's and a template's answer alike (the reference pass, once a stage, kept).
+            // The trace's own work and forwards: it walks the run's own steps (run_sampler), every forward the
+            // run makes (a Heun step's two, the negative on the guided steps); a first-block cache's skipped
+            // forwards are the run's saving, never the plan's.
             draft.plan.forward_count = replayed;
         }
         if (text) draft.plan.forward_count = request.prepared_host->moss_text->prompts.size();

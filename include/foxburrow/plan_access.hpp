@@ -234,7 +234,11 @@ void exact_only(const std::string& why);
 // middle passes that repeat an unchanged Meta pool, in an exact plan and a recording trace alike (§5.2a). The
 // last 4 passes always run (the template compiler's largest tail). An InPlace body's allocations follow only
 // what the tail covers (its count, the last pass's shorter length), never a pass's position or edges.
-enum class RepeatPasses { Kept, InPlace };
+// Independent (a run's loop, traced as one pass: the training latent cache's encodes): every pass is that one
+// pass's program and leaves nothing on the card for another (each image's latent goes to the host in its pass), so
+// a run of any count walks every pass on a plan of ONE pass; a plan of any other count is still walked only at its
+// own count (StageCursor: no fold keeps a carried instance where the next pass reads it, E51).
+enum class RepeatPasses { Kept, InPlace, Independent };
 void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body,
                  RepeatPasses kind = RepeatPasses::Kept);
 void plan_region(const std::string& name, const std::function<void()>& body);

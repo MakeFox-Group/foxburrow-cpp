@@ -768,13 +768,14 @@ void plan_repeat(const std::string& name, const Dim& loop_count, const std::func
     // however it ends.
     struct CursorLoop {
         bool on;
-        CursorLoop(bool run, const std::string& name, std::int64_t passes) : on(run) {
-            if (on) foxburrow::plan::stage_cursor_begin_loop(name, passes);
+        CursorLoop(bool run, const std::string& name, std::int64_t passes, bool independent) : on(run) {
+            if (on) foxburrow::plan::stage_cursor_begin_loop(name, passes, independent);
         }
         ~CursorLoop() {
             if (on) foxburrow::plan::stage_cursor_end_loop();
         }
-    } cursor_loop(!trace && !foxburrow::meta_allocation_trace_active(), name, passes);
+    } cursor_loop(!trace && !foxburrow::meta_allocation_trace_active(), name, passes,
+                  kind == RepeatPasses::Independent);
     int settled = 0;
     try {
         for (std::int64_t pass = 0; pass < passes; ++pass) {

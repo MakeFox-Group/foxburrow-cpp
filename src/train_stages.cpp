@@ -2298,8 +2298,9 @@ public:
         const auto dtype = pipeline->inference_dtype();
         const auto& images = run->dataset->buckets[static_cast<std::size_t>(bucket_)].images;
         const bool flips = job->train().flip;
-        // The encodes, one pass each of the plan's loop (kCacheEncodes: its one traced pass, which every pass folds
-        // onto): each image still to cache (an in-place retry skips those cached), then its flipped copy (a
+        // The encodes, one pass each of the plan's loop (kCacheEncodes: its one traced pass, which every pass walks:
+        // RepeatPasses::Independent -- each pass's latent goes to the host in it, nothing carried): each image still
+        // to cache (an in-place retry skips those cached), then its flipped copy (a
         // held-out image is measured as it is: no flipped latent).
         // (the pixels are read in each pass, and released after the image's last: never all held at once)
         struct Encode {
@@ -2353,7 +2354,7 @@ public:
             }
             run->pixels[static_cast<std::size_t>(work.index)] = torch::Tensor();
             report_step(++done, static_cast<int>(images.size()));
-        });
+        }, fb::RepeatPasses::Independent);
         log_latent_cache(*job, images, width_, height_);
         // A tiled encode is not the latent a whole-image encode gives (each
         // tile normalises on its own): said, so a difference between two

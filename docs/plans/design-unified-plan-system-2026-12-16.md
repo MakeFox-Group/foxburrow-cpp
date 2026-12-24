@@ -3876,6 +3876,22 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (8e96bc8e) and the short-run tail-first mapping (89cfc8b2) are superseded by this. FOLLOW-ON (R3/E37 scope): a
   steps symbol for MOSS as SDXL's (sdxl_resource_plan.cpp: steps_size, PlanRepeatCount), so one template covers
   every count.
+  AUDIT (c3c99fa9): MOSS change clean (meta and run share one denoise lambda, index / guides / pick identical; the
+  cache's warm-up and rail now the run's; no unused code). FIXED (this commit): MEDIUM -- the fold had a SECOND user
+  my research missed (the day's logs showed folds on MOSS only, as no training job ran): the SDXL training latent
+  cache's encodes, traced as ONE pass (sdxl_vae_resource_plans' `repeat`) and run as one pass per image; with the
+  fold gone every such stage would have lost its walk at pass 0. The passes are truly independent -- each image's
+  latent goes to the host in its own pass, nothing carried on the card -- so the run DECLARES it:
+  fb::RepeatPasses::Independent (plan_access.hpp), carried to the cursor (stage_cursor_begin_loop's `independent`),
+  which walks every pass of such a loop on a plan of ONE pass; any other count mismatch still loses. A declared
+  contract at the one site that knows it, never an inferred fold. LOW -- MOSS's scale_denoise_plans /
+  denoise_forwards REMOVED: the trace now walks the run's own forwards, so the scale was 1 for Euler-class samplers
+  and WRONG for Heun (2N-1 traced forwards over N counted: compute understated by half) and for a distilled run cut
+  by its step codes; the plan's compute, invocations and forward count are the trace's own. LOW -- stale comments
+  (walk_loop, moss_pipeline.hpp, the MOSS denoise finish, image_family_resource_plan.cpp). NIT, noted: the distilled
+  sampler runs min(steps, step codes) while the key holds the request's steps -- the trace's loop count is the run's,
+  so the walk agrees; a request asking more steps than the distillation has is silently cut (pre-existing; a
+  request-validation question for the owner, not the plan).
 - [ ] **E37** (FOUND 12-22 21:13, the P3 reading; DIAGNOSTICS 8e1b9788 + edbf043a, built, to deploy) **A funded stage
   failed plan_overdraft on granule slack.** Job 35754000 (LTX video, 5080, ltx_dit_sample, 20:30:00): a 520 KiB
   transient ask refused "after reclaim: funding the span and its edge granules passes the budget" with held

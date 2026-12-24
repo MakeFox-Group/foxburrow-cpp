@@ -355,9 +355,8 @@ public:
     static Masters masters(const PreparedGenerateHost& prepared, const StageOp& op, const GenerateParams& request);
     // One draft per alternative. `metadata`: the stage's inputs on Meta (fb::meta_input at the template's sizes,
     // or fb::meta_like); `sizes`: the trace's MossStageSizes (null: the request's own). `traced`: the plans
-    // the drafts were traced into, alive until plan_stage returns (draft_of). A denoise draft's compute and
-    // invocations are its replay's, and its forward count the replay's forwards: the plan's finish scales
-    // them to the run (scale_denoise_plans), the reference pass (once a stage) left as it is.
+    // the drafts were traced into, alive until plan_stage returns (draft_of). A denoise draft's compute,
+    // invocations and forward count are its trace's, which walks the run's own steps.
     // `only`: the one tiling candidate to trace (a plan request's own: plan_candidates); null: every one, in
     // order (the size sweeps, which take the plans as they are).
     // `measured`: the weights' measurement shared by one stage's candidates (plan_measurement: made by the
@@ -372,10 +371,6 @@ public:
     // untiled candidate for a stage that runs no VAE). A reference is encoded at its own picture's size.
     static std::vector<TileCandidate> plan_candidates(const StageOp& op, const Gpu& card,
                                                       const GenerateParams& request, int width, int height);
-    // A denoise plan's replay scaled to the run (resource_plans): its compute and invocations by the run's
-    // forwards over the replay's (its forward_count), but their once-a-stage part (the reference pass), and the
-    // run's forward count.
-    static void scale_denoise_plans(std::vector<StageResourcePlan>& plans, const GenerateParams& request, bool hires);
     // A plan's components (the cached plans hold none: design §5.6, P1f): the op's text encoder, DiT (the
     // masters' identity; a streamed plan's master at its depth) and VAE, named from the job's contents.
     static std::vector<ContentKey> plan_components(const Stage& stage, const GenerateParams& request,

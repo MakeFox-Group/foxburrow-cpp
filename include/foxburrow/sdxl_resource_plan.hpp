@@ -34,7 +34,8 @@ SdxlVaeTransferBytes sdxl_vae_transfer_bytes(
 // Replays the actual VAE and its tiled wrapper on metadata tensors, retaining
 // the selected native algorithms and exact workspace-pool allocation sequence.
 // `repeat`: an encode the caller runs once per pass of a loop of that name (fb::plan_repeat: the training latent
-// cache's images) -- traced, its input with it, as that loop's one pass, which every run pass folds onto.
+// cache's images) -- traced, its input with it, as that loop's one pass, which every run pass walks (the run's loop
+// fb::RepeatPasses::Independent: nothing carried from pass to pass).
 std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     const PreparedSdxlWeights& prepared, const Gpu& card,
     const std::vector<ContentKey>& components, int width, int height,

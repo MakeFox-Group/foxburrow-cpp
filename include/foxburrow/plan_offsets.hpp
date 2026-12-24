@@ -292,7 +292,7 @@ public:
     // is the run keeping an instance past its program, a conflict, and the cursor goes on.)
     bool unmatch() noexcept;
     // (never throw: a failure of the walk itself makes the cursor lost, never the stage's run)
-    void begin_loop(const std::string& name, std::int64_t passes) noexcept;
+    void begin_loop(const std::string& name, std::int64_t passes, bool independent) noexcept;
     void begin_pass(std::int64_t pass) noexcept;
     void end_loop() noexcept;
     const StageOffsets& offsets() const noexcept { return *offsets_; }
@@ -340,11 +340,13 @@ private:
         std::uint32_t body = 0;   // the body being walked
         std::uint32_t op = 0;     // the next op of it
         std::uint32_t loop = 0;   // (a pass's frame) its loop node
-        std::int64_t run = 0;     // (a pass's frame) the passes the run's loop makes (not the plan's: the walk lost)
+        std::int64_t run = 0;     // (a pass's frame) the passes the run's loop makes (not the plan's: the walk lost,
+                                  //  unless independent on a plan of one pass)
+        bool independent = false; // (a pass's frame) fb::RepeatPasses::Independent
         std::int64_t pass = -1;   // (a pass's frame) the run's pass of it now
     };
     void lose(std::string_view why) noexcept;
-    void walk_loop(const std::string& name, std::int64_t passes);
+    void walk_loop(const std::string& name, std::int64_t passes, bool independent);
     // The planned instances of the frame's body from its next op on (to its next Loop op, or to its end): ones the
     // run skipped.
     std::uint64_t planned_from(const Frame& f, bool to_loop) const;
@@ -384,7 +386,8 @@ private:
 // end; weak, so a cursor no pool holds is never walked) and plan_repeat's hooks into it (each does nothing when none
 // is set).
 void set_stage_cursor(std::weak_ptr<StageCursor> cursor) noexcept;
-void stage_cursor_begin_loop(const std::string& name, std::int64_t passes) noexcept;
+// (`independent`: fb::RepeatPasses::Independent -- every pass walks a plan of one pass)
+void stage_cursor_begin_loop(const std::string& name, std::int64_t passes, bool independent = false) noexcept;
 void stage_cursor_begin_pass(std::int64_t pass) noexcept;
 void stage_cursor_end_loop() noexcept;
 // What a stage thread's allocation is to its program, when it is not the program's own (StageAllocationScope; RAII,

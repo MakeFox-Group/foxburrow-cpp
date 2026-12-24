@@ -5306,6 +5306,11 @@ closed: items 3, 4, 5, 8, 9, 11, 12 still wait for a boot that holds for hours.
 three minutes old), differences 0, refusals 0, errors 0; discards 0 in the snapshot record and this boot's log; 0
 `[plan]` warning or error lines. No item closed: today's (c8) / 9f (B) builds restarted glucose eight times since
 14:19 -- the next readings compare this boot's hours once it holds.
+**DEPLOY 12-24 17:32:40 local -- THE UNDISTURBED RUN: glucose on faa3c240's code (6ec0aee8's tree; E36 step 3
+and its four audits, E49(b) and its NIT, E51), build id 249bd4e8be4eae8f, MainPID 415449, full plan_rules_check
+PASSED, run traces off (conf plan_trace_dir removed). No restart from here unless a real defect needs one: P3's
+items read their traces settle over hours of this build. P3 window start for p3c.py: 2026-12-24T23:32 UTC.**
+
 **P3 READING 12-24 17:13 local (glucose rebooted onto each of today's builds -- E36 step 3's rounds -- last boot
 0.2 h: the plan store is keyed by build id, so every build starts its traces afresh).** settle_checks 310,
 differences 0, refusals 0, errors 0; 0 discards in the snapshots or the log's [plan] lines since 16:55. Per op over

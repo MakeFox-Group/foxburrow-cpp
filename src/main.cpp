@@ -2314,7 +2314,7 @@ int main(int argc, char** argv) {
         });
         // (E53) the committing lane's fill stream (the lane whose stream is current), for commit_fill to order a
         // slot's prior users onto -- one per lane, so the ring keeps no stream per stray handle; a stream no lane
-        // owns (an external or graph stream) gets none: its fill copies on it, fenced there
+        // owns (an external or graph stream) gets none: its commit is refused (the band path)
         fb::set_fill_stream_of([](int device, cudaStream_t* lane) -> cudaStream_t {
             *lane = at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(device)).stream();
             if (!foxburrow::Gpus::initialised()) return nullptr;

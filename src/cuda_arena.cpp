@@ -1824,6 +1824,9 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant, const c
         } catch (...) {
             return refuse("the lane's fill stream could not be made");
         }
+        // (a stream no lane owns -- an external or graph stream -- has no fill stream and no vacate fence lists it:
+        //  its fill would copy where no later fence orders a harvest after it -- the band path instead)
+        if (fill == nullptr) return refuse("the committing stream is no lane's: no fill stream fences it");
         bool degraded = false;
         std::vector<cudaEvent_t> recorded;
         if (!plan.claimed) recorded = record_vacate_events_locked_(&degraded);
@@ -1838,17 +1841,15 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant, const c
             return refuse("no device context to order the fill after the slot's readers");
         }
         bool ordered = true;
-        // (no fill stream -- the committing stream is no lane's -- the copies run on that stream, fenced there)
         for (cudaEvent_t e : recorded)
-            if ((fill != nullptr && cudaStreamWaitEvent(fill, e, 0) != cudaSuccess) ||
-                cudaStreamWaitEvent(lane, e, 0) != cudaSuccess)
+            if (cudaStreamWaitEvent(fill, e, 0) != cudaSuccess || cudaStreamWaitEvent(lane, e, 0) != cudaSuccess)
                 ordered = false;
         give_back();   // (a wait captures its event's state when enqueued: the events are free again)
         if (!ordered) {
             (void)cudaGetLastError();
             return refuse("the fill could not be ordered after the slot's readers");
         }
-        if (fill != nullptr) fill_end = plan.base + sl.span().bytes;
+        fill_end = plan.base + sl.span().bytes;
     }
     if (!space_.adopt_span(sl.span(), tenant)) return refuse("the space refused to adopt the span for the tenant");
     (void)sl.begin_fill(tenant);

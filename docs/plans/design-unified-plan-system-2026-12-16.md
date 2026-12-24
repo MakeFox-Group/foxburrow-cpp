@@ -5162,6 +5162,12 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   the fence. A fill stream that cannot be made still refuses. NIT -- the hook's comment says null is the default
   stream. LOW, kept by design: a non-claimed commit waits behind every lane's work (the shared ring buffers then
   wait in turn) -- the price of fencing a refill; ev_block_ns / freelist_waits read after rollout.
+  AUDIT (536baf89): nothing above LOW. FIXED (this commit): LOW -- a commit on a stream no lane owns copied on that
+  stream, which no vacate fence lists: a fill abandoned mid-copy could be harvested under. Such a commit is now
+  REFUSED (the band path): every slot fill copies on a lane's fill stream, one ordering model, every fill stream in
+  the vacate fence. (Every loader fills from its lane's current stream: weights.cpp, lora.cpp, the prefetcher, the
+  state-dict loader; a stray-stream fill is not expected.) NITs kept: the hook reads Gpus' lanes under mu_ as the
+  lister does (lanes are fixed after boot); fill_end tracks only fill-stream fills.
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

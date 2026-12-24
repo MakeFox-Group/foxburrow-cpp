@@ -211,7 +211,8 @@ void set_lane_stream_lister(LaneStreamLister fn) noexcept;
 // its lane, PinnedStagingRing::fill_stream), which commit_fill orders after the slot's prior users, and in `lane`
 // the committing thread's own stream (ordered after them too: other writes into the slot -- a kernel's, an
 // at::full -- run there; null is the legacy default stream, an unsplit card's lanes'). Null returned: the
-// committing stream is no lane's (an external or graph stream) -- its fill copies on that stream, fenced there.
+// committing stream is no lane's (an external or graph stream) -- no fill stream, no vacate fence lists it: the
+// commit is refused (the band path).
 // Installed by main; unset = fills copy on the caller's stream, unfenced, as before (the standalone-tool shape).
 // Throws when a lane's fill stream cannot be made: the commit is refused.
 using FillStreamOf = cudaStream_t (*)(int device, cudaStream_t* lane);

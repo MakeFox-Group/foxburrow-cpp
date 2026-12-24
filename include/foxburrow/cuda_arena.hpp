@@ -1800,8 +1800,13 @@ private:
         static constexpr std::size_t kOffArmed = 8;
         std::array<std::thread::id, kOffArmed> off_armed{};
         std::size_t off_armed_count = 0;
+        std::uint64_t off_arms_dropped = 0;   // (a loading thread past kOffArmed: said on the pool's refusals line)
         void arm_off(std::thread::id thread) noexcept {
-            if (off_armed_for(thread) || off_armed_count == kOffArmed) return;
+            if (off_armed_for(thread)) return;
+            if (off_armed_count == kOffArmed) {
+                ++off_arms_dropped;
+                return;
+            }
             off_armed[off_armed_count++] = thread;
         }
         bool off_armed_for(std::thread::id thread) const noexcept {

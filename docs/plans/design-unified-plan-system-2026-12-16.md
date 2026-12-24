@@ -3881,6 +3881,10 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   end. That also closes the LOW (a failed re-arm on a cache left a block unreleased). LOW, kept as designed: a fence
   that cannot be recorded leaves its block cached for the pool's life ("held", the drain's own rule). NIT: the
   earlier lines naming off_unreleased point here.
+  AUDIT (63076c9f): no medium. FIXED (this commit): LOW -- a dropped arm (a loading thread past the 8) was silent;
+  counted (PrivatePool::off_arms_dropped) and said on the pool's [pool-refusals] line ("load-release arms
+  dropped=N"), the line now written for a pool with any. LOW, kept: such a thread's blocks are held to the pool's
+  end (a stage's loads run on its own thread; none expected).
   AUDIT 3 (d3570e2a): no high. FIXED (this commit): MEDIUM -- drain_pool_caches_locked_ read stream_uses_.at() for
   a cached block (the invariant that every pool block has a record holds -- allocate records each new span -- but
   the drain now reads by find and skips the fence for a block without one, as the release does); LOW --

@@ -3488,13 +3488,16 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
             }
             // (E45: its growths, and those past a fitting block by why the block did not serve -- said for every
             //  pool that grew, so a run's "none" is read, not inferred)
-            if (const auto& p = pool->second; p.execution_workspace && p.growths != 0) {
+            if (const auto& p = pool->second; p.execution_workspace && (p.growths != 0 || p.off_arms_dropped != 0)) {
                 std::string refused;
                 try {
                     for (std::size_t i = 0; i < kBlockRefusals; ++i)
                         if (p.refused_growths[i] != 0)
                             refused += fmt::format(" {}={}/{:.1f}MiB", kBlockRefusalNames[i], p.refused_growths[i],
                                                    static_cast<double>(p.refused_bytes[i]) / 1048576.0);
+                    // (E36: load blocks of threads past PrivatePool::kOffArmed, held to the pool's end)
+                    if (p.off_arms_dropped != 0)
+                        refused += fmt::format("; load-release arms dropped={}", p.off_arms_dropped);
                     queue_region_report_locked_({fmt::format("[pool-refusals] dev={} owner={} growths={}/{:.1f}MiB, "
                                                              "past a fitting block:{}", device_, owner, p.growths,
                                                              static_cast<double>(p.growth_bytes) / 1048576.0,

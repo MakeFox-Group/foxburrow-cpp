@@ -4704,6 +4704,17 @@ E45/E46: none in 5.7 h; open.
   or a run departure as E46's), read from a run trace of that binding beside its template (plan_eval_bench
   --diagnose against a trace at 67x120); (b) the h3 image-encode overdraft: which allocations were run-only beside
   the served region (the offsets line's first_conflict / unplanned fields, a run trace of the shape).
+  (b) READ 12-24 16:3x over the day's 73 h3_image_encode runs: 71 shadow runs, run_only=6 with to_end=6 and
+  to_end_inputs=1, run_only_peak 0.0 (a shadow region shares its program's freed blocks); the ONLY two served runs
+  (11:37:32 and one more, regions 686.1 / 674.5 MiB) carved those same six run-only instances at 1.7 MiB as their own
+  class, which no term holds -> overdrawn, revoked. So the six instances are the same in both; serving exposes their
+  bytes. Five are the program's instances kept to the end (declared_kept 0.6 MiB covers kept-class ones), the sixth
+  the CPU-prepared keyframe's program site, which E41 counts run-only beside its input arrival (to_end_inputs=1).
+  The proof (region_verdict: run_only == to_end - to_end_inputs, i.e. 6 == 5) should refuse such a run as a miss --
+  that both runs were SERVED says the variant was proven on other runs, so this binding's run differs from the
+  proving runs by that one instance. NEXT: read the proving runs' counts for this key (record_kept_run's proof per
+  variant) and make the prepared input's program site a declared term (E41's kept) or never served -- after a
+  repro of an H3 img2img vision job served on glucose (the keyframe path).
 **DEPLOY 12-24 13:03:00 local: glucose on 02ebac3f's code (E48 step 1 and its two audits; 073a9ba5's log-string
 NIT rides the next build), build id 071efcd5213c9e10, MainPID 3994935, answering 13:03:12. The store is cold. To
 read: a refused slot commit's named reason and "the plan's slot vacated, N MiB" (E48); E45/E46/E49 at their next

@@ -3834,6 +3834,17 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the drain now reads by find and skips the fence for a block without one, as the release does); LOW --
   counted_live resets when the block is cached again (live at a later program allocation counted again); NITs --
   the escapes comment says an accumulator asks a tail of 1 for its last pass; the if/try is braced.
+  E51 READING ON GLUCOSE 16:30 (build 5434d05f, the repro set): the compiler change alone did NOT reshape the MOSS
+  loop -- sampler_steps still "count 4 (traced 4), head 2 middle tail 0" (plan_eval_bench --loops over the live
+  store). The tail it asks cannot fit: MOSS's plan replays FOUR steps with the first-block cache (moss_pipeline.cpp:
+  the first, cache made, and three that compare), and a head of 2 with a tail of 1 needs h + t + 2 = 5 passes, so
+  decide() falls back to tail 0. FIX (this commit): the replay walks FIVE steps with the cache (the first and four
+  that compare), so the loop compiles with a tail for the last step's output; the planning cost one more Meta DiT
+  step (the plan build, not the run). Without the cache it walks two, each its own body (the role mapping walks a
+  run's first and last on them), unchanged. E36 on the same repro: 8 cold SDXL loads each released exactly their
+  110.8 MiB at the program's first allocation, off_live_at_program 0; the repro's 15 jobs clean (0 overdrafts,
+  undeclared, overdrawn, held, conflicts, unscoped inputs, plan-proof, discards, [error]); the perfect walk over
+  the new store 125 walks, 11,956,115 allocations, 0 cursor defects.
 - [ ] **E37** (FOUND 12-22 21:13, the P3 reading; DIAGNOSTICS 8e1b9788 + edbf043a, built, to deploy) **A funded stage
   failed plan_overdraft on granule slack.** Job 35754000 (LTX video, 5080, ltx_dit_sample, 20:30:00): a 520 KiB
   transient ask refused "after reclaim: funding the span and its edge granules passes the budget" with held

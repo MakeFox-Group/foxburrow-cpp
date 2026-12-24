@@ -217,7 +217,7 @@ void set_kept_offsets_bytes(std::size_t bytes);
 // One stage run's walk of its program (9b), on the stage's thread: plan_repeat tells it each loop and pass
 // (stage_cursor_*), the arena asks it for each execution-pool allocation. Allocation instance k of the run takes the
 // first Alloc op of the simulation at or after the cursor, within kWindow of the simulation's own allocations in
-// the current body (another simulation's ops -- a program of several, H3 text's load and two forwards in one root
+// the current body (a program allocation passing input sites unscanned, (c5f); another simulation's ops -- a program of several, H3 text's load and two forwards in one root
 // body -- are passed without counting, its loops among them: StageOffsets::loop_served), whose site's bytes are the
 // asked ones; ops skipped are planned instances the run did not make. The scan stops at the simulation's own Loop op (a
 // loop the run has not entered owns what follows). A loop whose run count is not the planned one (MOSS's plan walks
@@ -226,7 +226,8 @@ void set_kept_offsets_bytes(std::size_t bytes);
 // allocation is the pool's. 9h's check at the arena keeps any placement a fold gets wrong out of use.
 class StageCursor {
 public:
-    // (the resynchronising window: the simulation's allocations scanned -- the 12-19 measurement's own unit,
+    // (the resynchronising window: the simulation's allocations scanned -- for a program allocation its program
+    //  sites, the input sites passed uncounted ((c5f)) -- the 12-19 measurement's own unit,
     //  99.2-100% at 64 allocations (tools/testset/plan_paths/plan_vs_run_resync.py: allocation sizes only). The
     //  code counted 64 ops of every kind and simulation until 9.6 (c7'), which never reached a later simulation)
     static constexpr std::uint32_t kWindow = 64;

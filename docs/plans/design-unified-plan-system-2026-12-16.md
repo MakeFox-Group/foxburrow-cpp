@@ -5205,6 +5205,11 @@ on this build from here: P3's settling window (items 3, 4, 5, 8, 9, 11, 12) star
   takes an input site; last_match_input() (no reader left) removed. Verified by the audit: no served-verdict
   change from skipped input sites (skipped feeds reports only); the perfect walk matches input sites as inputs (0
   skipped); a late input after a pass lands as input_copy_bytes, as before.
+  AUDIT 2 (f2a6917c): no medium or high. LOW (a re-entered allocation counted twice): the run-only path marks
+  r.unserved, so a retry takes the retry branch, which never matches again -- said at the count. LOW (passed input
+  sites unbounded per call): bounded by the body and the own loop, as the uncounted non-Alloc ops already were --
+  accepted. NITs fixed: the blank line; the window comments name the input sites passed uncounted. (Comments only:
+  the build in flight carries the same code.)
 - [x] **(c5h) SDXL training latent cache walked one image of N (found by the audit of 05512725; WRITTEN 12-21 13:2x,
   built with the next build):** its plan traced ONE encode (sdxl_vae_resource_plans, source_prepared_pixels), its run
   encoded every image of the bucket and each flipped copy in a plain loop: the cursor walked the first encode on the

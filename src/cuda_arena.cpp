@@ -4052,7 +4052,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 } else if (r.cursor->last_passed_input()) {
                     // ((c5f) a program allocation that passed an input site of its own size and found no program site:
                     //  an upload made outside its StageInputScope -- the alarm; the allocation is run-only, as any
-                    //  allocation no site takes, and the proof misses: the sweep's defect, never absorbed)
+                    //  allocation no site takes, and the proof misses: the sweep's defect, never absorbed. Counted once:
+                    //  the run-only path below marks r.unserved, so a retry takes the retry branch, no second match)
                     ++r.counts.unscoped_inputs;
                 }
                 // (an input -- its site kept to the stage's end (a prepared one's Kept, E41), or none of its size
@@ -4098,7 +4099,6 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     }
                     r.note_met(unplanned, placed, *at, aligned, past_end ? nullptr : &*holder);
                     r.trace_kind = unplanned ? 'u' : 'c';
-
                 } else if (StageRegion::meets(r.fenced, *at, aligned)) {
                     ++r.counts.fenced;
                     r.trace_kind = 'f';

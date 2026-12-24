@@ -1695,6 +1695,8 @@ void record_stage_run(const std::string& family, const std::string& op, const St
     into.kept_peak_bytes = std::max(into.kept_peak_bytes, c.kept_peak_bytes);
     into.input_peak_bytes = std::max(into.input_peak_bytes, c.input_peak_bytes);
     into.off_program_peak_bytes = std::max(into.off_program_peak_bytes, c.off_program_peak_bytes);
+    into.off_released_bytes += c.off_released_bytes;
+    into.off_live_at_program += c.off_live_at_program;
     into.lost += c.lost;
     into.conflicts += c.conflicts;
     into.unplanned += c.unplanned;

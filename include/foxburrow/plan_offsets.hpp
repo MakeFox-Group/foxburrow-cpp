@@ -462,9 +462,14 @@ struct StageRunCounts {
     //  pool-served program site also counted run_only, E41; calls, retries again)
     std::uint64_t inputs = 0;
     std::uint64_t off_program = 0;   // allocations of work outside the traced program (StageAllocation::OffProgram)
-    // (program allocations matched to an input site: an upload outside an Input scope whose trace makes it with
-    //  fb::meta_input -- a site to move to fb::prepared_input / an input scope, 9.6 (c5f)'s sweep)
+    // (program allocations that passed an input site of their own size and found no program site: an upload outside
+    //  its Input scope whose trace makes it with fb::meta_input -- (c5f)'s alarm; StageCursor::last_passed_input)
     std::uint64_t unscoped_inputs = 0;
+    // (E36) a load phase's cached blocks released at the program's first allocation after it -- their bytes -- and
+    // the load phase's blocks still LIVE there (a load temporary the program outlived: no disjoint phases, the proof
+    // a variant needs before admission may take max(load, program) rather than their sum)
+    std::uint64_t off_released_bytes = 0;
+    std::uint64_t off_live_at_program = 0;
     std::uint64_t other_stream = 0;  // allocations on another stream than the region's (the pool's)
     std::uint64_t other_thread = 0;  // allocations by another thread than the stage's (the cursor is its thread's)
     std::uint64_t fenced = 0;        // matched ranges over one another stream used (the pool's for the stage)

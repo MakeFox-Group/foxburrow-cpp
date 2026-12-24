@@ -3792,6 +3792,19 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the day, stablemondaiSDG's 58 MiB at 12-23 22:18, is read first) -- a max over an undeclared load underfunds.
   Research basis: XLA memory-space assignment's live-range peak (openxla.org/xprof/memory_viewer, HloLiveRange) for
   (1); dLLM-Serve's phase-multiplexed admission (arXiv 2512.17077) for (3).
+  STEP 1 BUILT (this commit; E35 closed 12-24, the prerequisite met): Arena::release_ended_off_phase_locked_ -- at a
+  region's program allocation (t_pool_class not Off, the region's thread, no OffProgram scope open) after an Off
+  block was carved (StageRegion::off_unreleased, set by note_pool_block for an Off carve), every Off-filed block of
+  the region (block_class) that is CACHED is retired from the pool as drain_pool_caches_locked_ retires a finished
+  pool's block (fenced on every pool stream, marked retiring and uncached -- its index entry stale, skipped by the
+  reuse -- deallocated through deallocate_locked_, released when its events retire), its bytes taken off
+  class_carved[Off] and counted off_released_bytes; an Off block still LIVE there is counted off_live_at_program
+  and kept (the phases not disjoint). Run before the reuse loop, so a released block is never reused. Said on the
+  plan-offsets-run line (off_released_mib, off_live_at_program); summed per op (record_stage_run). A capture that
+  forbids the retirement defers it to the next program allocation. Admission is unchanged in this step (the sum):
+  step 2 takes max(load, program) for a variant whose runs prove off_live_at_program 0. To test on glucose: a cold
+  SDXL load (off-program 110.8 MiB) releases 110.8 MiB at the denoise's first program allocation, 0 live; no
+  overdraft; MOSS merges (154-175 MiB) likewise.
 - [ ] **E37** (FOUND 12-22 21:13, the P3 reading; DIAGNOSTICS 8e1b9788 + edbf043a, built, to deploy) **A funded stage
   failed plan_overdraft on granule slack.** Job 35754000 (LTX video, 5080, ltx_dit_sample, 20:30:00): a 520 KiB
   transient ask refused "after reclaim: funding the span and its edge granules passes the budget" with held

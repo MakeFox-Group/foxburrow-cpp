@@ -1823,6 +1823,12 @@ private:
         bool quarantined = false;
         bool retiring = false;
     };
+    // (E36) At a region's first program allocation after a load phase, on its thread with no OffProgram scope open:
+    // the load phase's CACHED blocks (filed Off, StageRegion::block_class) are retired from the pool -- the same
+    // stream-fenced path a retired pool's blocks take -- so the program carves from the granules the load freed and
+    // the stage's peak is max(load, program), the timeline the plan's pool figure models; an Off block still LIVE
+    // there is counted (off_live_at_program: the phases not disjoint) and kept.
+    void release_ended_off_phase_locked_(PrivatePool& pool) noexcept;
     // (E45) why `block`, which fits, does not serve a request of this thread's class on `stream` -- the reuse's own
     // tests: the block's own unusable states (live, quarantined, retiring), then the class, then the states that
     // pass (behind events, another stream's)

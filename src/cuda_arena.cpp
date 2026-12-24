@@ -3016,6 +3016,9 @@ struct Arena::StageRegion {
     };
     std::unordered_map<std::uintptr_t, Carver> block_class;
     std::size_t class_carved[4] = {0, 0, 0, 0};
+    // (E36) an Off block carved since the last release pass: the next program allocation gives the load phase's
+    // cached blocks back (Arena::release_ended_off_phase_locked_)
+    bool off_unreleased = false;
     foxburrow::plan::StageRunCounts counts;
     static std::size_t bytes_of(std::size_t bytes) noexcept { return bytes; }
     static std::size_t bytes_of(const LiveRange& range) noexcept { return range.bytes; }
@@ -3075,6 +3078,7 @@ struct Arena::StageRegion {
         }
         auto& carved = class_carved[static_cast<int>(kind)];
         carved += held;
+        if (kind == PoolClass::Off) off_unreleased = true;
         auto& peak = kind == PoolClass::Kept  ? counts.kept_peak_bytes
                    : kind == PoolClass::Input ? counts.input_peak_bytes
                    : kind == PoolClass::Off   ? counts.off_program_peak_bytes
@@ -3413,7 +3417,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             "fenced={} conflicts={} unplanned={} inputs={} unscoped_inputs={} off_program={} held={} "
                             "region_refused={} retries={} folded={} detached={} loops={} passes={} failed={} lost={} "
                             "served={} overdrawn={} undeclared={} declared_kept_mib={:.1f} "
-                            "declared_off_program_mib={:.1f}{}",
+                            "declared_off_program_mib={:.1f} off_released_mib={:.1f} off_live_at_program={}{}",
                             device_, r.family,
                             r.op, static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
                             r.to_end_at_end - r.to_end_before, c.to_end_inputs, c.run_only,
@@ -3429,6 +3433,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             r.failed ? 1 : 0, c.lost, c.served, c.overdrawn, undeclared ? 1 : 0,
                             static_cast<double>(terms.kept) / 1048576.0,
                             static_cast<double>(terms.off_program) / 1048576.0,
+                            static_cast<double>(c.off_released_bytes) / 1048576.0, c.off_live_at_program,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict +
                             (c.off_program_peak_bytes > terms.off_program
                                  ? " off_program_by=[" + (r.off_program_by.empty() ? std::string("unattributed")
@@ -3540,6 +3545,52 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
         if (!out && !warned.exchange(true))
             spdlog::warn("[run-trace] {} could not be written (said once)", path.string());
     } catch (...) {}   // (a diagnostic: a file that cannot be written is lost, never the retirement)
+}
+
+void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
+    if (!pool.region) return;
+    auto& r = *pool.region;
+    r.off_unreleased = false;
+    VmmSpace::CaptureSensitiveClaim claim;
+    if (!claim) {
+        r.off_unreleased = true;   // (a capture forbids the retirement now: the next program allocation asks again)
+        return;
+    }
+    for (auto it = r.block_class.begin(); it != r.block_class.end();) {
+        if (it->second.kind != PoolClass::Off) { ++it; continue; }
+        const auto base = it->first;
+        const auto found = pool_blocks_.find(base);
+        if (found == pool_blocks_.end() || pool.blocks.count(base) == 0) { ++it; continue; }
+        auto& block = found->second;
+        if (block.live) {
+            ++r.counts.off_live_at_program;   // (a load temporary the program outlived: kept, counted)
+            ++it;
+            continue;
+        }
+        if (block.quarantined || block.retiring || pending_blocks_.count(base) != 0 ||
+            stream_uses_.at(base).capture_deferred) {
+            ++it;
+            continue;
+        }
+        // (retired as drain_pool_caches_locked_ retires a finished pool's block: fenced on every pool stream, out of
+        //  the cache -- its index entry stale, skipped by the reuse -- and released when its events retire)
+        try {
+            auto& uses = stream_uses_.at(base).streams;
+            for (const auto stream : pool.streams)
+                if (std::find(uses.begin(), uses.end(), stream) == uses.end()) uses.push_back(stream);
+        } catch (...) {
+            ++it;   // (no room for the fence: the block stays cached, the pool's to the end)
+            continue;
+        }
+        const auto bytes = block.span.bytes;
+        block.cached = false;
+        block.retiring = true;
+        auto& carved = r.class_carved[static_cast<int>(PoolClass::Off)];
+        carved -= std::min(carved, bytes);
+        r.counts.off_released_bytes += bytes;
+        it = r.block_class.erase(it);
+        (void)deallocate_locked_(base);
+    }
 }
 
 Arena::BlockRefusal Arena::fitting_block_state_locked_(const PrivatePool& pool, std::uintptr_t base,
@@ -4174,6 +4225,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         // The rule is tested on the aligned size, as the plan's Meta allocator asks it (blocks are carved
         // aligned): on the raw size a 100-byte tensor would refuse the 512-byte block the plan reused.
         const std::size_t reuse_asked = align_up(bytes);
+        // (E36: the program's first allocation after a load phase gives that phase's cached blocks back)
+        if (pool.region && pool.region->off_unreleased && t_pool_class != PoolClass::Off &&
+            std::this_thread::get_id() == pool.region->thread &&
+            foxburrow::plan::StageAllocationScope::current() != foxburrow::plan::StageAllocation::OffProgram)
+            release_ended_off_phase_locked_(pool);
         // (the region is a fresh block of its own, never a cached one: `making` skips the reuse)
         for (auto it = making ? pool.cached_by_size.end() : pool.cached_by_size.lower_bound(reuse_asked);
              it != pool.cached_by_size.end();) {

@@ -4114,6 +4114,27 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the real stage's input.
   AUDIT 3 (ef182a4e): no medium or high; two NITs (the retry rule's comment and this entry said it of every retry,
   true of an input's only) FIXED, comments only. E41's code is complete.
+- [ ] **E42** (FOUND 12-23 18:35, the P3 reading 19:2x) **a served h3_text_encode run held 5.09 MB past its plan
+  while every class beside its region stayed within its declared term.** Job 35782924 (H3 image-to-video, vision,
+  cuda0): stage-plan workspace 703.5 MiB (plan 738,197,504 B after granule rounding) = region 579.8 + declared kept
+  100.2 + declared off-program 23.4. Run line: matched 4,165, run_only 15 with run_only_peak 0.0, kept_peak 100.2
+  (= declared), off_program_peak 23.4 (= declared), input_peak 0.0, conflicts / unplanned / retries / other-stream /
+  other-thread 0. The claim's overdraft line: the execution held 25 spans, 743,274,496 B (608,000,000 region;
+  13,834,240 x2; 10,485,760 x7; 8,192,000 x3; 2,621,440 x3; 346,112 x2; 327,680 x3; 61,440; 10,240 x2; 8,192), the
+  overdraft taken by a 13,834,240 B request (1351 tokens x 5120 x bf16: the LLM's states or embeds) with 8,757,248 B
+  of plan left; finished 5,088,256 B over. ARITHMETIC: region + the kept and off-program peaks is at most 737.65 MB
+  (and less when the two peaks fall apart in time), the claim held 743.27 MB: at least 5.6 MB held beside the region
+  sat in no class's live figure. The three 8,192,000 B spans are exactly the off-program peak (24,576,000 B = 23.4375
+  MiB); the other 110.7 MB stand against a kept term of 105.07 MB. CODE READ (cuda_arena.cpp note_pool_block): the
+  kept, input and off-program classes are filed at the allocation's aligned ASK, the run-only class at the block's
+  HELD bytes; the pool reuses a cached block up to 4x its ask (pool_block_serves), and a freed block stays held,
+  cached, while the claim counts every span the pool holds. So a kept / input / off-program allocation that takes a
+  larger cached block (the in-stage load's freed scratch, H3's load runs inside the stage's pool before the forward)
+  holds bytes no declared term funds, and the plan's terms are live figures (measure_meta_load: a plain live peak,
+  MetaAllocationTraceScope(512) without the graph pool) where the claim funds held ones. Only one served
+  h3_text_encode run this build (3,215 served runs of every op, 0 others overdrawn): the slack is usually inside the
+  granule rounding and the terms' non-coincident peaks. NEXT: the run's own trace (plan_trace_dir, on tmpfs -- the dev
+  pool is 99% full) on an H3 vision job to name the unfiled spans before the fix is designed.
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

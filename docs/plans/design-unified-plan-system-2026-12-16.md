@@ -3458,6 +3458,16 @@ moss_text_encode 2.9%, 3.7%, 2.5%; moss_vae_decode 0.7%, 0.2%, 0.7%; vae_decode 
 0.5%, 0.7%; rrdb 0.6%, 0.1%, 0.6%. Template answer share: moss_dit_sample 98%, moss_text_encode 76%, moss_vae_decode
 59%, vae_decode 62%, vae_encode 59%, rrdb 60%. Items 5 and 9 OPEN: their keys still grow (moss_dit_sample +29 in
 two hours), so R3 traces are new shapes, not repeats; read again as the key growth flattens.
+**P3 READING 12-23 19:2x (ef182a4e, 5.5 h since 13:30).** GET /plan: settle_checks 24,186, differences 0, refusals
+0, errors 0. 0 discards, 0 undeclared, 3,215 regions served, ONE overdrawn: h3_text_encode 18:35, 5.09 MB past its
+plan with every class within its term -- E42 (found, proven by a run trace, fixed below). 0 [error] lines. E38:
+run_verify_answers 399, run_verified 233, misses 0. E39: memo<trace 1,742, memo<template 1,722, memo<template+check
+1,699, none 1,431, memo<template+verify 624, memo<template+run-verify 232, book 3. E41: sdxl vae_encode 152 served,
+0 overdrawn. E37: 7,597 execution-fit lines, granule slack at most 70.5 MiB, the one overdraft E42's. Keys: 2,452;
+moss_dit_sample 123, moss_text_encode 74. R3 / full / runs per hour (h-2..h0): moss_dit_sample 7.7%, 7.8%, 7.9%;
+moss_text_encode 2.5%, 4.0%, 1.7%; moss_vae_decode 0.7%, 0.6%, 0.0%; vae_decode 0.6%, 0.5%, 1.2%; vae_encode 0.8%,
+0.3%, 1.4%; rrdb 0.7%, 2.4%, 1.5%. Template share: moss_dit_sample 98%, moss_text_encode 75%. Items 5 and 9 OPEN
+(keys still growing: moss_dit_sample +44 in three hours).
 **DEPLOY 12-22 23:24:25 local: glucose on c3935a71 (E37's widened diagnostics after three audits: b919ff7f,
 6f98e7a8, dd9e8823, c3935a71). Boot clean: answering 23:24:38, 0 error lines. A refusal the granule floor decided
 (execution_held_locked_ with floor=false would have admitted it) and every claim's first overdraft on a band whose
@@ -4135,6 +4145,48 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   h3_text_encode run this build (3,215 served runs of every op, 0 others overdrawn): the slack is usually inside the
   granule rounding and the terms' non-coincident peaks. NEXT: the run's own trace (plan_trace_dir, on tmpfs -- the dev
   pool is 99% full) on an H3 vision job to name the unfiled spans before the fix is designed.
+  PROVEN 12-23 19:22 (glucose, plan_trace_dir=/tmp/fb_trace_e42 for one boot, one H3 img2img vision job, 1024x1024,
+  25 frames; trace off and restarted 19:24:50): the stage's run trace (5,232 allocations, 4,165 matched) replayed as a
+  served run (matched to the region, the rest through the arena's best fit with pool_block_serves; scratch
+  e42_replay.py): kept 91.44 MiB (= declared) and off-program 23.44 MiB (= declared) at their asks, but the pool
+  CARVED 122.57 MiB. The load alone (its 1,050 off-program allocations, all freed): live peak 23.44 MiB, carved 31.88
+  MiB -- three 2,621,440, three 327,680 and three 8,192,000 B blocks: the 8,192,000 B requests come after the smaller
+  blocks are free and none fits them, so the small blocks stay cached, held, to the stage's end. They are exactly the
+  2,621,440 and 327,680 B spans of the prod overdraft's holds line. CAUSE: the plan declares a load's scratch by its
+  live peak (measure_meta_load: peak - live, a plain Meta trace) where the stage's execution pool is a caching pool
+  that holds every block it carves until its release; and the arena filed the classes beside the region at their live
+  asks, so the gap was no term's and only the claim's overdraft saw it.
+  FIX (27a8139a, 19b1aba1): (1) measure_meta_load records the load's allocation order
+  (MetaAllocationTraceScope::record_sequence) and replays its FREED allocations through the one caching simulation
+  (PoolSimulation with the graph pool: best fit, pool_block_serves -- the arena's own rule, §5.3), the allocations
+  still live at its end (the weights, which go to weight slots, never the stage's pool) left out:
+  MetaLoadMeasure::held, and transient() is it. Every family's transient_load_bytes that comes from measure_meta_load
+  (H3 text and attached LoRA, MOSS text and DiT, SDXL fp8 expansion, LTX, LTX VAE, text embedder, embedder kinds,
+  background remover) is now the held figure. (2) The image family's FP8 text conversions, each a ResourceLiveness of
+  its own and their max taken, are one ResourceLiveness(true) across every layer's tensors in the run's order (the
+  layout is the module's registration order; each tensor's temporaries freed as the run frees them): conversion_held
+  = its graph pool. (3) The arena files each class beside a region at the bytes of the blocks it made the pool CARVE,
+  live or cached, never subtracted -- what the claim counts -- and a cached block is reused only by its carver's class
+  where the plan funds the classes apart: off-program blocks only by off-program work in every region (the plan funds
+  the load as its own pool and the program from an empty pool), every class only its own beside a SERVED region (each
+  funded by its own term); a shadow region's program classes share their blocks as the plan's pool figure simulates.
+  run_undeclared then judges exactly what is funded (kept carves = the kept asks, off-program carves = the load's
+  simulated pool), and the residual (run-only) is the run-only blocks held, not their live peak.
+  REJECTED: (a) a margin on transient_load_bytes -- a guessed size (no guessed sizes in admission); (b) releasing the
+  load's cached blocks at its OffProgram scope's end -- the release waits for the stream's completion proof, so the
+  blocks are still the claim's when the region is carved (the overlap stays, only shorter), and it costs every load
+  driver unmaps and maps; (c) a joint simulation of load and program in one pool -- the plan's program trace is from
+  an empty pool and its offsets are the region's, so the joint pool is not what either term funds; segregating the
+  classes makes the run match the plan's model instead of the reverse; (d) exact-size reuse only beside the region --
+  freed blocks of other sizes still stay held, the gap smaller but not gone.
+  RESEARCH: PyTorch's CUDA caching allocator distinguishes memory_allocated (live tensors) from memory_reserved (live +
+  cached blocks), and the gap between them is the fragmentation a caching pool holds
+  (https://pytorch.org/docs/stable/_modules/torch/cuda/memory,
+  https://discuss.pytorch.org/t/huge-gap-between-cuda-allocated-and-reserved-memories/156433); STAlloc
+  (arXiv 2507.16274, 2025) measures and plans against reserved memory because an online best-fit allocator wastes up
+  to 43% of it to fragmentation (https://arxiv.org/html/2507.16274v1); static planners place every tensor at a fixed
+  offset in one arena and fund only what the plan places (arXiv 2203.00448) -- our region is that, and the pool beside
+  it must be funded as reserved, which this fix does.
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

@@ -4428,6 +4428,24 @@ kind since 22:42 (pool-refusals: other-class only, in load runs); stays open. P3
   (2) (or (1)) met. The plan trace of the correct program is kept: /tmp/fb_trace_e46i/testset-f04cf618...#8.
   ltx_dit_sample.cuda0.trace. NEXT (a) unchanged: plan_eval_bench evaluates variant 1 at lt=16 lh=17 lw=17 and dumps
   its allocation sequence for diff.py against that trace.
+  TOOL (fbc12750): plan_eval_bench --diagnose A.key:i B.key:j evaluates variant i of A at variant j of B's verified
+  binding beside B, every pass replayed and recorded, and prints R4's own replay diagnosis (diagnose_replays). KEYS:
+  the prod job's key (k/20504150..., stream_gated 1; its twin 7568e57c, stream_gated 0) has scheduler_ltxv=1,
+  schedule_branches nnnnnn00; the 01:51 repro's (c5225952..., twin 117af127) scheduler_ltxv=0, nnnnnnn0 (the job
+  field "scheduler": "ltxv" selects it; the repro set lacked it). DIAGNOSIS (variant 1 of 20504150 at the repro's
+  binding input.0.1=1024 lt=16 lh=17 lw=17 audio=127, against the repro's traced variant): the two replays agree
+  allocation for allocation through allocation 160,119 of 183,000; the first difference, at 160,120 (87.5% = the
+  8-step schedule's 7th step, where the two keys' schedules branch differently), is the scheduler's, not R3's. So
+  VARIANT 1'S PROGRAM AT 17x17 IS THE TRACED PROGRAM, size for size, through step 1 block 10 and to step 7: the prod
+  run that left the program at step 1 block 10 (skipped 186, conflicts 20, unplanned 8) left a program the template
+  had right. The divergence is the RUN's (as E45's runs grew past a plan that was right), and the 139.8 MiB is not a
+  wrong formula: the bench's stand-in workspaces are equal on both sides (2,620.6 MiB each), so the figure's gap
+  lies in what the bench cannot see -- the real library uses prepared at the daemon's evaluation (their workspaces
+  and kernel choices at 17x17) or the run's own departure. NEXT: (a) the daemon's evaluation of variant 1 at 17x17
+  with real operators against the trace's uses (UseWork, diagnose_use_work) -- a check-mode evaluation on glucose;
+  (b) the run's departure at step 1 block 10: what makes a run of this program allocate differently mid-loop
+  (job 35790238 ran on cuda1 after a "stream" verdict -- the 5080 shared; E45's concurrency, here with the
+  program's own order changed: conflicts, not only growths).
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

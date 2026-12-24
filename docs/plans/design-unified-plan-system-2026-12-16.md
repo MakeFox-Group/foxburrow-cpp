@@ -4484,6 +4484,28 @@ moss_init_latent 0/6/488 (1/12/394), moss_vae_decode 1/58/3824 (20/117/3085), mo
 template share now 100% (0% at 01:1x: its first hour's every run was a trace). Every op 0 discards. Items 5 and 9:
 full traces falling as R3's coverage fills (moss_dit_sample 4% of runs, text 3%, init 1%, vae 1.5%), not yet
 settled -- OPEN, read again next hour. E45/E46 open (no occurrence since 00:22). P3 OPEN.
+**P3 READING 12-24 05:1x (glucose ae22bd88, 3.2 h since 01:51):** GET /plan settle_checks 5,364, differences 0,
+refusals 0, errors 0; run_verify 117 answers, 70 verified, 0 misses, 0 unsettled. since.log: 0 template discards,
+0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings; 779 served regions.
+Answers: template 514, template+check 351, template+run-verify 70, template+verify 86, trace 160, none 277. Disk
+keys 1,749. [pool-refusals] 1,197 none, 21 other-class. MOSS R3/full/runs per hour (-2, -1, 0 partial):
+moss_dit_sample 16/20/467, 18/38/726, 9/11/74; moss_text_encode 8/15/482, 18/29/733, 8/9/75; moss_init_latent
+0/6/472, 3/19/726, 0/1/77; moss_vae_decode 1/53/3677, 12/151/6249, 12/22/528; moss_hires_encode 0/0/72, 0/58/322,
+0/0/0; moss_ref_encode0 12/14/112, 12/14/56. Every op 0 discards. Items 5 and 9 OPEN: the 04:xx hour's traffic
+(726 dit runs) brought new keys -- not settled yet.
+- [ ] **E47** (FOUND 12-24 05:1x, this reading) **moss_hires_encode's keys split by the input's memory layout.**
+  The hour's 58 hires-encode traces were all "no variant yet" -- new keys, 18 a job (9 tile/batch choices x 2
+  cards, the plan building every alternative), the same 2000x1296 shape traced again one minute later (03:23:14,
+  03:24:14). The two jobs' keys differ only in input.0's layout: one contiguous (input.0.contiguous=1), the other
+  a channels-last view (contiguous=0; chain 2,3,1; the NHWC stride pattern) -- the upscaled picture handed over by
+  its producer (the RRDB upscaler runs channels-last; the other producer hands NCHW). stage_hires_encode makes it
+  contiguous itself (`upscaled.to(device, kFloat32).contiguous()`, moss_pipeline.cpp:2368), so the two programs
+  differ by that one copy, and the key, rightly, tells them apart: correct, never wrong -- but every MOSS hires
+  shape needs R3's coverage twice, 18 more full traces a new shape. TO DECIDE (research first, per the owner's
+  rule): a canonical layout at the stage boundary (the producer publishes its output NCHW-contiguous, its plan
+  counting the copy it then makes, the consumer's program one), or the consumer's key folding the layout (the
+  copy a guarded branch of one template, R3 covering it as an entry). The first removes the split for every
+  consumer of a channels-last producer (the same split can exist for ANY stage fed by RRDB: to sweep).
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

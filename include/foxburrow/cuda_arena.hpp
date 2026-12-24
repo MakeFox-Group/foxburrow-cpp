@@ -1823,12 +1823,17 @@ private:
         bool quarantined = false;
         bool retiring = false;
     };
-    // (E36) At a region's first program allocation after a load phase, on its thread with no OffProgram scope open:
-    // the load phase's CACHED blocks (filed Off, StageRegion::block_class) are retired from the pool -- the same
-    // stream-fenced path a retired pool's blocks take -- so the program carves from the granules the load freed and
-    // the stage's peak is max(load, program), the timeline the plan's pool figure models; an Off block still LIVE
-    // there is counted (off_live_at_program: the phases not disjoint) and kept.
+    // (E36) At a region's program allocation after a load phase, on its thread with no OffProgram scope open: the
+    // load phase's CACHED blocks (filed Off, StageRegion::block_class) are retired from the pool -- the same
+    // stream-fenced path a retired pool's blocks take: their spans go back to the card when their events retire
+    // (asynchronous: the allocation that asks still counts them; later carves, and every other stage, get the
+    // granules) -- and an Off block still LIVE there is counted (off_live_at_program) and kept, released when it is
+    // freed and cached (note_off_cached_locked_ re-arms the pass). A block not yet retirable (behind its events,
+    // capture-deferred) is asked again at the next program allocation. The lane watermark drops with the release:
+    // the bytes are really freed.
     void release_ended_off_phase_locked_(PrivatePool& pool) noexcept;
+    // (E36) a block cached beside a region: an Off one re-arms the release pass (StageRegion::off_unreleased)
+    void note_off_cached_locked_(PrivatePool& pool, std::uintptr_t base) noexcept;
     // (E45) why `block`, which fits, does not serve a request of this thread's class on `stream` -- the reuse's own
     // tests: the block's own unusable states (live, quarantined, retiring), then the class, then the states that
     // pass (behind events, another stream's)

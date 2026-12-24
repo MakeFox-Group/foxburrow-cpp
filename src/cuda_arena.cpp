@@ -3547,6 +3547,12 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
     } catch (...) {}   // (a diagnostic: a file that cannot be written is lost, never the retirement)
 }
 
+void Arena::note_off_cached_locked_(PrivatePool& pool, std::uintptr_t base) noexcept {
+    if (!pool.region) return;
+    const auto it = pool.region->block_class.find(base);
+    if (it != pool.region->block_class.end() && it->second.kind == PoolClass::Off) pool.region->off_unreleased = true;
+}
+
 void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
     if (!pool.region) return;
     auto& r = *pool.region;
@@ -3556,28 +3562,33 @@ void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
         r.off_unreleased = true;   // (a capture forbids the retirement now: the next program allocation asks again)
         return;
     }
+    bool again = false;   // (a block not yet retirable -- behind its events, or capture-deferred: asked again)
     for (auto it = r.block_class.begin(); it != r.block_class.end();) {
         if (it->second.kind != PoolClass::Off) { ++it; continue; }
         const auto base = it->first;
         const auto found = pool_blocks_.find(base);
         if (found == pool_blocks_.end() || pool.blocks.count(base) == 0) { ++it; continue; }
         auto& block = found->second;
+        if (quarantined_locked_(base)) block.quarantined = true;   // (as drain_pool_caches_locked_ re-checks)
         if (block.live) {
-            ++r.counts.off_live_at_program;   // (a load temporary the program outlived: kept, counted)
+            // (a load temporary the program outlived: kept, counted -- released at its free, note_off_cached_locked_)
+            ++r.counts.off_live_at_program;
             ++it;
             continue;
         }
-        if (block.quarantined || block.retiring || pending_blocks_.count(base) != 0 ||
-            stream_uses_.at(base).capture_deferred) {
+        const auto uses = stream_uses_.find(base);
+        if (block.quarantined || block.retiring) { ++it; continue; }
+        if (pending_blocks_.count(base) != 0 || uses == stream_uses_.end() || uses->second.capture_deferred) {
+            again = true;
             ++it;
             continue;
         }
         // (retired as drain_pool_caches_locked_ retires a finished pool's block: fenced on every pool stream, out of
         //  the cache -- its index entry stale, skipped by the reuse -- and released when its events retire)
         try {
-            auto& uses = stream_uses_.at(base).streams;
+            auto& streams = uses->second.streams;
             for (const auto stream : pool.streams)
-                if (std::find(uses.begin(), uses.end(), stream) == uses.end()) uses.push_back(stream);
+                if (std::find(streams.begin(), streams.end(), stream) == streams.end()) streams.push_back(stream);
         } catch (...) {
             ++it;   // (no room for the fence: the block stays cached, the pool's to the end)
             continue;
@@ -3585,12 +3596,16 @@ void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
         const auto bytes = block.span.bytes;
         block.cached = false;
         block.retiring = true;
-        auto& carved = r.class_carved[static_cast<int>(PoolClass::Off)];
-        carved -= std::min(carved, bytes);
-        r.counts.off_released_bytes += bytes;
         it = r.block_class.erase(it);
         (void)deallocate_locked_(base);
+        // (counted only when the retirement took: a fence that could not be recorded quarantines the span, held)
+        if (!quarantined_locked_(base)) {
+            auto& carved = r.class_carved[static_cast<int>(PoolClass::Off)];
+            carved -= std::min(carved, bytes);
+            r.counts.off_released_bytes += bytes;
+        }
     }
+    r.off_unreleased = again;
 }
 
 Arena::BlockRefusal Arena::fitting_block_state_locked_(const PrivatePool& pool, std::uintptr_t base,
@@ -3940,6 +3955,7 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
         // streams require the ordinary deferred completion proof.
         index_cached_block_locked_(pool, block);
         block.cached = true;
+        note_off_cached_locked_(pool, base);   // (E36: a load block cached after its phase: released at the next ask)
     } else {
         (void)deallocate_locked_(base);
     }
@@ -4962,8 +4978,10 @@ void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
         auto& block = it->second;
         if (!block.retiring) {
             block.ready = true;
-            if (auto pool = private_pools_.find(block.pool); pool != private_pools_.end())
+            if (auto pool = private_pools_.find(block.pool); pool != private_pools_.end()) {
                 index_cached_block_locked_(pool->second, block);
+                note_off_cached_locked_(pool->second, base);   // (E36: cached once its events retired)
+            }
             block.cached = true;
             return; // Pool ownership retains refs after the last tensor dies.
         }

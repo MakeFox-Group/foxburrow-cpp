@@ -3805,6 +3805,25 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   step 2 takes max(load, program) for a variant whose runs prove off_live_at_program 0. To test on glucose: a cold
   SDXL load (off-program 110.8 MiB) releases 110.8 MiB at the denoise's first program allocation, 0 live; no
   overdraft; MOSS merges (154-175 MiB) likewise.
+  AUDIT 1 (54eff609): no memory-safety hole (the retired block cannot be handed out: uncached, its index entry
+  stale; release_immediate_locked_ erases a retiring block and releases its span; the fence the same as a retired
+  pool's). Two medium: (a) THE RELEASE IS ASYNCHRONOUS: a cached block always has a stream use, so deallocate_locked_
+  parks it behind events and the span returns at a LATER drain -- the program allocation that asks, often the
+  region's own block (the stage's largest carve), still counts the load's bytes. So the stage's admission peak is
+  NOT max(load, program) by this step: what it gives is the load's bytes back to the card for the rest of the stage
+  and for every other stage once the load's GPU work retires. (b) The pass ran once: a block skipped (behind its
+  events, live) was never released after. FIXED (this commit): a skipped block not yet retirable re-arms the pass;
+  a live Off block freed and cached later re-arms it (note_off_cached_locked_, from free_pool_block_locked_'s
+  same-stream cache and release_immediate_locked_'s); quarantine re-checked as drain does; the bytes counted only
+  when the retirement took (a fence that cannot be recorded quarantines, held); stream_uses_ read by find, never
+  at(); the counters on GET /plan (off_released_mib, off_live_at_program). The lane watermark drops with the
+  release: the bytes are really freed (said in the header). STEP 2 RECONSIDERED: admission's max(load, program)
+  would need the load's bytes free AT the program's first carve, i.e. its events complete -- waiting for them under
+  the arena's mutex is the unbounded work the arena forbids, and a non-blocking drain right after recording sees
+  them unfinished. Admission keeps the SUM (exact for the first carve); step 1's gain is the card's, not the
+  stage's admission. Step 2 is WITHDRAWN unless a stage-side wait (the stage thread, before its first program
+  allocation, synchronising its own stream after the load -- no lock held) is shown cheap: to measure (the load's
+  tail of H2D work) before any change.
 - [ ] **E37** (FOUND 12-22 21:13, the P3 reading; DIAGNOSTICS 8e1b9788 + edbf043a, built, to deploy) **A funded stage
   failed plan_overdraft on granule slack.** Job 35754000 (LTX video, 5080, ltx_dit_sample, 20:30:00): a 520 KiB
   transient ask refused "after reclaim: funding the span and its edge granules passes the budget" with held

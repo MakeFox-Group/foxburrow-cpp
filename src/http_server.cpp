@@ -8421,6 +8421,8 @@ void handle_one_request(
                                           {"input_peak_mib", static_cast<double>(r.input_peak_bytes) / 1048576.0},
                                           {"off_program_peak_mib",
                                            static_cast<double>(r.off_program_peak_bytes) / 1048576.0},
+                                          {"off_released_mib", static_cast<double>(r.off_released_bytes) / 1048576.0},
+                                          {"off_live_at_program", r.off_live_at_program},
                                           {"lost", r.lost}, {"conflicts", r.conflicts}, {"unplanned", r.unplanned},
                                           {"inputs", r.inputs}, {"unscoped_inputs", r.unscoped_inputs},
                                           {"off_program", r.off_program},

@@ -2305,6 +2305,14 @@ int main(int argc, char** argv) {
             }
             // (and the card's tagger lane, which runs on a stream of its own)
             if (auto* tagger = gpus.tagger_lane(device)) out.push_back(tagger->stream().stream());
+            // (E53: and the card's fill streams, which write slots: a fill abandoned mid-copy is fenced too)
+            foxburrow::PinnedStagingRing::instance().fill_streams(device, out);
+        });
+        // (E53) the committing lane's fill stream (its current stream's), for commit_fill to order a slot's prior
+        // users onto
+        fb::set_fill_stream_of([](int device) {
+            return foxburrow::PinnedStagingRing::instance().fill_stream(
+                device, at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(device)).stream());
         });
         fb::set_arena_verify(ini.defaults.arena_verify);
         // The NaN birthplace trace. Off by default: it is a reproducer's tool,

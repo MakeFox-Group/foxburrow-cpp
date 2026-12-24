@@ -138,6 +138,10 @@ static LaneStreamLister g_lane_stream_lister = nullptr;
 void set_lane_stream_lister(LaneStreamLister fn) noexcept {
     g_lane_stream_lister = fn;
 }
+static FillStreamOf g_fill_stream_of = nullptr;
+void set_fill_stream_of(FillStreamOf fn) noexcept {
+    g_fill_stream_of = fn;
+}
 // Returns whether the bytes are actually free now. False means the owner
 // declined -- something is still forwarding through that module -- and the
 // caller must leave the slot alone. With no hook installed nothing can have
@@ -1726,6 +1730,10 @@ thread_local LayoutKey t_filling_key = 0;
 // the stable identity — slot INDICES move when reap_free_slots_locked_ compacts
 // the vector.
 thread_local std::uintptr_t t_filling_base = 0;
+// (E53) ...its end, when the slot's prior users were ordered onto the card's fill stream at commit_fill (0: the
+// fill copies on the caller's stream)
+thread_local std::uintptr_t t_filling_end = 0;
+thread_local cudaStream_t t_filling_stream = nullptr;
 // ...for whom (a nested fill under another tenant is a defect, said), and every slot this thread committed (a
 // failed load's rollback: Arena::fill_record_*).
 thread_local std::string t_filling_tenant;
@@ -1797,11 +1805,52 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant, const c
         spdlog::info("[fb-slot] dev={} key=0x{:x} vacant slot re-reclaimed at commit "
                      "({} MiB)", device_, plan.key, vsp.bytes >> 20);
     }
+    // (E53) THE SLOT'S PRIOR USERS, ORDERED ONTO THE FILL STREAM: the fill's copies run on the card's fill stream
+    // (never behind the lane's in-flight kernels), so whatever may still read this span waits there first -- a
+    // live occupant's readers on any lane (a refill: unpin does not fence, forget_label is the host's claim only),
+    // recorded now on every lane stream as the vacate fence records them; a vacated span's own fence events
+    // (slot_fences_, still pending or not); a fresh carve has none. A fence that cannot be ordered refuses the
+    // commit (the band path), never a copy unordered against a reader.
+    std::uintptr_t fill_end = 0;
+    cudaStream_t fill = nullptr;
+    if (g_fill_stream_of != nullptr) {
+        try {
+            fill = g_fill_stream_of(device_);
+        } catch (...) {}
+        if (fill == nullptr) return refuse("the card's fill stream could not be made");
+        bool degraded = false;
+        std::vector<cudaEvent_t> recorded;
+        if (sl.occupied()) recorded = record_vacate_events_locked_(&degraded);
+        const auto give_back = [&] { for (cudaEvent_t e : recorded) event_pool_.push_back(e); };
+        if (degraded) {
+            dead_events_.insert(dead_events_.end(), recorded.begin(), recorded.end());
+            return refuse("a refill's fence over the occupant's readers could not be recorded");
+        }
+        vmm::DeviceContextGuard context(device_);
+        if (!context) {
+            give_back();
+            return refuse("no device context to order the fill after the slot's readers");
+        }
+        bool ordered = true;
+        for (cudaEvent_t e : recorded)
+            if (cudaStreamWaitEvent(fill, e, 0) != cudaSuccess) ordered = false;
+        if (const auto fence = slot_fences_.find(plan.base); fence != slot_fences_.end())
+            for (cudaEvent_t e : fence->second.events)
+                if (cudaStreamWaitEvent(fill, e, 0) != cudaSuccess) ordered = false;
+        give_back();   // (a wait captures its event's state when enqueued: the events are free again)
+        if (!ordered) {
+            (void)cudaGetLastError();
+            return refuse("the fill could not be ordered after the slot's readers");
+        }
+        fill_end = plan.base + sl.span().bytes;
+    }
     if (!space_.adopt_span(sl.span(), tenant)) return refuse("the space refused to adopt the span for the tenant");
     (void)sl.begin_fill(tenant);
     sl.touch(++slot_clock_);        // a fill is a use — seeds the LRU order
     t_filling_key  = plan.key;
     t_filling_base = plan.base;
+    t_filling_end  = fill_end;
+    t_filling_stream = fill;
     try {
         t_filling_tenant = tenant;
         t_fill_record.push_back(SlotIdent{plan.base, sl.generation()});
@@ -1825,6 +1874,12 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant, const c
 }
 
 bool Arena::filling_on_this_thread() noexcept { return t_filling_key != 0; }
+
+cudaStream_t Arena::fill_stream_holding(const void* p, std::size_t bytes) noexcept {
+    const auto at = reinterpret_cast<std::uintptr_t>(p);
+    const bool held = t_filling_end != 0 && at >= t_filling_base && at < t_filling_end && bytes <= t_filling_end - at;
+    return held ? t_filling_stream : nullptr;
+}
 
 namespace {
 // (the stage thread's operator stack while a RunOpNamesScope lives: each name RecordFunction's own -- a dispatched
@@ -1893,6 +1948,8 @@ void Arena::end_fill() noexcept {
     }
     t_filling_key  = 0;
     t_filling_base = 0;
+    t_filling_end  = 0;
+    t_filling_stream = nullptr;
     t_filling_tenant.clear();
 }
 

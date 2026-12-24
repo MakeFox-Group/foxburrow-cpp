@@ -337,6 +337,38 @@ PinnedStagingRing::DeviceRing* PinnedStagingRing::ring_for(int device_index) {
     return rings_[device_index].get();
 }
 
+cudaStream_t PinnedStagingRing::fill_stream(int device_index, cudaStream_t lane) {
+    DeviceRing* drp = ring_for(device_index);
+    if (!drp) throw std::runtime_error("pinned_staging: device has no staging ring for a fill stream");
+    DeviceRing& dr = *drp;
+    std::lock_guard<std::mutex> lk(dr.mu);
+    for (const auto& [of, fill] : dr.fills)
+        if (of == lane) return fill;
+    c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_index));
+    int least = 0, greatest = 0;
+    if (auto e = cudaDeviceGetStreamPriorityRange(&least, &greatest); e != cudaSuccess)
+        throw_staging_cuda_error(device_index, "cudaDeviceGetStreamPriorityRange", e);
+    cudaStream_t made = nullptr;
+    if (auto e = cudaStreamCreateWithPriority(&made, cudaStreamNonBlocking, greatest); e != cudaSuccess)
+        throw_staging_cuda_error(device_index, "cudaStreamCreateWithPriority", e);
+    try {
+        dr.fills.emplace_back(lane, made);
+    } catch (...) {
+        (void)cudaStreamDestroy(made);
+        throw;
+    }
+    return made;
+}
+
+void PinnedStagingRing::fill_streams(int device_index, std::vector<cudaStream_t>& out) noexcept {
+    DeviceRing* drp = ring_for(device_index);
+    if (!drp) return;
+    std::lock_guard<std::mutex> lk(drp->mu);
+    try {
+        for (const auto& fill : drp->fills) out.push_back(fill.second);
+    } catch (...) {}   // (no room: the fence lists the lanes; the fill waits were ordered before any vacate)
+}
+
 void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                                  cudaStream_t stream, int device_index) {
     if (bytes == 0) return;
@@ -360,6 +392,11 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         throw std::runtime_error("pinned_staging: device staging buffers are quarantined");
     DeviceRing& dr = *drp;
     dr.transfers.fetch_add(1, std::memory_order_relaxed);
+    // (E53: a slot fill's copy on its fill's stream -- the slot's prior users fenced onto it at commit_fill -- every
+    //  other copy on the caller's stream, its destination's users ordered there)
+    const cudaStream_t fill = fb::Arena::fill_stream_holding(dst, bytes);
+    const cudaStream_t copying = fill != nullptr ? fill : stream;
+    if (fill != nullptr) dr.fill_transfers.fetch_add(1, std::memory_order_relaxed);
 
     // cudaEventRecord requires the CURRENT device to match the event's device,
     // and callers (e.g. the SDXL load path) don't always have the right device
@@ -464,17 +501,17 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 submit_started - copy_started).count()), std::memory_order_relaxed);
 
-        // Preserve caller-stream order. Any consumer submitted after this call
-        // sees every DMA ahead of it, exactly as on the former serial path.
+        // Preserve the copying stream's order (the caller's, or a fill's stream the caller waits on below). Any
+        // consumer submitted after this call sees every DMA ahead of it, exactly as on the former serial path.
         for (const auto chunk : wave) {
             Buf& b = dr.bufs[chunk.index];
             dr.chunks.fetch_add(1, std::memory_order_relaxed);
             dr.bytes_staged.fetch_add(chunk.bytes, std::memory_order_relaxed);
             if (auto e = cudaMemcpyAsync(d + chunk.offset, b.ptr, chunk.bytes,
-                                         cudaMemcpyHostToDevice, stream);
+                                         cudaMemcpyHostToDevice, copying);
                 e != cudaSuccess)
                 throw_staging_cuda_error(device_index, "cudaMemcpyAsync", e);
-            if (auto e = cudaEventRecord(b.ev, stream); e != cudaSuccess)
+            if (auto e = cudaEventRecord(b.ev, copying); e != cudaSuccess)
                 throw_staging_cuda_error(device_index, "cudaEventRecord", e);
             b.ev_pending = true;
             {
@@ -487,6 +524,18 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - submit_started).count()),
             std::memory_order_relaxed);
+    }
+    if (fill != nullptr && fill != stream) {
+        // (E53: the caller's stream waits for the fill's copy -- enqueue only; the event is destroyed at once, CUDA
+        //  keeping it until the wait has used it)
+        cudaEvent_t copied = nullptr;
+        if (auto e = cudaEventCreateWithFlags(&copied, cudaEventDisableTiming); e != cudaSuccess)
+            throw_staging_cuda_error(device_index, "cudaEventCreateWithFlags", e);
+        const auto destroy = c10::make_scope_exit([copied] { (void)cudaEventDestroy(copied); });
+        if (auto e = cudaEventRecord(copied, copying); e != cudaSuccess)
+            throw_staging_cuda_error(device_index, "cudaEventRecord", e);
+        if (auto e = cudaStreamWaitEvent(stream, copied, 0); e != cudaSuccess)
+            throw_staging_cuda_error(device_index, "cudaStreamWaitEvent", e);
     }
     failure.complete = true;
 }
@@ -616,6 +665,7 @@ std::vector<PinnedStagingRing::RingStats> PinnedStagingRing::stats() const {
         s.chunks         = dr->chunks.load(std::memory_order_relaxed);
         s.bytes_staged   = dr->bytes_staged.load(std::memory_order_relaxed);
         s.transfers      = dr->transfers.load(std::memory_order_relaxed);
+        s.fill_transfers = dr->fill_transfers.load(std::memory_order_relaxed);
         s.ev_syncs      = dr->ev_syncs.load(std::memory_order_relaxed);
         s.ev_block_ms    = dr->ev_block_ns.load(std::memory_order_relaxed) / 1000000ull;
         s.freelist_waits = dr->freelist_waits.load(std::memory_order_relaxed);

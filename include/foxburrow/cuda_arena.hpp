@@ -207,6 +207,12 @@ void set_settle_span(void (*fn)(int device, std::uintptr_t base,
 // standalone-tool shape.
 using LaneStreamLister = void (*)(int device, std::vector<cudaStream_t>& out);
 void set_lane_stream_lister(LaneStreamLister fn) noexcept;
+// (E53) FILL STREAM SOURCE: the stream the committing thread's weight slot fill copies on (the fill stream of
+// its lane, PinnedStagingRing::fill_stream), which commit_fill orders after the slot's prior users. Installed by
+// main; unset = fills copy on the caller's stream, as before (the standalone-tool shape). May throw (the stream
+// cannot be made): the commit is refused.
+using FillStreamOf = cudaStream_t (*)(int device);
+void set_fill_stream_of(FillStreamOf fn) noexcept;
 
 // P6 slot authority, first flip: when installed AND armed, plan_fill answers
 // its pin question from this hook (the Ledger's owner-audited pin view, fed
@@ -1126,6 +1132,9 @@ public:
     // opening a second slot, whose end_fill would leave the outer one's filler count behind for good), and for
     // which tenant (empty when none).
     static bool filling_on_this_thread() noexcept;
+    // (E53) The fill stream [p, p + bytes) may be copied on: the stream commit_fill ordered after the prior users of
+    // the slot this thread is filling, when the bytes lie in it; else null (the caller's stream). No lock.
+    static cudaStream_t fill_stream_holding(const void* p, std::size_t bytes) noexcept;
     // The run trace's op names (9.6 (c11)): while a scope lives on a thread (a stage's, with a run trace directory
     // set), a thread-local RecordFunction callback keeps the innermost ATen operator's name, and the run trace
     // writes it after each execution-pool allocation (`o <op>`, a line readers that do not know it skip) -- as the

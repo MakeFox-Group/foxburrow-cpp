@@ -51,8 +51,17 @@ public:
     // A staging CUDA failure throws and quarantines the device's staging
     // buffers. Their pinned storage is retained without reuse for the process
     // lifetime, because a failed completion event cannot prove DMA is finished.
+    // (E53) A copy whose destination lies in the weight slot this thread is filling (Arena::fill_stream_holding) runs
+    // on that fill's stream, never behind the lane's in-flight kernels; `stream` then waits on it (an event, enqueue
+    // only), so whatever the caller enqueues after this call reads the copied bytes.
     void copy_h2d(void* dst, const void* src, std::size_t bytes,
                   cudaStream_t stream, int device_index);
+    // (E53) The fill stream of the lane whose stream is `lane`: one per lane stream, made on first use (non-blocking,
+    // the device's highest priority -- never PyTorch's stream pool, whose round-robin can hand out a lane's own
+    // stream), so a refill's wait on the card's readers delays only its own lane's fills. Throws if it cannot be made.
+    cudaStream_t fill_stream(int device_index, cudaStream_t lane);
+    // (the vacate fence's lister) every fill stream made on the card
+    void fill_streams(int device_index, std::vector<cudaStream_t>& out) noexcept;
 
     // Copy device storage into PAGEABLE host memory through the same retained
     // buffers. This operation is synchronous because `dst` is owned by the
@@ -73,6 +82,7 @@ public:
         std::size_t   buffer_bytes  = 0;
         std::uint64_t chunks        = 0;
         std::uint64_t bytes_staged  = 0;
+        std::uint64_t fill_transfers = 0;   // (E53) transfers that copied on a fill stream
         std::uint64_t transfers = 0;
         std::uint64_t ev_syncs     = 0;
         std::uint64_t ev_block_ms   = 0;
@@ -113,6 +123,9 @@ private:
         // immediate cudaEventSynchronize, serializing memcpy against DMA.
         std::deque<std::size_t>   free;
         std::atomic<bool>         transfer_failed{false};
+        // (E53) the fill streams, by lane stream (under `mu`; never destroyed: the ring lives the process)
+        std::vector<std::pair<cudaStream_t, cudaStream_t>> fills;
+        std::atomic<std::uint64_t> fill_transfers{0};   // copy_h2d calls that took a fill stream
         int                       numa_node    = -1;
 
         std::atomic<std::uint64_t> chunks{0};

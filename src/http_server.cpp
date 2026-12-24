@@ -4081,6 +4081,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
                     {"pinned_mib",     (r.buffers * r.buffer_bytes) / (1024 * 1024)},
                     {"chunks",         r.chunks},
                     {"transfers",      r.transfers},
+                    {"fill_transfers", r.fill_transfers},
                     {"gib_staged",     r.bytes_staged / (1024.0 * 1024.0 * 1024.0)},
                     {"ev_syncs",      r.ev_syncs},
                     {"blocked_ms",     r.ev_block_ms},

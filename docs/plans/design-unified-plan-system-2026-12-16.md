@@ -5092,6 +5092,17 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   NOT IN THIS STEP (follow-up after its reading): band-path weight loads (a fill refused, a slotless load) --
   their destinations are band allocations whose idleness rests on the arena's per-block stream fences; they keep
   the caller's stream until a reading shows how much load traffic goes that way.
+  IMPLEMENTED (this commit). One refinement found while writing it: ONE fill stream per card would let a refill's
+  wait (every lane's work enqueued at its commit) delay every other lane's fresh fill queued behind it on the
+  same stream -- head-of-line blocking across lanes. So each LANE has its own fill stream
+  (PinnedStagingRing::fill_stream(device, lane stream), made on first use, kept for the process), commit_fill takes
+  the committing thread's (the hook set_fill_stream_of, main.cpp: the current stream's), orders the slot's prior
+  users onto it, and keeps it thread-locally with the fill's range (t_filling_stream / t_filling_end);
+  copy_h2d asks Arena::fill_stream_holding(dst, bytes) and copies on exactly the stream that was fenced -- never a
+  stream it guesses. The vacate lister adds every fill stream made (fill_streams). Telemetry: the ring's
+  fill_transfers (GET status' staging rows) beside transfers, ev_block_ns and the rates: the reading's measure.
+  Files: pinned_staging.hpp/.cpp, cuda_arena.hpp/.cpp (commit_fill, end_fill, fill_stream_holding), main.cpp,
+  http_server.cpp.
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

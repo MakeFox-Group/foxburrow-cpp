@@ -4745,6 +4745,15 @@ the run never asks: to read whether by design -- vae_decode's is skipped=1 on ev
   serialise it), whether two loads share the ring at once, and what the plan's transfer_ms assumes; then the fix
   (a dedicated copy stream per card, or the ring's chunks overlapped) and the pricing (a contended rate measured
   per card, never guessed).
+  READ 12-24 16:2x: Weights::load_into copies on at::cuda::getCurrentCUDAStream -- the loading lane's own stream (a
+  split lane's pool stream; the default stream on an unsplit card) -- through the card's ONE PinnedStagingRing
+  (pinned_staging.cpp copy_h2d: waves of half the ring, each buffer's reuse waiting on its copy's event). So a load's
+  H2D queues behind every kernel its lane enqueued for the stage before (the lane returns from a stage with its work
+  still in flight), and its buffers wait behind any other lane's load on the card. DESIGN TO DECIDE (research first):
+  a per-card copy stream for loads, the destination's readiness ordered by an event the lane's stream waits on before
+  the stage's first kernel (fresh weight memory has no producer to wait for, but a reused span's last readers must be
+  fenced -- the arena's record_use / pending-event machinery, E45's subject); and a contended H2D rate measured per
+  card for the plan's transfer_ms.
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

@@ -5230,7 +5230,7 @@ on this build from here: P3's settling window (items 3, 4, 5, 8, 9, 11, 12) star
   accepted. NITs fixed: the blank line; the window comments name the input sites passed uncounted. (Comments only:
   the build in flight carries the same code.)
   PERFECT WALK (f2a6917c's build, over the live store b4eb862d): 152 walks, 11,964,687 allocations, 0 cursor defects,
-  0 walks with no allocation. DEPLOYED 12-24 17:5x on glucose (the comment-only f5ae3150 / 11223ada after it change no
+  0 walks with no allocation. DEPLOYED 12-24 15:48:50 on glucose (build id 047b3f8b3a005c9d, MainPID 155082) (the comment-only f5ae3150 / 11223ada after it change no
   code). To read: unscoped_inputs 0 on h3_dit_sample and every op, then (c5f) closes.
 - [x] **(c5h) SDXL training latent cache walked one image of N (found by the audit of 05512725; WRITTEN 12-21 13:2x,
   built with the next build):** its plan traced ONE encode (sdxl_vae_resource_plans, source_prepared_pixels), its run

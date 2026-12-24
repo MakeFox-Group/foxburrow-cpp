@@ -4343,6 +4343,10 @@ peaks against their plan (0 overdrafts), and E42/E43 as before.**
   comment at the count says why `cached` is never set; holding_block's name and comment say it tests only the lower
   bound (each use applies the reuse rule's upper one), its ternary split out. KEPT: the header's "pending-events" is
   the printed name (kBlockRefusalNames), the enum's `pending`.
+  AUDIT 4 (e9197cc9): no findings.
+**DEPLOY 12-23 22:42:21 local: glucose on e9197cc9 (E45 step 1), build id ae22bd884b6a8744, MainPID 2317027,
+answering 22:42:33. To read: [pool-refusals] for every concurrent cuda0 run that overdraws against its solo twins'
+(E45 step 2), and E42/E43/E44 as before.**
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

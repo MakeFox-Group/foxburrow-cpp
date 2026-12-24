@@ -1095,6 +1095,9 @@ public:
         std::uintptr_t base    = 0;
         LayoutKey   key        = 0;
         std::uint64_t generation = 0;
+        // (E48) this plan funded its slot -- carved it, recarved it from vacancies, or reclaimed a vacancy -- so no
+        // kernel has read its bytes since: a refused commit may vacate it unfenced (release_unfilled_plan)
+        bool        claimed    = false;
     };
     [[nodiscard]] std::optional<FillPlan> plan_fill(LayoutKey key,
                                                     std::size_t bytes,
@@ -1107,6 +1110,12 @@ public:
     // itself, the caller says it (E48: a silent refusal sent a load to the band path with no word why).
     [[nodiscard]] bool commit_fill(const FillPlan& plan, const std::string& tenant,
                                    const char** refusal = nullptr) noexcept;
+    // (E48) After a refused commit: the slot this plan funded (plan.claimed), still unoccupied, unpinned and not
+    // mid-fill, is vacated at once -- unfenced, since nothing has read it since the plan funded it -- so its durable
+    // charge is refunded before the band path loads the model again (a held empty slot beside the band copy was the
+    // model twice). Only that slot: a peer's planned slot is not touched. Returns the bytes vacated; 0 when the plan
+    // funded nothing or its slot is someone's now (`why` says which).
+    std::size_t release_unfilled_plan(const FillPlan& plan, const char** why) noexcept;
     void end_fill() noexcept;
     // Whether this thread is filling a weight slot now (a fill open: a nested begin_weight_fill joins it rather than
     // opening a second slot, whose end_fill would leave the outer one's filler count behind for good), and for

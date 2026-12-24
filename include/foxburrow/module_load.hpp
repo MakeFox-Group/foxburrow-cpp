@@ -207,15 +207,17 @@ inline void allocate_storage_on(torch::nn::Module& m,
                     // already GRANTED above — its row is gone and its slot
                     // orphaned until the absent-row reclaim finds it. This
                     // line is the only place in the process that can say so.
-                    // (E48: why, and the plan's unfilled slot vacated before the band path loads the model again
-                    //  -- a soft reap, as begin_weight_fill's refusal does)
+                    // (E48: why, and the slot this plan funded vacated before the band path loads the model again)
+                    const char* kept = nullptr;
+                    const auto vacated = arena->release_unfilled_plan(*plan, &kept);
                     spdlog::info("[fb-slot] dev={} key=0x{:x} '{}' commit "
                                  "refused ({}) — loading via the band path"
-                                 " (displaced '{}' already forgotten; {} MiB of unfilled slots vacated)",
+                                 " (displaced '{}' already forgotten; the plan's slot {})",
                                  dev.index(), plan->key, tenant, refusal ? refusal : "?",
                                  plan->must_evict.empty() ? "-"
                                                           : plan->must_evict,
-                                 arena->reap_free_slots() >> 20);
+                                 vacated ? fmt::format("vacated, {} MiB", vacated >> 20)
+                                         : fmt::format("kept: {}", kept ? kept : "?"));
                 }
             }
         }
@@ -341,6 +343,10 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
         may_fill = !res.has_tenancy(plan->must_evict)
                 || res.forget_label(plan->must_evict);
     }
+    if (!may_fill)
+        // (said: the displaced tenant declined its eviction -- the load goes per-tensor in the band)
+        spdlog::info("[weight-fill] dev={} '{}' '{}' declined its eviction (still in use) — per-tensor band fallback",
+                     dev.index(), tenant, plan->must_evict);
     if (may_fill) {
         const char* refusal = nullptr;
         if (arena->commit_fill(*plan, tenant, &refusal)) {
@@ -351,15 +357,18 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
         } else {
             // Truthful on refusal (r4 F3-CALLER-BLIND, r6 ARF-1): no guard,
             // no slot claim — the load proceeds per-tensor in the band, and
-            // the tenant this plan already displaced is named. E48: the refusal says why, and the slot the plan
-            // carved or chose, unfilled, is vacated before the per-tensor walk allocates the model again -- a held
-            // empty slot beside the band copy was the model twice (gemma4-vision, glucose 12-24 12:23: 1.14 GB over
-            // its durable plan). A soft reap vacates every unoccupied, unpinned slot not mid-fill (its VA kept for a
-            // zero-call reclaim): the plan's own is one of them.
+            // the tenant this plan already displaced is named. E48: the refusal says why, and the slot this plan
+            // funded, unfilled, is vacated before the per-tensor walk allocates the model again -- a held empty slot
+            // beside the band copy was the model twice (gemma4-vision, glucose 12-24 12:23: 1.14 GB over its durable
+            // plan). Only that slot (release_unfilled_plan): a peer's planned slot is not touched.
+            const char* kept = nullptr;
+            const auto vacated = arena->release_unfilled_plan(*plan, &kept);
             spdlog::info("[weight-fill] dev={} '{}' commit refused ({}) — "
-                         "per-tensor band fallback (displaced '{}'; {} MiB of unfilled slots vacated)",
+                         "per-tensor band fallback (displaced '{}'; the plan's slot {})",
                          dev.index(), tenant, refusal ? refusal : "?",
-                         plan->must_evict.empty() ? "-" : plan->must_evict, arena->reap_free_slots() >> 20);
+                         plan->must_evict.empty() ? "-" : plan->must_evict,
+                         vacated ? fmt::format("vacated, {} MiB", vacated >> 20)
+                                 : fmt::format("kept: {}", kept ? kept : "?"));
         }
     }
     return g;

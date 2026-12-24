@@ -4611,6 +4611,18 @@ E45/E46: none in 5.7 h; open.
   vacancy accounting are the delicate part of the file; a refusal is rare, and the reap vacates only slots nobody
   holds, which the next pressure would vacate anyway). NEXT: the reason of the next refusal names the cause; then
   the cause's fix, and the fallback's 0.18 GB/s.
+  AUDIT 1 (a2105c14): no critical or high; two medium, both against the broad reap. (a) The reap vacates every
+  unoccupied slot, a peer's planned-but-uncommitted slot among them, and its vacate is FENCED (lane streams exist),
+  so that peer's commit then refuses ("vacated in the gap, not yet reclaimable") -- a refusal cascade; (b) a fenced
+  vacate refunds the durable charge only at a later fence sweep (vmm_space idle_span: refund only when unfenced),
+  which the callers never ran -- the double hold could outlast the band walk. FIXED (this commit), by the targeted
+  release the audit names: FillPlan::claimed (plan_fill sets it when it carved a slot, recarved one from vacancies,
+  or reclaimed a vacancy -- funded by this plan, never read since) and Arena::release_unfilled_plan, which vacates
+  that one slot, unfenced (nothing can be reading bytes no fill wrote), when it is still unoccupied, unpinned and
+  not mid-fill: the charge refunded at once, no peer touched. The earlier rejection of a one-slot helper is
+  withdrawn: it was the precise fix. Also: the vacate is hoisted out of the log call (no side effect in a format
+  argument); the line says the plan's slot "vacated, N MiB" or "kept: <why>", never an ambiguous 0; and
+  begin_weight_fill's declined-eviction path, silent before, now says it.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

@@ -903,6 +903,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     // commit_fill and in the weight walk. The span base is the one identity a
     // compaction cannot move.
     std::uintptr_t lru_base = 0;
+    bool claimed = false;   // (E48: this plan funds the slot it names -- FillPlan::claimed)
     {
         int free_idx = -1;
         std::uint64_t lru_stamp = std::numeric_limits<std::uint64_t>::max();
@@ -937,6 +938,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             space_.pin(vsp, VmmSpace::kPinSpan);
             vsl.set_vacant(false);
             if (vacant_bytes_ >= vsp.bytes) vacant_bytes_ -= vsp.bytes;
+            claimed = true;
             spdlog::info("[fb-slot] dev={} key=0x{:x} vacant slot reclaimed "
                          "({} MiB, 0 driver calls)", device_, key,
                          vsp.bytes >> 20);
@@ -994,6 +996,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             idx = static_cast<int>(slots_.size());
             slots_.emplace_back(key, Span{base, want}, WeightSlot::Home::Weights);
             space_.pin(Span{base, want}, VmmSpace::kPinSpan);
+            claimed = true;
             if (run.bytes > want) {
                 slots_.emplace_back(0, Span{base + want, run.bytes - want}, WeightSlot::Home::Weights);
                 slots_.back().set_vacant(true);
@@ -1115,6 +1118,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             space_.pin(*got.span, VmmSpace::kPinSpan);
             slots_.emplace_back(key, *got.span, WeightSlot::Home::Weights);
             idx = static_cast<int>(slots_.size()) - 1;
+            claimed = true;
             recompute_slot_bounds_locked_();
         } else {
             // THE CARD IS FULL FOR THIS LAYOUT. Now — and only now — evict:
@@ -1146,6 +1150,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
                     space_.pin(vsp, VmmSpace::kPinSpan);
                     vsl.set_vacant(false);
                     if (vacant_bytes_ >= vsp.bytes) vacant_bytes_ -= vsp.bytes;
+                    claimed = true;
                     spdlog::info("[fb-slot] dev={} key=0x{:x} vacant slot "
                                  "re-reclaimed post-carve ({} MiB, 0 driver "
                                  "calls)", device_, key, vsp.bytes >> 20);
@@ -1343,7 +1348,39 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     p.resident   = false;
     p.refill     = sl.occupied();
     if (p.refill) p.must_evict = sl.tenant();
+    p.claimed    = claimed && !p.refill;
     return p;
+}
+
+std::size_t Arena::release_unfilled_plan(const FillPlan& plan, const char** why) noexcept {
+    const auto none = [why](const char* reason) -> std::size_t {
+        if (why != nullptr) *why = reason;
+        return 0;
+    };
+    if (why != nullptr) *why = nullptr;
+    if (!plan.claimed) return none("the plan funded no slot");
+    std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) return none("the device is abandoned");
+    for (auto& sl : slots_) {
+        if (sl.key() != plan.key || sl.span().base != plan.base) continue;
+        if (sl.occupied() || sl.pins() > 0 || filling_bases_.count(plan.base) > 0)
+            return none("the slot is another fill's now");
+        if (sl.vacant()) return none("the slot is vacant already");
+        const Span sp = sl.span();
+        // (unfenced: the plan funded it and no fill wrote it, so no kernel can be reading it -- reap's fence guards
+        //  bytes a module was reading; the same unpin, idle and settle as reap_free_slots_locked_'s vacate)
+        space_.unpin(sp, VmmSpace::kPinSpan);
+        if (!space_.idle_span(sp, false, sl.last_tenant())) {
+            space_.pin(sp, VmmSpace::kPinSpan);
+            return none("the space did not recognise the span");
+        }
+        if (g_settle_span != nullptr) g_settle_span(device_, sp.base, sp.bytes);
+        Tracer::instance().on_free_range(device_, sp.base, sp.end());
+        sl.set_vacant(true);
+        vacant_bytes_ += sp.bytes;
+        return sp.bytes;
+    }
+    return none("no slot of the plan's key at its base any more");
 }
 
 bool Arena::ensure_ring(RingOwner owner, LayoutKey key, std::uint32_t depth,

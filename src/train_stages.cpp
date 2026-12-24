@@ -2585,7 +2585,8 @@ void add_sdxl_clip_residency(StageResourcePlan& plan, const PreparedSdxlWeights&
                                     resident.retained_components.end());
     plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, resident.resident_weights_bytes);
     plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, resident.initial_h2d_bytes);
-    plan.transient_load_bytes = std::max(plan.transient_load_bytes, resident.transient_load_bytes);
+    // (the encoders load in the stage beside the UNet: each load's scratch its own pool, held to the stage's end, E42)
+    plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes, resident.transient_load_bytes);
 }
 
 // The components a stage that conditions the UNet keeps on its card.
@@ -4206,7 +4207,8 @@ std::vector<StageResourcePlan> with_anima_text_encoder(std::vector<StageResource
         plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
                                                            residency.resident_weights_bytes);
         plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, residency.initial_h2d_bytes);
-        plan.transient_load_bytes = std::max(plan.transient_load_bytes, residency.transient_load_bytes);
+        // (a load beside the stage's others: its scratch its own pool, held to the stage's end, E42)
+        plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes, residency.transient_load_bytes);
         plan.prepared_models.insert(plan.prepared_models.end(), residency.prepared_models.begin(),
                                     residency.prepared_models.end());
     }

@@ -414,9 +414,14 @@ public:
     StageAllocationScope(const StageAllocationScope&) = delete;
     StageAllocationScope& operator=(const StageAllocationScope&) = delete;
     static StageAllocation current() noexcept;
+    // E42: the off-program phase this thread is in -- a serial no other phase of the process has, taken when an
+    // OffProgram scope opens outside another (one model load inside a stage, one merge) -- or 0 outside one. The
+    // arena keeps each phase's pool blocks to that phase: its scratch is the pool its own load measure simulates.
+    static std::uint64_t off_phase() noexcept;
 
 private:
     StageAllocation previous_;
+    std::uint64_t previous_phase_;
 };
 
 // One stage run's outcome (the arena reports it at the pool's retirement): per op, GET /plan offsets.run.

@@ -1646,13 +1646,22 @@ void set_stage_cursor(std::weak_ptr<StageCursor> cursor) noexcept { t_cursor = s
 
 namespace {
 thread_local StageAllocation t_allocation = StageAllocation::Program;
+thread_local std::uint64_t t_off_phase = 0;
+std::atomic<std::uint64_t> off_phases{0};
 }  // namespace
-StageAllocationScope::StageAllocationScope(StageAllocation kind) noexcept : previous_(t_allocation) {
-    // (off-program work is wholly so: a scope inside it never makes its allocations the cursor's)
-    if (previous_ != StageAllocation::OffProgram) t_allocation = kind;
+StageAllocationScope::StageAllocationScope(StageAllocation kind) noexcept
+    : previous_(t_allocation), previous_phase_(t_off_phase) {
+    // (off-program work is wholly so: a scope inside it never makes its allocations the cursor's, nor a phase)
+    if (previous_ == StageAllocation::OffProgram) return;
+    t_allocation = kind;
+    if (kind == StageAllocation::OffProgram) t_off_phase = off_phases.fetch_add(1, std::memory_order_relaxed) + 1;
 }
-StageAllocationScope::~StageAllocationScope() { t_allocation = previous_; }
+StageAllocationScope::~StageAllocationScope() {
+    t_allocation = previous_;
+    t_off_phase = previous_phase_;
+}
 StageAllocation StageAllocationScope::current() noexcept { return t_allocation; }
+std::uint64_t StageAllocationScope::off_phase() noexcept { return t_off_phase; }
 
 void stage_cursor_begin_loop(const std::string& name, std::int64_t passes) noexcept {
     if (const auto cursor = t_cursor.lock()) cursor->begin_loop(name, passes);

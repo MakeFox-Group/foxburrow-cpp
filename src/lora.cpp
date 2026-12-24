@@ -1417,7 +1417,8 @@ std::size_t MetaAllocationTraceScope::allocated_bytes() const noexcept { return 
 
 std::size_t MetaAllocationTraceScope::graph_pool_bytes() const noexcept { return state_->pool.pool(); }
 void MetaAllocationTraceScope::record_sequence() {
-    if (state_->allocations) throw std::logic_error("a Meta trace's sequence is recorded from its first allocation");
+    if (state_->allocations || state_->record)
+        throw std::logic_error("a Meta trace's sequence is recorded once, from its first allocation");
     // (a load's lifetime, the loader's Weights: what it leaves unscoped is its weights, a slot's, and its scratch is
     //  what it scopes Workspace or Transient itself, as every load does -- the same scopes, the same routing, as run)
     load_lifetime_ = std::make_unique<fb::LifetimeScope>(fb::Lifetime::Weights);

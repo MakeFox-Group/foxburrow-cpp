@@ -2955,10 +2955,15 @@ struct Arena::StageRegion {
     //  input's retry is an arrival unless RunOnly, a non-input's never is. A CPU-prepared input's site: Kept to the
     //  end, else RunOnly, E41)
     PoolClass unserved_class = PoolClass::RunOnly;
-    // E42: the pool's blocks beside the region, by base, with the class that carved them -- kept after their free:
-    // a cached block's reuse is segregated by it (block_serves) -- and the bytes each class has carved, what the
-    // claim counts of it, live or cached (StageRunCounts' peaks).
-    std::unordered_map<std::uintptr_t, PoolClass> block_class;
+    // E42: the pool's blocks beside the region, by base, with the class that carved them and, off-program, its phase
+    // (StageAllocationScope::off_phase) -- kept after their free: a cached block's reuse is segregated by them
+    // (block_serves) -- and the bytes each class has carved, what the claim counts of it, live or cached
+    // (StageRunCounts' peaks).
+    struct Carver {
+        PoolClass kind = PoolClass::RunOnly;
+        std::uint64_t phase = 0;
+    };
+    std::unordered_map<std::uintptr_t, Carver> block_class;
     std::size_t class_carved[4] = {0, 0, 0, 0};
     foxburrow::plan::StageRunCounts counts;
     static std::size_t bytes_of(std::size_t bytes) noexcept { return bytes; }
@@ -3004,16 +3009,17 @@ struct Arena::StageRegion {
     // its free or not, so a class's count is the bytes it made the pool hold (E42: filed at the live asks, a load's
     // freed scratch, cached beside the program, was no term's, and a served run overdrew). Remembered by base for the
     // reuse's segregation (a reused block is its carver's already); a block that cannot be remembered is filed and
-    // segregated as run-only (its base's entry, an earlier block's, dropped): the residual overstated, never under.
-    // Exact for every term: a kept block is an instance kept to the stage's end, never freed while the region runs,
-    // so the kept class carves its asks (VmmSpace aligns a carve as the arena aligns an ask, 512); the off-program
-    // class carves what the load's simulated pool grows (MetaLoadMeasure::held); the run-only class is the
+    // segregated as run-only: the residual overstated, never under. Exact for every term: a kept block is an
+    // instance kept to the stage's end, never freed while the region runs (one freed and asked again larger carves
+    // past the kept term: undeclared, said, never silent), so the kept class carves its asks (VmmSpace aligns a carve
+    // as the arena aligns an ask, 512); each off-program phase carves what its own load measure's pool grows
+    // (MetaLoadMeasure::held; a stage's several loads add up, each its own pool); the run-only class is the
     // residual's measure, and a run proves its variant only with none (region_verdict).
     void note_pool_block(std::uintptr_t base, std::size_t held, PoolClass kind) noexcept {
+        const auto phase = kind == PoolClass::Off ? foxburrow::plan::StageAllocationScope::off_phase() : 0;
         try {
-            block_class[base] = kind;
+            block_class[base] = Carver{kind, phase};
         } catch (...) {
-            block_class.erase(base);
             kind = PoolClass::RunOnly;
         }
         auto& carved = class_carved[static_cast<int>(kind)];
@@ -3039,17 +3045,18 @@ struct Arena::StageRegion {
         }
         peak = std::max<std::uint64_t>(peak, carved);
     }
-    // Whether a cached block may serve an allocation of class `kind` (E42). The plan funds a load's scratch as a pool
-    // of its own (transient_load_bytes: its freed blocks held, MetaAllocationTraceScope::freed_pool_bytes) and the
-    // program's from an empty pool, so an off-program block serves only off-program work and nothing else takes one;
-    // a SERVED region funds each class beside it by its own term, so there every class takes only its own blocks. A
-    // shadow region's program classes share their blocks, as the plan's pool figure simulates them. A block this
-    // region did not carve is run-only's.
+    // Whether a cached block may serve an allocation of class `kind` (E42). The plan funds each load's scratch as a
+    // pool of its own (transient_load_bytes: MetaAllocationTraceScope::pooled_bytes, a stage's loads added up) and
+    // the program's from an empty pool, so an off-program block serves only its own phase's work and nothing else
+    // takes one; a SERVED region funds each class beside it by its own term, so there every class takes only its own
+    // blocks. A shadow region's program classes share their blocks, as the plan's pool figure simulates them. A block
+    // this region did not carve is run-only's.
     bool block_serves(std::uintptr_t base, PoolClass kind) const noexcept {
         const auto it = block_class.find(base);
-        const auto carver = it == block_class.end() ? PoolClass::RunOnly : it->second;
-        if (carver == PoolClass::Off || kind == PoolClass::Off || (cursor->terms().served && !shadow))
-            return carver == kind;
+        const auto carver = it == block_class.end() ? Carver{} : it->second;
+        if (carver.kind == PoolClass::Off || kind == PoolClass::Off)
+            return carver.kind == kind && carver.phase == foxburrow::plan::StageAllocationScope::off_phase();
+        if (cursor->terms().served && !shadow) return carver.kind == kind;
         return true;
     }
     // A region on `cursor`, its counts from where the cursor is now.
@@ -4404,6 +4411,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             }
             note_run_allocation_locked_(pool, align_up(bytes), s, walked);
         } catch (...) {
+            // (a class filed for it goes with it: its carved bytes stay counted, overstated, never under)
+            if (pool.region) pool.region->block_class.erase(s.base);
             pool_blocks_.erase(s.base);
             pool.blocks.erase(s.base);
             (void)space_.release_span(s);

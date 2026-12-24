@@ -671,9 +671,9 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                     curve = file->materialize_ready(keys.front(), torch::kFloat32).to(meta);
                 }
             }
-            // The kept LoRA records are counted below with the module; what attaching them costs on the way
-            // -- factor uploads and a full-delta adapter's fp32 reconstruction -- is load workspace, measured
-            // here (the LTX plan does the same).
+            // The kept LoRA records (their uploaded factors, Weights) are counted below with the module; what
+            // attaching them costs on the way -- a full-delta adapter's fp32 reconstruction, Workspace -- is load
+            // workspace, measured here as the pool it holds (the LTX plan does the same).
             const auto attached = measure_meta_load([&] {
                 for (const auto& [factors, scale] : prepared->loras)
                     model->apply_lora(WeightSource(*factors), scale, meta, dtype, curve);

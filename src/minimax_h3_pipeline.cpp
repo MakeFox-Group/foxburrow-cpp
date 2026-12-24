@@ -947,8 +947,11 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
         //  then copies it contiguous on the card -- a run-only allocation of the picture's size no plan holds, its
         //  Meta kernel making none (E49(b): 1.7 MiB at 704x416, the served h3_image_encode overdrafts))
         const auto normalised = [](const torch::Tensor& hwc) {
+            // (.contiguous(): a no-op after the uint8 -> float copy, which already lays it out so; whatever dtype the
+            //  picture arrives in, never a permuted view)
             return hwc.permute({2, 0, 1})
                 .to(torch::kFloat32, /*non_blocking=*/false, /*copy=*/false, at::MemoryFormat::Contiguous)
+                .contiguous()
                 .div_(255.0f).mul_(2.0f).sub_(1.0f).unsqueeze(0);
         };
         for (std::size_t i = 0; i < key_images.size(); ++i) {

@@ -4887,6 +4887,11 @@ E45/E46: none in 5.7 h; open.
   pixel_encoding.cpp, ltx_pipeline.cpp already make theirs contiguous or feed an op whose output is new
   (upsample/interpolate); minimax_h3_text.cpp's goes to upsample_bilinear2d on the host side of the text tower's
   own preparation; only H3's `normalised` handed a permuted picture to the card.
+  AUDIT (e2860190): no defect. NIT, FIXED (this commit, rides the next build -- a no-op on today's path, so the
+  running reading stands): `.to(float, Contiguous)` returns its input unchanged when no conversion is needed, so
+  a float picture fed to `normalised` later would come back permuted; an unconditional .contiguous() follows (free
+  after the uint8 copy). Verified by it: the plan key holds the input's layout (key_layout), so the layout change
+  is a new key, never a stale plan; values unchanged; the sweep's claim holds.
 **DEPLOY 12-24 13:03:00 local: glucose on 02ebac3f's code (E48 step 1 and its two audits; 073a9ba5's log-string
 NIT rides the next build), build id 071efcd5213c9e10, MainPID 3994935, answering 13:03:12. The store is cold. To
 read: a refused slot commit's named reason and "the plan's slot vacated, N MiB" (E48); E45/E46/E49 at their next

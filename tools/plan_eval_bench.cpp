@@ -3,7 +3,7 @@
 //
 //   plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] [--offsets] [--sites a,b]
 //                   <k/file.key | store directory>...
-//   plan_eval_bench [--cuda N] --diagnose <A.key>:<variant> <B.key>:<variant>
+//   plan_eval_bench [--cuda N] [--unsettled] --diagnose <A.key>:<variant> <B.key>:<variant>
 //
 // --diagnose (E46): variant A evaluated at variant B's first verified binding beside B at its own, each allocation
 // recorded, settled as the daemon's check settles them (--unsettled: every pass replayed; the record's indices are

@@ -5054,6 +5054,44 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   the stage's first kernel (fresh weight memory has no producer to wait for, but a reused span's last readers must be
   fenced -- the arena's record_use / pending-event machinery, E45's subject); and a contended H2D rate measured per
   card for the plan's transfer_ms.
+  RESEARCH 12-24 17:4x: contention on the link itself costs ~30% (two copy directions in flight, a memory-heavy
+  kernel -- NVIDIA developer forums, "Bandwidth contention of concurrent H2D & D2H memory copy", and "Data
+  transfers are slower when overlapped"); the measured collapse is 20-50x (0.18 GB/s against 6-10.5), so it is not
+  the link: it is QUEUEING. The ring copies on the lane's own stream, so a load's DMA waits behind every kernel the
+  lane left in flight, and the ring's host thread blocks in cudaEventSynchronize before reusing a staging buffer
+  whose DMA has not started -- every wave stalls behind the lane's previous stage. The established remedy is a
+  dedicated copy stream with event ordering both ways (the copy waits for the destination's prior users, the
+  consumer waits for the copy): PyTorch, "Cross-stream memory management: wait_event instead of record_stream"
+  (devlog 2026-09-29) and its CUDA semantics notes; vLLM's prefetch offloader (event-based stream fork, static
+  buffers). Our own BlockPrefetcher already copies on its own stream (block_prefetcher.cpp), its ring released
+  under a fence that includes that stream (Arena::release_ring).
+  DESIGN (decided; every question answered from the code):
+  (1) A dedicated copy stream per card, owned by the card's PinnedStagingRing (one ring per card already):
+  created once, non-blocking, the device's highest priority -- never from PyTorch's stream pool, whose
+  round-robin can hand out a lane's own pool stream and queue the copy behind it again.
+  (2) WHICH copies take it: a copy whose destination lies in the slot this thread is filling (Arena::commit_fill
+  -> end_fill; a thread-local [base, base + slot bytes) beside t_filling_base) -- decided inside copy_h2d, so all
+  ~20 load call sites (Weights::load_into, the families' slot loaders) take it with no change. Every other copy
+  keeps the caller's stream (its destination's prior users are stream-ordered on that stream).
+  (3) THE DESTINATION'S PRIOR USERS, fenced at commit_fill (the only moment a slot changes hands), by case:
+  a fresh carve has none (no wait); a REFILL over a live occupant (plan.must_evict) -- its readers may still be in
+  flight on any lane (unpin does not fence; forget_label is the host's claim only) -- the arena records an event
+  on every lane stream (record_vacate_events_locked_, the vacate fence's own lister) and the copy stream waits on
+  them; a slot VACATED and reclaimed -- its vacate fence's events (slot_fences_[base]) may still be pending -- the
+  copy stream waits on those events. A fence that cannot be recorded refuses the commit (the band path), never a
+  copy unordered against a reader. (Today's lane-stream copy orders a refill only behind its own lane: a reader on
+  another lane was not fenced -- this closes that too.)
+  (4) THE CONSUMER: after a fill copy's last DMA the ring records an event on the copy stream and the caller's
+  stream waits on it (cudaStreamWaitEvent, enqueue-only, no host block); the stage's first kernel follows every
+  load, so it reads complete weights. A later vacate of the slot records its fence on the lane streams AFTER that
+  wait, so it covers the copy transitively; the copy stream is also added to the vacate fence's streams (the
+  lister) for a fill abandoned mid-way.
+  (5) PRICING: the plan's transfer_ms stays the uncontended rate (the link's ~30% contention is a cost estimate's
+  concern, not a fit's); the collapse is removed at its cause, and the ring's ev_block_ns / transfer rates read
+  per card show whether any remains.
+  NOT IN THIS STEP (follow-up after its reading): band-path weight loads (a fill refused, a slotless load) --
+  their destinations are band allocations whose idleness rests on the arena's per-block stream fences; they keep
+  the caller's stream until a reading shows how much load traffic goes that way.
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

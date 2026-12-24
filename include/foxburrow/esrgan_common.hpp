@@ -17,7 +17,8 @@ class Gpu;
 
 // How a picture enters and leaves an upscale stage. In: HostRgb (a host uint8 HWC picture: SDXL hires), Unit
 // ([1,3,H,W] float32 in [0,1] on the card: the standalone upscale), Signed ([1,3,H,W] in [-1,1] on the card: Anima
-// and MOSS hires). Out: Bytes ([1,3,H,W] uint8 on the card: SDXL hires, the standalone upscale) or Signed.
+// and MOSS hires). Out: Bytes ([1,3,H,W] uint8 on the card: SDXL hires, the standalone upscale) or Signed, both
+// NCHW-contiguous whatever layout the net ran in (E47: one layout at the handoff, one plan key per consumer shape).
 enum class PictureEncoding : std::uint8_t { HostRgb = 0, Unit = 1, Signed = 2, Bytes = 3 };
 
 struct UpscaleIo {

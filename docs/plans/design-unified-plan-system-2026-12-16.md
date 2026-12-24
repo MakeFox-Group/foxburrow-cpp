@@ -4506,6 +4506,24 @@ moss_dit_sample 16/20/467, 18/38/726, 9/11/74; moss_text_encode 8/15/482, 18/29/
   counting the copy it then makes, the consumer's program one), or the consumer's key folding the layout (the
   copy a guarded branch of one template, R3 covering it as an entry). The first removes the split for every
   consumer of a channels-last producer (the same split can exist for ANY stage fed by RRDB: to sweep).
+  FOUND THE SOURCE: both MOSS hires paths take the picture from one producer, MossEsrganStage ->
+  run_upscale_picture -> upscale_picture (esrgan_common.cpp), which runs the RRDB channels-last
+  (UpscaleIo::channels_last) and hands its output on as it is when the target is the net's exact scale, but through
+  a bicubic resize (fb::interpolate, NCHW out) when it is not: the layout follows the asked size. The same holds for
+  the Bytes handoff (unit_to_bytes keeps its input's layout: SDXL hires and the standalone upscale) -- every
+  consumer of an upscale was split. DECIDED: the canonical layout at the handoff, at the producer. A tensor's memory
+  format propagates through elementwise ops and is the producer's business; converting at a model boundary is
+  PyTorch's own guidance for channels-last (https://pytorch.org/tutorials/intermediate/memory_format_tutorial.html:
+  "the memory format propagates ... convert inputs and the model once"), and the consumer's key then names one
+  program. The second way (one template with the copy as a guarded branch) keeps two programs alive and R3 still
+  covering both arms: rejected. Cost: the same one copy, made once in the producer (contiguous() is the tensor
+  itself when it already is, so the resized path is unchanged), the consumer's own copy then a no-op; for Bytes
+  the layout is set inside the uint8 conversion's own kernel (Tensor::to with MemoryFormat::Contiguous), no extra
+  copy. FIX (this commit): upscale_picture's Signed output `up.contiguous().mul_(2).sub_(1)`; unit_to_bytes and
+  signed_to_bytes convert to uint8 NCHW-contiguous (one rule for every bytes handoff); the headers say so. The
+  upscale stage's plan traces this same body, so its plan counts the copy. To read after the deploy: MOSS, Anima
+  and SDXL hires-encode keys with input.0.contiguous=1 only, and moss_hires_encode's full traces per new shape
+  halved (18 to 9... per card pair: one key set).
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

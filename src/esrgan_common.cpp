@@ -113,7 +113,10 @@ torch::Tensor upscale_picture(RRDBNet& net, const torch::Tensor& picture, torch:
     }
     switch (io.output) {
     case PictureEncoding::Bytes: return unit_to_bytes(up);
-    case PictureEncoding::Signed: return up.mul_(2.0f).sub_(1.0f);
+    // (E47: a picture handed to another stage is NCHW-contiguous whatever the net ran in -- the bicubic resize's
+    //  output already is, the net's own channels-last output is copied here once -- so every consumer's program,
+    //  and its plan key, is one: a channels-last handoff split each consumer's keys by the input's layout)
+    case PictureEncoding::Signed: return up.contiguous().mul_(2.0f).sub_(1.0f);
     case PictureEncoding::HostRgb:
     case PictureEncoding::Unit: break;
     }

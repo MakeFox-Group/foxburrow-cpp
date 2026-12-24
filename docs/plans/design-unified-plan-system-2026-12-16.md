@@ -4958,6 +4958,10 @@ moss_vae_decode 50%, vae_decode 60%, denoise_base 53%, rrdb 60%.
   Anima's regional masks from x_init; the default branch now covers only HiresLatent, which reads both pairs). LOW
   adopted: E32's closing reading covers moss_dit_sample, moss_dit_sample_hires and anima_dit_sample(_hires) -- 0
   "(unread)" R3 reasons on each, and any one names a size a denoise reads that this reading missed.
+**DEPLOY 12-24 15:39 local: glucose on e89ef2bd's code (E52 with its two audits, E32's canvas pairs for both
+denoises, E50's include, E48's log string), build id b4eb862d11b72dd9, MainPID 132722, answering 15:39:38. The store
+is cold. (c5f)'s step 2 (6a2a2f0f) waits for its audit before its build: it changes the cursor every served run
+walks.**
 **P3 READING 12-22 05:1x local (glucose on 75495ecd since 01:51, ~3.4 h, the held boot).** settle_checks 13,142,
 differences 0, refusals 0, errors 0; 0 discards on every op (snapshot record since 12-20 06:29Z) and 0 `template
 discarded` / 0 `[plan]` warning or error lines in this boot's log. Full traces per boot hour (h1 01:52-02:52, h2

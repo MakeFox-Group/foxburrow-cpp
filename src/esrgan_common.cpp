@@ -79,8 +79,8 @@ RrdbnetTiledOptions planned_tiling(const UpscaleIo& io) {
 }  // namespace
 
 void require_unit_picture(const torch::Tensor& picture, torch::Device device) {
-    if (!picture.defined() || fb::rank(picture) != 4 || fb::raw_size(picture, 0) != 1 || fb::raw_size(picture, 1) != 3 ||
-        picture.device() != device || picture.scalar_type() != torch::kFloat32)
+    if (!picture.defined() || fb::rank(picture) != 4 || fb::raw_size(picture, 0) != 1 ||
+        fb::raw_size(picture, 1) != 3 || picture.device() != device || picture.scalar_type() != torch::kFloat32)
         throw std::invalid_argument("upscale needs its [1,3,H,W] float32 picture in [0,1] on its execution device");
 }
 
@@ -113,10 +113,10 @@ torch::Tensor upscale_picture(RRDBNet& net, const torch::Tensor& picture, torch:
     }
     // (E47: a picture handed to another stage is NCHW-contiguous whatever the net ran in, so every consumer's
     //  program, and its plan key, is one -- a channels-last handoff split each consumer's keys by the input's
-    //  layout. Only the untiled forward returns the net's channels-last output; the tiled canvas and the bicubic
-    //  resize are NCHW already, where contiguous() is the tensor itself. The channels-last original is released
-    //  before the scaling, so the peak holds one picture, not two; bytes are made dense after the uint8 cast, the
-    //  quarter-size copy)
+    //  layout. The tiled canvas is NCHW, where contiguous() is the tensor itself; the untiled forward's output,
+    //  resized or not (the bicubic resize keeps its input's format), is channels-last when the net ran so, and is
+    //  copied here. The channels-last original is released right after its copy, not held through the scaling;
+    //  bytes are made dense after the uint8 cast, the quarter-size copy)
     switch (io.output) {
     case PictureEncoding::Bytes: return unit_to_bytes(up).contiguous();
     case PictureEncoding::Signed:

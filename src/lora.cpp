@@ -65,11 +65,13 @@ struct MetaAllocationTraceState {
     std::uint64_t serial = 0;   // MetaAllocationTraceScope::serial
     std::size_t alignment = 1, allocations = 0, allocated = 0;
     plan::PoolSimulation pool;   // live, peak and the best-fit graph pool (the one simulation)
-    // E42: the allocations and frees in order, when asked (MetaAllocationTraceScope::record_sequence): (index, the
-    // aligned bytes asked) an allocation, (index, 0) its free. Room for every open allocation's free is reserved
-    // with each allocation (`open`: recorded allocations not yet freed), so a free, in a destructor, never allocates.
+    // E42: the allocations a stage's execution pool would serve -- made under the Transient or Workspace lifetime,
+    // as the arena routes them -- and their frees, in order, when asked (MetaAllocationTraceScope::record_sequence):
+    // (index, the aligned bytes asked) an allocation of non-zero bytes, (index, 0) its free. Room for every open
+    // allocation's free is reserved with each allocation (`open`: recorded allocations not yet freed), so a free, in
+    // a destructor, never allocates.
     bool record = false;
-    std::vector<std::pair<std::size_t, std::size_t>> sequence;
+    std::vector<std::pair<std::size_t, std::size_t>> events;
     std::size_t open = 0;
     // The trace's structure, with no sizes in it (PlanStructureRecord).
     std::size_t frees = 0, operators = 0;
@@ -113,6 +115,7 @@ public:
         std::shared_ptr<MetaPreparationTrace> trace;
         std::size_t bytes;
         std::size_t index;   // which of the trace's allocations this is
+        bool recorded = false;   // (an event of the trace's pooled sequence, set once the allocation is complete)
         plan::detail::AllocationLink plan_link;   // its record in the recording PlanTrace, if one is
         Allocation(std::shared_ptr<MetaPreparationTrace> owner, std::size_t n)
             : trace(std::move(owner)), bytes(n), index(trace->allocations) {}
@@ -125,8 +128,8 @@ public:
             PlanStructureScope::freed(trace->build, trace->ordinal, trace.get() == active_meta_trace.get(), index);
             trace->pool.release_owned(bytes);
             // (within the capacity the allocations reserved for every open one's free: no allocation, no throw)
-            if (trace->record && trace->open) {
-                trace->sequence.emplace_back(index, 0);
+            if (recorded) {
+                trace->events.emplace_back(index, 0);
                 --trace->open;
             }
         }
@@ -155,12 +158,13 @@ public:
         bool recorded = false;
         try {
             if (bytes > SIZE_MAX - trace.allocated) throw std::overflow_error("Meta allocation total overflow");
-            if (trace.record) {
+            const auto lifetime = fb::LifetimeScope::current();
+            const bool pooled = lifetime == fb::Lifetime::Transient || lifetime == fb::Lifetime::Workspace;
+            if (trace.record && requested && pooled) {
                 // (this allocation's line, its free's and every open allocation's free: geometric growth)
-                const auto need = trace.sequence.size() + trace.open + 2;
-                if (trace.sequence.capacity() < need)
-                    trace.sequence.reserve(std::max(need, trace.sequence.capacity() * 2));
-                trace.sequence.emplace_back(trace.allocations + 1, requested);
+                const auto need = trace.events.size() + trace.open + 2;
+                if (trace.events.capacity() < need) trace.events.reserve(std::max(need, trace.events.capacity() * 2));
+                trace.events.emplace_back(trace.allocations + 1, requested);
                 ++trace.open;
                 recorded = true;
             }
@@ -170,13 +174,14 @@ public:
         } catch (...) {
             trace.pool.cancel(bytes, peak_before);   // (charged above; no allocation will free it)
             if (recorded) {
-                trace.sequence.pop_back();
+                trace.events.pop_back();
                 --trace.open;
             }
             throw;
         }
         trace.allocated += bytes;
         allocation->index = ++trace.allocations;   // (1-based: the structure trace's numbering)
+        allocation->recorded = recorded;   // (complete: its free is now the sequence's too)
         trace.note(0x41);
         if (PlanStructureScope::tracing())
             PlanStructureScope::raw("a" + std::to_string(requested) + "/" + std::to_string(bytes));
@@ -1413,19 +1418,16 @@ std::size_t MetaAllocationTraceScope::allocated_bytes() const noexcept { return 
 std::size_t MetaAllocationTraceScope::graph_pool_bytes() const noexcept { return state_->pool.pool(); }
 void MetaAllocationTraceScope::record_sequence() {
     if (state_->allocations) throw std::logic_error("a Meta trace's sequence is recorded from its first allocation");
+    // (a load's lifetime, the loader's Weights: what it leaves unscoped is its weights, a slot's, and its scratch is
+    //  what it scopes Workspace or Transient itself, as every load does -- the same scopes, the same routing, as run)
+    load_lifetime_ = std::make_unique<fb::LifetimeScope>(fb::Lifetime::Weights);
     state_->record = true;
 }
-std::size_t MetaAllocationTraceScope::freed_pool_bytes() const {
-    if (!state_->record) throw std::logic_error("a Meta trace's freed pool needs its recorded sequence");
-    const auto& sequence = state_->sequence;
-    std::unordered_set<std::size_t> freed;
-    for (const auto& [index, bytes] : sequence)
-        if (!bytes) freed.insert(index);
-    // (only the freed allocations: what outlives the trace -- a load's weights -- is never the pool's)
+std::size_t MetaAllocationTraceScope::pooled_bytes() const {
+    if (!state_->record) throw std::logic_error("a Meta trace's pooled bytes need its recorded sequence");
     plan::PoolSimulation pool(true);
     std::unordered_map<std::size_t, std::size_t> charged;
-    for (const auto& [index, bytes] : sequence) {
-        if (!freed.count(index)) continue;
+    for (const auto& [index, bytes] : state_->events) {
         if (bytes) {
             charged.emplace(index, pool.allocate(bytes));
         } else if (const auto it = charged.find(index); it != charged.end()) {

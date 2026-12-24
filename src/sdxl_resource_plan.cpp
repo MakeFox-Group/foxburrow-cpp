@@ -562,7 +562,6 @@ SdxlUnetPlanModel sdxl_unet_plan_model(const PreparedSdxlWeights& prepared, Stag
     const auto layout = sdxl_unet_layout(unet.model);
     unet.layout_hash = layout.hash;
     plan.resident_weights_bytes = layout.bytes;
-    unet.repack_bytes = sdxl_unet_convolution_repack_bytes(unet.model);
     if (prepared.unet_blocks) {
         for (const auto& block : prepared.unet_blocks->blocks())
             for (const auto& tensor : block.tensors)
@@ -598,25 +597,34 @@ void sdxl_unet_plan_card_weights_untraced(SDXLUNet& model, const PreparedSdxlWei
     // (constant work of the weights: measured in its own scope, never in the stage's trace)
     const plan::PlanTracePause untraced;
     const MetaAllocationTracePause unpooled;
-    if (!fp8::has_fp8_tensorcores(card.device())) {
-        for (const auto& entry : model->named_modules()) {
-            auto* linear = dynamic_cast<nn::LinearImpl*>(entry.value().get());
-            auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
-            const bool fp8_linear = linear && linear->weight_fp8.defined() && fb::weight_bytes(linear->weight_fp8);
-            if (!fp8_linear && !(convolution && convolution->fp8_ready())) continue;
-            const auto expansion = measure_meta_load([&] {
-                if (fp8_linear) linear->expand_fp8_to_dense(prepared.inference_dtype);
-                else convolution->expand_fp8_to_dense(prepared.inference_dtype);
-            });
-            plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, expansion.live);
-            plan.transient_load_bytes = std::max(plan.transient_load_bytes, expansion.transient());
+    // The resident loader's finish, in its order and in one load measure (sdxl_components' recipe.finish): every fp8
+    // linear's expansion, then every fp8 convolution's, on a card without fp8 tensor cores, then the channels-last
+    // pack of every convolution (Transient, as the run scopes it). The stage's pool keeps each one's freed blocks
+    // for the next that fits them, so their scratch is the pool they grow together (E42).
+    const bool expand = !fp8::has_fp8_tensorcores(card.device());
+    const auto finish = measure_meta_load([&] {
+        if (expand) {
+            for (const auto& entry : model->named_modules()) {
+                auto* linear = dynamic_cast<nn::LinearImpl*>(entry.value().get());
+                if (linear && linear->weight_fp8.defined() && fb::weight_bytes(linear->weight_fp8))
+                    linear->expand_fp8_to_dense(prepared.inference_dtype);
+            }
+            for (const auto& entry : model->named_modules()) {
+                auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
+                if (convolution && convolution->fp8_ready()) convolution->expand_fp8_to_dense(prepared.inference_dtype);
+            }
         }
-    }
-    // (the resident loader packs every convolution channels-last at its finish, so the card's forwards copy none;
-    //  a model left contiguous here traced a weight copy before every convolution the card never makes -- 9.6
-    //  (c5g): those planned instances, where a size coincided, took the card's next allocation and the cursor
-    //  went off its plan. A streamed UNet's blocks arrive as the host holds them: unpacked, as here.)
-    if (resident) pack_sdxl_convolutions_channels_last(model);
+        // (the card's forwards copy no convolution weight; a streamed UNet's blocks arrive as the host holds them:
+        //  unpacked, as here. A model left contiguous traced a weight copy before every convolution the card never
+        //  makes -- 9.6 (c5g): those planned instances, where a size coincided, took the card's next allocation and
+        //  the cursor went off its plan.)
+        if (resident) {
+            const fb::LifetimeScope temporary(fb::Lifetime::Transient);
+            pack_sdxl_convolutions_channels_last(model);
+        }
+    });
+    plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, finish.live);
+    plan.transient_load_bytes = std::max(plan.transient_load_bytes, finish.transient());
 }
 }  // namespace
 
@@ -740,7 +748,6 @@ std::vector<plan::PlanDraft> sdxl_unet_alternative(const PreparedSdxlWeights& pr
             + ":batch=" + std::to_string(options.batch_width);
         plan.tile_batch = options.batch_width;
         plan.attention_query_tile = query_tile;
-        const auto convolution_repack_bytes = unet.repack_bytes;
         std::size_t maximum_block = 0;
         bool unsupported_stream_representation = false;
         for (const auto& [prefix, block] : model->stream_blocks()) {
@@ -772,12 +779,7 @@ std::vector<plan::PlanDraft> sdxl_unet_alternative(const PreparedSdxlWeights& pr
             throw std::runtime_error("SDXL FP8 streaming requires native FP8 support on the selected device");
         // SDXL runs RESIDENT; the streamed UNet only when the INI opts in: offered freely, value() chose it
         // whenever peers pinned another UNet (sucrose 2026-09-21 23:07, 47 s denoise vs ~5 s).
-        if (!force_streamed) {
-            auto resident = draft;
-            resident.plan.transient_load_bytes = checked_resource_add(resident.plan.transient_load_bytes,
-                                                                      convolution_repack_bytes);
-            alternatives.push_back(std::move(resident));
-        }
+        if (!force_streamed) alternatives.push_back(draft);   // (its pack's scratch: in the load measure, E42)
         if (force_streamed && !unsupported_stream_representation && maximum_block) {
             const auto block_layout = tensor_layout({{"sdxl-unet-block", c10::kByte,
                 {static_cast<std::int64_t>(maximum_block)}}});

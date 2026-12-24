@@ -974,30 +974,30 @@ std::shared_ptr<Model<SDXLUNet>> sdxl_unet_model(const ContentKey& key, c10::Sca
         };
         recipe.finish = [blocks, streamed, tuning](SDXLUNet& unet, const LoadContext& ctx) {
             if (streamed) return;
-            // Each convolution's weight repacked channels-last once, in its own allocation, instead of on every
-            // forward (the module is not yet published to residency or another lane). Temporaries stay funded
-            // until their completion fences retire.
-            {
-                fb::LifetimeScope temporary(fb::Lifetime::Transient);
-                pack_sdxl_convolutions_channels_last(unet);
-            }
             // An fp8 representation: its activation settings, and on a card without fp8 tensor cores its weights
-            // expanded to dense.
+            // expanded to dense -- before the pack, so an expanded convolution is packed with the rest, as the plan
+            // packs it (sdxl_unet_plan_card_weights_untraced: expanded, then packed, in one load measure, E42).
             bool promoted = master_holds_fp8(ctx.master);
             if (blocks) for (const auto& block : blocks->blocks()) for (const auto& tensor : block.tensors)
                 promoted |= tensor.identity.weight_key.ends_with("weight_fp8");
-            if (!promoted) return;
-            const bool expand = !fp8::has_fp8_tensorcores(ctx.device);
-            for_each_promotable_linear(*unet, tuning.fp8_protect_ffn_down, [&](foxburrow::nn::LinearImpl& layer) {
-                layer.set_fp8_act_headroom(tuning.fp8_act_headroom);
-                layer.set_fp8_calib_forwards(tuning.fp8_calib_forwards);
-                layer.set_fp8_dynamic_act(tuning.fp8_dynamic_act);
-                if (expand) layer.expand_fp8_to_dense(ctx.dtype);
-            });
-            if (expand)
-                for (const auto& entry : unet->named_modules())
-                    if (auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get()))
-                        convolution->expand_fp8_to_dense(ctx.dtype);
+            if (promoted) {
+                const bool expand = !fp8::has_fp8_tensorcores(ctx.device);
+                for_each_promotable_linear(*unet, tuning.fp8_protect_ffn_down, [&](foxburrow::nn::LinearImpl& layer) {
+                    layer.set_fp8_act_headroom(tuning.fp8_act_headroom);
+                    layer.set_fp8_calib_forwards(tuning.fp8_calib_forwards);
+                    layer.set_fp8_dynamic_act(tuning.fp8_dynamic_act);
+                    if (expand) layer.expand_fp8_to_dense(ctx.dtype);
+                });
+                if (expand)
+                    for (const auto& entry : unet->named_modules())
+                        if (auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get()))
+                            convolution->expand_fp8_to_dense(ctx.dtype);
+            }
+            // Each convolution's weight repacked channels-last once, in its own allocation, instead of on every
+            // forward (the module is not yet published to residency or another lane). Temporaries stay funded
+            // until their completion fences retire.
+            fb::LifetimeScope temporary(fb::Lifetime::Transient);
+            pack_sdxl_convolutions_channels_last(unet);
         };
         // (a streamed copy's whole is the module's layout: what holding every block would take)
         recipe.stream_total = [](SDXLUNet& unet) { return sdxl_unet_layout(unet).bytes; };

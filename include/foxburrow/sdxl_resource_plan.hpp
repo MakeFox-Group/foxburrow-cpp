@@ -10,12 +10,10 @@ struct PreparedSdxlWeights;
 struct PreparedSdxlPrompts;
 struct GenerateParams;
 // The UNet's Meta model for a plan (denoise and training alike): its layout's hash, its resident bytes and first
-// upload set in `plan`, and the bytes the resident loader's channels-last repack makes (a load transient, the
-// caller's to declare where the plan is resident).
+// upload set in `plan` (the resident loader's channels-last repack is in sdxl_unet_plan_card_weights' load measure).
 struct SdxlUnetPlanModel {
     SDXLUNet model;
     std::uint64_t layout_hash = 0;
-    std::size_t repack_bytes = 0;
 };
 SDXLUNet sdxl_unet_shape(const PreparedSdxlWeights& prepared);
 SdxlUnetPlanModel sdxl_unet_plan_model(const PreparedSdxlWeights& prepared, StageResourcePlan& plan);

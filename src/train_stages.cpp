@@ -2486,9 +2486,9 @@ SDXLUNet sdxl_train_unet_model(const PreparedSdxlWeights& prepared, const Gpu& c
     auto unet = foxburrow::sdxl_unet_plan_model(prepared, plan);
     plan.representation = "layout:" + std::to_string(unet.layout_hash);
     plan.retained_components = {prepared.unet_key};
-    // (a training step's UNet is the resident one: its convolutions packed as the loader packs them)
+    // (a training step's UNet is the resident one: its convolutions packed as the loader packs them, the pack's
+    //  scratch in the plan's load measure)
     sdxl_unet_plan_card_weights(unet.model, prepared, card, plan, true);
-    plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes, unet.repack_bytes);
     return unet.model;
 }
 

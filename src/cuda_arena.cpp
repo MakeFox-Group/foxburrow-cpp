@@ -3004,11 +3004,16 @@ struct Arena::StageRegion {
     // its free or not, so a class's count is the bytes it made the pool hold (E42: filed at the live asks, a load's
     // freed scratch, cached beside the program, was no term's, and a served run overdrew). Remembered by base for the
     // reuse's segregation (a reused block is its carver's already); a block that cannot be remembered is filed and
-    // segregated as run-only: the residual overstated, never under.
+    // segregated as run-only (its base's entry, an earlier block's, dropped): the residual overstated, never under.
+    // Exact for every term: a kept block is an instance kept to the stage's end, never freed while the region runs,
+    // so the kept class carves its asks (VmmSpace aligns a carve as the arena aligns an ask, 512); the off-program
+    // class carves what the load's simulated pool grows (MetaLoadMeasure::held); the run-only class is the
+    // residual's measure, and a run proves its variant only with none (region_verdict).
     void note_pool_block(std::uintptr_t base, std::size_t held, PoolClass kind) noexcept {
         try {
             block_class[base] = kind;
         } catch (...) {
+            block_class.erase(base);
             kind = PoolClass::RunOnly;
         }
         auto& carved = class_carved[static_cast<int>(kind)];
@@ -4392,6 +4397,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                      foxburrow::plan::StageAllocation::OffProgram;
                 if (off || !shadow_place_locked_(*pool.region, pool.region, s.base))
                     pool.region->note_pool_block(s.base, s.bytes, t_pool_class);
+                else
+                    pool.region->block_class.erase(s.base);   // (a measured placement's: no earlier block's class)
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }

@@ -750,6 +750,27 @@ struct MossBakeModule {
     std::size_t destination = 0;      // host bytes of its merged tensors
 };
 
+// The listed modules' tensors of a shape DiT (whose own are fp32) bound as the run binds the DiT file's: each a Meta
+// tensor of its file entry's shape and dtype (file_key_for, as the master aliases it; restore_module_from_host binds
+// the source's dtype), untraced -- so a plan read from them (the merge's host storage, its Meta replay) is the run's
+// (E43). A tensor the file lacks, or holds at another shape, is refused as alias_master refuses it.
+void bind_file_layout(torch::nn::Module& shape, const ModelSource& source,
+                      const std::vector<LoraFactorPlanModule>& listed) {
+    const MetaAllocationTracePause untraced;
+    std::unordered_set<std::string> merged;
+    for (const auto& m : listed) merged.insert(m.module_name);
+    for (auto& [key, like] : module_tensors(shape)) {
+        const auto dot = key.rfind('.');
+        if (dot == std::string::npos || !merged.count(key.substr(0, dot))) continue;
+        const auto entry = source.get(file_key_for(key));
+        if (!entry || entry->shape != fb::weight_sizes(like))
+            throw std::runtime_error("MOSS LoRA bake: the DiT file has no " + key + " of its module's shape");
+        const auto options = torch::TensorOptions().device(torch::kMeta);
+        bind_inference_tensor(like,
+                              torch::empty(entry->shape, options.dtype(safetensors_dtype_to_torch(entry->dtype))));
+    }
+}
+
 std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const LoraFactorPlan& factors) {
     std::unordered_map<std::string, torch::Tensor> tensors;
     for (auto& [key, like] : module_tensors(shape)) tensors.emplace(key, like);
@@ -1215,6 +1236,8 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
                                       ":" + moss_full_precision_identity(*prepared.moss_full_precision));
     plan.key = {ModelRef{ModelFamily::Moss, ModelSubkind::MossDit,
                          prepared.label + "#bake=" + hash.digest.hex().substr(0, 16)}, hash};
+    // (the merged modules as the run binds them: their host storage and the merge's replay read the file's dtypes)
+    bind_file_layout(*shape, prepared.bundle.primary, lora_factor_plan_modules(*plan.bake));
     const auto modules = moss_bake_modules(*shape, *plan.bake);
     for (const auto& m : modules) plan.destination_bytes = checked_resource_add(plan.destination_bytes, m.destination);
     // The merge's card scratch: merge_dit itself replayed on the shape DiT, the factors as planned and the
@@ -1224,19 +1247,6 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
     {
         const auto records = [&] {
             const MetaAllocationTracePause untraced;   // (the job's host factors in the run: not the card's)
-            // (the merged modules' tensors as the run binds them, each in its source's dtype -- the shape DiT's are
-            //  fp32, where a bf16 weight's .to(fp32) and the cast back are the run's allocations)
-            std::unordered_set<std::string> merged;
-            for (const auto& m : modules) merged.insert(m.name);
-            for (auto& [key, like] : module_tensors(*shape)) {
-                const auto dot = key.rfind('.');
-                if (dot == std::string::npos || !merged.count(key.substr(0, dot))) continue;
-                const auto entry = prepared.bundle.primary.get(file_key_for(key));
-                if (!entry) throw std::logic_error("MOSS LoRA bake: the DiT file has no " + key + " to merge into");
-                const auto options = torch::TensorOptions().device(torch::kMeta);
-                bind_inference_tensor(like, torch::empty(entry->shape,
-                                                         options.dtype(safetensors_dtype_to_torch(entry->dtype))));
-            }
             return lora_factor_plan_meta_records(*plan.bake);
         }();
         const MossFullPrecisionFiles full{prepared.moss_full_precision, nullptr, {}};

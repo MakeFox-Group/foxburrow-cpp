@@ -4538,6 +4538,12 @@ moss_dit_sample 16/20/467, 18/38/726, 9/11/74; moss_text_encode 8/15/482, 18/29/
   untiled channels-last output stays channels-last through the resize and is copied at the handoff too (the code
   copies on every such path; only the comment was wrong); the release shortens the two pictures' overlap, it does
   not lower the copy's own peak. esrgan_common.cpp:82, 121 columns since 12-19, wrapped.
+  AUDIT 3 (212b9dd1): no code finding; two NITs fixed (449b7744: the comment names each output's release -- Signed
+  right after its copy, Bytes' float original to the function's end; one design line rewrapped).
+**DEPLOY 12-24 05:22:33 local: glucose on 50e8bae2's code (E47; the comment-only 212b9dd1/449b7744 after it change
+no behaviour), build id 630d09c32f69425d, MainPID 3101706, answering 05:22:45. The store is cold. To read: hires
+encode keys with input.0.contiguous=1 only (MOSS, Anima, SDXL), the upscale stages' plans against their runs (0
+overdrafts), moss_hires_encode one key set a new shape; and E45/E46 in a cold store's concurrent shadow runs.**
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

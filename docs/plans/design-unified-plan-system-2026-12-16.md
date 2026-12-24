@@ -4187,6 +4187,25 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   to 43% of it to fragmentation (https://arxiv.org/html/2507.16274v1); static planners place every tensor at a fixed
   offset in one arena and fund only what the plan places (arXiv 2203.00448) -- our region is that, and the pool beside
   it must be funded as reserved, which this fix does.
+  AUDIT 1 (27a8139a + 19b1aba1), FIXED in 9f0cbbc6: CRITICAL the new sequence vector shared its name with the trace's
+  structure hash (the build would fail) -- renamed `events`. DESIGN: "freed by the load's end" was the wrong test of
+  the pool's -- a load frees weights too (an fp8 weight after its expansion, an INT8 weight's untransposed form after
+  hold_int8_transposed), which the run frees from a weight slot, never the stage's pool; the arena routes by LIFETIME
+  (Transient and Workspace to the execution pool, Weights to slots), and every load scopes its final weights Weights
+  and its scratch Workspace or Transient (expand_fp8_to_dense, the LoRA reconstruction, qwen3's conversion, H3's
+  scale transforms) -- so a load measure now runs under the loader's Weights lifetime (record_sequence opens it) and
+  records only the Transient and Workspace allocations, live or freed, the same scopes as the run. MEDIUM SDXL's fp8
+  expansions were a max of per-module measures -- one measure now; and the run packed the convolutions channels-last
+  BEFORE expanding them (an expanded convolution stayed contiguous on a card without fp8 tensor cores, where the plan
+  packed it after: a layout the trace never ran) -- the run now expands, then packs, and the plan measures expansion
+  and pack as one load in that order; the pack's repack sum (resident alternative, and training's on top of the
+  same measure: double) is gone with SdxlUnetPlanModel::repack_bytes. LOW an allocation's free is recorded only once
+  the allocation is complete (`recorded`), never from an unwinding one; zero-byte allocations are not recorded; a
+  failed class insert drops the base's stale entry, and a shadow carve drops it too. EXPLAINED: the kept class carves
+  exactly its asks (a kept block is an instance kept to the stage's end; VmmSpace aligns a carve as the arena aligns
+  an ask, 512); the residual is the run-only class's measure and a run proves its variant only with none. KEPT, said:
+  text_embedder's INT8 "largest linear twice" is a shape-computed term for the held form's moment (in the loader's
+  Weights scope, so not the pool's), conservative as workspace.
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

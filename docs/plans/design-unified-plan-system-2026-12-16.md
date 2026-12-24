@@ -3773,7 +3773,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   terms) where the arena PROVES the phases disjoint (the Off class's live bytes 0 at the region's first program
   allocation -- measured per run like the kept class, a run where they overlap defective), the sum otherwise.
   Not before: a max over an undeclared load would underfund it.
-  RE-READ 12-24 17:4x (the owner: finish the remaining design work): E36's premise is no longer the arena's. Since
+  RE-READ 12-24 15:xx (the owner: finish the remaining design work): E36's premise is no longer the arena's. Since
   E42 (12-23) an Off block serves only Off asks of its own phase (StageRegion::block_serves), and a freed block stays
   CACHED in the stage's execution pool until the pool retires (the caching rule pool_block_serves simulates): the
   load phase's carve is held through the whole program, never reused by it -- so the stage's real peak IS
@@ -4725,7 +4725,7 @@ text_encode conflicts 6 of 1,136 (to read, below); moss_dit_sample 40 of 1,695 a
 with held=1 (one 3.3 MiB span held past the pool's retirement, every one a SHADOW run, served=0 -- E51 below);
 skipped>0 on moss_dit_sample 828, sdxl vae_decode 1,043, h3_dit_sample 89 runs (the cursor skipping a planned site
 the run never asks: to read whether by design -- vae_decode's is skipped=1 on every run).
-- [ ] **E52** (FOUND 12-24 16:0x, the day's reading) **apply_emphasis's device program depended on the prompt's
+- [ ] **E52** (FOUND 12-24 15:xx, the day's reading) **apply_emphasis's device program depended on the prompt's
   values, so a run left its plan's program.** Six sdxl text_encode runs (12-23 23:21 cuda0; 12-24 07:24-07:25
   cuda1, five consecutive jobs) conflicted, all shadow runs (served=0, skipped=1, conflicts=1): `site 402
   aten::clamp at 236544 +236544 meets site 397 aten::mul at 236544 +236544, placed 3 before` -- the fp16 last-net
@@ -4765,7 +4765,7 @@ the run never asks: to read whether by design -- vae_decode's is skipped=1 on ev
   the training emphasis a separate value-independent implementation; no store-version bump -- old keys miss). NIT
   fixed: the key comment moved above the chunk loop (it read as the unbraced `if`'s). Kept: emphasis_reads_token_rows,
   its one caller the host read.
-- E48's SECOND QUESTION ANSWERED 12-24 16:1x (why the per-tensor fallback ran at 0.18 GB/s): NOT the fallback. Both
+- E48's SECOND QUESTION ANSWERED 12-24 15:xx (why the per-tensor fallback ran at 0.18 GB/s): NOT the fallback. Both
   paths restore through the same restore_module_from_host -> Weights::load_into -> PinnedStagingRing::copy_h2d; a
   slot only decides where the tensors land. The day's 1,806 loads: 33 under 1 GB/s, among them a gemma4-vision load
   at 11:50 on cuda0 with NO slot refusal (0.51 GB/s, 2,224 ms) and RealESRGAN loads at 0.04-0.12 GB/s (12:53-13:07)
@@ -4774,7 +4774,7 @@ the run never asks: to read whether by design -- vae_decode's is skipped=1 on ev
   it. E48's remaining question is the first (why a lone load's commit was refused), which its next refusal names. A
   load's H2D rate under contention is its own question (the stage plan's transfer_ms prices the link, not a
   contended one): recorded as E53.
-- [ ] **E53** (FOUND 12-24 16:1x, E48's second question) **a model load's H2D rate collapses on a busy card, and
+- [ ] **E53** (FOUND 12-24 15:xx, E48's second question) **a model load's H2D rate collapses on a busy card, and
   the stage plan prices the uncontended link.** cuda0 (5090, split lanes): gemma4-vision 1,086 MiB at 0.18-0.51
   GB/s twice (12:23, 11:50) against 6-10.5 GB/s when quiet; RealESRGAN 32 MiB at 0.04-0.12 GB/s three times
   (12:53-13:07) against ~0.8 GB/s. TO READ: which stream the staging ring copies on (a copy queued behind another
@@ -4782,7 +4782,7 @@ the run never asks: to read whether by design -- vae_decode's is skipped=1 on ev
   serialise it), whether two loads share the ring at once, and what the plan's transfer_ms assumes; then the fix
   (a dedicated copy stream per card, or the ring's chunks overlapped) and the pricing (a contended rate measured
   per card, never guessed).
-  READ 12-24 16:2x: Weights::load_into copies on at::cuda::getCurrentCUDAStream -- the loading lane's own stream (a
+  READ 12-24 15:xx: Weights::load_into copies on at::cuda::getCurrentCUDAStream -- the loading lane's own stream (a
   split lane's pool stream; the default stream on an unsplit card) -- through the card's ONE PinnedStagingRing
   (pinned_staging.cpp copy_h2d: waves of half the ring, each buffer's reuse waiting on its copy's event). So a load's
   H2D queues behind every kernel its lane enqueued for the stage before (the lane returns from a stage with its work
@@ -4972,7 +4972,7 @@ moss_vae_decode 50%, vae_decode 60%, denoise_base 53%, rrdb 60%.
   steps 1-2): (a) new keys per hour for moss_vae_decode / moss_hires_encode / moss_init_latent fall to the canvas
   mix; (b) no "(unread)" R3 reason on a step that binds no such size; (c) 0 settle differences (the net for a read
   the table misses); (d) the probe outcomes above. Then E32 closes.
-  READING 12-24 16:4x (glucose's logs since 12-23 20:00): (c) 0 settle differences on every reading (holds); (a) new
+  READING 12-24 15:xx (glucose's logs since 12-23 20:00): (c) 0 settle differences on every reading (holds); (a) new
   keys an hour for moss_vae_decode 4-138, moss_hires_encode 18-99, moss_init_latent 2-102 -- the canvas mix, E47's
   layout split gone since 05:22; (b) FAILS on one step: moss_dit_sample_hires traced 324 times today, 811 in 40 logs,
   for "symbol moss.latent_h / latent_w (unread) outside its verified range" -- the hires denoise's key still bound the
@@ -5201,7 +5201,7 @@ SDXL vae_encode 1 (1 of 6 runs) -- the sweep's first two sites. (c5e) and (c5f) 
 **READING (40fc6ab6, glucose 14:19-14:49 local, 592 stage runs, 29 ops -- anima's three among them): 0 conflicts,
 0 unplanned, 0 unscoped_inputs in every run; 0 discards.** (c5g) did not recur (32 denoise_base runs). Glucose stays
 on this build from here: P3's settling window (items 3, 4, 5, 8, 9, 11, 12) starts 14:19.
-  READING 12-24 17:0x (a day of glucose logs, 12,346 stage runs, 32 ops): unscoped_inputs 0 on every op but
+  READING 12-24 15:xx (a day of glucose logs, 12,346 stage runs, 32 ops): unscoped_inputs 0 on every op but
   h3_dit_sample, 4 of 89 runs (12-23 19:22, 19:56; 12-24 05:19, 05:35), all shadow, and every one of its 89 runs
   inputs=0 -- its stage inputs are already on the card (handed over from the stage before), so no arrival happens
   and the plan's input sites stay unclaimed (skipped=2); in 4 runs a program allocation of an input site's size

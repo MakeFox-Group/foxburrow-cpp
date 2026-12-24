@@ -4416,6 +4416,18 @@ kind since 22:42 (pool-refusals: other-class only, in load runs); stays open. P3
   argument and a sequence dump; (b) name the rule (an operator shape rule wrong between tested shapes, or a
   conjunction of entries never verified together), fix it at its source (§6's rule, or R3's signature carrying the
   conjunction); (c) add the shape to §12's differential test.
+  CORRECTION 12-24 01:5x: that repro was text-to-video, a different program. The store's ltx_dit_sample key holds
+  variant 1 (42 guards; lh verified {14,16,19,20,21,23}, lw {13,14,15,16,19,22}, lt {16}) and variant 2 (lt 31);
+  the t2v trace made a 34-guard variant: variant 1's 8 extra guards are the image-conditioning path (aten::narrow
+  of the first frame's lh*lw tokens, the branch at foxburrowd+0x10ca0f7: min(lh*lw, lt*lh*lw) < lt*lh*lw). Job
+  35790238 was image-to-video: variant 1 at lh=lw=17, inside both verified ranges, no entry, so R3 let it answer
+  alone. REPRODUCED AS I2V 01:51 (img2img 536x536x121, 8 steps, trace boot 01:50:56-01:51:48, /tmp/fb_trace_e46i):
+  the full trace plans workspace 1,159.4 MiB; its run matched it (skipped 0, conflicts 0, unplanned 0), region 583.3
+  MiB and 174,465 matched allocations -- the prod run's region was 583.3 MiB with 174,243 matched, the same program.
+  Variant 1's answer, 1,019.6 MiB, is 139.8 MiB UNDER the full trace at a binding inside its verified range: R3's gap
+  (2) (or (1)) met. The plan trace of the correct program is kept: /tmp/fb_trace_e46i/testset-f04cf618...#8.
+  ltx_dit_sample.cuda0.trace. NEXT (a) unchanged: plan_eval_bench evaluates variant 1 at lt=16 lh=17 lw=17 and dumps
+  its allocation sequence for diff.py against that trace.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

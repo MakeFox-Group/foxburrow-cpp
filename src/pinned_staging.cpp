@@ -360,13 +360,16 @@ cudaStream_t PinnedStagingRing::fill_stream(int device_index, cudaStream_t lane)
     return made;
 }
 
-void PinnedStagingRing::fill_streams(int device_index, std::vector<cudaStream_t>& out) noexcept {
+bool PinnedStagingRing::fill_streams(int device_index, std::vector<cudaStream_t>& out) noexcept {
     DeviceRing* drp = ring_for(device_index);
-    if (!drp) return;
+    if (!drp) return true;
     std::lock_guard<std::mutex> lk(drp->mu);
     try {
         for (const auto& fill : drp->fills) out.push_back(fill.second);
-    } catch (...) {}   // (no room: the fence lists the lanes; the fill waits were ordered before any vacate)
+    } catch (...) {
+        return false;   // (no room: the vacate fence is degraded -- quarantined -- never partial)
+    }
+    return true;
 }
 
 void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
@@ -526,12 +529,27 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
             std::memory_order_relaxed);
     }
     if (fill != nullptr && fill != stream) {
-        // (E53: the caller's stream waits for the fill's copy -- enqueue only; the event is destroyed at once, CUDA
-        //  keeping it until the wait has used it)
+        // (E53: the caller's stream waits for the fill's copy -- enqueue only; the event is free again once the wait
+        //  is enqueued (a wait captures the event's state), so the ring keeps a few and reuses them)
         cudaEvent_t copied = nullptr;
-        if (auto e = cudaEventCreateWithFlags(&copied, cudaEventDisableTiming); e != cudaSuccess)
-            throw_staging_cuda_error(device_index, "cudaEventCreateWithFlags", e);
-        const auto destroy = c10::make_scope_exit([copied] { (void)cudaEventDestroy(copied); });
+        {
+            std::lock_guard<std::mutex> lk(dr.mu);
+            if (!dr.handoffs.empty()) {
+                copied = dr.handoffs.back();
+                dr.handoffs.pop_back();
+            }
+        }
+        if (copied == nullptr)
+            if (auto e = cudaEventCreateWithFlags(&copied, cudaEventDisableTiming); e != cudaSuccess)
+                throw_staging_cuda_error(device_index, "cudaEventCreateWithFlags", e);
+        const auto give_back = c10::make_scope_exit([&dr, copied] {
+            try {
+                std::lock_guard<std::mutex> lk(dr.mu);
+                dr.handoffs.push_back(copied);
+            } catch (...) {
+                (void)cudaEventDestroy(copied);   // (no room to keep it: destroyed, CUDA keeping it for the wait)
+            }
+        });
         if (auto e = cudaEventRecord(copied, copying); e != cudaSuccess)
             throw_staging_cuda_error(device_index, "cudaEventRecord", e);
         if (auto e = cudaStreamWaitEvent(stream, copied, 0); e != cudaSuccess)

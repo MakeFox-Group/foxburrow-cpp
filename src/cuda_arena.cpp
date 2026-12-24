@@ -1805,22 +1805,27 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant, const c
         spdlog::info("[fb-slot] dev={} key=0x{:x} vacant slot re-reclaimed at commit "
                      "({} MiB)", device_, plan.key, vsp.bytes >> 20);
     }
-    // (E53) THE SLOT'S PRIOR USERS, ORDERED ONTO THE FILL STREAM: the fill's copies run on the card's fill stream
-    // (never behind the lane's in-flight kernels), so whatever may still read this span waits there first -- a
-    // live occupant's readers on any lane (a refill: unpin does not fence, forget_label is the host's claim only),
-    // recorded now on every lane stream as the vacate fence records them; a vacated span's own fence events
-    // (slot_fences_, still pending or not); a fresh carve has none. A fence that cannot be ordered refuses the
-    // commit (the band path), never a copy unordered against a reader.
+    // (E53) THE SLOT'S PRIOR USERS, ORDERED ONTO THE FILL STREAM: the fill's copies run on its lane's fill stream
+    // (never behind the lane's in-flight kernels), so whatever may still read this span waits there first. Every
+    // slot not freshly CLAIMED by this plan (FillPlan::claimed: carved new, or recarved / reclaimed from vacated
+    // spans, whose vacate fences reclaim_span and recarve_vacant_spans prove retired) may have readers in flight on
+    // any lane -- a refill's live occupant, and a slot RELEASED but not vacated (evict_tenant: release() clears the
+    // tenant, records no fence; plan_fill hands it out as an unoccupied slot) -- unpin does not fence, forget_label
+    // is the host's claim only: an event is recorded now on every lane stream, as the vacate fence records them, and
+    // the fill stream AND the committing lane's stream wait on them (other writes into the slot -- a kernel's, an
+    // at::full -- run on the lane). A fence that cannot be ordered refuses the commit (the band path), never a write
+    // unordered against a reader.
     std::uintptr_t fill_end = 0;
     cudaStream_t fill = nullptr;
     if (g_fill_stream_of != nullptr) {
+        cudaStream_t lane = nullptr;
         try {
-            fill = g_fill_stream_of(device_);
+            fill = g_fill_stream_of(device_, &lane);
         } catch (...) {}
-        if (fill == nullptr) return refuse("the card's fill stream could not be made");
+        if (fill == nullptr || lane == nullptr) return refuse("the card's fill stream could not be made");
         bool degraded = false;
         std::vector<cudaEvent_t> recorded;
-        if (sl.occupied()) recorded = record_vacate_events_locked_(&degraded);
+        if (!plan.claimed) recorded = record_vacate_events_locked_(&degraded);
         const auto give_back = [&] { for (cudaEvent_t e : recorded) event_pool_.push_back(e); };
         if (degraded) {
             dead_events_.insert(dead_events_.end(), recorded.begin(), recorded.end());
@@ -1833,10 +1838,8 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant, const c
         }
         bool ordered = true;
         for (cudaEvent_t e : recorded)
-            if (cudaStreamWaitEvent(fill, e, 0) != cudaSuccess) ordered = false;
-        if (const auto fence = slot_fences_.find(plan.base); fence != slot_fences_.end())
-            for (cudaEvent_t e : fence->second.events)
-                if (cudaStreamWaitEvent(fill, e, 0) != cudaSuccess) ordered = false;
+            if (cudaStreamWaitEvent(fill, e, 0) != cudaSuccess || cudaStreamWaitEvent(lane, e, 0) != cudaSuccess)
+                ordered = false;
         give_back();   // (a wait captures its event's state when enqueued: the events are free again)
         if (!ordered) {
             (void)cudaGetLastError();
@@ -4890,7 +4893,10 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
     // Slot retirement includes every lane. Ring retirement additionally
     // supplies its recorded copy/compute uses, including private streams.
     std::vector<cudaStream_t> streams;
-    if (g_lane_stream_lister != nullptr) g_lane_stream_lister(device_, streams);
+    if (g_lane_stream_lister != nullptr && !g_lane_stream_lister(device_, streams)) {
+        if (degraded != nullptr) *degraded = true;   // (a stream unlisted: no partial fence)
+        return out;
+    }
     if (extra != nullptr) streams.insert(streams.end(), extra->begin(), extra->end());
     if (streams.empty()) return out;
     // Unsplit cards report the default stream once per lane — dedupe so the

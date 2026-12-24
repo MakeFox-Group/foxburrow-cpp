@@ -60,8 +60,8 @@ public:
     // the device's highest priority -- never PyTorch's stream pool, whose round-robin can hand out a lane's own
     // stream), so a refill's wait on the card's readers delays only its own lane's fills. Throws if it cannot be made.
     cudaStream_t fill_stream(int device_index, cudaStream_t lane);
-    // (the vacate fence's lister) every fill stream made on the card
-    void fill_streams(int device_index, std::vector<cudaStream_t>& out) noexcept;
+    // (the vacate fence's lister) every fill stream made on the card; false: one could not be listed (host memory)
+    bool fill_streams(int device_index, std::vector<cudaStream_t>& out) noexcept;
 
     // Copy device storage into PAGEABLE host memory through the same retained
     // buffers. This operation is synchronous because `dst` is owned by the
@@ -126,6 +126,7 @@ private:
         // (E53) the fill streams, by lane stream (under `mu`; never destroyed: the ring lives the process)
         std::vector<std::pair<cudaStream_t, cudaStream_t>> fills;
         std::atomic<std::uint64_t> fill_transfers{0};   // copy_h2d calls that took a fill stream
+        std::vector<cudaEvent_t> handoffs;   // (E53, under `mu`) free events for a fill's hand-off to its caller
         int                       numa_node    = -1;
 
         std::atomic<std::uint64_t> chunks{0};

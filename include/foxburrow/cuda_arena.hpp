@@ -204,14 +204,15 @@ void set_settle_span(void (*fn)(int device, std::uintptr_t base,
 // events against before a vacated span's granules become harvestable (see
 // VmmSpace::idle_span's vacate-fence contract). Installed by main (the
 // arena cannot look up at Gpus, by layering); unset = no fence, the
-// standalone-tool shape.
-using LaneStreamLister = void (*)(int device, std::vector<cudaStream_t>& out);
+// standalone-tool shape. False: a stream could not be listed (host memory) -- the fence is degraded, never partial.
+using LaneStreamLister = bool (*)(int device, std::vector<cudaStream_t>& out);
 void set_lane_stream_lister(LaneStreamLister fn) noexcept;
 // (E53) FILL STREAM SOURCE: the stream the committing thread's weight slot fill copies on (the fill stream of
-// its lane, PinnedStagingRing::fill_stream), which commit_fill orders after the slot's prior users. Installed by
-// main; unset = fills copy on the caller's stream, as before (the standalone-tool shape). May throw (the stream
-// cannot be made): the commit is refused.
-using FillStreamOf = cudaStream_t (*)(int device);
+// its lane, PinnedStagingRing::fill_stream), which commit_fill orders after the slot's prior users, and in `lane`
+// the committing thread's own stream (ordered after them too: other writes into the slot -- a kernel's, an
+// at::full -- run there). Installed by main; unset = fills copy on the caller's stream, as before (the
+// standalone-tool shape). May throw (the stream cannot be made): the commit is refused.
+using FillStreamOf = cudaStream_t (*)(int device, cudaStream_t* lane);
 void set_fill_stream_of(FillStreamOf fn) noexcept;
 
 // P6 slot authority, first flip: when installed AND armed, plan_fill answers

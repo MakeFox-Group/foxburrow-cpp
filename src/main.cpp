@@ -2295,24 +2295,28 @@ int main(int argc, char** argv) {
         // the arena dedupes; an unsplit card's lanes all report the default
         // stream.
         fb::set_lane_stream_lister([](int device,
-                                      std::vector<cudaStream_t>& out) {
-            if (!foxburrow::Gpus::initialised()) return;
+                                      std::vector<cudaStream_t>& out) -> bool {
+            if (!foxburrow::Gpus::initialised()) return true;
             auto& gpus = foxburrow::Gpus::instance();
-            for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
-                auto& lane = gpus.lane(static_cast<int>(i));
-                if (lane.card().cuda_index() != device) continue;
-                out.push_back(lane.stream().stream());
+            try {
+                for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
+                    auto& lane = gpus.lane(static_cast<int>(i));
+                    if (lane.card().cuda_index() != device) continue;
+                    out.push_back(lane.stream().stream());
+                }
+                // (and the card's tagger lane, which runs on a stream of its own)
+                if (auto* tagger = gpus.tagger_lane(device)) out.push_back(tagger->stream().stream());
+            } catch (...) {
+                return false;   // (host memory: the fence degraded, never partial)
             }
-            // (and the card's tagger lane, which runs on a stream of its own)
-            if (auto* tagger = gpus.tagger_lane(device)) out.push_back(tagger->stream().stream());
             // (E53: and the card's fill streams, which write slots: a fill abandoned mid-copy is fenced too)
-            foxburrow::PinnedStagingRing::instance().fill_streams(device, out);
+            return foxburrow::PinnedStagingRing::instance().fill_streams(device, out);
         });
         // (E53) the committing lane's fill stream (its current stream's), for commit_fill to order a slot's prior
         // users onto
-        fb::set_fill_stream_of([](int device) {
-            return foxburrow::PinnedStagingRing::instance().fill_stream(
-                device, at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(device)).stream());
+        fb::set_fill_stream_of([](int device, cudaStream_t* lane) {
+            *lane = at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(device)).stream();
+            return foxburrow::PinnedStagingRing::instance().fill_stream(device, *lane);
         });
         fb::set_arena_verify(ini.defaults.arena_verify);
         // The NaN birthplace trace. Off by default: it is a reproducer's tool,

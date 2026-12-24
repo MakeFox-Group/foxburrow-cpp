@@ -5129,6 +5129,21 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   fill_transfers (GET status' staging rows) beside transfers, ev_block_ns and the rates: the reading's measure.
   Files: pinned_staging.hpp/.cpp, cuda_arena.hpp/.cpp (commit_fill, end_fill, fill_stream_holding), main.cpp,
   http_server.cpp.
+  AUDIT (68f42bc2): HIGH, FIXED (this commit, before any deploy): the fence fired for an OCCUPIED slot only, but a
+  slot RELEASED and not vacated (evict_tenant -> WeightSlot::release clears the tenant, records no fence) is handed
+  out by plan_fill as "any unoccupied slot" with claimed false -- its old tenant's kernels may still read it, and the
+  fill stream waited on nothing (worse than the lane-stream copy, which at least followed its own lane). Now every
+  slot NOT freshly claimed by its plan (FillPlan::claimed: a new carve, or a recarve / reclaim whose donors' vacate
+  fences are proven retired) is fenced: an event on every lane stream at commit, the fill stream waiting on them.
+  LOW, FIXED: other writes into the slot (a kernel's, ltx_dit's at::full) run on the lane stream, ordered after
+  nothing from that fence -- the committing lane's stream now waits on the same events (the hook returns it beside
+  the fill stream). LOW, FIXED: the lister could drop a fill stream on bad_alloc and leave a partial fence -- the
+  LaneStreamLister returns false then and record_vacate_events_locked_ marks the fence degraded (its callers
+  quarantine), never partial; the lane list's own push_back failure too. NIT, FIXED: the slot_fences_ arm in
+  commit_fill was dead (reclaim_span / recarve refuse a span still guarded; the sweep erases its entry) -- removed.
+  NIT, FIXED: an event created and destroyed per fill copy -- the ring keeps hand-off events and reuses them (free
+  once the wait is enqueued). NIT, kept: commit_fill's bounded driver calls under mu_ (event records and waits, at a
+  slot commit only); RingStats' new field mid-struct (no aggregate initialisers).
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

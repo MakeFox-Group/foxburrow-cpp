@@ -4457,6 +4457,22 @@ kind since 22:42 (pool-refusals: other-class only, in load runs); stays open. P3
   TOOL AUDIT 2 (ec8ffef6): no medium or high. FIXED (this commit): a second --diagnose pair, and the timing options
   (--repeat, --flush, --idle) beside --diagnose, are usage errors, as is --unsettled without it; the stand-in check
   runs A alone, B alone, then both (each message names which); <charconv> in order. Same reading after the rebuild.
+  TOOL AUDIT 3 (6b530d9f): one NIT (the header's usage line lacked --unsettled), fixed dab683d7. The tool is done.
+  READING 12-24 02:0x (three img2img ltxv 536x536x121 testset jobs, 02:04:16-02:04:48, no trace boot; a prod job of
+  the same shape had made the memo at 01:58:57, variant 1/2, so all were memo hits and no R4 check ran): variant 1's
+  answer at 536x536 IS PER CARD -- cuda0 workspace 1,147.4 MiB (first testset job; peak 1,019 MiB; the next two
+  served regions, 712.5 / 584), cuda1 1,019.6 MiB (prod 35792905 at 02:04:32 peaked 955; 35792669 at 01:59 planned
+  1,031.6 peaked 967). All four runs of the variant here matched it exactly (plan-offsets-run: matched 174,450,
+  skipped 0, conflicts 0). So: the 00:22 run (cuda1, plan 1,019.6) is the ONLY one of six runs of this variant at
+  this shape that left the program; the same plan on the same card held its run at 955-967. The 1,019.6 against the
+  trace's 1,159.4 is the card's (the trace was made on cuda0; the template's per-card evaluation prepares the real
+  library uses for the card it plans), not a wrong formula: the earlier "139.8 MiB under" compared a cuda1 answer
+  with a cuda0 trace -- WITHDRAWN. What remains of E46 is the 00:22 run's departure: one run, on cuda1 after a
+  "stream" verdict (cuda0 busy, the job ran beside other work), left a right program at step 1 block 10 with 186
+  skipped, 20 conflicts and 8 unplanned allocations, and grew 97 MB past it. Same shape as E45 (a run that departs
+  from a right plan under concurrency), with the program's order changed, not only its blocks' reuse. NEXT: E45 and
+  E46 are one question -- what in a concurrent run changes its allocations -- read together at the next occurrence
+  (both now carry [pool-refusals]; the offsets line names the first conflict's site and op).
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

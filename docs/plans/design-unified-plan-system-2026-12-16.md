@@ -1835,7 +1835,7 @@ denoise_base. Defective: 2 runs in 553 --
   the first SDXL denoise runs 0 `geometry omitted`, 0 errors, conflicts 0 and SKIPPED 0 (was 800+ a run: the weight
   copies the card never made) -- matched 17,656 / 50,220. The bait of (c5g) is gone; (c5g) closes when a day of runs
   shows no recurrence. Remaining: denoise_base run_only_peak 56.2 MiB (54 run-only allocations a run): next read.
-- [ ] **(c10') A loop the trace announces and the run does not (capture 10, 12-21 22:45-23:25, logs/plan_traces_ops,
+- [x] **(c10') A loop the trace announces and the run does not (CLOSED 12-24 17:5x: every op it named reads run_only_peak 0.0 over the day -- ltx_text_encode 160 runs, denoise_base 1,358, moss_vae_decode, moss_text_encode; moss_dit_sample 1,868 of 1,869; the day's residuals left are E54's) (capture 10, 12-21 22:45-23:25, logs/plan_traces_ops,
   op-named):** per-op run-only peaks on the channels-last build (MiB, median / max): ltx_text_encode 1,117 / 1,261,
   denoise_base 56.2 (47 of 81 runs), moss_vae_decode 4 / 36, moss_text_encode 7.8 / 9.3, h3_dit_sample 4.8,
   h3_image_encode 3.4; every other op 0; conflicts 0 and unplanned 0 everywhere. LTX READ: the cursor matched every
@@ -2168,7 +2168,7 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   AUDIT 9ba19200 (Sonnet, 12-22): nothing above LOW (every region ended before its release; one take site; the lock
   order the existing one). LOW/NIT: the gap between MOSS's regions and the claim-release order now stated in the
   comment. 9f (B) STEPS (3)-(5) DONE in code; proven at the next allowed glucose deploy (the checks above).
-- [ ] **(c10) rrdb's residual, read (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
+- [x] **(c10) rrdb's residual, read (CLOSED 12-24 17:5x: the fix -- fp8_quant.cu scan_storage, order-free scans read any dense order -- holds: rrdb run_only_peak 0.0 on all 591 runs of the day's builds) (capture 6, 12-21 19:24-19:27, logs/plan_traces_rrdb, stage 35718577~15.0#5 on
   cuda:1: matched 635, run_only 5 = 4 kept to the end + 1, residual peak 26.5 MiB):** two allocations the cursor did
   not match: (i) #3, 5.2 MB (the host picture's upload in host_rgb_to_unit), made at the run's start and freed at its
   very end; (ii) one 20.8 MB ask right after site 987's match (the residual's peak: its 26.5 MiB block) while two
@@ -2188,7 +2188,7 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   the Meta trace does not make (a memory-format or dtype divergence: channels-last outputs from cuDNN where the Meta
   kernel's are contiguous, or the reverse, would make `.to` / `.contiguous` copy on one side only). The run trace
   names no op, so which call copies cannot be read from it.
-- [ ] **(c11) The run trace names its allocations' ops (from (c10)):** the plan trace names each allocation's maker
+- [x] **(c11) The run trace names its allocations' ops (CLOSED 12-24 17:5x: written, audited, and in use -- the `o` / `c` lines named E49(b)'s pad copy today) (from (c10)):** the plan trace names each allocation's maker
   (D descriptors); the run trace (`a<asked>/<bytes>` lines) does not, so a run-only allocation's op is guessed. FIX:
   the run trace records the innermost ATen operator active at each execution-pool allocation (the dispatcher's
   current op on the stage thread -- read how PlanTrace's operator stack learns it on Meta, and whether
@@ -5047,6 +5047,15 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   it. E48's remaining question is the first (why a lone load's commit was refused), which its next refusal names. A
   load's H2D rate under contention is its own question (the stage plan's transfer_ms prices the link, not a
   contended one): recorded as E53.
+- [ ] **E54** (FOUND 12-24 17:5x, the day's residual sweep while closing (c10')) **h3_dit_sample carves 4 run-only
+  allocations every run, so its variant never proves and is never served.** Over the day's builds, per op the runs
+  with run_only_peak > 0: h3_dit_sample 120 of 120 (0.1-1.2 MiB; every run to_end 5, to_end_inputs 0, run_only 9 --
+  four allocations beyond the kept ones, all shadow runs: region_verdict misses each); h3_image_encode 3 of 96 (E49(b)'s
+  pad copy, before its fix: 0 since); ltx_dit_sample 1 of 160 (2.0); moss_dit_sample 1 of 1,869 (4.0). Every other
+  op 0. The class is E49(b)'s: allocations the card makes that the Meta trace does not (a kernel's internal copy of a
+  non-contiguous input, a workspace). TO READ at the next deploy (batched with E53's): a run-trace capture of an H3
+  job (conf plan_trace_dir on tmpfs), the four unmatched allocations' `o` / `c` lines resolved by
+  run_trace_callers.py, then the fix at their cause as E49(b)'s.
 - [ ] **E53** (FOUND 12-24 15:xx, E48's second question) **a model load's H2D rate collapses on a busy card, and
   the stage plan prices the uncontended link.** cuda0 (5090, split lanes): gemma4-vision 1,086 MiB at 0.18-0.51
   GB/s twice (12:23, 11:50) against 6-10.5 GB/s when quiet; RealESRGAN 32 MiB at 0.04-0.12 GB/s three times

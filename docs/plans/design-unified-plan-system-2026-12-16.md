@@ -3829,6 +3829,17 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   deallocate_locked_ releases it). LOW -- a live Off block counted once (Carver::counted_live), not at every pass;
   an abandoned device returns before counting anything. Noted: a load temporary freed one by one during the program
   re-arms once per free (a scan of block_class each) -- bounded by the stage's own Off blocks.
+  READING 12-24 16:58 (build 87d69182, the repro): denoise_base 7 runs off_released 110.8 = declared 110.8, live 0;
+  h3_text_encode 31.9 = 31.9, live 0; moss_dit_sample off_program_peak 172.1 MiB, off_released 0.0, live 0 -- the
+  MOSS merge's scratch is already gone: retire_merge_scratch (moss_pipeline.cpp) retires the whole execution pool
+  after the merge and waits for it to settle (settle_wait_all), before the first forward, so E36's pass finds no
+  cached Off block. STEP 3 (OPEN, duplication -- owner rule: one mechanism): two mechanisms release a load's
+  scratch, MOSS's bespoke synchronous pool retire and E36's general asynchronous release. E36 tracks Off blocks
+  only in a stage's region (StageRegion::block_class), and a stage with no plan yet has none, which MOSS's retire
+  also covers; unifying needs the Off-phase release without a region (the class kept per pool block), then
+  retire_merge_scratch reduces to E36's release plus, if step 2's stage-side wait proves cheap, that wait -- whose
+  first measurement is exactly retire_merge_scratch's settle_wait_all (to time it: its log line gains the wait's
+  ms).
   AUDIT 3 (d3570e2a): no high. FIXED (this commit): MEDIUM -- drain_pool_caches_locked_ read stream_uses_.at() for
   a cached block (the invariant that every pool block has a record holds -- allocate records each new span -- but
   the drain now reads by find and skips the fence for a block without one, as the release does); LOW --

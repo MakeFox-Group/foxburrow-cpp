@@ -35,6 +35,7 @@
 // cuda_arena.cpp can be built and reasoned about without them.
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -1789,10 +1790,20 @@ private:
         std::size_t growths = 0, growth_bytes = 0;
         std::array<std::size_t, kBlockRefusals> refused_growths{}, refused_bytes{};
         std::set<std::uintptr_t> blocks;
-        // (E36) the pool's load-phase blocks (PoolBlock::off_phase), and whether one was carved or cached since the
-        // last release pass: its carving thread's next program allocation gives that thread's cached ones back
+        // (E36) the pool's load-phase blocks (PoolBlock::off_phase), and the threads ARMED -- one of whose blocks
+        // was carved or cached since that thread's last release pass: an armed thread's next program allocation
+        // gives its own cached ones back (another thread's allocation neither walks nor re-arms them)
         std::set<std::uintptr_t> off_blocks;
-        bool off_unreleased = false;
+        std::vector<std::thread::id> off_armed;
+        void arm_off(std::thread::id thread) {
+            if (std::find(off_armed.begin(), off_armed.end(), thread) == off_armed.end()) off_armed.push_back(thread);
+        }
+        bool off_armed_for(std::thread::id thread) const noexcept {
+            return std::find(off_armed.begin(), off_armed.end(), thread) != off_armed.end();
+        }
+        void disarm_off(std::thread::id thread) noexcept {
+            off_armed.erase(std::remove(off_armed.begin(), off_armed.end(), thread), off_armed.end());
+        }
         // Blocks that were cached when indexed, by size: where a reuse looks.
         // Candidates only -- the block's own state decides whether it is
         // handed out, so a stale entry costs a skip and a missing one costs a
@@ -1845,7 +1856,7 @@ private:
     // capture-deferred) is asked again at the next program allocation. The lane watermark drops with the release:
     // the bytes are really freed.
     void release_ended_off_phase_locked_(PrivatePool& pool) noexcept;
-    // (E36) a block cached: a load phase's re-arms the release pass (PrivatePool::off_unreleased)
+    // (E36) a block cached: a load phase's re-arms its carving thread's release pass (PrivatePool::off_armed)
     void note_off_cached_locked_(PrivatePool& pool, std::uintptr_t base) noexcept;
     // (E45) why `block`, which fits, does not serve a request of this thread's class on `stream` -- the reuse's own
     // tests: the block's own unusable states (live, quarantined, retiring), then the class, then the states that

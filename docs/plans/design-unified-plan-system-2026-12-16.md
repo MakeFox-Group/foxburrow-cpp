@@ -3865,6 +3865,15 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   reading: a MOSS LoRA merge then its first forward on glucose -- released bytes, no overdraft, the same thread
   (load_dit runs on the stage's thread, as the first forward: the stage body calls both); merge and sampling now
   one region (retire_execution_pool's re-offer, written for MOSS, is generic: its comment no longer names MOSS).
+  AUDIT (ce0f2f9c): no high. FIXED (this commit): MEDIUM + LOW -- with the thread gate gone, any thread's program
+  allocation ran the pass while the pool was armed, and another thread's cached (or quarantined: permanently) load
+  block re-armed it, so a worker's every allocation rescanned under the lock. The pool now keeps the ARMED threads
+  (PrivatePool::off_armed, a few entries: a carve or a re-cache arms the block's own thread); a pass runs only for
+  an armed caller, disarms it, walks only its own blocks, and re-arms only it (blocks behind events or
+  capture-deferred). Another thread's blocks are neither walked nor re-armed by it. LOW -- the release comment named
+  the wrong case for a run-only filing (a failed record leaves no entry: its run-only carved bytes stay counted,
+  overstated, never under, as the file's rule). NIT, noted: a std::thread::id may be reused after its thread exits
+  -- a release by the new thread is still a program allocation's, correct.
   AUDIT 3 (d3570e2a): no high. FIXED (this commit): MEDIUM -- drain_pool_caches_locked_ read stream_uses_.at() for
   a cached block (the invariant that every pool block has a record holds -- allocate records each new span -- but
   the drain now reads by find and skips the fence for a block without one, as the release does); LOW --

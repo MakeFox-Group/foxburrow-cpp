@@ -3545,31 +3545,26 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
 void Arena::note_off_cached_locked_(PrivatePool& pool, std::uintptr_t base) noexcept {
     const auto found = pool_blocks_.find(base);
     if (found == pool_blocks_.end() || found->second.off_phase == 0) return;
-    pool.off_unreleased = true;
+    try {
+        pool.arm_off(found->second.off_thread);
+    } catch (...) {}   // (no room to arm: the block stays cached, the pool's to its end -- held, never lost)
     found->second.off_counted_live = false;   // (cached again: live at a later program allocation is counted again)
 }
 
 void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
     if (abandoned_.load(std::memory_order_relaxed)) return;
-    pool.off_unreleased = false;
     VmmSpace::CaptureSensitiveClaim claim;
-    if (!claim) {
-        pool.off_unreleased = true;   // (a capture forbids the retirement now: the next program allocation asks again)
-        return;
-    }
-    auto* const r = pool.region.get();   // (a region's counts; none: a stage with no plan, released alike)
+    if (!claim) return;   // (a capture forbids the retirement now: still armed, the next program allocation asks again)
     const auto self = std::this_thread::get_id();
+    pool.disarm_off(self);
+    auto* const r = pool.region.get();   // (a region's counts; none: a stage with no plan, released alike)
     bool again = false;   // (a block not yet retirable -- behind its events, or capture-deferred: asked again)
     for (auto it = pool.off_blocks.begin(); it != pool.off_blocks.end();) {
         const auto base = *it++;   // (advanced first: the retirement erases this block from the pool's sets)
         const auto found = pool_blocks_.find(base);
         if (found == pool_blocks_.end()) continue;
         auto& block = found->second;
-        // (another thread's load: its own program allocation releases it -- this pass leaves it armed)
-        if (block.off_thread != self) {
-            again = again || !block.live;
-            continue;
-        }
+        if (block.off_thread != self) continue;   // (another thread's load: its own program allocation's)
         if (quarantined_locked_(base)) block.quarantined = true;   // (as drain_pool_caches_locked_ re-checks)
         if (block.live) {
             // (a load temporary the program outlived: kept, counted once -- released at its free,
@@ -3601,8 +3596,9 @@ void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
         const auto bytes = block.span.bytes;
         block.cached = false;
         block.retiring = true;
-        // (the class the region filed it in -- Off, or run-only when its record failed -- gives its carved bytes
-        //  back; a block it never filed, none)
+        // (the class the region filed it in -- Off, or run-only when the region's class branch did not run (failed,
+        //  retired) -- gives its carved bytes back; a block it never filed (its record failed: counted run-only,
+        //  overstated, never under), none)
         std::optional<PoolClass> filed;
         if (r)
             if (const auto c = r->block_class.find(base); c != r->block_class.end()) {
@@ -3619,7 +3615,9 @@ void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
             r->counts.off_released_bytes += bytes;
         }
     }
-    pool.off_unreleased = again;
+    if (again) try {
+            pool.arm_off(self);
+        } catch (...) {}   // (no room to re-arm: those blocks stay cached, the pool's to its end -- held, never lost)
 }
 
 Arena::BlockRefusal Arena::fitting_block_state_locked_(const PrivatePool& pool, std::uintptr_t base,
@@ -4261,7 +4259,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         // aligned): on the raw size a 100-byte tensor would refuse the 512-byte block the plan reused.
         const std::size_t reuse_asked = align_up(bytes);
         // (E36: the program's first allocation after a load phase gives that phase's cached blocks back)
-        if (pool.off_unreleased &&
+        if (!pool.off_armed.empty() && pool.off_armed_for(std::this_thread::get_id()) &&
             foxburrow::plan::StageAllocationScope::current() != foxburrow::plan::StageAllocation::OffProgram)
             release_ended_off_phase_locked_(pool);
         // (the region is a fresh block of its own, never a cached one: `making` skips the reuse)
@@ -4597,7 +4595,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             ++pool.live_blocks;
             if (load_phase) {
                 pool.off_blocks.insert(s.base);
-                pool.off_unreleased = true;
+                pool.arm_off(std::this_thread::get_id());
             }
             if (pool.region && !making) {
                 const bool off = std::this_thread::get_id() == pool.region->thread &&

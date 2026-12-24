@@ -5194,6 +5194,17 @@ on this build from here: P3's settling window (items 3, 4, 5, 8, 9, 11, 12) star
   StageInputScope makes a program allocation of the input's size), and its class is its own site's (a program
   instance), no longer Input. To read: unscoped_inputs 0 on h3_dit_sample (its input sites passed, never taken),
   then (c5f) closes.
+  AUDIT 1 (6a2a2f0f): two medium. (a) The alarm still fired on h3_dit_sample: a same-size pass set it even when the
+  allocation then matched its own program site (legitimate: the program's allocation beside an unclaimed input
+  site) -- the four runs would have stayed flagged; (b) the real unscoped upload (a program allocation of the
+  input's size with NO program site of that size) passed the input site and fell to run-only uncounted: the alarm
+  silent on the defect it exists for. FIXED (this commit): the alarm counts a pass with no program site matched
+  after it, in match()'s nullopt branch (the allocation run-only and the proof a miss: the sweep's defect, never
+  absorbed into an input site as before); a matched program allocation beside an input site counts nothing.
+  LOW fixed: a passed input site spends no window (unscanned); the header comment says a program allocation never
+  takes an input site; last_match_input() (no reader left) removed. Verified by the audit: no served-verdict
+  change from skipped input sites (skipped feeds reports only); the perfect walk matches input sites as inputs (0
+  skipped); a late input after a pass lands as input_copy_bytes, as before.
 - [x] **(c5h) SDXL training latent cache walked one image of N (found by the audit of 05512725; WRITTEN 12-21 13:2x,
   built with the next build):** its plan traced ONE encode (sdxl_vae_resource_plans, source_prepared_pixels), its run
   encoded every image of the bucket and each flipped copy in a plain loop: the cursor walked the first encode on the

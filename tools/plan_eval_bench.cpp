@@ -244,7 +244,7 @@ int main(int argc, char** argv) {
     }
     if (!diagnose.empty()) {
         // (each side's variant, 1-based as --guards numbers them)
-        std::shared_ptr<foxburrow::plan::PlanVariant> side[2];
+        std::shared_ptr<const foxburrow::plan::PlanVariant> side[2];
         std::vector<std::int64_t> binding;
         for (int k = 0; k < 2; ++k) {
             const auto state = foxburrow::plan::store::read_file(diagnose[k].first).second;

@@ -4254,6 +4254,14 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   grant's (library_workspace_bytes), not the execution pool. NOTED: a LoRA stack that does not fit the full-precision
   source now fails in host planning (the same runtime_error), not at the run's merge -- earlier, before any card
   work. TO MEASURE: the replay's host cost on the planning path (about 170 modules x their chunks of Meta ops).
+  AUDIT 2 (6c84430a), FIXED in c29c559e: MEDIUM (older than E43) the bake's host storage, destination_bytes, was
+  read from the fp32 shape before the rebind -- a bf16 weight reserved twice over (a guessed size in effect); the
+  rebind is now bind_file_layout, before the modules are listed. LOW a missing file tensor is a runtime_error (a
+  data fault, as alias_master says it), and a shape the file holds otherwise is refused (alias_master's predicate).
+  AUDIT 3 (c29c559e), FIXED in e319d6ab: the other three readers of moss_bake_modules (the baked-master lookups and
+  load_dit's listing) still read the fp32 shape's destination -- moss_bake_modules now binds the file layout itself,
+  so every caller reads the file's dtypes and the plan's modules are listed once; a W4 tensor is left to
+  moss_bake_modules' own refusal; a missing entry and a mis-shaped one are said apart.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

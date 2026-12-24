@@ -762,16 +762,24 @@ void bind_file_layout(torch::nn::Module& shape, const ModelSource& source,
     for (auto& [key, like] : module_tensors(shape)) {
         const auto dot = key.rfind('.');
         if (dot == std::string::npos || !merged.count(key.substr(0, dot))) continue;
+        // (a W4 module is moss_bake_modules' own refusal: no LoRA merges into it)
+        if (key.compare(dot + 1, 9, "weight_w4") == 0) continue;
         const auto entry = source.get(file_key_for(key));
-        if (!entry || entry->shape != fb::weight_sizes(like))
-            throw std::runtime_error("MOSS LoRA bake: the DiT file has no " + key + " of its module's shape");
+        if (!entry) throw std::runtime_error("MOSS LoRA bake: the DiT file has no " + key);
+        if (entry->shape != fb::weight_sizes(like))
+            throw std::runtime_error("MOSS LoRA bake: the DiT file's " + key + " is not its module's shape");
         const auto options = torch::TensorOptions().device(torch::kMeta);
         bind_inference_tensor(like,
                               torch::empty(entry->shape, options.dtype(safetensors_dtype_to_torch(entry->dtype))));
     }
 }
 
-std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const LoraFactorPlan& factors) {
+// The modules a LoRA stack merges, read from the shape DiT once its merged modules are bound in the file's layout
+// (bind_file_layout): every caller reads the file's dtypes and shapes, never the shape's fp32.
+std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const ModelSource& source,
+                                              const LoraFactorPlan& factors) {
+    const auto listed_modules = lora_factor_plan_modules(factors);
+    bind_file_layout(shape, source, listed_modules);
     std::unordered_map<std::string, torch::Tensor> tensors;
     for (auto& [key, like] : module_tensors(shape)) tensors.emplace(key, like);
     const auto find = [&](const std::string& key) -> const torch::Tensor* {
@@ -779,7 +787,7 @@ std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const Lo
         return it == tensors.end() ? nullptr : &it->second;
     };
     std::vector<MossBakeModule> modules;
-    for (const auto& listed : lora_factor_plan_modules(factors)) {
+    for (const auto& listed : listed_modules) {
         MossBakeModule m;
         m.name = listed.module_name;
         m.in = listed.in_features;
@@ -1237,8 +1245,7 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
     plan.key = {ModelRef{ModelFamily::Moss, ModelSubkind::MossDit,
                          prepared.label + "#bake=" + hash.digest.hex().substr(0, 16)}, hash};
     // (the merged modules as the run binds them: their host storage and the merge's replay read the file's dtypes)
-    bind_file_layout(*shape, prepared.bundle.primary, lora_factor_plan_modules(*plan.bake));
-    const auto modules = moss_bake_modules(*shape, *plan.bake);
+    const auto modules = moss_bake_modules(*shape, prepared.bundle.primary, *plan.bake);
     for (const auto& m : modules) plan.destination_bytes = checked_resource_add(plan.destination_bytes, m.destination);
     // The merge's card scratch: merge_dit itself replayed on the shape DiT, the factors as planned and the
     // full-precision source by its headers (full_precision_rows' Meta path), under the run's Transient scope (load_dit)
@@ -1290,7 +1297,7 @@ std::shared_ptr<PreparedMossWeights> find_moss_baked_dit(const PreparedGenerateH
     if (!cache.touch(id) && cache.take_turned_away(id)) {
         auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
         std::vector<std::string> names;
-        for (const auto& m : moss_bake_modules(*shape, *plan.bake))
+        for (const auto& m : moss_bake_modules(*shape, prepared.bundle.primary, *plan.bake))
             for (auto& name : replaced_names(m)) names.push_back(std::move(name));
         store_bake(plan, typed, std::move(names));
     }
@@ -1306,7 +1313,7 @@ std::shared_ptr<PreparedMossWeights> load_moss_baked_dit(const PreparedGenerateH
     const auto clean = prepare_moss_dit_weights(prepared);
     if (clean->key() != plan.clean_key) throw std::logic_error("MOSS stored bake planned on another clean master");
     auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
-    const auto modules = moss_bake_modules(*shape, *plan.bake);
+    const auto modules = moss_bake_modules(*shape, prepared.bundle.primary, *plan.bake);
     auto& pool = ModelCache::system().pool_for(ModelType::of(plan.key.ref));
     std::shared_ptr<ModelBase> result;
     try {
@@ -1647,7 +1654,7 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
     const auto list_merge_modules = [&] {
         MetaAllocationTracePause untraced;
         auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
-        return moss_bake_modules(*shape, *pending->plan.bake);
+        return moss_bake_modules(*shape, prepared.bundle.primary, *pending->plan.bake);
     };
     if (merge) {
         if (streamed) throw std::logic_error("MOSS LoRA bake planned on a streamed DiT");

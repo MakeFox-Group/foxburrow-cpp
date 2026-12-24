@@ -4245,6 +4245,20 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   then casts, as the run does (it made them at fp32 directly, one allocation short). MossBakeModule::device, its
   formula and full_precision_lora_device_bytes are gone (no reader). retire_merge_scratch still closes the merge's
   pool before the first forward, so the merge's pool and the sampling's never coexist.
+  AUDIT 1 (14c9afca), FIXED in 6c84430a: HIGH the replay ran on the shape DiT, whose tensors are fp32, where the run
+  binds the DiT file's dtypes (restore_module_from_host binds the source's): a bf16 dense weight's .to(fp32) and the
+  cast back, run allocations, were no-ops in the replay -- every tensor of a merged module is now rebound, untraced,
+  to a Meta tensor of its file entry's shape and dtype (file_key_for, as the master aliases it), a missing entry
+  thrown. NIT the dead LoraFactorPlanModule::factor_fp32_bytes removed; comment and log ("merge_pool") say what it
+  is. ANSWERED: the merge's library operators' workspaces (rotate_rows' matmul, addmm_) are the stage's workspace
+  grant's (library_workspace_bytes), not the execution pool. NOTED: a LoRA stack that does not fit the full-precision
+  source now fails in host planning (the same runtime_error), not at the run's merge -- earlier, before any card
+  work. TO MEASURE: the replay's host cost on the planning path (about 170 modules x their chunks of Meta ops).
+- E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
+  h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
+  carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept
+  carve 0.3 MiB, its kept instances sharing the program's freed blocks as a shadow region allows; a served region
+  segregates them.)
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

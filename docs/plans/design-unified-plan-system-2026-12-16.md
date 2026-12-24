@@ -4446,6 +4446,14 @@ kind since 22:42 (pool-refusals: other-class only, in load runs); stays open. P3
   (b) the run's departure at step 1 block 10: what makes a run of this program allocate differently mid-loop
   (job 35790238 ran on cuda1 after a "stream" verdict -- the 5080 shared; E45's concurrency, here with the
   program's own order changed: conflicts, not only growths).
+  TOOL AUDIT 1 (fbc12750): no high. FIXED (this commit): the diagnosis now settles as the daemon's check does
+  (--unsettled replays every pass; the earlier reading was unsettled); the mode runs inside one try (a missing file,
+  a throwing evaluation: said, exit 1, no terminate); the variant argument is parsed strictly (from_chars, 1 and up,
+  no trailing text) and a lone --diagnose, or other files and modes beside it, is a usage error; the allocation count
+  is said once a side, each draft's figures by its index; a stand-in ambiguity is tested per side (B alone, then A
+  beside B) and only for stand-in kinds; the normal path and --diagnose share verified_binding. SETTLED READING: the
+  same -- 33,207 allocations against 33,222, first difference at 29,182 (the last step's region, the schedulers'),
+  everything before it equal.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

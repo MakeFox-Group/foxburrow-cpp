@@ -3842,7 +3842,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   ms).
   STEP 3 DONE (this commit): the load phase's mark moves from the region to the pool block -- PoolBlock::off_phase
   (the OffProgram scope's phase, set at the carve: inside the scope, on the stage's thread when the pool has a
-  region) and off_counted_live; PrivatePool::off_unreleased / off_thread re-arm and gate the pass. One record now
+  region) and off_counted_live; PrivatePool::off_unreleased / off_thread re-arm and gate the pass (since: PrivatePool::off_armed, below). One record now
   serves both users: the reuse's segregation (StageRegion::block_serves takes the block's off_phase; Carver keeps
   only the class, for the region's accounting) and the release, which walks the pool's own blocks and runs with a
   region or none -- a stage with no plan yet releases its load scratch at its first program allocation too (it held
@@ -3874,6 +3874,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the wrong case for a run-only filing (a failed record leaves no entry: its run-only carved bytes stay counted,
   overstated, never under, as the file's rule). NIT, noted: a std::thread::id may be reused after its thread exits
   -- a release by the new thread is still a program allocation's, correct.
+  AUDIT (92fe1771): MEDIUM, FIXED (this commit) -- arm_off's push_back was a new throw point after the carve's
+  ++live_blocks, whose catch does not undo it (a pool that could never close). The armed threads are now a fixed
+  array of 8 (PrivatePool::off_armed, off_armed_count), arming noexcept: no allocation where a carve or a free has
+  no way back; a pool shared by more loading threads than that keeps the extra ones' blocks cached, held to its
+  end. That also closes the LOW (a failed re-arm on a cache left a block unreleased). LOW, kept as designed: a fence
+  that cannot be recorded leaves its block cached for the pool's life ("held", the drain's own rule). NIT: the
+  earlier lines naming off_unreleased point here.
   AUDIT 3 (d3570e2a): no high. FIXED (this commit): MEDIUM -- drain_pool_caches_locked_ read stream_uses_.at() for
   a cached block (the invariant that every pool block has a record holds -- allocate records each new span -- but
   the drain now reads by find and skips the fence for a block without one, as the release does); LOW --

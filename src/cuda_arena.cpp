@@ -3545,9 +3545,7 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
 void Arena::note_off_cached_locked_(PrivatePool& pool, std::uintptr_t base) noexcept {
     const auto found = pool_blocks_.find(base);
     if (found == pool_blocks_.end() || found->second.off_phase == 0) return;
-    try {
-        pool.arm_off(found->second.off_thread);
-    } catch (...) {}   // (no room to arm: the block stays cached, the pool's to its end -- held, never lost)
+    pool.arm_off(found->second.off_thread);
     found->second.off_counted_live = false;   // (cached again: live at a later program allocation is counted again)
 }
 
@@ -3615,9 +3613,7 @@ void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
             r->counts.off_released_bytes += bytes;
         }
     }
-    if (again) try {
-            pool.arm_off(self);
-        } catch (...) {}   // (no room to re-arm: those blocks stay cached, the pool's to its end -- held, never lost)
+    if (again) pool.arm_off(self);
 }
 
 Arena::BlockRefusal Arena::fitting_block_state_locked_(const PrivatePool& pool, std::uintptr_t base,
@@ -4259,7 +4255,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         // aligned): on the raw size a 100-byte tensor would refuse the 512-byte block the plan reused.
         const std::size_t reuse_asked = align_up(bytes);
         // (E36: the program's first allocation after a load phase gives that phase's cached blocks back)
-        if (!pool.off_armed.empty() && pool.off_armed_for(std::this_thread::get_id()) &&
+        if (pool.off_armed_count != 0 && pool.off_armed_for(std::this_thread::get_id()) &&
             foxburrow::plan::StageAllocationScope::current() != foxburrow::plan::StageAllocation::OffProgram)
             release_ended_off_phase_locked_(pool);
         // (the region is a fresh block of its own, never a cached one: `making` skips the reuse)

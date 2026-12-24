@@ -1793,16 +1793,24 @@ private:
         // (E36) the pool's load-phase blocks (PoolBlock::off_phase), and the threads ARMED -- one of whose blocks
         // was carved or cached since that thread's last release pass: an armed thread's next program allocation
         // gives its own cached ones back (another thread's allocation neither walks nor re-arms them)
+        // (a fixed few, never an allocation: arming cannot fail where a carve or a free has no way back -- a pool's
+        //  loads run on its stage's thread, a pool shared by more loading threads than this keeps the extra ones'
+        //  blocks cached, held to its end, never lost)
         std::set<std::uintptr_t> off_blocks;
-        std::vector<std::thread::id> off_armed;
-        void arm_off(std::thread::id thread) {
-            if (std::find(off_armed.begin(), off_armed.end(), thread) == off_armed.end()) off_armed.push_back(thread);
+        static constexpr std::size_t kOffArmed = 8;
+        std::array<std::thread::id, kOffArmed> off_armed{};
+        std::size_t off_armed_count = 0;
+        void arm_off(std::thread::id thread) noexcept {
+            if (off_armed_for(thread) || off_armed_count == kOffArmed) return;
+            off_armed[off_armed_count++] = thread;
         }
         bool off_armed_for(std::thread::id thread) const noexcept {
-            return std::find(off_armed.begin(), off_armed.end(), thread) != off_armed.end();
+            const auto end = off_armed.begin() + static_cast<std::ptrdiff_t>(off_armed_count);
+            return std::find(off_armed.begin(), end, thread) != end;
         }
         void disarm_off(std::thread::id thread) noexcept {
-            off_armed.erase(std::remove(off_armed.begin(), off_armed.end(), thread), off_armed.end());
+            const auto end = off_armed.begin() + static_cast<std::ptrdiff_t>(off_armed_count);
+            off_armed_count = static_cast<std::size_t>(std::remove(off_armed.begin(), end, thread) - off_armed.begin());
         }
         // Blocks that were cached when indexed, by size: where a reuse looks.
         // Candidates only -- the block's own state decides whether it is

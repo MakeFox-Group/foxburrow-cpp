@@ -3,6 +3,14 @@
 //
 //   plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] [--offsets] [--sites a,b]
 //                   <k/file.key | store directory>...
+//   plan_eval_bench [--cuda N] --diagnose <A.key>:<variant> <B.key>:<variant>
+//
+// --diagnose (E46): variant A evaluated at variant B's first verified binding beside B at its own -- every pass
+// replayed, each allocation recorded -- and R4's diagnosis of the two replays (diagnose_replays, the one a failed
+// check logs), with each side's plans' workspace bytes: where a template answering inside its verified range
+// leaves the program a trace of that binding recorded. The stand-ins answer each use with both variants' traced
+// (count, choice) at its geometry; two that disagree at one geometry are said (a kernel choice the template keeps
+// from another shape) and stop the diagnosis.
 //
 // Each variant of each file is evaluated at bindings drawn from its own verified values (R3's sets: the i-th
 // binding takes each symbol's i-th verified value, the last one when a symbol has fewer), R times each. The
@@ -152,6 +160,8 @@ int main(int argc, char** argv) {
     // (--sites a,b,...: each listed program site's body and the ops around it -- allocations by site, frees by the
     //  site they name where it is the same body's, loops by name -- the program's order to read a run against)
     std::vector<std::uint32_t> sites;
+    // (--diagnose A.key:i B.key:j: variant i of A at variant j of B's binding, against B -- E46)
+    std::vector<std::pair<std::filesystem::path, std::size_t>> diagnose;
     int idle_ms = 0;
     std::vector<std::filesystem::path> files;
     for (int i = 1; i < argc; ++i) {
@@ -170,6 +180,17 @@ int main(int argc, char** argv) {
             }
         }
         else if (arg == "--guards") guards = true;
+        else if (arg == "--diagnose" && i + 2 < argc) {
+            for (int side = 0; side < 2; ++side) {
+                const std::string spec = argv[++i];
+                const auto colon = spec.rfind(':');
+                if (colon == std::string::npos) {
+                    std::fprintf(stderr, "--diagnose: %s is not <file.key>:<variant>\n", spec.c_str());
+                    return 2;
+                }
+                diagnose.emplace_back(spec.substr(0, colon), std::stoul(spec.substr(colon + 1)));
+            }
+        }
         else if (arg == "--idle" && i + 1 < argc) idle_ms = std::max(0, std::atoi(argv[++i]));
         else if (std::filesystem::is_directory(arg)) {
             // (a store's build directory, or its k/ directory of key files)
@@ -181,9 +202,11 @@ int main(int argc, char** argv) {
             files.emplace_back(arg);
         }
     }
+    for (const auto& [path, vi] : diagnose) files.push_back(path);
     if (files.empty()) {
         std::fprintf(stderr, "usage: plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] "
-                             "[--offsets] [--sites a,b] <k/file.key | store directory>...\n");
+                             "[--offsets] [--sites a,b] <k/file.key | store directory>...\n"
+                             "       plan_eval_bench [--cuda N] --diagnose <A.key>:<variant> <B.key>:<variant>\n");
         return 2;
     }
     std::sort(files.begin(), files.end());
@@ -218,6 +241,63 @@ int main(int argc, char** argv) {
             use.choice = choice;
             return use;
         });
+    }
+    if (!diagnose.empty()) {
+        // (each side's variant, 1-based as --guards numbers them)
+        std::shared_ptr<foxburrow::plan::PlanVariant> side[2];
+        std::vector<std::int64_t> binding;
+        for (int k = 0; k < 2; ++k) {
+            const auto state = foxburrow::plan::store::read_file(diagnose[k].first).second;
+            if (diagnose[k].second < 1 || diagnose[k].second > state.variants.size()) {
+                std::fprintf(stderr, "--diagnose: %s has %zu variant(s)\n", diagnose[k].first.c_str(),
+                             state.variants.size());
+                return 2;
+            }
+            const auto& sv = state.variants[diagnose[k].second - 1];
+            side[k] = sv.variant;
+            if (k == 1)
+                for (const auto& s : sv.verified) binding.push_back(s.empty() ? 0 : *s.begin());
+        }
+        // (one binding serves both only when both declare the same symbols in the same order)
+        const auto& sa = side[0]->pool().symbols();
+        const auto& sb = side[1]->pool().symbols();
+        bool same = sa.size() == sb.size();
+        for (std::size_t y = 0; same && y < sa.size(); ++y) same = sa[y].name == sb[y].name;
+        if (!same) {
+            std::printf("diagnose: the two variants declare different symbols\n");
+            return 1;
+        }
+        std::printf("binding:");
+        for (std::size_t y = 0; y < sb.size(); ++y) std::printf(" %s=%lld", sb[y].name.c_str(),
+                                                                static_cast<long long>(binding.at(y)));
+        std::printf("\n");
+        try {
+            stand_in_shapes(*side[1], binding);
+            stand_in_shapes(*side[0], binding);
+            for (const auto& [use, answers] : traced)
+                if (answers.size() != 1)
+                    throw std::runtime_error("the two variants' traced (count, choice) differ for " + std::get<0>(use) +
+                                             " at one geometry: a kernel choice one side keeps from another shape");
+        } catch (const std::exception& e) {
+            std::printf("diagnose: %s\n", e.what());
+            return 1;
+        }
+        std::vector<foxburrow::plan::ReplayAllocation> record[2];
+        foxburrow::plan::EvaluationResult result[2];
+        for (int k = 0; k < 2; ++k) {
+            result[k] = side[k]->evaluate(binding, cuda, &record[k], nullptr, /*settle=*/false);
+            if (!result[k].applies) {
+                std::printf("diagnose: side %c does not apply at the binding: %s\n", "AB"[k], result[k].reason.c_str());
+                return 1;
+            }
+            for (const auto& plan : result[k].plans)
+                std::printf("side %c plan: workspace %.1f MiB, reuse %.1f MiB, %zu allocations\n", "AB"[k],
+                            static_cast<double>(plan.workspace_bytes()) / 1048576.0,
+                            static_cast<double>(plan.workspace_reuse_bytes) / 1048576.0, record[k].size());
+        }
+        const auto text = foxburrow::plan::diagnose_replays(*side[0], record[0], *side[1], record[1]);
+        std::printf("diagnosis: %s\n", text.empty() ? "the replays agree" : text.c_str());
+        return 0;
     }
     for (const auto& path : files) {
         std::pair<std::string, foxburrow::plan::store::StoredKey> stored;

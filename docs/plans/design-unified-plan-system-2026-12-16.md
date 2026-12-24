@@ -4558,6 +4558,17 @@ concurrent first hours either; open.
   2048x2048) were each traced once, 22 plan lines a shape (its tile/batch choices on both cards), no shape traced
   twice as 2000x1296 was at 03:23/03:24; the upscale stages ran with 0 overdrafts (the plan counts the handoff's
   copy). [x] E47 closed.
+**P3 READING 12-24 09:1x (glucose 630d09c3, 3.7 h since 05:22):** GET /plan settle_checks 16,105, differences 0,
+refusals 0, errors 0; run_verify 187 answers, 107 verified, 0 misses, 0 unsettled. since.log: 0 template discards,
+0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings; 1,095 served
+regions. Answers: trace 826, template+check 468, template 429, template+verify 318, template+run-verify 107, book 1
+(a PlanBook answer under PlanNoTraceScope: a worker's build had asked that exact key -- plan_cache.cpp unbuilt(),
+by design), none 504. Disk keys 1,602. [pool-refusals] 2,095 none, 113 other-class. MOSS R3/full/runs per hour (-2,
+-1, 0 partial): moss_dit_sample 71/100/763, 52/105/599, 43/60/497; moss_text_encode 35/56/765, 33/65/592,
+22/34/483; moss_init_latent 0/13/778, 40/156/1384, 1/7/949; moss_vae_decode 0/145/8564, 75/224/8486, 4/50/4429;
+moss_hires_encode 0/22/517, 0/29/1964, 0/11/616. Every op 0 discards. Items 5 and 9 OPEN: the cold store's full
+traces fall more slowly at daytime traffic (moss_dit_sample ~9% of runs for three hours: prod's MOSS shapes keep
+arriving new); read again. E45/E46: none in 3.7 h of a cold store; open.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

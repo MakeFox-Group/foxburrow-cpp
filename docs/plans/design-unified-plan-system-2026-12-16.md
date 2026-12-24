@@ -4754,6 +4754,21 @@ the run never asks: to read whether by design -- vae_decode's is skipped=1 on ev
   the plan's last instance is. FIX = (c9): the output flag stored with the variant (the store format's versioning
   researched first, as (c9) says) and to_end taken from it. Until then shadow runs only (a served region would hold
   its block past the stage, counted held, never overwritten: the region is released at its last live sub-span).
+**REPRO ON GLUCOSE 12-24 16:10:53-16:12:17 (the owner: "answer ALL pending questions, build and test here"; 15
+testset jobs, image_workers 4, all cuda0: a cold stablemondaiSDG_v10 SDXL load; two MOSS 1920x1072; a burst of
+eight SDXL across four checkpoints and four MOSS at once; build 047b3f8b, (c5f) step 2):** 15/15 ok; 0 overdrafts,
+0 undeclared, 0 overdrawn, 0 held, 0 conflicts, 0 unscoped inputs, 0 refused slot commits, 0 plan-proof, 0
+[pool-refusals] other than none/other-class (the [vram-map] dumps in the window are wont_fit claim refusals at the
+5-job cap, by design). READ FROM IT: (E35) every denoise_base that loaded declared its 110.8 MiB off-program and
+carved exactly that (9 runs), the cold stablemondaiSDG load among them -- the 12-23 22:18 58 MiB was that one run's,
+not the checkpoint's; (E49 moss) the testset's moss_vae_decode 48:2 at 1920x1072 = latent 67x120 -- the binding of
+12:57's run-verify miss -- answered template+verify: R4 traced the binding in full and the template agreed, so the
+template's sizes are right there and 12:57's miss was its RUN's (E46's class: a right plan, the run departing);
+(E45/E46) no departure in a concurrent burst of twelve on one card. RETRIES (the arena's refused-then-retried
+allocations) over the day: two runs (E46's ltx_dit_sample, one moss_dit_sample) -- not the departures' common cause:
+E45's five runs and E49's three matched their program exactly (skipped 0, conflicts 0, unplanned 0, retries 0) and
+still carved more (E45: the pool's reuse; E49 moss: 0.5 MiB of kept, the h3 1.7 MiB run-only). The departures stay
+open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, the offsets line for a program's).
   AUDIT 1 (752503db): no finding above LOW (x * 1.0f exact for every fp32, NaN and denormals included -- no
   fast-math or FTZ in the build; the A1111 and `sound` paths bit-identical; no other value-dependent device branch:
   the wmax scaling is host-only, the fp16 last net dtype-only). The key's l_rows / g_rows flags (the rows branch WAS

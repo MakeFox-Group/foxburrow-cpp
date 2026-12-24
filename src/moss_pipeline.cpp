@@ -759,11 +759,14 @@ void bind_file_layout(torch::nn::Module& shape, const ModelSource& source,
     const MetaAllocationTracePause untraced;
     std::unordered_set<std::string> merged;
     for (const auto& m : listed) merged.insert(m.module_name);
-    for (auto& [key, like] : module_tensors(shape)) {
+    const auto tensors = module_tensors(shape);
+    // (a W4 module, whole, is moss_bake_modules' own refusal: no LoRA merges into it)
+    for (const auto& [key, like] : tensors)
+        if (const auto dot = key.rfind('.'); dot != std::string::npos && key.compare(dot + 1, 9, "weight_w4") == 0)
+            merged.erase(key.substr(0, dot));
+    for (auto [key, like] : tensors) {
         const auto dot = key.rfind('.');
         if (dot == std::string::npos || !merged.count(key.substr(0, dot))) continue;
-        // (a W4 module is moss_bake_modules' own refusal: no LoRA merges into it)
-        if (key.compare(dot + 1, 9, "weight_w4") == 0) continue;
         const auto entry = source.get(file_key_for(key));
         if (!entry) throw std::runtime_error("MOSS LoRA bake: the DiT file has no " + key);
         if (entry->shape != fb::weight_sizes(like))
@@ -1259,6 +1262,7 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
         const MossFullPrecisionFiles full{prepared.moss_full_precision, nullptr, {}};
         plan.device_bytes = measure_meta_load([&] {
             const fb::LifetimeScope scratch(fb::Lifetime::Transient);
+            // (*shape's merged modules are in the file's layout: moss_bake_modules bound them above)
             merge_dit(*shape, records, modules, &full, torch::kMeta);
         }).transient();
     }

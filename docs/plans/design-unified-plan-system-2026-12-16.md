@@ -4947,6 +4947,13 @@ moss_vae_decode 50%, vae_decode 60%, denoise_base 53%, rrdb 60%.
   inputs are the hires latent: moss_template's shapes). The base denoise reports no unread hires size in the same
   logs: left as it is. FIX (c27a001f): canvas_pairs gives DitSampleHires the hires pair only. To read: 0 unread
   reasons on moss_dit_sample_hires, then E32 closes.
+  AUDIT 1 (c27a001f): no correctness finding (the hires denoise reads no base size -- run_sampler uses the prompt
+  lengths and tensor shapes only; the unbound pair's Dims are read by no hires path, as for every step already
+  unbound; Anima's hires denoise likewise, its regional masks from x_init's own dims; only MOSS and Anima call
+  canvas_pairs). MEDIUM, FIXED (this commit): the BASE denoise bound the hires pair the same way, unread by the
+  same reading of run_sampler -- the claim "the base denoise reports no unread hires size" was the logs' silence (no
+  out-of-range hires value had met it), not proof: DitSample now binds the base pair only. The comments say a
+  denoise samples at its own canvas only; the stacked case comment is the function's header now.
 **P3 READING 12-22 05:1x local (glucose on 75495ecd since 01:51, ~3.4 h, the held boot).** settle_checks 13,142,
 differences 0, refusals 0, errors 0; 0 discards on every op (snapshot record since 12-20 06:29Z) and 0 `template
 discarded` / 0 `[plan]` warning or error lines in this boot's log. Full traces per boot hour (h1 01:52-02:52, h2

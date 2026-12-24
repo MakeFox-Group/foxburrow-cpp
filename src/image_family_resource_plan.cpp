@@ -116,9 +116,9 @@ void key_moss_text(plan::PlanKey& key, const PreparedMossText& text, bool length
 // sizes), or at its own size (`picture`: an enhance source, a reference); an "only masked" paste reads the
 // box (`box`).
 struct ImageSizeLayout {
-    // (E32: the sizes the op's step reads -- the base latent's pair, the hires latent's pair (canvas_pairs), and
-    //  the prompt lengths with Prompt (stage_param_reads); a size the step never reads is no symbol of its
-    //  template)
+    // (E32: the sizes the op's step reads -- the base latent's pair, the hires latent's pair (canvas_pairs: a
+    //  denoise its own canvas's only), and the prompt lengths with Prompt (stage_param_reads); a size the step
+    //  never reads is no symbol of its template)
     bool latent = false, hires = false;   // (set by add_image_template_sizes)
     std::size_t prompts = 0;   // (MOSS: prompts; Anima: prompts, each with a Qwen3 and a T5 count)
     std::size_t references = 0;   // (MOSS's denoise: its reference latents, an h and a w each)
@@ -171,10 +171,13 @@ void read_picture_sizes(Sizes& sizes, const std::vector<plan::Dim>& flat, std::s
 }
 
 // Which latent pairs a templated step's trace reads (E32), from the stage bodies of MOSS and Anima alike: a
-// text encode, an enhance source and a reference (its picture at its own size) none; the init latent and an
-// enhance encode the base canvas; the inpaint encode stage (planned at the hires canvas, stage_inpaint_encode's
-// `hires_canvas`) and the hires encode the hires one; a decode the latent it decodes; the hires latent (the
-// base interpolated to the hires) and the samplers both.
+// text encode, an enhance source and a reference (its picture at its own size) none; the init latent, an enhance
+// encode and the base denoise the base canvas; the inpaint encode stage (planned at the hires canvas,
+// stage_inpaint_encode's `hires_canvas`), the hires encode and the hires denoise the hires one; a decode the latent
+// it decodes; the hires latent (the base interpolated to the hires) both. A denoise samples at its own canvas only:
+// its inputs (the latent, an inpaint's clean latent and keep mask) are that canvas's and its program reads no size of
+// the other (run_sampler: the prompt lengths and tensor shapes) -- a bound pair it never read cost a full trace at
+// each new value (811 "symbol moss.latent_h / latent_w (unread)" on the hires denoise in 40 logs).
 struct CanvasPairs { bool latent = true, hires = true; };
 CanvasPairs canvas_pairs(StageStep step, bool decode_hires) {
     switch (step) {
@@ -182,15 +185,13 @@ CanvasPairs canvas_pairs(StageStep step, bool decode_hires) {
         case StageStep::EnhanceSource:
         case StageStep::RefEncode: return {false, false};
         case StageStep::InitLatent:
-        case StageStep::EnhanceEncode: return {true, false};
+        case StageStep::EnhanceEncode:
+        case StageStep::DitSample: return {true, false};
         case StageStep::InpaintEncode:
         case StageStep::HiresEncode:
-        // (E32: the hires denoise samples at the hires canvas -- its inputs are the hires latent (moss_template's
-        //  shapes) and its program reads no base size: 811 "symbol moss.latent_h / latent_w (unread)" R3 traces in
-        //  40 logs, each a full trace for a size it never reads; the base denoise reports no unread hires size)
         case StageStep::DitSampleHires: return {false, true};
         case StageStep::VaeDecode: return {!decode_hires, decode_hires};
-        default: return {true, true};
+        default: return {true, true};   // (the hires latent: the base interpolated to the hires canvas)
     }
 }
 // The template's leading sizes, one form for both families: the base pair, the hires pair (each where the

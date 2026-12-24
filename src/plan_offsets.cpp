@@ -1616,8 +1616,10 @@ std::int64_t StageCursor::planned_pass(const ProgramLoop& loop, std::int64_t pas
     const auto tail = std::min<std::int64_t>(loop.tail, n - head);
     const auto middle = n - head - tail;
     if (loop.has_middle) {
+        // (the tail, aligned from the end, before the head: a short run's last pass is the tail's -- its output, E51 --
+        //  the first pass always the head's own)
+        if (pass >= 1 && pass >= run - tail) return pass - (run - n);
         if (pass < head) return pass;
-        if (pass >= run - tail) return pass - (run - n);   // (the tail, aligned from the end)
         if (middle > 0) return head + (pass - head) % middle;   // (the middle is periodic: folded)
         // (no middle pass planned: the passes between alternate over the last two head passes, the first of them
         //  after the last head pass, so two in a row never share one; one head pass: it; none: the first tail's)

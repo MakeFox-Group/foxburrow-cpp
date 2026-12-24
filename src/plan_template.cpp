@@ -698,8 +698,8 @@ private:
     // output: E51, a sampler's last latent update) -- pins the loop and asks for a tail that holds its pass, so a run
     // of any count walks its last passes on the passes that make what escapes: on a middle pass instead, the
     // allocation's rule frees it in a next pass the run never makes, and the run holds it past the plan (MOSS
-    // denoise's sampler_steps: 4 traced passes, head 2, middle 2, tail 0 -- a run whose middle count is odd ended on
-    // the first middle pass; 114 held runs a day). The levels of `pos.chain` from `from` are each a loop the
+    // denoise's sampler_steps, before E51's fix: 4 traced passes, head 2, middle 2, tail 0 -- a run whose middle count
+    // was odd ended on the first middle pass; 114 held runs a day. It now replays 5, and compiles with a tail). The levels of `pos.chain` from `from` are each a loop the
     // allocation was made in; `ranged`, a free range's level, is skipped. `never_freed`: the allocation is never
     // freed, and only a level whose pass is the loop's LAST traced pass escapes -- the chain's end, a step loop's
     // output; a never-freed allocation of every pass (an accumulator: a per-step list, a video's frames) asks a tail

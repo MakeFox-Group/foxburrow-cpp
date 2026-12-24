@@ -3845,6 +3845,11 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   110.8 MiB at the program's first allocation, off_live_at_program 0; the repro's 15 jobs clean (0 overdrafts,
   undeclared, overdrawn, held, conflicts, unscoped inputs, plan-proof, discards, [error]); the perfect walk over
   the new store 125 walks, 11,956,115 allocations, 0 cursor defects.
+  AUDIT (8e96bc8e): no medium or high (nothing else assumes four replayed steps: fbcache's rails, total_steps,
+  scale_denoise_plans' forward scaling, the hires and edit denoise all follow the replay's own count). FIXED (this
+  commit): LOW -- StageCursor::planned_pass tested the head before the tail, so a run of 2 steps walked its last step
+  on head pass 1, not the tail; the tail is now tested first for any pass after the first (a short run's last pass
+  is its output's, the first pass always the head's); NIT -- the escapes comment's loop shape is the pre-fix one.
 - [ ] **E37** (FOUND 12-22 21:13, the P3 reading; DIAGNOSTICS 8e1b9788 + edbf043a, built, to deploy) **A funded stage
   failed plan_overdraft on granule slack.** Job 35754000 (LTX video, 5080, ltx_dit_sample, 20:30:00): a 520 KiB
   transient ask refused "after reclaim: funding the span and its edge granules passes the budget" with held

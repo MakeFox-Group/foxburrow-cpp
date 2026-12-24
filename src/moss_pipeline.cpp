@@ -2650,8 +2650,8 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         // pool. (It was folded into activation_bytes, which a plan with a pool figure never funds -- workspace_bytes
         // -- so the merge ran on the pool's slack, and a SERVED plan, funded its region + residual + kept, would have
         // run it unfunded: E35.) Summed beside the pool, as every family's load
-        // transient is: the merge's scratch retires at the first forward (the arena's load-phase release, E36), so the true
-        // peak is the larger of the two -- funding by phase, for every family's loads at once, is E36.
+        // transient is: the merge's scratch retires at the first forward (the arena's load-phase release, E36), so
+        // the true peak is the larger of the two -- funding by phase, for every family's loads at once, is E36.
         if (merging)
             draft.plan.transient_load_bytes =
                 checked_resource_add(draft.plan.transient_load_bytes, pending_bake->plan.device_bytes);

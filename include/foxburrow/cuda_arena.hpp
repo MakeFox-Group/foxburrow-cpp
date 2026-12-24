@@ -1789,10 +1789,10 @@ private:
         std::size_t growths = 0, growth_bytes = 0;
         std::array<std::size_t, kBlockRefusals> refused_growths{}, refused_bytes{};
         std::set<std::uintptr_t> blocks;
-        // (E36) a load phase's block carved or cached since the last release pass, and the thread that carved it:
-        // that thread's next program allocation gives the phase's cached blocks back
+        // (E36) the pool's load-phase blocks (PoolBlock::off_phase), and whether one was carved or cached since the
+        // last release pass: its carving thread's next program allocation gives that thread's cached ones back
+        std::set<std::uintptr_t> off_blocks;
         bool off_unreleased = false;
-        std::thread::id off_thread;
         // Blocks that were cached when indexed, by size: where a reuse looks.
         // Candidates only -- the block's own state decides whether it is
         // handed out, so a stale entry costs a skip and a missing one costs a
@@ -1833,6 +1833,7 @@ private:
         // or none.
         std::uint64_t off_phase = 0;
         bool off_counted_live = false;   // (E36: live at a program allocation, counted once since it was cached)
+        std::thread::id off_thread;      // (E36: the thread whose load carved it; its program allocation releases it)
     };
     // (E36) At a pool's program allocation after a load phase, on the load's thread with no OffProgram scope open
     // (a region or none: a stage planned or not, MOSS's LoRA merge among them): the load phase's CACHED blocks

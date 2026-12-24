@@ -3069,6 +3069,7 @@ struct Arena::StageRegion {
         try {
             block_class[base] = Carver{kind};
         } catch (...) {
+            block_class.erase(base);   // (no earlier block's class at this address read for it)
             kind = PoolClass::RunOnly;
         }
         auto& carved = class_carved[static_cast<int>(kind)];
@@ -3100,11 +3101,12 @@ struct Arena::StageRegion {
     // takes one; a SERVED region funds each class beside it by its own term, so there every class takes only its own
     // blocks. A shadow region's program classes share their blocks, as the plan's pool figure simulates them. A block
     // this region did not carve is run-only's.
-    // (`off_phase`: the block's, PoolBlock::off_phase -- a load phase's block serves only that phase's asks)
+    // (`off_phase`: the block's, PoolBlock::off_phase -- a load phase's block serves only that phase's asks,
+    //  whatever class the ask is filed in -- a region that failed or retired files a load's ask run-only -- and an
+    //  Off ask only such a block)
     bool block_serves(std::uintptr_t base, std::uint64_t off_phase, PoolClass kind) const noexcept {
         if (off_phase != 0 || kind == PoolClass::Off)
-            return off_phase != 0 && kind == PoolClass::Off &&
-                   off_phase == foxburrow::plan::StageAllocationScope::off_phase();
+            return off_phase == foxburrow::plan::StageAllocationScope::off_phase();
         const auto it = block_class.find(base);
         const auto carver = it == block_class.end() ? Carver{} : it->second;
         if (cursor->terms().served && !shadow) return carver.kind == kind;
@@ -3463,8 +3465,8 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
             if (auto& region = pool->second.region) {
                 // (released now, before the pool's cache drains, or at its last live sub-span's free)
                 end_region_locked_(*region);
-                // (an owner that goes on -- MOSS closes its pool between the merge and the sampling -- offers its
-                //  cursor to its next pool, which makes a region of its own, its counts from here; one that cannot
+                // (an owner that goes on -- a stage that closes its pool part-way -- offers its cursor to its next
+                //  pool, which makes a region of its own, its counts from here; one that cannot
                 //  be offered leaves the rest of the stage on the pool, said; the runner's close at the stage's end
                 //  drops an offer no pool took)
                 if (!final) {
@@ -3556,12 +3558,18 @@ void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
         return;
     }
     auto* const r = pool.region.get();   // (a region's counts; none: a stage with no plan, released alike)
+    const auto self = std::this_thread::get_id();
     bool again = false;   // (a block not yet retirable -- behind its events, or capture-deferred: asked again)
-    for (auto it = pool.blocks.begin(); it != pool.blocks.end();) {
-        const auto base = *it++;   // (advanced first: the retirement may erase this block from the pool's set)
+    for (auto it = pool.off_blocks.begin(); it != pool.off_blocks.end();) {
+        const auto base = *it++;   // (advanced first: the retirement erases this block from the pool's sets)
         const auto found = pool_blocks_.find(base);
-        if (found == pool_blocks_.end() || found->second.off_phase == 0) continue;
+        if (found == pool_blocks_.end()) continue;
         auto& block = found->second;
+        // (another thread's load: its own program allocation releases it -- this pass leaves it armed)
+        if (block.off_thread != self) {
+            again = again || !block.live;
+            continue;
+        }
         if (quarantined_locked_(base)) block.quarantined = true;   // (as drain_pool_caches_locked_ re-checks)
         if (block.live) {
             // (a load temporary the program outlived: kept, counted once -- released at its free,
@@ -3593,14 +3601,19 @@ void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
         const auto bytes = block.span.bytes;
         block.cached = false;
         block.retiring = true;
-        const bool filed_off = r && r->block_class.count(base) != 0 &&
-                               r->block_class.at(base).kind == PoolClass::Off;
-        if (r) r->block_class.erase(base);
+        // (the class the region filed it in -- Off, or run-only when its record failed -- gives its carved bytes
+        //  back; a block it never filed, none)
+        std::optional<PoolClass> filed;
+        if (r)
+            if (const auto c = r->block_class.find(base); c != r->block_class.end()) {
+                filed = c->second.kind;
+                r->block_class.erase(c);
+            }
         (void)deallocate_locked_(base);
         // (counted only when the retirement took: a fence that could not be recorded quarantines the span, held)
         if (r && !quarantined_locked_(base)) {
-            if (filed_off) {
-                auto& carved = r->class_carved[static_cast<int>(PoolClass::Off)];
+            if (filed) {
+                auto& carved = r->class_carved[static_cast<int>(*filed)];
                 carved -= std::min(carved, bytes);
             }
             r->counts.off_released_bytes += bytes;
@@ -4248,7 +4261,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         // aligned): on the raw size a 100-byte tensor would refuse the 512-byte block the plan reused.
         const std::size_t reuse_asked = align_up(bytes);
         // (E36: the program's first allocation after a load phase gives that phase's cached blocks back)
-        if (pool.off_unreleased && std::this_thread::get_id() == pool.off_thread &&
+        if (pool.off_unreleased &&
             foxburrow::plan::StageAllocationScope::current() != foxburrow::plan::StageAllocation::OffProgram)
             release_ended_off_phase_locked_(pool);
         // (the region is a fresh block of its own, never a cached one: `making` skips the reuse)
@@ -4578,12 +4591,13 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 foxburrow::plan::StageAllocationScope::current() == foxburrow::plan::StageAllocation::OffProgram &&
                 (!pool.region || std::this_thread::get_id() == pool.region->thread);
             pool_blocks_.emplace(s.base, PoolBlock{pool_id, s, stream, true, false, false, false, false,
-                load_phase ? foxburrow::plan::StageAllocationScope::off_phase() : 0, false});
+                load_phase ? foxburrow::plan::StageAllocationScope::off_phase() : 0, false,
+                std::this_thread::get_id()});
             pool.blocks.insert(s.base);
             ++pool.live_blocks;
             if (load_phase) {
+                pool.off_blocks.insert(s.base);
                 pool.off_unreleased = true;
-                pool.off_thread = std::this_thread::get_id();
             }
             if (pool.region && !making) {
                 const bool off = std::this_thread::get_id() == pool.region->thread &&
@@ -4602,6 +4616,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             if (pool.region) pool.region->block_class.erase(s.base);
             pool_blocks_.erase(s.base);
             pool.blocks.erase(s.base);
+            pool.off_blocks.erase(s.base);
             (void)space_.release_span(s);
             stream_uses_.erase(s.base);
             out.error = std::current_exception();
@@ -4654,6 +4669,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 auto& pool = private_pools_.at(block->second.pool);
                 unnote_run_allocation_locked_(pool, s.base);
                 pool.blocks.erase(s.base);
+                pool.off_blocks.erase(s.base);
                 --pool.live_blocks;
                 pool_blocks_.erase(block);
             }
@@ -4997,7 +5013,9 @@ void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
             block.cached = true;
             return; // Pool ownership retains refs after the last tensor dies.
         }
-        private_pools_.at(block.pool).blocks.erase(base);
+        auto& owner_pool = private_pools_.at(block.pool);
+        owner_pool.blocks.erase(base);
+        owner_pool.off_blocks.erase(base);
         pool_blocks_.erase(it);
     }
     if (g_settle_notify != nullptr) g_settle_notify(device_, base);

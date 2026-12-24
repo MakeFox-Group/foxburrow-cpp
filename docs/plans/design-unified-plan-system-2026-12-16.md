@@ -3852,6 +3852,19 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   every family's load scratch (it retired the whole execution pool, ending a region it found, and waited
   synchronously -- settle_wait_all -- which a plan funding the merge beside the pool, E35, no longer needs: the
   release is fenced on the lane's stream, whose pull-back had already finished, so the events have retired).
+  AUDIT (ed021e9c): no high. FIXED (this commit): MEDIUM 1 -- a block marked in a load phase whose ask the region
+  filed run-only (a region failed or retired: the class branch skipped) was refused to its own phase's later asks,
+  more growth during a load; block_serves now lets a marked block serve its own phase's asks whatever their class,
+  and an Off ask only a block of its phase. LOW 3 -- a pool-wide off_thread (last carver wins, a pass over every
+  thread's blocks): each block keeps its carving thread (PoolBlock::off_thread) and a pass releases only the
+  calling thread's, another thread's cached block keeping the pool armed for its own. LOW 6 -- the pass scanned
+  every pool block: the pool keeps its load blocks' set (PrivatePool::off_blocks, erased wherever a block leaves
+  the pool), the pass walks only it. LOW 4/5 -- the release gives back the carved bytes of the class the region
+  actually filed the block in (Off, or run-only when its record failed), and a failed record erases any stale
+  entry at that address. NIT -- a 124-column comment. MEDIUM 2 (the retire's removal untested) is the next
+  reading: a MOSS LoRA merge then its first forward on glucose -- released bytes, no overdraft, the same thread
+  (load_dit runs on the stage's thread, as the first forward: the stage body calls both); merge and sampling now
+  one region (retire_execution_pool's re-offer, written for MOSS, is generic: its comment no longer names MOSS).
   AUDIT 3 (d3570e2a): no high. FIXED (this commit): MEDIUM -- drain_pool_caches_locked_ read stream_uses_.at() for
   a cached block (the invariant that every pool block has a record holds -- allocate records each new span -- but
   the drain now reads by find and skips the fence for a block without one, as the release does); LOW --

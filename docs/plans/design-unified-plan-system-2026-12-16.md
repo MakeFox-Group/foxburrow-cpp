@@ -3759,7 +3759,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   line's "durable band block" holds while weights are always arena-served (g_serve_weights has no reader).
   HOLD: glucose stays on d19f49de (16:19) for the P3 reading of items 3, 5, 9 and E35's close (undeclared 0 on every
   op over the held boot); no restart until that reading unless a defect is found.
-- [ ] **E36** (FOUND 12-22 14:3x, E35's audit) **Admission sums a stage's LOAD phase and its PROGRAM phase.**
+- [x] **E36** (FOUND 12-22 14:3x, E35's audit) **Admission sums a stage's LOAD phase and its PROGRAM phase.**
   workspace_bytes() = input_copy + transient_load + pool + library: a stage's in-stage loads (ModelLoader's build /
   pour / finish, the MOSS merge) run BEFORE its program's first allocation and their scratch is freed into the same
   execution pool (the arena files it Off, then the program's blocks reuse the pool), so the stage's peak is
@@ -3885,6 +3885,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   counted (PrivatePool::off_arms_dropped) and said on the pool's [pool-refusals] line ("load-release arms
   dropped=N"), the line now written for a pool with any. LOW, kept: such a thread's blocks are held to the pool's
   end (a stage's loads run on its own thread; none expected).
+  CLOSING READING ON GLUCOSE 17:18-17:21 (build 1e1aa546 = c962fcc4, the 15-job repro set): 15/15 ok; every load's
+  scratch released at its program's first allocation, exactly its declaration, none live: denoise_base 7 runs and
+  cohort_base 110.8 = 110.8 MiB; the MOSS LoRA merge (moss_dit_sample_hires, merging=true) 172.1 = 172.1 MiB --
+  the generalised release replacing retire_merge_scratch, with no overdraft. 0 overdrafts, undeclared, overdrawn,
+  held, conflicts, unscoped inputs, lost walks, plan-proof failures, discards, dropped arms or [error] lines. Step 2
+  (admission by phase) stays WITHDRAWN: the release is asynchronous by design and the plan funds the sum, never an
+  under-count. E36 CLOSED (12-24 17:21).
   AUDIT 3 (d3570e2a): no high. FIXED (this commit): MEDIUM -- drain_pool_caches_locked_ read stream_uses_.at() for
   a cached block (the invariant that every pool block has a record holds -- allocate records each new span -- but
   the drain now reads by find and skips the fence for a block without one, as the release does); LOW --

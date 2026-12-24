@@ -1359,12 +1359,17 @@ std::size_t Arena::release_unfilled_plan(const FillPlan& plan, const char** why)
     };
     if (why != nullptr) *why = nullptr;
     if (!plan.claimed) return none("the plan funded no slot");
+    // (the same admission reap_free_slots_locked_ takes: no vacate while a capture forbids it)
+    VmmSpace::CaptureSensitiveClaim claim;
+    if (!claim) return none("a capture forbids the vacate now");
     std::lock_guard<std::mutex> lk(mu_);
     if (abandoned_.load(std::memory_order_relaxed)) return none("the device is abandoned");
     for (auto& sl : slots_) {
         if (sl.key() != plan.key || sl.span().base != plan.base) continue;
         if (sl.occupied() || sl.pins() > 0 || filling_bases_.count(plan.base) > 0)
             return none("the slot is another fill's now");
+        // (a fill or a release since the plan bumped it: a peer used these bytes, its kernels maybe still queued)
+        if (sl.generation() != plan.generation) return none("the slot's generation moved since the plan");
         if (sl.vacant()) return none("the slot is vacant already");
         const Span sp = sl.span();
         // (unfenced: the plan funded it and no fill wrote it, so no kernel can be reading it -- reap's fence guards

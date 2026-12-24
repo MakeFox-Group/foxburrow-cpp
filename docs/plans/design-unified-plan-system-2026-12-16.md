@@ -4623,6 +4623,15 @@ E45/E46: none in 5.7 h; open.
   withdrawn: it was the precise fix. Also: the vacate is hoisted out of the log call (no side effect in a format
   argument); the line says the plan's slot "vacated, N MiB" or "kept: <why>", never an ambiguous 0; and
   begin_weight_fill's declined-eviction path, silent before, now says it.
+  AUDIT 2 (97c0ef43): no high; one medium. FIXED (this commit): release_unfilled_plan checked the slot by key and
+  base only -- a peer could take the funded slot in the plan/commit gap, fill it, run, release it (generation
+  bumped, kernels maybe still queued), and the refused plan would then vacate it unfenced: the context-death class
+  the vacate fence exists for; now the slot's generation must equal the plan's (a reclaim keeps it; a fill, a
+  release or a recarve moves it). The release takes reap's CaptureSensitiveClaim. Said plainly in the header: a
+  free slot the plan took without funding it (unoccupied, mapped, not vacant: it may have been read) is not
+  released here -- the fenced reap vacates it under pressure -- so the fix covers the funded case, which is the
+  12:23 one (a fresh carve); and the refund can wait for a fence sweep when a wider fenced guard covers the base
+  (rare, bounded by the sweep). cuda_arena.hpp:1354 (126 columns since 09-17) wrapped.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

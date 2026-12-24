@@ -1113,8 +1113,11 @@ public:
     // (E48) After a refused commit: the slot this plan funded (plan.claimed), still unoccupied, unpinned and not
     // mid-fill, is vacated at once -- unfenced, since nothing has read it since the plan funded it -- so its durable
     // charge is refunded before the band path loads the model again (a held empty slot beside the band copy was the
-    // model twice). Only that slot: a peer's planned slot is not touched. Returns the bytes vacated; 0 when the plan
-    // funded nothing or its slot is someone's now (`why` says which).
+    // model twice). Only that slot, and only at the plan's generation (a peer that filled and released it in the gap
+    // may still have kernels reading it: then it is not this plan's to vacate unfenced). A free slot the plan took
+    // without funding it is not released here -- its bytes may have been read; the fenced reap vacates it under
+    // pressure. Returns the bytes vacated (their refund can wait for a fence sweep when a wider fenced guard covers
+    // the base); 0 when the plan funded nothing or its slot is someone's now (`why` says which).
     std::size_t release_unfilled_plan(const FillPlan& plan, const char** why) noexcept;
     void end_fill() noexcept;
     // Whether this thread is filling a weight slot now (a fill open: a nested begin_weight_fill joins it rather than
@@ -1351,7 +1354,8 @@ public:
     [[nodiscard]] VmmSpace::ExecutionProjection project_execution(VmmSpace::ExecutionBudget budget,
         const std::vector<VmmSpace::SharedAllocation>& resources,
         const std::vector<std::shared_ptr<const std::string>>& completed = {}) const {
-        return failed_completion() ? VmmSpace::ExecutionProjection{} : space_.project_execution(budget, resources, completed);
+        return failed_completion() ? VmmSpace::ExecutionProjection{}
+                                   : space_.project_execution(budget, resources, completed);
     }
     void release_execution(const std::string& owner) noexcept;
     // The pool half of release_execution alone: the execution's workspace

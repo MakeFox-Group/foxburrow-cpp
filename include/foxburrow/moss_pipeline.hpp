@@ -234,7 +234,7 @@ struct MossHostPlan {
     ContentKey key, clean_key;
     std::size_t destination_bytes = 0, peak_bytes = 0;
     // The LoRA stack merged into the DiT (moss_bakes_dit_loras): the factors the
-    // merge reads, and the card working set of its largest module.
+    // merge reads, and the card scratch of the merge: merge_dit replayed on Meta in one load measure (E43).
     std::optional<LoraFactorPlan> bake;
     std::size_t device_bytes = 0;
 };

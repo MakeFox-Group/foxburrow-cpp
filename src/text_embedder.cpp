@@ -418,9 +418,9 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
                 // (the load's own transient: hold_int8_transposed builds a linear's
                 // held form before its [N, K] form is freed, the largest linear's
                 // weight twice for that moment -- in the loader's Weights scope, so
-                // not the pool the load measure simulates: declared beside it, from
-                // the shape, never smaller than the moment)
-                plan.transient_load_bytes = std::max(plan.transient_load_bytes, aligned_device_tensor_bytes(
+                // not the pool the load measure simulates, which stays held beside
+                // it: added to it, from the shape)
+                plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes, aligned_device_tensor_bytes(
                     static_cast<std::size_t>(pad8(g.intermediate) * pad8(g.hidden))));
             }
             // The stage's own forward, traced: text_embed over that model at the batch and token symbols. Its

@@ -1651,7 +1651,8 @@ std::atomic<std::uint64_t> off_phases{0};
 }  // namespace
 StageAllocationScope::StageAllocationScope(StageAllocation kind) noexcept
     : previous_(t_allocation), previous_phase_(t_off_phase) {
-    // (off-program work is wholly so: a scope inside it never makes its allocations the cursor's, nor a phase)
+    // (off-program work is wholly so: a scope inside it never makes its allocations the cursor's, nor a phase --
+    //  both stay, and the destructor restores what they were)
     if (previous_ == StageAllocation::OffProgram) return;
     t_allocation = kind;
     if (kind == StageAllocation::OffProgram) t_off_phase = off_phases.fetch_add(1, std::memory_order_relaxed) + 1;

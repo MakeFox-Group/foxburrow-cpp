@@ -127,6 +127,9 @@ struct LoraFactorPlanModule {
     std::size_t factor_fp32_bytes = 0;   // every factor tensor of the module, at fp32
 };
 std::vector<LoraFactorPlanModule> lora_factor_plan_modules(const LoraFactorPlan& plan);
+// The plan's factor records as prepare_lora_factors will make them, in its order, each tensor a Meta tensor of its
+// planned shape and dtype: for a family's planning replay of what it does with them (MOSS's merge, E43).
+std::vector<PreparedLoraFactor> lora_factor_plan_meta_records(const LoraFactorPlan& plan);
 
 // The fp32 change the production host bake makes to component weight `key`
 // when it merges `lora` at strength 1: the bake of `zero`, an all-zero fp32

@@ -747,7 +747,6 @@ struct MossBakeModule {
     std::int64_t out = 0, in = 0;     // N, K of the linear
     bool int8 = false, bias = false;
     std::size_t destination = 0;      // host bytes of its merged tensors
-    std::size_t device = 0;           // card working set of its merge
 };
 
 std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const LoraFactorPlan& factors) {
@@ -791,21 +790,6 @@ std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const Lo
             bias_bytes = fb::weight_bytes(*b);
         }
         m.destination = placed_bytes(weight_bytes) + placed_bytes(scale_bytes) + placed_bytes(bias_bytes);
-        if (m.int8) {
-            // On the card, beside the resident DiT, per chunk of rows (merge_module):
-            // the bf16 source rows, their fp32 copy and its rotation, a full
-            // delta's rows as uploaded and rotated, |rows| for the scale, the
-            // int8 result; every factor as uploaded and rotated; the scale and
-            // bias at fp32.
-            const auto chunk = static_cast<std::size_t>(merge_chunk_rows(m.out, m.in)) * static_cast<std::size_t>(m.in);
-            m.device = chunk * 24 + listed.factor_fp32_bytes * 3
-                     + scale_bytes * 2 + bias_bytes * 3 + static_cast<std::size_t>(m.out) * sizeof(float) * 4;
-        } else {
-            // The fp32 rows, the factors as uploaded and at fp32, scale and bias.
-            const auto cells = static_cast<std::size_t>(m.out) * static_cast<std::size_t>(m.in);
-            m.device = cells * sizeof(float) * 2 + cells + listed.factor_fp32_bytes * 3
-                     + scale_bytes * 2 + bias_bytes * 3 + static_cast<std::size_t>(m.out) * sizeof(float) * 2;
-        }
         modules.push_back(std::move(m));
     }
     return modules;
@@ -871,9 +855,12 @@ torch::Tensor full_precision_rows(const MossFullPrecisionFiles& full, const std:
             float alpha = static_cast<float>(rank);
             torch::Tensor down, up;
             if (meta) {
-                const auto options = torch::TensorOptions().device(device).dtype(torch::kFloat32);
-                down = torch::empty({rank, in}, options);
-                up = torch::empty({hi - lo, rank}, options);
+                // (as the run makes them: uploaded as stored, then at fp32)
+                const auto stored = [&](const auto& entry) {
+                    return torch::TensorOptions().device(device).dtype(safetensors_dtype_to_torch(entry->dtype));
+                };
+                down = torch::empty({rank, in}, stored(down_entry)).to(torch::kFloat32);
+                up = torch::empty({hi - lo, rank}, stored(up_entry)).to(torch::kFloat32);
             } else {
                 auto& file = *full.loras.at(index);
                 const auto down_key = part.stem + ".lora_down.weight", up_key = part.stem + ".lora_up.weight";
@@ -891,20 +878,6 @@ torch::Tensor full_precision_rows(const MossFullPrecisionFiles& full, const std:
     return rows;
 }
 
-// The card bytes a chunk's source LoRAs add (full_precision_rows): each part's
-// down factor as stored and at fp32, and its chunk of the up factor likewise.
-std::size_t full_precision_lora_device_bytes(const MossFullPrecision& full, const MossBakeModule& m) {
-    std::size_t bytes = 0;
-    const auto rows = static_cast<std::size_t>(merge_chunk_rows(m.out, m.in));
-    for (const auto& [source, strength] : full.loras)
-        for (const auto& part : source_parts(m.name, m.out))
-            if (const auto down = source.get(part.stem + ".lora_down.weight"); down && !down->shape.empty()) {
-                const auto rank = static_cast<std::size_t>(down->shape[0]);
-                bytes = checked_resource_add(bytes, rank * (static_cast<std::size_t>(m.in) + rows) * sizeof(float) * 2);
-            }
-    return bytes;
-}
-
 // One module of the resident DiT, merged in place on its card. An INT8 linear
 // is rebuilt from its full-precision source a chunk of rows at a time (its
 // scales are per row, so a chunk quantises exactly as the whole would): the
@@ -914,8 +887,11 @@ std::size_t full_precision_lora_device_bytes(const MossFullPrecision& full, cons
 void merge_module(nn::LinearImpl& linear, const MossBakeModule& m,
                   const std::vector<const PreparedLoraFactor*>& records, const MossFullPrecisionFiles* full,
                   torch::Device device) {
+    // (a factor uploaded: a new allocation of its shape and dtype, on Meta as on the card -- a planning replay's
+    //  factors are Meta already, where .to would allocate nothing, E43)
     const auto up = [&](const torch::Tensor& t) {
-        return device.is_meta() ? t.to(device) : transfer_prepared_tensor(t, device);
+        return device.is_meta() ? torch::empty(fb::weight_sizes(t), t.options().device(device))
+                                : transfer_prepared_tensor(t, device);
     };
     torch::Tensor bias;
     if (m.bias) {
@@ -1135,12 +1111,13 @@ void unregister_merge_source(const std::string& key, std::uint64_t owner) {
 }
 
 // The stack's merge, in place on a restored clean DiT.
-void merge_dit(MossDiTImpl& model, const PreparedLoraFactors& factors, const std::vector<MossBakeModule>& modules,
+void merge_dit(MossDiTImpl& model, const std::vector<PreparedLoraFactor>& factors,
+               const std::vector<MossBakeModule>& modules,
                const MossFullPrecisionFiles* full, torch::Device device) {
     torch::NoGradGuard no_grad;
     const auto begin = std::chrono::steady_clock::now();
     std::unordered_map<std::string, std::vector<const PreparedLoraFactor*>> by_module;
-    for (const auto& record : factors.records) by_module[record.module_name].push_back(&record);
+    for (const auto& record : factors) by_module[record.module_name].push_back(&record);
     std::unordered_map<std::string, nn::LinearImpl*> linears;
     for (const auto& [name, linear] : model.named_linears()) linears.emplace(name, linear);
     for (const auto& m : modules) {
@@ -1237,10 +1214,22 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
                                       ":" + moss_full_precision_identity(*prepared.moss_full_precision));
     plan.key = {ModelRef{ModelFamily::Moss, ModelSubkind::MossDit,
                          prepared.label + "#bake=" + hash.digest.hex().substr(0, 16)}, hash};
-    for (const auto& m : moss_bake_modules(*shape, *plan.bake)) {
-        plan.destination_bytes = checked_resource_add(plan.destination_bytes, m.destination);
-        plan.device_bytes = std::max(plan.device_bytes,
-            checked_resource_add(m.device, full_precision_lora_device_bytes(*prepared.moss_full_precision, m)));
+    const auto modules = moss_bake_modules(*shape, *plan.bake);
+    for (const auto& m : modules) plan.destination_bytes = checked_resource_add(plan.destination_bytes, m.destination);
+    // The merge's card scratch: merge_dit itself replayed on the shape DiT, the factors as planned and the
+    // full-precision source by its headers (full_precision_rows' Meta path), under the run's Transient scope (load_dit)
+    // and in one load measure -- every module's chunks in the stage's caching pool, each module's freed rows kept for
+    // the next that fits them, so the scratch is the pool they grow, not the largest module's working set (E43).
+    {
+        const auto records = [&] {
+            const MetaAllocationTracePause untraced;   // (the job's host factors in the run: not the card's)
+            return lora_factor_plan_meta_records(*plan.bake);
+        }();
+        const MossFullPrecisionFiles full{prepared.moss_full_precision, nullptr, {}};
+        plan.device_bytes = measure_meta_load([&] {
+            const fb::LifetimeScope scratch(fb::Lifetime::Transient);
+            merge_dit(*shape, records, modules, &full, torch::kMeta);
+        }).transient();
     }
     if (plan.destination_bytes) plan.destination_bytes = checked_resource_add(plan.destination_bytes, kBakePlacement);
     plan.peak_bytes = plan.destination_bytes;
@@ -1717,7 +1706,7 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
                                                " has no full-precision source to merge into");
                     // (the merge is the stage's work outside its traced program: never walked on the plan's offsets)
                     const plan::StageAllocationScope merging(plan::StageAllocation::OffProgram);
-                    merge_dit(*model, *factors, modules, full.get(), device);
+                    merge_dit(*model, factors->records, modules, full.get(), device);
                 }
                 return;
             }

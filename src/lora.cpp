@@ -3145,6 +3145,28 @@ std::vector<LoraFactorPlanModule> lora_factor_plan_modules(const LoraFactorPlan&
     return modules;
 }
 
+std::vector<PreparedLoraFactor> lora_factor_plan_meta_records(const LoraFactorPlan& plan) {
+    if (!plan.data || plan.key != plan.data->key)
+        throw std::logic_error("LoRA factor records have no immutable plan");
+    std::vector<PreparedLoraFactor> records;
+    for (const auto& row : plan.data->rows)
+        for (const auto& record : row.records) {
+            PreparedLoraFactor result;
+            result.module_name = row.target.module_name;
+            result.kind = row.target.kind;
+            result.scale = record.scale;
+            result.row_offset = record.row_offset;
+            result.row_size = record.row_size;
+            const std::array<torch::Tensor*, 4> tensors{&result.A, &result.B, &result.D, &result.bias_delta};
+            for (std::size_t t = 0; t < tensors.size(); ++t)
+                if (const auto& layout = record.tensors[t]; layout.present)
+                    *tensors[t] = torch::empty(layout.shape,
+                                               torch::TensorOptions().device(torch::kMeta).dtype(layout.dtype));
+            records.push_back(std::move(result));
+        }
+    return records;
+}
+
 std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
     const LoraFactorPlan& plan, const std::vector<LoraPreparationTarget>& targets,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack) {

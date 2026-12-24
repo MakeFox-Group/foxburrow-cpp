@@ -3132,15 +3132,8 @@ std::vector<LoraFactorPlanModule> lora_factor_plan_modules(const LoraFactorPlan&
         } else if (found->in_features != row.target.shape.back()) {
             throw std::logic_error("LoRA factor targets disagree on the input width of " + row.target.module_name);
         }
-        for (const auto& record : row.records) {
+        for (const auto& record : row.records)
             if (record.tensors[3].present) found->bias = true;
-            for (const auto& tensor : record.tensors) {
-                if (!tensor.present) continue;
-                std::size_t numel = 1;
-                for (const auto extent : tensor.shape) numel *= static_cast<std::size_t>(extent);
-                add_factor_bytes(found->factor_fp32_bytes, numel * sizeof(float));
-            }
-        }
     }
     return modules;
 }

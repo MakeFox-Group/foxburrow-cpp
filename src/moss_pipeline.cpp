@@ -72,6 +72,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <sys/stat.h>
 #include <set>
@@ -1223,6 +1224,19 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
     {
         const auto records = [&] {
             const MetaAllocationTracePause untraced;   // (the job's host factors in the run: not the card's)
+            // (the merged modules' tensors as the run binds them, each in its source's dtype -- the shape DiT's are
+            //  fp32, where a bf16 weight's .to(fp32) and the cast back are the run's allocations)
+            std::unordered_set<std::string> merged;
+            for (const auto& m : modules) merged.insert(m.name);
+            for (auto& [key, like] : module_tensors(*shape)) {
+                const auto dot = key.rfind('.');
+                if (dot == std::string::npos || !merged.count(key.substr(0, dot))) continue;
+                const auto entry = prepared.bundle.primary.get(file_key_for(key));
+                if (!entry) throw std::logic_error("MOSS LoRA bake: the DiT file has no " + key + " to merge into");
+                const auto options = torch::TensorOptions().device(torch::kMeta);
+                bind_inference_tensor(like, torch::empty(entry->shape,
+                                                         options.dtype(safetensors_dtype_to_torch(entry->dtype))));
+            }
             return lora_factor_plan_meta_records(*plan.bake);
         }();
         const MossFullPrecisionFiles full{prepared.moss_full_precision, nullptr, {}};
@@ -2742,9 +2756,11 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         fb::finish_trace(draft, trace, {output, inpaint_output.clean, inpaint_output.keep});
         // The merge runs as the DiT loads, before any forward, outside the traced program (its allocations are
         // OffProgram: StageAllocationScope in the merge): the plan's declared off-program term, transient_load_bytes,
-        // beside the load's own transient. (It was folded into activation_bytes, which a plan with a pool figure
-        // never funds -- workspace_bytes -- so the merge ran on the pool's slack, and a SERVED plan, funded its
-        // region + residual + kept, would have run it unfunded: E35.) Summed beside the pool, as every family's load
+        // beside the load's own transient -- the pool merge_dit's Meta replay grows (plan_moss_dit_weights, E43);
+        // its library operators' workspaces are the stage's workspace grant's (library_workspace_bytes), not the
+        // pool. (It was folded into activation_bytes, which a plan with a pool figure never funds -- workspace_bytes
+        // -- so the merge ran on the pool's slack, and a SERVED plan, funded its region + residual + kept, would have
+        // run it unfunded: E35.) Summed beside the pool, as every family's load
         // transient is: the merge's scratch retires before the first forward (retire_merge_scratch), so the true
         // peak is the larger of the two -- funding by phase, for every family's loads at once, is E36.
         if (merging)
@@ -2760,7 +2776,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         if (text) draft.plan.forward_count = request.prepared_host->moss_text->prompts.size();
         if (denoise && factors)
             spdlog::info("[moss-bake] plan {} on cuda:{}: merging={} merged={} resident={:.1f} MiB activation={:.1f} MiB "
-                         "merge_working_set={:.1f} MiB transient_load={:.1f} MiB (the merge's with the load's) "
+                         "merge_pool={:.1f} MiB transient_load={:.1f} MiB (the merge's with the load's) "
                          "h2d={:.1f} MiB",
                          draft.plan.representation, card.cuda_index(), merging, pipeline.impl_->dit_merged,
                          draft.plan.resident_weights_bytes / 1048576.0, draft.plan.activation_bytes / 1048576.0,

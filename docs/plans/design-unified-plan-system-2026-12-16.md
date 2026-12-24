@@ -4740,7 +4740,7 @@ the run never asks: to read whether by design -- vae_decode's is skipped=1 on ev
   (x * 1.0f is x exactly in IEEE arithmetic: no value changes). Cost: one [1,77,768] multiply and one [1,77]
   reduction per chunk on the skip paths. Every prompt now makes the program its plan traced. To read: sdxl
   text_encode conflicts 0 over a day.
-- [ ] **E51** (FOUND 12-24 15:4x, the day's reading; READ 17:1x) **MOSS denoise runs hold one tensor past the
+- [ ] **E51** (FOUND 12-24 15:4x, the day's reading; READ 15:xx) **MOSS denoise runs hold one tensor past the
   pool's retirement: a stage output the positional to_end rule does not see -- (c9) met.** 114 of 1,847
   moss_dit_sample / moss_dit_sample_hires runs over the day, every one a SHADOW run (served=0), held=1 with one span:
   `[site 4321 aten::add 8.0 MiB]` 60 runs, 6.2 / 6.0 MiB 16, `[site 4209 aten::add 0.9 MiB]` 12, `[site 3035

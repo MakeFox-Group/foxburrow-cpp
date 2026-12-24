@@ -4579,6 +4579,25 @@ book 1, none 995. Disk keys 1,947. [pool-refusals] 3,949 none, 209 other-class. 
 0/71/5049, 12/135/7286; moss_ref_encode0 0/14/252 (new shapes). Every op 0 discards. Items 5 and 9 OPEN: full
 traces falling (dit 11.5% -> 5%, text 6% -> 2%) while new shapes keep arriving at daytime volume; read again.
 E45/E46: none in 5.7 h; open.
+- [ ] **E48** (FOUND 12-24 12:23, prod monitor) **a refused weight-slot commit leaves its slot held while the load
+  goes per-tensor: the model's weights held twice.** Job 35805443's embed stage (gemma4-vision, cuda0, a cold load;
+  template answer, durable plan 1,140,850,688 B) peaked at 2,278,297,600 B durable: 1,137,446,912 B over, across 353
+  allocations. Sequence (glucose log 12:22:59.893-12:23:08.256): placement cold on lane 2; reserve-evict of
+  LTX-VAE (1,384 MiB) to make room; `[weight-fill] dev=0 'gemma4-vision...' commit refused -- per-tensor band
+  fallback (displaced '-')` (module_load.hpp begin_weight_fill: plan_fill gave a plan, commit_fill returned false);
+  the first overdraft at once (kind=durable, asked 47,185,920 B with 1,696,768 B of plan left), the stage holding a
+  1,139,148,800 B gemma4-vision span (the slot plan_fill carved for the fill, Arena::plan_fill's new-slot path:
+  space_.alloc(durable, tenant)) beside the per-tensor fallback's first tensor; the load then restored 1,086.3 MiB
+  per-tensor in 6,808 ms at 0.18 GB/s (H2D 6,192 ms; the same model's slot load on cuda1 at 12:19:01 took 156 ms
+  at 7.5 GB/s). ONE stage, one load (no peer lane on the tenant: one LOAD_EMBED line). [pool-refusals] none (not
+  E45's kind: a durable overdraft, the execution pool within its plan). THREE DEFECTS: (1) commit_fill refuses
+  without a reason -- six silent refusal paths (no slot at the plan's base; generation, tenant, pins or
+  fresh_unpinned changed; adopt_span refused) of which only two log -- a silent fallback, against the standing
+  rule; (2) the refused plan's freshly carved slot stays held (and charged to the stage) while the per-tensor load
+  allocates the model again: twice the weights; (3) the per-tensor fallback ran at 0.18 GB/s, ~40x slower than the
+  slot. FIX DIRECTION (to research and decide): commit_fill names its refusal; a refused plan gives back a slot
+  it carved (its span vacated, not charged), so the fallback holds one copy; and why this commit was refused at
+  all (a lone filler on a slot it just carved should not be refusable), then why the fallback's H2D is that slow.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

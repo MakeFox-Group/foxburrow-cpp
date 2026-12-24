@@ -4271,6 +4271,26 @@ ea10609ef6601d57, answering 20:07:08, 0 [error] lines. The store is cold (a new 
 readings: E42 on served regions (off-program and kept carves against their terms, 0 overdrawn), E43 on MOSS LoRA
 bakes (the merge_pool figure, the merge's off-program carve against it, 0 overdrafts) and the replay's planning
 cost.**
+**P3 READING 12-23 21:1x (7c76b9b8, 1.1 h since 20:07, the store cold).** GET /plan: settle_checks 3,292,
+differences 0, refusals 0, errors 0. 0 discards, 0 undeclared, 0 overdrawn, 0 plan-proof, 0 [plan] warnings, 0
+[error] lines. E38: run_verify_answers 13, run_verified 12, misses 0. E39 answers: memo<trace 327, memo<template+verify
+94, none 92, memo<template 28, memo<template+run-verify 12, memo<template+check 12. E43: 166 MOSS plans, every
+bake already merged (merging=false, merge_pool 0) -- no merge yet to read. TWO DURABLE OVERDRAFTS, 21:09 and 21:12:
+h3_dit_sample with a plain LoRA, 9,097,216 B past the durable plan each -- E44 (found, fixed below; not E42's: no H3
+DiT stage with a LoRA appears in the logs back to 12-21, and E42 changed no durable path). R3 per run (first hour,
+cold): moss_dit_sample 9.2%, moss_text_encode 8.3%, rrdb 4.2%, vae_decode 3.7%, vae_encode 2.4%; template share
+moss_dit_sample 98%. Items 5 and 9 OPEN (cold store).
+- [ ] **E44** (FOUND 12-23 21:1x, this reading) **an H3 LoRA job uploaded the adaLN curve grid to the card whether
+  or not an adaLN adapter took it.** Jobs 35785726 and 35785787: h3_dit_sample with a 208-module low-rank LoRA, 0
+  adaLN adapters; durable plan 15,831,400,448 B, held 15,840,497,664 B (the DiT's slot 14,589,011,456, the factors,
+  and one 11,020,800 B span). The 11 MB span is the curve grid: the pipeline (DiT recipe) uploaded it under the
+  loader's Weights lifetime for every LoRA stack and passed it to apply_lora, which keeps it (adaln_curve_grid_)
+  only on an adaLN hit; the plan counts it only when kept (h3_resource_plan, resident.add). Without a hit it sat in
+  the weights band through the attach, no term's (11.02 MB less the durable plan's 0.88 MB of layout slack = the
+  9.1-10.0 MB over). FIX (4b63ad0f): the pipeline passes the host grid; apply_lora uploads it, under the same Weights
+  scope, only on the first adaLN hit (clear_loras resets it) -- the card holds it exactly when the plan counts it.
+  REJECTED: counting the grid in the durable plan for every LoRA stack (funds 11 MB a stack without adaLN never
+  uses); freeing it after the attach (the band still holds it through the factors' uploads).
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

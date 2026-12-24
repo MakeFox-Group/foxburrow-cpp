@@ -1740,9 +1740,19 @@ denoise_base. Defective: 2 runs in 553 --
   the resident sim 1's 17, 4,719 matched, 0 missed / skipped; the whole store 3,277 perfect-run walks,
   1,251,925,627 allocations, 0 cursor defects (3 keys "cannot be read": the new build's store replaced the old
   directory mid-walk -- deleted, not defects). Glucose restarted on 2f435630; held=0 on streamed runs to read.
-- [ ] **(c9) A trace's outputs as such (from (c8)'s audit):** a site flag `output` (finish_trace's outputs, stored with
+- [x] **(c9) A trace's outputs as such (from (c8)'s audit):** a site flag `output` (finish_trace's outputs, stored with
   the variant as `input` is), the to_end rule exact (an output's free, or never freed) rather than positional, so a
   simulation's tail temporaries keep their region offsets. Research the store format's versioning first.
+  CLOSED 12-24 17:5x -- NOT NEEDED, decided from the code and the readings: the store needs no versioning (keyed by
+  build id, plan_store.hpp). The positional rule IS the exact one: rule.to_end = a root free after the simulation's
+  last own op (plan_offsets.cpp, trailing_ -- since (c8) counted over the simulation's own ops only), i.e. an
+  instance alive when the program ends; at run such an instance -- an output, or a tail temporary (a decode's last
+  feature map, a final cat's chunks) freed by the C++ scope after the stage's last kernel -- is alive at the
+  program's end just the same, the pool's, kept_to_end's. An `output` flag would separate the two kinds but both
+  belong to the same term; giving a tail temporary a region offset would hold it in the region past the program,
+  as (c8) found wrong. Readings: every proving run satisfies run_only == to_end - to_end_inputs (region_verdict),
+  the E49(b) keyframe runs among them once the pad's hidden copy was gone (17:29); no to_end misclassification in
+  any reading since (c8).
 - [x] **(c5g) RECURRED as denoise_hires (1 run in 33):** (CLOSED 12-24 15:4x: 251 denoise_hires / cohort_hires runs over the day, conflicts 0, unplanned 0) 2,105 conflicts and 20 unplanned, first `site 3680 aten::empty
   +14745600 meets site 3672 aten::empty +7372800, placed 2 before at pass 6 body 12 op 0; at sampler_steps 0/5->0
   blocks 7/9->7 body 13 next op 10` -- the same rare SDXL class as (c5g)'s denoise_base: a capture of that run owed.

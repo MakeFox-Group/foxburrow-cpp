@@ -4680,6 +4680,11 @@ occurrence (the watch now delivers).**
   stacked (they lived beside the stack through the whole denoise); regional_attend's length check runs before any
   work; an empty region list throws instead of reading front(); the dead clear() is gone; the state doc's shape is
   [N, L, dim]; "exactly" reads "equal in value" (the batched projection may round differently from a lone one).
+  AUDIT 2 (f235b325): two NITs; <stdexcept> included (9b0401d7); the padded copies' release confirmed (the unpadded
+  originals stay in the contexts cache, which the other conditionings reuse).
+**DEPLOY 12-24 14:05:53 local: glucose on f235b325's code (E50 with audit 1, and E48; 9b0401d7's include rides the
+next build), build id 790cee8681952a3f, MainPID 4121914, answering 14:06:05 (an intermediate 3032e796 build ran
+14:03:29-14:05:53). Maltose, sucrose and carbohydrate keep E50 until the owner's rollout.**
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

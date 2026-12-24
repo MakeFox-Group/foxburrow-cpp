@@ -4786,6 +4786,22 @@ the run never asks: to read whether by design -- vae_decode's is skipped=1 on ev
   the plan's last instance is. FIX = (c9): the output flag stored with the variant (the store format's versioning
   researched first, as (c9) says) and to_end taken from it. Until then shadow runs only (a served region would hold
   its block past the stage, counted held, never overwritten: the region is released at its last live sub-span).
+  CAUSE FOUND 12-24 15:xx (the held site read in the live store 047b3f8b: plan_eval_bench --sites / --loops): site
+  4209 (aten::add, 2.0 MiB at 16:15:42) is made at body 7 op 169 of 174 of moss_dit_sample's sampler_steps loop and
+  freed in the NEXT pass (the latent update carried forward); the loop compiled from 4 traced passes as head 2, a
+  middle of 2, tail 0. StageCursor::planned_pass folds a run's middle passes onto the two middle bodies from the
+  START (head + (pass - head) % 2): the run's last pass lands on the final planned pass only when its middle count is
+  even; when odd it lands on the first middle body, whose instance's rule frees it in a next pass the run never
+  makes -- held. Not the mapping's fault alone: alternating two bodies cannot both start after the head and end on
+  the last for an odd count. The plan needed a TAIL: the last pass's update is the stage's output, never freed in the
+  trace, and the compiler's escape rule (bound_free: a middle pass's allocation freed from outside its loop asks
+  tail_need) saw only frees -- an allocation NEVER freed escaped it. FIX (this commit, plan_template.cpp): the rule
+  is one helper (escapes) for both -- freed from outside the loop, or never freed (the trace's output) -- and each
+  bounding round runs it over every never-freed allocation, so the sampler loop decides again with its last pass as
+  a tail (head 2, middle 1+, tail 1 for a 4-pass trace), the run's last step walking the tail body at any count.
+  To read: held 0 on moss_dit_sample(_hires); the perfect walk clean; no R3 or settle difference from the new
+  layout. (This also settles (c9)'s case for loops: an output made in a loop is a tail; (c9)'s output flag remains
+  for a root-body output's to_end, which the positional rule already gets right.)
 **REPRO ON GLUCOSE 12-24 16:10:53-16:12:17 (the owner: "answer ALL pending questions, build and test here"; 15
 testset jobs, image_workers 4, all cuda0: a cold stablemondaiSDG_v10 SDXL load; two MOSS 1920x1072; a burst of
 eight SDXL across four checkpoints and four MOSS at once; build 047b3f8b, (c5f) step 2):** 15/15 ok; 0 overdrafts,

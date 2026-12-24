@@ -287,6 +287,10 @@ public:
             tail_need_grew_ = false;
             Chain c;
             bound_list(root_, c);
+            // (and every allocation never freed: it escapes every loop it was made in, E51)
+            for (std::uint32_t a = 0; a < positions_.size(); ++a)
+                if (positions_[a].seen && free_event_.at(a) < 0)
+                    escapes(a, positions_[a], 0, std::nullopt, "a middle pass's allocation never freed (an output)");
             if (!tail_need_grew_) break;
             for (const auto loop : end_order_) decide(loop);
         }
@@ -683,13 +687,24 @@ private:
         }
         if (freer_only == chain.size()) freer_only = std::min(i, chain.size());
         for (auto k = freer_only; k < chain.size(); ++k) needs_middle_pass(chain[k]);
-        for (; i < pos.chain.size(); ++i) {
+        escapes(a, pos, i, ranged, "a middle pass's allocation freed from outside its loop");
+    }
+
+    // A middle pass's allocation that leaves its loop -- freed from outside it, or never freed at all (a stage's
+    // output: E51, a sampler's last latent update) -- pins the loop and asks for a tail that holds its pass, so a run
+    // of any count walks its last passes on the passes that make what escapes: on a middle pass instead, the
+    // allocation's rule frees it in a next pass the run never makes, and the run holds it past the plan (MOSS
+    // denoise's sampler_steps: 4 traced passes, head 2, middle 2, tail 0 -- a run whose middle count is odd ended on
+    // the first middle pass; 114 held runs a day). Levels from `from`; `ranged`, a free range's level, skipped.
+    void escapes(std::uint32_t a, const AllocPosition& pos, std::size_t from, std::optional<std::size_t> ranged,
+                 const char* how) {
+        for (auto i = from; i < pos.chain.size(); ++i) {
             if (ranged && i == *ranged) continue;
             const auto& level = pos.chain[i];
             const auto& d = decisions_.at(level.loop);
             const auto n = static_cast<std::int64_t>(loops_[level.loop].passes.size());
             if (d.middle && level.pass >= d.head && n - 1 - level.pass >= d.tail) {
-                pin(level.loop, a, level.pass, -1, "a middle pass's allocation freed from outside its loop");
+                pin(level.loop, a, level.pass, -1, how);
                 const auto need = n - level.pass;   // (the tail that holds the pass)
                 auto& want = tail_need_[loop_position_.at(level.loop)];
                 if (need <= 4 && need > want) {

@@ -4193,11 +4193,13 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         //  lost, and the segment's end names the traced sizes never said -- Arena::traced_pool_growth)
         const bool traced = !pool.traced_growth.empty() && pool.traced_growth.erase(align_up(bytes)) != 0;
         const bool said = (pool.execution_workspace && threshold && bytes >= threshold) || traced;
-        // (this pool's block at `base` that holds the request, if it is one: the pending walk's and the listing's)
+        // (this pool's block at `base` at least the request's size, if it is one -- the pending walk's and the
+        //  listing's lookup; each applies the reuse rule's upper bound itself)
         const auto holding_block = [&](std::uintptr_t base) -> const PoolBlock* {
             const auto found = pool_blocks_.find(base);
-            return found != pool_blocks_.end() && found->second.pool == pool_id &&
-                           found->second.span.bytes >= reuse_asked ? &found->second : nullptr;
+            const bool holds = found != pool_blocks_.end() && found->second.pool == pool_id &&
+                               found->second.span.bytes >= reuse_asked;
+            return holds ? &found->second : nullptr;
         };
         if (pool.execution_workspace && !making && !pending_blocks_.empty()) {
             // (E45: the pool's fitting blocks still behind their stream events, which the reuse never sees -- looked
@@ -4534,12 +4536,14 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     //  none; the region's own fresh block is no growth past the cache. The states were read before serve() dropped
     //  the lock: a block another thread readied meanwhile is still named, a diagnostic's noise.)
     if (pool_id != PoolId{} && !making)
-        if (const auto pit = private_pools_.find(pool_id);
-            pit != private_pools_.end() && pit->second.execution_workspace) {
+        if (const auto pit = private_pools_.find(pool_id); pit != private_pools_.end() &&
+            pit->second.generation == pool_generation && pit->second.execution_workspace) {
             auto& pool = pit->second;
             const auto asked = align_up(bytes);
             ++pool.growths;
             pool.growth_bytes += asked;
+            // (`cached` is never set: a walked block the reuse could take is taken, and a pending one is named
+            //  pending or an earlier state -- fitting_block_state_locked_'s order)
             for (std::size_t i = 0; i < kBlockRefusals; ++i)
                 if (passed[i]) {
                     ++pool.refused_growths[i];

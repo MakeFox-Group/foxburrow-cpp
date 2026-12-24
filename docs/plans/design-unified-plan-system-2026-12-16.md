@@ -4338,6 +4338,11 @@ peaks against their plan (0 overdrafts), and E42/E43 as before.**
   fitting block: ...` (states may sum past the growths: a growth passing several counts in each). The dead `cached`
   guard is gone; the pending walk and the traced listing share one lookup (holding_block). Kept: the line for every
   pool that grew (one ~150 B info line a stage, beside its [plan-offsets-run]).
+  AUDIT 3 (3e91fa95): no critical, high or medium. FIXED (this commit): the count re-checks the pool's generation
+  (safe today -- no unlock between the generation check and the count -- and kept safe against a later edit); a
+  comment at the count says why `cached` is never set; holding_block's name and comment say it tests only the lower
+  bound (each use applies the reuse rule's upper one), its ternary split out. KEPT: the header's "pending-events" is
+  the printed name (kBlockRefusalNames), the enum's `pending`.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

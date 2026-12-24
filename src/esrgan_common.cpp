@@ -115,8 +115,8 @@ torch::Tensor upscale_picture(RRDBNet& net, const torch::Tensor& picture, torch:
     //  program, and its plan key, is one -- a channels-last handoff split each consumer's keys by the input's
     //  layout. The tiled canvas is NCHW, where contiguous() is the tensor itself; the untiled forward's output,
     //  resized or not (the bicubic resize keeps its input's format), is channels-last when the net ran so, and is
-    //  copied here. The channels-last original is released right after its copy, not held through the scaling;
-    //  bytes are made dense after the uint8 cast, the quarter-size copy)
+    //  copied here. Signed: the channels-last original is released right after its copy, not held through the
+    //  scaling. Bytes: made dense after the uint8 cast, the quarter-size copy, the float original held to the end)
     switch (io.output) {
     case PictureEncoding::Bytes: return unit_to_bytes(up).contiguous();
     case PictureEncoding::Signed:

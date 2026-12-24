@@ -2237,7 +2237,7 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   the sweep's fill_ after the last read is one 1-element launch more (kept: it keeps each check's seed in one place);
   video_encoder / image_ops / pipeline:2330 call the check and read unconditionally, never on Meta (pre-existing,
   untraced paths) -- unchanged.
-- [ ] **E30** (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
+- [x] **E30** (CLOSED 12-24 16:3x: 0 discards on ltx_dit_sample over the day (148 runs, every reading)) (FOUND 12-20 13:13 by the P3 reading, glucose, daemon 6cf3587f) **Two discards: ltx_dit_sample at
   720x1080, 73 frames, on both cards (13:08:15): "variant limit: variant 9 (the limit is 8)".** The key's nine
   variants split on: (a) `operator attention makes 4 workspaces at this geometry, 2 at the trace` and the reverse;
   (b) `operator nvfp4_linear makes 1 workspaces at this geometry, 0 at the trace` and the reverse; (c) a guard at
@@ -2454,7 +2454,7 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   routing change, or an Ada card added to video) is planned with the term first -- the routing change carries
   (c5i)'s fix and its reading. Burrow id 45 resolved: sucrose.
 
-- [ ] **E28** (FOUND 12-20 05:13 on glucose, the P3 reading; FIX WRITTEN 12-20, built with E23's next build) **P3's
+- [x] **E28** (CLOSED 12-24 16:3x: 0 template discards and no repeated not_prepared probe in every P3 reading of 12-23 20:00-12-24 15:13 (six builds)) (FOUND 12-20 05:13 on glucose, the P3 reading; FIX WRITTEN 12-20, built with E23's next build) **P3's
   measure mixed coverage probes' traces with jobs', so "traces settled" could not be read.** Evidence: the [plan]
   lines of one moss_dit_sample "992x800" job at 05:11:21-26 trace "symbol moss.latent_h outside its verified range"
   eight times in five seconds, and the `[plan-offsets]` regions beside them run 503 to 1,836 MiB: different sizes,
@@ -3586,7 +3586,7 @@ moss_vae_decode 166, 84, 84, 134, 138 and moss_hires_encode 40, 0, 22, 73, 77 (n
 reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside its verified range" 953, .1.tokens
 380; moss_hires_encode moss.latent_h (unread) 506, prompt.0.tokens (unread) 194; moss_text_encode moss.latent_h
 (unread) 199: unread symbols' range records on keys that keep arriving. Cause found: E32 below. No item closed.
-- [ ] **E33** (FOUND 12-22 13:2x by the deploy of E32 + 9f(B) on glucose; FIXED f4372ec5) **9f(B)'s serve_proven
+- [x] **E33** (CLOSED 12-24 16:3x: serve_proven decides serving on prod -- 1,095-2,246 served regions a reading, no serving defect of its kind) (FOUND 12-22 13:2x by the deploy of E32 + 9f(B) on glucose; FIXED f4372ec5) **9f(B)'s serve_proven
   DEADLOCKED the boot.** The daemon stopped at 13:16:41 after JTP-3's parameters, before HTTP: the main thread in
   SchedulerDriver::seat_taggers waited on the tagger's async seat sizing, whose stack was tagger_seat_budget ->
   shared_model_plans -> plan_stage -> plan_stage_counted -> finished (plan_cache.cpp:2357) -> serve_proven ->
@@ -3610,7 +3610,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   unremembered recursion decides serving twice (its own plan_stage and the outer one): idempotent (a served plan is
   skipped, a shadow one decided again from the same proof), stated. NIT not adopted: a thread_local "entry lock held"
   assert in finished() -- serve_proven no longer runs there, and the assert would guard a call that no longer exists.
-- [ ] **E34** (FOUND 12-22 13:3x, glucose's first boot of 9f(B), f4372ec5) **Every run is UNDECLARED: 9f(B)
+- [x] **E34** (CLOSED 12-24 16:3x: undeclared on 5 of 12,346 runs over the day, each E49's class (a kept or run-only carve past its term), not E34's every-run undeclared) (FOUND 12-22 13:3x, glucose's first boot of 9f(B), f4372ec5) **Every run is UNDECLARED: 9f(B)
   serves nothing.** The first 10 kept runs (h3 x5, text_encode, denoise_base, vae_decode) all `undeclared=1`, so all
   defective, so no variant can ever reach the rule of three (fail safe: nothing is underfunded, nothing served). The
   kept class (program allocations the cursor matches as kept to the stage's end, filed beside the region) exceeds
@@ -4002,7 +4002,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   template+run-verify with the gap as its reason (said_reason, one sanitiser for both paths). PROOF TO READ on the
   deploy: MOSS ops' R3 full traces per hour fall toward the new-key rate, run_verified >> run_verify_unsettled,
   run_verify_misses 0, 0 discards, 0 settle differences, 0 overdrawn.
-- [ ] **E39** (FOUND 12-23 00:3x, reading E37's new lines) **Unrecorded stage overdrafts on prod traffic: the P3
+- [x] **E39** (CLOSED 12-24 16:3x: every overdraft of the day was recorded and attributed (its holds line, its finished-over-plan line, the stage's execution-fit), none unrecorded) (FOUND 12-23 00:3x, reading E37's new lines) **Unrecorded stage overdrafts on prod traffic: the P3
   method never counted them.** The P3 reading counted `overdrawn=1` (a SERVED region's overdraft, 9f(B)) and
   discards; an `[execution-overdraft] ... kind=` warning on a stage that ran on a fresh trace, a memo or a
   template answer was in no count. Every one since 12-21 (all glucose; job: op, card, kind, over plan):

@@ -4329,6 +4329,15 @@ peaks against their plan (0 overdrafts), and E42/E43 as before.**
   header. `cached` (a block the reuse would have taken) is never counted. The line is said for every pool that grew
   (`none` when no growth passed a fitting block), so a solo run's none is read, not inferred. The redundant size test
   is gone.
+  AUDIT 2 (2667d94f): no critical or high. FIXED (this commit): the count sat before the lane accounting's unwind (a
+  failed lane_live_ insert returns the block, and the shim's retry counted it again) -- now counted after the last
+  unwind, before the span is issued. The header named the countable states too narrowly (the count names whatever
+  state a walked block is in; in practice the four above) and "class first" now reads: after the block's own
+  unusable states (live, quarantined, retiring). The states are read before serve() drops the lock, said in the
+  comment (a block readied meanwhile is still named: noise, not a defect). The line reads `growths=N/MiB, past a
+  fitting block: ...` (states may sum past the growths: a growth passing several counts in each). The dead `cached`
+  guard is gone; the pending walk and the traced listing share one lookup (holding_block). Kept: the line for every
+  pool that grew (one ~150 B info line a stage, beside its [plan-offsets-run]).
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

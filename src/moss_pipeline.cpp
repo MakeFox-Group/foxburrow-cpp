@@ -1633,27 +1633,10 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
     std::optional<ContentKey> baked_key;
     // The stack's modules, listed on a shape DiT: never counted by a planning
     // replay's allocation trace (the shape is the whole DiT at full precision).
-    const auto retire_merge_scratch = [&] {
-        // THE MERGE'S SCRATCH MUST BE GONE BEFORE THE FIRST FORWARD. The stage's plan
-        // holds the larger of the merge's working set and the sampling's peak, not
-        // their sum. The merge's freed blocks do not leave on their own: they sit
-        // cached in the stage's workspace pool, still funded, for a reuse the
-        // sampling never makes (its tensors are other sizes). Measured 2026-11-26 with
-        // the pool's spans listed at the first overdraft: 192, 192, 108 and 108 MiB of
-        // fp32 rows, the feed-forward's and the attention's, in a 630 MiB plan with
-        // 8 MiB left at the first forward; the job finished 166 MiB over plan across 16
-        // allocations. The pool is closed here and its cached blocks retire; the first
-        // forward opens a fresh one (as the tagger does between jobs,
-        // retire_execution_pool). Called after the pull-back, which waited for the
-        // lane's transfers: its stream is quiet. (Also where the lane already held
-        // the merged copy and only the pull-back ran: its temporaries are scratch
-        // of the same kind.)
-        if (auto* arena = Gpus::instance().card(impl_->device.index()).arena(); arena != nullptr) {
-            if (const auto& execution = fb::ExecutionScope::current()) arena->retire_execution_pool(*execution);
-            const auto settled = arena->settle_wait_all();
-            spdlog::info("[moss-bake] merge scratch retired before sampling ({} MiB settled)", settled >> 20);
-        }
-    };
+    // (the merge's scratch -- its freed blocks, cached in the stage's execution pool, sizes the sampling never asks
+    //  for: measured 2026-11-26, 192, 192, 108 and 108 MiB of fp32 rows held into a 630 MiB plan -- goes back to the
+    //  card at the first forward's allocation: the arena's load-phase release, E36, as every family's load scratch;
+    //  the merge and the pull-back run inside an OffProgram scope, which marks their blocks)
     const auto list_merge_modules = [&] {
         MetaAllocationTracePause untraced;
         auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
@@ -1677,7 +1660,6 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
                 const plan::StageAllocationScope merging(plan::StageAllocation::OffProgram);
                 publish_merged_dit(prepared, *pending, master, list_merge_modules(), *impl_->dit);
             }
-            retire_merge_scratch();
         }
         return impl_->dit;
     }
@@ -1778,7 +1760,6 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
             const plan::StageAllocationScope merging(plan::StageAllocation::OffProgram);
             publish_merged_dit(prepared, *pending, master, merge_modules, *impl_->dit);
         }
-        retire_merge_scratch();
     }
     spdlog::info("[moss-dit-plan] job={} representation={} weights={} depth={} cuda={}",
         stage_load_job_id(), streamed ? "streamed" : "resident", config.int8 ? "int8-convrot" : "dense",
@@ -2669,7 +2650,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         // pool. (It was folded into activation_bytes, which a plan with a pool figure never funds -- workspace_bytes
         // -- so the merge ran on the pool's slack, and a SERVED plan, funded its region + residual + kept, would have
         // run it unfunded: E35.) Summed beside the pool, as every family's load
-        // transient is: the merge's scratch retires before the first forward (retire_merge_scratch), so the true
+        // transient is: the merge's scratch retires at the first forward (the arena's load-phase release, E36), so the true
         // peak is the larger of the two -- funding by phase, for every family's loads at once, is E36.
         if (merging)
             draft.plan.transient_load_bytes =

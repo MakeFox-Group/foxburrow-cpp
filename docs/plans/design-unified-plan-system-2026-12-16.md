@@ -3840,6 +3840,18 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   retire_merge_scratch reduces to E36's release plus, if step 2's stage-side wait proves cheap, that wait -- whose
   first measurement is exactly retire_merge_scratch's settle_wait_all (to time it: its log line gains the wait's
   ms).
+  STEP 3 DONE (this commit): the load phase's mark moves from the region to the pool block -- PoolBlock::off_phase
+  (the OffProgram scope's phase, set at the carve: inside the scope, on the stage's thread when the pool has a
+  region) and off_counted_live; PrivatePool::off_unreleased / off_thread re-arm and gate the pass. One record now
+  serves both users: the reuse's segregation (StageRegion::block_serves takes the block's off_phase; Carver keeps
+  only the class, for the region's accounting) and the release, which walks the pool's own blocks and runs with a
+  region or none -- a stage with no plan yet releases its load scratch at its first program allocation too (it held
+  it to the stage's end before: no region, no release). The region, when there is one, keeps its counts
+  (off_released, off_live_at_program, the Off class's carved bytes). MOSS's retire_merge_scratch is REMOVED: its
+  merge and pull-back run in OffProgram scopes, so their blocks are marked and released at the first forward like
+  every family's load scratch (it retired the whole execution pool, ending a region it found, and waited
+  synchronously -- settle_wait_all -- which a plan funding the merge beside the pool, E35, no longer needs: the
+  release is fenced on the lane's stream, whose pull-back had already finished, so the events have retired).
   AUDIT 3 (d3570e2a): no high. FIXED (this commit): MEDIUM -- drain_pool_caches_locked_ read stream_uses_.at() for
   a cached block (the invariant that every pool block has a record holds -- allocate records each new span -- but
   the drain now reads by find and skips the fence for a block without one, as the release does); LOW --

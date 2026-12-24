@@ -45,6 +45,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <deque>
 #include <unordered_map>
 #include <vector>
@@ -1788,6 +1789,10 @@ private:
         std::size_t growths = 0, growth_bytes = 0;
         std::array<std::size_t, kBlockRefusals> refused_growths{}, refused_bytes{};
         std::set<std::uintptr_t> blocks;
+        // (E36) a load phase's block carved or cached since the last release pass, and the thread that carved it:
+        // that thread's next program allocation gives the phase's cached blocks back
+        bool off_unreleased = false;
+        std::thread::id off_thread;
         // Blocks that were cached when indexed, by size: where a reuse looks.
         // Candidates only -- the block's own state decides whether it is
         // handed out, so a stale entry costs a skip and a missing one costs a
@@ -1822,9 +1827,16 @@ private:
         bool cached = false;
         bool quarantined = false;
         bool retiring = false;
+        // (E36) the load phase that carved it (plan::StageAllocationScope::off_phase: an allocation inside an
+        // OffProgram scope, on the stage's thread when the pool has a region); 0: not a load's. One record for the
+        // reuse's segregation (StageRegion::block_serves) and the release (release_ended_off_phase_locked_), region
+        // or none.
+        std::uint64_t off_phase = 0;
+        bool off_counted_live = false;   // (E36: live at a program allocation, counted once since it was cached)
     };
-    // (E36) At a region's program allocation after a load phase, on its thread with no OffProgram scope open: the
-    // load phase's CACHED blocks (filed Off, StageRegion::block_class) are retired from the pool -- the same
+    // (E36) At a pool's program allocation after a load phase, on the load's thread with no OffProgram scope open
+    // (a region or none: a stage planned or not, MOSS's LoRA merge among them): the load phase's CACHED blocks
+    // (PoolBlock::off_phase) are retired from the pool -- the same
     // stream-fenced path a retired pool's blocks take: their spans go back to the card when their events retire
     // (asynchronous: the allocation that asks still counts them; later carves, and every other stage, get the
     // granules) -- and an Off block still LIVE there is counted (off_live_at_program) and kept, released when it is
@@ -1832,7 +1844,7 @@ private:
     // capture-deferred) is asked again at the next program allocation. The lane watermark drops with the release:
     // the bytes are really freed.
     void release_ended_off_phase_locked_(PrivatePool& pool) noexcept;
-    // (E36) a block cached beside a region: an Off one re-arms the release pass (StageRegion::off_unreleased)
+    // (E36) a block cached: a load phase's re-arms the release pass (PrivatePool::off_unreleased)
     void note_off_cached_locked_(PrivatePool& pool, std::uintptr_t base) noexcept;
     // (E45) why `block`, which fits, does not serve a request of this thread's class on `stream` -- the reuse's own
     // tests: the block's own unusable states (live, quarantined, retiring), then the class, then the states that

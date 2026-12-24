@@ -4124,7 +4124,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the real stage's input.
   AUDIT 3 (ef182a4e): no medium or high; two NITs (the retry rule's comment and this entry said it of every retry,
   true of an input's only) FIXED, comments only. E41's code is complete.
-- [ ] **E42** (FOUND 12-23 18:35, the P3 reading 19:2x) **a served h3_text_encode run held 5.09 MB past its plan
+- [x] **E42** (CLOSED 12-24 01:1x) (FOUND 12-23 18:35, the P3 reading 19:2x) **a served h3_text_encode run held 5.09 MB past its plan
   while every class beside its region stayed within its declared term.** Job 35782924 (H3 image-to-video, vision,
   cuda0): stage-plan workspace 703.5 MiB (plan 738,197,504 B after granule rounding) = region 579.8 + declared kept
   100.2 + declared off-program 23.4. Run line: matched 4,165, run_only 15 with run_only_peak 0.0, kept_peak 100.2
@@ -4280,7 +4280,7 @@ h3_dit_sample with a plain LoRA, 9,097,216 B past the durable plan each -- E44 (
 DiT stage with a LoRA appears in the logs back to 12-21, and E42 changed no durable path). R3 per run (first hour,
 cold): moss_dit_sample 9.2%, moss_text_encode 8.3%, rrdb 4.2%, vae_decode 3.7%, vae_encode 2.4%; template share
 moss_dit_sample 98%. Items 5 and 9 OPEN (cold store).
-- [ ] **E44** (FOUND 12-23 21:1x, this reading) **an H3 LoRA job uploaded the adaLN curve grid to the card whether
+- [x] **E44** (CLOSED 12-24 01:1x) (FOUND 12-23 21:1x, this reading) **an H3 LoRA job uploaded the adaLN curve grid to the card whether
   or not an adaLN adapter took it.** Jobs 35785726 and 35785787: h3_dit_sample with a 208-module low-rank LoRA, 0
   adaLN adapters; durable plan 15,831,400,448 B, held 15,840,497,664 B (the DiT's slot 14,589,011,456, the factors,
   and one 11,020,800 B span). The 11 MB span is the curve grid: the pipeline (DiT recipe) uploaded it under the
@@ -4369,6 +4369,35 @@ moss_hires_encode 0/22/88, ltx_* 2-8 R3 of 32-156, sdxl/rrdb/vae full traces 4-7
 - E44: no h3_dit_sample on glucose in this window; stays open to read.
 - E42: 363 served regions, 0 overdrawn, 0 undeclared; stays open for one more cold-to-warm window.
 - Items 5 and 9 (MOSS R3) stay OPEN: full traces still 31-46 an hour per MOSS op in a store 0.5 h old. P3 OPEN.
+**P3 READING 12-24 01:1x (glucose ae22bd884b6a8744, 2.4 h since 22:42):** GET /plan settle_checks 8,861,
+differences 0, refusals 0, errors 0; run_verify 98 answers, 69 verified, 0 misses, 0 unsettled. since.log: 0
+template discards, 0 undeclared, 0 overdrawn, 0 plan-proof, 0 [error], 0 plan warnings, 836 served regions, ONE
+execution overdraft (E46 below). Answers: trace 577, template+check 433, template 219, template+verify 217,
+template+run-verify 69, none 288. Disk keys 1,438. E37 granule slack peak 48.3 MiB. Every op 0 discards. MOSS
+R3/full/runs per hour (-2, -1, 0): moss_dit_sample 11/24/96, 42/60/364, 31/51/365; moss_text_encode 12/26/103,
+26/46/464, 12/28/390; moss_init_latent 9/13/157, 0/50/529, 1/12/394; moss_vae_decode 15/46/841, 6/127/4651,
+20/117/3085; moss_hires_encode 0 R3 of 22/69/62 full (its template share 0%: every run a trace -- to read why at
+the next reading); ltx_* full traces 0-28 an hour. Items 5 and 9 stay OPEN (MOSS full traces 12-62 an hour, not
+yet falling). E44: 50 h3_dit_sample lines, 0 durable overdrafts -- [x] E44 closed (its H3 LoRA stages within
+plan). E42: 836 served, 0 overdrawn, 0 undeclared across cold-to-warm -- [x] E42 closed. E45: no overdraft of its
+kind since 22:42 (pool-refusals: other-class only, in load runs); stays open. P3 OPEN.
+- [ ] **E46** (FOUND 12-24 01:1x, this reading) **a template answer's program diverged from its run.** Job
+  35790238's ltx_dit_sample (cuda1, answer memo<template, served=false, plan workspace 1,069,547,520 B) peaked
+  1,166,908,928 B: 97,361,408 B over across 279 allocations. Its [pool-refusals]: 625 growths / 1,112.9 MiB, none
+  past a fitting block -- NOT E45's kind: the pool reused every block it could, the program itself needed more than
+  the template's. Its [plan-offsets-run]: skipped=186 conflicts=20 unplanned=8 retries=1 (every other run in the
+  window: 0-1 skipped, 0-1 conflicts), first_conflict at sampler step 1/8, block 10/48, body 9 op 325 -- the run's
+  instance lifetimes differ from the template's from there. It is the window's only run of its shape (output latent
+  [1,16,128,17,17], 544x544) and the only ltx_dit_sample whose stream-decision said "stream" (run on cuda1 rather
+  than wait for cuda0; the selected plan was the resident one, streamed=false, so not a streamed program). A plain
+  template answer is unverified at its run (run-verify samples; settle checks later); this one was not settled
+  before its run. TO DO: (1) find the template's source shape and why its program differs at block 10 of step 1
+  (a mid-run path change is not shape-at-entry: a lazily made per-card or per-load resource, or a shape-dependent
+  branch inside the block loop); (2) whichever it is, the fix makes the template's program the run's, or makes the
+  template refuse that shape -- never a margin.
+  (The watch on glucose's log missed this overdraft at 00:22: the monitor's last stage, `cut`, block-buffered into
+  its pipe, so no line reached the watcher -- every E45 "silent" window 22:42-01:13 was blind. The readings above come
+  from the log itself, not the watch; the watch now line-buffers every stage.)
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

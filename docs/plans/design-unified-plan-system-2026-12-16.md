@@ -4870,6 +4870,23 @@ E45/E46: none in 5.7 h; open.
   704x416x49, LCM 8 steps; scratchpad e46/fb_e49.jsonl) so the variant proves and a run is served; the served run's
   .run.trace beside its plan trace names the allocation. (The restart starts P3's window again; E49(b)'s fix needs
   a deploy regardless.)
+  (b) CAUSE FOUND 12-24 17:3x (capture, 6 shadow runs at 704x416, each run_only 6 / to_end_inputs 1 as prod's; the
+  run trace of #4, resolved by run_trace_callers.py): 354 of 361 allocations matched program sites; the seven not
+  matched are the six 110,080 B instances kept to the end and ONE transient, allocation #10, aten::empty of
+  1,757,184 B, freed at once -- the 1.7 MiB of the served runs' run_only_peak. Its size is the keyframe exactly
+  (3 x 416 x 704 x fp16), made right after the VAE encoder's conv_in reflect pad of it (1,771,008 B = 3 x 418 x 706
+  x 2). CUDA's reflection_pad3d makes a non-contiguous input contiguous inside the kernel (its Meta kernel makes no
+  such copy), and the keyframe IS non-contiguous: H3's host preparation (`normalised`, minimax_h3_pipeline.cpp)
+  returned hwc.permute({2,0,1}).to(float) -- .to keeps a permuted view's strides -- and fb::arriving_input uploads
+  it with them (fb::meta_input rebuilds those same strides for the plan, faithfully: the plan's tensors are right;
+  the kernel's internal copy is what no trace sees). A shadow run reuses a freed block for the copy (peak 0); a
+  served run carves it as run-only -> overdrawn. FIX (this commit): the host preparation converts to float in the
+  CONTIGUOUS memory format (one copy, as before), so the upload, the plan's meta_input and every kernel see CHW-
+  contiguous pictures -- keyframes and ref2va references alike (both go through `normalised`); the card is spared
+  a copy per encode. SWEEP of every host picture permute (grep permute({2, 0, 1})): pipeline.cpp, train_stages.cpp,
+  pixel_encoding.cpp, ltx_pipeline.cpp already make theirs contiguous or feed an op whose output is new
+  (upsample/interpolate); minimax_h3_text.cpp's goes to upsample_bilinear2d on the host side of the text tower's
+  own preparation; only H3's `normalised` handed a permuted picture to the card.
 **DEPLOY 12-24 13:03:00 local: glucose on 02ebac3f's code (E48 step 1 and its two audits; 073a9ba5's log-string
 NIT rides the next build), build id 071efcd5213c9e10, MainPID 3994935, answering 13:03:12. The store is cold. To
 read: a refused slot commit's named reason and "the plan's slot vacated, N MiB" (E48); E45/E46/E49 at their next

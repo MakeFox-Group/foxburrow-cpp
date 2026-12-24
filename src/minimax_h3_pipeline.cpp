@@ -943,8 +943,13 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     // `shown`, when given, collects the pictures the text encoder is shown.
     const auto size_pictures = [&](PreparedH3Inputs& out, const MinimaxH3Pipeline::Geometry& geo,
                                    std::vector<torch::Tensor>* shown) {
+        // (CHW-contiguous on the host: a permuted view's strides survive the upload, and the VAE's first reflect pad
+        //  then copies it contiguous on the card -- a run-only allocation of the picture's size no plan holds, its
+        //  Meta kernel making none (E49(b): 1.7 MiB at 704x416, the served h3_image_encode overdrafts))
         const auto normalised = [](const torch::Tensor& hwc) {
-            return hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f).unsqueeze(0);
+            return hwc.permute({2, 0, 1})
+                .to(torch::kFloat32, /*non_blocking=*/false, /*copy=*/false, at::MemoryFormat::Contiguous)
+                .div_(255.0f).mul_(2.0f).sub_(1.0f).unsqueeze(0);
         };
         for (std::size_t i = 0; i < key_images.size(); ++i) {
             const auto& image = key_images[i];

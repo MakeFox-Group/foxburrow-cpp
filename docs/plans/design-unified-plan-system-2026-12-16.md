@@ -4635,6 +4635,24 @@ E45/E46: none in 5.7 h; open.
   AUDIT 3 (02ebac3f): no finding above NIT (the claim before mu_ is no inversion: CaptureSensitiveClaim never
   blocks; the generation check exact -- only begin_fill, release and rename mint one, a reclaim keeps it). NIT
   fixed: a capture refusal's reason says the vacate is deferred to a later reap (in the next build; a log string).
+- [ ] **E49** (FOUND 12-24 13:0x, the watch's first live events) **three served-plan proofs failed on glucose
+  630d09c3 (cuda0, the 5090), each caught and self-corrected by the system, each a defect by P3's rule.**
+  (1) 11:37:32 h3_image_encode, job 35804278 (a cold load of tenErosMaxCompact, a served region of 686.1 MiB):
+  plan-offsets-run overdrawn=1 -- run_only_peak 1.7 MiB carved by run-only instances beside the served region
+  (run_only=6, to_end=6 with one input), kept 0.6 against declared 0.6 -- and `[plan-proof] ... its variant is
+  revoked (shadow, on the pool figure, for the rest of the build)`. (2) 12:57:29 moss_vae_decode tile 48 batch 2
+  (job 35806539, answer template+run-verify, served): undeclared=1, kept_peak 51.5 MiB against declared 51.0, and
+  `[plan-proof] ... a run's program left the plan of the answer R3's gap was left to (bindings |67,120,): the
+  variant's gaps are traced from here` -- GET /plan run_verify_misses 1 (the build's first, of 552 run-verify
+  answers) -- and the variant revoked. (3) 12:58:08 moss_vae_decode, the same key: undeclared=1, kept_peak 52.0
+  against declared 51.4, revoked. 484 served runs of this representation since 05:22; these are its only two.
+  Both moss runs carved ~0.5 MiB more in the KEPT class (the stage's outputs kept to its end) than the plan's term;
+  the h3 run carved run-only instances the served region did not hold. Not E45/E46 (no growth past a fitting
+  block; [pool-refusals] none), not E48. TO DO: (a) the moss miss at latent 67x120: which kept instance is bigger in
+  the run than in the template's evaluation (a size formula wrong between verified values -- R3's stated gap (2) --
+  or a run departure as E46's), read from a run trace of that binding beside its template (plan_eval_bench
+  --diagnose against a trace at 67x120); (b) the h3 image-encode overdraft: which allocations were run-only beside
+  the served region (the offsets line's first_conflict / unplanned fields, a run trace of the shape).
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

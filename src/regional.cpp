@@ -424,14 +424,14 @@ torch::Tensor regional_attend(const torch::Tensor& q, const torch::Tensor& k,
                               const std::vector<plan::Dim>& lengths)
 {
     const auto N     = fb::raw_size(k, 0);   // (the region count: structure)
+    if (!lengths.empty() && static_cast<int64_t>(lengths.size()) != N)
+        throw std::logic_error("regional attention: a length for every region, or none");
     const auto H     = fb::dim(q, 1);
     const auto Lq    = fb::dim(q, 2);
     const auto inner = H * fb::dim(q, 3);
     const auto weights = fb::reshape(mask, {N, Lq, 1});
     torch::Tensor sum;
     c10::ScalarType working = q.scalar_type();
-    if (!lengths.empty() && static_cast<int64_t>(lengths.size()) != N)
-        throw std::logic_error("regional attention: a length for every region, or none");
     for (int64_t region = 0; region < N; ++region) {
         auto kr = k.narrow(0, region, 1), vr = v.narrow(0, region, 1);
         if (!lengths.empty()) {   // (its own context, not the stack's padding past it)

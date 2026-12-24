@@ -87,9 +87,11 @@ torch::Tensor build_region_masks(const std::vector<RegionInfo>& regions,
 
 // Active regional state shared by all cross-attention layers in one denoise.
 //
-// region_embeds:        [N, 77, embed_dim] bf16/fp16 — cond text embeddings
+// region_embeds:        [N, L, embed_dim] bf16/fp16 — cond text embeddings
 //                       per region (the pipeline encodes each region's
-//                       prompt separately).
+//                       prompt separately): SDXL's L is 77 x chunks, aligned;
+//                       Anima's the longest region's, region_lengths naming
+//                       each region's own.
 // region_masks:         [N, 1, lat_h, lat_w] bf16/fp16 — spatial gating
 //                       mask, sums to 1 across N at every (y, x).
 // uncond_region_embeds: optional [N, 77, embed_dim]. Set when negatives
@@ -110,8 +112,10 @@ public:
     torch::Tensor       region_embeds;
     // Each region's own context length, when the stack is padded past some of them (Anima: an uncapped prompt's
     // context can be longer than the adapter's 512; the stack takes the longest, the shorter zero-padded only to
-    // stack): regional_attend narrows each region's keys and values back to its own, so a region attends exactly
-    // what it would alone. Empty: every region spans the stack's full length (SDXL, whose regions align by chunks).
+    // stack): regional_attend narrows each region's keys and values back to its own, so a region attends what it
+    // would alone (equal in value: per-token projections, the padding narrowed off; the batched projection may
+    // round differently from a lone one). Empty: every region spans the stack's full length (SDXL, aligned by
+    // chunks).
     std::vector<plan::Dim> region_lengths;
     torch::Tensor       region_masks;       // [N, 1, lat_h, lat_w]
     torch::Tensor       uncond_region_embeds;

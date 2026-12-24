@@ -4674,6 +4674,12 @@ occurrence (the watch now delivers).**
   repeating each context to the lengths' LCM (exact for unmasked attention -- ComfyUI batches unequal conds so --
   but 610 and 512 make 156,160 tokens); capping the prompt at 512 (cuts what the user wrote; the single-prompt path
   is uncapped by parity). The old binary on maltose/sucrose/carbohydrate keeps failing such jobs until a rollout.
+  AUDIT 1 (3032e796): no medium or high (exact in value: k_proj, v_proj and k_norm are per token, the padding
+  narrowed off before the attention; the zero-size cat and plan::max add no guard; the narrowed views' copy
+  decision is the attention use's own, planned). FIXED (this commit): the padded intermediates are released once
+  stacked (they lived beside the stack through the whole denoise); regional_attend's length check runs before any
+  work; an empty region list throws instead of reading front(); the dead clear() is gone; the state doc's shape is
+  [N, L, dim]; "exactly" reads "equal in value" (the batched projection may round differently from a lone one).
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

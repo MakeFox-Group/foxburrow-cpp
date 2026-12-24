@@ -82,6 +82,7 @@
 #include <cmath>
 #include <filesystem>
 #include <optional>
+#include <stdexcept>
 #include <random>
 #include <unordered_set>
 #include <vector>

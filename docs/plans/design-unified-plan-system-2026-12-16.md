@@ -4892,6 +4892,12 @@ E45/E46: none in 5.7 h; open.
   a float picture fed to `normalised` later would come back permuted; an unconditional .contiguous() follows (free
   after the uint8 copy). Verified by it: the plan key holds the input's layout (key_layout), so the layout change
   is a new key, never a stale plan; values unchanged; the sweep's claim holds.
+  (b) FIXED, READ ON GLUCOSE 17:29-17:3x (build of e2860190, the same six keyframe jobs, run traces on): every run
+  run_only 5 = to_end 6 - to_end_inputs 1 (the verdict's own equality: the runs PROVE), run_only_peak 0.0; each run
+  trace has 360 allocations, the only unmatched ones the six 110,080 B instances kept to the stage's end --
+  allocation #10, the pad's 1.7 MiB copy, is gone. (b) CLOSED. (a), the MOSS kept-term miss at latent 67x120,
+  stays: its template verified at that binding (the repro, 16:1x), so the 12:57 miss was a run departing from a
+  correct plan, watched with E45/E46 for its next occurrence.
 **DEPLOY 12-24 13:03:00 local: glucose on 02ebac3f's code (E48 step 1 and its two audits; 073a9ba5's log-string
 NIT rides the next build), build id 071efcd5213c9e10, MainPID 3994935, answering 13:03:12. The store is cold. To
 read: a refused slot commit's named reason and "the plan's slot vacated, N MiB" (E48); E45/E46/E49 at their next

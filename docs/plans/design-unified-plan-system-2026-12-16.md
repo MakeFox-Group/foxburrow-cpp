@@ -3829,6 +3829,11 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   deallocate_locked_ releases it). LOW -- a live Off block counted once (Carver::counted_live), not at every pass;
   an abandoned device returns before counting anything. Noted: a load temporary freed one by one during the program
   re-arms once per free (a scan of block_class each) -- bounded by the stage's own Off blocks.
+  AUDIT 3 (d3570e2a): no high. FIXED (this commit): MEDIUM -- drain_pool_caches_locked_ read stream_uses_.at() for
+  a cached block (the invariant that every pool block has a record holds -- allocate records each new span -- but
+  the drain now reads by find and skips the fence for a block without one, as the release does); LOW --
+  counted_live resets when the block is cached again (live at a later program allocation counted again); NITs --
+  the escapes comment says an accumulator asks a tail of 1 for its last pass; the if/try is braced.
 - [ ] **E37** (FOUND 12-22 21:13, the P3 reading; DIAGNOSTICS 8e1b9788 + edbf043a, built, to deploy) **A funded stage
   failed plan_overdraft on granule slack.** Job 35754000 (LTX video, 5080, ltx_dit_sample, 20:30:00): a 520 KiB
   transient ask refused "after reclaim: funding the span and its edge granules passes the budget" with held

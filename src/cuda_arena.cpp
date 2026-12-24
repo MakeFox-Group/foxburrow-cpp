@@ -3551,7 +3551,10 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
 void Arena::note_off_cached_locked_(PrivatePool& pool, std::uintptr_t base) noexcept {
     if (!pool.region) return;
     const auto it = pool.region->block_class.find(base);
-    if (it != pool.region->block_class.end() && it->second.kind == PoolClass::Off) pool.region->off_unreleased = true;
+    if (it != pool.region->block_class.end() && it->second.kind == PoolClass::Off) {
+        pool.region->off_unreleased = true;
+        it->second.counted_live = false;   // (cached again: live at a later program allocation is counted again)
+    }
 }
 
 void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
@@ -3591,7 +3594,8 @@ void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
         // (retired as drain_pool_caches_locked_ retires a finished pool's block: fenced on every pool stream, out of
         //  the cache -- its index entry stale, skipped by the reuse -- and released when its events retire; a block no
         //  stream used (no stream-use record) has nothing to fence: deallocate_locked_ releases it at once)
-        if (uses != stream_uses_.end()) try {
+        if (uses != stream_uses_.end()) {
+            try {
                 auto& streams = uses->second.streams;
                 for (const auto stream : pool.streams)
                     if (std::find(streams.begin(), streams.end(), stream) == streams.end()) streams.push_back(stream);
@@ -3599,6 +3603,7 @@ void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
                 ++it;   // (no room for the fence: the block stays cached, the pool's to the end)
                 continue;
             }
+        }
         const auto bytes = block.span.bytes;
         block.cached = false;
         block.retiring = true;
@@ -3901,16 +3906,20 @@ void Arena::drain_pool_caches_locked_() noexcept {
             auto& block = pool_blocks_.at(base);
             if (quarantined_locked_(base)) block.quarantined = true;
             if (block.live || block.quarantined || block.retiring) { ++bit; continue; }
+            // (a block with no stream-use record has nothing to fence: deallocate_locked_ releases it at once)
+            const auto record = stream_uses_.find(base);
             if (pending_blocks_.count(base) != 0 ||
-                stream_uses_.at(base).capture_deferred) { ++bit; continue; }
+                (record != stream_uses_.end() && record->second.capture_deferred)) { ++bit; continue; }
             // The graph may have replayed long after the tensor's logical
             // free. Fence every pool stream at final retirement, not merely
             // the streams known when that temporary was first cached.
             try {
-                auto& uses = stream_uses_.at(base).streams;
-                for (const auto stream : pool.streams)
-                    if (std::find(uses.begin(), uses.end(), stream) == uses.end())
-                        uses.push_back(stream);
+                if (record != stream_uses_.end()) {
+                    auto& uses = record->second.streams;
+                    for (const auto stream : pool.streams)
+                        if (std::find(uses.begin(), uses.end(), stream) == uses.end())
+                            uses.push_back(stream);
+                }
             } catch (...) {
                 // Metadata exhaustion cannot discard a completion obligation.
                 // Existing pool/block records retain refs without allocating.

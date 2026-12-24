@@ -702,9 +702,9 @@ private:
     // the first middle pass; 114 held runs a day). The levels of `pos.chain` from `from` are each a loop the
     // allocation was made in; `ranged`, a free range's level, is skipped. `never_freed`: the allocation is never
     // freed, and only a level whose pass is the loop's LAST traced pass escapes -- the chain's end, a step loop's
-    // output; a never-freed allocation of every pass (an accumulator: a per-step list, a video's frames) is the
-    // middle's own kept work, which a middle body repeats at any count, and asks no tail (pinning it would make every
-    // such loop exact-count only).
+    // output; a never-freed allocation of every pass (an accumulator: a per-step list, a video's frames) asks a tail
+    // of 1 for its last pass only, its middle passes' instances the middle's own kept work, which a middle body
+    // repeats at any count (pinning those would make every such loop exact-count only).
     void escapes(std::uint32_t a, const AllocPosition& pos, std::size_t from, std::optional<std::size_t> ranged,
                  bool never_freed, const char* how) {
         for (auto i = from; i < pos.chain.size(); ++i) {

@@ -4347,6 +4347,14 @@ peaks against their plan (0 overdrafts), and E42/E43 as before.**
 **DEPLOY 12-23 22:42:21 local: glucose on e9197cc9 (E45 step 1), build id ae22bd884b6a8744, MainPID 2317027,
 answering 22:42:33. To read: [pool-refusals] for every concurrent cuda0 run that overdraws against its solo twins'
 (E45 step 2), and E42/E43/E44 as before.**
+- E45 READING 12-23 23:13 (30 min on ae22bd88, since45.log): 0 overdrafts, 0 undeclared, 0 [error]. 656
+  [pool-refusals] lines. Of 59 sdxl_denoise_base / moss_text_encode runs beside another stage on cuda0, none overdrew
+  (cold window before: 5 of 41). The only refusal state seen is other-class, and only in runs that filled their
+  weights in-stage: 25-33 growths, 204-527 MiB, past the load's off-program blocks (E42's segregation, which the plan
+  sums: those runs peaked 555 MiB against 596, their no-load twins 444). No other-stream and no pending-events yet.
+  Many runs are served now (the store warm: 14 growths / 7.2 MiB beside a served region), and the cold-store shadow
+  runs that overdrew are rarer. E45 stays open until an overdraft's refusals are read, or the next cold store (the
+  next build) shows concurrent shadow runs within plan with the counts in hand.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

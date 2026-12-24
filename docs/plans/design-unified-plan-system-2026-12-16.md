@@ -4206,6 +4206,24 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   an ask, 512); the residual is the run-only class's measure and a run proves its variant only with none. KEPT, said:
   text_embedder's INT8 "largest linear twice" is a shape-computed term for the held form's moment (in the loader's
   Weights scope, so not the pool's), conservative as workspace.
+  (The FIX paragraph above says "FREED allocations": superseded by audit 1 -- the replay takes the Transient and
+  Workspace allocations, live or freed, under the loader's Weights lifetime.)
+  AUDIT 2 (9f0cbbc6), FIXED in df6ab8a4: MEDIUM several loads in ONE stage (SDXL training's two encoders beside the
+  UNet, add_sdxl_clip_residency; Anima's text encoder, with_anima_text_encoder) took the larger of their load pools,
+  but they share the stage's pool: a block one load leaves that no request of the next fits stays held, so their
+  scratch can pass the larger, toward the sum. DESIGN: StageAllocationScope gives each outermost OffProgram scope a
+  process-unique phase (ModelLoader opens one per whole load -- build, pour and finish; the MOSS merge nests inside
+  its load's; the merged copy's publish is its own and allocates nothing on the card, D2H into pinned buffers), and
+  the arena serves a cached off-program block only to its own phase: each load holds exactly the pool its own measure
+  simulates, and a stage's loads ADD (both sites now sum; MOSS's text + DiT and merge sums were sums already). KEPT:
+  job.cpp's text-embed merge takes the larger -- its forwards are one stage loading its model once. LOW the carve's
+  unwind (after note_pool_block) now drops the block's class; record_sequence throws on a second call; the dead
+  erase in the class insert's catch (operator[] throws only before inserting) is gone; the H3 attach comment (factor
+  uploads are Weights, kept, counted as resident; the reconstruction is Workspace) and the INT8 comment say what
+  each term funds. CHECKED, no defect: SDXL's promoted gate (the run) and the plan's weight_fp8 filter select the same
+  layers (an int8-only representation has no weight_fp8 shells); the expanded convolution is already channels-last
+  (Conv2dImpl::expand_fp8_to_dense allocates it so), so the pack after it is a no-op for it; every
+  measure_meta_load load runs the run's own load code under the same Weights scope (ModelLoader::materialise).
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

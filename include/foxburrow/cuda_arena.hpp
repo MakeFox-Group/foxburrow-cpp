@@ -35,6 +35,7 @@
 // cuda_arena.cpp can be built and reasoned about without them.
 #include <cuda_runtime.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -1729,6 +1730,16 @@ private:
     bool deferred_ring_retirement_ = false;
     bool pool_retirement_pending_ = false;
     struct StageRegion;   // (E23 step 9, below and cuda_arena.cpp)
+    // E45: why a block that fits a request (the reuse rule's sizes) did not serve it when the pool grew past it --
+    // [pool-growth]'s list names each block's, and the pool counts its growths by each (said at its retirement):
+    // a growth the plan's simulation did not make is one of these. `cached` is a block the request never looked at
+    // (the region's own fresh block).
+    enum class BlockRefusal : std::uint8_t { live, quarantined, retiring, pending, other_stream, uncached, other_class,
+                                             cached };
+    static constexpr std::size_t kBlockRefusals = 8;
+    // (its names, in its order: [pool-growth]'s and [pool-refusals]' words)
+    static constexpr std::array<const char*, kBlockRefusals> kBlockRefusalNames{
+        "live", "quarantined", "retiring", "pending-events", "other-stream", "uncached", "other-class", "cached"};
     struct PrivatePool {
         PrivatePool() = default;
         PrivatePool(const PrivatePool&) = delete;
@@ -1753,6 +1764,10 @@ private:
         // E40: block sizes (aligned) whose next growth in this pool is logged with its stack, each once
         // (trace_pool_growth): a block a plan's simulation did not grow, named where the run asks for it.
         std::set<std::size_t> traced_growth;
+        // (E45: the execution pool's growths, and those past a fitting block, by the state of the blocks it passed --
+        //  a growth counted once per state among them -- with their bytes)
+        std::size_t growths = 0, growth_bytes = 0;
+        std::array<std::size_t, kBlockRefusals> refused_growths{}, refused_bytes{};
         std::set<std::uintptr_t> blocks;
         // Blocks that were cached when indexed, by size: where a reuse looks.
         // Candidates only -- the block's own state decides whether it is
@@ -1789,6 +1804,10 @@ private:
         bool quarantined = false;
         bool retiring = false;
     };
+    // (E45) why `block`, which fits, does not serve a request of this thread's class on `stream` -- the reuse's own
+    // tests, in its order
+    BlockRefusal fitting_block_state_locked_(const PrivatePool& pool, std::uintptr_t base, const PoolBlock& block,
+                                             cudaStream_t stream) const noexcept;
     std::uint64_t next_pool_generation_ = 1;
     std::uint64_t next_execution_pool_id_ = 1;
     std::map<PoolId, PrivatePool> private_pools_;

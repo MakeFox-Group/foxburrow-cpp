@@ -4299,6 +4299,26 @@ moss_dit_sample 98%. Items 5 and 9 OPEN (cold store).
 **DEPLOY 12-23 21:19:03 local: glucose on b677e760 (E44; the binary linked 21:18:30, after the comment-only
 b677e760), build id 6197d4eee5329b97, answering 21:19:08. The store is cold again. To read: H3 LoRA stages' durable
 peaks against their plan (0 overdrafts), and E42/E43 as before.**
+- [ ] **E45** (FOUND 12-23 22:2x, prod monitor) **a stage's execution pool outgrows its workspace plan when another
+  stage runs on the same card.** Five workspace overdrafts on glucose cuda0 22:07-22:18 (b677e760), none 21:19-22:07:
+  sdxl_denoise_base 35787096 (+215,404,032 B), 35787179 (+79,151,616), 35787420 (+199,441,408); moss_text_encode
+  35787297 (+66,010,624), 35787455 (+22,377,984). All shadow runs (served=false), each against the same plan its
+  op's other runs met with room (sdxl 1024 base: plan 586 MiB, others peaked 434-547, these 776-791; moss text:
+  plan 254-260, others 216-257, these 275-322). READING (since.log, 21:19-22:24, every sdxl_denoise_base and
+  moss_text_encode run): solo on its card 0 of 144 overdrew; beside another stage on the same card 5 of 41 did --
+  every overdraft is a concurrent run, and only cuda0 (the card that runs split lanes) had any concurrency. Not the
+  load: 2 of 48 runs that filled their weights in-stage overdrew, 3 of 98 that did not. The holds line at each
+  overdraft: 0 retiring spans, the card's pending frees 0.0 MiB at that moment -- the pool holds cached blocks it
+  did not reuse, more than the simulation of the same program holds. A split lane runs on its own pool stream
+  (lane.cpp); a block another stream touched is freed through stream events (deallocate_locked_), not straight to
+  the cache, and a busier card retires those later; a block whose free is behind its events, or one that is
+  `!ready` on another stream, or another class's (E42 block_serves), is passed by the reuse -- which of these is
+  not yet known. STEP 1 (diagnostic, this commit): every execution-pool growth is counted with the states of the
+  fitting blocks the reuse passed (fitting_block_state_locked_, the reuse's own tests in its order -- quarantined,
+  retiring, pending-events, other-stream, uncached, other-class -- plus the pool's blocks still behind their stream
+  events, which the reuse never sees), said at the pool's retirement as `[pool-refusals] ... growths=N/MiB past a
+  fitting block: state=count/MiB`; [pool-growth]'s traced listing names the same states through the same helper
+  (one classifier, not two). Then: read the overdrawn runs' refusals against their solo twins', and fix the cause.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

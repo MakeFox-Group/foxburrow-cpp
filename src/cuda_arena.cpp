@@ -3435,6 +3435,21 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                 }
                 pool->second.region.reset();
             }
+            // (E45: its growths past a fitting block, by why the block did not serve -- said when any)
+            if (const auto& p = pool->second; p.execution_workspace) {
+                std::string refused;
+                try {
+                    for (std::size_t i = 0; i < kBlockRefusals; ++i)
+                        if (p.refused_growths[i] != 0)
+                            refused += fmt::format(" {}={}/{:.1f}MiB", kBlockRefusalNames[i], p.refused_growths[i],
+                                                   static_cast<double>(p.refused_bytes[i]) / 1048576.0);
+                    if (!refused.empty())
+                        queue_region_report_locked_({fmt::format("[pool-refusals] dev={} owner={} growths={}/{:.1f}MiB "
+                                                                 "past a fitting block:{}", device_, owner, p.growths,
+                                                                 static_cast<double>(p.growth_bytes) / 1048576.0,
+                                                                 refused), false});
+                } catch (...) {}
+            }
             run_trace.swap(pool->second.run_trace);
             pool->second.run_index.clear();
             pool->second.use_count = 0;
@@ -3474,6 +3489,18 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
         if (!out && !warned.exchange(true))
             spdlog::warn("[run-trace] {} could not be written (said once)", path.string());
     } catch (...) {}   // (a diagnostic: a file that cannot be written is lost, never the retirement)
+}
+
+Arena::BlockRefusal Arena::fitting_block_state_locked_(const PrivatePool& pool, std::uintptr_t base,
+                                                       const PoolBlock& block, cudaStream_t stream) const noexcept {
+    if (block.live) return BlockRefusal::live;
+    if (block.quarantined) return BlockRefusal::quarantined;
+    if (block.retiring) return BlockRefusal::retiring;
+    if (pending_blocks_.count(base) != 0) return BlockRefusal::pending;
+    if (!block.ready && block.stream != stream) return BlockRefusal::other_stream;
+    if (!block.cached) return BlockRefusal::uncached;
+    if (pool.region && !pool.region->block_serves(base, t_pool_class)) return BlockRefusal::other_class;
+    return BlockRefusal::cached;
 }
 
 void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span,
@@ -4091,6 +4118,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         // The rule is tested on the aligned size, as the plan's Meta allocator asks it (blocks are carved
         // aligned): on the raw size a 100-byte tensor would refuse the 512-byte block the plan reused.
         const std::size_t reuse_asked = align_up(bytes);
+        // (E45: the states of the fitting blocks the reuse passed, for the growth's count below)
+        std::array<bool, kBlockRefusals> passed{};
         // (the region is a fresh block of its own, never a cached one: `making` skips the reuse)
         for (auto it = making ? pool.cached_by_size.end() : pool.cached_by_size.lower_bound(reuse_asked);
              it != pool.cached_by_size.end();) {
@@ -4107,6 +4136,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             // (beside a stage's region, only a block of this allocation's class: block_serves, E42)
             if (block.live || block.quarantined || (!block.ready && block.stream != stream) ||
                 (pool.region && !pool.region->block_serves(block.span.base, t_pool_class))) {
+                passed[static_cast<std::size_t>(fitting_block_state_locked_(pool, it->second, block, stream))] = true;
                 ++it;
                 continue;
             }
@@ -4160,25 +4190,38 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         // (one attempt per traced size, under the arena's lock: erased now, so a record that cannot be made is
         //  lost, and the segment's end names the traced sizes never said -- Arena::traced_pool_growth)
         const bool traced = !pool.traced_growth.empty() && pool.traced_growth.erase(align_up(bytes)) != 0;
-        if ((pool.execution_workspace && threshold && bytes >= threshold) || traced) try {
+        const bool said = (pool.execution_workspace && threshold && bytes >= threshold) || traced;
+        if (pool.execution_workspace && !making) {
+            // (E45: counted always -- a growth past a fitting block the reuse passed, or one still behind its
+            //  stream events, which the reuse never sees; the region's own fresh block is no growth past the cache)
+            for (const auto& [base, pending] : pending_blocks_)
+                if (const auto found = pool_blocks_.find(base); found != pool_blocks_.end() &&
+                    found->second.pool == pool_id && found->second.span.bytes >= reuse_asked &&
+                    foxburrow::plan::pool_block_serves(found->second.span.bytes, reuse_asked))
+                    passed[static_cast<std::size_t>(BlockRefusal::pending)] = true;
+            ++pool.growths;
+            pool.growth_bytes += reuse_asked;
+            for (std::size_t i = 0; i < kBlockRefusals; ++i)
+                if (passed[i]) {
+                    ++pool.refused_growths[i];
+                    pool.refused_bytes[i] += reuse_asked;
+                }
+        }
+        if (said) try {
                 // Every block of the pool that holds the request, and why it could not serve it: a growth the
                 // plan's simulation (pool_simulation.hpp, the same rule) did not make is one of these. A block
                 // the reuse rule refuses (more than kPoolReuseRatio times the request) is listed as too-large.
                 // (allocate is noexcept: a record that fails is lost, never the allocation)
-                const std::size_t asked = align_up(bytes);
                 std::string held;
                 for (const auto base : pool.blocks) {
                     const auto found = pool_blocks_.find(base);
-                    if (found == pool_blocks_.end() || found->second.span.bytes < asked) continue;
+                    if (found == pool_blocks_.end() || found->second.span.bytes < reuse_asked) continue;
                     const auto& block = found->second;
-                    const char* state = !foxburrow::plan::pool_block_serves(block.span.bytes, asked) ? "too-large"
-                        : block.live ? "live"
-                        : block.quarantined ? "quarantined"
-                        : block.retiring ? "retiring"
-                        : pending_blocks_.count(base) != 0 ? "pending-events"
-                        : (!block.ready && block.stream != stream) ? "other-stream"
-                        : !block.cached ? "uncached" : "cached";
-                    held += fmt::format(" {}:{}", block.span.bytes, state);
+                    held += fmt::format(" {}:{}", block.span.bytes,
+                                        !foxburrow::plan::pool_block_serves(block.span.bytes, reuse_asked)
+                                            ? "too-large"
+                                            : kBlockRefusalNames[static_cast<std::size_t>(
+                                                  fitting_block_state_locked_(pool, base, block, stream))]);
                 }
                 spdlog::info("[pool-growth] side=stage{} bytes={} fitting:{} stack:\n{}", traced ? " traced=1" : "",
                              bytes, held.empty() ? std::string(" none") : held, c10::get_backtrace(1, 40));

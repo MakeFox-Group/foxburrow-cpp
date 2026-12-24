@@ -4454,6 +4454,9 @@ kind since 22:42 (pool-refusals: other-class only, in load runs); stays open. P3
   beside B) and only for stand-in kinds; the normal path and --diagnose share verified_binding. SETTLED READING: the
   same -- 33,207 allocations against 33,222, first difference at 29,182 (the last step's region, the schedulers'),
   everything before it equal.
+  TOOL AUDIT 2 (ec8ffef6): no medium or high. FIXED (this commit): a second --diagnose pair, and the timing options
+  (--repeat, --flush, --idle) beside --diagnose, are usage errors, as is --unsettled without it; the stand-in check
+  runs A alone, B alone, then both (each message names which); <charconv> in order. Same reading after the rebuild.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

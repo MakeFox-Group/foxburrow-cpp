@@ -10,7 +10,7 @@
 // then not the daemon's), and R4's diagnosis of the two replays (diagnose_replays, the one a failed check logs),
 // with each side's drafts' workspace bytes (the stand-ins' approximations): where a template answering inside its
 // verified range leaves the program a trace of that binding recorded. A stand-in use traced with more than one
-// (count, choice) at one geometry -- by B alone, or by A beside B -- is said and stops the diagnosis.
+// (count, choice) at one geometry -- by A alone, B alone, or between them -- is said and stops the diagnosis.
 //
 // Each variant of each file is evaluated at bindings drawn from its own verified values (R3's sets: the i-th
 // binding takes each symbol's i-th verified value, the last one when a symbol has fewer), R times each. The
@@ -36,11 +36,11 @@
 #include "foxburrow/plan_template.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -177,6 +177,7 @@ int main(int argc, char** argv) {
     int cuda = 0;
     int repeat = 5;
     bool flush = false;
+    bool timing = false;   // (--repeat, --flush or --idle given: the timing modes, which --diagnose does not run)
     bool guards = false;  // (--guards: each variant's guards as text and its verified values per symbol; no evaluation)
     bool loops = false;   // (--loops: each variant's loops -- name, traced count, head, middle, tail, reach)
     // (--offsets: every pass replayed with each capturing simulation's static offsets planned and checked (E23),
@@ -194,8 +195,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--cuda" && i + 1 < argc) cuda = std::atoi(argv[++i]);
-        else if (arg == "--repeat" && i + 1 < argc) repeat = std::max(1, std::atoi(argv[++i]));
-        else if (arg == "--flush") flush = true;
+        else if (arg == "--repeat" && i + 1 < argc) { repeat = std::max(1, std::atoi(argv[++i])); timing = true; }
+        else if (arg == "--flush") { flush = true; timing = true; }
         else if (arg == "--loops") loops = true;
         else if (arg == "--offsets") offsets = true;
         else if (arg == "--sites" && i + 1 < argc) {
@@ -227,7 +228,7 @@ int main(int argc, char** argv) {
                 diagnose.emplace_back(spec.substr(0, colon), variant);
             }
         }
-        else if (arg == "--idle" && i + 1 < argc) idle_ms = std::max(0, std::atoi(argv[++i]));
+        else if (arg == "--idle" && i + 1 < argc) { idle_ms = std::max(0, std::atoi(argv[++i])); timing = true; }
         else if (std::filesystem::is_directory(arg)) {
             // (a store's build directory, or its k/ directory of key files)
             const std::filesystem::path dir(arg);
@@ -240,11 +241,15 @@ int main(int argc, char** argv) {
     }
     if (!diagnose.empty()) {
         // (the two files are the run: anything else asked beside them would be dropped unsaid)
-        if (!files.empty() || guards || loops || offsets || !sites.empty()) {
-            std::fprintf(stderr, "--diagnose takes no other files or modes\n");
+        if (diagnose.size() != 2 || !files.empty() || guards || loops || offsets || !sites.empty() || timing) {
+            std::fprintf(stderr, "--diagnose takes one pair and no other files or modes (only --cuda, --unsettled)\n");
             return 2;
         }
         for (const auto& [path, vi] : diagnose) files.push_back(path);
+    }
+    if (unsettled && diagnose.empty()) {
+        std::fprintf(stderr, "--unsettled is --diagnose's\n");
+        return 2;
     }
     if (files.empty()) {
         std::fprintf(stderr, "usage: plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] "
@@ -315,12 +320,14 @@ int main(int argc, char** argv) {
         for (std::size_t y = 0; y < sb.size(); ++y)
             std::printf(" %s=%lld", sb[y].name.c_str(), static_cast<long long>(binding[y]));
         std::printf("%s\n", unsettled ? " (every pass replayed)" : " (settled, as the daemon's diagnosis)");
-        // (each side's stand-in answers alone first: an ambiguity inside one side is that side's; then both)
-        for (int k : {1, 0}) {
-            stand_in_shapes(*side[k], binding);
+        // (each side's stand-in answers alone first -- an ambiguity inside one side is that side's -- then both: one
+        //  between them is the two sides' disagreement, a kernel choice one keeps from another shape)
+        for (int k : {0, 1, 2}) {
+            if (k < 2) traced.clear();
+            stand_in_shapes(*side[k == 2 ? 0 : k], binding);
             if (const auto kind = ambiguous_stand_in(); !kind.empty()) {
-                std::printf("diagnose: %s, %s, traces more than one (count, choice) at one geometry\n",
-                            k == 1 ? "side B alone" : "side A beside B", kind.c_str());
+                std::printf("diagnose: %s, %s, more than one traced (count, choice) at one geometry\n",
+                            k == 0 ? "side A alone" : k == 1 ? "side B alone" : "the two sides disagree", kind.c_str());
                 return 1;
             }
         }

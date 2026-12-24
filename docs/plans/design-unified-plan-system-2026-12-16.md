@@ -4224,6 +4224,27 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   layers (an int8-only representation has no weight_fp8 shells); the expanded convolution is already channels-last
   (Conv2dImpl::expand_fp8_to_dense allocates it so), so the pack after it is a no-op for it; every
   measure_meta_load load runs the run's own load code under the same Weights scope (ModelLoader::materialise).
+  The rule since df6ab8a4: an off-program block serves only its own PHASE's work (not "off-program work").
+  AUDIT 3 (df6ab8a4), FIXED in 14c9afca: MEDIUM text_embedder's INT8 held-form moment was maxed with the load pool,
+  but the pool stays held beside it -- added now. LOW the SDXL encoders' sum is vacuous today (their plans declare no
+  transient: a CLIP load is a plain restore, no pooled scratch) -- the sum stays, correct when one appears. LOW the
+  MOSS merge -- E43 below. NITs: the phase restore commented. CHECKED: an off-program block is filed only on the
+  stage's thread inside its scope (off_phase non-zero), other threads' allocations are run-only, never Off.
+- [ ] **E43** (FOUND 12-23 20:0x, E42's audit 3) **the MOSS LoRA bake's merge scratch was the largest module's
+  hand-computed working set, while every module's merge runs in one cached phase of the stage's pool.** merge_dit
+  merges module after module on the card (load_dit, Transient, inside the DiT load's OffProgram phase); each
+  module's fp32 rows and factors, freed, stay cached for the next module that fits them, and modules of other
+  sizes grow the pool (the 11-26 measurement: 192, 192, 108 and 108 MiB cached side by side). The plan's
+  device_bytes was max over modules of a formula (chunk x 24 + factors x 3 + ...) -- a guessed figure and the wrong
+  shape (one module, not the pool). FIX (14c9afca): plan_moss_dit_weights replays merge_dit itself on the shape DiT
+  in one load measure under the run's Transient scope -- the factors as planned (lora_factor_plan_meta_records: the
+  plan's records as Meta tensors of their shapes and dtypes, in prepare_lora_factors' order) and the full-precision
+  source by its headers (full_precision_rows' Meta path) -- and device_bytes is the pool it grows. To make the replay
+  the run's allocation for allocation: merge_module's factor upload allocates on Meta (a Meta factor's .to(meta)
+  allocated nothing; the run uploads each), and the full-precision LoRA factors' Meta path uploads as stored and
+  then casts, as the run does (it made them at fp32 directly, one allocation short). MossBakeModule::device, its
+  formula and full_precision_lora_device_bytes are gone (no reader). retire_merge_scratch still closes the merge's
+  pool before the first forward, so the merge's pool and the sampling's never coexist.
 **DEPLOY 12-23 00:42:25 local: glucose on ede06b02 (E39/E40 diagnostics after two audits), answering 00:42:37,
 0 error lines.** The plan store restarts cold (keyed by build); the P3 window restarts with it, and every P3 reading
 from now counts `[execution-overdraft] ... kind=` per op (E39's method) beside discards and settle results.

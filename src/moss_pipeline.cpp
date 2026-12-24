@@ -271,8 +271,7 @@ std::shared_ptr<const MossDistillSpace> moss_distill_space() {
         loaded->mix = file->materialize("latent_mix.Q").to(torch::kFloat32).clone();
         const auto codes = file->materialize("step_codes").to(torch::kFloat32).contiguous();
         for (int64_t i = 0; i < fb::weight_numel(codes); ++i) loaded->step_codes.push_back(codes.data_ptr<float>()[i]);
-        // (two codes at least: a plan's trace walks two steps, and a walk shorter than that is another program)
-        if (fb::weight_sizes(loaded->mix) != std::vector<std::int64_t>{128, 128} || loaded->step_codes.size() < 2)
+        if (fb::weight_sizes(loaded->mix) != std::vector<std::int64_t>{128, 128} || loaded->step_codes.empty())
             throw std::runtime_error("MOSS distillation data space has unexpected geometry");
         return VersionedFileCache<MossDistillSpace>::Loaded{std::shared_ptr<const MossDistillSpace>(std::move(loaded)), 0};
     }, &error);
@@ -1999,55 +1998,24 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         const std::size_t fixed = prepared.composable_prompts.at(part).second;
         return part < schedule.composed.size() ? pick(schedule.composed[part], fixed, step) : fixed;
     };
-    // A composed part's schedule (none: its one prompt, `pick`'s fallback).
-    static const std::vector<std::pair<int, std::size_t>> kNoSchedule;
-    const auto composed_schedule = [&](std::size_t part) -> const std::vector<std::pair<int, std::size_t>>& {
-        return part < schedule.composed.size() ? schedule.composed[part] : kNoSchedule;
-    };
-    // The replay walks its first steps only, and a scheduled prompt changes the
-    // prompt part-way: another embedding, usually of another length, and so
-    // another attention geometry, which a stage may run only if its plan
-    // declared it. On the replay's first step every prompt the walk does not
-    // reach is run through the model once as well, its output dropped: the plan
-    // then holds each one's geometry and the largest one's working memory.
-    // (A request failed at its change of prompt for want of this, job 34958022.)
-    // A branch's walk is the list of the full walk's steps it runs at (a branch: every step; the negative: the
-    // guided ones). The replay's pass `i` stands for the walk's step `at(walk, i)` (its last step past its end): the
-    // replay runs the negative on every pass it walks, to hold its peak, with the prompts of steps the run guides
-    // -- never a prompt the run does not forward. These lists are the one rule of the embedding, the replay's
-    // prompts and the unreached ones below.
-    const auto at = [](const std::vector<int>& walk, int pass) {
-        // (a branch with no step is never replayed: its callers ask only when it runs -- the negative when a step
-        //  guides, unreached when the walk has steps)
-        if (walk.empty() || pass < 0) throw std::logic_error("MOSS replay: a pass of a branch that walks no step");
-        return walk[static_cast<std::size_t>(std::min<int>(pass, static_cast<int>(walk.size()) - 1))];
-    };
+    // A plan's trace walks the run's own steps, every one as the run does (the negative branch on the steps the run
+    // guides, a scheduled prompt from its step on, the first-block cache's warm-up and last step as the run's): the
+    // run's step count is the plan key's (moss.<pass>.steps), so a run walks its plan pass for pass, and the step
+    // loop's carried latent is placed for that count (E51: a replay of a few representative steps, each run folded
+    // onto it, could not place the carry for every count -- a middle of the other parity met the tail's input).
+    // A branch's walk is the list of the steps it runs at (a branch: every step; the negative: the guided ones).
     const auto every = [](int steps) {
         std::vector<int> walk(static_cast<std::size_t>(std::max(steps, 0)));
         for (int step = 0; step < steps; ++step) walk[static_cast<std::size_t>(step)] = step;
         return walk;
     };
-    // The prompts the branch's `walk` asks for that the replay's `walked` passes do not.
-    const auto unreached = [&](const std::vector<std::pair<int, std::size_t>>& entries, std::size_t fallback,
-                               int walked, const std::vector<int>& walk) {
-        std::vector<std::size_t> reached, rest;
-        if (walk.empty()) return rest;
-        for (int pass = 0; pass < walked; ++pass) reached.push_back(pick(entries, fallback, at(walk, pass)));
-        for (const int step : walk) {
-            const auto index = pick(entries, fallback, step);
-            if (std::find(reached.begin(), reached.end(), index) == reached.end()
-                && std::find(rest.begin(), rest.end(), index) == rest.end())
-                rest.push_back(index);
-        }
-        return rest;
-    };
 
     // Every prompt the walks ask for, embedded before them, in a run as in a plan's trace: each embedding lives for
-    // the whole stage either way, the replay walks a few steps only (it must price them all), and a run that
-    // embedded them at their first use walked the text blocks inside the step loop, a walk the program does not
-    // have there -- the offsets cursor took it for the step's own first block walk and every later match of the
-    // step slid one instance (9.6 (c5b')). Exactly the prompts the steps ask for (`pick`, `composed_at`: a
-    // schedule's, never the prompt as written): the branches' at every step of `walk`, the negative's at `negative`.
+    // the whole stage either way, and a run that embedded them at their first use walked the text blocks inside the
+    // step loop, a walk the program does not have there -- the offsets cursor took it for the step's own first block
+    // walk and every later match of the step slid one instance (9.6 (c5b')). Exactly the prompts the steps ask for
+    // (`pick`, `composed_at`: a schedule's, never the prompt as written): the branches' at every step of `walk`, the
+    // negative's at `negative`.
     const auto embed_walk = [&](const std::vector<int>& walk, const std::vector<int>& negative) {
         for (const int step : walk) {
             if (prepared.composable)
@@ -2091,8 +2059,9 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         auto mix = meta ? space.mix.to(impl_->device) : transfer_prepared_tensor(space.mix, impl_->device);
         auto z = x_init.to(torch::kFloat32);
         auto x0 = torch::zeros_like(z);
-        const int replayed = meta ? std::min(steps, 2) : steps;
-        for (int r = 0; r < replayed; ++r) {
+        // (the step loop: a plan repeat, as sampler.cpp's "Step loops")
+        fb::plan_repeat("sampler_steps", plan::Dim(steps), [&](std::int64_t pass) {
+            const auto r = static_cast<int>(pass);
             auto x = z + torch::einsum("oc,bchw->bohw", {mix, x0});
             torch::Tensor v;
             if (prepared.composable) {
@@ -2106,20 +2075,8 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
                 v = dit->forward(x, space.step_codes[static_cast<std::size_t>(r)],
                                  conditioning(pick(schedule.positive, prepared.positive, r)), {}, &time);
             }
-            // (after this step's own forwards, with what they hold still held: as a step of the run)
-            if (meta && r == 0) {
-                if (!prepared.composable)
-                    for (const std::size_t index : unreached(schedule.positive, prepared.positive, replayed, walk))
-                        (void)dit->forward(x, space.step_codes[0], conditioning(index), {}, &time);
-                else
-                    for (std::size_t k = 0; k < prepared.composable_prompts.size(); ++k)
-                        for (const std::size_t index : unreached(composed_schedule(k),
-                                                                 prepared.composable_prompts[k].second, replayed,
-                                                                 walk))
-                            (void)dit->forward(x, space.step_codes[0], conditioning(index), {}, &time);
-            }
             x0 = z - v;
-        }
+        });
         release_dit();
         return x0;
     }
@@ -2137,8 +2094,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     std::vector<int> negative_walk;
     for (const int step : walk)
         if (guides(static_cast<std::size_t>(step))) negative_walk.push_back(step);
-    // Whether any step of the full walk falls inside the guidance interval: the
-    // two-step replay then runs the negative branch, so its peak holds it.
+    // Whether any step falls inside the guidance interval: the negative branch runs, its reference cache made.
     const bool any_guided_step = !negative_walk.empty();
     embed_walk(walk, negative_walk);
 
@@ -2204,20 +2160,6 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
                      prepared.composable ? ", composed prompts" : "", scheduled ? ", scheduled prompts" : "",
                      !skips_first_block ? "" : references.empty() ? ", [moss] uncond_skip_layers holds block 0"
                                                                     : ", [moss] edit_uncond_skip_layers holds block 0");
-    if (meta) {
-        // Every step allocates alike. With the cache, the replay walks five
-        // steps, none of them a warm-up: the first (each branch's cache state
-        // made, no comparison) and four that compare, so the step loop
-        // compiles with a head, a middle of two and a TAIL -- the last step,
-        // whose update is the stage's output (never freed), is a tail pass the
-        // cursor walks a run's last step on at any count (E51: four steps left
-        // no room for the tail, h + t + 2 > 4, and a run whose middle count
-        // was odd ended on a middle pass, holding its last update).
-        const std::size_t walked = fbc.active ? 5 : 2;
-        if (sig.size() > walked + 1) { sig.resize(walked); sig.push_back(0.0); }
-        fbc.warmup_steps = 0;
-        fbc.total_steps = static_cast<int>(sig.size());   // the replay's last step is not the run's
-    }
     FBCacheScope fbcache_scope(fbc.active ? &fbc : nullptr);
     MossRopeScope rope_scope;
     const int count = static_cast<int>(sig.size());
@@ -2226,7 +2168,6 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         throw std::logic_error("MOSS inpaint denoise requires staged clean latent and keep mask");
     auto inpaint_generator = make_job_generator(impl_->device,
         static_cast<std::uint64_t>((req.seed == -1 ? 0x51A7 : req.seed) ^ 0x1717));
-    bool scheduled_replayed = false;   // (the replay's one pass over the prompts it does not reach)
     DenoiseFn denoise = [&](const torch::Tensor& x, double sigma) -> torch::Tensor {
         int index = 0; double best = 1e300;
         for (int i = 0; i < count; ++i)
@@ -2251,29 +2192,10 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
             v = dit->forward(input, timestep, conditioning(pick(schedule.positive, prepared.positive, index)),
                              {}, nullptr, refs);
         }
-        const bool apply_cfg = meta ? any_guided_step : guides(static_cast<std::size_t>(index));
-        if (meta && index == 0 && !scheduled_replayed) {
-            // (see `unreached`: the prompts a schedule changes to after the steps the replay walks)
-            scheduled_replayed = true;
-            if (!prepared.composable)
-                for (const std::size_t other : unreached(schedule.positive, prepared.positive, count - 1, walk))
-                    (void)dit->forward(input, timestep, conditioning(other), {}, nullptr, refs);
-            else
-                for (std::size_t k = 0; k < prepared.composable_prompts.size(); ++k)
-                    for (const std::size_t other : unreached(composed_schedule(k),
-                                                             prepared.composable_prompts[k].second, count - 1, walk))
-                        (void)dit->forward(input, timestep, conditioning(other), {}, nullptr, refs);
-            if (apply_cfg)
-                for (const std::size_t other : unreached(schedule.negative, prepared.negative, count - 1,
-                                                         negative_walk))
-                    (void)dit->forward(input, timestep, conditioning(other), uncond_skip, nullptr, negative_refs);
-        }
-        if (apply_cfg) {
+        if (guides(static_cast<std::size_t>(index))) {
             fbc.branch = 1; fbc.step = index; ++forwards;
-            // (a replay's pass stands for a step the run guides: `at`)
-            const auto negative_step = meta ? at(negative_walk, index) : index;
             auto uncond = dit->forward(input, timestep,
-                                       conditioning(pick(schedule.negative, prepared.negative, negative_step)),
+                                       conditioning(pick(schedule.negative, prepared.negative, index)),
                                        uncond_skip, nullptr, negative_refs);
             v = uncond + cfg * (v - uncond);
         }

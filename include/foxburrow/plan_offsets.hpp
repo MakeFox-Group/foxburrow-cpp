@@ -221,10 +221,10 @@ void set_kept_offsets_bytes(std::size_t bytes);
 // program of several, H3 text's load and two forwards in one root
 // body -- are passed without counting, its loops among them: StageOffsets::loop_served), whose site's bytes are the
 // asked ones; ops skipped are planned instances the run did not make. The scan stops at the simulation's own Loop op (a
-// loop the run has not entered owns what follows). A loop whose run count is not the planned one (MOSS's plan walks
-// a few representative sampler steps, its key holds the real count) is walked on planned_pass; a loop with no
-// planned pass, a pass outside its run count, or an end with no loop open makes the cursor LOST: every later
-// allocation is the pool's. 9h's check at the arena keeps any placement a fold gets wrong out of use.
+// loop the run has not entered owns what follows). A run walks its plan pass for pass: a loop whose run count is not
+// the planned one (E51: no fold keeps a carried instance where the next pass reads it), a loop with no planned pass,
+// a pass outside its run count, or an end with no loop open makes the cursor LOST: every later allocation is the
+// pool's. 9h's check at the arena keeps any placement the walk gets wrong out of use.
 class StageCursor {
 public:
     // (the resynchronising window: the simulation's allocations scanned -- for a program allocation its program
@@ -327,8 +327,6 @@ public:
     std::uint64_t loop_stops() const noexcept { return loop_stops_.load(std::memory_order_relaxed); }
     // (matched instances kept to the stage's end)
     std::uint64_t to_end() const noexcept { return to_end_.load(std::memory_order_relaxed); }
-    // (run passes walked on another planned pass: loops whose run count is not the plan's)
-    std::uint64_t folded() const noexcept { return folded_.load(std::memory_order_relaxed); }
     // (the loops and passes plan_repeat told it of: a run whose hooks never reach it walks only the root)
     std::uint64_t loops_entered() const noexcept { return loops_.load(std::memory_order_relaxed); }
     std::uint64_t passes_begun() const noexcept { return passes_begun_.load(std::memory_order_relaxed); }
@@ -342,15 +340,9 @@ private:
         std::uint32_t body = 0;   // the body being walked
         std::uint32_t op = 0;     // the next op of it
         std::uint32_t loop = 0;   // (a pass's frame) its loop node
-        std::int64_t run = 0;     // (a pass's frame) the passes the run's loop makes (its planned count may differ)
+        std::int64_t run = 0;     // (a pass's frame) the passes the run's loop makes (not the plan's: the walk lost)
         std::int64_t pass = -1;   // (a pass's frame) the run's pass of it now
     };
-    // The planned pass run pass `pass` of `run` passes follows in a loop planned for `n` (9.6 (c2)): the same pass
-    // when the counts agree; else the head's passes alike, the tail's aligned from the end, a middle's folded onto
-    // the planned middle (the program is periodic there); a loop of bodies each its own (no middle) by role: first
-    // on first, last on last, the passes between alternating over the planned middle two (fewer than four planned:
-    // what there is, its carried instances then the pool's by 9h's check).
-    static std::int64_t planned_pass(const ProgramLoop& loop, std::int64_t pass, std::int64_t run, std::int64_t n);
     void lose(std::string_view why) noexcept;
     void walk_loop(const std::string& name, std::int64_t passes);
     // The planned instances of the frame's body from its next op on (to its next Loop op, or to its end): ones the
@@ -370,7 +362,7 @@ private:
     std::vector<std::int64_t> passes_;
     std::atomic<bool> lost_{false};
     std::string lost_why_;   // (written once, before lost_ is set)
-    std::atomic<std::uint64_t> matched_{0}, skipped_{0}, to_end_{0}, folded_{0}, loops_{0}, passes_begun_{0},
+    std::atomic<std::uint64_t> matched_{0}, skipped_{0}, to_end_{0}, loops_{0}, passes_begun_{0},
         detached_count_{0}, loop_stops_{0};
     // Inside a loop the planned body lacks (`nest_` the run's loops open since it began): its passes and ends are
     // the run's own, its allocations the pool's; when it ends the walk resumes where it was.
@@ -474,7 +466,6 @@ struct StageRunCounts {
     std::uint64_t other_thread = 0;  // allocations by another thread than the stage's (the cursor is its thread's)
     std::uint64_t fenced = 0;        // matched ranges over one another stream used (the pool's for the stage)
     std::uint64_t held = 0;          // runs whose region outlived the pool's retirement (a sub-span kept past it)
-    std::uint64_t folded = 0;        // run passes walked on another planned pass (9.6 (c2))
     // (region blocks the card refused when first matched: that allocation the pool's, a later match tries again)
     std::uint64_t region_refused = 0;
     // (E38: stage inputs that took a site kept to the stage's end -- counted in the cursor's to_end, never run-only;

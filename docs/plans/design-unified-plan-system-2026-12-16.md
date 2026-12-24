@@ -3850,6 +3850,32 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   commit): LOW -- StageCursor::planned_pass tested the head before the tail, so a run of 2 steps walked its last step
   on head pass 1, not the tail; the tail is now tested first for any pass after the first (a short run's last pass
   is its output's, the first pass always the head's); NIT -- the escapes comment's loop shape is the pre-fix one.
+  E51 READING 2 ON GLUCOSE 16:37 (build b4ab35ea, the repro set): the loop now compiled "count 5 (traced 5), head 2
+  middle tail 1" and the cursor's walk was clean (103 walks, 11,595,054 allocations, 0 defects), but SIX
+  moss_dit_sample runs of 8 steps met CONFLICTS (3 each): "site 394 aten::empty_strided ... meets site 385 aten::add
+  (the step's update), placed ... at pass 6 body 5; at sampler_steps 7/8->4". ROOT CAUSE, the fold itself: the
+  update is carried one pass on (made in pass p, freed in p+1), and the offsets lay so short a loop pass by pass (no
+  steady window: prologue 1 + epilogue 1 fill a middle of 2, plan_offsets geometry()), each pass's update at a place
+  the NEXT planned pass reads. A run of 8 has a middle of 5 passes walked on the planned middle's 2 (fold % 2): its
+  last middle pass is planned pass 2, whose update sits where planned pass 3 reads, and the tail (planned 4) reads
+  where planned 3 put it -- a middle of the other parity meets the tail's input, at ANY tail. No fold of a count
+  onto a representative replay keeps every carry where its next pass reads it (start-aligned breaks the tail's
+  join, end-aligned the head's); tail 0 hid it as a hold (E51's first form), tail 1 shows it as a conflict.
+  DECISION (research: every other family -- SDXL sampler.cpp, Anima, H3 minimax_h3_pipeline.cpp, LTX -- traces
+  its run's own step schedule, run count = planned count, never folded; only MOSS replayed representative steps;
+  the day's logs: folded > 0 on moss_dit_sample only): MOSS's plan traces the run's own schedule, every step as
+  the run does it -- the negative branch on the steps the run guides (not on every pass), a scheduled prompt from
+  its step on (no "unreached" pre-pass), the first-block cache's real warm-up and last step -- and the distilled
+  8-step sampler likewise, now a plan_repeat step loop as every sampler's. The key already holds the step count
+  (moss.<pass>.steps), so each count is its own plan and its run walks it pass for pass. The cursor's fold
+  (StageCursor::planned_pass, both its middle fold and the no-middle role mapping) is REMOVED: a loop whose run
+  count is not the plan's loses the walk with its reason ("loop X runs N passes, its plan M"), never a guessed
+  placement; the folded counter goes with it (StageRunCounts, the plan-offsets-run line, GET /plan). COST: a MOSS
+  trace walks every step, ~40 ms a step (today's 5-step traces 195-249 ms) -- a 28-step plan ~1.1 s, a guided one
+  ~2 s, as SDXL's 1.1-1.5 s plan builds; each key traced once (memo / template answers after). The 5-step replay
+  (8e96bc8e) and the short-run tail-first mapping (89cfc8b2) are superseded by this. FOLLOW-ON (R3/E37 scope): a
+  steps symbol for MOSS as SDXL's (sdxl_resource_plan.cpp: steps_size, PlanRepeatCount), so one template covers
+  every count.
 - [ ] **E37** (FOUND 12-22 21:13, the P3 reading; DIAGNOSTICS 8e1b9788 + edbf043a, built, to deploy) **A funded stage
   failed plan_overdraft on granule slack.** Job 35754000 (LTX video, 5080, ltx_dit_sample, 20:30:00): a 520 KiB
   transient ask refused "after reclaim: funding the span and its edge granules passes the budget" with held

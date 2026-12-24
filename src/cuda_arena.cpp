@@ -2953,7 +2953,7 @@ struct Arena::StageRegion {
     std::uint64_t skipped_before = 0, to_end_before = 0;
     bool lost_before = false;
     // (and when it ended: a region held past its end is reported later, the cursor gone on with the next one)
-    std::uint64_t skipped_at_end = 0, to_end_at_end = 0, folded_before = 0, folded_at_end = 0;
+    std::uint64_t skipped_at_end = 0, to_end_at_end = 0;
     std::uint64_t loop_stops_before = 0, loop_stops_at_end = 0;
     std::uint64_t detached_before = 0, detached_at_end = 0;   // (E38: per region, as loop_stops)
     bool lost_at_end = false;
@@ -3123,7 +3123,6 @@ struct Arena::StageRegion {
         region->loop_stops_before = cursor->loop_stops();
         region->detached_before = cursor->detached();
         region->to_end_before = cursor->to_end();
-        region->folded_before = cursor->folded();
         region->lost_before = cursor->lost();
         region->cursor = std::move(cursor);
         region->cursor->note_region_open();   // (E38: closed by the region's destruction, whatever ends it)
@@ -3176,7 +3175,6 @@ void Arena::end_region_locked_(StageRegion& r) noexcept {
     r.loop_stops_at_end = r.cursor->loop_stops();
     r.detached_at_end = r.cursor->detached();
     r.to_end_at_end = r.cursor->to_end();
-    r.folded_at_end = r.cursor->folded();
     r.lost_at_end = r.cursor->lost() && !r.lost_before;
     if (r.lost_at_end) {
         try {
@@ -3371,7 +3369,6 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     c.skipped = r.skipped_at_end - r.skipped_before;
     c.loop_stops = r.loop_stops_at_end - r.loop_stops_before;
     c.detached = r.detached_at_end - r.detached_before;
-    c.folded = r.folded_at_end - r.folded_before;
     const bool lost = r.lost_at_end;
     c.lost = lost ? 1 : 0;
     // 9f (B): a served region's run, and whether it drew past the residual it was funded with; any run past the plan's
@@ -3416,7 +3413,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             "skipped={} loop_stops={} other_stream={} "
                             "other_thread={} "
                             "fenced={} conflicts={} unplanned={} inputs={} unscoped_inputs={} off_program={} held={} "
-                            "region_refused={} retries={} folded={} detached={} loops={} passes={} failed={} lost={} "
+                            "region_refused={} retries={} detached={} loops={} passes={} failed={} lost={} "
                             "served={} overdrawn={} undeclared={} declared_kept_mib={:.1f} "
                             "declared_off_program_mib={:.1f} off_released_mib={:.1f} off_live_at_program={}{}",
                             device_, r.family,
@@ -3428,7 +3425,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             static_cast<double>(c.off_program_peak_bytes) / 1048576.0, c.skipped, c.loop_stops,
                             c.other_stream,
                             c.other_thread, c.fenced, c.conflicts, c.unplanned, c.inputs, c.unscoped_inputs,
-                            c.off_program, c.held, c.region_refused, c.retries, c.folded, c.detached,
+                            c.off_program, c.held, c.region_refused, c.retries, c.detached,
                             r.cursor->loops_entered(),
                             r.cursor->passes_begun(),
                             r.failed ? 1 : 0, c.lost, c.served, c.overdrawn, undeclared ? 1 : 0,

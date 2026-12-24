@@ -1600,42 +1600,16 @@ void StageCursor::walk_pass(std::int64_t pass) {
     if (pass < 0 || pass >= f.run)
         return lose("loop " + loop.name + " pass " + std::to_string(pass) + " outside its count " +
                     std::to_string(f.run));
-    const auto planned = planned_pass(loop, pass, f.run, n);
-    if (planned != pass) folded_.fetch_add(1, std::memory_order_relaxed);
+    // (a run walks its plan pass for pass: a loop whose run count is not the plan's has no placement -- a carried
+    //  instance (a sampler's update) is placed for the planned count's passes, and no fold of another count keeps
+    //  every carry where the next pass reads it (E51: MOSS's representative replay, folded, met its tail's input))
+    if (f.run != n)
+        return lose("loop " + loop.name + " runs " + std::to_string(f.run) + " passes, its plan " + std::to_string(n));
     skipped_.fetch_add(planned_from(f, false), std::memory_order_relaxed);
-    f.body = loop_body_for(loop, planned, n);
+    f.body = loop_body_for(loop, pass, n);
     f.pass = pass;
     f.op = 0;
-    passes_.back() = planned;
-}
-
-std::int64_t StageCursor::planned_pass(const ProgramLoop& loop, std::int64_t pass, std::int64_t run, std::int64_t n) {
-    if (run == n) return pass;
-    if (n <= 0) return 0;   // (walk_loop takes no such loop)
-    const auto head = std::min<std::int64_t>(loop.head, n);
-    const auto tail = std::min<std::int64_t>(loop.tail, n - head);
-    const auto middle = n - head - tail;
-    if (loop.has_middle) {
-        // (the tail, aligned from the end, before the head: a short run's last pass is the tail's -- its output, E51 --
-        //  the first pass always the head's own)
-        if (pass >= 1 && pass >= run - tail) return pass - (run - n);
-        if (pass < head) return pass;
-        if (middle > 0) return head + (pass - head) % middle;   // (the middle is periodic: folded)
-        // (no middle pass planned: the passes between alternate over the last two head passes, the first of them
-        //  after the last head pass, so two in a row never share one; one head pass: it; none: the first tail's)
-        if (head >= 2) return head - 2 + (pass - head) % 2;
-        return head == 1 ? 0 : n - tail;
-    }
-    // (a loop whose planned passes are each its own body -- MOSS's representative sampler steps: the first, middle
-    //  ones, the last -- is walked by role: the run's first pass on the first planned one, its last on the last, and
-    //  the passes between alternating over the planned middle two, ending on the one before the last as the plan
-    //  does, so an instance carried one pass forward (a sampler's update) takes another offset than the next pass's
-    //  own; 9.6 reading 3: folding middle steps onto the final step, whose update is not carried, collided)
-    if (pass == 0) return 0;
-    if (pass == run - 1) return n - 1;
-    if (n <= 2) return 0;
-    if (n == 3) return 1;
-    return (n - 2) - (run - 2 - pass) % 2;
+    passes_.back() = pass;
 }
 
 void StageCursor::walk_end() {
@@ -1709,7 +1683,6 @@ void record_stage_run(const std::string& family, const std::string& op, const St
     into.other_thread += c.other_thread;
     into.fenced += c.fenced;
     into.held += c.held;
-    into.folded += c.folded;
     into.region_refused += c.region_refused;
     into.to_end_inputs += c.to_end_inputs;
     into.retries += c.retries;

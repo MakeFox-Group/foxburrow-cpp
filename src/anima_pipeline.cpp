@@ -1259,7 +1259,18 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         std::vector<torch::Tensor> ctxs;
         ctxs.reserve(prepared.region_prompts.size());
         for (const auto index : prepared.region_prompts) ctxs.push_back(context(index));
-        rstate.region_embeds = torch::cat(ctxs, 0);                       // [N, pad_to_, cross_dim]
+        // (each region's context is the adapter's: padded up to 512, never cut -- an uncapped prompt's is longer,
+        //  and a stack of lengths fails (glucose/maltose 12-24 13:33, "Expected size 610 but got size 512"). The
+        //  stack takes the longest; the shorter are zero-padded only to stack, and each region's own length goes
+        //  with it, so regional_attend attends each over its own context exactly)
+        plan::Dim longest = fb::dim(ctxs.front(), 1);
+        for (const auto& c : ctxs) longest = plan::max(longest, fb::dim(c, 1));
+        rstate.region_lengths.clear();
+        for (auto& c : ctxs) {
+            rstate.region_lengths.push_back(fb::dim(c, 1));
+            c = torch::cat({c, fb::zeros({fb::dim(c, 0), longest - fb::dim(c, 1), fb::dim(c, 2)}, c.options())}, 1);
+        }
+        rstate.region_embeds = torch::cat(ctxs, 0);                       // [N, longest, cross_dim]
         // ADDBASE: a FULL-IMAGE (unmasked) base layer, blended into the mask-composited
         // regional output at base_ratio in the cross-attn — NOT prepended per-region.
         if (!rp.base_prompt.empty()) {

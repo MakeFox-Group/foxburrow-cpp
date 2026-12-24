@@ -108,6 +108,11 @@ public:
 
     bool                active = false;     // disabled by default
     torch::Tensor       region_embeds;
+    // Each region's own context length, when the stack is padded past some of them (Anima: an uncapped prompt's
+    // context can be longer than the adapter's 512; the stack takes the longest, the shorter zero-padded only to
+    // stack): regional_attend narrows each region's keys and values back to its own, so a region attends exactly
+    // what it would alone. Empty: every region spans the stack's full length (SDXL, whose regions align by chunks).
+    std::vector<plan::Dim> region_lengths;
     torch::Tensor       region_masks;       // [N, 1, lat_h, lat_w]
     torch::Tensor       uncond_region_embeds;
     torch::Tensor       uncond_text_embeds;
@@ -194,7 +199,10 @@ private:
 // reduction gave for up to four regions, which is as many partial sums as
 // that kernel keeps; from five up it may have added them in another order,
 // and the last bit of the sum can differ from it.)
+// `lengths` (RegionalAttnState::region_lengths): each region's own key length, its keys and values narrowed to it;
+// empty, every region spans k's full length.
 torch::Tensor regional_attend(const torch::Tensor& q, const torch::Tensor& k,
-                              const torch::Tensor& v, const torch::Tensor& mask);
+                              const torch::Tensor& v, const torch::Tensor& mask,
+                              const std::vector<plan::Dim>& lengths = {});
 
 }  // namespace foxburrow

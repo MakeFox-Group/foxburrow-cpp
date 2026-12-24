@@ -420,7 +420,8 @@ RegionalAttnState* current_regional_state() { return tls_state_; }
 void set_current_regional_state(RegionalAttnState* s) { tls_state_ = s; }
 
 torch::Tensor regional_attend(const torch::Tensor& q, const torch::Tensor& k,
-                              const torch::Tensor& v, const torch::Tensor& mask)
+                              const torch::Tensor& v, const torch::Tensor& mask,
+                              const std::vector<plan::Dim>& lengths)
 {
     const auto N     = fb::raw_size(k, 0);   // (the region count: structure)
     const auto H     = fb::dim(q, 1);
@@ -429,9 +430,16 @@ torch::Tensor regional_attend(const torch::Tensor& q, const torch::Tensor& k,
     const auto weights = fb::reshape(mask, {N, Lq, 1});
     torch::Tensor sum;
     c10::ScalarType working = q.scalar_type();
+    if (!lengths.empty() && static_cast<int64_t>(lengths.size()) != N)
+        throw std::logic_error("regional attention: a length for every region, or none");
     for (int64_t region = 0; region < N; ++region) {
-        auto out = managed_attention(q, k.narrow(0, region, 1), v.narrow(0, region, 1),
-                                     /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
+        auto kr = k.narrow(0, region, 1), vr = v.narrow(0, region, 1);
+        if (!lengths.empty()) {   // (its own context, not the stack's padding past it)
+            const auto& own = lengths[static_cast<std::size_t>(region)];
+            kr = fb::narrow(kr, 2, plan::Dim(0), own);
+            vr = fb::narrow(vr, 2, plan::Dim(0), own);
+        }
+        auto out = managed_attention(q, kr, vr, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
         // [1, H, Lq, Dh] → [1, Lq, H*Dh]
         out = fb::view(out.transpose(1, 2).contiguous(), {1, Lq, inner});
         working = out.scalar_type();

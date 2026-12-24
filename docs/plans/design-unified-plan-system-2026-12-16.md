@@ -4657,6 +4657,23 @@ E45/E46: none in 5.7 h; open.
 NIT rides the next build), build id 071efcd5213c9e10, MainPID 3994935, answering 13:03:12. The store is cold. To
 read: a refused slot commit's named reason and "the plan's slot vacated, N MiB" (E48); E45/E46/E49 at their next
 occurrence (the watch now delivers).**
+- [ ] **E50** (FOUND 12-24 14:0x, the owner's prod log sweep) **Anima regional prompts with an uncapped region
+  prompt fail planning: the region contexts cannot stack.** Six txt2img jobs on maltose 13:33-13:40 (novaFurryAM
+  v40/v30; 35807487, 35807508, 35807541, 35807561, 35807596, 35807659) CANCELLED with `stage ...#6 failed: stage
+  planning failed: Sizes of tensors must match except in dimension 0. Expected size 610 but got size 512 for tensor
+  number 1 in the list` -- anima_dit_sample's plan build on every card. Cause: prepare_anima_text tokenizes without
+  a cap (ComfyUI AnimaTokenizer parity), the in-DiT adapter pads a context UP to 512 and never cuts it
+  (LLMAdapterImpl::forward), so one region's context was 610 long against another's 512, and the regional branch
+  stacks them (`torch::cat(ctxs, 0)`, anima_pipeline.cpp) -- in the plan's trace and in the run alike. SDXL is not
+  affected: its regions align by padding to the same 77-token chunk count with empty chunks (pipeline.cpp, A1111's
+  convention). FIX (this commit), exact: the stack takes the longest region; the shorter are zero-padded only to
+  stack; each region's own length goes into RegionalAttnState::region_lengths, and regional_attend narrows each
+  region's keys and values back to it before its own attention -- each region attends over exactly the context it
+  would have alone (the adapter's own padding to 512 included, which the model always sees). REJECTED: zero-padding
+  the shorter regions and attending over the padding (changes their attention: extra zero keys enter the softmax);
+  repeating each context to the lengths' LCM (exact for unmasked attention -- ComfyUI batches unequal conds so --
+  but 610 and 512 make 156,160 tokens); capping the prompt at 512 (cuts what the user wrote; the single-prompt path
+  is uncapped by parity). The old binary on maltose/sucrose/carbohydrate keeps failing such jobs until a rollout.
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

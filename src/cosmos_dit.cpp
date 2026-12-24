@@ -256,7 +256,7 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
                 .transpose(1, 2).contiguous();
             // One region at a time, composited by the spatial masks (shared with
             // the SDXL UNet: regional_attend).
-            auto composed = regional_attend(q, k, v, rs->mask_for_seq_len(Lq));  // [1,Lq,inner]
+            auto composed = regional_attend(q, k, v, rs->mask_for_seq_len(Lq), rs->region_lengths);  // [1,Lq,inner]
             // ADDBASE: a FULL-IMAGE (unmasked) SDPA against the base context, blended into
             // the mask-composited regional output at base_ratio (NOT a masked region).
             if (rs->base_embeds.defined() && rs->base_ratio > 0.0f) {

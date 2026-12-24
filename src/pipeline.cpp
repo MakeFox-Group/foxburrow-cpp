@@ -551,13 +551,14 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
     //
     // A chunk whose weights are all alike has nothing to read: its ratio is
     // one over the weight whatever the means are, bar their rounding, and it
-    // is left exactly as it was (no row sums, no word in the log).
-    // (E52: the device program is the same whatever the values -- the row sums are always reduced, and read only
+    // is left exactly as it was (its row sums reduced but not read, no word in the log).
+    float sound = 0.0f;
+    // (E52: the device program is the same on every value -- the row sums are reduced on every chunk and read only
     //  when the weights ask; the renorm below always multiplies, by 1 when it is skipped -- so a plan's trace, which
     //  reads no value, makes the run's program: a value-dependent branch had a run make one multiply fewer than its
-    //  plan, the cursor then placing a later allocation over a live one -- sdxl text_encode conflicts, 12-24)
-    float sound = 0.0f;
-    const auto reduced = reduce_fp32(zf.contiguous(), 2, Fp32Reduction::Sum);
+    //  plan, the cursor then placing a later allocation over a live one -- sdxl text_encode conflicts, 12-24. The
+    //  sums are released after their read.)
+    auto reduced = reduce_fp32(zf.contiguous(), 2, Fp32Reduction::Sum);
     if (emphasis_reads_token_rows(weights)) {   // positive, not uniform, not scaled down above
         std::vector<float> rows(wv.size(), 0.0f);
         if (!reduced.is_meta()) {
@@ -576,6 +577,7 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
         const double quotient = plain / weighted;
         if (std::isfinite(quotient) && quotient > 0.0) sound = static_cast<float>(quotient);
     }
+    reduced.reset();
     constexpr float kRenormAgreement = 2.0f;
     const bool a1111_usable = std::isfinite(new_mean) && std::abs(new_mean) > 1e-4f &&
                               std::isfinite(ratio)    && ratio != 0.0f;

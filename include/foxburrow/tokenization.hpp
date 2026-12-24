@@ -157,8 +157,9 @@ struct PromptChunk {
 // Whether SDXL's emphasis (apply_emphasis, pipeline.cpp) takes a chunk's token
 // rows' sums to check its renorm against: every weight positive and finite,
 // the weights not all alike, and the largest below the bound past which the
-// vector is scaled down for the fp32 range. The run and its resource plan ask
-// here, so they cannot disagree.
+// vector is scaled down for the fp32 range. Only the host read depends on it:
+// the device program reduces the rows on every chunk (E52), so the plan key
+// carries no flag of it.
 inline bool emphasis_reads_token_rows(const std::vector<float>& weights) {
     constexpr float kLargest = std::numeric_limits<float>::max() / 65504.0f;
     float smallest = std::numeric_limits<float>::infinity();

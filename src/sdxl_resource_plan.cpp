@@ -435,12 +435,12 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
         for (std::size_t i = 0; i < prompt.clip_l.size(); ++i) {
             const auto chunk = name + "." + std::to_string(i);
             key.count(chunk + ".tokens", static_cast<std::int64_t>(prompt.clip_l[i].tokens.size()))
-               .flag(chunk + ".l_overrides", !prompt.clip_l[i].overrides.empty())
-               .flag(chunk + ".l_rows", emphasis_reads_token_rows(prompt.clip_l[i].weights));
+               .flag(chunk + ".l_overrides", !prompt.clip_l[i].overrides.empty());
             if (i < prompt.clip_g.size())
                 key.count(chunk + ".g_tokens", static_cast<std::int64_t>(prompt.clip_g[i].tokens.size()))
-                   .flag(chunk + ".g_overrides", !prompt.clip_g[i].overrides.empty())
-                   .flag(chunk + ".g_rows", emphasis_reads_token_rows(prompt.clip_g[i].weights));
+                   .flag(chunk + ".g_overrides", !prompt.clip_g[i].overrides.empty());
+            // (no emphasis flag: apply_emphasis's device program is the same on every weight vector, E52 -- the
+            //  row sums always reduced, read only when the weights ask)
         }
     }
     // Templated: every chunk is 77 tokens, so the key's structure fixes every size (no symbol).

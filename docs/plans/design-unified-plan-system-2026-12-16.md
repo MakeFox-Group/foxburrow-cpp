@@ -4721,6 +4721,30 @@ the run never asks: to read whether by design -- vae_decode's is skipped=1 on ev
   (x * 1.0f is x exactly in IEEE arithmetic: no value changes). Cost: one [1,77,768] multiply and one [1,77]
   reduction per chunk on the skip paths. Every prompt now makes the program its plan traced. To read: sdxl
   text_encode conflicts 0 over a day.
+  AUDIT 1 (752503db): no finding above LOW (x * 1.0f exact for every fp32, NaN and denormals included -- no
+  fast-math or FTZ in the build; the A1111 and `sound` paths bit-identical; no other value-dependent device branch:
+  the wmax scaling is host-only, the fp16 last net dtype-only). The key's l_rows / g_rows flags (the rows branch WAS
+  keyed: the conflict was the renorm-skip branch's, which no key could see) no longer change the program -- DROPPED
+  (sdxl_resource_plan.cpp; a coarser key, the same program), and tokenization.hpp's comment says only the host read
+  depends on it; the row sums are released after their read (they lived through the multiply and the clamp); the
+  older paragraph's "no row sums" reads "reduced but not read". (This commit.)
+- E48's SECOND QUESTION ANSWERED 12-24 16:1x (why the per-tensor fallback ran at 0.18 GB/s): NOT the fallback. Both
+  paths restore through the same restore_module_from_host -> Weights::load_into -> PinnedStagingRing::copy_h2d; a
+  slot only decides where the tensors land. The day's 1,806 loads: 33 under 1 GB/s, among them a gemma4-vision load
+  at 11:50 on cuda0 with NO slot refusal (0.51 GB/s, 2,224 ms) and RealESRGAN loads at 0.04-0.12 GB/s (12:53-13:07)
+  -- all on cuda0, the card running split lanes; the same gemma4 load ran 8.5-10.5 GB/s at 15:27-15:29 with the
+  cards quiet. The slow H2D is the card's contention (the copy behind concurrent stages' work), the fallback beside
+  it. E48's remaining question is the first (why a lone load's commit was refused), which its next refusal names. A
+  load's H2D rate under contention is its own question (the stage plan's transfer_ms prices the link, not a
+  contended one): recorded as E53.
+- [ ] **E53** (FOUND 12-24 16:1x, E48's second question) **a model load's H2D rate collapses on a busy card, and
+  the stage plan prices the uncontended link.** cuda0 (5090, split lanes): gemma4-vision 1,086 MiB at 0.18-0.51
+  GB/s twice (12:23, 11:50) against 6-10.5 GB/s when quiet; RealESRGAN 32 MiB at 0.04-0.12 GB/s three times
+  (12:53-13:07) against ~0.8 GB/s. TO READ: which stream the staging ring copies on (a copy queued behind another
+  lane's kernels on a shared stream, or the legacy default stream's implicit sync with every blocking stream, would
+  serialise it), whether two loads share the ring at once, and what the plan's transfer_ms assumes; then the fix
+  (a dedicated copy stream per card, or the ring's chunks overlapped) and the pricing (a contended rate measured
+  per card, never guessed).
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

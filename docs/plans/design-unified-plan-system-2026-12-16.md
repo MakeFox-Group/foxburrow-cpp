@@ -4706,6 +4706,21 @@ text_encode conflicts 6 of 1,136 (to read, below); moss_dit_sample 40 of 1,695 a
 with held=1 (one 3.3 MiB span held past the pool's retirement, every one a SHADOW run, served=0 -- E51 below);
 skipped>0 on moss_dit_sample 828, sdxl vae_decode 1,043, h3_dit_sample 89 runs (the cursor skipping a planned site
 the run never asks: to read whether by design -- vae_decode's is skipped=1 on every run).
+- [ ] **E52** (FOUND 12-24 16:0x, the day's reading) **apply_emphasis's device program depended on the prompt's
+  values, so a run left its plan's program.** Six sdxl text_encode runs (12-23 23:21 cuda0; 12-24 07:24-07:25
+  cuda1, five consecutive jobs) conflicted, all shadow runs (served=0, skipped=1, conflicts=1): `site 402
+  aten::clamp at 236544 +236544 meets site 397 aten::mul at 236544 +236544, placed 3 before` -- the fp16 last-net
+  clamp placed over a multiply still live. apply_emphasis (pipeline.cpp) multiplied by the renorm factor only when
+  a branch on the measured means chose one (A1111's ratio, or `sound`), and skipped the multiply silently when the
+  mean was under 1e-4 with ordinary weights; it reduced the token rows' sums only for weights that ask. A plan's
+  trace reads no value (its means are 1): it always took the multiply. A run whose mean cancelled made one
+  multiply fewer than its plan, and the cursor's placements after it no longer matched the lifetimes -- a conflict
+  that, in a served region, would have put the clamp over a live tensor (the proof refused serving it: these were
+  shadow runs). FIX (this commit): the device program is the same on every value -- the row sums are always
+  reduced (read, synchronously, only when the weights ask), and the renorm always multiplies, by 1 when skipped
+  (x * 1.0f is x exactly in IEEE arithmetic: no value changes). Cost: one [1,77,768] multiply and one [1,77]
+  reduction per chunk on the skip paths. Every prompt now makes the program its plan traced. To read: sdxl
+  text_encode conflicts 0 over a day.
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

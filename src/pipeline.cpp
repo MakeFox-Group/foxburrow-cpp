@@ -506,9 +506,9 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
         .clone();
     auto w = transfer_prepared_tensor(w_host, z.device());  // Keep fp32 emphasis weights.
 
-    // A plan's trace (Meta) runs every device operation and reads no value: its means read as 1, so it takes the
-    // rescale branch (one more multiply than a skipped renorm: the larger), and the token rows' sums below are
-    // reduced but not read.
+    // A plan's trace (Meta) runs every device operation and reads no value: its means read as 1 and the token rows'
+    // sums are reduced but not read. The device program below is the same on every value (E52), so the trace's is
+    // the run's.
     const auto  host_mean = [](const torch::Tensor& mean) {
         return mean.is_meta() ? 1.0f : transfer_prepared_scalar<float>(mean);
     };
@@ -552,10 +552,15 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
     // A chunk whose weights are all alike has nothing to read: its ratio is
     // one over the weight whatever the means are, bar their rounding, and it
     // is left exactly as it was (no row sums, no word in the log).
+    // (E52: the device program is the same whatever the values -- the row sums are always reduced, and read only
+    //  when the weights ask; the renorm below always multiplies, by 1 when it is skipped -- so a plan's trace, which
+    //  reads no value, makes the run's program: a value-dependent branch had a run make one multiply fewer than its
+    //  plan, the cursor then placing a later allocation over a live one -- sdxl text_encode conflicts, 12-24)
     float sound = 0.0f;
+    const auto reduced = reduce_fp32(zf.contiguous(), 2, Fp32Reduction::Sum);
     if (emphasis_reads_token_rows(weights)) {   // positive, not uniform, not scaled down above
         std::vector<float> rows(wv.size(), 0.0f);
-        if (const auto reduced = reduce_fp32(zf.contiguous(), 2, Fp32Reduction::Sum); !reduced.is_meta()) {
+        if (!reduced.is_meta()) {
             const auto sums = transfer_prepared_tensor(
                 reduced.contiguous(), torch::Device(torch::kCPU)).reshape({-1});
             if (fb::weight_numel(sums) != static_cast<int64_t>(rows.size()) || sums.scalar_type() != torch::kFloat32)
@@ -574,13 +579,14 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
     constexpr float kRenormAgreement = 2.0f;
     const bool a1111_usable = std::isfinite(new_mean) && std::abs(new_mean) > 1e-4f &&
                               std::isfinite(ratio)    && ratio != 0.0f;
+    float factor = 1.0f;   // (x * 1.0f is x exactly: the skipped renorm's multiply changes no value)
     if (sound > 0.0f &&
         !(a1111_usable && ratio >= sound / kRenormAgreement && ratio <= sound * kRenormAgreement)) {
         spdlog::warn("[emphasis] renorm ratio {:.4g} (mean {:.4e} -> {:.4e}, shape {}) is not the "
                      "weights' doing: {:.4g} used", ratio, orig_mean, new_mean, fb::sizes_text(z), sound);
-        zw = zw * sound;
+        factor = sound;
     } else if (a1111_usable) {
-        zw = zw * ratio;
+        factor = ratio;
     } else if (wmax > 1.0e4f || wmin < 1.0e-4f) {
         // Host-side wmin/wmax only — no device sync. Two distinct silent
         // faults land here: a huge vector whose renorm skipped (output gets
@@ -591,6 +597,7 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
         spdlog::warn("[emphasis] renorm skipped (mean={:.3e}) with |w| in "
                      "[{:.3e}, {:.3e}]", new_mean, wmin, wmax);
     }
+    zw = zw * factor;
 
     // Last net: the WEIGHTS must never manufacture an inf on the cast back —
     // 65504 is the largest finite half, the same class of hardware bound as

@@ -2108,7 +2108,8 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
     applied += lyco;
 
     // (the curve on the card only when an adaLN adapter takes it -- the plan counts it then, and only then: a grid
-    //  uploaded for a LoRA without one held 11 MB of the weights band through the attach, no term's, E44)
+    //  uploaded for a LoRA without one held 11 MB of the weights band through the attach, funded by no term, E44;
+    //  once a stack, as the header says)
     if (adaln_hits > 0 && !adaln_curve_grid_.defined())
         adaln_curve_grid_ = adaln_curve_grid.device() == device ? adaln_curve_grid
                                                                 : transfer_prepared_tensor(adaln_curve_grid, device);

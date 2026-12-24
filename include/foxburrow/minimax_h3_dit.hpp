@@ -381,7 +381,11 @@ public:
     // `adaln_curve_grid` is [G, 2688] silu(t_emb) in the ORIGINAL space, needed
     // ONLY to evaluate a LoRA's adaLN adapters against this pruned checkpoint.
     // Pass an undefined tensor when the file has none; adaLN adapters are then
-    // skipped loudly rather than silently dropped.
+    // skipped loudly rather than silently dropped. It may be on the host or on
+    // `device`: it is put on `device` only when an adaLN adapter takes it, once
+    // per stack (every LoRA of a stack passes the same grid; clear_loras drops
+    // it, so a new stack uploads its own) -- the card holds it exactly when the
+    // plan counts it (E44).
     int apply_lora(const WeightSource& f, float scale, torch::Device device,
                    c10::ScalarType dtype,
                    const torch::Tensor& adaln_curve_grid = {});

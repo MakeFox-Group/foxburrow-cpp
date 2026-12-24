@@ -1822,7 +1822,8 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant, const c
         try {
             fill = g_fill_stream_of(device_, &lane);
         } catch (...) {}
-        if (fill == nullptr || lane == nullptr) return refuse("the card's fill stream could not be made");
+        // (a null `lane` is the legacy default stream -- an unsplit card's lanes -- a stream like any other)
+        if (fill == nullptr) return refuse("the card's fill stream could not be made");
         bool degraded = false;
         std::vector<cudaEvent_t> recorded;
         if (!plan.claimed) recorded = record_vacate_events_locked_(&degraded);

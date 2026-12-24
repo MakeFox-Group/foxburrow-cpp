@@ -5144,6 +5144,16 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   NIT, FIXED: an event created and destroyed per fill copy -- the ring keeps hand-off events and reuses them (free
   once the wait is enqueued). NIT, kept: commit_fill's bounded driver calls under mu_ (event records and waits, at a
   slot commit only); RingStats' new field mid-struct (no aggregate initialisers).
+  AUDIT (6c9a87d3): HIGH, FIXED (this commit, before any deploy): commit_fill refused when the hook's lane stream
+  was null -- but a lane on an unsplit card runs on the legacy default stream, whose handle IS null (Lane::stream,
+  getDefaultCUDAStream), so every slot fill on such a card would have fallen to the band path. Only a null fill
+  stream refuses now. LOW, by design (noted): a non-claimed commit makes the committing lane wait on every lane's,
+  the tagger's and the fill streams' work enqueued at that moment -- the cost of ordering a refill's lane-stream
+  writes after the old tenant's readers; a refill already waited behind its own lane before E53. Verified by the
+  audit: FillPlan::claimed is exactly a fresh carve or a recarve / reclaim whose donor fences are proven retired
+  (reclaim_span / recarve_vacant_spans refuse a fenced span); the release-not-vacated slot is non-claimed and so
+  fenced; every record_vacate_events_locked_ caller handles the lister's degraded return; the hand-off pool is
+  safe (re-recording an event a pending wait captured is legal), no lock inversion.
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

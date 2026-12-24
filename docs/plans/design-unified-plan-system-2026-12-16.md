@@ -4398,6 +4398,24 @@ kind since 22:42 (pool-refusals: other-class only, in load runs); stays open. P3
   (The watch on glucose's log missed this overdraft at 00:22: the monitor's last stage, `cut`, block-buffered into
   its pipe, so no line reached the watcher -- every E45 "silent" window 22:42-01:13 was blind. The readings above come
   from the log itself, not the watch; the watch now line-buffers every stage.)
+  REPRODUCED 12-24 01:47 (glucose ae22bd88, plan_trace_dir=/tmp/fb_trace_e46 for one boot 01:46:58-01:48:37; the
+  testset case e20_ltx_536x536x121 from fb_round42_ltxpads.jsonl, run through diag_e46.ini): the same shape TRACED
+  (outcome=trace, "no variant yet" after the restart) plans ltx_dit_sample's workspace at 1,142.6 MiB, and its run
+  matches that plan exactly (plan-offsets-run: skipped 0, conflicts 0, unplanned 0, overdrawn 0). The template that
+  answered job 35790238 at 00:22 planned 1,019.6 MiB for the same width, height and frames: 123.0 MiB UNDER the
+  full trace -- R4's one-sided rule broken by a template R3 had let answer alone (outcome=template, no entry, every
+  symbol inside its verified range; the ltx_vae_decode beside it was sent to run-verify for "symbol input.0.3 outside
+  its verified range", the DiT was not). The run had followed the template's program to step 1 block 10 and left it
+  there (skipped 186, conflicts 20, unplanned 8): the program at 536x536 differs from the template's evaluation at
+  536x536 mid-loop. This is one of R3's two stated remaining gaps (§"What remains, stated plainly": entries covered
+  one by one, not in conjunction; or a formula right at every verified value and wrong between them), met on prod.
+  The traces kept: /tmp/fb_trace_e46 (the 536 run trace, 161 MB; the run traces of the other stages). The plan
+  trace of the 536 DiT was not written to that directory (only ltx_text_encode's were): why, to find.
+  NEXT: (a) evaluate the template that answered at 00:22 at the 536 binding and diff its allocation sequence against
+  the 536 run trace, site by site -- plan_eval_bench evaluates only at verified bindings, so it gains a binding
+  argument and a sequence dump; (b) name the rule (an operator shape rule wrong between tested shapes, or a
+  conjunction of entries never verified together), fix it at its source (§6's rule, or R3's signature carrying the
+  conjunction); (c) add the shape to §12's differential test.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

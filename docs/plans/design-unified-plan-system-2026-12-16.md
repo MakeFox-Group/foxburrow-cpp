@@ -4632,6 +4632,9 @@ E45/E46: none in 5.7 h; open.
   released here -- the fenced reap vacates it under pressure -- so the fix covers the funded case, which is the
   12:23 one (a fresh carve); and the refund can wait for a fence sweep when a wider fenced guard covers the base
   (rare, bounded by the sweep). cuda_arena.hpp:1354 (126 columns since 09-17) wrapped.
+  AUDIT 3 (02ebac3f): no finding above NIT (the claim before mu_ is no inversion: CaptureSensitiveClaim never
+  blocks; the generation check exact -- only begin_fill, release and rename mint one, a reclaim keeps it). NIT
+  fixed: a capture refusal's reason says the vacate is deferred to a later reap (in the next build; a log string).
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

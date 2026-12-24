@@ -1361,7 +1361,7 @@ std::size_t Arena::release_unfilled_plan(const FillPlan& plan, const char** why)
     if (!plan.claimed) return none("the plan funded no slot");
     // (the same admission reap_free_slots_locked_ takes: no vacate while a capture forbids it)
     VmmSpace::CaptureSensitiveClaim claim;
-    if (!claim) return none("a capture forbids the vacate now");
+    if (!claim) return none("a capture forbids the vacate now -- deferred to a later reap");
     std::lock_guard<std::mutex> lk(mu_);
     if (abandoned_.load(std::memory_order_relaxed)) return none("the device is abandoned");
     for (auto& sl : slots_) {

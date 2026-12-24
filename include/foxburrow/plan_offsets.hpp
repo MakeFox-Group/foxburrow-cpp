@@ -342,8 +342,8 @@ private:
         std::uint32_t loop = 0;   // (a pass's frame) its loop node
         std::int64_t run = 0;     // (a pass's frame) the passes the run's loop makes (not the plan's: the walk lost,
                                   //  unless independent on a plan of one pass)
-        bool independent = false; // (a pass's frame) fb::RepeatPasses::Independent
         std::int64_t pass = -1;   // (a pass's frame) the run's pass of it now
+        bool independent = false; // (a pass's frame) fb::RepeatPasses::Independent
     };
     void lose(std::string_view why) noexcept;
     void walk_loop(const std::string& name, std::int64_t passes, bool independent);

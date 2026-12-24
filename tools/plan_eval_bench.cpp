@@ -101,7 +101,7 @@ PerfectWalk perfect_walk(const std::shared_ptr<const foxburrow::plan::PlanVarian
                     ++w.unreached;
                     return;
                 }
-                cursor.begin_loop(loop.name, n);
+                cursor.begin_loop(loop.name, n, false);
                 for (std::int64_t pass = 0; pass < n; ++pass) {
                     cursor.begin_pass(pass);
                     walk(foxburrow::plan::loop_body_for(loop, pass, n));

@@ -3892,6 +3892,11 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   sampler runs min(steps, step codes) while the key holds the request's steps -- the trace's loop count is the run's,
   so the walk agrees; a request asking more steps than the distillation has is silently cut (pre-existing; a
   request-validation question for the owner, not the plan).
+  AUDIT (fc8dff88): CRITICAL, FIXED (this commit): Frame's new `independent` member sat before `pass`, so
+  Frame{kNoIndex, 0, node, passes, -1, independent} put -1 into the bool -- a narrowing error under -Werror, and
+  had it compiled, every loop would have taken the one-pass walk (the mismatch check silently gone). `independent`
+  now follows `pass`, the initializer's order. LOW -- plan_eval_bench's direct begin_loop call (EXCLUDE_FROM_ALL in
+  the main build, built here) passes false: the bench walks the program's own counts.
 - [ ] **E37** (FOUND 12-22 21:13, the P3 reading; DIAGNOSTICS 8e1b9788 + edbf043a, built, to deploy) **A funded stage
   failed plan_overdraft on granule slack.** Job 35754000 (LTX video, 5080, ltx_dit_sample, 20:30:00): a 520 KiB
   transient ask refused "after reclaim: funding the span and its edge granules passes the budget" with held

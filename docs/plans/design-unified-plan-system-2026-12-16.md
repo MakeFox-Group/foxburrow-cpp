@@ -5168,6 +5168,14 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   the vacate fence. (Every loader fills from its lane's current stream: weights.cpp, lora.cpp, the prefetcher, the
   state-dict loader; a stray-stream fill is not expected.) NITs kept: the hook reads Gpus' lanes under mu_ as the
   lister does (lanes are fixed after boot); fill_end tracks only fill-stream fills.
+  AUDIT (adf263f3): HIGH, FIXED (this commit, never deployed): the boot's card constants (main.cpp, E35's int8cr
+  Hadamard slot) were filled on the main thread's DEFAULT stream -- no lane's on a split card (the 5090,
+  parallel_stages 4: its lanes run on pool streams) -- so the commit would have been refused and the daemon would
+  have refused to start (exit 2). The constants are now made on the card's first lane's stream (CUDAStreamGuard)
+  and that stream synchronised, so every lane reads them from the first stage. LOW -- the note above ("every loader
+  fills from its lane's current stream") was false for that boot fill: true now. Verified: every other fill runs on
+  a lane runner thread under its lane's stream guard (gpu_runner.cpp), the tagger on its own lane's; the refusal
+  leaves no state.
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

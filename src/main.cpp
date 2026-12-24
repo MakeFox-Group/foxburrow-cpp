@@ -2501,6 +2501,11 @@ int main(int argc, char** argv) {
             const std::string tenant =
                 std::string(fb::kCardConstantTenantPrefix) + "int8cr-hadamard:cuda" + std::to_string(dev);
             const bool slotted = fb::FbCudaAllocator::use_slots();
+            // (made on the card's first lane's stream, as every slot fill is made on a lane's (E53: a fill commits
+            //  only from a lane's stream, its copies on that lane's fill stream), then that stream synchronised: every
+            //  lane of the card reads the constant from the first stage on)
+            auto& first_lane = foxburrow::Gpus::instance().lane(card->lane_indices().front());
+            const c10::cuda::CUDAStreamGuard on_lane(first_lane.stream());
             {
                 const fb::LifetimeScope weights(fb::Lifetime::Weights);
                 const fb::WeightTenantScope named(tenant);
@@ -2513,6 +2518,7 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("the weight slot of '" + tenant + "' could not be opened");
                 foxburrow::int8cr::make_card_constants(device);
             }
+            first_lane.stream().synchronize();
             if (!slotted) {
                 spdlog::info("cuda:{} '{}': weight slots are off (fb_arena_slots = false): a durable band block",
                              dev, tenant);

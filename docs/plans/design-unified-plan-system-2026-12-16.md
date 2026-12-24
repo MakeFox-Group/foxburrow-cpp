@@ -4493,7 +4493,7 @@ moss_dit_sample 16/20/467, 18/38/726, 9/11/74; moss_text_encode 8/15/482, 18/29/
 0/6/472, 3/19/726, 0/1/77; moss_vae_decode 1/53/3677, 12/151/6249, 12/22/528; moss_hires_encode 0/0/72, 0/58/322,
 0/0/0; moss_ref_encode0 12/14/112, 12/14/56. Every op 0 discards. Items 5 and 9 OPEN: the 04:xx hour's traffic
 (726 dit runs) brought new keys -- not settled yet.
-- [ ] **E47** (FOUND 12-24 05:1x, this reading) **moss_hires_encode's keys split by the input's memory layout.**
+- [x] **E47** (CLOSED 12-24 07:1x, proven on glucose) (FOUND 12-24 05:1x, this reading) **moss_hires_encode's keys split by the input's memory layout.**
   The hour's 58 hires-encode traces were all "no variant yet" -- new keys, 18 a job (9 tile/batch choices x 2
   cards, the plan building every alternative), the same 2000x1296 shape traced again one minute later (03:23:14,
   03:24:14). The two jobs' keys differ only in input.0's layout: one contiguous (input.0.contiguous=1), the other
@@ -4544,6 +4544,20 @@ moss_dit_sample 16/20/467, 18/38/726, 9/11/74; moss_text_encode 8/15/482, 18/29/
 no behaviour), build id 630d09c32f69425d, MainPID 3101706, answering 05:22:45. The store is cold. To read: hires
 encode keys with input.0.contiguous=1 only (MOSS, Anima, SDXL), the upscale stages' plans against their runs (0
 overdrafts), moss_hires_encode one key set a new shape; and E45/E46 in a cold store's concurrent shadow runs.**
+**P3 READING 12-24 07:1x (glucose 630d09c32f69425d = E47, 1.7 h since the 05:22 deploy, store cold at boot; p3c.py
+window from 11:22Z):** GET /plan settle_checks 7,641, differences 0, refusals 0, errors 0; run_verify 77 answers, 47
+verified, 0 misses, 0 unsettled. since.log: 0 template discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts
+(any kind), 0 plan-proof, 0 [error], 0 plan warnings; 299 served regions. Answers: trace 268, template+check 143,
+template 134, template+verify 106, template+run-verify 47, none 145. Disk keys 773. [pool-refusals] 695 none, 21
+other-class. MOSS R3/full/runs this hour (a cold store's first full hour): moss_dit_sample 71/102/771,
+moss_text_encode 35/56/773, moss_init_latent 0/13/786, moss_vae_decode 0/145/8816, moss_hires_encode 0/22/605.
+Every op 0 discards. Items 5 and 9 OPEN (a cold store fills again). E45/E46: no occurrence in a cold store's
+concurrent first hours either; open.
+- E47 PROVEN ON GLUCOSE 12-24 07:1x: the store's 44 hires-encode keys (MOSS, Anima, SDXL) all carry
+  input.0.contiguous=1 -- none channels-last; moss_hires_encode's two new shapes this window (1536x2048,
+  2048x2048) were each traced once, 22 plan lines a shape (its tile/batch choices on both cards), no shape traced
+  twice as 2000x1296 was at 03:23/03:24; the upscale stages ran with 0 overdrafts (the plan counts the handoff's
+  copy). [x] E47 closed.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

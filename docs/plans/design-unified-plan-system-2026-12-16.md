@@ -4721,6 +4721,20 @@ the run never asks: to read whether by design -- vae_decode's is skipped=1 on ev
   (x * 1.0f is x exactly in IEEE arithmetic: no value changes). Cost: one [1,77,768] multiply and one [1,77]
   reduction per chunk on the skip paths. Every prompt now makes the program its plan traced. To read: sdxl
   text_encode conflicts 0 over a day.
+- [ ] **E51** (FOUND 12-24 15:4x, the day's reading; READ 17:1x) **MOSS denoise runs hold one tensor past the
+  pool's retirement: a stage output the positional to_end rule does not see -- (c9) met.** 114 of 1,847
+  moss_dit_sample / moss_dit_sample_hires runs over the day, every one a SHADOW run (served=0), held=1 with one span:
+  `[site 4321 aten::add 8.0 MiB]` 60 runs, 6.2 / 6.0 MiB 16, `[site 4209 aten::add 0.9 MiB]` 12, `[site 3035
+  aten::add 4.4 MiB]` 4 (end_region_locked_'s held_what) -- an add made in the sampler's step loop (the latent
+  update), alive at the region's end where the plan freed it: the run keeps a pass's instance -- the stage's
+  output -- longer than the plan's rule for that site. The rule is positional (plan_offsets.cpp add_rule: to_end =
+  freed in the root body at or after the simulation's last own op, `trailing_`); a site made in a loop whose last
+  pass's instance is the stage's output gets the loop's rule for every pass. This is (c9)'s own case ("a trace's
+  outputs as such: a site flag `output` ... the to_end rule exact rather than positional"), seen on prod. Why one
+  run in sixteen: to read beside the loop's settle (plan_repeat skipping settled passes), which decides which pass
+  the plan's last instance is. FIX = (c9): the output flag stored with the variant (the store format's versioning
+  researched first, as (c9) says) and to_end taken from it. Until then shadow runs only (a served region would hold
+  its block past the stage, counted held, never overwritten: the region is released at its last live sub-span).
   AUDIT 1 (752503db): no finding above LOW (x * 1.0f exact for every fp32, NaN and denormals included -- no
   fast-math or FTZ in the build; the A1111 and `sound` paths bit-identical; no other value-dependent device branch:
   the wmax scaling is host-only, the fp16 last net dtype-only). The key's l_rows / g_rows flags (the rows branch WAS

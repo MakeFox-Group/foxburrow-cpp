@@ -65,6 +65,11 @@ struct MetaAllocationTraceState {
     std::uint64_t serial = 0;   // MetaAllocationTraceScope::serial
     std::size_t alignment = 1, allocations = 0, allocated = 0;
     plan::PoolSimulation pool;   // live, peak and the best-fit graph pool (the one simulation)
+    // E42: the allocations and frees in order, when asked (MetaAllocationTraceScope::record_sequence): (index, the
+    // aligned bytes asked) an allocation, (index, 0) its free. Room for an allocation's free is reserved with the
+    // allocation, so the free, in a destructor, never allocates.
+    bool record = false;
+    std::vector<std::pair<std::size_t, std::size_t>> sequence;
     // The trace's structure, with no sizes in it (PlanStructureRecord).
     std::size_t frees = 0, operators = 0;
     const void* build = nullptr;   // the PlanStructureScope this trace was made under
@@ -118,6 +123,9 @@ public:
             // of a trace of another build, nothing: it is not this file's)
             PlanStructureScope::freed(trace->build, trace->ordinal, trace.get() == active_meta_trace.get(), index);
             trace->pool.release_owned(bytes);
+            // (within the capacity its allocation reserved: no allocation, no throw)
+            if (trace->record && trace->sequence.size() < trace->sequence.capacity())
+                trace->sequence.emplace_back(index, 0);
         }
     };
 public:
@@ -141,13 +149,22 @@ public:
                              trace.pool.slot_sizes().size(), c10::get_backtrace(1, 40));
         }
         std::unique_ptr<Allocation> allocation;
+        bool recorded = false;
         try {
             if (bytes > SIZE_MAX - trace.allocated) throw std::overflow_error("Meta allocation total overflow");
+            if (trace.record) {
+                // (this allocation's line and its free's: geometric growth, never one element at a time)
+                if (trace.sequence.capacity() < trace.sequence.size() + 2)
+                    trace.sequence.reserve(std::max(trace.sequence.size() + 2, trace.sequence.capacity() * 2));
+                trace.sequence.emplace_back(trace.allocations + 1, requested);
+                recorded = true;
+            }
             auto link = plan::detail::on_meta_allocate(requested, trace.serial, trace.alignment, trace.pool.capture());
             allocation = std::make_unique<Allocation>(active_meta_trace, bytes);
             allocation->plan_link = std::move(link);
         } catch (...) {
             trace.pool.cancel(bytes, peak_before);   // (charged above; no allocation will free it)
+            if (recorded) trace.sequence.pop_back();
             throw;
         }
         trace.allocated += bytes;
@@ -1386,6 +1403,30 @@ std::size_t MetaAllocationTraceScope::allocation_count() const noexcept { return
 std::size_t MetaAllocationTraceScope::allocated_bytes() const noexcept { return state_->allocated; }
 
 std::size_t MetaAllocationTraceScope::graph_pool_bytes() const noexcept { return state_->pool.pool(); }
+void MetaAllocationTraceScope::record_sequence() {
+    if (state_->allocations) throw std::logic_error("a Meta trace's sequence is recorded from its first allocation");
+    state_->record = true;
+}
+std::size_t MetaAllocationTraceScope::freed_pool_bytes() const {
+    if (!state_->record) throw std::logic_error("a Meta trace's freed pool needs its recorded sequence");
+    const auto& sequence = state_->sequence;
+    std::unordered_set<std::size_t> freed;
+    for (const auto& [index, bytes] : sequence)
+        if (!bytes) freed.insert(index);
+    // (only the freed allocations: what outlives the trace -- a load's weights -- is never the pool's)
+    plan::PoolSimulation pool(true);
+    std::unordered_map<std::size_t, std::size_t> charged;
+    for (const auto& [index, bytes] : sequence) {
+        if (!freed.count(index)) continue;
+        if (bytes) {
+            charged.emplace(index, pool.allocate(bytes));
+        } else if (const auto it = charged.find(index); it != charged.end()) {
+            pool.release(it->second);
+            charged.erase(it);
+        }
+    }
+    return pool.pool();
+}
 std::uint64_t MetaAllocationTraceScope::serial() const noexcept { return state_->serial; }
 std::uint64_t MetaAllocationTraceScope::new_serial() noexcept {
     static std::atomic<std::uint64_t> next{1};

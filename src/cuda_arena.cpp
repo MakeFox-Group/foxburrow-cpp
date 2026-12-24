@@ -2955,11 +2955,11 @@ struct Arena::StageRegion {
     //  input's retry is an arrival unless RunOnly, a non-input's never is. A CPU-prepared input's site: Kept to the
     //  end, else RunOnly, E41)
     PoolClass unserved_class = PoolClass::RunOnly;
-    // The pool's blocks beside the region, by base, with their bytes and class (so a free subtracts from the count
-    // that holds it, and a block of another region's -- a kept output freed after it -- from none), and the live
-    // bytes of each class (StageRunCounts' peaks).
-    std::unordered_map<std::uintptr_t, std::pair<std::size_t, PoolClass>> pool_blocks;
-    std::size_t class_live[4] = {0, 0, 0, 0};
+    // E42: the pool's blocks beside the region, by base, with the class that carved them -- kept after their free:
+    // a cached block's reuse is segregated by it (block_serves) -- and the bytes each class has carved, what the
+    // claim counts of it, live or cached (StageRunCounts' peaks).
+    std::unordered_map<std::uintptr_t, PoolClass> block_class;
+    std::size_t class_carved[4] = {0, 0, 0, 0};
     foxburrow::plan::StageRunCounts counts;
     static std::size_t bytes_of(std::size_t bytes) noexcept { return bytes; }
     static std::size_t bytes_of(const LiveRange& range) noexcept { return range.bytes; }
@@ -2999,52 +2999,53 @@ struct Arena::StageRegion {
                                          holder_text, position);
         } catch (...) {}
     }
-    // A pool block beside the region, filed by its class -- the kept, input and off-program classes at the
-    // allocation's aligned ask (`ask`: the instance the plan declares, judged against its terms), the run-only class
-    // at the block's own bytes (`held`: the residual is funding, so a cached block's slack is in it) -- remembered by
-    // base; a block that cannot be remembered is counted run-only and never subtracted, the residual overstated,
-    // never under.
-    void note_pool_block(std::uintptr_t base, std::size_t ask, std::size_t held, PoolClass kind) noexcept {
-        auto bytes = kind == PoolClass::RunOnly ? held : ask;
+    // A block the pool CARVED beside the region for an allocation of class `kind`, filed to that class at its held
+    // bytes for the rest of the region: the claim counts a block from its carve to the pool's release, cached after
+    // its free or not, so a class's count is the bytes it made the pool hold (E42: filed at the live asks, a load's
+    // freed scratch, cached beside the program, was no term's, and a served run overdrew). Remembered by base for the
+    // reuse's segregation (a reused block is its carver's already); a block that cannot be remembered is filed and
+    // segregated as run-only: the residual overstated, never under.
+    void note_pool_block(std::uintptr_t base, std::size_t held, PoolClass kind) noexcept {
         try {
-            if (!pool_blocks.emplace(base, std::pair{bytes, kind}).second) {
-                kind = PoolClass::RunOnly;
-                bytes = held;
-            }
+            block_class[base] = kind;
         } catch (...) {
             kind = PoolClass::RunOnly;
-            bytes = held;
         }
-        auto& live = class_live[static_cast<int>(kind)];
-        live += bytes;
+        auto& carved = class_carved[static_cast<int>(kind)];
+        carved += held;
         auto& peak = kind == PoolClass::Kept  ? counts.kept_peak_bytes
                    : kind == PoolClass::Input ? counts.input_peak_bytes
                    : kind == PoolClass::Off   ? counts.off_program_peak_bytes
                                               : counts.run_only_peak_bytes;
         // (said only for a peak past the plan's declared off-program term -- the only one a report prints: no
         //  string, no unwinding under the lock for work the plan declared)
-        if (kind == PoolClass::Off && live > peak && live > cursor->terms().off_program) {
+        if (kind == PoolClass::Off && carved > peak && carved > cursor->terms().off_program) {
             try {
                 const auto& tenant = fb::WeightTenantScope::current();
                 off_program_by = fmt::format("{} lifetime={} {:.2f} MiB",
                                              tenant.empty() ? std::string_view("no load's tenant")
                                                             : std::string_view(tenant),
                                              fb::lifetime_name(fb::LifetimeScope::current()),
-                                             static_cast<double>(bytes) / 1048576.0);
+                                             static_cast<double>(held) / 1048576.0);
             } catch (...) {}
             // (the callers of the allocation that raised the peak, as the run trace takes them: ::backtrace under the
             //  lock, primed at startup in every configuration, resolved after it)
             off_program_depth = ::backtrace(off_program_frames.data(), static_cast<int>(off_program_frames.size()));
         }
-        peak = std::max<std::uint64_t>(peak, live);
+        peak = std::max<std::uint64_t>(peak, carved);
     }
-    // Its free: from the class that holds it, when this region filed it.
-    void forget_pool_block(std::uintptr_t base) noexcept {
-        const auto it = pool_blocks.find(base);
-        if (it == pool_blocks.end()) return;
-        auto& live = class_live[static_cast<int>(it->second.second)];
-        live -= std::min(live, it->second.first);
-        pool_blocks.erase(it);
+    // Whether a cached block may serve an allocation of class `kind` (E42). The plan funds a load's scratch as a pool
+    // of its own (transient_load_bytes: its freed blocks held, MetaAllocationTraceScope::freed_pool_bytes) and the
+    // program's from an empty pool, so an off-program block serves only off-program work and nothing else takes one;
+    // a SERVED region funds each class beside it by its own term, so there every class takes only its own blocks. A
+    // shadow region's program classes share their blocks, as the plan's pool figure simulates them. A block this
+    // region did not carve is run-only's.
+    bool block_serves(std::uintptr_t base, PoolClass kind) const noexcept {
+        const auto it = block_class.find(base);
+        const auto carver = it == block_class.end() ? PoolClass::RunOnly : it->second;
+        if (carver == PoolClass::Off || kind == PoolClass::Off || (cursor->terms().served && !shadow))
+            return carver == kind;
+        return true;
     }
     // A region on `cursor`, its counts from where the cursor is now.
     static std::shared_ptr<StageRegion> on(std::shared_ptr<foxburrow::plan::StageCursor> cursor, std::string family,
@@ -3311,10 +3312,10 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
     // (a served region is a run of its variant when it walked any program allocation -- placed, the pool's
     //  run-only, a conflict, an unplanned put-back, a refused region block -- or was lost or failed: a merge's
     //  pool (off-program work only) is none; the kept set's measurement (record_kept_run) still counts only
-    //  regions that matched. It overdrew when its run-only peak passed the residual it was funded with, or its
+    //  regions that matched. It overdrew when its run-only blocks passed the residual it was funded with, or its
     //  execution was funded past its plan WHILE IT RAN -- every span held, cached ones too: the claim's overdraft's
-    //  growth from the pool's taking the region to its end, which live peaks cannot see; a merge's before
-    //  it is not its own)
+    //  growth from the pool's taking the region to its end, which counts what no class carved (a block of the pool's
+    //  before the region); a merge's before it is not its own)
     const auto& terms = r.cursor->terms();
     const bool served = !r.shadow && terms.served &&
                         (c.matched || c.run_only || c.conflicts || c.unplanned || c.region_refused || lost || r.failed);
@@ -3785,11 +3786,8 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
     --pool.live_blocks;
     // (a quarantined block -- a region whose other stream could not be recorded -- is never cached for reuse)
     if (quarantined_locked_(base)) block.quarantined = true;
-    if (shadow_spans_.count(base)) {
-        shadow_forget_locked_(base);   // (a measured placement's block freed)
-    } else if (pool.region && base != pool.region->span.base) {
-        pool.region->forget_pool_block(base);
-    }
+    // (a block beside a region stays its carver's class, counted, until the pool releases it: E42)
+    if (shadow_spans_.count(base)) shadow_forget_locked_(base);   // (a measured placement's block freed)
     note_run_free_locked_(pool, base);
     const auto uses = stream_uses_.find(base);
     if (!block.quarantined && uses != stream_uses_.end() && uses->second.streams.size() == 1 &&
@@ -4094,7 +4092,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 continue;
             }
             auto& block = found->second;
-            if (block.live || block.quarantined || (!block.ready && block.stream != stream)) {
+            // (beside a stage's region, only a block of this allocation's class: block_serves, E42)
+            if (block.live || block.quarantined || (!block.ready && block.stream != stream) ||
+                (pool.region && !pool.region->block_serves(block.span.base, t_pool_class))) {
                 ++it;
                 continue;
             }
@@ -4120,8 +4120,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 const bool off = std::this_thread::get_id() == pool.region->thread &&
                                  foxburrow::plan::StageAllocationScope::current() ==
                                      foxburrow::plan::StageAllocation::OffProgram;
-                if (off || !shadow_place_locked_(*pool.region, pool.region, block.span.base))
-                    pool.region->note_pool_block(block.span.base, align_up(bytes), block.span.bytes, t_pool_class);
+                // (a reused block is filed already, to the class that carved it -- the only class it serves beside a
+                //  served region; a shadow placement's reuse is still measured)
+                if (!off) (void)shadow_place_locked_(*pool.region, pool.region, block.span.base);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
@@ -4390,7 +4391,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                  foxburrow::plan::StageAllocationScope::current() ==
                                      foxburrow::plan::StageAllocation::OffProgram;
                 if (off || !shadow_place_locked_(*pool.region, pool.region, s.base))
-                    pool.region->note_pool_block(s.base, align_up(bytes), s.bytes, t_pool_class);
+                    pool.region->note_pool_block(s.base, s.bytes, t_pool_class);
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }

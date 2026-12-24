@@ -109,6 +109,12 @@ public:
     std::size_t allocation_count() const noexcept;
     std::size_t allocated_bytes() const noexcept;
     std::size_t graph_pool_bytes() const noexcept;
+    // E42: record the allocation and free order from here on (before the first allocation, or it throws), and the
+    // pool the FREED allocations alone grow when replayed in that order through a caching pool (PoolSimulation with
+    // the graph pool: best fit, pool_block_serves) -- what a stage's execution pool holds of work whose blocks it
+    // caches after their free, the allocations still live at the end (a load's weights) left out.
+    void record_sequence();
+    std::size_t freed_pool_bytes() const;
     // A number no other scope of this process has: the scope's body in a PlanTrace (plan_trace.hpp).
     std::uint64_t serial() const noexcept;
     // The next such number (every simulation a PlanTrace counts as a body takes one: this scope, a
@@ -122,22 +128,25 @@ private:
 // A component's load measured on Meta in its own simulation (its own MetaAllocationTraceScope) with the plan trace
 // paused (never a stage program's sites, nor operators in its PlanTrace -- a MetaOperatorPlanningScope the caller
 // holds still prices any library operator the load calls), at the device tensor alignment: what it keeps (`live`: its
-// resident weights), its peak, and the bytes it allocated. `transient()` is its scratch past what it keeps -- a
-// dtype conversion's temporary, a packing copy, an adapter's reconstruction -- which a load inside a stage holds in
-// the stage's pool beside its program: every family declares it as transient_load_bytes (E35). Peak minus the
-// final live bytes: exact where the scratch peaks with every kept tensor bound (a conversion after the restore, a
-// load whose weights are paused out of the trace -- H3's), an under-bound otherwise; a plain restore
+// resident weights), the bytes it allocated, and `held`: the pool its scratch grows -- a dtype conversion's
+// temporary, a packing copy, an adapter's reconstruction, every allocation it frees -- replayed in its order through
+// the caching pool a stage's execution pool is (freed_pool_bytes). `transient()` is that pool, which a load inside a
+// stage holds beside its program to the stage's end, its blocks cached after their free: every family declares it as
+// transient_load_bytes (E35). Not the scratch's live peak: freed blocks that no later request of the load fits stay
+// held (E42: H3's text load, 23.4 MiB live at its peak, held 31.9 MiB -- three 2.5 MiB and three 320 KiB blocks no
+// later 7.8 MiB request could take -- and a served run overdrew by 5.1 MB). A plain restore
 // (restore_module_from_host) makes none -- it binds and copies in place.
 struct MetaLoadMeasure {
-    std::size_t live = 0, peak = 0, allocated = 0;
-    std::size_t transient() const noexcept { return peak > live ? peak - live : 0; }
+    std::size_t live = 0, allocated = 0, held = 0;
+    std::size_t transient() const noexcept { return held; }
 };
 template <class Load>
 MetaLoadMeasure measure_meta_load(Load&& load) {
     const plan::PlanTracePause untraced;
     MetaAllocationTraceScope scope(512);
+    scope.record_sequence();
     std::forward<Load>(load)();
-    return {scope.live_bytes(), scope.peak_bytes(), scope.allocated_bytes()};
+    return {scope.live_bytes(), scope.allocated_bytes(), scope.freed_pool_bytes()};
 }
 // Descriptor-only library queries allocate Meta descriptors, not GPU storage.
 class MetaAllocationTracePause {

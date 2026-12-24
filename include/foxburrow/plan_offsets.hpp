@@ -427,14 +427,16 @@ struct StageRunCounts {
     std::uint64_t refused = 0;       // offsets that could not be made
     std::uint64_t matched = 0;       // allocations served from the region
     std::uint64_t run_only = 0;      // allocations of a run with offsets served from the pool
-    // The pool's live bytes beside the region, by class, each the largest of any one run: RUN-ONLY (program
+    // The pool's bytes beside the region, by class, each the largest of any one run: RUN-ONLY (program
     // instances the region does not serve, other threads' blocks -- 9f (B)'s residual); KEPT (instances of sites
     // kept to the stage's end: its outputs, and any temporary the trace holds to its end -- compared against the
     // offsets' kept_to_end, the difference undeclared, E34); INPUT (arriving inputs, an input site's instance
     // allocated outside an Input scope too: input_copy_bytes); OFF-PROGRAM (work outside the traced program: a load's
-    // or the merge's, against transient_load_bytes). Each at the allocations' aligned bytes, the instances the plan
-    // counts (a cached block larger than its ask is the pool's, which the claim's overdraft reads). 9f (B)'s first
-    // reading counted all four as residual (h3_vae_decode's 5.8 GiB of frames).
+    // or the merge's, against transient_load_bytes). Each the bytes of the blocks the class made the pool carve,
+    // live or cached after their free -- what the claim counts until the pool's release; a cached block serves only
+    // its own class beside a served region, and off-program blocks only off-program work everywhere (E42: counted
+    // at the live asks, a load's freed scratch held beside the program was no term's). 9f (B)'s first reading
+    // counted all four as residual (h3_vae_decode's 5.8 GiB of frames).
     std::uint64_t run_only_peak_bytes = 0;
     std::uint64_t kept_peak_bytes = 0;
     std::uint64_t input_peak_bytes = 0;

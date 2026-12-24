@@ -473,7 +473,7 @@ struct TextStorage {
     std::size_t resident = 0;
     std::size_t initial_upload = 0;
     std::size_t layer_upload = 0;
-    std::size_t conversion_peak = 0;
+    std::size_t conversion_held = 0;
     ModuleLayout block;
 };
 
@@ -499,6 +499,11 @@ TextStorage text_storage(const ModelSource& source, const Qwen3Geometry& geometr
     };
     add_resident("model.embed_tokens.weight", {geometry.vocabulary, geometry.hidden});
     add_resident("model.norm.weight", {geometry.hidden});
+    // Every FP8 tensor's conversion, in the run's order (the layers', each in its registration order: the layout's),
+    // in one caching pool: the run converts each in the stage's execution pool, which keeps its freed temporaries'
+    // blocks for the next tensor that fits them, so its scratch holds the pool they grow, not one conversion's peak
+    // (E42).
+    ResourceLiveness conversion(true);
     for (int layer = 0; layer < geometry.layers; ++layer) {
         const auto prefix = "model.layers." + std::to_string(layer) + ".";
         for (const auto& tensor : layout) {
@@ -509,11 +514,10 @@ TextStorage text_storage(const ModelSource& source, const Qwen3Geometry& geometr
                 const auto scale = source.get(name + "_scale");
                 if (!scale || ResourceLiveness::bytes(scale->shape, c10::kByte) != 1)
                     throw std::logic_error("diffusion text FP8 weight requires one prepared scalar scale");
-                ResourceLiveness conversion;
+                // (the run's temporaries, freed at the tensor's end as the run frees them: bf16, fp32, packed)
                 auto packed = conversion.tensor(plan::constant_shape(tensor.sizes), c10::kFloat8_e4m3fn);
                 auto fp32 = conversion.cast(packed, c10::kFloat);
                 auto bf16 = conversion.cast(fp32, c10::kBFloat16);
-                storage.conversion_peak = std::max(storage.conversion_peak, conversion.peak_bytes());
             } else if (entry.dtype != "BF16" && entry.dtype != "F16" && entry.dtype != "F32") {
                 throw std::logic_error("diffusion text weight representation has no declared conversion: " + name);
             } else {
@@ -522,6 +526,7 @@ TextStorage text_storage(const ModelSource& source, const Qwen3Geometry& geometr
             }
         }
     }
+    storage.conversion_held = conversion.graph_pool_bytes();
     return storage;
 }
 
@@ -663,7 +668,7 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
                         checked_resource_mul(storage.block.bytes, model.layers));
                     plan.initial_h2d_bytes = checked_resource_add(storage.initial_upload, storage.layer_upload);
                 }
-                plan.transient_load_bytes = storage.conversion_peak;
+                plan.transient_load_bytes = storage.conversion_held;
                 if (factors) {
                     plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
                                                                        factors->device_bytes);

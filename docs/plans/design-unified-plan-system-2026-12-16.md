@@ -4296,6 +4296,9 @@ moss_dit_sample 98%. Items 5 and 9 OPEN (cold store).
   exactly when the run uploads it (same shape, fp32); a stack uploads once (the first adaLN hit), clear_loras resets
   it. NITs (b677e760, comments): the header states the grid's contract (host or card, uploaded once a stack only on
   an adaLN hit).
+**DEPLOY 12-23 21:19:03 local: glucose on b677e760 (E44; the binary linked 21:18:30, after the comment-only
+b677e760), build id 6197d4eee5329b97, answering 21:19:08. The store is cold again. To read: H3 LoRA stages' durable
+peaks against their plan (0 overdrafts), and E42/E43 as before.**
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

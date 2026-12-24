@@ -4262,6 +4262,15 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   load_dit's listing) still read the fp32 shape's destination -- moss_bake_modules now binds the file layout itself,
   so every caller reads the file's dtypes and the plan's modules are listed once; a W4 tensor is left to
   moss_bake_modules' own refusal; a missing entry and a mis-shaped one are said apart.
+  AUDIT 4 (e319d6ab), FIXED in 7c76b9b8: no medium or high; a W4 module is skipped whole by bind_file_layout (its
+  bias too, so its own refusal is always the one said); the replay's dependency on the shape moss_bake_modules bound
+  is said at merge_dit's call. CHECKED: the run-time listing (load_dit) reads only cached headers, on the stage
+  thread, under no other lock; the planning replay of load_dit never reaches it.
+**DEPLOY 12-23 20:07:01 local: glucose on 7c76b9b8 (E42 after three audits + E43 after four), build id
+ea10609ef6601d57, answering 20:07:08, 0 [error] lines. The store is cold (a new build id). To read at the next P3
+readings: E42 on served regions (off-program and kept carves against their terms, 0 overdrawn), E43 on MOSS LoRA
+bakes (the merge_pool figure, the merge's off-program carve against it, 0 overdrafts) and the replay's planning
+cost.**
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

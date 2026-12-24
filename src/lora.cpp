@@ -66,10 +66,11 @@ struct MetaAllocationTraceState {
     std::size_t alignment = 1, allocations = 0, allocated = 0;
     plan::PoolSimulation pool;   // live, peak and the best-fit graph pool (the one simulation)
     // E42: the allocations and frees in order, when asked (MetaAllocationTraceScope::record_sequence): (index, the
-    // aligned bytes asked) an allocation, (index, 0) its free. Room for an allocation's free is reserved with the
-    // allocation, so the free, in a destructor, never allocates.
+    // aligned bytes asked) an allocation, (index, 0) its free. Room for every open allocation's free is reserved
+    // with each allocation (`open`: recorded allocations not yet freed), so a free, in a destructor, never allocates.
     bool record = false;
     std::vector<std::pair<std::size_t, std::size_t>> sequence;
+    std::size_t open = 0;
     // The trace's structure, with no sizes in it (PlanStructureRecord).
     std::size_t frees = 0, operators = 0;
     const void* build = nullptr;   // the PlanStructureScope this trace was made under
@@ -123,9 +124,11 @@ public:
             // of a trace of another build, nothing: it is not this file's)
             PlanStructureScope::freed(trace->build, trace->ordinal, trace.get() == active_meta_trace.get(), index);
             trace->pool.release_owned(bytes);
-            // (within the capacity its allocation reserved: no allocation, no throw)
-            if (trace->record && trace->sequence.size() < trace->sequence.capacity())
+            // (within the capacity the allocations reserved for every open one's free: no allocation, no throw)
+            if (trace->record && trace->open) {
                 trace->sequence.emplace_back(index, 0);
+                --trace->open;
+            }
         }
     };
 public:
@@ -153,10 +156,12 @@ public:
         try {
             if (bytes > SIZE_MAX - trace.allocated) throw std::overflow_error("Meta allocation total overflow");
             if (trace.record) {
-                // (this allocation's line and its free's: geometric growth, never one element at a time)
-                if (trace.sequence.capacity() < trace.sequence.size() + 2)
-                    trace.sequence.reserve(std::max(trace.sequence.size() + 2, trace.sequence.capacity() * 2));
+                // (this allocation's line, its free's and every open allocation's free: geometric growth)
+                const auto need = trace.sequence.size() + trace.open + 2;
+                if (trace.sequence.capacity() < need)
+                    trace.sequence.reserve(std::max(need, trace.sequence.capacity() * 2));
                 trace.sequence.emplace_back(trace.allocations + 1, requested);
+                ++trace.open;
                 recorded = true;
             }
             auto link = plan::detail::on_meta_allocate(requested, trace.serial, trace.alignment, trace.pool.capture());
@@ -164,7 +169,10 @@ public:
             allocation->plan_link = std::move(link);
         } catch (...) {
             trace.pool.cancel(bytes, peak_before);   // (charged above; no allocation will free it)
-            if (recorded) trace.sequence.pop_back();
+            if (recorded) {
+                trace.sequence.pop_back();
+                --trace.open;
+            }
             throw;
         }
         trace.allocated += bytes;

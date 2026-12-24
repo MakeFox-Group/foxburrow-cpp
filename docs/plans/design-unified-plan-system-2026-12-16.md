@@ -5260,7 +5260,7 @@ closed: items 3, 4, 5, 8, 9, 11, 12 still wait for a boot that holds for hours.
 three minutes old), differences 0, refusals 0, errors 0; discards 0 in the snapshot record and this boot's log; 0
 `[plan]` warning or error lines. No item closed: today's (c8) / 9f (B) builds restarted glucose eight times since
 14:19 -- the next readings compare this boot's hours once it holds.
-**P3 READING 12-24 17:4x local (glucose rebooted onto each of today's builds -- E36 step 3's rounds -- last boot
+**P3 READING 12-24 17:13 local (glucose rebooted onto each of today's builds -- E36 step 3's rounds -- last boot
 0.2 h: the plan store is keyed by build id, so every build starts its traces afresh).** settle_checks 310,
 differences 0, refusals 0, errors 0; 0 discards in the snapshots or the log's [plan] lines since 16:55. Per op over
 the 0.2 h (R3 / full traces / runs; template-answer share): moss_dit_sample 13/30/109 (91% template answers),

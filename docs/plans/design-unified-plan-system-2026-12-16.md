@@ -4728,6 +4728,10 @@ the run never asks: to read whether by design -- vae_decode's is skipped=1 on ev
   (sdxl_resource_plan.cpp; a coarser key, the same program), and tokenization.hpp's comment says only the host read
   depends on it; the row sums are released after their read (they lived through the multiply and the clamp); the
   older paragraph's "no row sums" reads "reduced but not read". (This commit.)
+  AUDIT 2 (918ce886): no finding above NIT (the key drop safe: one trace function, the row-sum read a CPU transfer,
+  the training emphasis a separate value-independent implementation; no store-version bump -- old keys miss). NIT
+  fixed: the key comment moved above the chunk loop (it read as the unbraced `if`'s). Kept: emphasis_reads_token_rows,
+  its one caller the host read.
 - E48's SECOND QUESTION ANSWERED 12-24 16:1x (why the per-tensor fallback ran at 0.18 GB/s): NOT the fallback. Both
   paths restore through the same restore_module_from_host -> Weights::load_into -> PinnedStagingRing::copy_h2d; a
   slot only decides where the tensors land. The day's 1,806 loads: 33 under 1 GB/s, among them a gemma4-vision load

@@ -432,6 +432,8 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
         (void)text;
         const auto name = "prompt." + std::to_string(index++);
         key.count(name + ".chunks", static_cast<std::int64_t>(prompt.clip_l.size()));
+        // (no emphasis flag in the key: apply_emphasis's device program is the same on every weight vector, E52 --
+        //  the row sums always reduced, read only when the weights ask)
         for (std::size_t i = 0; i < prompt.clip_l.size(); ++i) {
             const auto chunk = name + "." + std::to_string(i);
             key.count(chunk + ".tokens", static_cast<std::int64_t>(prompt.clip_l[i].tokens.size()))
@@ -439,8 +441,6 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
             if (i < prompt.clip_g.size())
                 key.count(chunk + ".g_tokens", static_cast<std::int64_t>(prompt.clip_g[i].tokens.size()))
                    .flag(chunk + ".g_overrides", !prompt.clip_g[i].overrides.empty());
-            // (no emphasis flag: apply_emphasis's device program is the same on every weight vector, E52 -- the
-            //  row sums always reduced, read only when the weights ask)
         }
     }
     // Templated: every chunk is 77 tokens, so the key's structure fixes every size (no symbol).

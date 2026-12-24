@@ -5176,6 +5176,11 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   fills from its lane's current stream") was false for that boot fill: true now. Verified: every other fill runs on
   a lane runner thread under its lane's stream guard (gpu_runner.cpp), the tagger on its own lane's; the refusal
   leaves no state.
+  AUDIT (611e718f): no defect; the whole E53 set re-traced end to end (every begin_weight_fill caller: stage runner
+  threads under their lane's stream guard, the tagger's on its own, the boot constant now on its first lane's; the
+  hook's ownership match for split and unsplit cards; the ring's routing and hand-off). NITs kept: the boot's
+  synchronize is a second proof (build_hadamard already waits) -- boot-only, kept as the constant's publication
+  point; the stream guard spans the pin and the read -- harmless.
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

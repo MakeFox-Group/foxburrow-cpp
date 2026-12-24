@@ -1699,7 +1699,7 @@ vae_encode (kept 52, input 16), h3_text_encode; small: h3_image_encode 8, moss_t
 moss_vae_decode 36; the remaining residuals -- each a defect to plan away -- rrdb 138 (kept 322, input 35),
 denoise_hires 112.5, denoise_base 56 (7 of 25 keys vary, spread 56), cohort_base 56. Spread 0 in every op but
 denoise_base. Defective: 2 runs in 553 --
-- [ ] **(c8) h3_text_encode streamed: two sites held past the pool's retirement** (held=1: site 4963 aten::add 8.5
+- [x] **(c8) h3_text_encode streamed: two sites held past the pool's retirement** (CLOSED 12-24 15:4x: 85 h3_text_encode runs over the day, held 0, undeclared 0) (held=1: site 4963 aten::add 8.5
   MiB, site 4964 aten::empty 0 MiB; matched 4,182, 0 conflicts) -- most likely the stage's published outputs (states,
   tags) placed in the region where the plan should keep them to the stage's end (sim 2, the forward_trace's draft):
   read the stored program's rules for those two sites (plan_eval_bench --sites) before any change.
@@ -1743,7 +1743,7 @@ denoise_base. Defective: 2 runs in 553 --
 - [ ] **(c9) A trace's outputs as such (from (c8)'s audit):** a site flag `output` (finish_trace's outputs, stored with
   the variant as `input` is), the to_end rule exact (an output's free, or never freed) rather than positional, so a
   simulation's tail temporaries keep their region offsets. Research the store format's versioning first.
-- [ ] **(c5g) RECURRED as denoise_hires (1 run in 33):** 2,105 conflicts and 20 unplanned, first `site 3680 aten::empty
+- [x] **(c5g) RECURRED as denoise_hires (1 run in 33):** (CLOSED 12-24 15:4x: 251 denoise_hires / cohort_hires runs over the day, conflicts 0, unplanned 0) 2,105 conflicts and 20 unplanned, first `site 3680 aten::empty
   +14745600 meets site 3672 aten::empty +7372800, placed 2 before at pass 6 body 12 op 0; at sampler_steps 0/5->0
   blocks 7/9->7 body 13 next op 10` -- the same rare SDXL class as (c5g)'s denoise_base: a capture of that run owed.
   CAPTURED (12-21 20:56-21:36, the op-named capture, logs/plan_traces_ops; stage 35722008~363.0#2 denoise_base on
@@ -2279,7 +2279,7 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   expansions only when heads != kv_heads, but the evaluation reads invocations as a value
   (plan_template.cpp 2521-2552, the uses' part replaced by the evaluated uses'), never compares it: no split.
 
-- [ ] **E29** (FOUND 12-20 11:22 by the prod monitor, glucose, daemon 6cf3587f) **A cold MOSS text-encoder load
+- [x] **E29** (FOUND 12-20 11:22 by the prod monitor (CLOSED 12-24 15:4x: 0 edge-granule refusals in a day of glucose logs (its rate was two a day)), glucose, daemon 6cf3587f) **A cold MOSS text-encoder load
   failed on cuda:1 (the 5080) with a budget refusal in the weights lifetime; the job retried and finished 25 s
   later.** Evidence (logs/foxburrowd.log 324956-324990): job 35670770 attempt 7664, moss_text_encode planned
   weights 3,909,091,328 B (3728 MiB, one granule rounding of 3727.5 MiB of tensors); admission evicted LTX-Connector
@@ -4694,6 +4694,18 @@ template+run-verify 28, none 161. [pool-refusals] 620 none, 20 other-class. MOSS
 moss_dit_sample 34/50/368, moss_text_encode 23/32/369, moss_init_latent 3/9/375, moss_vae_decode 44/95/2590. Every op
 0 discards. Items 5 and 9 OPEN (a cold store again); E45, E46, E48, E49, E50 OPEN pending their next occurrence on
 glucose. P3 OPEN.
+**THE DAY'S READING 12-24 15:4x (the owner: "answer the questions and finish the remaining design work"):** every
+plan-offsets-run line in glucose's 15 logs since 12-23 22:42 (12,346 stage runs, 32 ops; three builds: 630d09c3,
+071efcd5, 790cee86, and the trace boots). 21 ops clean (held, conflicts, unplanned, unscoped inputs, overdrawn,
+undeclared all 0). CLOSED on it: (c8), both (c5g), E29 (above). The rest, by op: h3_image_encode overdrawn 2 /
+undeclared 2 of 73 and moss_vae_decode undeclared 2 of 1,536 (E49); ltx_dit_sample conflicts 1 of 148 (E46);
+h3_dit_sample unscoped_inputs 4 of 89 ((c5f) open); sdxl denoise_base off-program over its declaration 1 of 1,065
+(12-23 22:18, stablemondaiSDG_v10's unet load: a 58.00 MiB transient-lifetime allocation past
+declared_off_program 110.8 MiB -- E35's open case, one checkpoint); h3_vae_decode undeclared 3 of 85 and sdxl
+text_encode conflicts 6 of 1,136 (to read, below); moss_dit_sample 40 of 1,695 and moss_dit_sample_hires 74 of 152
+with held=1 (one 3.3 MiB span held past the pool's retirement, every one a SHADOW run, served=0 -- E51 below);
+skipped>0 on moss_dit_sample 828, sdxl vae_decode 1,043, h3_dit_sample 89 runs (the cursor skipping a planned site
+the run never asks: to read whether by design -- vae_decode's is skipped=1 on every run).
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot
@@ -5098,7 +5110,7 @@ on this build from here: P3's settling window (items 3, 4, 5, 8, 9, 11, 12) star
   check before the list). LOW -- every non-repeating SDXL VAE key gained a `repeated_` false flag: FIXED (keyed only
   when set). LOW (PLAUSIBLE) -- the encode's tile loops now nest one level down (replay records their transitions):
   the training cache's plan_ms read at its next reading. NIT (truncated comment): FIXED.
-- [ ] **(c5g) denoise_base unplanned 20 (5476f190, one run in 26):** kernel workspaces put back by 9h''' -- an
+- [x] **(c5g) denoise_base unplanned 20 (5476f190, one run in 26):** (CLOSED 12-24 15:4x: 1,065 denoise_base runs over the day, unplanned 0, conflicts 0) kernel workspaces put back by 9h''' -- an
   allocation the trace never makes (as the reductions were before 1eb676fd); read the run's first unplanned
   (first_unplanned in its run line) and give the plan that kernel's workspace.
   First reading: `site 4825 aten::mul +49152 meets site 4824 aten::empty +512, placed 1 before at pass 0 body 1 op

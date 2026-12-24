@@ -111,12 +111,17 @@ torch::Tensor upscale_picture(RRDBNet& net, const torch::Tensor& picture, torch:
         up = fb::interpolate(up, {io.target->first, io.target->second}, "bicubic");
         up.clamp_(0.0f, 1.0f);
     }
+    // (E47: a picture handed to another stage is NCHW-contiguous whatever the net ran in, so every consumer's
+    //  program, and its plan key, is one -- a channels-last handoff split each consumer's keys by the input's
+    //  layout. Only the untiled forward returns the net's channels-last output; the tiled canvas and the bicubic
+    //  resize are NCHW already, where contiguous() is the tensor itself. The channels-last original is released
+    //  before the scaling, so the peak holds one picture, not two; bytes are made dense after the uint8 cast, the
+    //  quarter-size copy)
     switch (io.output) {
-    case PictureEncoding::Bytes: return unit_to_bytes(up);
-    // (E47: a picture handed to another stage is NCHW-contiguous whatever the net ran in -- the bicubic resize's
-    //  output already is, the net's own channels-last output is copied here once -- so every consumer's program,
-    //  and its plan key, is one: a channels-last handoff split each consumer's keys by the input's layout)
-    case PictureEncoding::Signed: return up.contiguous().mul_(2.0f).sub_(1.0f);
+    case PictureEncoding::Bytes: return unit_to_bytes(up).contiguous();
+    case PictureEncoding::Signed:
+        up = up.contiguous();
+        return up.mul_(2.0f).sub_(1.0f);
     case PictureEncoding::HostRgb:
     case PictureEncoding::Unit: break;
     }

@@ -4523,6 +4523,16 @@ moss_dit_sample 16/20/467, 18/38/726, 9/11/74; moss_text_encode 8/15/482, 18/29/
   upscale stage's plan traces this same body, so its plan counts the copy. To read after the deploy: MOSS, Anima
   and SDXL hires-encode keys with input.0.contiguous=1 only, and moss_hires_encode needing one key set per new
   shape (18 full traces: 9 tile/batch choices on each of 2 cards), not two (36).
+  AUDIT 1 (e3ea4e41): no critical or high. FIXED (this commit): `up.contiguous().mul_()` kept the channels-last
+  original alive through the scaling -- a second picture at the peak; now `up = up.contiguous()` releases it first,
+  the peak one picture as before. The net's channels-last output comes only from the untiled forward (the tiled
+  canvas is NCHW; realesrgan.cpp), said in the comment. unit_to_bytes and signed_to_bytes are restored to keep
+  their input's layout: made dense there, every channels-last VAE decode's final host pack (pack_rgb_bytes'
+  permute, free on a channels-last uint8 source) paid a host copy of 3*H*W bytes; the rule is the upscale
+  handoff's alone -- its Bytes output is made dense after the uint8 cast (the quarter-size copy, only when the net
+  ran untiled). TO CONFIRM after the deploy (audit's PLAUSIBLE): the Meta trace sees the same copy as the run (the
+  contiguous rule judges the Meta tensor's own layout; Meta conv output follows its input's format) -- read the
+  upscale stages' plans against their runs, 0 overdrafts.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

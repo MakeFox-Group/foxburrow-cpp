@@ -11,10 +11,9 @@ namespace foxburrow {
 struct GeneratedImage;
 
 // [0,1] float -> uint8, rounded (to(kByte) truncates: a ~0.5/255 downward bias) and clamped to [0,255]. Same
-// device as `unit`, NCHW-contiguous whatever its layout (E47: a picture handed to another stage has one layout).
+// device and layout as `unit`.
 torch::Tensor unit_to_bytes(const torch::Tensor& unit);
-// [-1,1] float -> uint8: clamped to [-1,1], then x127.5 and rounded as unit_to_bytes. Same device,
-// NCHW-contiguous as unit_to_bytes.
+// [-1,1] float -> uint8: clamped to [-1,1], then x127.5 and rounded as unit_to_bytes. Same device and layout.
 torch::Tensor signed_to_bytes(const torch::Tensor& pm1);
 // [-1,1] -> [0,1] float32 on `device`, clamped, in `format`.
 torch::Tensor signed_to_unit(const torch::Tensor& pm1, torch::Device device, c10::MemoryFormat format);

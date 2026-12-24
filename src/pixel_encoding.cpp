@@ -12,15 +12,13 @@ namespace foxburrow {
 torch::Tensor unit_to_bytes(const torch::Tensor& unit) {
     auto scaled = unit * 255.0f;
     scaled.round_().clamp_(0.0f, 255.0f);
-    // (NCHW-contiguous whatever the input's layout, in the conversion's own kernel: a picture handed to another
-    //  stage has one layout, so its consumer's program and plan key are one -- E47)
-    return scaled.to(torch::kUInt8, /*non_blocking=*/false, /*copy=*/false, c10::MemoryFormat::Contiguous);
+    return scaled.to(torch::kUInt8);
 }
 
 torch::Tensor signed_to_bytes(const torch::Tensor& pm1) {
     auto scaled = pm1.clamp(-1.0f, 1.0f);
     scaled.add_(1.0f).mul_(127.5f).round_().clamp_(0.0f, 255.0f);
-    return scaled.to(torch::kUInt8, /*non_blocking=*/false, /*copy=*/false, c10::MemoryFormat::Contiguous);
+    return scaled.to(torch::kUInt8);
 }
 
 torch::Tensor signed_to_unit(const torch::Tensor& pm1, torch::Device device, c10::MemoryFormat format) {

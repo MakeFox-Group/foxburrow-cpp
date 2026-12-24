@@ -3013,6 +3013,7 @@ struct Arena::StageRegion {
     struct Carver {
         PoolClass kind = PoolClass::RunOnly;
         std::uint64_t phase = 0;
+        bool counted_live = false;   // (E36: an Off block live at a program allocation, counted once)
     };
     std::unordered_map<std::uintptr_t, Carver> block_class;
     std::size_t class_carved[4] = {0, 0, 0, 0};
@@ -3554,7 +3555,7 @@ void Arena::note_off_cached_locked_(PrivatePool& pool, std::uintptr_t base) noex
 }
 
 void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
-    if (!pool.region) return;
+    if (!pool.region || abandoned_.load(std::memory_order_relaxed)) return;
     auto& r = *pool.region;
     r.off_unreleased = false;
     VmmSpace::CaptureSensitiveClaim claim;
@@ -3571,28 +3572,33 @@ void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
         auto& block = found->second;
         if (quarantined_locked_(base)) block.quarantined = true;   // (as drain_pool_caches_locked_ re-checks)
         if (block.live) {
-            // (a load temporary the program outlived: kept, counted -- released at its free, note_off_cached_locked_)
-            ++r.counts.off_live_at_program;
+            // (a load temporary the program outlived: kept, counted once -- released at its free,
+            //  note_off_cached_locked_)
+            if (!it->second.counted_live) {
+                it->second.counted_live = true;
+                ++r.counts.off_live_at_program;
+            }
             ++it;
             continue;
         }
         const auto uses = stream_uses_.find(base);
         if (block.quarantined || block.retiring) { ++it; continue; }
-        if (pending_blocks_.count(base) != 0 || uses == stream_uses_.end() || uses->second.capture_deferred) {
+        if (pending_blocks_.count(base) != 0 || (uses != stream_uses_.end() && uses->second.capture_deferred)) {
             again = true;
             ++it;
             continue;
         }
         // (retired as drain_pool_caches_locked_ retires a finished pool's block: fenced on every pool stream, out of
-        //  the cache -- its index entry stale, skipped by the reuse -- and released when its events retire)
-        try {
-            auto& streams = uses->second.streams;
-            for (const auto stream : pool.streams)
-                if (std::find(streams.begin(), streams.end(), stream) == streams.end()) streams.push_back(stream);
-        } catch (...) {
-            ++it;   // (no room for the fence: the block stays cached, the pool's to the end)
-            continue;
-        }
+        //  the cache -- its index entry stale, skipped by the reuse -- and released when its events retire; a block no
+        //  stream used (no stream-use record) has nothing to fence: deallocate_locked_ releases it at once)
+        if (uses != stream_uses_.end()) try {
+                auto& streams = uses->second.streams;
+                for (const auto stream : pool.streams)
+                    if (std::find(streams.begin(), streams.end(), stream) == streams.end()) streams.push_back(stream);
+            } catch (...) {
+                ++it;   // (no room for the fence: the block stays cached, the pool's to the end)
+                continue;
+            }
         const auto bytes = block.span.bytes;
         block.cached = false;
         block.retiring = true;

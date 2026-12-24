@@ -3824,6 +3824,11 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   stage's admission. Step 2 is WITHDRAWN unless a stage-side wait (the stage thread, before its first program
   allocation, synchronising its own stream after the load -- no lock held) is shown cheap: to measure (the load's
   tail of H2D work) before any change.
+  AUDIT 2 (f21c8c84): no correctness bug. FIXED (this commit): MEDIUM -- an Off block no stream used (no
+  stream-use record: a host-only temporary) re-armed the pass forever; it is now retired at once (nothing to fence:
+  deallocate_locked_ releases it). LOW -- a live Off block counted once (Carver::counted_live), not at every pass;
+  an abandoned device returns before counting anything. Noted: a load temporary freed one by one during the program
+  re-arms once per free (a scan of block_class each) -- bounded by the stage's own Off blocks.
 - [ ] **E37** (FOUND 12-22 21:13, the P3 reading; DIAGNOSTICS 8e1b9788 + edbf043a, built, to deploy) **A funded stage
   failed plan_overdraft on granule slack.** Job 35754000 (LTX video, 5080, ltx_dit_sample, 20:30:00): a 520 KiB
   transient ask refused "after reclaim: funding the span and its edge granules passes the budget" with held
@@ -4813,6 +4818,12 @@ the run never asks: to read whether by design -- vae_decode's is skipped=1 on ev
   To read: held 0 on moss_dit_sample(_hires); the perfect walk clean; no R3 or settle difference from the new
   layout. (This also settles (c9)'s case for loops: an output made in a loop is a tail; (c9)'s output flag remains
   for a root-body output's to_end, which the positional rule already gets right.)
+  AUDIT 1 (fd87ae1d): HIGH, FIXED (this commit): the never-freed rule fired for EVERY never-freed allocation of a
+  middle pass -- an accumulator (one output kept per step: a per-step list, a video's frames) asked a tail of n - h,
+  which no decision can fit (h + t + 2 <= n with t >= n - h), so every such loop would have pinned to its traced
+  count. Now only the loop's LAST traced pass's never-freed allocation escapes (the chain's end: a step loop's
+  output), asking a tail of 1; an accumulator's middle passes keep their kept work as the middle body repeats it at
+  any count. pin() names a never-freed allocation as such (kNeverFreed), not "freed outside the loop".
 **REPRO ON GLUCOSE 12-24 16:10:53-16:12:17 (the owner: "answer ALL pending questions, build and test here"; 15
 testset jobs, image_workers 4, all cuda0: a cold stablemondaiSDG_v10 SDXL load; two MOSS 1920x1072; a burst of
 eight SDXL across four checkpoints and four MOSS at once; build 047b3f8b, (c5f) step 2):** 15/15 ok; 0 overdrafts,

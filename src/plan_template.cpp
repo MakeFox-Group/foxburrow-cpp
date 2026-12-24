@@ -290,7 +290,8 @@ public:
             // (and every allocation never freed: it escapes every loop it was made in, E51)
             for (std::uint32_t a = 0; a < positions_.size(); ++a)
                 if (positions_[a].seen && free_event_.at(a) < 0)
-                    escapes(a, positions_[a], 0, std::nullopt, "a middle pass's allocation never freed (an output)");
+                    escapes(a, positions_[a], 0, std::nullopt, true,
+                            "the loop's last pass's allocation never freed (an output)");
             if (!tail_need_grew_) break;
             for (const auto loop : end_order_) decide(loop);
         }
@@ -599,11 +600,14 @@ private:
         const auto it = tail_need_.find(loop_position_.at(loop));
         return it == tail_need_.end() ? 0 : it->second;
     }
+    static constexpr std::int64_t kNeverFreed = -2;   // (pin's `freed` for an allocation the trace never frees)
     void pin(std::uint32_t loop, std::uint32_t a, std::int64_t made, std::int64_t freed, const char* how) {
         auto& b = bounds_of(loop);
         if (!b.pinned)
             b.why = "the free of " + maker_of(a) + " (made in pass " + std::to_string(made) +
-                    (freed < 0 ? std::string(", freed outside the loop") : ", freed in pass " + std::to_string(freed)) +
+                    (freed == kNeverFreed ? std::string(", never freed")
+                     : freed < 0          ? std::string(", freed outside the loop")
+                                          : ", freed in pass " + std::to_string(freed)) +
                     "): " + how;
         b.pinned = true;
     }
@@ -687,7 +691,7 @@ private:
         }
         if (freer_only == chain.size()) freer_only = std::min(i, chain.size());
         for (auto k = freer_only; k < chain.size(); ++k) needs_middle_pass(chain[k]);
-        escapes(a, pos, i, ranged, "a middle pass's allocation freed from outside its loop");
+        escapes(a, pos, i, ranged, false, "a middle pass's allocation freed from outside its loop");
     }
 
     // A middle pass's allocation that leaves its loop -- freed from outside it, or never freed at all (a stage's
@@ -695,16 +699,22 @@ private:
     // of any count walks its last passes on the passes that make what escapes: on a middle pass instead, the
     // allocation's rule frees it in a next pass the run never makes, and the run holds it past the plan (MOSS
     // denoise's sampler_steps: 4 traced passes, head 2, middle 2, tail 0 -- a run whose middle count is odd ended on
-    // the first middle pass; 114 held runs a day). Levels from `from`; `ranged`, a free range's level, skipped.
+    // the first middle pass; 114 held runs a day). The levels of `pos.chain` from `from` are each a loop the
+    // allocation was made in; `ranged`, a free range's level, is skipped. `never_freed`: the allocation is never
+    // freed, and only a level whose pass is the loop's LAST traced pass escapes -- the chain's end, a step loop's
+    // output; a never-freed allocation of every pass (an accumulator: a per-step list, a video's frames) is the
+    // middle's own kept work, which a middle body repeats at any count, and asks no tail (pinning it would make every
+    // such loop exact-count only).
     void escapes(std::uint32_t a, const AllocPosition& pos, std::size_t from, std::optional<std::size_t> ranged,
-                 const char* how) {
+                 bool never_freed, const char* how) {
         for (auto i = from; i < pos.chain.size(); ++i) {
             if (ranged && i == *ranged) continue;
             const auto& level = pos.chain[i];
             const auto& d = decisions_.at(level.loop);
             const auto n = static_cast<std::int64_t>(loops_[level.loop].passes.size());
+            if (never_freed && level.pass != n - 1) continue;
             if (d.middle && level.pass >= d.head && n - 1 - level.pass >= d.tail) {
-                pin(level.loop, a, level.pass, -1, how);
+                pin(level.loop, a, level.pass, never_freed ? kNeverFreed : -1, how);
                 const auto need = n - level.pass;   // (the tail that holds the pass)
                 auto& want = tail_need_[loop_position_.at(level.loop)];
                 if (need <= 4 && need > want) {

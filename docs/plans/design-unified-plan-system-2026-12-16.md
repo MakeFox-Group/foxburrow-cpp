@@ -4569,6 +4569,16 @@ by design), none 504. Disk keys 1,602. [pool-refusals] 2,095 none, 113 other-cla
 moss_hires_encode 0/22/517, 0/29/1964, 0/11/616. Every op 0 discards. Items 5 and 9 OPEN: the cold store's full
 traces fall more slowly at daytime traffic (moss_dit_sample ~9% of runs for three hours: prod's MOSS shapes keep
 arriving new); read again. E45/E46: none in 3.7 h of a cold store; open.
+**P3 READING 12-24 11:1x (glucose 630d09c3, 5.7 h since 05:22):** GET /plan settle_checks 22,150, differences 0,
+refusals 0, errors 0; run_verify 372 answers, 219 verified, 0 misses, 0 unsettled. since.log: 0 template discards,
+0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings; 2,246 served
+regions. Answers: trace 1,221, template+check 1,205, template 954, template+verify 443, template+run-verify 221,
+book 1, none 995. Disk keys 1,947. [pool-refusals] 3,949 none, 209 other-class. MOSS R3/full/runs per hour (-2, -1,
+0 partial): moss_dit_sample 40/53/460, 27/47/516, 23/40/805 (11.5%, 9.1%, 5.0% of runs); moss_text_encode
+19/28/444, 17/33/518, 1/18/761; moss_init_latent 1/7/912, 0/8/670, 0/30/1065; moss_vae_decode 4/43/4139,
+0/71/5049, 12/135/7286; moss_ref_encode0 0/14/252 (new shapes). Every op 0 discards. Items 5 and 9 OPEN: full
+traces falling (dit 11.5% -> 5%, text 6% -> 2%) while new shapes keep arriving at daytime volume; read again.
+E45/E46: none in 5.7 h; open.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

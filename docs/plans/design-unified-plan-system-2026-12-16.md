@@ -4230,7 +4230,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   transient: a CLIP load is a plain restore, no pooled scratch) -- the sum stays, correct when one appears. LOW the
   MOSS merge -- E43 below. NITs: the phase restore commented. CHECKED: an off-program block is filed only on the
   stage's thread inside its scope (off_phase non-zero), other threads' allocations are run-only, never Off.
-- [ ] **E43** (FOUND 12-23 20:0x, E42's audit 3) **the MOSS LoRA bake's merge scratch was the largest module's
+- [x] **E43** (CLOSED 12-23 23:1x, proven on glucose) (FOUND 12-23 20:0x, E42's audit 3) **the MOSS LoRA bake's merge scratch was the largest module's
   hand-computed working set, while every module's merge runs in one cached phase of the stage's pool.** merge_dit
   merges module after module on the card (load_dit, Transient, inside the DiT load's OffProgram phase); each
   module's fp32 rows and factors, freed, stay cached for the next module that fits them, and modules of other
@@ -4355,6 +4355,20 @@ answering 22:42:33. To read: [pool-refusals] for every concurrent cuda0 run that
   Many runs are served now (the store warm: 14 growths / 7.2 MiB beside a served region), and the cold-store shadow
   runs that overdrew are rarer. E45 stays open until an overdraft's refusals are read, or the next cold store (the
   next build) shows concurrent shadow runs within plan with the counts in hand.
+**P3 READING 12-23 23:1x (glucose ae22bd884b6a8744 = e9197cc9, 0.5 h since the 22:42 deploy, store cold at boot;
+p3c.py window from 04:42Z):** GET /plan settle_checks 2,450, differences 0, refusals 0, errors 0; run_verify 7
+answers, 9 verified, 0 misses, 0 unsettled. since.log: 0 template discards, 0 undeclared, 0 overdrawn, 0
+execution overdrafts (any kind), 0 plan-proof, 0 [error], 0 plan warnings; 363 served regions. Answers: trace 263,
+template+check 265, template+verify 73, template 33, template+run-verify 9, none 124. Disk keys 795. E37: granule
+slack peak 31.3 MiB, no overdraft to read. Every op 0 discards; R3/full/runs in the first hour of the cold store:
+moss_dit_sample 17/32/122, moss_text_encode 15/31/133, moss_init_latent 9/13/187, moss_vae_decode 15/46/1041,
+moss_hires_encode 0/22/88, ltx_* 2-8 R3 of 32-156, sdxl/rrdb/vae full traces 4-780 an hour as a cold store fills.
+- E43 PROVEN ON GLUCOSE 12-23 23:1x: 96 MOSS bakes merged a LoRA (merging=true), merge_pool 154.3-174.5 MiB; every
+  merging moss_dit_sample's off-program carve equals its declaration exactly (154.3/154.3, 172.1/172.1 x5,
+  174.5/174.5 x4), undeclared 0, overdrawn 0, 0 overdrafts. [x] E43 closed.
+- E44: no h3_dit_sample on glucose in this window; stays open to read.
+- E42: 363 served regions, 0 overdrawn, 0 undeclared; stays open for one more cold-to-warm window.
+- Items 5 and 9 (MOSS R3) stay OPEN: full traces still 31-46 an hour per MOSS op in a store 0.5 h old. P3 OPEN.
 - E42 PROVEN ON GLUCOSE 12-23 19:55 (build 0bebd8745e474beb = 3a21e2c8's code): the same H3 img2img vision job --
   h3_text_encode declared_off_program_mib 31.9 (was 23.4) and off_program_peak_mib 31.9, the off-program class's
   carved bytes equal to the load measure's pool exactly; undeclared 0, 0 overdrafts, job ok. (A shadow run: its kept

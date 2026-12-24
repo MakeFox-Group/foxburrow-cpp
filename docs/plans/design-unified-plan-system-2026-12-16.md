@@ -4685,6 +4685,15 @@ occurrence (the watch now delivers).**
 **DEPLOY 12-24 14:05:53 local: glucose on f235b325's code (E50 with audit 1, and E48; 9b0401d7's include rides the
 next build), build id 790cee8681952a3f, MainPID 4121914, answering 14:06:05 (an intermediate 3032e796 build ran
 14:03:29-14:05:53). Maltose, sucrose and carbohydrate keep E50 until the owner's rollout.**
+**P3 READING 12-24 15:1x (glucose 790cee86 = E48+E50, 1.0 h since the 14:05 deploy, store cold):** GET /plan
+settle_checks 2,950, differences 0, refusals 0, errors 0; run_verify 46 answers, 28 verified, 0 misses, 0 unsettled.
+since.log: 0 template discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan
+warnings, 0 slot commits refused (E48's reason not yet exercised), no Anima regional job (E50 not yet exercised on
+glucose); 361 served regions. Answers: trace 259, template+check 157, template 91, template+verify 88,
+template+run-verify 28, none 161. [pool-refusals] 620 none, 20 other-class. MOSS this first hour (R3/full/runs):
+moss_dit_sample 34/50/368, moss_text_encode 23/32/369, moss_init_latent 3/9/375, moss_vae_decode 44/95/2590. Every op
+0 discards. Items 5 and 9 OPEN (a cold store again); E45, E46, E48, E49, E50 OPEN pending their next occurrence on
+glucose. P3 OPEN.
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

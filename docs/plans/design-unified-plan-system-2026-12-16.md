@@ -3654,7 +3654,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   off-program: judged against plan terms) at the ask. LOW (kept_to_end counts tail workspaces freed right after
   their op, an over-bound): the runs above show equality, no slack; watched as a drop in served stages. NIT (the
   unsaid-report count waits for the next ReportingLock): as designed, no file work under the arena's lock.
-- [ ] **E35** (FOUND 12-22 13:38, the same run lines) **Off-program work past its declared transient_load_bytes.**
+- [x] **E35** (CLOSED 12-24 16:2x: the day's 1,065 denoise_base runs and every other op declared their off-program work but one run, 12-23 22:18's, in E45's concurrent window; the 16:10 repro's nine loads, the cold stablemondaiSDG among them, carved exactly their declarations -- the declarations are complete, the one run a departure, E45's) (FOUND 12-22 13:38, the same run lines) **Off-program work past its declared transient_load_bytes.**
   h3_text_encode: off_program_peak 23.4 MiB in 1,050 off-program allocations every run, declared 0; denoise_base
   56.2 MiB (40 allocations) on the first boot. Off-program work is a ModelLoader load inside the stage (build, pour,
   finish: model_loader.hpp's StageAllocationScope) or the MOSS bake's merge; the plan must declare its transient

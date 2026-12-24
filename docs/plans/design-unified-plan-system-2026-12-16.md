@@ -2463,6 +2463,13 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   guess (owner rule: no guessed sizes). Held OPEN with its trigger: the first VIDEO routed to an Ada card (a
   routing change, or an Ada card added to video) is planned with the term first -- the routing change carries
   (c5i)'s fix and its reading. Burrow id 45 resolved: sucrose.
+  DESIGN DECIDED 12-24 17:5x (for its trigger): the term is MEASURED, never sized by hand -- the streamed plan runs
+  one block's load_block on Meta under a load measure (MetaLoadMeasure, E42's mechanism: the Off phase's pool
+  growth) for the largest NVFP4 block, so u8 + the blocked scale + dequant_nvfp4_to_bf16's own temporaries are
+  counted as the card allocates them, and declares that beside the ring as the streamed plan's load term. Not
+  written now: the branch runs only where has_nvfp4_tensorcores is false (pre-Blackwell), glucose's two cards are
+  Blackwell and no Ada card is routed VIDEO, so neither the fix nor its reading can be exercised -- untested code
+  is not production-ready. Held OPEN on the trigger above.
 
 - [x] **E28** (CLOSED 12-24 16:3x: 0 template discards and no repeated not_prepared probe in every P3 reading of 12-23 20:00-12-24 15:13 (six builds)) (FOUND 12-20 05:13 on glucose, the P3 reading; FIX WRITTEN 12-20, built with E23's next build) **P3's
   measure mixed coverage probes' traces with jobs', so "traces settled" could not be read.** Evidence: the [plan]

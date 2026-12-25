@@ -5776,6 +5776,23 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**P3 READING 12-25 11:0x local (the window 09:31:06-10:58:16 on ed41c1ec, store cold from the new build id; ended by
+E45's traced prod window).**
+- GET /api/v1/plan, the window's last snapshot (10:50:36): settle 4,477 checks, 0 differences, 0 refusals, 0 errors.
+  Offsets 4,505, 0 errors. Failures 0. run_verify 150 answers, 0 misses, 0 unsettled.
+- Log: 0 discards, 0 [error], 0 undeclared, 0 overdrawn, 0 plan-proof, 0 commit refused. FIVE execution overdrafts,
+  all E45:
+  - 10:12:27, moss_dit_sample, cuda1 (read above);
+  - 10:46:52, 10:53:59, 10:56:15 and 10:56:56, all moss_text_encode on cuda0: 36.0, 87.3, 41.1 and 124.0 MB over.
+    Their growths were 185, 360, 268 and 426, against a baseline of 44-47; too-large 173/348/256/414 and live
+    179/354/190/420. Four in ten minutes on one card, each growing more than the last: something on cuda0 changed
+    near 10:46, and the traced window (10:58-) should catch the next.
+- Plan answers in the window (runs, full traces, template share, R3-sent): moss_dit_sample 932, 134, 86% (557);
+  moss_vae_decode 390, 123, 68%; moss_text_encode 230, 40, 83%; vae_decode 211, 124, 41%; moss_init_latent 92, 64,
+  30%; ltx_text_encode 60, 2, 97%; ltx_vae_decode 56, 24, 57%; rrdb 50, 50, 0%; moss_hires_encode 40, 40, 0%;
+  h3_dit_sample 40, 7, 82%; denoise_base 27, 12, 56%; ltx_connect 24, 2, 92%; ltx_dit_sample 18, 5, 72%.
+- Verdict: 0 discards and a clean settle. A cold store's first 1.5 h: traces not settled. Items 3, 4, 5, 8, 9, 11, 12
+  and P3 stay OPEN, and so does E45, now recurring on cuda0.
 **P3 READING 12-25 09:16 local (the window 07:28-09:14 on c771fe74, store cold from the new build id; closed early
 at 09:14:02 by E45's traced reproduction boot).**
 - GET /api/v1/plan, the last snapshot of the window (09:00:35 local): settle 4,260 checks, 0 differences, 0 refusals,

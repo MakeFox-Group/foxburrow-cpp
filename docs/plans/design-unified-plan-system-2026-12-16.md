@@ -5927,6 +5927,10 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     - NOTE ON THE TEXT ABOVE: E45's earlier entries quote the old line, "past a fitting block: ...". From 65558e1b
       the line reads "no block that size=N/MiB, past a block that size: ...", and the reuse-walk and pending-walk
       counting they describe is replaced by the census.
+  - AUDIT 2 (3faef7c1): no finding above NIT. Three NITs fixed in c771fe74: the cost comment no longer guesses a
+    microsecond figure, the header says the count expects no `cached`, and the design cost line gives 568.
+  - DEPLOYED 12-25 07:28:01 to glucose: c771fe74 (build id 5620a3797fc3ab81, MainPID 2128546). Rules check 0
+    failures. The P3 window restarts at 07:28 (the store is cold again: new build id).
   - WHAT THE NEXT OCCURRENCE WILL SAY: `live` means the run's live set outgrew the simulation's (a tensor freed
     later than the program says, or held by work on another lane); `uncached` means frees in transit
     (capture-deferred, or between free and index); `too-large` or `no block that size` means the pool's blocks

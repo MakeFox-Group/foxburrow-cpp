@@ -5206,7 +5206,7 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   hook's ownership match for split and unsplit cards; the ring's routing and hand-off). NITs kept: the boot's
   synchronize is a second proof (build_hadamard already waits) -- boot-only, kept as the constant's publication
   point; the stream guard spans the pin and the read -- harmless.
-- [ ] **E55** (FOUND 12-24 20:2x, E53's per-load diagnostic on the undisturbed run) **the LTX DiT loads outside any
+- [x] **E55** (CLOSED 12-24 20:55, proven below; its follow-on is E57) (FOUND 12-24 20:2x, E53's per-load diagnostic on the undisturbed run) **the LTX DiT loads outside any
   weight slot: 10.8 GB in 6,874 separate allocations, none on the fill stream, at a third of the plan's rate.**
   READING (build 26e62d46, 19:22-20:22, 128 [load] lines): six loads over 500 MiB under 4 GB/s, ALL the LTX DiT
   (`sulphur-2-ltx-2.3-distill-nvfp4`, 10,826 MiB): 2.30-3.89 GB/s, "copies 6874 (0 on a fill stream), ring wait
@@ -5266,7 +5266,7 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   by the plan's measured resident_weights_bytes (its streamed alternatives keep the projections on the host), and
   diffusion_text_model.cpp inline from the master's bytes; module_load.hpp's restore_slot_bytes sizes the restore
   path from the host master. Each moves to a declared layout once E55 has proven the mechanism on the LTX DiT.
-- [ ] **E56** (FOUND 12-24 20:4x, the same per-load reading) **a MOSS LoRA merge's stage plan prices a third of the
+- [x] **E56** (CLOSED 12-24 20:55, proven below; its open copy is E58) (FOUND 12-24 20:4x, the same per-load reading) **a MOSS LoRA merge's stage plan prices a third of the
   copies the merge makes.** READING: MOSS DiT loads of two shapes -- 5,163 MiB in 546 copies (all on the fill stream,
   4.5-12.6 GB/s: the slot) and 16,503-16,780 MiB in 2,226-4,194 copies, 546 on the fill stream, 2.7-8.9 GB/s, two
   of them (20:33:49, 20:34:49) with 2.9-3.7 s of ring wait while another load ran on the card. The large ones are
@@ -5295,6 +5295,20 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   the merge yet is priced with it, as the merge's scratch always was (a plan cannot know its lane); LOW -- Meta
   replays now record aten::empty_strided where they recorded aten::_to_copy for a host upload: the structure
   signatures are compared within one build only, and live / peak / allocated are unchanged (one allocation each).
+  PROVEN ON GLUCOSE 12-24 20:52 (build 1e53cd31 = 2d176625, deployed 20:50, full plan_rules_check PASSED): the
+  first two merging MOSS loads (one per card, at once) -- plan "merging=true ... h2d=16502.8 MiB", [load]
+  "LOAD_DIT 'mossImage_sft' in 2711ms (h2d 16502.8 MiB ...; copies 2226 (546 on a fill stream), ring wait 17 ms)"
+  and 2,798 ms on the other card: planned and measured equal to the tenth of a MiB (7,430.8 planned before). 0
+  [error]. CLOSED.
+- [ ] **E57** (OPENED 12-24 20:55, E55's follow-on) **the remaining resident loaders onto declared layouts.**
+  ltx_text.cpp sizes its slot by the plan's measured resident_weights_bytes (its streamed alternatives keep the two
+  projections on the host -- the declared layout must leave them out per alternative); diffusion_text_model.cpp
+  (MOSS's Qwen3 text) sizes inline from the master's bytes plus one alignment a parameter; module_load.hpp's
+  restore_slot_bytes sizes the restore path (MOSS DiT and VAE, Anima, embedders, upscalers) from the host master.
+  Each to a plan-declared layout through DeclaredWeightFill, validated after its load -- one sizing mechanism.
+- [ ] **E58** (OPENED 12-24 20:55, E56's open copy) **the merge re-uploads each source LoRA's whole `down` per chunk
+  of rows** (full_precision_rows runs per chunk; `down` [rank, in] depends only on the LoRA and the part). Priced
+  now (both sides count it); to measure its share of the merge's 11.3 GiB and hoist it to once per module and part.
   OPEN BESIDE IT: the run re-uploads a source LoRA's whole `down` matrix for every chunk of rows
   (full_precision_rows is called per chunk) -- counted on both sides now, so priced, but copies the merge need not
   make; measured once E56's reading gives the merge's bytes by part.

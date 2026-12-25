@@ -6075,6 +6075,34 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     later than the program says, or held by work on another lane); `uncached` means frees in transit
     (capture-deferred, or between free and index); `too-large` or `no block that size` means the pool's blocks
     were the wrong sizes (fragmentation the simulation did not have). Each names its fix.
+  - THE TRACED WINDOW CAUGHT NOTHING (10:58:16-13:58, 3 h, the watch ran on GNU grep and timed out at 13:58 silent):
+    0 execution overdrafts in 3 h of traced prod, against five in the 1.5 h before it on the same build. Ended at
+    13:58 (pruner stopped, glucose restarted untraced at 13:58:52; the traces were all pruned, none overdrew). The
+    trace's appends, one per allocation and free under the arena's lock, slow every allocation: that tracing hides
+    it says the late frees depend on timing -- a reference held for a while by something that runs beside the
+    stage's thread, not a fixed order in the stage's own code.
+  - WHERE IN THE RUN (read 14:0x from the four moss_text_encode [pool-growths] lines, 09:31 boot's log): each run's
+    4,889 allocations cut in twentieths, growths per twentieth -- 975.0#2 [28 8 1 1 0 0 0 0 0 0 | 11 16 16 16 16 11
+    13 16 17 16]; 1054.0#2 [28 9 2 2 1 0 1 1 1 1 | 25 34 33 33 33 27 30 33 34 33]; 1089.0#2 and 1097.0#2 the same
+    shape. The FIRST HALF of every run grows as a normal run does (its ~45 growths are there); from the midpoint on,
+    every layer grows, the same few sizes each time: in 975.0#2 past ordinal 2,445, 507,904 B x96, 253,952 x24,
+    262,144 x17, 126,976 x9 -- one 507,904 B growth every 31 or 34 allocations (2,496, 2,527, 2,561, 2,592, ...),
+    once a layer, the two counts the two layer kinds. So from the stack's midpoint each layer's 507,904 B block is
+    still held when the next layer asks for one. qwen35_encoder.cpp's encode holds nothing across layers (x, h,
+    update and the MLP's temporaries are each layer's own, run_blocks with no streamed session is plan_repeat), so
+    the holder is outside the encoder's code. The midpoint start, the steady once-a-layer rate and the timing
+    dependence fit a reference taken by another thread partway through and released later.
+  - THE NEXT TOOL (de2aa1df, WRITTEN 14:1x): each growth names its HOLDER, the live block the rule would have taken
+    had it been freed (the smallest live block within kPoolReuseRatio, the earliest of equal ones), by the ordinal of
+    the allocation that took it (PoolBlock::ordinal and its taker thread, set at each reuse and counted growth). The
+    holder's free is recorded (PrivatePool::holder_freed: its ordinal, the pool's ordinal at the free, `x` when a
+    thread other than its taker freed it, `c` when it was freed while the growth carved). [pool-growths] says
+    `ord:asked<holder` per growth, then `; holders freed: h>at[x|c]`, then `; unfreed at retirement N`. Its cost is a
+    word and a thread id a block and one comparison a census entry, with no I/O, so unlike the trace it should not
+    change the timing. The next overdraft then says which allocation is held (its ordinal places it in the layer
+    body), how long, and whether another thread freed it. pool_replay.py --growths prints the same holders from a
+    trace (checked on the i2v repro trace: 24 growths, 10 holders, all freed), so a traced twin can be compared
+    line for line. Build, audit and glucose deploy follow.
 **P3 READING 12-24 23:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 0.5 h, store cold).** GET
 /api/v1/plan: settle_checks 1,215, differences 0, refusals 0, errors 0; offset_checks 1,225, offset_errors 0;
 failures 0; run_verify 6 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 execution

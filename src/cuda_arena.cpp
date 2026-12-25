@@ -3026,13 +3026,17 @@ struct Arena::StageRegion {
     // (the first conflict, else the first unplanned allocation (9h'): the site placed and the live sub-span its
     //  range met)
     std::string first_conflict;
-    // (E35) what set the off-program peak: the weight tenant of the load allocating when the class reached it
-    // (fb::WeightTenantScope: a ModelLoader's component -- the MOSS merge inside the DiT's load is the DiT's; none
-    // for work outside any load, the merged DiT's publication), the allocation's lifetime and its size -- said on an
-    // undeclared run's report, so each undeclared allocation is named, never guessed
-    std::string off_program_by;
-    std::array<void*, 48> off_program_frames{};   // (the same allocation's native callers: ::backtrace, raw)
-    int off_program_depth = 0;
+    // (E35, E59) what took a declared class -- the off-program one, the kept one -- past its term: the weight tenant
+    // of the load allocating then (fb::WeightTenantScope: a ModelLoader's component -- the MOSS merge inside the
+    // DiT's load is the DiT's; none for work outside any load), the allocation's lifetime, its ask and the block
+    // carved for it, the class's carve against its term -- said on an undeclared run's report, so each undeclared
+    // allocation is named, never guessed
+    struct PastTerm {
+        std::string by;
+        std::array<void*, 48> frames{};   // (the same allocation's native callers: ::backtrace, raw)
+        int depth = 0;
+    };
+    PastTerm off_program_past, kept_past;
     Span span{};                     // the region block (empty: not made yet)
     cudaStream_t stream = nullptr;   // its stream: the first matched allocation's (the null stream is one)
     bool stream_set = false;
@@ -3129,7 +3133,7 @@ struct Arena::StageRegion {
     // as the arena aligns an ask, 512); each off-program phase carves what its own load measure's pool grows
     // (MetaLoadMeasure::held; a stage's several loads add up, each its own pool); the run-only class is the
     // residual's measure, and a run proves its variant only with none (region_verdict).
-    void note_pool_block(std::uintptr_t base, std::size_t held, PoolClass kind) noexcept {
+    void note_pool_block(std::uintptr_t base, std::size_t held, std::size_t asked, PoolClass kind) noexcept {
         try {
             block_class[base] = Carver{kind};
         } catch (...) {
@@ -3142,20 +3146,24 @@ struct Arena::StageRegion {
                    : kind == PoolClass::Input ? counts.input_peak_bytes
                    : kind == PoolClass::Off   ? counts.off_program_peak_bytes
                                               : counts.run_only_peak_bytes;
-        // (said only for a peak past the plan's declared off-program term -- the only one a report prints: no
-        //  string, no unwinding under the lock for work the plan declared)
-        if (kind == PoolClass::Off && carved > peak && carved > cursor->terms().off_program) {
+        // (said only for a peak past a declared term -- off-program or kept, the two a report prints: no string,
+        //  no unwinding under the lock for work the plan declared)
+        const bool declared_class = kind == PoolClass::Off || kind == PoolClass::Kept;
+        const auto term = kind == PoolClass::Off ? cursor->terms().off_program : cursor->terms().kept;
+        if (declared_class && carved > peak && carved > term) {
+            auto& past = kind == PoolClass::Off ? off_program_past : kept_past;
             try {
                 const auto& tenant = fb::WeightTenantScope::current();
-                off_program_by = fmt::format("{} lifetime={} {:.2f} MiB",
-                                             tenant.empty() ? std::string_view("no load's tenant")
-                                                            : std::string_view(tenant),
-                                             fb::lifetime_name(fb::LifetimeScope::current()),
-                                             static_cast<double>(held) / 1048576.0);
+                past.by = fmt::format("{} lifetime={} asked {:.2f} MiB, carved {:.2f} MiB; the class {:.2f} of "
+                                      "{:.2f} MiB",
+                                      tenant.empty() ? std::string_view("no load's tenant") : std::string_view(tenant),
+                                      fb::lifetime_name(fb::LifetimeScope::current()),
+                                      static_cast<double>(asked) / 1048576.0, static_cast<double>(held) / 1048576.0,
+                                      static_cast<double>(carved) / 1048576.0, static_cast<double>(term) / 1048576.0);
             } catch (...) {}
             // (the callers of the allocation that raised the peak, as the run trace takes them: ::backtrace under the
             //  lock, primed at startup in every configuration, resolved after it)
-            off_program_depth = ::backtrace(off_program_frames.data(), static_cast<int>(off_program_frames.size()));
+            past.depth = ::backtrace(past.frames.data(), static_cast<int>(past.frames.size()));
         }
         peak = std::max<std::uint64_t>(peak, carved);
     }
@@ -3290,14 +3298,17 @@ void Arena::log_region_reports_(std::vector<RegionReport> reports) noexcept {
             std::string callers;
             bool unresolved = false;
             try {
-                for (const auto address : report.callers) callers += " " + return_address_text(address);
+                for (const auto& list : report.callers) {
+                    std::string text;
+                    for (const auto address : list.addresses) text += " " + return_address_text(address);
+                    if (!text.empty()) callers += std::string(" ") + list.label + "=[" + text.substr(1) + "]";
+                }
             } catch (...) {
                 unresolved = true;   // (no allocation in the handler: said below, in the line's own try)
             }
             try {
                 if (unresolved) callers = " (callers unresolved)";
-                const auto line = callers.empty() ? report.line
-                                                  : report.line + " off_program_callers=[" + callers.substr(1) + "]";
+                const auto line = report.line + callers;
                 if (report.error) spdlog::error("{}", line);
                 else spdlog::info("{}", line);
             } catch (...) {}
@@ -3460,11 +3471,15 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                                                                   r.overdraft_end > r.overdraft_at));
     r.cursor->note_region_closed();
     try {
-        // (an undeclared off-program peak's callers, as raw addresses: resolved when the report is said)
-        std::vector<std::uintptr_t> callers;
-        if (c.off_program_peak_bytes > terms.off_program)
-            for (int i = 0; i < r.off_program_depth; ++i)
-                callers.push_back(reinterpret_cast<std::uintptr_t>(r.off_program_frames[static_cast<std::size_t>(i)]));
+        // (an undeclared class's callers, as raw addresses, by the class: resolved when the report is said)
+        std::vector<RegionReport::Callers> callers;
+        const auto past_callers = [&](const char* label, const StageRegion::PastTerm& past) {
+            auto& list = callers.emplace_back(RegionReport::Callers{label, {}});
+            for (int i = 0; i < past.depth; ++i)
+                list.addresses.push_back(reinterpret_cast<std::uintptr_t>(past.frames[static_cast<std::size_t>(i)]));
+        };
+        if (c.off_program_peak_bytes > terms.off_program) past_callers("off_program_callers", r.off_program_past);
+        if (c.kept_peak_bytes > terms.kept) past_callers("kept_callers", r.kept_past);
         foxburrow::plan::record_stage_run(r.family, r.op, c);
         foxburrow::plan::record_kept_run(*r.cursor, c, r.failed);
         return {fmt::format("[plan-offsets-run] dev={} family={} op={} region_mib={:.1f} matched={} to_end={} "
@@ -3495,8 +3510,12 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             static_cast<double>(c.off_released_bytes) / 1048576.0, c.off_live_at_program,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict +
                             (c.off_program_peak_bytes > terms.off_program
-                                 ? " off_program_by=[" + (r.off_program_by.empty() ? std::string("unattributed")
-                                                                                   : r.off_program_by) + "]"
+                                 ? " off_program_by=[" + (r.off_program_past.by.empty() ? std::string("unattributed")
+                                                                                        : r.off_program_past.by) + "]"
+                                 : std::string()) +
+                            (c.kept_peak_bytes > terms.kept
+                                 ? " kept_by=[" + (r.kept_past.by.empty() ? std::string("unattributed")
+                                                                          : r.kept_past.by) + "]"
                                  : std::string()),
                 // (a conflict -- a range past the region's end, or one the placed site's own earlier instance
                 //  holds (9h''), or another site's whose unmatch could not be made -- is a served region's defect
@@ -4665,7 +4684,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                  foxburrow::plan::StageAllocationScope::current() ==
                                      foxburrow::plan::StageAllocation::OffProgram;
                 if (off || !shadow_place_locked_(*pool.region, pool.region, s.base))
-                    pool.region->note_pool_block(s.base, s.bytes, t_pool_class);
+                    pool.region->note_pool_block(s.base, s.bytes, bytes, t_pool_class);
                 else
                     pool.region->block_class.erase(s.base);   // (a measured placement's: no earlier block's class)
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)

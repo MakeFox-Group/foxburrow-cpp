@@ -2,6 +2,8 @@
 
 #include "foxburrow/plan_trace.hpp"   // PlanTracePause: a measured load is never a stage program's
 
+#include <ATen/ATen.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -109,6 +111,8 @@ public:
     std::size_t peak_bytes() const noexcept;
     std::size_t allocation_count() const noexcept;
     std::size_t allocated_bytes() const noexcept;
+    // The host-to-device bytes the traced work uploads (meta_upload): what the run copies across the link.
+    std::size_t uploaded_bytes() const noexcept;
     std::size_t graph_pool_bytes() const noexcept;
     // E42: from here on (before the first allocation, or it throws) run under a load's Weights lifetime and record,
     // in order, the allocations a stage's execution pool would serve (the Transient and Workspace lifetimes the work
@@ -140,7 +144,7 @@ private:
 // later 7.8 MiB request could take -- and a served run overdrew by 5.1 MB). A plain restore
 // (restore_module_from_host) makes none -- it binds and copies in place.
 struct MetaLoadMeasure {
-    std::size_t live = 0, allocated = 0, held = 0;
+    std::size_t live = 0, allocated = 0, held = 0, uploaded = 0;
     std::size_t transient() const noexcept { return held; }
 };
 template <class Load>
@@ -149,8 +153,14 @@ MetaLoadMeasure measure_meta_load(Load&& load) {
     MetaAllocationTraceScope scope(512);
     scope.record_sequence();
     std::forward<Load>(load)();
-    return {scope.live_bytes(), scope.allocated_bytes(), scope.pooled_bytes()};
+    return {scope.live_bytes(), scope.allocated_bytes(), scope.pooled_bytes(), scope.uploaded_bytes()};
 }
+// An upload replayed on Meta: the device tensor the run's copy makes (`sizes`, `options`' dtype), counted in the
+// active trace's uploaded bytes (none outside a trace, or under a MetaAllocationTracePause). Every Meta stand-in for
+// a host-to-device copy is this, so a plan prices the copies its replay makes.
+at::Tensor meta_upload(at::IntArrayRef sizes, const at::TensorOptions& options);
+// A host tensor's upload replayed on Meta, laid out as transfer_prepared_tensor's copy is (its strides when dense).
+at::Tensor meta_upload(const at::Tensor& source);
 // Descriptor-only library queries allocate Meta descriptors, not GPU storage.
 class MetaAllocationTracePause {
 public:

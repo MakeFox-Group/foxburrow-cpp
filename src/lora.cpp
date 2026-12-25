@@ -64,6 +64,7 @@ namespace foxburrow {
 struct MetaAllocationTraceState {
     std::uint64_t serial = 0;   // MetaAllocationTraceScope::serial
     std::size_t alignment = 1, allocations = 0, allocated = 0;
+    std::size_t uploaded = 0;   // (meta_upload's: the copies the run makes across the link)
     plan::PoolSimulation pool;   // live, peak and the best-fit graph pool (the one simulation)
     // E42: the allocations a stage's execution pool would serve -- made under the Transient or Workspace lifetime,
     // as the arena routes them -- and their frees, in order, when asked (MetaAllocationTraceScope::record_sequence):
@@ -1414,6 +1415,19 @@ std::size_t MetaAllocationTraceScope::live_bytes() const noexcept { return state
 std::size_t MetaAllocationTraceScope::peak_bytes() const noexcept { return state_->pool.peak(); }
 std::size_t MetaAllocationTraceScope::allocation_count() const noexcept { return state_->allocations; }
 std::size_t MetaAllocationTraceScope::allocated_bytes() const noexcept { return state_->allocated; }
+std::size_t MetaAllocationTraceScope::uploaded_bytes() const noexcept { return state_->uploaded; }
+at::Tensor meta_upload(at::IntArrayRef sizes, const at::TensorOptions& options) {
+    auto tensor = at::empty(sizes, options.device(at::kMeta));
+    if (active_meta_trace) active_meta_trace->uploaded += tensor.nbytes();
+    return tensor;
+}
+at::Tensor meta_upload(const at::Tensor& source) {
+    const auto options = source.options().device(at::kMeta);
+    auto tensor = source.is_non_overlapping_and_dense() ? at::empty_strided(source.sizes(), source.strides(), options)
+                                                        : at::empty(source.sizes(), options);
+    if (active_meta_trace) active_meta_trace->uploaded += tensor.nbytes();
+    return tensor;
+}
 
 std::size_t MetaAllocationTraceScope::graph_pool_bytes() const noexcept { return state_->pool.pool(); }
 void MetaAllocationTraceScope::record_sequence() {

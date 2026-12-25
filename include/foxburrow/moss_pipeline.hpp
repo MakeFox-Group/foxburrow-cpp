@@ -234,9 +234,10 @@ struct MossHostPlan {
     ContentKey key, clean_key;
     std::size_t destination_bytes = 0, peak_bytes = 0;
     // The LoRA stack merged into the DiT (moss_bakes_dit_loras): the factors the
-    // merge reads, and the card scratch of the merge: merge_dit replayed on Meta in one load measure (E43).
+    // merge reads, and the card scratch of the merge: merge_dit replayed on Meta in one load measure (E43) -- and
+    // what that replay uploads (the full-precision rows, the source LoRAs' pairs, the factors: E56).
     std::optional<LoraFactorPlan> bake;
-    std::size_t device_bytes = 0;
+    std::size_t device_bytes = 0, h2d_bytes = 0;
 };
 // Whether a request's DiT LoRAs are merged into its DiT (a baked master, one
 // per stack, the size of the clean one on the card) rather than applied as

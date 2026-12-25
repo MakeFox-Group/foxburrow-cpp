@@ -10,6 +10,7 @@
 #include "foxburrow/resource_liveness.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/io_meter.hpp"   // pin/D2H phase accounting
+#include "foxburrow/meta_allocation_trace.hpp"   // meta_upload: an upload replayed on Meta
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAEvent.h>
@@ -103,6 +104,8 @@ void copy_one(torch::Tensor& dst,
 
 torch::Tensor transfer_prepared_tensor(const torch::Tensor& source, torch::Device device) {
     if (!source.defined()) return {};
+    // (a host tensor uploaded on Meta: the replay's stand-in, counted as the run's copy)
+    if (device.is_meta() && source.device().is_cpu()) return meta_upload(source);
     if (source.device() == device) return source;
     if (source.device().is_cuda() && device.is_cpu()) {
         const bool dense = source.is_non_overlapping_and_dense();

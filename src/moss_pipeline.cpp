@@ -866,7 +866,7 @@ torch::Tensor full_precision_rows(const MossFullPrecisionFiles& full, const std:
     const auto stored_dtype = safetensors_dtype_to_torch(entry->dtype);
     torch::Tensor rows;
     if (meta) {
-        rows = torch::empty({n, in}, torch::TensorOptions().device(device).dtype(stored_dtype)).to(torch::kFloat32);
+        rows = meta_upload({n, in}, torch::TensorOptions().dtype(stored_dtype)).to(torch::kFloat32);
     } else {
         if (!full.weights) throw std::logic_error("MOSS LoRA bake: the full-precision source was not read");
         const auto& stored = full.weights->materialize_ready(key, stored_dtype);
@@ -889,10 +889,10 @@ torch::Tensor full_precision_rows(const MossFullPrecisionFiles& full, const std:
             if (meta) {
                 // (as the run makes them: uploaded as stored, then at fp32)
                 const auto stored = [&](const auto& entry) {
-                    return torch::TensorOptions().device(device).dtype(safetensors_dtype_to_torch(entry->dtype));
+                    return torch::TensorOptions().dtype(safetensors_dtype_to_torch(entry->dtype));
                 };
-                down = torch::empty({rank, in}, stored(down_entry)).to(torch::kFloat32);
-                up = torch::empty({hi - lo, rank}, stored(up_entry)).to(torch::kFloat32);
+                down = meta_upload({rank, in}, stored(down_entry)).to(torch::kFloat32);
+                up = meta_upload({hi - lo, rank}, stored(up_entry)).to(torch::kFloat32);
             } else {
                 auto& file = *full.loras.at(index);
                 const auto down_key = part.stem + ".lora_down.weight", up_key = part.stem + ".lora_up.weight";
@@ -920,10 +920,9 @@ void merge_module(nn::LinearImpl& linear, const MossBakeModule& m,
                   const std::vector<const PreparedLoraFactor*>& records, const MossFullPrecisionFiles* full,
                   torch::Device device) {
     // (a factor uploaded: a new allocation of its shape and dtype, on Meta as on the card -- a planning replay's
-    //  factors are Meta already, where .to would allocate nothing, E43)
+    //  factors are Meta already, where .to would allocate nothing, E43 -- and on Meta a counted upload)
     const auto up = [&](const torch::Tensor& t) {
-        return device.is_meta() ? torch::empty(fb::weight_sizes(t), t.options().device(device))
-                                : transfer_prepared_tensor(t, device);
+        return device.is_meta() ? meta_upload(fb::weight_sizes(t), t.options()) : transfer_prepared_tensor(t, device);
     };
     torch::Tensor bias;
     if (m.bias) {
@@ -1259,11 +1258,13 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
             return lora_factor_plan_meta_records(*plan.bake);
         }();
         const MossFullPrecisionFiles full{prepared.moss_full_precision, nullptr, {}};
-        plan.device_bytes = measure_meta_load([&] {
+        const auto merge = measure_meta_load([&] {
             const fb::LifetimeScope scratch(fb::Lifetime::Transient);
             // (*shape's merged modules are in the file's layout: moss_bake_modules bound them above)
             merge_dit(*shape, records, modules, &full, torch::kMeta);
-        }).transient();
+        });
+        plan.device_bytes = merge.transient();
+        plan.h2d_bytes = merge.uploaded;
     }
     if (plan.destination_bytes) plan.destination_bytes = checked_resource_add(plan.destination_bytes, kBakePlacement);
     plan.peak_bytes = plan.destination_bytes;
@@ -2554,11 +2555,11 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
             plan.resident_weights_bytes = dit_resident;
             plan.initial_h2d_bytes = dit_upload;
             plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes, dit_transient);
-            if (factors) {
-                // Factors upload per stage, to fold on the card at run time or
-                // to merge as the DiT loads: the replay's trace prices the fold's
-                // device bytes (the merge's are added below); only the copy is
-                // declared here.
+            if (factors && !merging) {
+                // Factors upload per stage to fold on the card at run time: the
+                // replay's trace prices the fold's device bytes; only the copy is
+                // declared here. (A merge's uploads, the factors among them, are
+                // its replay's, declared below.)
                 for (const auto& record : factors->records)
                     for (const auto& tensor : {record.A, record.B, record.D, record.bias_delta})
                         if (tensor.defined())
@@ -2652,9 +2653,14 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         // run it unfunded: E35.) Summed beside the pool, as every family's load
         // transient is: the merge's scratch retires at the first forward (the arena's load-phase release, E36), so
         // the true peak is the larger of the two -- funding by phase, for every family's loads at once, is E36.
-        if (merging)
+        if (merging) {
             draft.plan.transient_load_bytes =
                 checked_resource_add(draft.plan.transient_load_bytes, pending_bake->plan.device_bytes);
+            // (the copies the merge makes as the DiT loads: E56 -- it priced only the factors, ~2 GiB, against
+            //  16 GiB measured with the full-precision rows)
+            draft.plan.initial_h2d_bytes =
+                checked_resource_add(draft.plan.initial_h2d_bytes, pending_bake->plan.h2d_bytes);
+        }
         if (denoise) {
             const auto replayed = pipeline.impl_->dit->metadata_forward_count;
             if (!replayed) throw std::logic_error("MOSS metadata sampling executed no forwards");

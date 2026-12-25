@@ -3606,7 +3606,9 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                     if (p.off_arms_dropped != 0)
                         refused += fmt::format("; load-release arms dropped={}", p.off_arms_dropped);
                     // (E45: an overdrawn stage's growths in order, `ordinal:bytes`, for its traced twin's replay)
-                    if (!p.growth_at.empty() && space_.execution_overdraft(owner) != 0) {
+                    // (one entry a growth: a stage's pool grows tens to hundreds of times, ~20 bytes an entry, and
+                    //  the line is said only for a stage that overdrew)
+                    if ((!p.growth_at.empty() || p.growth_at_lost) && space_.execution_overdraft(owner) != 0) {
                         std::string at;
                         for (const auto& [ordinal, bytes] : p.growth_at) at += fmt::format(" {}:{}", ordinal, bytes);
                         queue_region_report_locked_({fmt::format("[pool-growths] dev={} owner={} allocations={} "
@@ -3797,7 +3799,9 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
                                                  r.trace_where.body, r.trace_where.op));
             pool.region->trace_match = false;
         }
-        // (E45: a growth says so, last of its lines -- readers that walk an allocation's `o`/`c`/`m` lines stop here)
+        // (E45: a growth says so, last of its lines -- readers that walk an allocation's `o`/`c`/`m` lines stop here.
+        //  At the cap it is not written, and a failed push is lost with the rest of the line's work: a trace at the
+        //  cap is refused by pool_replay.py, and [pool-growths] counts every growth whatever the trace kept)
         if (grew && pool.run_trace.size() < foxburrow::kRunTraceMaxLines) pool.run_trace.push_back("g");
     } catch (...) {}
 }
@@ -4727,7 +4731,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
-            note_run_allocation_locked_(pool, align_up(bytes), s, walked, true);
+            // (a region's own block is no growth past the cache -- the count below skips it too -- so no `g`)
+            note_run_allocation_locked_(pool, align_up(bytes), s, walked, !making);
         } catch (...) {
             // (a class filed for it goes with it: its carved bytes stay counted, overstated, never under)
             if (pool.region) pool.region->block_class.erase(s.base);

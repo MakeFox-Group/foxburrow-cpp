@@ -6,8 +6,8 @@ at most kPoolReuseRatio times it; the smallest such block; never split; otherwis
 
 The run trace (plan_trace_dir: <stage>.cuda<N>.run.trace, written by Arena::note_run_allocation_locked_ and
 note_run_free_locked_) has `a<asked>/<block bytes>` per allocation, numbered from 1 in order, a `g` line last among
-an allocation's lines when the pool grew for it (from c771fe74's successor; a growth's block may be granule-rounded
-past the ask, so the bytes alone cannot tell it from a larger block reused), and `f<n>` when allocation n is freed.
+an allocation's lines when the pool grew for it (from bf2eca39; a growth's block may be granule-rounded past the ask,
+so the bytes alone cannot tell it from a larger block reused), and `f<n>` when allocation n is freed.
 The file is appended at every retirement: this replays the LAST segment (the last `T`) and prints the segment count
 and that segment's `H` line, so the run can be matched with its [pool-refusals] / [pool-growths] lines.
 
@@ -21,7 +21,9 @@ line, its block bytes):
     run's frees in another order than the plan's), not the allocator's;
   - the FIRST departure names the allocation where the real pool left the rule: read that allocation's neighbourhood
     (its `o`/`c` lines) for the cause. After a departure the replay takes the real pool's choice (resynchronised),
-    so each later departure counted is one of its own, not the first one's echo.
+    so later departures are counted against the real pool's choices; the resync cannot always restore the real free
+    list (a real block the replay holds live is not taken from it), so a later departure MAY still be an echo, and
+    only the first is evidence on its own.
 A trace without `g` lines (written before them) can only be compared by block size: a granule-rounded growth then
 reads as a departure, said as ambiguous.
 
@@ -48,7 +50,7 @@ ap.add_argument('--shadow', action='store_true',
                 help='assert the stage\'s region did not serve (its [plan-offsets-run] says served=0); required')
 ap.add_argument('--ratio', type=int, default=RATIO, help='kPoolReuseRatio (pool_simulation.hpp)')
 ap.add_argument('--growths', action='store_true',
-                help='print the real pool\'s growths as `ordinal:bytes`, the [pool-growths] line\'s form')
+                help='print the real pool\'s growths as `ordinal:asked bytes`, the [pool-growths] line\'s form')
 a = ap.parse_args()
 if not a.shadow:
     sys.exit('pass --shadow once the stage\'s [plan-offsets-run] line says served=0: a served region\'s sub-spans '
@@ -121,13 +123,14 @@ for kind, k in events:
     # (the real pool's choice, which the replay follows from here: resynchronised)
     if grew:
         real_pool += block
-        real_growths.append((k, block))
+        real_growths.append((k, asked))   # ([pool-growths] says the ask, as the arena's growth_at keeps it)
     else:
         j = bisect.bisect_left(free, block)
         if j < len(free) and free[j] == block:
             free.pop(j)
         else:
-            departures.append((k, asked, block, grew, 'a block the replay does not hold'))
+            if not departs:
+                departures.append((k, asked, block, grew, 'a block the replay does not hold'))
     held[k] = block
     live += block
     peak = max(peak, live)
@@ -139,7 +142,8 @@ print(f'allocations {n}, never freed {len(held)} ({mib(sum(held.values())):.1f} 
 if unknown_frees:
     print(f'WARNING: {unknown_frees} free(s) named no held allocation: the numbering or the trace is not the writer\'s')
 print(f'real pool: {real_pool} B ({mib(real_pool):.1f} MiB), growths {len(real_growths)}, live peak {mib(peak):.1f} '
-      f'MiB; the rule\'s own growth bytes up to each departure, summed: {mib(rule_pool):.1f} MiB')
+      f'MiB; the rule\'s growth bytes at its own choices (each allocation from the resynchronised state), summed: '
+      f'{mib(rule_pool):.1f} MiB')
 if not departures:
     print('no departure: every allocation\'s real choice is the rule\'s -- the real pool followed the rule on this '
           'sequence')

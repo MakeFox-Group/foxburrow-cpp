@@ -1816,17 +1816,20 @@ private:
         //  Each growth names its HOLDER too: the live block the reuse rule would have taken had it been freed (the
         //  smallest live block that holds the request within the rule's ratio, the earliest of equal ones), by the
         //  ordinal of the allocation that took it -- the tensor whose free came later than the plan's. A holder's
-        //  free is recorded (`holder_freed`: its ordinal, the pool's ordinal at the free, and its mark: 'x' when
-        //  another thread than its taker freed it, 'c' when it was freed while the growth carved, the arena's lock
-        //  dropped), so a late free reads as how late and from where; a holder never freed before the retirement is
-        //  one the stage still held at its end.
+        //  free is recorded once (`holder_freed`: its ordinal, the pool's ordinal at the free, and its mark: 'x' when
+        //  another thread than its taker freed it; 'c' when it was no longer the live holder when the growth
+        //  committed -- freed, or freed and taken again, while serve() had dropped the arena's lock -- and its
+        //  ordinal is then the growth's own, the free somewhere in the carve), so a late free reads as how late and
+        //  from where; a holder never freed before the retirement is one the stage still held at its end. (A block
+        //  another thread's growth is carving has no ordinal until that growth commits, so a census in that window
+        //  passes it over and may name a larger holder or none: diagnostic noise, one pool's threads only.)
         //  `growth_at_lost`: a growth or free whose record could not be kept, so the lists are incomplete and say so.)
         struct GrowthAt {
             std::size_t ordinal = 0, asked = 0, holder = 0;   // (holder 0: no live block held the request)
         };
         struct HolderFree {
             std::size_t holder = 0, at = 0;
-            char mark = 0;   // (0: freed by its taker's thread; 'x': by another; 'c': during the growth's carve)
+            char mark = 0;   // (0: freed by its taker's thread; 'x': by another; 'c': gone at the growth's commit)
         };
         std::size_t allocations = 0;
         std::vector<GrowthAt> growth_at;

@@ -3607,8 +3607,9 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                         refused += fmt::format("; load-release arms dropped={}", p.off_arms_dropped);
                     // (E45: an overdrawn stage's growths in order, `ordinal:bytes`, `<holder` after a growth that
                     //  passed a live block (its holder's ordinal), for its traced twin's replay; then the holders'
-                    //  frees, `holder>ordinal at its free` with its mark (`x`: another thread freed it; `c`: freed
-                    //  during the growth's carve), and the holders still unfreed at the retirement)
+                    //  frees, `holder>ordinal at its free` with its mark (`x`: another thread freed it; `c`: gone at
+                    //  the growth's commit, the ordinal the growth's), and the holders still unfreed at the
+                    //  retirement)
                     // (one entry a growth: a stage's pool grows tens to hundreds of times, ~25 bytes an entry, and
                     //  the line is said only for a stage that overdrew)
                     if ((!p.growth_at.empty() || p.growth_at_lost) && space_.execution_overdraft(owner) != 0) {
@@ -3621,14 +3622,15 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                                 holders.insert(g.holder);
                             }
                         }
-                        if (!holders.empty()) at += "; holders freed:";
+                        if (!holders.empty())
+                            at += p.holder_freed.empty() ? "; holders freed: none" : "; holders freed:";
                         for (const auto& f : p.holder_freed) {
                             at += fmt::format(" {}>{}", f.holder, f.at);
                             if (f.mark != 0) at += f.mark;
                             freed.insert(f.holder);
                         }
-                        std::size_t unfreed = 0;
-                        for (const auto h : holders) unfreed += freed.count(h) == 0;
+                        const auto unfreed = std::count_if(holders.begin(), holders.end(),
+                                                           [&](std::size_t h) { return freed.count(h) == 0; });
                         if (!holders.empty()) at += fmt::format("; unfreed at retirement {}", unfreed);
                         queue_region_report_locked_({fmt::format("[pool-growths] dev={} owner={} allocations={} "
                                                                  "growths={}{}:{}", device_, owner, p.allocations,
@@ -4893,7 +4895,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     if (h != pool_blocks_.end() && h->second.pool == pool_id && h->second.live &&
                         h->second.ordinal == holder_ordinal)
                         h->second.holder = true;
-                    else
+                    else if (std::none_of(pool.holder_freed.begin(), pool.holder_freed.end(),
+                                          [&](const PrivatePool::HolderFree& f) { return f.holder == holder_ordinal; }))
+                        // (once: another thread's growth may have named it and recorded its free already)
                         pool.holder_freed.push_back(PrivatePool::HolderFree{holder_ordinal, pool.allocations, 'c'});
                 }
             } catch (...) {

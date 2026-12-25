@@ -173,6 +173,8 @@ if ambiguous:
     print(f'{ambiguous} allocation(s) ambiguous without growth lines (a larger block where the rule grew)')
 if a.growths:
     named = {h for _, _, h in real_growths if h}
+    # (each holder's free recorded once: holder_freed takes a member of `holders` and discards it, so it is a subset
+    #  of `named` with no repeats, and the difference is the holders never freed)
     print('growths:' + ''.join(f' {k}:{b}' + (f'<{h}' if h else '') for k, b, h in real_growths) +
-          ('; holders freed:' + ''.join(f' {h}>{at}' for h, at in holder_freed) +
+          ('; holders freed:' + (''.join(f' {h}>{at}' for h, at in holder_freed) or ' none') +
            f'; unfreed at retirement {len(named) - len(holder_freed)}' if named else ''))

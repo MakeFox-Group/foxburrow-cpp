@@ -1809,6 +1809,14 @@ private:
         //  block apart)
         std::size_t growths = 0, growth_bytes = 0, bare_growths = 0, bare_bytes = 0;
         std::array<std::size_t, kBlockRefusals> refused_growths{}, refused_bytes{};
+        // (E45: the execution pool's allocations counted in order -- a reuse and a growth each, a served region's
+        //  sub-span none: the run trace's numbering for a stage whose region did not serve -- and each growth's
+        //  ordinal and bytes, said at its retirement when the stage overdrew ([pool-growths]), to set beside a traced
+        //  twin's pool_replay.py --growths: the first growth that differs is where the run left its twin.
+        //  `growth_at_lost`: a growth whose record could not be kept, so the list is incomplete and says so.)
+        std::size_t allocations = 0;
+        std::vector<std::pair<std::size_t, std::size_t>> growth_at;
+        bool growth_at_lost = false;
         std::set<std::uintptr_t> blocks;
         // (E36) the pool's load-phase blocks (PoolBlock::off_phase), and the threads ARMED -- one of whose blocks
         // was carved or cached since that thread's last release pass: an armed thread's next program allocation
@@ -1858,7 +1866,10 @@ private:
     // (E23's run trace: one allocation or free of an execution pool, recorded when the trace is on)
     // (`program`: an allocation Arena::allocate's region branch walked -- on the stage's thread, the region live --
     //  which may carry the cursor's pending match line; any other leaves it pending for the stage's own allocation)
-    void note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span, bool program) noexcept;
+    // (`grew`: the pool grew for it, a `g` line after its own -- a growth's block may be granule-rounded past the ask,
+    //  so the block bytes alone cannot tell a growth from a larger block reused: pool_replay.py, E45)
+    void note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span, bool program,
+                                     bool grew) noexcept;
     void note_run_free_locked_(PrivatePool& pool, std::uintptr_t base) noexcept;
     // An allocation recorded and then unwound before any tensor had it: its line and index entry taken back.
     void unnote_run_allocation_locked_(PrivatePool& pool, std::uintptr_t base) noexcept;

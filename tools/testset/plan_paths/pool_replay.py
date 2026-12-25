@@ -5,25 +5,32 @@ The rule (pool_simulation.hpp, PoolSimulation::allocate): a freed block serves a
 at most kPoolReuseRatio times it; the smallest such block; never split; otherwise the pool grows by the request.
 
 The run trace (plan_trace_dir: <stage>.cuda<N>.run.trace, written by Arena::note_run_allocation_locked_ and
-note_run_free_locked_) has `a<asked>/<block bytes>` per allocation, numbered from 1 in order, and `f<n>` when
-allocation n is freed. The file is appended at every retirement: this replays its LAST segment (the last `T`), and
-prints the segment count and its `H` line so the run can be matched with its [pool-refusals] line.
+note_run_free_locked_) has `a<asked>/<block bytes>` per allocation, numbered from 1 in order, a `g` line last among
+an allocation's lines when the pool grew for it (from c771fe74's successor; a growth's block may be granule-rounded
+past the ask, so the bytes alone cannot tell it from a larger block reused), and `f<n>` when allocation n is freed.
+The file is appended at every retirement: this replays the LAST segment (the last `T`) and prints the segment count
+and that segment's `H` line, so the run can be matched with its [pool-refusals] / [pool-growths] lines.
 
-What the replay is: the rule applied with immediate, perfect frees -- every freed block back in the cache at its
-`f` line. The real pool departs from that when a free is deferred (stream events: pending, another stream's, not
-yet ready), a block is quarantined or retiring, a block of another class sits beside a region (E42), a load phase's
-blocks are given back (E36), or a cache is drained; none of these leaves a line. So the replay is a LOWER BOUND on
-the real pool's growth, and it is exact only where none of them happened. The per-allocation comparison says where:
-at each allocation the block the rule chooses is set beside the block the real pool used (the logged block bytes).
-  - every allocation agrees: the real pool followed the rule on this run's sequence; a gap to the plan is the
-    sequence's (the run's frees in another order than the plan's), not the allocator's;
-  - the first disagreement names the allocation where the real pool left the rule (it grew where the rule reused,
-    or took another block): read that allocation's neighbourhood (its `o`/`c` lines) for the cause.
+What the replay is: the rule applied with immediate, perfect frees -- every freed block back in the cache at its `f`
+line (the user's free, not the cache's return). The real pool departs from that when a free is deferred (stream
+events: pending, another stream's, not yet ready), a block is quarantined or retiring, a block of another class sits
+beside a region (E42), a load phase's blocks are given back (E36), or a cache is drained; none of these leaves a
+line. At every allocation the rule's choice (grow, or the block it takes) is set beside the real pool's (its `g`
+line, its block bytes):
+  - none departs: the real pool followed the rule on this run's sequence; a gap to the plan is the sequence's (the
+    run's frees in another order than the plan's), not the allocator's;
+  - the FIRST departure names the allocation where the real pool left the rule: read that allocation's neighbourhood
+    (its `o`/`c` lines) for the cause. After a departure the replay takes the real pool's choice (resynchronised),
+    so each later departure counted is one of its own, not the first one's echo.
+A trace without `g` lines (written before them) can only be compared by block size: a granule-rounded growth then
+reads as a departure, said as ambiguous.
 
-VALID ONLY FOR A STAGE WHOSE REGION DID NOT SERVE (its [plan-offsets-run] says served=0, as every shadow run does): a
-served region's sub-spans are logged as `a` lines too, though they are carved from the region block and never touch
-the pool. The script refuses a trace whose header says served (no such field is written today: pass --shadow to
-assert it from the stage's [plan-offsets-run] line).
+The user asserts with --shadow that the stage's region did not serve (its [plan-offsets-run] says served=0, as every
+shadow run does): a served region's sub-spans are logged as `a` lines too, though they are carved from the region
+block and never touch the pool, and nothing in the trace says which.
+
+An allocation undone by unnote_run_allocation_locked_ while another line followed it (rare: an OOM in the lane
+accounting's insert) keeps its `a` line and never gets an `f`: it reads as never freed.
 
 usage: pool_replay.py <run trace> --shadow [--ratio 4] [--growths]
 """
@@ -38,9 +45,10 @@ RUN_TRACE_MAX_LINES = 1 << 20   # kRunTraceMaxLines (cuda_arena)
 ap = argparse.ArgumentParser()
 ap.add_argument('trace')
 ap.add_argument('--shadow', action='store_true',
-                help='the stage\'s region did not serve (its [plan-offsets-run] says served=0); required')
+                help='assert the stage\'s region did not serve (its [plan-offsets-run] says served=0); required')
 ap.add_argument('--ratio', type=int, default=RATIO, help='kPoolReuseRatio (pool_simulation.hpp)')
-ap.add_argument('--growths', action='store_true', help='list the rule\'s growths in order')
+ap.add_argument('--growths', action='store_true',
+                help='print the real pool\'s growths as `ordinal:bytes`, the [pool-growths] line\'s form')
 a = ap.parse_args()
 if not a.shadow:
     sys.exit('pass --shadow once the stage\'s [plan-offsets-run] line says served=0: a served region\'s sub-spans '
@@ -50,73 +58,98 @@ if a.ratio < 1:
 
 lines = open(a.trace, errors='replace').read().split('\n')
 starts = [i for i, l in enumerate(lines) if l == 'T' or l.startswith('T ')]
-header = next((lines[i - 1] for i in reversed(starts) if i > 0 and lines[i - 1].startswith('H ')), '(no H line)')
+header = lines[starts[-1] - 1] if starts and starts[-1] > 0 and lines[starts[-1] - 1].startswith('H ') else '(no H)'
 segment = lines[starts[-1]:] if starts else lines
 print(f'segments {len(starts)}; replaying the last: {header}')
 if 'truncated' in segment:
     sys.exit('the run trace is truncated (kRunTraceMaxLines): its replay would be wrong')
-if len(segment) >= RUN_TRACE_MAX_LINES:
-    print(f'WARNING: the segment holds {len(segment)} lines, the writer\'s cap: frees past it may be missing')
+if len(segment) >= RUN_TRACE_MAX_LINES - 3:
+    sys.exit(f'the segment holds {len(segment)} lines, at the writer\'s cap: frees past it are missing unmarked')
 
 ALLOC = re.compile(r'a(\d+)/(\d+)')
 FREE = re.compile(r'f(\d+)')
-free = []            # the rule's free blocks' sizes, ascending
-held = {}            # allocation number -> the size of the block the rule gave it
-pool = live = peak = 0
-growths = []
-reused_larger = 0    # real allocations on a block larger than asked (a reuse the run trace proves)
-unknown_frees = 0    # `f` lines naming no allocation the replay holds (numbering drift or a double free)
-first_departure = None
-departures = 0
-n = 0
+# (each allocation's record: asked, real block bytes, real grew -- grew is known once its `g` line is read or not)
+allocations = []
+frees = []           # (position among the events, allocation number)
+events = []          # ('a', number) / ('f', number), in order
+has_growth_lines = False
 for line in segment:
     m = ALLOC.fullmatch(line)
     if m:
-        asked, block = int(m.group(1)), int(m.group(2))
-        n += 1
-        if block > asked:
-            reused_larger += 1
-        i = bisect.bisect_left(free, asked)
-        if i < len(free) and free[i] <= asked * a.ratio:
-            size = free.pop(i)
-            grew = False
-        else:
-            size = asked
-            pool += asked
-            grew = True
-            growths.append((n, asked, live))
-        # (a real growth's block is the aligned request itself; a reuse's is the block taken)
-        if size != block:
-            departures += 1
-            if first_departure is None:
-                first_departure = (n, asked, block, size, grew)
-        held[n] = size
-        live += size
-        peak = max(peak, live)
-        continue
-    m = FREE.fullmatch(line)
-    if m:
-        k = int(m.group(1))
+        allocations.append([int(m.group(1)), int(m.group(2)), False])
+        events.append(('a', len(allocations)))
+    elif line == 'g' and allocations:
+        allocations[-1][2] = True
+        has_growth_lines = True
+    else:
+        m = FREE.fullmatch(line)
+        if m:
+            events.append(('f', int(m.group(1))))
+
+free = []            # the replay's free blocks' sizes, ascending (the real pool's, resynchronised at departures)
+held = {}            # allocation number -> the size of the block it holds
+rule_pool = real_pool = live = peak = 0
+real_growths = []
+departures = []      # (number, asked, block, real grew, the rule's choice)
+ambiguous = 0        # without `g` lines: a block larger than the ask where the rule grew (growth or reuse)
+unknown_frees = 0
+for kind, k in events:
+    if kind == 'f':
         if k in held:
             size = held.pop(k)
             live -= size
             bisect.insort(free, size)
         else:
             unknown_frees += 1
+        continue
+    asked, block, grew = allocations[k - 1]
+    if asked == 0:
+        continue     # (no pool allocation is 0 bytes: VmmSpace refuses them; PoolSimulation charges nothing)
+    i = bisect.bisect_left(free, asked)
+    rule_reuses = i < len(free) and free[i] <= asked * a.ratio
+    rule_choice = free[i] if rule_reuses else None
+    if not has_growth_lines:
+        # (sizes only: a larger block where the rule grew is a granule-rounded growth or a larger block reused)
+        grew = block == asked and not rule_reuses
+        if not rule_reuses and block > asked:
+            ambiguous += 1
+    if not rule_reuses:
+        rule_pool += asked
+    departs = (grew != (not rule_reuses)) or (not grew and rule_choice != block)
+    if departs:
+        departures.append((k, asked, block, grew, rule_choice))
+    # (the real pool's choice, which the replay follows from here: resynchronised)
+    if grew:
+        real_pool += block
+        real_growths.append((k, block))
+    else:
+        j = bisect.bisect_left(free, block)
+        if j < len(free) and free[j] == block:
+            free.pop(j)
+        else:
+            departures.append((k, asked, block, grew, 'a block the replay does not hold'))
+    held[k] = block
+    live += block
+    peak = max(peak, live)
 
 mib = lambda b: b / 1048576.0
-print(f'allocations {n}, frees matched {n - len(held)}, never freed {len(held)} ({mib(sum(held.values())):.1f} MiB)')
+n = len(allocations)
+print(f'allocations {n}, never freed {len(held)} ({mib(sum(held.values())):.1f} MiB); growth lines: '
+      f'{"yes" if has_growth_lines else "no (a trace before them: compared by size only)"}')
 if unknown_frees:
     print(f'WARNING: {unknown_frees} free(s) named no held allocation: the numbering or the trace is not the writer\'s')
-print(f'rule on the run\'s sequence: pool {pool} B ({mib(pool):.1f} MiB), growths {len(growths)}, '
-      f'live peak {mib(peak):.1f} MiB')
-print(f'real allocations on a block larger than asked (proven reuses): {reused_larger}')
-if first_departure is None:
-    print('every allocation\'s real block is the rule\'s: the real pool followed the rule on this sequence')
+print(f'real pool: {real_pool} B ({mib(real_pool):.1f} MiB), growths {len(real_growths)}, live peak {mib(peak):.1f} '
+      f'MiB; the rule\'s own growth bytes up to each departure, summed: {mib(rule_pool):.1f} MiB')
+if not departures:
+    print('no departure: every allocation\'s real choice is the rule\'s -- the real pool followed the rule on this '
+          'sequence')
 else:
-    index, asked, block, size, grew = first_departure
-    print(f'the real pool left the rule at allocation {index}: asked {asked} B, the real block {block} B, the rule\'s '
-          f'{size} B ({"a growth" if grew else "a reuse"} by the rule); {departures} allocation(s) differ in all')
+    k, asked, block, grew, choice = departures[0]
+    rule = 'grow' if choice is None else choice if isinstance(choice, str) else f'reuse a {choice} B block'
+    print(f'FIRST DEPARTURE at allocation {k}: asked {asked} B; the real pool '
+          f'{"grew" if grew else "reused"} a {block} B block, the rule would {rule}. {len(departures)} departure(s) '
+          f'in all, each counted against the real pool\'s state')
+if ambiguous:
+    print(f'{ambiguous} allocation(s) ambiguous without growth lines (a larger block where the rule grew)')
 if a.growths:
-    for index, asked, at_live in growths:
-        print(f'  growth at allocation {index}: {asked} B ({mib(asked):.2f} MiB), live {mib(at_live):.1f} MiB')
+    print('growths:' + ''.join(f' {k}:{b}' for k, b in real_growths))

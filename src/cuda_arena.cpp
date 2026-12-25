@@ -3605,6 +3605,16 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                     // (E36: load blocks of threads past PrivatePool::kOffArmed, held to the pool's end)
                     if (p.off_arms_dropped != 0)
                         refused += fmt::format("; load-release arms dropped={}", p.off_arms_dropped);
+                    // (E45: an overdrawn stage's growths in order, `ordinal:bytes`, for its traced twin's replay)
+                    if (!p.growth_at.empty() && space_.execution_overdraft(owner) != 0) {
+                        std::string at;
+                        for (const auto& [ordinal, bytes] : p.growth_at) at += fmt::format(" {}:{}", ordinal, bytes);
+                        queue_region_report_locked_({fmt::format("[pool-growths] dev={} owner={} allocations={} "
+                                                                 "growths={}{}:{}", device_, owner, p.allocations,
+                                                                 p.growth_at.size(),
+                                                                 p.growth_at_lost ? " (incomplete: a record was lost)"
+                                                                                  : "", at), false});
+                    }
                     queue_region_report_locked_({fmt::format("[pool-refusals] dev={} owner={} growths={}/{:.1f}MiB, "
                                                              "no block that size={}/{:.1f}MiB, past a block that "
                                                              "size:{}", device_, owner, p.growths,
@@ -3751,7 +3761,7 @@ Arena::BlockRefusal Arena::fitting_block_state_locked_(const PrivatePool& pool, 
 }
 
 void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span,
-                                        bool program) noexcept {
+                                        bool program, bool grew) noexcept {
     if (!pool.execution_workspace || foxburrow::stage_run_trace_directory.empty()) return;
     try {
         if (pool.run_trace.size() >= foxburrow::kRunTraceMaxLines) {
@@ -3787,20 +3797,22 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
                                                  r.trace_where.body, r.trace_where.op));
             pool.region->trace_match = false;
         }
+        // (E45: a growth says so, last of its lines -- readers that walk an allocation's `o`/`c`/`m` lines stop here)
+        if (grew && pool.run_trace.size() < foxburrow::kRunTraceMaxLines) pool.run_trace.push_back("g");
     } catch (...) {}
 }
 
 void Arena::unnote_run_allocation_locked_(PrivatePool& pool, std::uintptr_t base) noexcept {
     const auto it = pool.run_index.find(base);
     if (it == pool.run_index.end()) return;
-    // (its own line and every line after it -- its operator `o`, its match `m` -- while it is the pool's last
-    //  allocation: under the same lock nothing else was written after them; a free line `f` after it would say
-    //  it was not)
+    // (its own line and every line after it -- its operator `o`, its callers `c`, its match `m`, its growth `g` --
+    //  while it is the pool's last allocation: under the same lock nothing else was written after them; a free
+    //  line `f` after it would say it was not)
     const auto own = it->second.second;
     bool trailing_own = own < pool.run_trace.size();
     for (auto i = own + 1; trailing_own && i < pool.run_trace.size(); ++i)
         trailing_own = pool.run_trace[i].starts_with('o') || pool.run_trace[i].starts_with('m') ||
-                       pool.run_trace[i].starts_with('c');
+                       pool.run_trace[i].starts_with('c') || pool.run_trace[i] == "g";
     if (trailing_own && it->second.first == pool.run_count) {
         pool.run_trace.resize(own);
         --pool.run_count;
@@ -4340,7 +4352,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                         out.fail = VmmSpace::Fail::ok;
                         out.span = Span{base, aligned};
                         // (a served sub-span is the run's allocation too: its line, its match, its free's line)
-                        note_run_allocation_locked_(pit->second, aligned, Span{base, aligned}, walked);
+                        note_run_allocation_locked_(pit->second, aligned, Span{base, aligned}, walked, false);
                         return out;
                     } catch (...) {
                         r.failed = true;   // (a sub-span that cannot be recorded ends the region's serving)
@@ -4426,7 +4438,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
-            note_run_allocation_locked_(pool, reuse_asked, block.span, walked);
+            note_run_allocation_locked_(pool, reuse_asked, block.span, walked, false);
+            if (pool.execution_workspace) ++pool.allocations;   // (E45: the reuse's ordinal)
             out.fail = VmmSpace::Fail::ok;
             out.span = block.span;
             // (the pool trace's other half: a smaller request taking a block of the traced size is invisible to
@@ -4714,7 +4727,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
-            note_run_allocation_locked_(pool, align_up(bytes), s, walked);
+            note_run_allocation_locked_(pool, align_up(bytes), s, walked, true);
         } catch (...) {
             // (a class filed for it goes with it: its carved bytes stay counted, overstated, never under)
             if (pool.region) pool.region->block_class.erase(s.base);
@@ -4809,6 +4822,13 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             if (!held_any) {
                 ++pool.bare_growths;
                 pool.bare_bytes += asked;
+            }
+            // (E45: the growth's ordinal among the pool's allocations, and its bytes)
+            ++pool.allocations;
+            try {
+                pool.growth_at.emplace_back(pool.allocations, asked);
+            } catch (...) {
+                pool.growth_at_lost = true;
             }
         }
     out.fail = VmmSpace::Fail::ok;

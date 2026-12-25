@@ -3613,7 +3613,7 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                         for (const auto& [ordinal, bytes] : p.growth_at) at += fmt::format(" {}:{}", ordinal, bytes);
                         queue_region_report_locked_({fmt::format("[pool-growths] dev={} owner={} allocations={} "
                                                                  "growths={}{}:{}", device_, owner, p.allocations,
-                                                                 p.growth_at.size(),
+                                                                 p.growths,
                                                                  p.growth_at_lost ? " (incomplete: a record was lost)"
                                                                                   : "", at), false});
                     }
@@ -3801,7 +3801,8 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
         }
         // (E45: a growth says so, last of its lines -- readers that walk an allocation's `o`/`c`/`m` lines stop here.
         //  At the cap it is not written, and a failed push is lost with the rest of the line's work: a trace at the
-        //  cap is refused by pool_replay.py, and [pool-growths] counts every growth whatever the trace kept)
+        //  cap is refused by pool_replay.py, and the pool's own count (PrivatePool::growths) has every growth
+        //  whatever the trace kept)
         if (grew && pool.run_trace.size() < foxburrow::kRunTraceMaxLines) pool.run_trace.push_back("g");
     } catch (...) {}
 }
@@ -4731,7 +4732,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
-            // (a region's own block is no growth past the cache -- the count below skips it too -- so no `g`)
+            // (a region's own block is no growth past the cache -- the count below skips it too -- so no `g`; its
+            //  `a` line is numbered in the trace and not in PrivatePool::allocations: a served stage only, which
+            //  pool_replay.py does not replay)
             note_run_allocation_locked_(pool, align_up(bytes), s, walked, !making);
         } catch (...) {
             // (a class filed for it goes with it: its carved bytes stay counted, overstated, never under)

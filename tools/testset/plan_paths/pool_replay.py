@@ -125,12 +125,10 @@ for kind, k in events:
         real_pool += block
         real_growths.append((k, asked))   # ([pool-growths] says the ask, as the arena's growth_at keeps it)
     else:
+        # (a reused block the replay's free list lacks departed above already: the rule chose otherwise)
         j = bisect.bisect_left(free, block)
         if j < len(free) and free[j] == block:
             free.pop(j)
-        else:
-            if not departs:
-                departures.append((k, asked, block, grew, 'a block the replay does not hold'))
     held[k] = block
     live += block
     peak = max(peak, live)

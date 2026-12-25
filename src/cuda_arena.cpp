@@ -4453,9 +4453,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             // E45's census: every block of the pool at least the request's size, by why it did not serve it -- the
             // cached ones the reuse walked, the live, those behind their events (which the reuse never sees) and
             // those too large for the reuse rule alike. One walk of the pool's blocks a growth, under the lock the
-            // reuse held: a stage's pool grows about fifty times and its worst seen run 568 (12-25), so the walk is
-            // tens of microseconds a growth beside the carve that follows. An execution pool counts it (at the
-            // carve, below); a traced growth in any pool lists it (E40: a training graph session's too).
+            // reuse held: a stage's pool grows about fifty times and its worst seen run 568 (12-25); the walk is a
+            // hash lookup and the classifier's tests a block, small beside the carve that follows. An execution
+            // pool counts it (at the carve, below); a traced growth in any pool lists it (E40: a training graph
+            // session's too).
             std::string held;
             for (const auto base : pool.blocks) {
                 const auto found = pool_blocks_.find(base);

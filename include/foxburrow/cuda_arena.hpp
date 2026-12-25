@@ -1769,9 +1769,10 @@ private:
     // request take (pool_block_serves), named before any other state; `live` is a block a tensor still holds (the
     // run's live set outgrowing the simulation's); `uncached` one freed but neither cached nor behind its events
     // (on its way back: capture-deferred, or between its free and its index). `cached` is a block the reuse would
-    // have taken: the reuse takes it, so the count has none; only the listing of a region's own growth (which
-    // skips the reuse, `making`) can name one. A growth passing several states counts in each, so the states can
-    // sum past the growths; a growth with no block at least its size is counted apart (PrivatePool::bare_growths).
+    // have taken: the reuse takes it, so the count expects none (one counted is a cached block missing from
+    // cached_by_size); only the listing of a region's own growth (which skips the reuse, `making`) names one. A
+    // growth passing several states counts in each, so the states can sum past the growths; a growth with no block
+    // at least its size is counted apart (PrivatePool::bare_growths).
     enum class BlockRefusal : std::uint8_t { too_large, live, quarantined, retiring, pending, other_stream, uncached,
                                              other_class, cached };
     static constexpr std::size_t kBlockRefusals = 9;

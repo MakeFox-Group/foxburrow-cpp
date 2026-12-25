@@ -5913,7 +5913,7 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     size=N/MiB, past a block that size: state=N/MiB ...`. The reuse walk's and the pending walk's partial records
     are gone (one census, not two). The traced listing walks the same census for any pool, so a training graph
     session's traced growths still list. Cost: one walk of the pool's blocks a growth, under the lock the reuse
-    already holds (pools hold tens to hundreds of blocks; 47 growths a normal stage).
+    already holds (pools hold tens to hundreds of blocks; 47 growths a normal stage, 568 the worst seen).
   - AUDIT 1 (65558e1b): no behaviour bug. FIXED (this commit):
     - A region's own growth (`making`) skips the reuse, so its traced listing could name a block `cached` that
       was never refused. That listing now reads `region=1`, and the header says only that listing can name one.

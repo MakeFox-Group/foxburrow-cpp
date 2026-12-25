@@ -3611,7 +3611,8 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                     //  the growth's commit, the ordinal the growth's), and the holders still unfreed at the
                     //  retirement -- a count to trust only on a line without "incomplete": a holder free whose record
                     //  was lost reads as unfreed. The `c` dedupe scans holder_freed, one entry a freed holder, once
-                    //  per growth whose holder is gone: bounded by the pool's growths, 568 the most seen, 12-25.)
+                    //  per growth whose holder is gone: bounded by the pool's growths (568 the most seen:
+                    //  moss_text_encode 35828920~2367.0#2, 12-25 07:10, the design file's E45 READING 12-25 07:2x).)
                     // (one entry a growth: a stage's pool grows tens to hundreds of times, ~25 bytes an entry, and
                     //  the line is said only for a stage that overdrew)
                     if ((!p.growth_at.empty() || p.growth_at_lost) && space_.execution_overdraft(owner) != 0) {
@@ -4775,10 +4776,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             ++pool.live_blocks;
             if (load_phase) {
                 pool.off_blocks.insert(s.base);
-                pool.arm_off(std::this_thread::get_id());
+                pool.arm_off(self);
             }
             if (pool.region && !making) {
-                const bool off = std::this_thread::get_id() == pool.region->thread &&
+                const bool off = self == pool.region->thread &&
                                  foxburrow::plan::StageAllocationScope::current() ==
                                      foxburrow::plan::StageAllocation::OffProgram;
                 if (off || !shadow_place_locked_(*pool.region, pool.region, s.base))
@@ -4786,7 +4787,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 else
                     pool.region->block_class.erase(s.base);   // (a measured placement's: no earlier block's class)
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
-                if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
+                if (!off && self == pool.region->thread) pool.region->unserved = 0;
             }
             // (a region's own block is no growth past the cache -- the count below skips it too -- so no `g`; its
             //  `a` line is numbered in the trace and not in PrivatePool::allocations: a served stage only, which

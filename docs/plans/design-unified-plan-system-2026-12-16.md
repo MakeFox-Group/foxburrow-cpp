@@ -5648,7 +5648,17 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
   never a program term. WRITTEN 4a624586 with the diagnostic audit's fixes (the description cleared before it is
   made; the terms read only for a declared class; no empty callers list; the comment corrected). The second run's
   +1.4 MiB (T=583) fits no whole-granule count of its two blocks alone -- the deployed diagnostic names it if it
-  recurs. TO READ: a long h3_vae_decode with undeclared=0 and borrowed_tail_mib > 0 beside it.
+  recurs. TO READ: a long h3_vae_decode with undeclared=0 and borrowed_tail_peak_mib > 0 beside it.
+  AUDITS: the diagnostic's (aae80d5f) -- the cause above, and LOW fixes folded into 4a624586. The fix's (4a624586):
+  HIGH -- the release named StageRegion's Carver outside its scope (a compile error; caught by the build -- whose
+  exit I read late: the first build's rules check ran on the old binary -- fixed in the commit "the release names the
+  region's Carver"); MEDIUM -- run-only blocks filed at their aligned ask would understate the residual's
+  measurement (record_kept_run's residual_min/max, the overdrawn compare): run-only stays filed at its whole span (a
+  residual measured is overstated, never under), only the declared classes (kept, off-program, input) at the ask;
+  LOW -- the tail summed cumulatively: now live (Carver::tail, given back at release) with its peak said
+  (borrowed_tail_peak_mib); LOW -- off_released_bytes is the span the release gave back (said); NIT -- the term
+  read once. FIXED 65a66c08. DEPLOYED 12-24 22:39 (build 7bc26e85, full plan_rules_check PASSED, 0 [error] at
+  start), with E57's Qwen3 diffusion text (2ac817c0) and the kept-class attribution; the defect watch re-armed.
 **P3 READING 12-24 21:13 local (glucose on 4ba682d1, build d435c159, since 21:04 -- 9 minutes, store cold).** GET
 /api/v1/plan: settle_checks 56, differences 0, refusals 0, errors 0; offset_checks 59, offset_errors 0; failures 0;
 run_verify 0 answers / 0 misses. Log since 21:04: 0 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0

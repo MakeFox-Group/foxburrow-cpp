@@ -6017,6 +6017,23 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     the same binding (plan_eval_bench --diagnose can replay a variant at a binding; it needs a dump of the replay's
     growth ordinals, which it lacks today). That compares the run with its PLAN, not only with a twin, for any
     shape.
+  - OCCURRENCE 12-25 10:46:52 (ed41c1ec): job 35833517's moss_text_encode, cuda0 lane 1, WARM, beside one busy
+    lane ([0b,1i,...]). Plan 285,212,672 B, peak 321,202,688 B: 35,990,016 B over across 87 allocations.
+    [pool-growths]: allocations 4,889, growths 185. Census: growths 185/306.3 MiB, no block that size 4/90.0, too-
+    large 173/102.6, live 179/216.2. THE BASELINE (every other moss_text_encode on this build, 09:31-10:56): growths
+    44-47, too-large 33-35, live 37-41. So the ~140 extra growths each passed a block of the request's size that was
+    still LIVE, and none pending, uncached or of another stream: the pool did not hold freed blocks back. The run's
+    tensors were alive longer. Its frees came later in its sequence, though the allocations were the same (4,889,
+    as every run's 4,878 matched plus 11 run-only).
+  - WHAT IT RULES OUT: the shim and the arena free at once (FbCudaAllocator::raw_delete -> Arena::deallocate ->
+    free_pool_block_locked_, no deferral for an arena block), so "live" is a reference host code still held. The
+    stage bus (stage_bus.hpp) carries data between stages, not kernel submissions, so no submission queue holds
+    tensors.
+  - TRACED PROD WINDOW (10:58:16-, glucose with plan_trace_dir=/tmp/fb_trace_e45b, for the next moss_text_encode
+    overdraft or 3 h at most; the config is already restored, so any restart ends it; a pruner keeps only an
+    overdrawn stage's files past 20 min). Why a run trace is enough for MOSS, with no twin: a text encoder repeats
+    one layer body, so within the overdrawn run the layers whose frees came late stand out against the layers that
+    did not, and the trace's `c` lines name the allocations held.
   - WHAT THE NEXT OCCURRENCE WILL SAY: `live` means the run's live set outgrew the simulation's (a tensor freed
     later than the program says, or held by work on another lane); `uncached` means frees in transit
     (capture-deferred, or between free and index); `too-large` or `no block that size` means the pool's blocks

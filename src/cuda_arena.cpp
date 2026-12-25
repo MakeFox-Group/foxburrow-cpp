@@ -3612,7 +3612,8 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                     //  retirement -- a count to trust only on a line without "incomplete": a holder free whose record
                     //  was lost reads as unfreed. The `c` dedupe scans holder_freed, one entry a freed holder, once
                     //  per growth whose holder is gone: bounded by the pool's growths (568 the most seen:
-                    //  moss_text_encode 35828920~2367.0#2, 12-25 07:10, the design file's E45 READING 12-25 07:2x).)
+                    //  moss_text_encode 35828920~2367.0#2, run 12-25 07:10:53, read in "E45 READING 12-25 07:2x" of
+                    //  docs/plans/design-unified-plan-system-2026-12-16.md).)
                     // (one entry a growth: a stage's pool grows tens to hundreds of times, ~25 bytes an entry, and
                     //  the line is said only for a stage that overdrew)
                     if ((!p.growth_at.empty() || p.growth_at_lost) && space_.execution_overdraft(owner) != 0) {

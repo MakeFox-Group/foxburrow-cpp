@@ -5776,6 +5776,31 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**P3 READING 12-25 07:13 local (glucose on a09e2601 since 03:22:50, 3.8 h).**
+- GET /api/v1/plan: settle 5,339 checks, 0 differences, 0 refusals, 0 errors. Offsets 5,412, 0 errors. Failures 0.
+  run_verify 251 answers, 0 misses, 0 unsettled.
+- Log since 03:22:50: 0 discards, 0 [error], 0 undeclared, 0 overdrawn. ONE execution overdraft, at 07:10:55
+  (moss_text_encode beside two busy lanes). That is E45, read above, and its diagnostic is rebuilt (65558e1b).
+- THE DEFECT WATCH WAS BLIND ALL DAY. Claude Code's shell `grep` is a function that runs an embedded ugrep, and
+  ugrep holds piped input while the pipe stays open. Proven: a line appended to a watched file reached GNU grep's
+  output within a second, and ugrep's only after the pipe closed. So the 07:10:55 line never reached the watcher;
+  it was found by this reading, from the log. The watch now calls /usr/bin/grep in every stage. The P3 and E45
+  readings above come from the log, not the watch.
+- Full traces per run, hour to 07:13:
+  - SDXL: vae_decode 200 in 1,788 (163 R3; SDXL traffic came back after a quiet hour, with new shapes),
+    vae_encode 0 in 330, denoise_base 7 in 55, text_encode 4 in 54.
+  - MOSS rates are still falling: moss_vae_decode 115 in 6,907 (1.7%, from 2.3%), moss_text_encode 22 in 615
+    (3.6%, from 8.7%), moss_hires_encode 22 in 1,265 (1.7%, from 4.0%), moss_init_latent 30 in 1,841, moss_dit_sample
+    48 in 534 (9.0%, from 12.7%). moss_dit_sample_hires is flat at 25 in 134 (19%, 20 of them R3).
+  - rrdb 39 in 1,508 (2.6%, from 3.9%).
+  - LTX: ltx_vae_decode 22 in 352 (21 of them R3); ltx_dit_sample 6 in 87; ltx_connect, ltx_text_encode and
+    ltx_image_encode 2 each.
+  - h3_*: 0 to 5 traces an hour each.
+- Template shares: moss_dit_sample 96%, ltx_connect 88%, ltx_text_encode 85%, moss_text_encode 72%, ltx_image_encode
+  67%, moss_init_latent 59%, h3_dit_sample 55%, moss_dit_sample_hires 50%, moss_vae_decode 47%, vae_decode and
+  vae_encode 45-46%, rrdb 43%, ltx_vae_decode 42%, text_encode 5%.
+- Verdict: 0 discards and a clean settle on every op. R3 coverage is still filling (moss_dit_sample_hires,
+  ltx_vae_decode, SDXL's returning shapes). Items 3, 4, 5, 8, 9, 11, 12 and P3 stay OPEN, and so does E45.
 **P3 READING 12-25 06:16 local (glucose on a09e2601 since 03:22:50, 2.9 h, undisturbed).**
 - GET /api/v1/plan: settle 3,781 checks, 0 differences, 0 refusals, 0 errors. Offsets 3,835, 0 errors. Failures 0.
   run_verify 179 answers, 0 misses, 0 unsettled.
@@ -5857,6 +5882,42 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
   MiB x4. NEXT: which instance outlived its simulated free -- [pool-growth]'s traced listing (each fitting block's
   state at each growth, live ones named by site) is the reading, and it needs the plan-trace directory on (tmpfs)
   for a window with concurrent MOSS text runs; a solo twin of the same request for comparison. E45 OPEN.
+- E45 READING 12-25 07:2x (glucose a09e2601; job 35828920, owner 35828920~2367.0#2, 07:10:53-07:10:55): moss_text_encode
+  on cuda0 lane 2, WARM, placed beside two busy lanes ("[0b,1b,2i,3i]": lane 0 ran job 35828903's moss_dit_sample,
+  lane 1 this job's moss_init_latent). cuda0 was at its power cap (80 C, sw_power_cap, 07:10:48). Shadow run, plan
+  workspace 283,115,520 B, peak 446,249,472 B: "finished 163,133,952 byte(s) over plan across 447 allocation(s)".
+  Billed 1,896 ms against a planned compute of 377 ms.
+  - The program matched its plan exactly: [plan-offsets-run] matched 4,878, 0 skipped, 0 conflicts, 0 unplanned,
+    0 retries (as at 12-24 23:42). E46's kind, a departing program, is again NOT this.
+  - [pool-refusals] growths=568/425.6 MiB, past a fitting block: none. THE TELLING NUMBER: every other
+    moss_text_encode run of this build (291 runs, 03:22-07:16) grew its pool 11 to 55 times (134 runs at 47). This
+    one grew it 568 times, which is nearly once an allocation. Its pool reused almost nothing, and the count saw no
+    cached, pending, other-stream or other-class block that held a request.
+  - At stage end its lane read [shadow-peak] live=1,316 MiB (the next run on lane 2 read 271), and the stage's
+    pending frees peaked at 1,313 MiB. So the stage's freed blocks were neither in the cache nor in
+    pending_blocks_ when its next requests came.
+  - No CUDA graph capture ran in the window: no ltx_dit_sample, gemma4 or training work between 07:09:30 and
+    07:10:57. So the capture-deferred path (deallocate_locked_ without a CaptureSensitiveClaim, which keeps a
+    freed block out of both the cache and pending_blocks_) is not shown to be the cause. It is the one path the
+    old count could not see, beside `live` and `uncached`.
+  - WHY THE OLD COUNT COULD NOT TELL: it walked only the cache's blocks within the reuse ratio and the pending
+    blocks. A block that was live, uncached (freed but on its way back), or too large for the reuse rule was
+    invisible, and those are exactly the three causes still open.
+  - BLOCKED ROUTE: the [pool-growth] traced listing, E45's recorded NEXT, fires for a stage only under [training]
+    pool_trace (main.cpp: pool_growth_trace_bytes), which must not be enabled on prod. Glucose serves prod, so that
+    route is closed.
+  - FIX OF THE DIAGNOSTIC (65558e1b): at every execution-pool growth, one census walks the pool's blocks and names
+    each block at least the request's size by fitting_block_state_locked_, the same classifier the listing uses.
+    `too_large` (past the reuse ratio, pool_block_serves) is now a state, named first. A growth with no block that
+    size is counted apart as `no block that size`. [pool-refusals] now reads `growths=N/MiB, no block that
+    size=N/MiB, past a block that size: state=N/MiB ...`. The reuse walk's and the pending walk's partial records
+    are gone (one census, not two). The traced listing walks the same census for any pool, so a training graph
+    session's traced growths still list. Cost: one walk of the pool's blocks a growth, under the lock the reuse
+    already holds (pools hold tens to hundreds of blocks; 47 growths a normal stage).
+  - WHAT THE NEXT OCCURRENCE WILL SAY: `live` means the run's live set outgrew the simulation's (a tensor freed
+    later than the program says, or held by work on another lane); `uncached` means frees in transit
+    (capture-deferred, or between free and index); `too-large` or `no block that size` means the pool's blocks
+    were the wrong sizes (fragmentation the simulation did not have). Each names its fix.
 **P3 READING 12-24 23:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 0.5 h, store cold).** GET
 /api/v1/plan: settle_checks 1,215, differences 0, refusals 0, errors 0; offset_checks 1,225, offset_errors 0;
 failures 0; run_verify 6 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 execution

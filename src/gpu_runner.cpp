@@ -1,6 +1,7 @@
 #include "foxburrow/stage_output_fingerprint.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/gpu_runner.hpp"
+#include "foxburrow/cuda_graph_session.hpp"
 
 #include "foxburrow/progress.hpp"   // ThreadStageHooks: per-stage progress + cancel
 
@@ -435,6 +436,8 @@ void GpuRunner::loop() {
         }
         spdlog::info("[gpu-{}] library resources ready on cuda:{} (lane and default streams)",
                      lane_.index(), dev);
+        // (E40: the graph session stream's BLAS workspace measured, once a process, before any plan is made)
+        foxburrow::CudaGraphSession::measure_library_workspace();
     }
     {
         std::lock_guard lk(mu_);

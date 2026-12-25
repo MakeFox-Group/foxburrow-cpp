@@ -71,14 +71,18 @@ public:
     // E40: the bytes the session stream's cuBLAS/cuBLASLt workspace grows its pool by. LibTorch makes a (handle,
     // stream)'s workspace at its first BLAS call; the session makes it as its pool's FIRST allocation (the first
     // run_in_pool or with_pool_warmup), held to its retirement (clearCublasWorkspacesForStream), so a plan that
-    // simulates the session's pool makes one held allocation of these bytes first. MEASURED: the first session's
-    // pool growth, kept for the process (a later session that grows otherwise is said at warning). Before any
-    // session has measured it, LibTorch's own rule: with workspace caching the cuBLASLt workspace shares the cuBLAS
-    // one (unified by default, CublasHandlePool.cpp's unified_cublas_and_lt_workspaces), one allocation of the
-    // larger size -- the sizes main.cpp pins (kBlasWorkspaceBytes) before any plan is made; a process that never
-    // pins them (a tool) reads LibTorch's defaults. The first session says at warning when its measurement differs
-    // from the rule, so a plan made before it is never wrong unsaid.
+    // simulates the session's pool makes one held allocation of these bytes first. MEASURED ONCE AT BOOT
+    // (measure_library_workspace, the lanes' warm-up, before any plan is made), so every plan of the process -- and
+    // of every process of the build, the measurement being deterministic -- carries the same bytes: a figure that
+    // changed mid-process would set templates made before it against traces made after (R4) and churn the store.
+    // Unmeasured (a tool, or a boot whose measurement could not be made, said at warning): LibTorch's rule -- with
+    // workspace caching the cuBLASLt workspace shares the cuBLAS one (unified by default: PyTorch's
+    // CublasHandlePool.cpp, unified_cublas_and_lt_workspaces), one allocation of the larger of the sizes main.cpp
+    // pins (kBlasWorkspaceBytes). A later session whose pool grows otherwise is said at warning.
     static std::size_t library_workspace_bytes();
+    // E40: the boot measurement: a throwaway session made, its stream's BLAS workspace made in its pool and the
+    // growth kept, the session retired. Once a process (the first lane to warm up); never throws.
+    static void measure_library_workspace() noexcept;
 
 private:
     explicit CudaGraphSession(int device);

@@ -12,6 +12,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
+#include <chrono>
 #include <stdexcept>
 #include <atomic>
 #include <optional>
@@ -261,8 +262,32 @@ struct CudaGraphSession::Impl : fb::VmmSpace::DeferredRelease {
 
 void CudaGraphSession::RetireImpl::operator()(Impl* state) const noexcept { Impl::retire(state); }
 
+void CudaGraphSession::measure_library_workspace() noexcept {
+    static std::once_flag once;
+    try {
+        std::call_once(once, [] {
+            // (a session needs the card's driver for a moment, as the training segment's does)
+            std::unique_ptr<CudaGraphSession> session;
+            for (int attempt = 0; attempt < 500 && !(session = try_create()); ++attempt)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (!session) {
+                spdlog::warn("[graph-session] the stream's BLAS workspace could not be measured (the card's driver "
+                             "stayed busy): plans take LibTorch's rule, {} B", library_workspace_bytes());
+                return;
+            }
+            session->on_capture_stream([&] { session->run_in_pool([] {}); });
+            (void)session->retire_now();   // (false: its deferred retirement frees it)
+        });
+    } catch (const std::exception& e) {
+        try {
+            spdlog::warn("[graph-session] the stream's BLAS workspace could not be measured ({}): plans take "
+                         "LibTorch's rule, {} B", e.what(), library_workspace_bytes());
+        } catch (...) {}
+    } catch (...) {}
+}
+
 namespace {
-// (E40: the stream workspace's pool growth, measured by the first session; 0 until then)
+// (E40: the stream workspace's pool growth, measured at boot (measure_library_workspace); 0 until then)
 std::atomic<std::size_t> measured_library_workspace{0};
 }  // namespace
 
@@ -276,8 +301,8 @@ namespace {
 // session's stream current: before anything else of the session's, so it grows a block of its own where a plan
 // simulates it, instead of taking whichever free block its first BLAS call finds (a GEGLU block, LoRA jobs
 // 12-23..12-25). Once a session, into the session's empty pool (its first allocation: the growth is the
-// workspace's alone -- the pool is routed to this thread only); the first measurement is kept for every later plan,
-// and a growth other than library_workspace_bytes is said, never silent.
+// workspace's alone -- the pool is routed to this thread only). The boot's session keeps its growth as the
+// measurement; a later growth other than it is said at warning, never silent.
 void make_library_workspace(CudaGraphSession& session, bool& made) {
     if (made) return;
     made = true;
@@ -290,13 +315,23 @@ void make_library_workspace(CudaGraphSession& session, bool& made) {
     (void)at::cuda::getCurrentCUDABlasHandle();
     (void)at::cuda::getCUDABlasLtWorkspace();
     const auto grew = sum(session.pool_block_sizes()) - before;
-    const auto expected = CudaGraphSession::library_workspace_bytes();
-    std::size_t unmeasured = 0;
-    if (grew != 0) measured_library_workspace.compare_exchange_strong(unmeasured, grew, std::memory_order_relaxed);
-    if (grew != expected)
-        spdlog::warn("[graph-session] the stream's BLAS workspace grew the pool by {} B where its plans simulated {} B "
-                     "(the plans made from now on take the measurement{})", grew, expected,
-                     unmeasured == 0 && grew != 0 ? "" : ": an earlier session measured it otherwise");
+    if (grew == 0) {
+        spdlog::warn("[graph-session] the stream's BLAS workspace did not grow the session's pool (it exists already, "
+                     "or LibTorch's workspace caching is off): its plans simulate {} B the pool does not hold",
+                     CudaGraphSession::library_workspace_bytes());
+        return;
+    }
+    std::size_t measured = 0;
+    if (measured_library_workspace.compare_exchange_strong(measured, grew, std::memory_order_relaxed)) {
+        // (the boot's measurement: said beside LibTorch's rule, which an unmeasured process would use)
+        const auto rule = fb::align_up(std::max(at::cuda::getChosenWorkspaceSize(),
+                                                at::cuda::getCUDABlasLtWorkspaceSize()));
+        spdlog::info("[graph-session] the stream's BLAS workspace measured: {} B (LibTorch's unified rule: {} B)",
+                     grew, rule);
+    } else if (grew != measured) {
+        spdlog::warn("[graph-session] the stream's BLAS workspace grew the pool by {} B, the boot measured {} B: "
+                     "its plans simulate the boot's", grew, measured);
+    }
 }
 }  // namespace
 

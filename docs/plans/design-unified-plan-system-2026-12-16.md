@@ -5997,6 +5997,26 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     testset-637221a2...-0~8.0#8.cuda1.run.trace and testset-1b56e6a1...-1~23.0#8.cuda1.run.trace (cuda1), and
     testset-1b56e6a1...-0~17.0#8.cuda0.run.trace (cuda0). The P3 window restarts at 09:31; the defect watch is
     re-armed (it had matched 09:04:18's overdraft and exited).
+  - OCCURRENCE 12-25 10:12:27 (ed41c1ec, the first with [pool-growths]): job 35832787's moss_dit_sample 640x768 on
+    cuda1 lane 4, WARM, solo (idle lanes 4/5), answered by a template (variant 2/2). Plan workspace 637,534,208 B,
+    peak 645,979,136 B: 8,444,928 B over (1.3%) across 2 allocations. The overdraft was at 10:12:21.825, 130 ms in:
+    a 72,253,440 B request at ordinal 2,709 of 73,198. Its holds line already shows 645,978,624 B, the stage's
+    final peak, so the pool reached its peak inside step 0's first forward. [plan-offsets-run]: matched 73,189,
+    skipped 33, conflicts 0, unplanned 0, other-stream 0. The 33 skipped are the first-block cache's known,
+    harmless kind (§(c5b): a computed step skips the forecast's planned instances), not a departure. Census:
+    growths 61/616.1 MiB, no block that size 9, too-large 24, live 48. The line worked as designed:
+    "[pool-growths] dev=1 owner=35832787~590.0#6 allocations=73198 growths=61: 1:73216 2:73216 ... 164:72253440 ...
+    2709:72253440 ...".
+  - NO TWIN FOR IT: MOSS's text length (input 0, 1xNx4096) varies with each prompt and the prompt is not read, so
+    no traced run of the same binding exists (the traced boot's moss_dit_sample runs are N=367 to 510 at other
+    latents) and none can be made to order. A MOSS occurrence is read against a twin only when a traced run happens
+    to share its binding. LTX's is easier: its text input is padded (1x1024x6144), so a repro matches it.
+  - THE PEAK IS IN STEP 0: both E45 occurrences today overdrew where the pool reaches its peak early (MOSS at
+    ordinal 2,709; LTX 4 s into a 20 s stage), and both by one or two large growths. NEXT reading of either kind:
+    the growth list's ordinals up to the overdrawn one, against the plan's PoolSimulation on the same template at
+    the same binding (plan_eval_bench --diagnose can replay a variant at a binding; it needs a dump of the replay's
+    growth ordinals, which it lacks today). That compares the run with its PLAN, not only with a twin, for any
+    shape.
   - WHAT THE NEXT OCCURRENCE WILL SAY: `live` means the run's live set outgrew the simulation's (a tensor freed
     later than the program says, or held by work on another lane); `uncached` means frees in transit
     (capture-deferred, or between free and index); `too-large` or `no block that size` means the pool's blocks

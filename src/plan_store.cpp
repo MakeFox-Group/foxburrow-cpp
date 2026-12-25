@@ -144,8 +144,10 @@ void write_plan(Writer& w, const StageResourcePlan& p) {
     // (E40's simulated pool is not part of the format: a plan that carries one is a training plan, never stored)
     // (a training segment's plan: its simulated pool, its workspaces in its graph pool (E61) -- neither a stored
     //  field: training plans are untemplated, so one here is a defect)
-    if (!p.simulated_pool.empty() || p.workspaces_in_graph_pool)
-        throw std::logic_error("plan store: a training segment's plan is not stored");
+    if (!p.simulated_pool.empty())
+        throw std::logic_error("plan store: a training segment's plan (a simulated pool) is not stored");
+    if (p.workspaces_in_graph_pool)
+        throw std::logic_error("plan store: a training segment's plan (workspaces in its graph pool) is not stored");
     w.str(p.representation);
     w.str(p.compute_reference);
     w.list(p.compute_floors, [&](const std::string& s) { w.str(s); });

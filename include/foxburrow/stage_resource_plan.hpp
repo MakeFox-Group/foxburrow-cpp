@@ -139,7 +139,8 @@ struct StageResourcePlan {
     // E61: the plan's replay lives wholly in its graph pool (graph_storage_bytes), its operators' library workspaces
     // among its Meta allocations there -- the training graph plans, which set it -- so workspace_bytes() funds no
     // library_workspace_bytes beside the pool (no finish subtracted it from a peak, as an eager plan's does).
-    // library_workspace_bytes stays the run's bound for library operators either way.
+    // library_workspace_bytes stays the run's bound for library operators either way. Not a stored field: the plan
+    // store refuses a plan carrying it (training plans are untemplated).
     bool workspaces_in_graph_pool = false;
     // Exact best-fit cache high-water from metadata allocation/free replay.
     // This ephemeral execution pool stays in the workspace population and
@@ -234,7 +235,7 @@ struct StageResourcePlan {
             streaming_ring_bytes), graph_storage_bytes);
     }
     [[nodiscard]] std::size_t workspace_bytes() const {
-        // (E61: a plan whose workspaces live in its graph pool funds them there, not again here -- in either branch)
+        // (E61: a plan whose workspaces live in its graph pool funds them there, not again here)
         const auto library = workspaces_in_graph_pool ? std::size_t{0} : library_workspace_bytes;
         if (workspace_reuse_bytes)
             return checked_resource_add(

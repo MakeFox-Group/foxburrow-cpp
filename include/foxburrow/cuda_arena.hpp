@@ -59,6 +59,13 @@ class StageCursor;   // (plan_offsets.hpp: E23 step 9's walk of a stage's progra
 
 namespace fb {
 
+// (E40) What a pool's growth trace (Arena::trace_pool_growth) has not said yet: the sizes it armed that no growth
+// has said (ascending), and the bytes of each traced growth's holder still live (ascending) -- one never freed logs
+// no [pool-growth-holder] line, so its absence is said here rather than read as a lost line.
+struct TracedPoolGrowth {
+    std::vector<std::size_t> unsaid, holders_live;
+};
+
 // ---------------------------------------------------------------------------
 // Lifetime
 // ---------------------------------------------------------------------------
@@ -761,8 +768,8 @@ public:
     // `id` is logged with its stack and the pool's blocks that could have served it, once per size -- exact sizes,
     // so a pool that grows thousands of blocks logs only the few asked for. False for a pool the arena does not hold.
     bool trace_pool_growth(PoolId id, const std::vector<std::size_t>& sizes);
-    // The sizes trace_pool_growth armed in pool `id` that no growth has said yet (ascending).
-    [[nodiscard]] std::vector<std::size_t> traced_pool_growth(PoolId id) const;
+    // What pool `id`'s trace has not said yet (TracedPoolGrowth, above the class).
+    [[nodiscard]] TracedPoolGrowth traced_pool_growth(PoolId id) const;
     // How many private pools the arena holds (in use, or finished and not
     // yet retired). It stays near the number of stages running: one that
     // climbs with uptime is pools that are never erased, and every pool free
@@ -1907,12 +1914,15 @@ private:
         std::uint64_t off_phase = 0;
         bool off_counted_live = false;   // (E36: live at a program allocation, counted once since it was cached)
         std::thread::id off_thread;      // (E36: the thread whose load carved it; its program allocation releases it)
-        // (E45, an execution pool's block: the ordinal of the allocation that last took it (PrivatePool::allocations;
-        //  0: none counted, a region's own block), and whether a growth named it its holder -- its free is then
-        //  recorded, PrivatePool::holder_freed. Any pool's block: the thread that last took it, and (E40) whether a
-        //  TRACED growth (a size a plan's simulation never grew, Arena::trace_pool_growth) named it its holder -- its
-        //  free is then logged once with its stack, `[pool-growth-holder]`: the growth's stack says who asked, this
-        //  one says what let go of the block the simulation had free by then.)
+        // E45: an execution pool's block keeps the ordinal of the allocation that last took it
+        // (PrivatePool::allocations; 0 for a region's own block, and in every other pool, which counts none) and
+        // whether a growth named it its holder (its free is then recorded, PrivatePool::holder_freed). Any pool's
+        // block keeps the thread that carved it or last reused it, and (E40) whether a TRACED growth (a size a
+        // plan's simulation never grew, Arena::trace_pool_growth) named it its holder: its free is then logged once
+        // with its stack, `[pool-growth-holder]` -- the growth's stack says who asked, this one what let go of the
+        // block the simulation had free by then. The mark is set at the census, before the carve: a growth the
+        // carve then refuses or unwinds (retried untraced, its size spent) leaves its holder marked, its line
+        // already said. Never freed (held to the arena's end), it is named by traced_pool_growth instead.
         std::size_t ordinal = 0;
         std::thread::id taker;
         bool holder = false;

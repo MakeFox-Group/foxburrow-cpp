@@ -3892,11 +3892,18 @@ bool Arena::trace_pool_growth(PoolId id, const std::vector<std::size_t>& sizes) 
     return true;
 }
 
-std::vector<std::size_t> Arena::traced_pool_growth(PoolId id) const {
+TracedPoolGrowth Arena::traced_pool_growth(PoolId id) const {
     std::lock_guard<std::mutex> lk(mu_);
+    TracedPoolGrowth out;
     const auto pool = private_pools_.find(id);
-    return pool == private_pools_.end() ? std::vector<std::size_t>{}
-        : std::vector<std::size_t>(pool->second.traced_growth.begin(), pool->second.traced_growth.end());
+    if (pool == private_pools_.end()) return out;
+    out.unsaid.assign(pool->second.traced_growth.begin(), pool->second.traced_growth.end());
+    for (const auto base : pool->second.blocks)
+        if (const auto block = pool_blocks_.find(base);
+            block != pool_blocks_.end() && block->second.live && block->second.trace_free)
+            out.holders_live.push_back(block->second.span.bytes);
+    std::sort(out.holders_live.begin(), out.holders_live.end());
+    return out;
 }
 
 std::vector<std::size_t> Arena::pool_block_sizes(PoolId id, bool live_only) const {
@@ -4124,8 +4131,12 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
         // (E40: a traced growth's holder freed: what let go of it, by its stack; once)
         block.trace_free = false;
         try {
-            spdlog::info("[pool-growth-holder] side=stage freed bytes={}#{}{} stack:\n{}", block.span.bytes,
-                         block.ordinal, std::this_thread::get_id() != block.taker ? " other-thread=1" : "",
+            // (a pool without ordinals names the block by its base, as the growth's line did; the stack is taken
+            //  under the lock, as the growth's is: once a traced growth, a handful a job)
+            spdlog::info("[pool-growth-holder] side=stage freed bytes={} stack:\n{}",
+                         (block.ordinal != 0 ? fmt::format("{}#{}", block.span.bytes, block.ordinal)
+                                             : fmt::format("{}@{:#x}", block.span.bytes, base)) +
+                             (std::this_thread::get_id() != block.taker ? " other-thread=1" : ""),
                          c10::get_backtrace(1, 40));
         } catch (...) {}
     }
@@ -4565,7 +4576,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                  traced ? " traced=1" : "", making ? " region=1" : "", bytes,
                                  held.empty() ? std::string(" none") : held,
                                  holder_base == 0 ? std::string("none")
-                                                  : fmt::format("{}#{}", holder_bytes, holder_ordinal),
+                                 : holder_ordinal != 0 ? fmt::format("{}#{}", holder_bytes, holder_ordinal)
+                                                       : fmt::format("{}@{:#x}", holder_bytes, holder_base),
                                  c10::get_backtrace(1, 40));
                 } catch (...) {}
         }

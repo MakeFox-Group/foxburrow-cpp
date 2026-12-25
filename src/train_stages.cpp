@@ -1755,9 +1755,12 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
     try {
         // (the sizes armed at the segment's start that its pool never grew; the run's word was consumed there,
         //  so a comparison that throws leaves nothing stale; a line that cannot be said costs only itself)
+        // (and the traced growths' holders still live: never freed, so no [pool-growth-holder] line said them)
         if (session) try {
-            if (const auto unsaid = session->traced_pool_growth(); !unsaid.empty())
-                log_pool_histogram("traced-not-grown", job.id(), begin, end, unsaid);
+            const auto traced = session->traced_pool_growth();
+            if (!traced.unsaid.empty()) log_pool_histogram("traced-not-grown", job.id(), begin, end, traced.unsaid);
+            if (!traced.holders_live.empty())
+                log_pool_histogram("traced-holder-live", job.id(), begin, end, traced.holders_live);
         } catch (...) {
             try {
                 spdlog::warn("[train-pool] job={} steps={}..{} the traced sizes not grown could not be read",

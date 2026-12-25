@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+namespace fb { struct TracedPoolGrowth; }
+
 namespace foxburrow {
 
 // Owns stream capture, allocator routing and the resulting graph as one
@@ -45,8 +47,8 @@ public:
     // Diagnostic (E40): Arena::trace_pool_growth on the session's pool. False before the pool exists (the first
     // run_in_pool makes it).
     bool trace_pool_growth(const std::vector<std::size_t>& sizes);
-    // Arena::traced_pool_growth on the session's pool: the armed sizes not yet said.
-    std::vector<std::size_t> traced_pool_growth() const;
+    // Arena::traced_pool_growth on the session's pool: the armed sizes not yet said, the traced holders still live.
+    fb::TracedPoolGrowth traced_pool_growth() const;
     // Runs `work` on the capture stream with this thread's allocations taken
     // from the session's pool: operator-by-operator work that shares storage
     // with the captured graphs, or tensors the graphs read that must live as

@@ -441,7 +441,7 @@ bool CudaGraphSession::trace_pool_growth(const std::vector<std::size_t>& sizes) 
     return impl_->arena.trace_pool_growth(impl_->pool, sizes);
 }
 
-std::vector<std::size_t> CudaGraphSession::traced_pool_growth() const {
+fb::TracedPoolGrowth CudaGraphSession::traced_pool_growth() const {
     return impl_->arena.traced_pool_growth(impl_->pool);
 }
 

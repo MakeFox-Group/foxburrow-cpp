@@ -73,7 +73,10 @@ public:
             arena_ = arena;
             owner_ = owner;
             // (E45: the execution's overdraft before this stage -- a standing claim (the tagger's) outlives its
-            //  stages and keeps its overdraft, so only what THIS stage drew past its plan says its plan's growths)
+            //  stages and keeps its overdraft, so only what THIS stage drew past its plan says its plan's growths.
+            //  Read before the cursor exists, though only a cursor reads it: offering the offsets may allocate. The
+            //  claim is found by its owner's name: one replaced mid-stage, or a standing claim another thread draws
+            //  on at once, would misplace the delta -- no stage path does either today.)
             overdraft_before_ = arena->execution_overdraft(*owner);
             if (!plan || plan->workspace_reuse_bytes == 0) return;
             const auto& source = plan->offsets;
@@ -112,8 +115,10 @@ public:
             foxburrow::plan::settle_run_verification(*cursor_, succeeded_ && attempts_ == 1);
         // (E45: a stage that overdrew says its plan's growths beside its pool's -- before its claim is released,
         //  at the stage's retirement (claim_completion, destroyed after this), so its overdraft still reads)
-        if (cursor_ && arena_ && owner_ && arena_->execution_overdraft(*owner_) > overdraft_before_)
-            foxburrow::plan::say_plan_growths(*cursor_, *owner_);
+        if (cursor_ && arena_ && owner_) try {
+                if (arena_->execution_overdraft(*owner_) > overdraft_before_)
+                    foxburrow::plan::say_plan_growths(*cursor_, *owner_);
+            } catch (...) {}   // (the overdraft's read takes a mutex: a diagnostic lost, never the destructor)
     }
     // E38: each attempt of the stage on these offsets (run_and_finish: the first, then any in-place retry), and
     // its success (run_work's success path, no member failed): note_attempt only from run_and_finish, note_success

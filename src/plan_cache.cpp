@@ -1422,8 +1422,9 @@ void say_plan_growths(const StageCursor& cursor, const std::string& owner) noexc
                 pool = a.pool_after;
             }
         }
-        // (the replay's time said: it runs on the stage's thread before its claim is released; the list unbounded,
-        //  as [pool-growths]' is -- one entry a growth, said only for a stage that overdrew)
+        // (the replay's time said: it runs on the stage's thread before its claim is released, the lane busy; the
+        //  list unbounded, as [pool-growths]' is -- one entry a growth, said only for a stage that drew past its plan
+        //  itself)
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         spdlog::info("[plan-growths] owner={} sim={} allocations={} growths={} pool={} replay_ms={:.1f}:{}", owner,
                      replay.sim, ordinal, growths, pool, ms, at);
@@ -2377,7 +2378,8 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
                     std::vector<UseWork> template_uses, trace_uses;
                     // (settle false on both: the settle extrapolation skips settled middle passes even with a
                     //  record, so a skipping side's record would lack their allocations and misplace the first
-                    //  difference)
+                    //  difference. Both sides are then the exact program: a difference made by the skip alone is the
+                    //  settle check's to name (settle_diff, E19), not this diagnosis')
                     (void)used->evaluate(request.bindings, request.key.cuda_index(), &template_record, &template_uses,
                                          /*settle=*/false);
                     const auto retraced = traced.variant->evaluate(request.bindings, request.key.cuda_index(),

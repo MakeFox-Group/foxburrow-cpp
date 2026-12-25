@@ -5758,6 +5758,8 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     whose latent is 32-33 x 33); each windowed group adds its window-count classes (2, 3, then 4-or-more, which
     serves them all once traced). This is bounded and below the limit of 8 when the clone guard is gone; the
     P3 reading must show it (variants per ltx_vae_decode key).
+  - DEPLOYED 12-25 03:22:50 to glucose: a09e2601 (E60's crop gather e81beefd, the ExprPool range folds c1251270, and
+    their audit fixes; rules check 0 failures, the fold case passing). The P3 window restarts at 03:22.
   - TEST (owed): ltx_vae_decode at sizes on and off the grid (the traffic's own) must read 0
     discards, its variant count per key small and stable, settle differences 0; plan_rules_check passes.
 **P3 READING 12-25 01:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 2.5 h, undisturbed).** GET

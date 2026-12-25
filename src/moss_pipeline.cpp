@@ -2656,8 +2656,11 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         if (merging) {
             draft.plan.transient_load_bytes =
                 checked_resource_add(draft.plan.transient_load_bytes, pending_bake->plan.device_bytes);
-            // (the copies the merge makes as the DiT loads: E56 -- it priced only the factors, ~2 GiB, against
-            //  16 GiB measured with the full-precision rows)
+            // (the copies the merge makes as the DiT loads: E56 -- the plan priced the DiT and the factors, 7.4 GiB,
+            //  against 16.5 GiB measured with the full-precision rows. A plain constant of the draft, as
+            //  transient_load_bytes above: no field expression prices initial_h2d_bytes, so it is set here, after
+            //  the trace. A lane already holding the merged DiT skips the merge: priced as made, as its scratch is --
+            //  the plan cannot know the lane it lands on.)
             draft.plan.initial_h2d_bytes =
                 checked_resource_add(draft.plan.initial_h2d_bytes, pending_bake->plan.h2d_bytes);
         }

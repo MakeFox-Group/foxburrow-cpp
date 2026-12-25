@@ -2,7 +2,8 @@
 
 #include "foxburrow/plan_trace.hpp"   // PlanTracePause: a measured load is never a stage program's
 
-#include <ATen/ATen.h>
+#include <ATen/core/Tensor.h>
+#include <c10/core/TensorOptions.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -157,7 +158,8 @@ MetaLoadMeasure measure_meta_load(Load&& load) {
 }
 // An upload replayed on Meta: the device tensor the run's copy makes (`sizes`, `options`' dtype), counted in the
 // active trace's uploaded bytes (none outside a trace, or under a MetaAllocationTracePause). Every Meta stand-in for
-// a host-to-device copy is this, so a plan prices the copies its replay makes.
+// a host-to-device copy is this, so a plan prices the copies its replay makes. Counted as the tensor's own bytes --
+// what crosses the link -- never the allocation's aligned size (allocated_bytes).
 at::Tensor meta_upload(at::IntArrayRef sizes, const at::TensorOptions& options);
 // A host tensor's upload replayed on Meta, laid out as transfer_prepared_tensor's copy is (its strides when dense).
 at::Tensor meta_upload(const at::Tensor& source);

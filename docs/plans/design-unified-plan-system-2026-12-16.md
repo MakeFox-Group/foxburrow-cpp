@@ -5776,6 +5776,26 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**P3 READING 12-25 14:10 local (the window 10:58:16- on ed41c1ec, E45's traced prod window (plan_trace_dir on);
+store cold from the boot, 3.2 h old).**
+- GET /api/v1/plan at 14:10: settle 5,552 checks, 0 differences, 0 refusals, 0 errors; run_verify_unsettled 0;
+  failures 0; forecasts 0 misses on every op.
+- Log 10:58-14:10: 0 discards, 0 execution overdrafts, 0 [pool-growths] lines; the defect watch (GNU grep) silent.
+  [plan] outcomes: trace 1,151, template 570, template+verify 1,217, template+check 224, template+run 148.
+- Per op, the last two hours (R3 traces / all full traces / runs, from the snapshots):
+  moss_dit_sample 46/65/832 then 23/49/519 (97% template); moss_text_encode 22/42/1,141 then 12/27/722 (80%);
+  moss_vae_decode 31/127/7,354 then 30/669/5,484 (33%); vae_decode 161/373/2,744 then 78/145/1,135 (51%);
+  moss_init_latent 1/54/1,476 then 29/80/2,104 (61%); h3_dit_sample 16/19/230 then 14/19/298 (68%);
+  h3_text_encode 8/13/190 then 12/15/249 (67%); rrdb 50/104/640 then 80/110/583 (43%); ltx_* at most 8 traces an
+  hour, 79-100%; moss_hires_encode 0/0/264 then 0/40/204 (26%); moss_ref_encode0 0/24/198 in the last hour (23%).
+  Full traces fall on moss_dit_sample, moss_text_encode, vae_decode and ltx_*; moss_vae_decode's last hour rose
+  (669 traces), as did moss_hires_encode and moss_ref_encode0 (new shapes reaching a cold store).
+- E45: no overdraft in 3.2 h of traced prod, against five in the 1.5 h before. The trace writes themselves (an
+  append per allocation and free, under the arena lock) slow each allocation and may change the free order the
+  overdrafts came from; the window runs on, and if it ends with none, the traces cannot catch it and the plan
+  simulation's ordinals beside the run's (recorded above) are the next tool.
+- Verdict: 0 discards, clean settle. Traces not settled on a 3.2 h cold store. Items 3, 4, 5, 8, 9, 11, 12 and P3 stay
+  OPEN; E45 open.
 **P3 READING 12-25 11:0x local (the window 09:31:06-10:58:16 on ed41c1ec, store cold from the new build id; ended by
 E45's traced prod window).**
 - GET /api/v1/plan, the window's last snapshot (10:50:36): settle 4,477 checks, 0 differences, 0 refusals, 0 errors.

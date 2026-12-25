@@ -4303,8 +4303,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   free logs its stack once (`[pool-growth-holder] side=stage freed bytes=... [other-thread=1] stack:`): the growth's
   stack says who asked, the holder's says what let go -- an autograd node's release, a graph session's static
   output, the optimizer -- of the block the simulation had free. PoolBlock::taker is now set at every reuse in any
-  pool, so other-thread is read in a graph pool too. Build, audit, glucose deploy follow; the next SDXL LoRA job
-  reads it.
+  pool, so other-thread is read in a graph pool too. AUDITED in three passes (2 LOW + 3 NIT; 2 LOW + 3 NIT; 3 NIT,
+  all fixed: 122c4618 -- a traced holder still live at the segment's end is said, `[train-pool]
+  side=traced-holder-live`, through traced_pool_growth now returning fb::TracedPoolGrowth {unsaid, holders_live};
+  a graph pool's holder named `bytes@0xbase`; the mark before the carve and the stack under the lock stated --
+  0e977a59, 3691aa8b). BUILT (0e977a59; 3691aa8b comments only): ninja_exit=0, plan_rules_check PASSED 0 failures.
+  DEPLOYED to glucose 15:18:15 (pid 3077272), after job 35839335 finished; the defect watch re-armed with the
+  holder lines. The next SDXL LoRA job reads it.
 - [x] **E41** (CLOSED 12-24 18:2x: the prepared-input rule carried the day's readings -- every H3 keyframe and dit-sample run after E49(b) / E54 proves with its prepared arrivals filed Kept (to_end_inputs 1 and 4, run_only == to_end - to_end_inputs), and no served run overdrew a kept term after E49(b)'s pad copy was fixed) (FOUND 12-23 13:2x, the P3 reading below) **a CPU-prepared input kept to its stage's end is funded by
   nobody in a served plan.** Job 35773797, sdxl_vae_encode on cuda1 (the 5080), 12:47:09: img2img, prepared pixels
   1x3x2304x1536 fp16 (20.25 MiB), tile 64, tile batch 2, answered memo<template+check and SERVED at 702.3 MiB (region

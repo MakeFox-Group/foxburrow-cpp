@@ -5708,7 +5708,9 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     constants, so it is H itself (plan_dim.hpp:130, plan_expr.cpp:255): proven, no guard. LOW: the crop's cost figure
     (corrected above). NITs fixed: decode_tiled's stale "the first window makes the result" comment; pad_t reads the
     frames only on the non-causal path; its empty-input comment names LibTorch's bounds check.
-  - TEST (owed): deploy to glucose; ltx_vae_decode at sizes on and off the grid (the traffic's own) must read 0
+  - DEPLOYED 12-25 02:34:09 to glucose (6939c969 + f5f9304b; 6bde3bd5 is a comment). This ends the P3 window
+    of 22:39-02:31 (its last reading at 01:13; one discard since, this one); the P3 window restarts at 02:34.
+  - TEST (owed): ltx_vae_decode at sizes on and off the grid (the traffic's own) must read 0
     discards, its variant count per key small and stable, settle differences 0; plan_rules_check passes.
 **P3 READING 12-25 01:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 2.5 h, undisturbed).** GET
 /api/v1/plan: settle_checks 4,469, differences 0, refusals 0, errors 0; offset_checks 4,498, offset_errors 0;

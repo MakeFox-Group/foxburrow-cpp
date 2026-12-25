@@ -67,9 +67,8 @@ LtxVaeConv conv3d_k3(int64_t in_ch, int64_t out_ch) {
 // motion — the artefact is invisible on a static background and obvious on a
 // moving subject.
 // (x's frames are a Dim: a window's length is a formula. Every caller pads at least one frame: a window, a clip
-// and a latent never have none, and an empty one fails at its first narrow.)
+// and a latent never have none, and an empty one fails LibTorch's bounds check at the first frame's narrow.)
 torch::Tensor pad_t(const torch::Tensor& x, bool causal) {
-    const auto frames = fb::dim(x, 2);
     const int64_t k = 3;
     const int64_t front = causal ? (k - 1) : ((k - 1) / 2);
     // One destination, with broadcast edge views: two successive cats kept
@@ -78,7 +77,7 @@ torch::Tensor pad_t(const torch::Tensor& x, bool causal) {
     edge_shape[2] = Dim(front);
     const auto first = fb::expand(x.narrow(2, 0, 1), edge_shape);
     if (causal) return torch::cat({first, x}, 2);
-    const auto last = fb::narrow(x, 2, frames - 1, 1);
+    const auto last = fb::narrow(x, 2, fb::dim(x, 2) - 1, 1);
     return torch::cat({first, x, last}, 2);
 }
 
@@ -377,7 +376,7 @@ torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z,
     // asynchronous reuse pool then reuses the same buffers and library plans
     // instead of retaining several incompatible edge/interior working sets.
     // (Rows and columns as chunks of the step: the core of each window, its start and length; §5.8's core
-    // and halo. The first window makes the result; every other allocates alike.)
+    // and halo. Every window allocates alike: the result is made before the loops.)
     const auto height_window = plan::min(height, spatial_step + halo * 2);
     const auto width_window = plan::min(width, spatial_step + halo * 2);
     // The result is made before the loops, never by the first window (plan design E20: a first pass that
@@ -494,7 +493,7 @@ torch::Tensor upsample_by_time(LtxVaeUpsampleImpl& up, const torch::Tensor& x) {
         const auto kept = fb::narrow(expanded, 2, first - w.window_begin * stride, count);
         require_piece_fits("an upsample window", kept, place);
         place.copy_(kept);
-    });
+    }, fb::RepeatPasses::InPlace);
     return result;
 }
 
@@ -530,7 +529,7 @@ torch::Tensor pixels_by_windows(const char* name, const torch::Tensor& x, const 
         const auto place = fb::narrow(result, 1, w.begin, w.end - w.begin);
         require_piece_fits("a pixel window", kept, place);
         place.copy_(kept);
-    });
+    }, fb::RepeatPasses::InPlace);
     return result;
 }
 }  // namespace

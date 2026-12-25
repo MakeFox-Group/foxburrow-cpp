@@ -5691,12 +5691,23 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     x st less the invented one, H x sh, W x sw); pixels_by_windows makes its result before the loop from x's sizes and
     the caller's per-axis picture scales (kPatch for pixels_by_time; the last stage's sh, sw x kPatch for
     tail_by_time); the crop always runs (a size on the grid moves each frame onto itself: one frame's clone and copy
-    per frame, ~3 GB of traffic at 1920x1088x121, ~2 ms on the 5090). DUPLICATION: decode_tiled's hand-written
+    per frame: ~6 GB of traffic at 1920x1088x121 -- the clone's read and write, then the copy's -- and 242 small
+    launches, ~3-4 ms on the 5090 (the audit's figure; the first draft said ~2 ms). DUPLICATION: decode_tiled's hand-written
     "window decoded to ..." check and the two new copy sites share one helper, require_piece_fits(what, made, into)
     (element type and every size, compared as formulas: equal ones proven, so no guard -- copy_ would cast or
     broadcast silently). The remaining split sources are real branches: the whole-or-windowed tests per stage
     (+0x1397b0d) and the clone rule's guard; each is one variant boundary, and with the window counts now served by
     one middle (§5.2a: a middle serves every count with the head and tail) they no longer multiply.
+  - **AUDIT (sonnet, 12-25 02:3x): no CRITICAL/HIGH; all findings fixed in the follow-up commit.** MEDIUM: both
+    window loops stayed RepeatPasses::Kept though their bodies now write only into a result made before the loop --
+    InPlace is that declaration (plan_access.hpp: "a pass writes its results only into tensors made before the loop
+    ... an exact plan may count, rather than run, the middle passes"; decode_tiled's loops already declare it):
+    FIXED, both are InPlace (res_block_by_time stays Kept: it carries `kept` from pass to pass). LOW (plausible):
+    whether require_piece_fits's equalities are proven through the convolution -- READ: conv_output_side(H, 3, 1, 1)
+    = floordiv(H + 2 - 2 - 1, 1) + 1, ExprPool::floordiv returns its operand at divisor 1 and build_add folds the
+    constants, so it is H itself (plan_dim.hpp:130, plan_expr.cpp:255): proven, no guard. LOW: the crop's cost figure
+    (corrected above). NITs fixed: decode_tiled's stale "the first window makes the result" comment; pad_t reads the
+    frames only on the non-causal path; its empty-input comment names LibTorch's bounds check.
   - TEST (owed): deploy to glucose; ltx_vae_decode at sizes on and off the grid (the traffic's own) must read 0
     discards, its variant count per key small and stable, settle differences 0; plan_rules_check passes.
 **P3 READING 12-25 01:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 2.5 h, undisturbed).** GET

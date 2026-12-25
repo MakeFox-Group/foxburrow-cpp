@@ -273,6 +273,11 @@ thread_local bool measuring = false;
 // (the boot's outcome, for a later session's warning to name: no boot yet, measured, grew nothing, could not)
 enum class BootMeasure : int { none, measured, no_growth, failed };
 std::atomic<BootMeasure> boot_measure{BootMeasure::none};
+// (the boot's measuring failed: `failed` replaces no outcome only -- a kept measurement or no-growth stands)
+void note_boot_failed() noexcept {
+    auto expected = BootMeasure::none;
+    boot_measure.compare_exchange_strong(expected, BootMeasure::failed, std::memory_order_relaxed);
+}
 }  // namespace
 
 std::size_t CudaGraphSession::library_workspace_bytes() {
@@ -346,9 +351,7 @@ void CudaGraphSession::measure_library_workspace() noexcept {
             for (int attempt = 0; attempt < 500 && !(session = try_create()); ++attempt)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (!session) {
-                // (`failed` replaces no outcome only, as below: no session made, none was kept)
-                auto none = BootMeasure::none;
-                boot_measure.compare_exchange_strong(none, BootMeasure::failed, std::memory_order_relaxed);
+                note_boot_failed();   // (no session made: no measurement was kept)
                 spdlog::warn("[graph-session] the stream's BLAS workspace could not be measured (the card's driver "
                              "stayed busy): plans take LibTorch's rule, {} B", library_workspace_bytes());
                 return;
@@ -362,10 +365,9 @@ void CudaGraphSession::measure_library_workspace() noexcept {
             (void)session->retire_now();
         }();
     } catch (...) {
-        // (a throw after the outcome was kept -- the session's own close, its retirement -- leaves it: `failed` only
-        //  replaces no outcome; a kept measurement is what plans take)
-        auto none = BootMeasure::none;
-        boot_measure.compare_exchange_strong(none, BootMeasure::failed, std::memory_order_relaxed);
+        // (a throw after the outcome was kept -- the session's own close, its retirement -- leaves it; a kept
+        //  measurement is what plans take)
+        note_boot_failed();
         const bool kept = measured_library_workspace.load(std::memory_order_relaxed) != 0;
         try {   // (all of the saying inside: a throw here is lost, never out of this noexcept function)
             std::string why = "not a standard exception";
@@ -374,7 +376,8 @@ void CudaGraphSession::measure_library_workspace() noexcept {
             } catch (const std::exception& e) {
                 why = e.what();
             } catch (...) {}
-            // (the session failed -- before its outcome, or in its close or retirement after it)
+            // (the session failed -- before its outcome, or in its close or retirement after it; `kept` names what
+            //  plans take)
             spdlog::warn("[graph-session] the boot's measuring session failed ({}): plans take {}, {} B", why,
                          kept ? "its measurement" : "LibTorch's rule", library_workspace_bytes());
         } catch (...) {}

@@ -326,7 +326,7 @@ void make_library_workspace(CudaGraphSession& session, bool& made) {
                      boot == BootMeasure::measured    ? "the boot's measurement"
                      : boot == BootMeasure::no_growth ? "LibTorch's rule: the boot's session grew nothing"
                      : boot == BootMeasure::failed    ? "LibTorch's rule: the boot could not measure it"
-                     : "LibTorch's rule: no boot outcome yet (a tool, a session during the boot's, or a failed lane)");
+                     : "LibTorch's rule: no boot outcome yet (a tool, or a session while the boot measures)");
     }
 }
 }  // namespace
@@ -346,7 +346,9 @@ void CudaGraphSession::measure_library_workspace() noexcept {
             for (int attempt = 0; attempt < 500 && !(session = try_create()); ++attempt)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (!session) {
-                boot_measure.store(BootMeasure::failed, std::memory_order_relaxed);   // (no session: no outcome yet)
+                // (`failed` replaces no outcome only, as below: no session made, none was kept)
+                auto none = BootMeasure::none;
+                boot_measure.compare_exchange_strong(none, BootMeasure::failed, std::memory_order_relaxed);
                 spdlog::warn("[graph-session] the stream's BLAS workspace could not be measured (the card's driver "
                              "stayed busy): plans take LibTorch's rule, {} B", library_workspace_bytes());
                 return;
@@ -372,6 +374,7 @@ void CudaGraphSession::measure_library_workspace() noexcept {
             } catch (const std::exception& e) {
                 why = e.what();
             } catch (...) {}
+            // (the session failed -- before its outcome, or in its close or retirement after it)
             spdlog::warn("[graph-session] the boot's measuring session failed ({}): plans take {}, {} B", why,
                          kept ? "its measurement" : "LibTorch's rule", library_workspace_bytes());
         } catch (...) {}

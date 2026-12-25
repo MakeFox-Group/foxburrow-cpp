@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <stdexcept>
+#include <string>
 #include <atomic>
 #include <optional>
 #include <thread>
@@ -325,7 +326,7 @@ void make_library_workspace(CudaGraphSession& session, bool& made) {
                      boot == BootMeasure::measured    ? "the boot's measurement"
                      : boot == BootMeasure::no_growth ? "LibTorch's rule: the boot's session grew nothing"
                      : boot == BootMeasure::failed    ? "LibTorch's rule: the boot could not measure it"
-                     : "LibTorch's rule: no boot measurement (a tool, or a lane that failed before its warm-up)");
+                     : "LibTorch's rule: no boot outcome yet (a tool, a session during the boot's, or a failed lane)");
     }
 }
 }  // namespace
@@ -345,7 +346,7 @@ void CudaGraphSession::measure_library_workspace() noexcept {
             for (int attempt = 0; attempt < 500 && !(session = try_create()); ++attempt)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (!session) {
-                boot_measure.store(BootMeasure::failed, std::memory_order_relaxed);
+                boot_measure.store(BootMeasure::failed, std::memory_order_relaxed);   // (no session: no outcome yet)
                 spdlog::warn("[graph-session] the stream's BLAS workspace could not be measured (the card's driver "
                              "stayed busy): plans take LibTorch's rule, {} B", library_workspace_bytes());
                 return;
@@ -358,18 +359,22 @@ void CudaGraphSession::measure_library_workspace() noexcept {
             //  through the retirement, which allocates nothing in a pool)
             (void)session->retire_now();
         }();
-    } catch (const std::exception& e) {
-        // (a throw after the measurement was kept -- the session's own close, its retirement -- leaves it: the
-        //  figure stands, and is what plans take)
+    } catch (...) {
+        // (a throw after the outcome was kept -- the session's own close, its retirement -- leaves it: `failed` only
+        //  replaces no outcome; a kept measurement is what plans take)
+        auto none = BootMeasure::none;
+        boot_measure.compare_exchange_strong(none, BootMeasure::failed, std::memory_order_relaxed);
         const bool kept = measured_library_workspace.load(std::memory_order_relaxed) != 0;
-        if (!kept) boot_measure.store(BootMeasure::failed, std::memory_order_relaxed);
-        try {
-            spdlog::warn("[graph-session] the boot's measuring session failed ({}): plans take {}, {} B", e.what(),
+        try {   // (all of the saying inside: a throw here is lost, never out of this noexcept function)
+            std::string why = "not a standard exception";
+            try {
+                throw;
+            } catch (const std::exception& e) {
+                why = e.what();
+            } catch (...) {}
+            spdlog::warn("[graph-session] the boot's measuring session failed ({}): plans take {}, {} B", why,
                          kept ? "its measurement" : "LibTorch's rule", library_workspace_bytes());
         } catch (...) {}
-    } catch (...) {
-        if (measured_library_workspace.load(std::memory_order_relaxed) == 0)
-            boot_measure.store(BootMeasure::failed, std::memory_order_relaxed);
     }
 }
 

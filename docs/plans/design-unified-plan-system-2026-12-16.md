@@ -4287,7 +4287,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   retried (one attempt; the plain growth record follows any retry); a segment without graphs leaves the word
   alone (graphs are the committed plan's, one decision per run); a block's span is the aligned request
   (the unsimulated histogram matched the simulation block for block), so the armed keys match the asks.
-- [ ] **E41** (FOUND 12-23 13:2x, the P3 reading below) **a CPU-prepared input kept to its stage's end is funded by
+- [x] **E41** (CLOSED 12-24 18:2x: the prepared-input rule carried the day's readings -- every H3 keyframe and dit-sample run after E49(b) / E54 proves with its prepared arrivals filed Kept (to_end_inputs 1 and 4, run_only == to_end - to_end_inputs), and no served run overdrew a kept term after E49(b)'s pad copy was fixed) (FOUND 12-23 13:2x, the P3 reading below) **a CPU-prepared input kept to its stage's end is funded by
   nobody in a served plan.** Job 35773797, sdxl_vae_encode on cuda1 (the 5080), 12:47:09: img2img, prepared pixels
   1x3x2304x1536 fp16 (20.25 MiB), tile 64, tile batch 2, answered memo<template+check and SERVED at 702.3 MiB (region
   663.97 + kept_to_end 22.4 + the plan's other terms 15.9); peak 706.6 MiB = region + kept 22.4 + input 20.2 --

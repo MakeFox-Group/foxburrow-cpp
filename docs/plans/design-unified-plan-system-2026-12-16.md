@@ -4389,6 +4389,11 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the next Anima training plan (the audit's NIT, PLAUSIBLE): its graph branch zeroes activation_bytes but keeps
   output_bytes (finish_body's stage outputs) -- a training segment hands its result to the host, so it should be
   0; if not, the same pool-held double count, to drop the same way.
+  AUDITED in four passes (LOW: the proxy -> the marker; NITs: the marker read in both branches, the store's
+  refusal, its message and comment): 0824c9d3, 970ae1aa, 000a3548, 00dd2dce, 1878a0b9. BUILT (00dd2dce; 1878a0b9 a
+  comment and an include): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose 17:54. To prove:
+  the next SDXL LoRA job's [execution-fit] planned workspace without the 146 MiB term (153,092,096 B before) and no
+  overdraft from it.
 - [x] **E41** (CLOSED 12-24 18:2x: the prepared-input rule carried the day's readings -- every H3 keyframe and dit-sample run after E49(b) / E54 proves with its prepared arrivals filed Kept (to_end_inputs 1 and 4, run_only == to_end - to_end_inputs), and no served run overdrew a kept term after E49(b)'s pad copy was fixed) (FOUND 12-23 13:2x, the P3 reading below) **a CPU-prepared input kept to its stage's end is funded by
   nobody in a served plan.** Job 35773797, sdxl_vae_encode on cuda1 (the 5080), 12:47:09: img2img, prepared pixels
   1x3x2304x1536 fp16 (20.25 MiB), tile 64, tile batch 2, answered memo<template+check and SERVED at 702.3 MiB (region

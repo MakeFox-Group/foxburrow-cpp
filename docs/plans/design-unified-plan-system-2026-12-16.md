@@ -5315,6 +5315,24 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   Meta -- the declared layout must leave them out by name for those alternatives; MOSS's Qwen3 text sizes an upper
   bound inline (master bytes + one alignment a parameter, ~100 KB over). Both to DeclaredWeightFill next, with the
   streamed alternatives' exclusion designed first; E57 OPEN.
+  LTX TEXT WRITTEN (f7bcd5d0, 4ba682d1): LtxTextEncoderImpl::add_resident -- Gemma's tensors ("gemma." walk), then
+  both projections' weight and bias when resident; the audio projection is NOT a registered module, so a plain module
+  walk would have missed it on both sides at once (an undersized slot no validation could see). The plan declares
+  "ltx-text" per alternative (add_resident(rows == 0)) and its resident_weights_bytes is that layout's bytes (was the
+  measured live; equal by construction for walked tensors, as H3 text's); the load opens DeclaredWeightFill
+  (Covers::stage, Key::tenant) and validates; the projections' residency read from one plan pointer for the slot
+  and the install. AUDIT: no HIGH/MEDIUM; every alternative's walk traced equal (streamed: the projections Meta under
+  the trace pause in the plan, host-bound at run, both left out); Gemma's fp8 / NVFP4 buffers registered, no
+  placeholder left; the only CUDA caller under the text stage's own plan. FIXED: LOW -- the projections' residency
+  derived twice (now one local from one plan pointer). NOT A DEFECT: an empty tenant -- begin_weight_fill refuses
+  one before any slot opens. KEPT: LOW -- resident bytes now the layout's, not the trace's live (a live tensor
+  outside the walk would spill unseen; none exists -- every Gemma buffer is registered).
+  E58 AUDIT (2e35e7d1): no HIGH/MEDIUM. FIXED (0cf01275): LOW -- holding every down to the module's end raised a
+  single-chunk module's peak (each part's down now freed when its last rows merge: one at a time, as before); the
+  long lines, an include's order, a shadowing name.
+  DEPLOYED 12-24 21:1x (4ba682d1; full plan_rules_check PASSED on f7bcd5d0's build, store check on 4ba682d1's). MOSS's
+  Qwen3 text (diffusion_text_model.cpp) is E57's last loader: its plan sizes from geometry (text_storage), never a
+  Meta module, so its declared layout needs the walk's names from that geometry -- designed next.
 - [ ] **E58** written 2e35e7d1 (21:0x): FullPrecisionDowns -- a module's chunks share each source LoRA part's fp32
   `down` and alpha, uploaded by the first chunk that touches the part; the Meta replay walks the same code, so the
   priced uploads fall with the run's. Building with its audit.

@@ -7,6 +7,7 @@
 #include "foxburrow/minimax_h3_text.hpp"
 #include "foxburrow/weight_transfer.hpp"
 #include "foxburrow/module_load.hpp"
+#include "foxburrow/resident_layout.hpp"  // DeclaredWeightFill -- the resident text slot
 #include "foxburrow/meta_allocation_trace.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
@@ -19,7 +20,6 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
-#include <unordered_set>
 #include <optional>
 
 namespace foxburrow {
@@ -679,27 +679,8 @@ void MinimaxH3TextEncoderImpl::load(const WeightSource& f,
     device_ = device;
     dtype_  = dtype;
 
-    const ResidentLoadLayoutPlan* declared_layout = nullptr;
-    const auto resource_plan = StageResourcePlanScope::current();
-    if (device.is_cuda() && !stream) {
-        if (!resource_plan)
-            throw std::logic_error("H3 resident text load requires its resource plan");
-        const auto found = std::find_if(resource_plan->resident_load_layouts.begin(),
-            resource_plan->resident_load_layouts.end(), [](const auto& layout) {
-                return layout.name == "h3-text";
-            });
-        if (found == resource_plan->resident_load_layouts.end() || !found->bytes ||
-            found->bytes != resource_plan->resident_weights_bytes)
-            throw std::logic_error("H3 resident text load requires its exact packed layout");
-        declared_layout = &*found;
-    }
-    const auto allocation_start = std::chrono::steady_clock::now();
-    const auto fill = begin_weight_fill(device,
-        declared_layout ? declared_layout->layout_hash : 0,
-        declared_layout ? declared_layout->bytes : 0);
-    if (declared_layout)
-        add_stage_alloc_ms(std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - allocation_start).count());
+    const DeclaredWeightFill fill(device, "h3-text", DeclaredWeightFill::Covers::stage, DeclaredWeightFill::Key::layout,
+                                  !stream);
 
     // The int8_convrot checkpoint ships the embedding table at bf16 with no
     // scale; the NVFP4 one ships int8 rows plus a per-row scale. Loading the
@@ -738,33 +719,10 @@ void MinimaxH3TextEncoderImpl::load(const WeightSource& f,
     // against dequant-then-cuBLAS's ~36.
     if (stream) load_llm_streaming(f, device, dtype, prefetch_depth, std::move(stream_host));
     else        load_llm_resident(f, device, dtype);
-    if (declared_layout) {
-        const auto actual = h3_text_resident_layout(*this);
-        if (actual.hash != declared_layout->layout_hash || actual.bytes != declared_layout->bytes)
-            throw std::logic_error("H3 text storage differs from its committed packed layout");
-    }
+    fill.validate(*this);
     spdlog::info("[h3-text] ready on {} — {} layers, hidden {}, vision_enabled={} vision {}x{}",
                  device.str(), cfg_.num_layers, cfg_.hidden, cfg_.include_vision,
                  cfg_.vis_depth, cfg_.vis_hidden);
-}
-
-ModuleLayout h3_text_resident_layout(const torch::nn::Module& model) {
-    std::vector<SlotTensor> tensors;
-    std::unordered_set<const c10::StorageImpl*> storage;
-    const auto add = [&](const std::string& name, const torch::Tensor& tensor) {
-        if (!tensor.defined() || fb::weight_bytes(tensor) == 0 ||
-            !storage.insert(tensor.storage().unsafeGetStorageImpl()).second) return;
-        auto shape = fb::weight_sizes(tensor);
-        if (fb::weight_storage_bytes(tensor) != fb::weight_bytes(tensor))
-            shape = {static_cast<int64_t>(fb::weight_storage_bytes(tensor) / tensor.element_size())};
-        tensors.push_back({name, tensor.scalar_type(), std::move(shape), 0, 0});
-    };
-    for (const auto& tensor : model.named_parameters(true)) add(tensor.key(), tensor.value());
-    for (const auto& tensor : model.named_buffers(true)) add(tensor.key(), tensor.value());
-    for (const auto& child : model.named_modules())
-        if (const auto linear = std::dynamic_pointer_cast<nn::LinearImpl>(child.value()))
-            add(child.key() + ".pre_quant_scale", linear->pre_quant_scale);
-    return tensor_layout(tensors);
 }
 
 std::shared_ptr<const PreparedH3Text> prepare_h3_text(

@@ -22,6 +22,7 @@
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/plan_trace.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/resident_layout.hpp"
 #include "foxburrow/content_digest.hpp"
 #include <optional>
 #include <spdlog/spdlog.h>
@@ -160,6 +161,9 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
         model = LtxDiT(config);
         measure_load(plan, [&] {
             model->load(WeightSource(*file), meta_device, dtype);
+            // (the base load's storage, the run's one weight slot: the LoRAs attach after it closes)
+            const auto base = resident_layout(*model, meta_device);
+            plan.resident_load_layouts.push_back({"ltx-dit-base", base.hash, base.bytes});
             for (const auto& [lora, scale] : prepared.loras)
                 model->apply_lora(WeightSource(*lora), scale, meta_device, dtype);
             if (prepared.loras.size() > 1)

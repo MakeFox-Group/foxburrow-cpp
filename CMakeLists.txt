@@ -531,6 +531,7 @@ add_library(foxburrow_core STATIC
     src/stage_profiler.cpp
     src/cuda_allocator.cpp
     src/size_class.cpp
+    src/resident_layout.cpp
     src/config.cpp
     src/card_lock.cpp
     src/config_runtime.cpp

@@ -9,7 +9,7 @@
 
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
-#include "foxburrow/module_load.hpp"  // begin_weight_fill -- contiguous DiT slot
+#include "foxburrow/resident_layout.hpp"  // DeclaredWeightFill -- the contiguous DiT slot
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/nvfp4_native.hpp"
@@ -1256,6 +1256,12 @@ void LtxDiTImpl::load(const WeightSource& f, torch::Device device, c10::ScalarTy
     // band sized in hundreds of MiB, misses, and falls through to the stock
     // allocator on a card whose arena holds nearly all the VRAM.
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
+    // ONE contiguous weight slot for the resident load, at the plan's declared layout ("ltx-dit-base", the same walk
+    // on Meta): ~10 GiB of per-tensor allocations otherwise scatter through the durable band, each its own arena
+    // allocation, and the fill stream (E53) never carries their copies. A streamed DiT has no fixed home. The LoRAs
+    // attach after this load, outside the slot.
+    const DeclaredWeightFill dit_fill(device, "ltx-dit-base", DeclaredWeightFill::Covers::part,
+                                      DeclaredWeightFill::Key::tenant, !cfg_.stream_blocks);
     const std::string P = "model.diffusion_model.";
     int loaded = 0, missing = 0, fp8n = 0;
 
@@ -1357,6 +1363,7 @@ void LtxDiTImpl::load(const WeightSource& f, torch::Device device, c10::ScalarTy
                  loaded, missing, device.str(), c10::toString(dtype), fp8n);
     if (missing) throw std::runtime_error("ltx-dit: " + std::to_string(missing) +
                                           " missing tensors");
+    dit_fill.validate(*this);
 }
 
 // ---------------------------------------------------------------------------

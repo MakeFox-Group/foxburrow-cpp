@@ -11,7 +11,7 @@
 #include "foxburrow/fused_norm.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
-#include "foxburrow/module_load.hpp"  // begin_weight_fill -- contiguous DiT slot
+#include "foxburrow/resident_layout.hpp"  // DeclaredWeightFill -- the contiguous DiT slot
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/progress.hpp"   // throw_if_cancelled: per-block cancel poll
 #include "foxburrow/sage_attention.hpp"
@@ -1069,21 +1069,8 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
     // final dtype. Its exact padded layout keeps this load contiguous without
     // stranding the tail of a raw-file-sized slot when the final tensor spills.
     // Auxiliary branches and LoRA factors are installed after this slot closes.
-    std::size_t _dit_slot_bytes = 0;
-    if (device.is_cuda() && !cfg_.stream_blocks) {
-        const auto plan = StageResourcePlanScope::current();
-        if (!plan) throw std::logic_error("H3 resident load requires its resource plan");
-        const auto layout = std::find_if(plan->resident_load_layouts.begin(),
-            plan->resident_load_layouts.end(), [](const auto& item) {
-                return item.name == "h3-dit-base";
-            });
-        if (layout == plan->resident_load_layouts.end() || !layout->bytes)
-            throw std::logic_error("H3 resident load requires its final base layout");
-        _dit_slot_bytes = layout->bytes;
-    }
-    WeightFillGuard _dit_fill = begin_weight_fill(
-        device, weight_fill_key(fb::WeightTenantScope::current()),
-        _dit_slot_bytes);
+    const DeclaredWeightFill dit_fill(device, "h3-dit-base", DeclaredWeightFill::Covers::part,
+                                      DeclaredWeightFill::Key::tenant, !cfg_.stream_blocks);
 
     // LOAD AT THE STORED PRECISION unless a caller insists otherwise.
     //
@@ -1334,6 +1321,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
     if (missing > 0)
         throw std::runtime_error("minimax-h3: " + std::to_string(missing) +
                                  " tensors missing from the checkpoint");
+    dit_fill.validate(*this);
 }
 
 std::vector<std::array<int64_t, 2>> MinimaxH3Pack::text_runs(const torch::Tensor& text_tags, int64_t text_len) {

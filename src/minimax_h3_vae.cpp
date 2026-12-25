@@ -7,6 +7,7 @@
 #include "foxburrow/tile_starts.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/h3_vae_load.hpp"
+#include "foxburrow/resident_layout.hpp"
 #include "foxburrow/int8_convrot.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
@@ -381,7 +382,8 @@ void MinimaxH3VideoVAEImpl::load(const WeightSource& f, torch::Device device,
     // declared lifetime inherits the stage's Transient bracket and is served
     // from a lane band sized in hundreds of MiB.
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
-    H3VaeLoadScope load_scope(device, "h3-video-vae");
+    DeclaredWeightFill load_scope(device, "h3-video-vae", DeclaredWeightFill::Covers::stage,
+                                  DeclaredWeightFill::Key::layout);
     int loaded = 0, missing = 0;
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);

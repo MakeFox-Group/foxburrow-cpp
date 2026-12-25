@@ -77,8 +77,9 @@ public:
             //  stages and keeps its overdraft, so only what THIS stage drew past its plan says its plan's growths.
             //  Taken before anything of this stage can draw on the claim: its allocations come after this
             //  constructor (before it run only the scopes that name the stage, its plan and its trace's operator
-            //  names, none allocating; a member added here that allocates must come after this read). The claim is found by its owner's name: one replaced mid-stage, or a standing claim
-            //  another thread draws on at once, would misplace the delta -- no stage path does either today.)
+            //  names, none allocating; a member added here that allocates must come after this read). The claim is
+            //  found by its owner's name: one replaced mid-stage, or a standing claim another thread draws on at once,
+            //  would misplace the delta -- no stage path does either today.)
             overdraft_before_ = arena->execution_overdraft(*owner);
             const auto& source = plan->offsets;
             if (!source) {

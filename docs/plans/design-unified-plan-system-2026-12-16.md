@@ -5063,6 +5063,20 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   non-contiguous input, a workspace). TO READ at the next deploy (batched with E53's): a run-trace capture of an H3
   job (conf plan_trace_dir on tmpfs), the four unmatched allocations' `o` / `c` lines resolved by
   run_trace_callers.py, then the fix at their cause as E49(b)'s.
+  CAUSE FOUND 12-24 18:1x (deploy of E53 with plan_trace_dir = /tmp/fb_traces_e54; six H3 keyframe jobs: every
+  h3_dit_sample run to_end 5, run_only 9, as prod's). The run trace's unmatched allocations, each resolved by
+  addr2line: #1 / #2 (45,568 B) mod_tag / t_class uploaded in sample_pass's enter_pass (minimax_h3_pipeline.cpp
+  1232-1233, transfer_prepared_tensor); #7 / #9 (542,208 B = [S, 48] bf16, S = 5,643) the rope's cos / sin, made in
+  enter_pass; #95 (3,322,368 B) refine_text's fused RMS norm; #96 / #97 the video and audio noise uploads (1268-
+  1269). The PLAN's trace holds every one of them (the job's own plan trace: the maps in the pack's simulation, the
+  noise inputs, then the rope at allocation 119 / 134, refine_text's norm at 167) -- in ANOTHER ORDER: the plan makes
+  the noise inputs, then the rope, then refine_text; the run made the rope first, then the text, then the noise. The
+  cursor walks forward: it passed the noise sites looking for the rope's, so the noise, the rope's tables and the
+  norm went to the pool -- and the pack's maps, which the plan builds in MinimaxH3Pack::build before its trace opens,
+  were no program sites at all. FIX (this commit): the run follows the plan's order -- sample_pass uploads the noise,
+  makes the rope, then refines the text; the pack's maps and the noise arrive as CPU-prepared inputs
+  (fb::arriving_input), and the plan's trace makes the maps with fb::meta_input from the pass's own prepared pack,
+  first, as the run uploads them (E41's prepared inputs: Kept when kept to the end, program instances otherwise).
 - [ ] **E53** (FOUND 12-24 15:xx, E48's second question) **a model load's H2D rate collapses on a busy card, and
   the stage plan prices the uncontended link.** cuda0 (5090, split lanes): gemma4-vision 1,086 MiB at 0.18-0.51
   GB/s twice (12:23, 11:50) against 6-10.5 GB/s when quiet; RealESRGAN 32 MiB at 0.04-0.12 GB/s three times

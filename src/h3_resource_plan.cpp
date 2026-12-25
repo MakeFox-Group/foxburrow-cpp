@@ -724,6 +724,9 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
 
         MetaAllocationTraceScope trace(512, true);
         torch::Tensor text, kept_audio;
+        // (the pass's CPU-prepared maps, arriving first as the run uploads them -- sample_pass's enter_pass: E54)
+        pack.mod_tag = fb::meta_input(pass.pack.mod_tag, plan::Shape{pack.total});
+        pack.t_class = fb::meta_input(pass.pack.t_class, plan::Shape{pack.total});
         auto video = plan_input(refining ? inputs[2] : cpu.video_noise, video_sizes, symbols);
         auto audio = plan_input(refining ? inputs[3] : cpu.audio_noise, audio_sizes, symbols);
         bool veda_planned = false;

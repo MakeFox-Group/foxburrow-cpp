@@ -1229,9 +1229,10 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
                                      "keyframes and reference pictures of the request");
         if (pack.text_len.value() != text_len) throw std::logic_error("H3 prepared text geometry changed");
         cond = pack.cond_rows.value() > 0 ? cond_rows.narrow(0, first_row, pack.cond_rows.value()) : torch::Tensor{};
-        pack.mod_tag = transfer_prepared_tensor(pack.mod_tag, device_);
-        pack.t_class = transfer_prepared_tensor(pack.t_class, device_);
-        rope = minimax_h3_rope(pack.position_ids, dit->rope_inv_freq, device_, dtype_);
+        // (CPU-prepared inputs arriving, as the plan's trace makes them: fb::meta_input in h3_resource_plan, the
+        //  same order -- the pack's maps, the noise, the rope, then the text: E54)
+        pack.mod_tag = fb::arriving_input(pack.mod_tag, device_);
+        pack.t_class = fb::arriving_input(pack.t_class, device_);
     };
     if (refining) enter_pass(*refine_inputs, geo, first_inputs.pack.cond_rows.value());
     else enter_pass(first_inputs, base_geo, 0);
@@ -1262,11 +1263,13 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     // needs. Everything after it -- refiner churn included -- allocates from
     // the region, which recycles its holes as their stream events retire.
 
+    // From noise, or (the second pass) from the first pass's clean latents; then the pass's rope and the text --
+    // in the plan's order (h3_resource_plan: the noise inputs, the rope, refine_text), so the run walks its program
+    // site by site (E54: uploaded after the text, the noise and the rope's tables were the pool's every run).
+    auto x_v = refining ? base_video : fb::arriving_input(first_inputs.video_noise, device_);
+    auto x_a = refining ? base_audio : fb::arriving_input(first_inputs.audio_noise, device_);
+    rope = minimax_h3_rope(pack.position_ids, dit->rope_inv_freq, device_, dtype_);
     auto text = dit->refine_text(text_states[0].to(dtype_));
-
-    // From noise, or (the second pass) from the first pass's clean latents.
-    auto x_v = refining ? base_video : transfer_prepared_tensor(first_inputs.video_noise, device_);
-    auto x_a = refining ? base_audio : transfer_prepared_tensor(first_inputs.audio_noise, device_);
     // FIXED SHIFT, 12/3, at every step count -- with or without a LoRA.
     //
     // A previous revision scaled the shift with the step count whenever a LoRA

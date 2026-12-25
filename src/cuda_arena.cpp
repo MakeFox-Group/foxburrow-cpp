@@ -3080,9 +3080,14 @@ struct Arena::StageRegion {
     // (StageRunCounts' peaks).
     struct Carver {
         PoolClass kind = PoolClass::RunOnly;
+        std::size_t filed = 0;   // (the bytes it was filed at: its carving ask, aligned -- given back at its release)
     };
     std::unordered_map<std::uintptr_t, Carver> block_class;
     std::size_t class_carved[4] = {0, 0, 0, 0};
+    // (E59) what the space's borrowed whole granules held past the asks they were carved for: a workspace carve the
+    // durable band lends (VmmSpace::va_take_locked_'s donor path) spans whole granules, the plan's asks do not -- said
+    // on the run's line, filed to no class
+    std::size_t borrowed_tail = 0;
     foxburrow::plan::StageRunCounts counts;
     static std::size_t bytes_of(std::size_t bytes) noexcept { return bytes; }
     static std::size_t bytes_of(const LiveRange& range) noexcept { return range.bytes; }
@@ -3129,19 +3134,24 @@ struct Arena::StageRegion {
     // reuse's segregation (a reused block is its carver's already); a block that cannot be remembered is filed and
     // segregated as run-only: the residual overstated, never under. Exact for every term: a kept block is an
     // instance kept to the stage's end, never freed while the region runs (one freed and asked again larger carves
-    // past the kept term: undeclared, said, never silent), so the kept class carves its asks (VmmSpace aligns a carve
-    // as the arena aligns an ask, 512); each off-program phase carves what its own load measure's pool grows
-    // (MetaLoadMeasure::held; a stage's several loads add up, each its own pool); the run-only class is the
+    // past the kept term: undeclared, said, never silent), so the kept class carves its asks -- each block filed at its
+    // carving ask aligned as the arena aligns one (512), the plan's measure. NOT at the span the space returned: a
+    // workspace carve the durable band lends spans whole granules (E59: two 1,612.10 MiB kept frames filed at 1,614
+    // each, 3.8 MiB past a term that was exact), a tail that depends on where the space found room, never on the
+    // program -- summed apart (borrowed_tail) and said; each off-program phase carves what its own load measure's
+    // pool grows (MetaLoadMeasure::held; a stage's several loads add up, each its own pool); the run-only class is the
     // residual's measure, and a run proves its variant only with none (region_verdict).
     void note_pool_block(std::uintptr_t base, std::size_t held, std::size_t asked, PoolClass kind) noexcept {
+        const std::size_t filed = std::min(held, fb::align_up(asked, fb::kAlign));
+        borrowed_tail += held - filed;
         try {
-            block_class[base] = Carver{kind};
+            block_class[base] = Carver{kind, filed};
         } catch (...) {
             block_class.erase(base);   // (no earlier block's class at this address read for it)
             kind = PoolClass::RunOnly;
         }
         auto& carved = class_carved[static_cast<int>(kind)];
-        carved += held;
+        carved += filed;
         auto& peak = kind == PoolClass::Kept  ? counts.kept_peak_bytes
                    : kind == PoolClass::Input ? counts.input_peak_bytes
                    : kind == PoolClass::Off   ? counts.off_program_peak_bytes
@@ -3149,12 +3159,14 @@ struct Arena::StageRegion {
         // (said only for a peak past a declared term -- off-program or kept, the two a report prints: no string,
         //  no unwinding under the lock for work the plan declared)
         const bool declared_class = kind == PoolClass::Off || kind == PoolClass::Kept;
-        const auto term = kind == PoolClass::Off ? cursor->terms().off_program : cursor->terms().kept;
-        if (declared_class && carved > peak && carved > term) {
+        if (declared_class && carved > peak &&
+            carved > (kind == PoolClass::Off ? cursor->terms().off_program : cursor->terms().kept)) {
+            const auto term = kind == PoolClass::Off ? cursor->terms().off_program : cursor->terms().kept;
             auto& past = kind == PoolClass::Off ? off_program_past : kept_past;
+            past.by.clear();   // (a description that cannot be made is none, never an earlier peak's)
             try {
                 const auto& tenant = fb::WeightTenantScope::current();
-                past.by = fmt::format("{} lifetime={} asked {:.2f} MiB, carved {:.2f} MiB; the class {:.2f} of "
+                past.by = fmt::format("{} lifetime={} asked {:.2f} MiB, its span {:.2f} MiB; the class {:.2f} of "
                                       "{:.2f} MiB",
                                       tenant.empty() ? std::string_view("no load's tenant") : std::string_view(tenant),
                                       fb::lifetime_name(fb::LifetimeScope::current()),
@@ -3474,6 +3486,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
         // (an undeclared class's callers, as raw addresses, by the class: resolved when the report is said)
         std::vector<RegionReport::Callers> callers;
         const auto past_callers = [&](const char* label, const StageRegion::PastTerm& past) {
+            if (past.depth <= 0) return;
             auto& list = callers.emplace_back(RegionReport::Callers{label, {}});
             for (int i = 0; i < past.depth; ++i)
                 list.addresses.push_back(reinterpret_cast<std::uintptr_t>(past.frames[static_cast<std::size_t>(i)]));
@@ -3491,7 +3504,8 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             "fenced={} conflicts={} unplanned={} inputs={} unscoped_inputs={} off_program={} held={} "
                             "region_refused={} retries={} detached={} loops={} passes={} failed={} lost={} "
                             "served={} overdrawn={} undeclared={} declared_kept_mib={:.1f} "
-                            "declared_off_program_mib={:.1f} off_released_mib={:.1f} off_live_at_program={}{}",
+                            "declared_off_program_mib={:.1f} off_released_mib={:.1f} off_live_at_program={} "
+                            "borrowed_tail_mib={:.1f}{}",
                             device_, r.family,
                             r.op, static_cast<double>(r.cursor->offsets().plan.region) / 1048576.0, c.matched,
                             r.to_end_at_end - r.to_end_before, c.to_end_inputs, c.run_only,
@@ -3508,6 +3522,7 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             static_cast<double>(terms.kept) / 1048576.0,
                             static_cast<double>(terms.off_program) / 1048576.0,
                             static_cast<double>(c.off_released_bytes) / 1048576.0, c.off_live_at_program,
+                            static_cast<double>(r.borrowed_tail) / 1048576.0,
                             lost ? " (" + r.lost_why + ")" : std::string()) + r.held_what + r.first_conflict +
                             (c.off_program_peak_bytes > terms.off_program
                                  ? " off_program_by=[" + (r.off_program_past.by.empty() ? std::string("unattributed")
@@ -3683,18 +3698,18 @@ void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
         // (the class the region filed it in -- Off, or run-only when the region's class branch did not run (failed,
         //  retired) -- gives its carved bytes back; a block it never filed (its record failed: counted run-only,
         //  overstated, never under), none)
-        std::optional<PoolClass> filed;
+        std::optional<Carver> filed;
         if (r)
             if (const auto c = r->block_class.find(base); c != r->block_class.end()) {
-                filed = c->second.kind;
+                filed = c->second;
                 r->block_class.erase(c);
             }
         (void)deallocate_locked_(base);
         // (counted only when the retirement took: a fence that could not be recorded quarantines the span, held)
         if (r && !quarantined_locked_(base)) {
             if (filed) {
-                auto& carved = r->class_carved[static_cast<int>(*filed)];
-                carved -= std::min(carved, bytes);
+                auto& carved = r->class_carved[static_cast<int>(filed->kind)];
+                carved -= std::min(carved, filed->filed);
             }
             r->counts.off_released_bytes += bytes;
         }

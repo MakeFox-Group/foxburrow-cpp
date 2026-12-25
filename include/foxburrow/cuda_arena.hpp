@@ -1761,19 +1761,23 @@ private:
     bool deferred_ring_retirement_ = false;
     bool pool_retirement_pending_ = false;
     struct StageRegion;   // (E23 step 9, below and cuda_arena.cpp)
-    // E45: why a block that fits a request (the reuse rule's sizes) did not serve it when the pool grew past it --
-    // [pool-growth]'s list names each block's, and the pool counts its growths by each (said at its retirement):
-    // a growth the plan's simulation did not make is one of these. The count names the cached blocks the reuse
-    // walked and the pool's blocks behind their events, each by its state -- in practice quarantined, other-class,
-    // other-stream and pending-events; the listing names every block of the pool. `cached` is a block the reuse
-    // would have taken: no refusal, and no path counts one. A growth passing several states counts in each, so
-    // the states can sum past the growths.
-    enum class BlockRefusal : std::uint8_t { live, quarantined, retiring, pending, other_stream, uncached, other_class,
-                                             cached };
-    static constexpr std::size_t kBlockRefusals = 8;
+    // E45: why a block that holds a request did not serve it when the pool grew past it. At every growth of an
+    // execution pool, each of the pool's blocks at least the request's size is named by its state (one census,
+    // fitting_block_state_locked_): [pool-growth]'s list names each block, and the pool counts its growths by
+    // each state among them, said at its retirement ([pool-refusals]); a growth the plan's simulation did not
+    // make is one of these. `too_large` is a block past the reuse rule's ratio (pool_block_serves), named before
+    // any other state; `live` is a block a tensor still holds (the run's live set outgrowing the simulation's);
+    // `uncached` one freed but neither cached nor behind its events (on its way back: capture-deferred, or
+    // between its free and its index). `cached` is a block the reuse would have taken: the reuse takes it, so no
+    // growth counts one. A growth passing several states counts in each, so the states can sum past the growths;
+    // a growth with no block at least its size is counted apart (PrivatePool::bare_growths).
+    enum class BlockRefusal : std::uint8_t { too_large, live, quarantined, retiring, pending, other_stream, uncached,
+                                             other_class, cached };
+    static constexpr std::size_t kBlockRefusals = 9;
     // (its names, in its order: [pool-growth]'s and [pool-refusals]' words)
     static constexpr std::array<const char*, kBlockRefusals> kBlockRefusalNames{
-        "live", "quarantined", "retiring", "pending-events", "other-stream", "uncached", "other-class", "cached"};
+        "too-large", "live", "quarantined", "retiring", "pending-events", "other-stream", "uncached", "other-class",
+        "cached"};
     struct PrivatePool {
         PrivatePool() = default;
         PrivatePool(const PrivatePool&) = delete;
@@ -1798,9 +1802,10 @@ private:
         // E40: block sizes (aligned) whose next growth in this pool is logged with its stack, each once
         // (trace_pool_growth): a block a plan's simulation did not grow, named where the run asks for it.
         std::set<std::size_t> traced_growth;
-        // (E45: the execution pool's growths, and those past a fitting block, by the state of the blocks it passed --
-        //  a growth counted once per state among them -- with their bytes)
-        std::size_t growths = 0, growth_bytes = 0;
+        // (E45: the execution pool's growths, and those past a block that holds the request, by the states of those
+        //  blocks -- a growth counted once per state among them -- with their bytes; the growths with no such
+        //  block apart)
+        std::size_t growths = 0, growth_bytes = 0, bare_growths = 0, bare_bytes = 0;
         std::array<std::size_t, kBlockRefusals> refused_growths{}, refused_bytes{};
         std::set<std::uintptr_t> blocks;
         // (E36) the pool's load-phase blocks (PoolBlock::off_phase), and the threads ARMED -- one of whose blocks
@@ -1884,11 +1889,11 @@ private:
     void release_ended_off_phase_locked_(PrivatePool& pool) noexcept;
     // (E36) a block cached: a load phase's re-arms its carving thread's release pass (PrivatePool::off_armed)
     void note_off_cached_locked_(PrivatePool& pool, std::uintptr_t base) noexcept;
-    // (E45) why `block`, which fits, does not serve a request of this thread's class on `stream` -- the reuse's own
-    // tests: the block's own unusable states (live, quarantined, retiring), then the class, then the states that
-    // pass (behind events, another stream's)
+    // (E45) why `block`, at least `asked` (aligned) bytes, does not serve that request of this thread's class on
+    // `stream` -- the reuse's own tests: its size past the reuse rule's ratio, the block's own unusable states
+    // (live, quarantined, retiring), then the class, then the states that pass (behind events, another stream's)
     BlockRefusal fitting_block_state_locked_(const PrivatePool& pool, std::uintptr_t base, const PoolBlock& block,
-                                             cudaStream_t stream) const noexcept;
+                                             std::size_t asked, cudaStream_t stream) const noexcept;
     std::uint64_t next_pool_generation_ = 1;
     std::uint64_t next_execution_pool_id_ = 1;
     std::map<PoolId, PrivatePool> private_pools_;

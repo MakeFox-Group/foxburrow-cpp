@@ -4287,6 +4287,24 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   retried (one attempt; the plain growth record follows any retry); a segment without graphs leaves the word
   alone (graphs are the committed plan's, one decision per run); a block's span is the aligned request
   (the unsimulated histogram matched the simulation block for block), so the armed keys match the asks.
+  FIRST TRACED STACK (12-25 15:02:50, glucose on 843bd85c, LoRA job 35839335, SDXL rank 16, segments of 192 steps,
+  cuda1; segments #40, #41, #48 overdrew 48.0, 6.3 and 45.8 MB, kind=durable; [train-pool] unsimulated per segment:
+  512 B x6 plus 41,779,200 + 41,943,040 / 41,943,040 / 41,287,680 + 41,943,040 -- the GEGLU-sized block per
+  captured shape again). The armed 41,287,680 B (896x1152, 4,032 tokens x 5,120 bf16) grew in the capture of that
+  shape's step: CudaGraphSession::on_capture_stream -> run_in_pool -> backward -> autograd Engine ->
+  train_autograd.cpp's geglu backward lambda -> fused::geglu_fused_backward (fused_norm.cu) -> torch::empty_like(input),
+  its d/dh output [tokens, 2*ffn]. The census at that growth: 41,943,040 B x11 LIVE, 83,722,240 x1 LIVE, 167,444,480
+  x5 too-large. The Meta replay runs the same function (its Meta branch makes the same empty_like), so the ask is
+  planned; the SIMULATION had one of those twelve blocks FREE at that point and the real pool did not. E40 is a free
+  order defect, the same kind as E45: a block the simulation frees earlier is still held. RULED OUT: the kernel
+  check (take_kernel_check refuses inside a capture, and checks are off by default). NEXT TOOL (1cd36703, WRITTEN
+  15:1x): a traced growth names its HOLDER (the smallest live block within the reuse ratio; a graph pool counts no
+  ordinals, so the first such) on its [pool-growth] line (`holder=<bytes>#<ordinal>`), marks it, and the holder's
+  free logs its stack once (`[pool-growth-holder] side=stage freed bytes=... [other-thread=1] stack:`): the growth's
+  stack says who asked, the holder's says what let go -- an autograd node's release, a graph session's static
+  output, the optimizer -- of the block the simulation had free. PoolBlock::taker is now set at every reuse in any
+  pool, so other-thread is read in a graph pool too. Build, audit, glucose deploy follow; the next SDXL LoRA job
+  reads it.
 - [x] **E41** (CLOSED 12-24 18:2x: the prepared-input rule carried the day's readings -- every H3 keyframe and dit-sample run after E49(b) / E54 proves with its prepared arrivals filed Kept (to_end_inputs 1 and 4, run_only == to_end - to_end_inputs), and no served run overdrew a kept term after E49(b)'s pad copy was fixed) (FOUND 12-23 13:2x, the P3 reading below) **a CPU-prepared input kept to its stage's end is funded by
   nobody in a served plan.** Job 35773797, sdxl_vae_encode on cuda1 (the 5080), 12:47:09: img2img, prepared pixels
   1x3x2304x1536 fp16 (20.25 MiB), tile 64, tile batch 2, answered memo<template+check and SERVED at 702.3 MiB (region

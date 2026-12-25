@@ -5794,6 +5794,21 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**P3 READING 12-25 15:13 local (the window 14:13:36- on 843bd85c, the E45 holder build; store cold from the build
+id, 1.0 h old).**
+- GET /api/v1/plan at 15:13: settle 1,650 checks, 0 differences, 0 refusals, 0 errors; run_verify_unsettled 0;
+  failures 0; forecasts 0 misses.
+- Log 14:13-15:13: 0 discards, 0 [error]. [plan] outcomes: trace 1,449, template+verify 1,166, template 368, exact 78,
+  template+check 51, template+run 22. TEN execution overdrafts, all one LoRA job's train_sdxl_segment (35839335,
+  cuda1, 15:01-15:09, 6.3-87.6 MB, kind=durable): E40, read above with its first traced stack; no inference op
+  overdrew, and no E45 overdraft yet on the holder build.
+- Per op in the first hour (R3 traces / all full traces / runs; template share): vae_decode 495/1,025/10,460 (45%);
+  moss_vae_decode 43/172/2,429 (34%); vae_encode 196/368/2,446 (49%); rrdb 39/149/1,459 (21%); moss_dit_sample
+  20/48/228 (95%); moss_text_encode 27/49/323 (44%); ltx_vae_decode 8/45/1,001 (12%); h3_dit_sample 9/14/127
+  (42%); denoise_base 13/52/294 (46%); moss_ref_encode0 0/35/1,120 (17%); the training ops (train_sdxl_*) 0% --
+  untemplated by design, every run a trace.
+- Verdict: 0 discards, clean settle; a 1 h cold store, traces not settled. Items 3, 4, 5, 8, 9, 11, 12 and P3 stay
+  OPEN; E40 and E45 open.
 **P3 READING 12-25 13:10 local (the window 10:58:16- on ed41c1ec, E45's traced prod window (plan_trace_dir on);
 store cold from the boot, 2.2 h old; first written as 14:10 / 3.2 h, a UTC-offset slip, corrected 13:25).**
 - GET /api/v1/plan at 13:10: settle 5,552 checks, 0 differences, 0 refusals, 0 errors; run_verify_unsettled 0;

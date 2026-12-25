@@ -5285,6 +5285,16 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   pairs) are it. The bake plan records its replay's uploads (MossHostPlan::h2d_bytes); a merging stage declares
   them and no longer hand-sums the factors (the merge uploads them: counted once). WRITTEN 45dbda96. TO READ: a
   merging stage's plan line "h2d=" equal to its [load] line's h2d.
+  AUDIT (45dbda96): no HIGH/MEDIUM; the replay's stand-ins and the run's copies matched byte for byte (rows per
+  chunk, each LoRA pair per chunk and part, A once, B and D narrowed per chunk, bias deltas -- one `up` and one chunk
+  loop for both modes); no factor upload left unpriced (the fold path only when not merging); no serialisation of
+  MossHostPlan to extend; one thread per replay. FIXED (2d176625): NIT -- the comment's numbers (7.4 against 16.5
+  GiB); NIT -- the header includes ATen's Tensor and TensorOptions, not all of ATen; NIT -- uploaded bytes are the
+  tensor's own, not the aligned allocation, said; NIT -- the direct write after the trace explained (no field
+  expression prices initial_h2d_bytes). KEPT, said in the code: LOW -- a lane already holding the merged DiT skips
+  the merge yet is priced with it, as the merge's scratch always was (a plan cannot know its lane); LOW -- Meta
+  replays now record aten::empty_strided where they recorded aten::_to_copy for a host upload: the structure
+  signatures are compared within one build only, and live / peak / allocated are unchanged (one allocation each).
   OPEN BESIDE IT: the run re-uploads a source LoRA's whole `down` matrix for every chunk of rows
   (full_precision_rows is called per chunk) -- counted on both sides now, so priced, but copies the merge need not
   make; measured once E56's reading gives the merge's bytes by part.

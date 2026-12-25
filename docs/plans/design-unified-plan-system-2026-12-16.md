@@ -6102,7 +6102,11 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     change the timing. The next overdraft then says which allocation is held (its ordinal places it in the layer
     body), how long, and whether another thread freed it. pool_replay.py --growths prints the same holders from a
     trace (checked on the i2v repro trace: 24 growths, 10 holders, all freed), so a traced twin can be compared
-    line for line. Build, audit and glucose deploy follow.
+    line for line. AUDITED in five passes (findings 3 LOW, 1 LOW, 8 NIT, all fixed: 38b51096, 90780920, 2000457c
+    (-Werror missing-field-initializers: the block's initializer, now designated), 4302f194, 843bd85c, a584f8f4).
+    BUILT (843bd85c; a584f8f4 is comments only): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to
+    glucose 14:13:36 (pid 2937690), untraced; the defect watch (GNU grep, 3 h) armed. The next overdraft's
+    [pool-growths] line names its holders.
 **P3 READING 12-24 23:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 0.5 h, store cold).** GET
 /api/v1/plan: settle_checks 1,215, differences 0, refusals 0, errors 0; offset_checks 1,225, offset_errors 0;
 failures 0; run_verify 6 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 execution

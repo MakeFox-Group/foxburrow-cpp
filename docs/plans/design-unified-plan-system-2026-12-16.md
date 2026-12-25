@@ -5717,18 +5717,30 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     every count from 2), **"guard ... at rule aten::clone" 16**, "guard at foxburrowd+0x1397d85" 4 (decode's
     whole-or-windowed tests). Sizes seen: 504x576, 488x592, 1080x848 (121 frames, tails 0/10/20/40). pad_t's guard
     and the head-pass splits are gone.
-  - **SECOND CAUSE (read 03:1x): the crop's piece was read through a cropped view.** The clone guard is S9's
+  - **SECOND CAUSE (read 03:13-03:15): the crop's piece was read through a cropped view.** The clone guard is S9's
     (plan_trace.cpp settle_inputs -> settle_layout: every operator input's layout flags are settled -- guarded
     where they could differ -- before the operator runs, whatever it is). `narrow(narrow(frame, 1, top, out_h), 2,
     left, out_w).clone()`: that view's contiguity and density follow whether the cut removes columns (out_w == w)
     and rows, the same two-symbol question the early return asked, now asked by S9 -- and with the crop always
     running it is asked on every job. An explicit `clone(Contiguous)` would not help (S9 guards the input, not the
-    output's format). **FIX (written 03:2x):** the kept region is GATHERED from the whole frame:
+    output's format). **FIX (e81beefd, 03:15; deployed 03:17:48):** the kept region is GATHERED from the whole frame:
     `frames.select(0, t).index_select(1, rows).index_select(2, columns)` with `rows` / `columns` aranges made once
     before the loop (fb::arange of Dims; the rules have aten::index_select, plan_rules.cpp:878). The whole frame
     [3, h, w] of a contiguous clip is contiguous at every size (h, w symbols, never 1, S3), so nothing is guarded;
     the gathers' outputs are fresh. Cost: two gathers per frame in place of one strided copy (the first gathers
     whole rows; the intermediate [3, out_h, w] is one frame).
+  - **AUDIT of e81beefd (sonnet, 03:2x): no pixel, aliasing, dtype or device defect.** MEDIUM (confirmed by reading):
+    the arange rule's length is `max(0, ceildiv(end - start, 1))` (plan_rules.cpp:801) and ExprPool::max folded only
+    constants or identical operands, so the gathered piece was [3, max(0, out_h), max(0, out_w)] and its view to
+    `kept` (3 x out_h x out_w) compared different nodes -- a range-only prove cannot equate max(0, x) with x, so a
+    guard (always true, never a split, but a guard) at rule aten::view. **FIX: ExprPool::min / max fold when the
+    operands' ranges decide them** (one operand's whole range at or below the other's: the other is the max at every
+    binding, since every evaluation's bindings lie inside the symbols' bounds -- check_bindings -- and the bounds are
+    fixed when add_symbol makes a symbol; the only other writer replaces the whole pool and clears the range cache).
+    The generic form, not a crop-local workaround: every max(0, positive) and min(x, larger) in every template is
+    now the operand itself, so no comparison downstream meets an opaque node. LOW: "nothing is asked of it" -- S9
+    still settles the frame view; reworded (every flag provable at every size, so no guard). NITs: the aliasing
+    comment says index_select always allocates; this entry's times corrected.
   - **THE REMAINING REAL BRANCHES, computed (decode_window_frames at 121 frames, bf16, 1 GiB windows; latent h x w =
     hw):** stage 0 res and up 1 and stage 2 res run whole below hw 32,768 / 8,192 / 8,456 (never windowed at served
     sizes); up 3 windows above hw 1,057, res 4 and up 5 above 1,074, res 6 above 1,083; up 7, res 8 and the pixel

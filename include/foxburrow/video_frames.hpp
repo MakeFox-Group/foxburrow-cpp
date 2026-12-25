@@ -33,7 +33,8 @@ namespace foxburrow {
 // view: a view's layout flags (contiguous, dense) follow whether the cut
 // removes columns, and S9 guards every operator input's flags (E60's second
 // reading: the guard "at rule aten::clone" that a narrowed piece made). The
-// whole frame is contiguous at every size, so nothing is asked of it.
+// whole frame [C, h, w] of a contiguous clip has every flag provable at every
+// size (h and w are symbols, never 1: S3), so S9 records no guard for it.
 inline torch::Tensor crop_frames_in_place(const torch::Tensor& frames, const plan::Dim& out_height,
                                           const plan::Dim& out_width) {
     if (fb::rank(frames) != 4) throw std::logic_error("crop_frames_in_place: expected [T, C, H, W]");
@@ -50,7 +51,8 @@ inline torch::Tensor crop_frames_in_place(const torch::Tensor& frames, const pla
     const auto rows = fb::arange(top, top + out_height, index), columns = fb::arange(left, left + out_width, index);
     // Front to back: frame t lands in [t*kept, (t+1)*kept), which ends at or
     // before frame t+1's own data begins, and frame t's kept region is copied
-    // out before its place is written.
+    // out before its place is written (index_select always allocates, so the
+    // piece never shares the clip's storage).
     fb::plan_repeat("crop_frames", count, [&](std::int64_t t) {
         const auto piece = frames.select(0, t).index_select(1, rows).index_select(2, columns);
         fb::narrow(flat, 0, kept * t, kept).copy_(fb::view(piece, {kept}));

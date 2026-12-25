@@ -282,15 +282,23 @@ ExprId ExprPool::align_up(ExprId a, std::int64_t to) {
     return mul(ceildiv(a, constant(to)), constant(to));
 }
 
+// (min and max fold when the operands' ranges decide them: every evaluation's bindings lie inside the symbols'
+// bounds, check_bindings, so an operand whose whole range lies at or below the other's is the min at every binding
+// -- arange's max(0, end - start) of a positive length is the length itself, never a node a comparison cannot
+// see through: E60's audit)
 ExprId ExprPool::min(ExprId a, ExprId b) {
     if (a == b) return a;
     if (is_const(a) && is_const(b)) return constant(std::min(const_value(a), const_value(b)));
+    if (range(a).hi <= range(b).lo) return a;
+    if (range(b).hi <= range(a).lo) return b;
     return intern(ExprOp::Min, 0, {std::min(a, b), std::max(a, b)});
 }
 
 ExprId ExprPool::max(ExprId a, ExprId b) {
     if (a == b) return a;
     if (is_const(a) && is_const(b)) return constant(std::max(const_value(a), const_value(b)));
+    if (range(a).hi <= range(b).lo) return b;
+    if (range(b).hi <= range(a).lo) return a;
     return intern(ExprOp::Max, 0, {std::min(a, b), std::max(a, b)});
 }
 

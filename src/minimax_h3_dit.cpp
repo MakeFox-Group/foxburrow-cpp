@@ -1219,10 +1219,14 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
         // l->bias.scalar_type() -- the dtype of the freshly-constructed empty
         // tensor, i.e. libtorch's fp32 default -- so every bf16 layer got an
         // fp32 bias and at::linear threw on the first one it reached.
+        // (a bias the checkpoint lacks is missing as a weight is: left unbound it is a placeholder the first
+        //  forward would throw on)
         if (l->bias.defined()) {
             if (f.get(base + ".bias"))
                 put(l->bias, base + ".bias",
                     force ? force : std::optional<c10::ScalarType>(l->weight.scalar_type()));
+            else
+                ++missing;
         }
     };
 
@@ -1321,7 +1325,18 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
     if (missing > 0)
         throw std::runtime_error("minimax-h3: " + std::to_string(missing) +
                                  " tensors missing from the checkpoint");
-    dit_fill.validate(*this);
+    ResidentTensors resident(device);
+    add_h3_dit_resident(resident, *this);
+    dit_fill.validate(resident);
+}
+
+void add_h3_dit_resident(ResidentTensors& tensors, const torch::nn::Module& model) {
+    tensors.module(model);
+    for (const auto& item : model.named_modules())
+        if (const auto adaln = std::dynamic_pointer_cast<H3AdalnProjImpl>(item.value())) {
+            tensors.add(item.key() + ".lora_a", adaln->lora_a);
+            tensors.add(item.key() + ".lora_b", adaln->lora_b);
+        }
 }
 
 std::vector<std::array<int64_t, 2>> MinimaxH3Pack::text_runs(const torch::Tensor& text_tags, int64_t text_len) {

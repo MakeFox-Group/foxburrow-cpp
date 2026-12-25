@@ -505,6 +505,11 @@ private:
 };
 TORCH_MODULE(MinimaxH3DiT);
 
+class ResidentTensors;
+// The DiT's resident tensors: ResidentTensors::module, then each adaLN projection's loose LoRA pair (the plan's
+// declared layouts and the load's validation walk the same).
+void add_h3_dit_resident(ResidentTensors& tensors, const torch::nn::Module& model);
+
 // Packed-sequence geometry for one shape. Built once per job and reused across
 // steps: the rope table and modality maps depend only on shape, not timestep.
 //

@@ -4,6 +4,8 @@
 #include "foxburrow/plan_access.hpp"     // weight_bytes / weight_sizes / weight_storage_bytes
 #include "foxburrow/stage_bus.hpp"       // add_stage_alloc_ms
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <chrono>
 #include <stdexcept>
@@ -11,7 +13,12 @@
 namespace foxburrow {
 
 void ResidentTensors::add(const std::string& name, const torch::Tensor& tensor) {
-    if (!tensor.defined() || tensor.device().type() != device_type_ || fb::weight_bytes(tensor) == 0
+    if (!tensor.defined() || fb::weight_bytes(tensor) == 0) return;
+    if (tensor.is_meta() && device_type_ != torch::kMeta) {
+        unbound_.push_back(name);
+        return;
+    }
+    if (tensor.device().type() != device_type_
         || !seen_.insert(tensor.storage().unsafeGetStorageImpl()).second)
         return;
     auto shape = fb::weight_sizes(tensor);
@@ -64,10 +71,21 @@ DeclaredWeightFill::DeclaredWeightFill(torch::Device device, std::string name, C
 
 void DeclaredWeightFill::validate(const torch::nn::Module& model) const {
     if (!layout_) return;
-    const auto actual = resident_layout(model, device_);
-    if (actual.hash != layout_->layout_hash || actual.bytes != layout_->bytes)
-        throw std::logic_error(name_ + " storage (" + std::to_string(actual.bytes) + " bytes) differs from its "
-                               "declared layout (" + std::to_string(layout_->bytes) + " bytes)");
+    ResidentTensors actual(device_);
+    actual.module(model);
+    validate(actual);
+}
+
+void DeclaredWeightFill::validate(const ResidentTensors& actual) const {
+    if (!layout_) return;
+    if (!actual.unbound().empty())
+        throw std::logic_error(name_ + " load left " + std::to_string(actual.unbound().size())
+                               + " tensor(s) unbound, the first " + actual.unbound().front());
+    const auto layout = actual.layout();
+    if (layout.hash != layout_->layout_hash || layout.bytes != layout_->bytes)
+        throw std::logic_error(fmt::format("{} storage ({} tensors, {} bytes, layout {:016x}) differs from its "
+                                           "declared layout ({} bytes, layout {:016x})", name_, layout.tensor_count,
+                                           layout.bytes, layout.hash, layout_->bytes, layout_->layout_hash));
 }
 
 }  // namespace foxburrow

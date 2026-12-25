@@ -42,15 +42,6 @@
 namespace foxburrow {
 namespace {
 const torch::Device meta(torch::kMeta);
-// A module's resident tensors, with each H3 adaLN projection's loose LoRA pair.
-void h3_module(ResidentTensors& storage, torch::nn::Module& model) {
-    storage.module(model);
-    for (const auto& item : model.named_modules())
-        if (const auto adaln = std::dynamic_pointer_cast<H3AdalnProjImpl>(item.value())) {
-            storage.add(item.key() + ".lora_a", adaln->lora_a);
-            storage.add(item.key() + ".lora_b", adaln->lora_b);
-        }
-}
 void add_branch(ResidentTensors& storage, const std::string& prefix, const H3VdnBranchImpl& branch) {
     const std::vector<std::pair<std::string, torch::Tensor>> values = {
         {"softmax_gate_w",branch.softmax_gate_w},{"softmax_gate_b",branch.softmax_gate_b},
@@ -627,7 +618,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             { ShapeModuleConstructionScope shape; model = MinimaxH3DiT(MinimaxH3DiTImpl::config_from_file(weights)); }
             model->load(weights, source.path(), meta, dtype);
             ResidentTensors base_storage(meta);
-            h3_module(base_storage, *model);
+            add_h3_dit_resident(base_storage, *model);
             const auto base_layout = base_storage.layout();
             plan.resident_load_layouts.push_back({"h3-dit-base", base_layout.hash, base_layout.bytes});
             if (tuning.h3_vdn)
@@ -662,7 +653,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             plan.transient_load_bytes = checked_resource_add(plan.transient_load_bytes, attached.transient());
         }
         ResidentTensors resident(meta);
-        h3_module(resident, *model);
+        add_h3_dit_resident(resident, *model);
         resident.add("adaln_curve_grid", model->adaln_curve_grid_);
         std::vector<ResidentTensors> blocks;
         for (std::size_t i = 0; i < model->blocks_.size(); ++i) {

@@ -1258,8 +1258,8 @@ void LtxDiTImpl::load(const WeightSource& f, torch::Device device, c10::ScalarTy
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     // ONE contiguous weight slot for the resident load, at the plan's declared layout ("ltx-dit-base", the same walk
     // on Meta): ~10 GiB of per-tensor allocations otherwise scatter through the durable band, each its own arena
-    // allocation, and the fill stream (E53) never carries their copies. A streamed DiT has no fixed home. The LoRAs
-    // attach after this load, outside the slot.
+    // allocation, and no fill stream (E53) carries their copies (begin_weight_fill says when it cannot open the
+    // slot). A streamed DiT has no fixed home. The LoRAs attach after this load, outside the slot.
     const DeclaredWeightFill dit_fill(device, "ltx-dit-base", DeclaredWeightFill::Covers::part,
                                       DeclaredWeightFill::Key::tenant, !cfg_.stream_blocks);
     const std::string P = "model.diffusion_model.";

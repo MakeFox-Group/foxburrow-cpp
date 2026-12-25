@@ -21,7 +21,8 @@
 namespace foxburrow {
 
 // The tensors a load leaves on its device, in walk order, each storage once (a view is counted as its whole
-// storage). Tensors on another device (a host-side table a module keeps) are not the slot's.
+// storage). Tensors on another device (a host-side table a module keeps) are not the slot's -- except a Meta
+// placeholder on a device walk: a tensor the load never bound, kept by name (unbound()) for validate to refuse.
 class ResidentTensors {
 public:
     explicit ResidentTensors(torch::Device device) : device_type_(device.type()) {}
@@ -31,9 +32,11 @@ public:
     void module(const torch::nn::Module& model, const std::string& prefix = {});
     [[nodiscard]] const std::vector<SlotTensor>& tensors() const noexcept { return tensors_; }
     [[nodiscard]] ModuleLayout layout() const { return tensor_layout(tensors_); }
+    [[nodiscard]] const std::vector<std::string>& unbound() const noexcept { return unbound_; }
 private:
     torch::DeviceType device_type_;
     std::vector<SlotTensor> tensors_;
+    std::vector<std::string> unbound_;
     std::unordered_set<const c10::StorageImpl*> seen_;
 };
 
@@ -52,8 +55,10 @@ public:
     // whose LoRA'd variants share one base layout).
     enum class Key { layout, tenant };
     DeclaredWeightFill(torch::Device device, std::string name, Covers covers, Key key, bool resident = true);
-    // Throws when the loaded module's storage is not the declared layout.
+    // Throws when the loaded storage is not the declared layout, or a tensor was left unbound. The module form
+    // walks ResidentTensors::module; a family with loose tensors of its own walks them and passes the walk.
     void validate(const torch::nn::Module& model) const;
+    void validate(const ResidentTensors& actual) const;
 private:
     std::string name_;
     torch::Device device_;

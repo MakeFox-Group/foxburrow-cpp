@@ -5306,7 +5306,19 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   (MOSS's Qwen3 text) sizes inline from the master's bytes plus one alignment a parameter; module_load.hpp's
   restore_slot_bytes sizes the restore path (MOSS DiT and VAE, Anima, embedders, upscalers) from the host master.
   Each to a plan-declared layout through DeclaredWeightFill, validated after its load -- one sizing mechanism.
-- [ ] **E58** (OPENED 12-24 20:55, E56's open copy) **the merge re-uploads each source LoRA's whole `down` per chunk
+  RESEARCH 12-24 21:0x: the restore path is NOT a second sizing of the same thing -- restore_slot_bytes sums, per
+  bound target, the aligned bytes of the very master tensor restore_module_from_host then binds (its SOURCE dtype
+  and strides), at run, for every family that restores a host master with no per-family plan layout; exact by
+  construction, and a plan layout there would duplicate the master's own description. KEPT. The two text loaders
+  are the real cases: LTX text's slot is exact (the plan's measured live bytes per alternative) but unvalidated, and
+  its streamed alternatives bind the two projections to host tensors at run while the plan's Meta walk holds them as
+  Meta -- the declared layout must leave them out by name for those alternatives; MOSS's Qwen3 text sizes an upper
+  bound inline (master bytes + one alignment a parameter, ~100 KB over). Both to DeclaredWeightFill next, with the
+  streamed alternatives' exclusion designed first; E57 OPEN.
+- [ ] **E58** written 2e35e7d1 (21:0x): FullPrecisionDowns -- a module's chunks share each source LoRA part's fp32
+  `down` and alpha, uploaded by the first chunk that touches the part; the Meta replay walks the same code, so the
+  priced uploads fall with the run's. Building with its audit.
+- [ ] **E58** (OPENED 12-24 20:55, E56's open copy; written below the E57 research) **the merge re-uploads each source LoRA's whole `down` per chunk
   of rows** (full_precision_rows runs per chunk; `down` [rank, in] depends only on the LoRA and the part). Priced
   now (both sides count it); to measure its share of the merge's 11.3 GiB and hoist it to once per module and part.
   OPEN BESIDE IT: the run re-uploads a source LoRA's whole `down` matrix for every chunk of rows

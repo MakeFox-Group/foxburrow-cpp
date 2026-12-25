@@ -6145,6 +6145,32 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     BUILT (843bd85c; a584f8f4 is comments only): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to
     glucose 14:13:36 (pid 2937690), untraced; the defect watch (GNU grep, 3 h) armed. The next overdraft's
     [pool-growths] line names its holders.
+  - FIRST HOLDER READING (12-25 16:12:08, glucose on 0e977a59, job 35841518, owner 35841518~737.0#2,
+    moss_text_encode on CUDA1, answer memo<template+run-verify, shadow): 3,067,904 B over across 15 allocations;
+    plan workspace 278,921,216, peak 281,989,120. [pool-growths] allocations=4,905 growths=173 (268.9 MiB), 95 with a
+    holder; [pool-refusals] no block that size 4/88.5 MiB, too-large 161/72.2, live 95/171.1. HOLDER FREES: 33
+    recorded, NONE marked `x` (another thread) and none `c`; 1 holder unfreed at the retirement. The layer period
+    is 304 allocations (264 -> 568 -> 872 -> ... -> 2,668 -> 2,972 -> 3,276), and every layer grows: in the first
+    half, three 174,080 B blocks a layer held by the allocation 29 before them; in the second half, 270,336 B x4 and
+    393,216 B x1 held by the layer's allocation 2,668 / 2,972 / ... (each freed 78 allocations later, at 2,746 /
+    3,050, by its own thread), plus about 11 growths of 135,168 B a layer with no live holder (only too-large
+    blocks fit). WHAT THIS PROVES: (1) the theory that another thread holds the reference (the traced window's
+    silence) is WRONG for this run: every holder was freed by its taker's thread, on the program's own schedule
+    (a fixed offset inside each layer). (2) The holders are the program's own liveness, which the plan's simulation
+    has too: this run's real pool (268.9 MiB of growths) is within 3 MB of its plan, so nearly all 173 growths are
+    planned, and only a few are extra. The holder list cannot say WHICH few without the plan's own growth list.
+    This run is unlike the 10:46-10:56 cluster (36-124 MB over, growths 185-427 against 44-47 for the same
+    allocation count): there the extra growths were many and started at the midpoint; here they are few. Both
+    need the same tool.
+  - THE NEXT TOOL (to design and write next): the plan's own growth ordinals beside the run's. At an overdraft,
+    the stage's plan replays its program through PoolSimulation with a growth capture ((allocation ordinal,
+    asked) at each growth, the ordinal counting allocate calls exactly as PrivatePool::allocations counts
+    the real pool's), and says them in the [pool-growths] form (`[plan-growths]`), so the first ordinal where the
+    lists differ names the allocation the run grew and the plan did not, with the holder at that ordinal. To
+    settle first: where a stage's answer keeps its program (a template answer replays a template; a memo keeps the
+    plan only), and how a template's skipped middle passes (PoolSimulation::extrapolate / apply_transition, which
+    add slots without ordinals) can be given ordinals -- a skipped pass grows nothing by the skip rule (two passes
+    leaving the pool unchanged), so only the recorded passes need them.
 **P3 READING 12-24 23:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 0.5 h, store cold).** GET
 /api/v1/plan: settle_checks 1,215, differences 0, refusals 0, errors 0; offset_checks 1,225, offset_errors 0;
 failures 0; run_verify 6 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 execution

@@ -273,7 +273,8 @@ thread_local bool measuring = false;
 // (the boot's outcome, for a later session's warning to name: no boot yet, measured, grew nothing, could not)
 enum class BootMeasure : int { none, measured, no_growth, failed };
 std::atomic<BootMeasure> boot_measure{BootMeasure::none};
-// (the boot's measuring failed: `failed` replaces no outcome only -- a kept measurement or no-growth stands)
+// (the boot's measuring failed: `failed` is recorded only while no outcome exists -- a kept measurement or
+//  no-growth stands)
 void note_boot_failed() noexcept {
     auto expected = BootMeasure::none;
     boot_measure.compare_exchange_strong(expected, BootMeasure::failed, std::memory_order_relaxed);

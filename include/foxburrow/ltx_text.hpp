@@ -74,6 +74,7 @@ LtxTextPreparationPlan plan_ltx_text(const ModelSource& source,
 std::shared_ptr<const PreparedLtxText> prepare_ltx_text(
     const ModelSource& source, const LtxTextPreparationPlan& plan);
 
+class ResidentTensors;
 class LtxTextEncoderImpl : public torch::nn::Module {
 public:
     LtxTextEncoderImpl();
@@ -122,6 +123,11 @@ public:
 
     static constexpr int64_t kContextDim = 4096;
     static constexpr int64_t kMinTokens  = 1024;
+
+    // The load's resident tensors, as its declared layout ("ltx-text") names them: Gemma's, then both projections
+    // when they are resident (`projections`; a streamed alternative keeps them on the host). The audio projection is
+    // not a registered module, so a plain module walk would miss it.
+    void add_resident(ResidentTensors& tensors, bool projections) const;
 
 public:
     nn::Linear    video_aggregate_embed{nullptr};

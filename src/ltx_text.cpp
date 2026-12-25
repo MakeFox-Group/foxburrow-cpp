@@ -1,4 +1,5 @@
 #include "foxburrow/module_load.hpp"
+#include "foxburrow/resident_layout.hpp"   // DeclaredWeightFill: the text load's one slot
 #include "foxburrow/failure.hpp"
 #include "foxburrow/failure_throw.hpp"
 #include "foxburrow/ltx_text.hpp"
@@ -255,12 +256,11 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
     // stage's Transient bracket. Declaring it at the top covers both.
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     // One weight slot for every resident tensor of the load (E29: the per-tensor Gemma walk into a fragmented
-    // durable band passed the budget inside its plan, 12-20), sized by the stage plan's resident weights.
-    WeightFillGuard fill;
-    if (const auto plan = StageResourcePlanScope::current();
-        plan && device.is_cuda() && !fb::WeightTenantScope::current().empty())
-        fill = begin_weight_fill(device, weight_fill_key(fb::WeightTenantScope::current()),
-                                 plan->resident_weights_bytes);
+    // durable band passed the budget inside its plan, 12-20), at the plan's declared layout, validated after (E57).
+    const auto declared = StageResourcePlanScope::current();
+    const bool projections_resident = !declared || declared->linear_output_tile == 0;
+    const DeclaredWeightFill fill(device, "ltx-text", DeclaredWeightFill::Covers::stage,
+                                  DeclaredWeightFill::Key::tenant, declared != nullptr);
 
     auto cfg = Gemma3EncoderImpl::config_from(gemma_f);
     { MetaAllocationTracePause pause; gemma = register_module("gemma", Gemma3Encoder(cfg)); }
@@ -310,6 +310,21 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
 
     spdlog::info("[ltx-text] projection {} -> {} loaded ({} states x {})",
                  in_f, out_f, cfg.layers + 1, cfg.hidden);
+    if (fill.active()) {
+        ResidentTensors resident(device);
+        add_resident(resident, projections_resident);
+        fill.validate(resident);
+    }
+}
+
+void LtxTextEncoderImpl::add_resident(ResidentTensors& tensors, bool projections) const {
+    tensors.module(*gemma, "gemma.");
+    if (!projections) return;
+    for (const auto& [name, linear] : {std::pair{"video_aggregate_embed", video_aggregate_embed},
+                                       std::pair{"audio_aggregate_embed", audio_aggregate_embed}}) {
+        tensors.add(std::string(name) + ".weight", linear->weight);
+        tensors.add(std::string(name) + ".bias", linear->bias);
+    }
 }
 
 torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden, BlockPrefetcher* projections,

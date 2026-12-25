@@ -74,6 +74,13 @@ std::vector<plan::PlanDraft> text_drafts(const Gpu& card, const PreparedGenerate
             measure_load(plan, [&] {
                 model->load(WeightSource(*gemma_file), WeightSource(*projection_file), meta_device, dtype);
             });
+            // (the run's one slot: Gemma and, when resident, both projections -- E57; the stage's resident weights
+            //  are that layout's bytes, the slot it carves)
+            ResidentTensors resident(meta_device);
+            model->add_resident(resident, rows == 0);
+            const auto layout = resident.layout();
+            plan.resident_weights_bytes = layout.bytes;
+            plan.resident_load_layouts.push_back({"ltx-text", layout.hash, layout.bytes});
         }
         if (rows) {
             const auto columns = fb::weight_sizes(model->video_aggregate_embed->weight)[1];

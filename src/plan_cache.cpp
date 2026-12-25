@@ -1400,7 +1400,10 @@ void say_plan_growths(const StageCursor& cursor, const std::string& owner) noexc
     try {
         const auto& replay = cursor.replay();
         std::vector<ReplayAllocation> record;
-        const auto result = variant->evaluate(replay.bindings, replay.cuda_index, &record);
+        // (settle false: every pass replayed -- the settle extrapolation skips settled middle passes even with a
+        //  record, which would drop their allocations and shift every ordinal after them)
+        const auto result = variant->evaluate(replay.bindings, replay.cuda_index, &record, nullptr,
+                                              /*settle=*/false);
         if (!result.applies) {
             spdlog::warn("[plan-growths] owner={}: the plan does not apply at its own bindings: {}", owner,
                          result.reason);
@@ -2368,9 +2371,13 @@ std::vector<StageResourcePlan> plan_stage_counted(const PlanRequest& request, Pl
                 try {
                     std::vector<ReplayAllocation> template_record, trace_record;
                     std::vector<UseWork> template_uses, trace_uses;
-                    (void)used->evaluate(request.bindings, request.key.cuda_index(), &template_record, &template_uses);
+                    // (settle false on both: the settle extrapolation skips settled middle passes even with a
+                    //  record, so a skipping side's record would lack their allocations and misplace the first
+                    //  difference)
+                    (void)used->evaluate(request.bindings, request.key.cuda_index(), &template_record, &template_uses,
+                                         /*settle=*/false);
                     const auto retraced = traced.variant->evaluate(request.bindings, request.key.cuda_index(),
-                                                                   &trace_record, &trace_uses);
+                                                                   &trace_record, &trace_uses, /*settle=*/false);
                     // (each part bounded alone, so a long byte diagnosis never crowds out the work one)
                     const auto bytes = bounded_text(diagnose_replays(*used, template_record, *traced.variant, trace_record), 800);
                     // (bytes that agree with work that does not: which operator uses carry the difference)

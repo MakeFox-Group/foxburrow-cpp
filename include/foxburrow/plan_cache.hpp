@@ -237,7 +237,7 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
 // else settles nothing (counted unsettled): the next answer at those bindings is its run's to verify again.
 void settle_run_verification(const StageCursor& cursor, bool completed) noexcept;
 // E45: a stage that overdrew its plan (`owner`, its execution) says its plan's own growths beside the run's
-// [pool-growths]: the variant replayed every pass with a record at the cursor's bindings and card
+// [pool-growths]: the variant replayed with a record and no settle skip (every pass) at the cursor's bindings and card
 // (StageCursor::replay), the growths of the simulation its offsets were made for -- `[plan-growths] owner=...
 // sim=k allocations=N growths=M pool=B: ord:asked ...`, ordinals counted over that simulation's nonzero allocations
 // as PrivatePool::allocations counts the real pool's (a run-only allocation shifts the real ordinals after it). One

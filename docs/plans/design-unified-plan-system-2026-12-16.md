@@ -5463,6 +5463,28 @@ and its four audits, E49(b) and its NIT, E51), build id 249bd4e8be4eae8f, MainPI
 PASSED, run traces off (conf plan_trace_dir removed). No restart from here unless a real defect needs one: P3's
 items read their traces settle over hours of this build. P3 window start for p3c.py: 2026-12-24T23:32 UTC.**
 
+**P3 READING 12-24 19:13 local (glucose on e573facc = 8f9ab715 since 18:14, 0.9 h, undisturbed).** GET /plan
+settle_checks 1,013, differences 0, refusals 0, errors 0; run_verify 24 answers, 0 misses. Log since 18:14: 0
+discards, 0 execution overdrafts, 0 undeclared, 0 overdrawn, 0 conflicts, 0 plan-proof, 0 [error]; 337 offsets
+runs, EVERY op's run_only_peak 0.0 (the day's E49(b) / E54 residual class gone everywhere), 0 unscoped inputs
+((c5f)), text_encode 13 runs 0 conflicts (E52). Per op in the first hour (R3 / full traces / runs; template
+share): moss_dit_sample 38/44/204 (95%), moss_text_encode 33/37/195 (54%), moss_vae_decode 20/53/1,918 (62%),
+moss_init_latent 0/2/196 (80%), vae_decode 297/546/4,267 (44%), vae_encode 108/164/1,878 (40%), rrdb 52/106/1,036
+(33%), denoise_base 0/10/64 (52%), h3_dit_sample 6/7/56 (47%), ltx_dit_sample 6/11/345 (32%), ltx_vae_decode
+16/40/552 (20%) -- a cold store's first hour; traces settle over the hours ahead, no item closes on one hour.
+E53 READING 2 (the same window, 211 loads): median 8.74 GB/s, p10 4.06, against the morning's 0.07 floor; the
+cold MOSS DiT at 19:02:58 12.89 GB/s (5,163 MiB in 420 ms, near the link). But SLOW LOADS REMAIN on cuda0 under a
+concurrent DiT: the same MOSS payload 5,163 MiB at 1.07 GB/s (19:03:11-16, lane 1, a freshly RECARVED slot -- no
+fence wait -- while lane 0 ran moss_dit_sample) where it took 1.83 s on an idle cuda1 at 18:57; VAE 320 MiB at
+0.78. The ring's counters: cuda0 blocked 11.6 s in buffer-reuse waits (cudaEventSynchronize on a staging buffer's
+DMA) against cuda1's 1.0 s -- the DMA itself completing slowly on the busy card, not queued behind a fence or the
+host copy (h2d_cpu_copy proportionate on both). Not yet attributable per load (the ring's counters are
+cumulative): NEXT (batched with the next fix, no restart for it alone) -- the loader's line gains the load's own
+fill-stream copies and ring block time, then a contended load reads whether its copies took the fill stream and
+how long its buffers waited; if the copy engine itself is starved by a heavy DiT (HBM contention, the forum
+reports' 30% being for lighter kernels), the remedy is the plan's: price the contended rate per card (design
+(5)), measured from those lines.
+
 **DEPLOY 12-24 18:14 local (00:14 UTC) -- THE UNDISTURBED RUN (again): glucose on 8f9ab715's code (E53 with its six audits,
 E54 with its audit), run traces off (conf plan_trace_dir removed). P3's window starts here; p3c.py's start moves
 to this deploy's UTC time. No restart unless a real defect needs one.**

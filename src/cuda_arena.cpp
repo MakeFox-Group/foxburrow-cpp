@@ -3609,7 +3609,9 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                     //  passed a live block (its holder's ordinal), for its traced twin's replay; then the holders'
                     //  frees, `holder>ordinal at its free` with its mark (`x`: another thread freed it; `c`: gone at
                     //  the growth's commit, the ordinal the growth's), and the holders still unfreed at the
-                    //  retirement)
+                    //  retirement -- a count to trust only on a line without "incomplete": a holder free whose record
+                    //  was lost reads as unfreed. The `c` dedupe's scan of holder_freed is a few hundred entries at
+                    //  most, once per growth whose holder is gone.)
                     // (one entry a growth: a stage's pool grows tens to hundreds of times, ~25 bytes an entry, and
                     //  the line is said only for a stage that overdrew)
                     if ((!p.growth_at.empty() || p.growth_at_lost) && space_.execution_overdraft(owner) != 0) {

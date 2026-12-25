@@ -37,8 +37,9 @@ accounting's insert) keeps its `a` line and never gets an `f`: it reads as never
 --growths prints the real pool's growths in the [pool-growths] line's form: `ordinal:asked`, `<holder` after one that
 passed a held block within the rule's ratio (the smallest, the earliest of equal ones: the block the rule would have
 taken had it been freed, by its allocation's number), then the holders' frees (`holder>the last allocation number at
-its free`) and the holders never freed. The real line marks a free by another thread `x` and one during the growth's
-carve `c`; a trace cannot tell either.
+its free`) and the holders never freed. The real line marks a free by another thread `x`, and `c` a holder gone at its
+growth's commit (freed, or freed and taken again, while the arena's lock was dropped; its ordinal the growth's); a
+trace can tell neither.
 
 usage: pool_replay.py <run trace> --shadow [--ratio 4] [--growths]
 """

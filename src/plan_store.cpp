@@ -31,6 +31,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <unordered_map>
 
@@ -141,8 +142,8 @@ RunWhen read_run_when(Reader& r) {
 }
 
 void write_plan(Writer& w, const StageResourcePlan& p) {
-    // (a training segment's plan carries a simulated pool (E40) or its workspaces in its graph pool (E61), neither
-    //  a stored field: training plans are untemplated, so one here is a defect, named by what it carries)
+    // A training segment's plan carries a simulated pool (E40) or workspaces held in its graph pool (E61); the
+    // format stores neither. Training plans are untemplated, so such a plan here is a defect, named by what it holds.
     if (const char* carries = !p.simulated_pool.empty() ? "a simulated pool"
                               : p.workspaces_in_graph_pool ? "workspaces in its graph pool" : nullptr)
         throw std::logic_error(std::string("plan store: a training segment's plan (") + carries + ") is not stored");

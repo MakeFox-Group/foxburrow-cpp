@@ -234,9 +234,14 @@ struct StageResourcePlan {
                 checked_resource_add(checked_resource_add(input_copy_bytes,
                     transient_load_bytes), workspace_reuse_bytes),
                 library_workspace_bytes);
+        // (E61: a captured plan whose replay lives wholly in its graph pool -- graph storage, no eager workspace: the
+        //  training graph plans -- holds its operators' workspaces in that pool already (Meta allocations of the
+        //  replay), and has no finish that subtracted them from a peak as an eager plan's does: the term beside it
+        //  would fund them twice (the LoRA segments' planned workspace 153,092,096 B against a peak of 0, 12-25).
+        //  library_workspace_bytes stays the run's bound for library operators either way.)
+        const auto library = graph_storage_bytes ? std::size_t{0} : library_workspace_bytes;
         std::size_t n = input_copy_bytes;
-        for (const auto value : {output_bytes, activation_bytes,
-                                 library_workspace_bytes, transient_load_bytes})
+        for (const auto value : {output_bytes, activation_bytes, library, transient_load_bytes})
             n = checked_resource_add(n, value);
         return n;
     }

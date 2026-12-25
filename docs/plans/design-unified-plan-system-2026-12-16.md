@@ -5249,10 +5249,45 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   stray ModuleLayout declaration in minimax_h3_text.hpp removed; NIT -- the LTX comment says the fill stream carries
   the copies only when the slot opens (begin_weight_fill says when it cannot). LOW not changed: a persisted plan
   without "ltx-dit-base" -- the store directory is keyed by the build id, so no older binary's plans are read.
+  PROVEN ON GLUCOSE 12-24 20:37:49 (build 1cdc7735): the first LTX DiT load after the deploy -- "[weight-fill] dev=0
+  'LTX-DiT:resident...' contiguous slot 10827 MiB", then "LOAD_DIT 'sulphur-2-ltx-2.3-distill-nvfp4' in 1306ms
+  (h2d 10826.3 MiB = 8.69 GB/s effective; copies 6874 (6874 on a fill stream), ring wait 67 ms)" against 2,904-4,932
+  ms (2.30-3.91 GB/s, 0 on a fill stream) on every load before; the validation passed, ltx_dit_sample done in 7,984
+  ms, 0 [error]. Under the plan's transfer_ms (2,039) now, not 2.4x over it. The audit fixes deployed 20:38
+  (2a7b37ed, build 34da2c36). SECOND AUDIT (65e07c33): no HIGH/MEDIUM -- the unbound refusal fires only where the
+  layout check already threw (a CUDA load's Meta leftover was dropped by the old filter, so the bytes fell short);
+  every registered tensor of the H3 text (vision tower registered only when loaded), both H3 VAEs (pixel_mean / std
+  are CPU on both walks) and the H3 DiT traced as bound; every local H3 DiT checkpoint's headers read
+  (fl2va/ref2va pruned bf16 / nvfp4 / w4a8 / veda, tenErosMax v10 / Compact / Ref2va): all seven bias-carrying
+  linears have their .bias. FIXED (6a0e874b): NIT -- the bias through put's own missing count; NIT -- no
+  validation walk without a declared slot (DeclaredWeightFill::active); NIT -- the comment folded in. Kept: the
+  unbound name is the module's walk key, enough to find it.
   NEXT (recorded, not folded in blind): two more resident loaders size their slot from other sources -- ltx_text.cpp
   by the plan's measured resident_weights_bytes (its streamed alternatives keep the projections on the host), and
   diffusion_text_model.cpp inline from the master's bytes; module_load.hpp's restore_slot_bytes sizes the restore
   path from the host master. Each moves to a declared layout once E55 has proven the mechanism on the LTX DiT.
+- [ ] **E56** (FOUND 12-24 20:4x, the same per-load reading) **a MOSS LoRA merge's stage plan prices a third of the
+  copies the merge makes.** READING: MOSS DiT loads of two shapes -- 5,163 MiB in 546 copies (all on the fill stream,
+  4.5-12.6 GB/s: the slot) and 16,503-16,780 MiB in 2,226-4,194 copies, 546 on the fill stream, 2.7-8.9 GB/s, two
+  of them (20:33:49, 20:34:49) with 2.9-3.7 s of ring wait while another load ran on the card. The large ones are
+  LoRA merges: "[moss-bake] 168 DiT modules merged from full precision on cuda:0 in 3.9s" inside the load; the plan
+  line beside it "merging=true ... h2d=7430.8 MiB" -- 5,163 of slot plus 2,268 of factors -- against 16,503 MiB
+  measured. CAUSE: the stage plan (moss_pipeline.cpp, `if (denoise)`) declares the DiT upload and the factors'
+  bytes; the merge (merge_module / full_precision_rows) uploads every merged module's full-precision rows (the
+  INT8 weight's source, ~2 bytes a parameter: ~10 GiB) and the source LoRAs' down/up pairs, none declared -- the
+  Meta replay that prices the merge's scratch (E43) makes Meta stand-ins for those copies and counts nothing. So
+  transfer_ms underprices every merging job by ~9 GB (~1 s at the link's rate, more contended).
+  DESIGN: the replay already makes one stand-in per copy, so the plan counts what it makes: meta_upload
+  (meta_allocation_trace.hpp, lora.cpp) -- THE Meta stand-in for a host-to-device copy (laid out as
+  transfer_prepared_tensor's copy), its bytes added to the active trace's `uploaded`
+  (MetaAllocationTraceScope::uploaded_bytes, MetaLoadMeasure::uploaded); transfer_prepared_tensor's Meta case
+  (a host source) returns it, and the merge's own stand-ins (merge_module's `up`, full_precision_rows' rows and
+  pairs) are it. The bake plan records its replay's uploads (MossHostPlan::h2d_bytes); a merging stage declares
+  them and no longer hand-sums the factors (the merge uploads them: counted once). WRITTEN 45dbda96. TO READ: a
+  merging stage's plan line "h2d=" equal to its [load] line's h2d.
+  OPEN BESIDE IT: the run re-uploads a source LoRA's whole `down` matrix for every chunk of rows
+  (full_precision_rows is called per chunk) -- counted on both sides now, so priced, but copies the merge need not
+  make; measured once E56's reading gives the merge's bytes by part.
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

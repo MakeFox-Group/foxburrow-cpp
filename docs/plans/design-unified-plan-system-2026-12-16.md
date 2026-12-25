@@ -4349,7 +4349,15 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the pool (graph_storage = pool + library_workspace_bytes) is gone. AUDITS: CRITICAL (a use before declaration,
   ccf5d3e6), HIGH (the unified assumption: answered by the boot measurement), MEDIUMs (the term counted twice:
   removed from graph_storage_bytes; the mid-process figure: the boot measurement), LOWs and NITs (warning wording,
-  placement, comments): fixed in 094d7294, ccf5d3e6, 31d4e8bd, cfce3780, e82e4f97.
+  placement, comments): fixed in 094d7294, ccf5d3e6, 31d4e8bd, cfce3780, e82e4f97; then four more audit passes on
+  the boot measurement (one attempt a process, the no-growth warning once, a kept outcome never replaced by a later
+  failure, every failure said, the failed outcome one helper): 8f30cbf9, ed7a9a0e, 77ebdaf7, 1312072a, 276f7fd2,
+  2e7700ee, 6cd81655. BUILT (2e7700ee; 6cd81655 a comment): ninja_exit=0, plan_rules_check PASSED 0 failures.
+  DEPLOYED to glucose 17:39:41 (pid 3388195), after LoRA job 35843690 finished (17:22). BOOT MEASUREMENT 17:39:46:
+  "the stream's BLAS workspace measured: 33554432 B (LibTorch's unified rule: 33554432 B)" -- ONE 32 MiB allocation,
+  the unified workspace PyTorch's source gives, now proven on this LibTorch. To prove E40 closed: the next SDXL LoRA
+  job's segments with 0 execution overdrafts and [train-pool] unsimulated listing no GEGLU-sized block (and the
+  512 B x6 extras read then).
 - [ ] **E61** (FOUND 12-25 17:3x, the E40 re-audit; PRE-EXISTING) **a training graph plan still counts the operators'
   library workspace beside its pool in admission.** StageResourcePlan::workspace_bytes() adds
   library_workspace_bytes (the largest operator workspace, MetaOperatorPlanningScope's running max) to every plan

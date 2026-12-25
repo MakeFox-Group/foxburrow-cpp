@@ -6171,6 +6171,28 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     plan only), and how a template's skipped middle passes (PoolSimulation::extrapolate / apply_transition, which
     add slots without ordinals) can be given ordinals -- a skipped pass grows nothing by the skip rule (two passes
     leaving the pool unchanged), so only the recorded passes need them.
+    SETTLED 16:3x (read in the code):
+    - THE PLAN'S REPLAY ALREADY RECORDS EVERY ALLOCATION: PlanVariant::evaluate(bindings, cuda, &record, ...) fills
+      std::vector<ReplayAllocation> {site, bytes, pool_after}, and with a record the replay runs EVERY pass (run_pass:
+      `if (record_ || checking()) run_body(body)`, no transition reuse), so the record is the plan's whole
+      allocation sequence. R4's discard diagnosis (plan_cache.cpp, diagnose_replays) is its one user today. A growth
+      is an allocation after which its simulation's pool rose -- but a variant has several simulations (one a
+      captured pool) and the record does not say which; ReplayAllocation gains the simulation's index, so the
+      growths of the execution pool's simulation are read alone. (No new replay: the one evaluate, its record
+      generalised.)
+    - WHERE: the stage's end, ~StageOffsetsRun (gpu_runner.cpp), which holds the StageCursor -- its variant() is the
+      answer's -- and runs before the execution claim is released (VmmSpace::release_execution says "finished ...
+      over plan" and erases the claim), so the overdraft is still readable there (VmmSpace::execution_overdraft,
+      through an Arena accessor). The cursor keeps bindings only for a run-verify answer (RunVerification); it gains
+      the request's bindings and card for every answer (a few integers a stage).
+    - WHAT IS SAID, only for a stage that overdrew: `[plan-growths] owner=... allocations=N growths=M: ord:asked ...`,
+      the plan's ordinals counted over the execution simulation's allocations, in the [pool-growths] form. The
+      real sequence has the plan's allocations plus a few run-only ones (the 10:46 runs: 4,878 matched + 11
+      run-only = 4,889), so ordinals shift by the run-only ones before them: the comparison aligns by asked bytes
+      (pool_replay.py gains a mode that reads both lines and names the first real growth with no plan growth of its
+      size near its ordinal, with its holder).
+    - COST: one replay with a record per overdrawn stage (rare; a few ms to a second for the largest programs), on
+      the stage's thread after its work, never on a stage that fitted.
 **P3 READING 12-24 23:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 0.5 h, store cold).** GET
 /api/v1/plan: settle_checks 1,215, differences 0, refusals 0, errors 0; offset_checks 1,225, offset_errors 0;
 failures 0; run_verify 6 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 execution

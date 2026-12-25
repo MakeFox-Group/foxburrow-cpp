@@ -5054,7 +5054,7 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   it. E48's remaining question is the first (why a lone load's commit was refused), which its next refusal names. A
   load's H2D rate under contention is its own question (the stage plan's transfer_ms prices the link, not a
   contended one): recorded as E53.
-- [ ] **E54** (FOUND 12-24 17:5x, the day's residual sweep while closing (c10')) **h3_dit_sample carves 4 run-only
+- [x] **E54** (CLOSED 12-24 18:1x, below) (FOUND 12-24 17:5x, the day's residual sweep while closing (c10')) **h3_dit_sample carves 4 run-only
   allocations every run, so its variant never proves and is never served.** Over the day's builds, per op the runs
   with run_only_peak > 0: h3_dit_sample 120 of 120 (0.1-1.2 MiB; every run to_end 5, to_end_inputs 0, run_only 9 --
   four allocations beyond the kept ones, all shadow runs: region_verdict misses each); h3_image_encode 3 of 96 (E49(b)'s
@@ -5083,6 +5083,11 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   were made there; LOW -- "THE REGION IS CLAIMED HERE" named a claim this function no longer makes (the stage's,
   before its body: the runner's ExecutionScope and the committed plan); NIT -- rope a local made where it is
   first needed. NIT kept: the Meta pack's own maps, made before the trace and replaced, never read.
+  CLOSING READING ON GLUCOSE 18:11-18:1x (build e573facc = 8f9ab715, the six H3 keyframe jobs, 6/6 ok): every
+  h3_dit_sample run to_end 9, to_end_inputs 4 (the pack's two maps and the two noises, now prepared arrivals kept
+  to the end), run_only 5 = to_end - to_end_inputs, run_only_peak 0.0 -- region_verdict's equality holds: the runs
+  PROVE (were 9 run-only, 4 beyond the kept ones, every run of the day). Every H3 op the same: h3_image_encode 5 =
+  6 - 1, h3_text_encode 15 = 17 - 2, h3_vae_decode 2 = 2, h3_audio_decode 5 = 5 (one served). E54 CLOSED.
 - [ ] **E53** (FOUND 12-24 15:xx, E48's second question) **a model load's H2D rate collapses on a busy card, and
   the stage plan prices the uncontended link.** cuda0 (5090, split lanes): gemma4-vision 1,086 MiB at 0.18-0.51
   GB/s twice (12:23, 11:50) against 6-10.5 GB/s when quiet; RealESRGAN 32 MiB at 0.04-0.12 GB/s three times
@@ -5457,6 +5462,10 @@ three minutes old), differences 0, refusals 0, errors 0; discards 0 in the snaps
 and its four audits, E49(b) and its NIT, E51), build id 249bd4e8be4eae8f, MainPID 415449, full plan_rules_check
 PASSED, run traces off (conf plan_trace_dir removed). No restart from here unless a real defect needs one: P3's
 items read their traces settle over hours of this build. P3 window start for p3c.py: 2026-12-24T23:32 UTC.**
+
+**DEPLOY 12-24 18:1x local -- THE UNDISTURBED RUN (again): glucose on 8f9ab715's code (E53 with its six audits,
+E54 with its audit), run traces off (conf plan_trace_dir removed). P3's window starts here; p3c.py's start moves
+to this deploy's UTC time. No restart unless a real defect needs one.**
 
 **P3 READING 12-24 17:13 local (glucose rebooted onto each of today's builds -- E36 step 3's rounds -- last boot
 0.2 h: the plan store is keyed by build id, so every build starts its traces afresh).** settle_checks 310,

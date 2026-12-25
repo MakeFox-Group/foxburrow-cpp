@@ -5237,6 +5237,18 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   both to the same dtype per tensor.
   WRITTEN d879ab33. TO READ on glucose: every LTX DiT load with a [weight-fill] line, "N on a fill stream" = all
   copies, its rate near the link's, no layout-mismatch throw on any H3 or LTX load.
+  DEPLOYED 12-24 20:31 (build 1cdc7735, glucose; rules check PASSED, 0 [error] at start).
+  AUDIT (d879ab33): no confirmed defect; plan/run equality traced for the LTX DiT (dtype rules, fp8 / NVFP4 /
+  dequant branches, zero-size binds, every constructor tensor bound) and the H3 loads. FIXED (65e07c33, 2a7b37ed):
+  MEDIUM -- the device filter dropped a Meta placeholder a CUDA load left unbound while the plan's all-Meta walk
+  counted it, a mismatch said as a bare layout difference (H3 put_lin skipped a bias the checkpoint lacked without
+  counting it missing, so such a placeholder could reach the walk): the walk now keeps such a tensor by name and
+  validate refuses it as itself, and a missing H3 bias counts as missing, as a weight does; LOW -- the plan's H3 DiT
+  layout walked the adaLN LoRA pair and validation did not (equal today, both undefined at base load): one walk,
+  add_h3_dit_resident, for both; LOW -- validate's message gives both layouts' hashes and the tensor count; NIT -- a
+  stray ModuleLayout declaration in minimax_h3_text.hpp removed; NIT -- the LTX comment says the fill stream carries
+  the copies only when the slot opens (begin_weight_fill says when it cannot). LOW not changed: a persisted plan
+  without "ltx-dit-base" -- the store directory is keyed by the build id, so no older binary's plans are read.
   NEXT (recorded, not folded in blind): two more resident loaders size their slot from other sources -- ltx_text.cpp
   by the plan's measured resident_weights_bytes (its streamed alternatives keep the projections on the host), and
   diffusion_text_model.cpp inline from the master's bytes; module_load.hpp's restore_slot_bytes sizes the restore

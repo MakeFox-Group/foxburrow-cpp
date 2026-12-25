@@ -5484,6 +5484,11 @@ fill-stream copies and ring block time, then a contended load reads whether its 
 how long its buffers waited; if the copy engine itself is starved by a heavy DiT (HBM contention, the forum
 reports' 30% being for lighter kernels), the remedy is the plan's: price the contended rate per card (design
 (5)), measured from those lines.
+DIAGNOSTIC WRITTEN (41d3aa8c; deployed with the next fix, never a restart of the undisturbed run for it alone):
+PinnedStagingRing keeps THIS THREAD's copies (thread_copies: transfers, those on a fill stream, the staging
+buffers' DMA-wait time), and the loader's line (model_loader.hpp) adds the load's own share -- "copies N (M on a
+fill stream), ring wait W ms" -- so each contended load says whether its copies took the fill stream and how long
+its buffers waited for the copy engine.
 
 **DEPLOY 12-24 18:14 local (00:14 UTC) -- THE UNDISTURBED RUN (again): glucose on 8f9ab715's code (E53 with its six audits,
 E54 with its audit), run traces off (conf plan_trace_dir removed). P3's window starts here; p3c.py's start moves

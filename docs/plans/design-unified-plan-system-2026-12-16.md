@@ -5618,7 +5618,7 @@ E53's per-load diagnostic and the H2D tally, three audits), build id 26e62d46c6d
 0 error lines at start. Deployed now rather than later: P3's settling and E53's contended-load attribution both
 want one long run on one build. P3's window and p3c.py's start move here. No restart unless a real defect needs one.**
 
-- [ ] **E59** (FOUND 12-24 22:2x, the defect watch's line of 21:41:58) **h3_vae_decode keeps more than its plan
+- [x] **E59** (CLOSED 12-25 01:13, proven -- the 01:13 P3 reading) (FOUND 12-24 22:2x, the defect watch's line of 21:41:58) **h3_vae_decode keeps more than its plan
   declares: undeclared=1.** Three runs on build d435c159 (4ba682d1, deployed 21:04): "op=h3_vae_decode ... to_end=2
   run_only=2 kept_peak_mib=3228.0 ... undeclared=1 declared_kept_mib=3224.2" (21:41:58, input latent [1, 24, 142, 44,
   26], 704x416), the same at 21:48, and 1,955.4 against 1,954.0. Every earlier h3_vae_decode run today exact (3,270.7 =
@@ -5659,6 +5659,22 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
   (borrowed_tail_peak_mib); LOW -- off_released_bytes is the span the release gave back (said); NIT -- the term
   read once. FIXED 65a66c08. DEPLOYED 12-24 22:39 (build 7bc26e85, full plan_rules_check PASSED, 0 [error] at
   start), with E57's Qwen3 diffusion text (2ac817c0) and the kept-class attribution; the defect watch re-armed.
+**P3 READING 12-25 01:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 2.5 h, undisturbed).** GET
+/api/v1/plan: settle_checks 4,469, differences 0, refusals 0, errors 0; offset_checks 4,498, offset_errors 0;
+failures 0; run_verify 53 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 plan-proof,
+0 [error], 0 slot commits refused; ONE execution overdraft (23:42:44, moss_text_encode beside a busy lane -- E45,
+read above). Answers: trace 1,752, template+verify 1,714, template+check 358, template 289, template+run 53. Every
+op 0 discards. R3 / full / runs per hour, the last of three hours: ltx_connect 0/11/781 (template share 91%),
+ltx_dit_sample 2/15/803 (44%), ltx_text_encode 2/12/719 (86%), ltx_image_encode 0/9/655, ltx_vae_decode 0/88/5132,
+moss_dit_sample 19/28/147 (95%), moss_text_encode 9/15/149, moss_vae_decode 19/37/1302, moss_init_latent 0/2/244,
+vae_decode 149/206/2242, vae_encode 36/42/336, rrdb 26/26/182, denoise_base 0/8/66, h3_dit_sample 1/1/14 -- LTX's
+full traces fall hour on hour (dit 6/93 -> 16/323 -> 15/803 runs), MOSS's R3 share holds at 6-13% (the R3 coverage
+still filling; its cold store is 2.5 h old), the image family's VAE and upscaler R3 traces rise with their first
+hours' new shapes. NOT SETTLED: items 3, 4, 5, 8, 9, 11, 12 and P3 OPEN, read again next hour.
+E59 PROVEN: carves through the space's lent granules occurred in this window -- borrowed_tail_peak_mib 1.5 and 1.8
+on two h3_vae_decode runs, 4.5 and 5.8 on gemma4_vision, 1.4-2.3 on ten moss_dit_sample_hires -- and every one read
+undeclared=0 (before the fix each tail was filed into its class: E59's kind). CLOSED. E57's Qwen3 diffusion text:
+no Anima / Flux2 / Z-Image text load yet in the window (open until one validates).
 - E45 READING 12-25 00:3x (the defect watch's line of 12-24 23:42:44, build 7bc26e85 -- E45's first occurrence
   since its diagnostic): job 35820370's moss_text_encode (cuda0 lane 1, WARM -- no load -- placed beside a busy lane 0,
   "[0b,1i,2i,3i]"; a LoRA read into RAM just before; answer memo<trace, shadow, plan workspace 274,726,912 B -- E21's

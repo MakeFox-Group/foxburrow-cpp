@@ -3698,7 +3698,7 @@ void Arena::release_ended_off_phase_locked_(PrivatePool& pool) noexcept {
         // (the class the region filed it in -- Off, or run-only when the region's class branch did not run (failed,
         //  retired) -- gives its carved bytes back; a block it never filed (its record failed: counted run-only,
         //  overstated, never under), none)
-        std::optional<Carver> filed;
+        std::optional<StageRegion::Carver> filed;
         if (r)
             if (const auto c = r->block_class.find(base); c != r->block_class.end()) {
                 filed = c->second;

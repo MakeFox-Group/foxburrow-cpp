@@ -261,15 +261,23 @@ struct CudaGraphSession::Impl : fb::VmmSpace::DeferredRelease {
 
 void CudaGraphSession::RetireImpl::operator()(Impl* state) const noexcept { Impl::retire(state); }
 
+namespace {
+// (E40: the stream workspace's pool growth, measured by the first session; 0 until then)
+std::atomic<std::size_t> measured_library_workspace{0};
+}  // namespace
+
 std::size_t CudaGraphSession::library_workspace_bytes() {
-    return std::max(at::cuda::getChosenWorkspaceSize(), at::cuda::getCUDABlasLtWorkspaceSize());
+    if (const auto measured = measured_library_workspace.load(std::memory_order_relaxed)) return measured;
+    return fb::align_up(std::max(at::cuda::getChosenWorkspaceSize(), at::cuda::getCUDABlasLtWorkspaceSize()));
 }
 
 namespace {
 // E40: the session stream's BLAS workspace made now, with the allocator routed to the session's pool and the
 // session's stream current: before anything else of the session's, so it grows a block of its own where a plan
 // simulates it, instead of taking whichever free block its first BLAS call finds (a GEGLU block, LoRA jobs
-// 12-23..12-25). Once a session; a pool that grew otherwise than library_workspace_bytes is said, never silent.
+// 12-23..12-25). Once a session, into the session's empty pool (its first allocation: the growth is the
+// workspace's alone -- the pool is routed to this thread only); the first measurement is kept for every later plan,
+// and a growth other than library_workspace_bytes is said, never silent.
 void make_library_workspace(CudaGraphSession& session, bool& made) {
     if (made) return;
     made = true;
@@ -282,9 +290,13 @@ void make_library_workspace(CudaGraphSession& session, bool& made) {
     (void)at::cuda::getCurrentCUDABlasHandle();
     (void)at::cuda::getCUDABlasLtWorkspace();
     const auto grew = sum(session.pool_block_sizes()) - before;
-    if (const auto expected = fb::align_up(CudaGraphSession::library_workspace_bytes()); grew != expected)
-        spdlog::warn("[graph-session] the stream's BLAS workspace grew the pool by {} B, its plans simulate {} B: "
-                     "the plan and the run place it differently", grew, expected);
+    const auto expected = CudaGraphSession::library_workspace_bytes();
+    std::size_t unmeasured = 0;
+    if (grew != 0) measured_library_workspace.compare_exchange_strong(unmeasured, grew, std::memory_order_relaxed);
+    if (grew != expected)
+        spdlog::warn("[graph-session] the stream's BLAS workspace grew the pool by {} B where its plans simulated {} B "
+                     "(the plans made from now on take the measurement{})", grew, expected,
+                     unmeasured == 0 && grew != 0 ? "" : ": an earlier session measured it otherwise");
 }
 }  // namespace
 

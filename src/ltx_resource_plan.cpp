@@ -218,7 +218,7 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
         //  its own beside the eager pool's)
         graph.set(plan::PlanField::graph_storage_bytes,
                   graph.get(plan::PlanField::workspace_reuse_bytes) +
-                      plan::Dim(static_cast<std::int64_t>(fb::align_up(CudaGraphSession::library_workspace_bytes()))));
+                      plan::Dim(static_cast<std::int64_t>(CudaGraphSession::library_workspace_bytes())));
         // (its captured graph's component is named per job by finish, from the job's capture geometry)
         // Graph replay submits the captured forward as one driver operation per
         // diffusion step.  Arithmetic is unchanged; only the thousands of

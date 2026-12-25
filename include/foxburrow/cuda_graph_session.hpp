@@ -68,12 +68,16 @@ public:
     [[nodiscard]] bool retire_now() noexcept;
     // Nonblocking retirement progress, also called by the periodic reaper.
     static void settle_retirement() noexcept;
-    // E40: the bytes of the session stream's cuBLAS/cuBLASLt workspace. LibTorch makes a (handle, stream)'s
-    // workspace at its first BLAS call, and with workspace caching its cuBLASLt workspace shares that allocation
-    // (unified: one allocation of the larger size). The session makes it as its pool's FIRST allocation (the
-    // first run_in_pool or with_pool_warmup), held to its retirement (clearCublasWorkspacesForStream), so a plan
-    // that simulates the session's pool makes one held allocation of these bytes first; the session says at
-    // warning if its pool grew otherwise.
+    // E40: the bytes the session stream's cuBLAS/cuBLASLt workspace grows its pool by. LibTorch makes a (handle,
+    // stream)'s workspace at its first BLAS call; the session makes it as its pool's FIRST allocation (the first
+    // run_in_pool or with_pool_warmup), held to its retirement (clearCublasWorkspacesForStream), so a plan that
+    // simulates the session's pool makes one held allocation of these bytes first. MEASURED: the first session's
+    // pool growth, kept for the process (a later session that grows otherwise is said at warning). Before any
+    // session has measured it, LibTorch's own rule: with workspace caching the cuBLASLt workspace shares the cuBLAS
+    // one (unified by default, CublasHandlePool.cpp's unified_cublas_and_lt_workspaces), one allocation of the
+    // larger size -- the sizes main.cpp pins (kBlasWorkspaceBytes) before any plan is made; a process that never
+    // pins them (a tool) reads LibTorch's defaults. The first session says at warning when its measurement differs
+    // from the rule, so a plan made before it is never wrong unsaid.
     static std::size_t library_workspace_bytes();
 
 private:

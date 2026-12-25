@@ -1346,9 +1346,6 @@ at::Tensor training_noise(const TrainNoiseSpec& spec, at::IntArrayRef sizes, con
     return noise;
 }
 
-// Grows the current workspace pool to hold blocks of `sizes`: allocates them
-// all, then releases them into the pool's cache. The same on a card and in a
-// planning replay (see segment_pool_prewarm).
 // E40: a captured training plan's graph session's stream workspace, made in the simulated pool first and held to
 // the replay's end -- as CudaGraphSession makes it, its pool's first allocation, before the segment's state. None
 // without graphs (the lane's stream workspace is made at the lane's warm-up, outside every stage).
@@ -1358,6 +1355,9 @@ at::Tensor simulated_session_workspace(bool graph) {
                      at::TensorOptions().device(at::kMeta).dtype(at::kByte));
 }
 
+// Grows the current workspace pool to hold blocks of `sizes`: allocates them
+// all, then releases them into the pool's cache. The same on a card and in a
+// planning replay (see segment_pool_prewarm).
 void prewarm_pool(const std::vector<std::size_t>& sizes, const at::TensorOptions& where) {
     std::vector<at::Tensor> held;
     held.reserve(sizes.size());
@@ -3163,9 +3163,11 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
         replay_training_plan(*run.dataset, begin, end, params.optimizer, layout, device, modules, dtype,
                              graph, meta_inputs, objective, params, checkpoint);
         if (graph) {
-            // Everything replayed lives in the pool the captured steps share
-            // (and the libraries' workspace for its stream with it).
-            plan.graph_storage_bytes = checked_resource_add(trace.graph_pool_bytes(), plan.library_workspace_bytes);
+            // Everything replayed lives in the pool the captured steps share, the session stream's BLAS workspace
+            // with it (E40: simulated there first, simulated_session_workspace; it was a term beside the pool, and
+            // the run's workspace took a pool block the simulation kept free). The operators' own workspaces are
+            // the replay's allocations already.
+            plan.graph_storage_bytes = trace.graph_pool_bytes();
             plan.complete = true;
             alternatives.push_back(std::move(plan));
         } else {
@@ -4743,10 +4745,10 @@ public:
                 plan.drop_offsets();
                 if (graph) {
                     // Everything replayed lives in the pool the captured
-                    // steps share (and the libraries' workspace for its
-                    // stream with it), not in the stage's workspace.
-                    plan.graph_storage_bytes = checked_resource_add(plan.workspace_reuse_bytes,
-                                                                    plan.library_workspace_bytes);
+                    // steps share, not in the stage's workspace -- the session
+                    // stream's BLAS workspace with it (E40: simulated there
+                    // first, simulated_session_workspace, no term beside it).
+                    plan.graph_storage_bytes = plan.workspace_reuse_bytes;
                     plan.workspace_reuse_bytes = 0;
                     plan.activation_bytes = 0;
                 }

@@ -5077,6 +5077,12 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   makes the rope, then refines the text; the pack's maps and the noise arrive as CPU-prepared inputs
   (fb::arriving_input), and the plan's trace makes the maps with fb::meta_input from the pass's own prepared pack,
   first, as the run uploads them (E41's prepared inputs: Kept when kept to the end, program instances otherwise).
+  AUDIT (60e70f47): no defect (rope read only after its construction, either pass; meta_input's like is the host
+  pack's int64 [S], contiguous, keyed through pack.total's symbols; the plan's and the run's orders equal; the
+  prepared arrivals classed by E41). FIXED (this commit): LOW -- the enter_pass comment said the noise and rope
+  were made there; LOW -- "THE REGION IS CLAIMED HERE" named a claim this function no longer makes (the stage's,
+  before its body: the runner's ExecutionScope and the committed plan); NIT -- rope a local made where it is
+  first needed. NIT kept: the Meta pack's own maps, made before the trace and replaced, never read.
 - [ ] **E53** (FOUND 12-24 15:xx, E48's second question) **a model load's H2D rate collapses on a busy card, and
   the stage plan prices the uncontended link.** cuda0 (5090, split lanes): gemma4-vision 1,086 MiB at 0.18-0.51
   GB/s twice (12:23, 11:50) against 6-10.5 GB/s when quiet; RealESRGAN 32 MiB at 0.04-0.12 GB/s three times

@@ -1220,7 +1220,6 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     Geometry cur = base_geo;
     MinimaxH3Pack pack;
     torch::Tensor cond;
-    std::vector<torch::Tensor> rope;
     const auto enter_pass = [&](const PreparedH3Inputs& inputs, const Geometry& pass_geo, int64_t first_row) {
         cur = pass_geo;
         pack = inputs.pack;
@@ -1229,8 +1228,8 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
                                      "keyframes and reference pictures of the request");
         if (pack.text_len.value() != text_len) throw std::logic_error("H3 prepared text geometry changed");
         cond = pack.cond_rows.value() > 0 ? cond_rows.narrow(0, first_row, pack.cond_rows.value()) : torch::Tensor{};
-        // (CPU-prepared inputs arriving, as the plan's trace makes them: fb::meta_input in h3_resource_plan, the
-        //  same order -- the pack's maps, the noise, the rope, then the text: E54)
+        // (the pack's maps: CPU-prepared inputs arriving first, as the plan's trace makes them (fb::meta_input in
+        //  h3_resource_plan); the noise, the rope and the text follow below, in the plan's order: E54)
         pack.mod_tag = fb::arriving_input(pack.mod_tag, device_);
         pack.t_class = fb::arriving_input(pack.t_class, device_);
     };
@@ -1248,7 +1247,8 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     const auto stream_release = c10::make_scope_exit([&dit] { dit->end_stream_session(); });
     if (dit->streaming()) dit->begin_stream_session();
 
-    // THE REGION IS CLAIMED HERE, BEFORE ANY SAMPLING-SIDE CHURN.
+    // THE REGION IS CLAIMED BEFORE ANY SAMPLING-SIDE CHURN -- now by the stage itself, before this body runs (the
+    // runner's ExecutionScope and the stage's committed plan, gpu_runner.cpp), not here; the history below is why.
     //
     // It used to open further down, after refine_text and the noise draws,
     // under a comment saying it was taken "while the middle is still one run".
@@ -1268,7 +1268,7 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     // site by site (E54: uploaded after the text, the noise and the rope's tables were the pool's every run).
     auto x_v = refining ? base_video : fb::arriving_input(first_inputs.video_noise, device_);
     auto x_a = refining ? base_audio : fb::arriving_input(first_inputs.audio_noise, device_);
-    rope = minimax_h3_rope(pack.position_ids, dit->rope_inv_freq, device_, dtype_);
+    const auto rope = minimax_h3_rope(pack.position_ids, dit->rope_inv_freq, device_, dtype_);
     auto text = dit->refine_text(text_states[0].to(dtype_));
     // FIXED SHIFT, 12/3, at every step count -- with or without a LoRA.
     //

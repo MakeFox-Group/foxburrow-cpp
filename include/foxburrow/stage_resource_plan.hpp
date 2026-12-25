@@ -136,6 +136,11 @@ struct StageResourcePlan {
     std::size_t resident_weights_bytes = 0;
     std::size_t streaming_ring_bytes = 0;
     std::size_t graph_storage_bytes = 0;
+    // E61: the plan's replay lives wholly in its graph pool (graph_storage_bytes), its operators' library workspaces
+    // among its Meta allocations there -- the training graph plans, which set it -- so workspace_bytes() funds no
+    // library_workspace_bytes beside the pool (no finish subtracted it from a peak, as an eager plan's does).
+    // library_workspace_bytes stays the run's bound for library operators either way.
+    bool workspaces_in_graph_pool = false;
     // Exact best-fit cache high-water from metadata allocation/free replay.
     // This ephemeral execution pool stays in the workspace population and
     // retains its own stream completion obligations after logical release.
@@ -234,12 +239,8 @@ struct StageResourcePlan {
                 checked_resource_add(checked_resource_add(input_copy_bytes,
                     transient_load_bytes), workspace_reuse_bytes),
                 library_workspace_bytes);
-        // (E61: a captured plan whose replay lives wholly in its graph pool -- graph storage, no eager workspace: the
-        //  training graph plans -- holds its operators' workspaces in that pool already (Meta allocations of the
-        //  replay), and has no finish that subtracted them from a peak as an eager plan's does: the term beside it
-        //  would fund them twice (the LoRA segments' planned workspace 153,092,096 B against a peak of 0, 12-25).
-        //  library_workspace_bytes stays the run's bound for library operators either way.)
-        const auto library = graph_storage_bytes ? std::size_t{0} : library_workspace_bytes;
+        // (E61: a plan whose workspaces live in its graph pool funds them there, not again here)
+        const auto library = workspaces_in_graph_pool ? std::size_t{0} : library_workspace_bytes;
         std::size_t n = input_copy_bytes;
         for (const auto value : {output_bytes, activation_bytes, library, transient_load_bytes})
             n = checked_resource_add(n, value);

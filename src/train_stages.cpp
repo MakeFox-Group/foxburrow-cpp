@@ -3168,6 +3168,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
             // the run's workspace took a pool block the simulation kept free). The operators' own workspaces are
             // the replay's allocations already.
             plan.graph_storage_bytes = trace.graph_pool_bytes();
+            plan.workspaces_in_graph_pool = true;   // (E61: its operators' workspaces among the pool's allocations)
             plan.complete = true;
             alternatives.push_back(std::move(plan));
         } else {
@@ -4749,6 +4750,7 @@ public:
                     // stream's BLAS workspace with it (E40: simulated there
                     // first, simulated_session_workspace, no term beside it).
                     plan.graph_storage_bytes = plan.workspace_reuse_bytes;
+                    plan.workspaces_in_graph_pool = true;   // (E61: and its operators' workspaces with it)
                     plan.workspace_reuse_bytes = 0;
                     plan.activation_bytes = 0;
                 }

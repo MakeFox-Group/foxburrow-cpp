@@ -517,7 +517,8 @@ torch::Tensor LtxVideoVAEImpl::to_pixels(const torch::Tensor& y) {
 namespace {
 // The pixels of a run of windows over x's frames: `pixels(input, w)` gives a window's kept frames as pixels
 // [B, kept, 3, H x scale_h, W x scale_w], the scales the picture's size over x's. The result [B, frames, 3, ...] is
-// made before the loop, never by the first window (§5.2a, E20; E60).
+// made before the loop, never by the first window (§5.2a, E20; E60). The first window keeps window - halo frames
+// and a middle one window - 2 halo, so the first is the loop's head pass (InPlace: always run, never counted).
 template <class Pixels>
 torch::Tensor pixels_by_windows(const char* name, const torch::Tensor& x, const Dim& window, int64_t halo,
                                 int64_t scale_h, int64_t scale_w, Pixels&& pixels) {

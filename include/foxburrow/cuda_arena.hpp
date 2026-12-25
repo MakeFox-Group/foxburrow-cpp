@@ -1813,9 +1813,24 @@ private:
         //  sub-span none: the run trace's numbering for a stage whose region did not serve -- and each growth's
         //  ordinal and bytes, said at its retirement when the stage overdrew ([pool-growths]), to set beside a traced
         //  twin's pool_replay.py --growths: the first growth that differs is where the run left its twin.
-        //  `growth_at_lost`: a growth whose record could not be kept, so the list is incomplete and says so.)
+        //  Each growth names its HOLDER too: the live block the reuse rule would have taken had it been freed (the
+        //  smallest live block that holds the request within the rule's ratio, the earliest of equal ones), by the
+        //  ordinal of the allocation that took it -- the tensor whose free came later than the plan's. A holder's
+        //  free is recorded (`holder_freed`: its ordinal, the pool's ordinal at the free, and its mark: 'x' when
+        //  another thread than its taker freed it, 'c' when it was freed while the growth carved, the arena's lock
+        //  dropped), so a late free reads as how late and from where; a holder never freed before the retirement is
+        //  one the stage still held at its end.
+        //  `growth_at_lost`: a growth or free whose record could not be kept, so the lists are incomplete and say so.)
+        struct GrowthAt {
+            std::size_t ordinal = 0, asked = 0, holder = 0;   // (holder 0: no live block held the request)
+        };
+        struct HolderFree {
+            std::size_t holder = 0, at = 0;
+            char mark = 0;   // (0: freed by its taker's thread; 'x': by another; 'c': during the growth's carve)
+        };
         std::size_t allocations = 0;
-        std::vector<std::pair<std::size_t, std::size_t>> growth_at;
+        std::vector<GrowthAt> growth_at;
+        std::vector<HolderFree> holder_freed;
         bool growth_at_lost = false;
         std::set<std::uintptr_t> blocks;
         // (E36) the pool's load-phase blocks (PoolBlock::off_phase), and the threads ARMED -- one of whose blocks
@@ -1889,6 +1904,12 @@ private:
         std::uint64_t off_phase = 0;
         bool off_counted_live = false;   // (E36: live at a program allocation, counted once since it was cached)
         std::thread::id off_thread;      // (E36: the thread whose load carved it; its program allocation releases it)
+        // (E45, an execution pool's block: the ordinal of the allocation that last took it (PrivatePool::allocations;
+        //  0: none counted, a region's own block), the thread that took it, and whether a growth named it its holder
+        //  -- its free is then recorded, PrivatePool::holder_freed)
+        std::size_t ordinal = 0;
+        std::thread::id taker;
+        bool holder = false;
     };
     // (E36) At a pool's program allocation after a load phase, on the load's thread with no OffProgram scope open
     // (a region or none: a stage planned or not, MOSS's LoRA merge among them): the load phase's CACHED blocks

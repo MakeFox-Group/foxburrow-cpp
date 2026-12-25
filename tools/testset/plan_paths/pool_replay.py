@@ -34,6 +34,12 @@ block and never touch the pool, and nothing in the trace says which.
 An allocation undone by unnote_run_allocation_locked_ while another line followed it (rare: an OOM in the lane
 accounting's insert) keeps its `a` line and never gets an `f`: it reads as never freed.
 
+--growths prints the real pool's growths in the [pool-growths] line's form: `ordinal:asked`, `<holder` after one that
+passed a held block within the rule's ratio (the smallest, the earliest of equal ones: the block the rule would have
+taken had it been freed, by its allocation's number), then the holders' frees (`holder>the last allocation number at
+its free`) and the holders never freed. The real line marks a free by another thread `x` and one during the growth's
+carve `c`; a trace cannot tell either.
+
 usage: pool_replay.py <run trace> --shadow [--ratio 4] [--growths]
 """
 import argparse
@@ -50,7 +56,7 @@ ap.add_argument('--shadow', action='store_true',
                 help='assert the stage\'s region did not serve (its [plan-offsets-run] says served=0); required')
 ap.add_argument('--ratio', type=int, default=RATIO, help='kPoolReuseRatio (pool_simulation.hpp)')
 ap.add_argument('--growths', action='store_true',
-                help='print the real pool\'s growths as `ordinal:asked bytes`, the [pool-growths] line\'s form')
+                help='print the real pool\'s growths with their holders, the [pool-growths] line\'s form')
 a = ap.parse_args()
 if not a.shadow:
     sys.exit('pass --shadow once the stage\'s [plan-offsets-run] line says served=0: a served region\'s sub-spans '
@@ -91,7 +97,10 @@ for line in segment:
 free = []            # the replay's free blocks' sizes, ascending (the real pool's, resynchronised at departures)
 held = {}            # allocation number -> the size of the block it holds
 rule_pool = real_pool = live = peak = 0
-real_growths = []
+real_growths = []    # (number, asked, holder number or 0)
+holders = set()      # the growths' holders not yet freed
+holder_freed = []    # (holder number, the last allocation number at its free)
+last = 0
 departures = []      # (number, asked, block, real grew, the rule's choice)
 ambiguous = 0        # without `g` lines: a block larger than the ask where the rule grew (growth or reuse)
 unknown_frees = 0
@@ -101,12 +110,16 @@ for kind, k in events:
             size = held.pop(k)
             live -= size
             bisect.insort(free, size)
+            if k in holders:
+                holders.discard(k)
+                holder_freed.append((k, last))
         else:
             unknown_frees += 1
         continue
     asked, block, grew = allocations[k - 1]
     if asked == 0:
         continue     # (no pool allocation is 0 bytes: VmmSpace refuses them; PoolSimulation charges nothing)
+    last = k
     i = bisect.bisect_left(free, asked)
     rule_reuses = i < len(free) and free[i] <= asked * a.ratio
     rule_choice = free[i] if rule_reuses else None
@@ -123,7 +136,11 @@ for kind, k in events:
     # (the real pool's choice, which the replay follows from here: resynchronised)
     if grew:
         real_pool += block
-        real_growths.append((k, asked))   # ([pool-growths] says the ask, as the arena's growth_at keeps it)
+        # ([pool-growths] says the ask, as the arena's growth_at keeps it, and the holder: the arena's census)
+        holder = min(((size, h) for h, size in held.items() if asked <= size <= asked * a.ratio), default=(0, 0))[1]
+        if holder:
+            holders.add(holder)
+        real_growths.append((k, asked, holder))
     else:
         # (a reused block the replay's free list lacks departed above already: the rule's choice is then None or
         #  a member of the free list, neither of which is that block)
@@ -155,4 +172,7 @@ else:
 if ambiguous:
     print(f'{ambiguous} allocation(s) ambiguous without growth lines (a larger block where the rule grew)')
 if a.growths:
-    print('growths:' + ''.join(f' {k}:{b}' for k, b in real_growths))
+    named = {h for _, _, h in real_growths if h}
+    print('growths:' + ''.join(f' {k}:{b}' + (f'<{h}' if h else '') for k, b, h in real_growths) +
+          ('; holders freed:' + ''.join(f' {h}>{at}' for h, at in holder_freed) +
+           f'; unfreed at retirement {len(named) - len(holder_freed)}' if named else ''))

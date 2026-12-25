@@ -3605,18 +3605,39 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                     // (E36: load blocks of threads past PrivatePool::kOffArmed, held to the pool's end)
                     if (p.off_arms_dropped != 0)
                         refused += fmt::format("; load-release arms dropped={}", p.off_arms_dropped);
-                    // (E45: an overdrawn stage's growths in order, `ordinal:bytes`, for its traced twin's replay)
-                    // (one entry a growth: a stage's pool grows tens to hundreds of times, ~20 bytes an entry, and
+                    // (E45: an overdrawn stage's growths in order, `ordinal:bytes`, `<holder` after a growth that
+                    //  passed a live block (its holder's ordinal), for its traced twin's replay; then the holders'
+                    //  frees, `holder>ordinal at its free` with its mark (`x`: another thread freed it; `c`: freed
+                    //  during the growth's carve), and the holders still unfreed at the retirement)
+                    // (one entry a growth: a stage's pool grows tens to hundreds of times, ~25 bytes an entry, and
                     //  the line is said only for a stage that overdrew)
                     if ((!p.growth_at.empty() || p.growth_at_lost) && space_.execution_overdraft(owner) != 0) {
                         std::string at;
-                        for (const auto& [ordinal, bytes] : p.growth_at) at += fmt::format(" {}:{}", ordinal, bytes);
+                        std::set<std::size_t> holders, freed;
+                        for (const auto& g : p.growth_at) {
+                            at += fmt::format(" {}:{}", g.ordinal, g.asked);
+                            if (g.holder != 0) {
+                                at += fmt::format("<{}", g.holder);
+                                holders.insert(g.holder);
+                            }
+                        }
+                        if (!holders.empty()) at += "; holders freed:";
+                        for (const auto& f : p.holder_freed) {
+                            at += fmt::format(" {}>{}", f.holder, f.at);
+                            if (f.mark != 0) at += f.mark;
+                            freed.insert(f.holder);
+                        }
+                        std::size_t unfreed = 0;
+                        for (const auto h : holders) unfreed += freed.count(h) == 0;
+                        if (!holders.empty()) at += fmt::format("; unfreed at retirement {}", unfreed);
                         queue_region_report_locked_({fmt::format("[pool-growths] dev={} owner={} allocations={} "
                                                                  "growths={}{}:{}", device_, owner, p.allocations,
                                                                  p.growths,
                                                                  p.growth_at_lost
-                                                                     ? fmt::format(" (incomplete: {} listed)",
-                                                                                   p.growth_at.size())
+                                                                     ? fmt::format(" (incomplete: {} growths "
+                                                                                   "and {} holder frees listed)",
+                                                                                   p.growth_at.size(),
+                                                                                   p.holder_freed.size())
                                                                      : std::string(), at), false});
                     }
                     queue_region_report_locked_({fmt::format("[pool-refusals] dev={} owner={} growths={}/{:.1f}MiB, "
@@ -4093,6 +4114,16 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
     auto& pool = private_pools_.at(block.pool);
     block.live = false;
     --pool.live_blocks;
+    if (block.holder) {
+        // (E45: a growth's holder freed: when, among the pool's allocations, and by whom)
+        block.holder = false;
+        try {
+            pool.holder_freed.push_back(PrivatePool::HolderFree{
+                block.ordinal, pool.allocations, std::this_thread::get_id() != block.taker ? 'x' : '\0'});
+        } catch (...) {
+            pool.growth_at_lost = true;
+        }
+    }
     // (a quarantined block -- a region whose other stream could not be recorded -- is never cached for reuse)
     if (quarantined_locked_(base)) block.quarantined = true;
     // (a block beside a region stays its carver's class, counted, until the pool releases it: E42)
@@ -4386,6 +4417,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     //  carved; `held_any` false is a growth with no such block)
     std::array<bool, kBlockRefusals> passed{};
     bool held_any = false;
+    // (E45: the growth's holder -- the smallest live block within the reuse rule's ratio, the earliest of equal
+    //  ones -- by its base and ordinal; 0: none)
+    std::uintptr_t holder_base = 0;
+    std::size_t holder_ordinal = 0, holder_bytes = 0;
     if (pool_id != PoolId{}) {
         auto pit = private_pools_.find(pool_id);
         if (pit == private_pools_.end() || pit->second.use_count == 0) return out;
@@ -4446,7 +4481,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
             note_run_allocation_locked_(pool, reuse_asked, block.span, walked, false);
-            if (pool.execution_workspace) ++pool.allocations;   // (E45: the reuse's ordinal)
+            if (pool.execution_workspace) {
+                // (E45: the reuse's ordinal, kept by the block with its taker for a growth that names it holder)
+                block.ordinal = ++pool.allocations;
+                block.taker = std::this_thread::get_id();
+            }
             out.fail = VmmSpace::Fail::ok;
             out.span = block.span;
             // (the pool trace's other half: a smaller request taking a block of the traced size is invisible to
@@ -4486,6 +4525,13 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 const auto state = fitting_block_state_locked_(pool, base, found->second, reuse_asked, stream);
                 passed[static_cast<std::size_t>(state)] = true;
                 held_any = true;
+                if (const auto& b = found->second; pool.execution_workspace && state == BlockRefusal::live &&
+                    b.ordinal != 0 && (holder_base == 0 || b.span.bytes < holder_bytes ||
+                                       (b.span.bytes == holder_bytes && b.ordinal < holder_ordinal))) {
+                    holder_base = base;
+                    holder_ordinal = b.ordinal;
+                    holder_bytes = b.span.bytes;
+                }
                 // (allocate is noexcept: a listing that fails is lost, never the allocation)
                 if (said) try {
                         held += fmt::format(" {}:{}", found->second.span.bytes,
@@ -4833,10 +4879,23 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 ++pool.bare_growths;
                 pool.bare_bytes += asked;
             }
-            // (E45: the growth's ordinal among the pool's allocations, and its bytes)
+            // (E45: the growth's ordinal among the pool's allocations, its bytes and its holder; the new block keeps
+            //  its ordinal and taker. A holder freed while serve() had dropped the lock is recorded freed here.)
             ++pool.allocations;
+            if (const auto made = pool_blocks_.find(s.base); made != pool_blocks_.end()) {
+                made->second.ordinal = pool.allocations;
+                made->second.taker = std::this_thread::get_id();
+            }
             try {
-                pool.growth_at.emplace_back(pool.allocations, asked);
+                pool.growth_at.push_back(PrivatePool::GrowthAt{pool.allocations, asked, holder_ordinal});
+                if (holder_base != 0) {
+                    const auto h = pool_blocks_.find(holder_base);
+                    if (h != pool_blocks_.end() && h->second.pool == pool_id && h->second.live &&
+                        h->second.ordinal == holder_ordinal)
+                        h->second.holder = true;
+                    else
+                        pool.holder_freed.push_back(PrivatePool::HolderFree{holder_ordinal, pool.allocations, 'c'});
+                }
             } catch (...) {
                 pool.growth_at_lost = true;
             }

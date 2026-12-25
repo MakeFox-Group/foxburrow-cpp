@@ -8,9 +8,9 @@
 #include <ATen/core/CachingHostAllocator.h>
 #include <ATen/cuda/CUDAContextLight.h>
 #include <ATen/cuda/CUDAGraph.h>
-#include <c10/util/ScopeExit.h>
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/ScopeExit.h>
 #include <spdlog/spdlog.h>
 
 #include <chrono>
@@ -263,13 +263,15 @@ struct CudaGraphSession::Impl : fb::VmmSpace::DeferredRelease {
 
 void CudaGraphSession::RetireImpl::operator()(Impl* state) const noexcept { Impl::retire(state); }
 
-
 namespace {
 // (E40: the stream workspace's pool growth, measured at boot (measure_library_workspace); 0 until then, and for
 //  good when the boot could not measure it -- only the boot's session stores it, so no plan of the process sees
 //  the figure change; `measuring` is set on the boot's thread for its session alone)
 std::atomic<std::size_t> measured_library_workspace{0};
 thread_local bool measuring = false;
+// (the boot's outcome, for a later session's warning to name: no boot yet, measured, grew nothing, could not)
+enum class BootMeasure : int { none, measured, no_growth, failed };
+std::atomic<BootMeasure> boot_measure{BootMeasure::none};
 }  // namespace
 
 std::size_t CudaGraphSession::library_workspace_bytes() {
@@ -298,6 +300,7 @@ void make_library_workspace(CudaGraphSession& session, bool& made) {
     const auto grew = sum(session.pool_block_sizes()) - before;
     if (static std::atomic<bool> said{false}; grew == 0) {
         // (once a process: every session after it would say the same)
+        if (measuring) boot_measure.store(BootMeasure::no_growth, std::memory_order_relaxed);
         if (said.exchange(true, std::memory_order_relaxed)) return;
         spdlog::warn("[graph-session] the stream's BLAS workspace did not grow the session's pool (it exists already, "
                      "or LibTorch's workspace caching is off): its plans simulate {} B the pool does not hold",
@@ -307,23 +310,32 @@ void make_library_workspace(CudaGraphSession& session, bool& made) {
     std::size_t measured = measured_library_workspace.load(std::memory_order_relaxed);
     if (measuring && measured == 0) {
         measured_library_workspace.store(grew, std::memory_order_relaxed);
+        boot_measure.store(BootMeasure::measured, std::memory_order_relaxed);
         // (the boot's measurement: said beside LibTorch's rule, which an unmeasured process would use)
         const auto rule = fb::align_up(std::max(at::cuda::getChosenWorkspaceSize(),
                                                 at::cuda::getCUDABlasLtWorkspaceSize()));
         spdlog::info("[graph-session] the stream's BLAS workspace measured: {} B (LibTorch's unified rule: {} B)",
                      grew, rule);
-    } else if (grew != CudaGraphSession::library_workspace_bytes()) {
+    } else if (static std::atomic<bool> said{false}; grew != CudaGraphSession::library_workspace_bytes()) {
+        // (once a process: the figure is fixed for it, so every later session would say the same)
+        if (said.exchange(true, std::memory_order_relaxed)) return;
+        const auto boot = boot_measure.load(std::memory_order_relaxed);
         spdlog::warn("[graph-session] the stream's BLAS workspace grew the pool by {} B, its plans simulate {} B ({})",
                      grew, CudaGraphSession::library_workspace_bytes(),
-                     measured ? "the boot's measurement" : "LibTorch's rule: the boot could not measure it");
+                     boot == BootMeasure::measured  ? "the boot's measurement"
+                     : boot == BootMeasure::no_growth ? "LibTorch's rule: the boot's session grew nothing"
+                     : boot == BootMeasure::failed    ? "LibTorch's rule: the boot could not measure it"
+                                                      : "LibTorch's rule: no boot measurement (a tool)");
     }
 }
 }  // namespace
 
 void CudaGraphSession::measure_library_workspace() noexcept {
-    // (one attempt a process, by the first lane to warm up: a failure is said once and the rule kept for good --
-    //  the other lanes do not retry, so the figure cannot appear later; a lane that arrives while the first is
-    //  measuring goes on, its plans not yet asked)
+    // (one attempt a process, by the first lane to warm up: a failure is said here, by this one attempt, and the
+    //  rule kept for good -- the other lanes do not retry, so the figure cannot appear later. A lane that arrives
+    //  while the first is measuring goes on: no plan is asked before every runner is ready (SchedulerDriver waits
+    //  on each runner's ready_, set after its warm-up), and nothing before the driver evaluates a plan that reads
+    //  this figure -- the boot's pinned-model warm-up plans taggers only)
     static std::atomic<bool> attempted{false};
     if (attempted.exchange(true, std::memory_order_relaxed)) return;
     try {
@@ -333,6 +345,7 @@ void CudaGraphSession::measure_library_workspace() noexcept {
             for (int attempt = 0; attempt < 500 && !(session = try_create()); ++attempt)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (!session) {
+                boot_measure.store(BootMeasure::failed, std::memory_order_relaxed);
                 spdlog::warn("[graph-session] the stream's BLAS workspace could not be measured (the card's driver "
                              "stayed busy): plans take LibTorch's rule, {} B", library_workspace_bytes());
                 return;
@@ -341,15 +354,19 @@ void CudaGraphSession::measure_library_workspace() noexcept {
             const auto done = c10::make_scope_exit([] { measuring = false; });
             session->on_capture_stream([&] { session->run_in_pool([] {}); });
             // (false: another capture holds the gate, unlikely at boot; its deferred retirement frees the pool and
-            //  the workspace then, held meanwhile through the boot's memory measurement)
+            //  the workspace then, held meanwhile through the boot's memory measurement. `measuring` stays set
+            //  through the retirement, which allocates nothing in a pool)
             (void)session->retire_now();
         }();
     } catch (const std::exception& e) {
+        boot_measure.store(BootMeasure::failed, std::memory_order_relaxed);
         try {
             spdlog::warn("[graph-session] the stream's BLAS workspace could not be measured ({}): plans take "
                          "LibTorch's rule, {} B", e.what(), library_workspace_bytes());
         } catch (...) {}
-    } catch (...) {}
+    } catch (...) {
+        boot_measure.store(BootMeasure::failed, std::memory_order_relaxed);
+    }
 }
 
 CudaGraphSession::CudaGraphSession(int device)

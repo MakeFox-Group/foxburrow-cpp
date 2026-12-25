@@ -3610,8 +3610,8 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                     //  frees, `holder>ordinal at its free` with its mark (`x`: another thread freed it; `c`: gone at
                     //  the growth's commit, the ordinal the growth's), and the holders still unfreed at the
                     //  retirement -- a count to trust only on a line without "incomplete": a holder free whose record
-                    //  was lost reads as unfreed. The `c` dedupe's scan of holder_freed is a few hundred entries at
-                    //  most, once per growth whose holder is gone.)
+                    //  was lost reads as unfreed. The `c` dedupe scans holder_freed, one entry a freed holder, once
+                    //  per growth whose holder is gone: bounded by the pool's growths, 568 the most seen, 12-25.)
                     // (one entry a growth: a stage's pool grows tens to hundreds of times, ~25 bytes an entry, and
                     //  the line is said only for a stage that overdrew)
                     if ((!p.growth_at.empty() || p.growth_at_lost) && space_.execution_overdraft(owner) != 0) {
@@ -4761,12 +4761,16 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         }
         auto& pool = pit->second;
         try {
+            const auto self = std::this_thread::get_id();
             const bool load_phase = !making &&
                 foxburrow::plan::StageAllocationScope::current() == foxburrow::plan::StageAllocation::OffProgram &&
-                (!pool.region || std::this_thread::get_id() == pool.region->thread);
-            pool_blocks_.emplace(s.base, PoolBlock{pool_id, s, stream, true, false, false, false, false,
-                load_phase ? foxburrow::plan::StageAllocationScope::off_phase() : 0, false,
-                std::this_thread::get_id(), 0, std::this_thread::get_id(), false});   // (E45: its ordinal at the commit)
+                (!pool.region || self == pool.region->thread);
+            // (designated: every other field its default -- live, nothing cached or held; E45's ordinal is set at
+            //  the growth's commit, its taker here)
+            pool_blocks_.emplace(s.base, PoolBlock{
+                .pool = pool_id, .span = s, .stream = stream,
+                .off_phase = load_phase ? foxburrow::plan::StageAllocationScope::off_phase() : 0,
+                .off_thread = self, .taker = self});
             pool.blocks.insert(s.base);
             ++pool.live_blocks;
             if (load_phase) {

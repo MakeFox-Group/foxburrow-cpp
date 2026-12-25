@@ -5659,7 +5659,7 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
   (borrowed_tail_peak_mib); LOW -- off_released_bytes is the span the release gave back (said); NIT -- the term
   read once. FIXED 65a66c08. DEPLOYED 12-24 22:39 (build 7bc26e85, full plan_rules_check PASSED, 0 [error] at
   start), with E57's Qwen3 diffusion text (2ac817c0) and the kept-class attribution; the defect watch re-armed.
-- [ ] **E60** (FOUND 12-25 02:24, the prod monitor's sweep of glucose's [error] lines; build 7bc26e85 -- the
+- [x] **E60** (FOUND 12-25 02:24, the prod monitor's sweep of glucose's [error] lines; build 7bc26e85 -- the
   first discard since 22:39) **ltx_vae_decode, 504x576, 121 frames, tile 0, tail 0: "template discarded ... variant
   limit: variant 9 (the limit is 8)", both cards (02:23:59).** The nine variants split on: a guard at
   foxburrowd+0x138d93e (variants 1-5, 7), one at +0x138d45f (2, 3, 6), one at +0x1397b0d (6), a guard at rule
@@ -5762,6 +5762,20 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     their audit fixes; rules check 0 failures, the fold case passing). The P3 window restarts at 03:22.
   - TEST (owed): ltx_vae_decode at sizes on and off the grid (the traffic's own) must read 0
     discards, its variant count per key small and stable, settle differences 0; plan_rules_check passes.
+  - **PROVEN 12-25 04:20 (glucose on a09e2601 since 03:22:50, 57 min of live traffic; CLOSED).** Log since 03:22:50:
+    0 discards of any op, 0 [error]. ltx_vae_decode ran at seven sizes, on and off the grid: 488x592, 728x392,
+    848x1080, 960x960, 1088x840 and 1144x800 at 121 frames, plus 728x392 and 848x1080 at 241 frames. Outcomes: 34
+    traces, 28 template+verify, 12 template+check, 2 template+run. Variants per key: 40 keys at 1 of 1, 2 keys at
+    2 of 2, against the limit of 8. The trace reasons are now only the designed ones:
+    - no variant yet: 24;
+    - R3 coverage (a division entry 24, a symbol's range 6);
+    - the window-count classes of ltx_upsample_by_time (1 pass against 2, 4 passes against 2): 4;
+    - one guard at foxburrowd+0x1397ea5 (a call to plan::operator<= inside LtxVideoVAEImpl::decode): the whole-
+      or-windowed split (`Dim(frames) <= window`, ltx_vae.cpp:456/478/542) on 848x1080 at 241 frames, tails 10,
+      20 and 40. This is the structural split computed above.
+    No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
+    1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
+    40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
 **P3 READING 12-25 01:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 2.5 h, undisturbed).** GET
 /api/v1/plan: settle_checks 4,469, differences 0, refusals 0, errors 0; offset_checks 4,498, offset_errors 0;
 failures 0; run_verify 53 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 plan-proof,

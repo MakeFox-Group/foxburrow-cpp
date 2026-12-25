@@ -1394,6 +1394,39 @@ void note_variant_run(const std::string& key, const std::shared_ptr<const PlanVa
     } catch (...) {}
 }
 
+void say_plan_growths(const StageCursor& cursor, const std::string& owner) noexcept {
+    const auto& variant = cursor.variant();
+    if (!variant) return;
+    try {
+        const auto& replay = cursor.replay();
+        std::vector<ReplayAllocation> record;
+        const auto result = variant->evaluate(replay.bindings, replay.cuda_index, &record);
+        if (!result.applies) {
+            spdlog::warn("[plan-growths] owner={}: the plan does not apply at its own bindings: {}", owner,
+                         result.reason);
+            return;
+        }
+        std::size_t ordinal = 0, pool = 0, growths = 0;
+        std::string at;
+        for (const auto& a : record) {
+            // (a 0-byte allocation is no pool allocation: VmmSpace refuses them, PoolSimulation charges nothing)
+            if (a.sim != replay.sim || a.bytes == 0) continue;
+            ++ordinal;
+            if (a.pool_after > pool) {
+                at += fmt::format(" {}:{}", ordinal, a.bytes);
+                ++growths;
+                pool = a.pool_after;
+            }
+        }
+        spdlog::info("[plan-growths] owner={} sim={} allocations={} growths={} pool={}:{}", owner, replay.sim, ordinal,
+                     growths, pool, at);
+    } catch (const std::exception& e) {
+        try {
+            spdlog::warn("[plan-growths] owner={}: the plan's growths could not be replayed: {}", owner, e.what());
+        } catch (...) {}
+    } catch (...) {}
+}
+
 void settle_run_verification(const StageCursor& cursor, bool completed) noexcept {
     const auto& verify = cursor.run_verify();
     const auto& variant = cursor.variant();

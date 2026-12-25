@@ -1196,6 +1196,7 @@ std::shared_ptr<StageCursor> StageOffsetsSource::cursor() const {
     made_cursor->set_template_key(template_key);
     made_cursor->set_terms({serve, residual, declared_off_program, kept});
     made_cursor->set_run_verify(run_verify);
+    made_cursor->set_replay({bindings, cuda_index, sim});
     return made_cursor;
 }
 

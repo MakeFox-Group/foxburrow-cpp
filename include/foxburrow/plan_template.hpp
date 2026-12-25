@@ -203,11 +203,13 @@ struct EvaluationResult;
 class PlanVariant;
 struct StageOffsets;   // (plan_offsets.hpp)
 // One allocation an evaluation's replay made, in order (PlanVariant::evaluate's `record`): its site, its
-// aligned bytes, and its simulation's pool after it.
+// aligned bytes, its simulation's pool after it, and that simulation (a variant simulates each TraceBody apart:
+// a growth is an allocation after which ITS simulation's pool rose -- say_plan_growths, E45).
 struct ReplayAllocation {
     std::uint32_t site = 0;
     std::size_t bytes = 0;
     std::size_t pool_after = 0;
+    std::uint32_t sim = 0;
 };
 // Where two replays of one key part (diagnose_replays): the first allocation whose bytes differ and the first
 // after which their pools differ, said with each side's maker. Empty when they agree.

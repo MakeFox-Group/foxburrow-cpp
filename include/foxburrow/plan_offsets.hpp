@@ -253,6 +253,15 @@ public:
     // E38: the verification its run makes, when its answer left R3's gap to it (StageOffsetsSource::run_verify).
     void set_run_verify(std::shared_ptr<const RunVerification> verify) { run_verify_ = std::move(verify); }
     const std::shared_ptr<const RunVerification>& run_verify() const noexcept { return run_verify_; }
+    // E45: what the stage's plan replays its program with -- the answer's bindings, card and the simulation its
+    // offsets were made for (StageOffsetsSource) -- read by say_plan_growths when the stage overdrew.
+    struct Replay {
+        std::vector<std::int64_t> bindings;
+        int cuda_index = -1;
+        std::uint32_t sim = 0;
+    };
+    void set_replay(Replay replay) { replay_ = std::move(replay); }
+    const Replay& replay() const noexcept { return replay_; }
     // E38: the run's verdict, gathered over EVERY region that walks this cursor (a stage's pool may close and a
     // later pool take the cursor again: MOSS's merge, then its sampling) and read once, when the stage ends
     // (settle_run_verification). Each region, released, adds its own (region_verdict); a region open counts until
@@ -358,6 +367,7 @@ private:
     std::string kept_key_;
     std::string template_key_;
     std::shared_ptr<const RunVerification> run_verify_;
+    Replay replay_;
     std::atomic<std::int64_t> regions_open_{0};
     std::atomic<std::uint64_t> regions_proving_{0}, regions_missing_{0}, regions_disturbed_{0};
     Terms terms_;

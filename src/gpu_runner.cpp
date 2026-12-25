@@ -107,6 +107,10 @@ public:
         //  failure, a cancel or an in-place retry, all handled inside the runner, completed nothing it can vouch for)
         if (cursor_ && cursor_->run_verify())
             foxburrow::plan::settle_run_verification(*cursor_, succeeded_ && attempts_ == 1);
+        // (E45: a stage that overdrew says its plan's growths beside its pool's -- before its claim is released,
+        //  at the stage's retirement, so its overdraft still reads)
+        if (cursor_ && arena_ && owner_ && arena_->execution_overdraft(*owner_) != 0)
+            foxburrow::plan::say_plan_growths(*cursor_, *owner_);
     }
     // E38: each attempt of the stage on these offsets (run_and_finish: the first, then any in-place retry), and
     // its success (run_work's success path, no member failed): note_attempt only from run_and_finish, note_success

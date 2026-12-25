@@ -1565,7 +1565,7 @@ private:
                     if (bytes) ++nonzero;
                     const auto charged = sims_[site.sim].allocate(bytes);
                     note_live(site.sim);
-                    if (record_) record_->push_back({op.a, bytes, sims_[site.sim].pool()});
+                    if (record_) record_->push_back({op.a, bytes, sims_[site.sim].pool(), site.sim});
                     auto& slot = locals_[level][ordinal++];   // (indexed afresh: a nested body may grow locals_)
                     if (slot.live) throw std::logic_error("plan: an allocation replayed twice");
                     auto* check = checker(site.sim);

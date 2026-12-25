@@ -1381,6 +1381,10 @@ public:
                                    : space_.project_execution(budget, resources, completed);
     }
     void release_execution(const std::string& owner) noexcept;
+    // The bytes `owner`'s execution has drawn past its plan so far (VmmSpace::execution_overdraft); 0 once released.
+    [[nodiscard]] std::size_t execution_overdraft(const std::string& owner) const {
+        return space_.execution_overdraft(owner);
+    }
     // The pool half of release_execution alone: the execution's workspace
     // pool is closed and its cached blocks retire, while its reservation
     // stands. For an execution that outlives its stages (a card's tagger,

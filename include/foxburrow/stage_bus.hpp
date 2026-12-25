@@ -221,7 +221,7 @@ private:
     std::int64_t start_ms_;
     std::size_t timing_checkpoint_ = 0;
     std::int64_t excl_snap_  = 0;   // nested-exclusion counter at ctor
-    std::uint64_t h2d_snap_  = 0;   // per-thread H2D byte counter at ctor
+    H2DTally      h2d_snap_;        // per-thread H2D tally at ctor
     std::int64_t alloc_snap_ = 0;   // stage alloc-overlay ms at ctor
     // Nested-exclusion snapshots for the ROW OVERLAYS, same idiom as
     // excl_snap_ for the duration: without them an outer scope's row
@@ -232,7 +232,7 @@ private:
     // LoraBakeScope feeds the SAME twins (see its note), so a resident
     // bake's window is excluded from the enclosing row's overlays too.
     std::int64_t  excl_alloc_snap_ = 0;   // nested-billed alloc ms at ctor
-    std::uint64_t excl_h2d_snap_   = 0;   // nested-billed H2D bytes at ctor
+    H2DTally      excl_h2d_snap_;         // nested-billed H2D tally at ctor
 };
 
 // RAII scope around a LoRA bake (SDXL host-bake, and the GPU-resident bakes in
@@ -262,10 +262,10 @@ private:
     std::size_t timing_checkpoint_ = 0;
     std::int64_t excl_snap_ = 0;   // nested-exclusion counter at ctor (symmetry with ComponentLoadScope)
     // Overlay-twin snapshots, same roles as ComponentLoadScope's four.
-    std::uint64_t h2d_snap_        = 0;   // per-thread H2D byte counter at ctor
+    H2DTally      h2d_snap_;              // per-thread H2D tally at ctor
     std::int64_t  alloc_snap_      = 0;   // stage alloc-overlay ms at ctor
     std::int64_t  excl_alloc_snap_ = 0;   // nested-billed alloc ms at ctor
-    std::uint64_t excl_h2d_snap_   = 0;   // nested-billed H2D bytes at ctor
+    H2DTally      excl_h2d_snap_;         // nested-billed H2D tally at ctor
 };
 
 class StageBus {

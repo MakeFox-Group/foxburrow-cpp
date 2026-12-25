@@ -372,12 +372,6 @@ bool PinnedStagingRing::fill_streams(int device_index, std::vector<cudaStream_t>
     return true;
 }
 
-namespace {
-thread_local PinnedStagingRing::ThreadCopies t_copies;   // (E53: this thread's, for the loader's line)
-}
-
-PinnedStagingRing::ThreadCopies PinnedStagingRing::thread_copies() noexcept { return t_copies; }
-
 void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                                  cudaStream_t stream, int device_index) {
     if (bytes == 0) return;
@@ -406,8 +400,11 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
     const cudaStream_t fill = fb::Arena::fill_stream_holding(dst, bytes);
     const cudaStream_t copying = fill != nullptr ? fill : stream;
     if (fill != nullptr) dr.fill_transfers.fetch_add(1, std::memory_order_relaxed);
-    ++t_copies.transfers;
-    if (fill != nullptr) ++t_copies.fill_transfers;
+    // (E53: this copy's facts for the component load's line -- its buffer waits, summed below)
+    std::uint64_t event_wait_ns = 0, freelist_wait_ns = 0;
+    const auto tally = c10::make_scope_exit([&] {
+        add_component_h2d_copy(fill != nullptr, event_wait_ns, freelist_wait_ns);
+    });
 
     // cudaEventRecord requires the CURRENT device to match the event's device,
     // and callers (e.g. the SDXL load path) don't always have the right device
@@ -453,10 +450,16 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                 // concurrent callers could otherwise each retain part of the
                 // pool and wait forever for the remaining part.
                 if (dr.free.empty() && !wave.empty()) break;
-                if (dr.free.empty()) dr.freelist_waits.fetch_add(1, std::memory_order_relaxed);
+                const bool lent_out = dr.free.empty();
+                if (lent_out) dr.freelist_waits.fetch_add(1, std::memory_order_relaxed);
+                const auto waiting_since = std::chrono::steady_clock::now();
                 dr.cv.wait(lk, [&] {
                     return dr.transfer_failed.load(std::memory_order_acquire) || !dr.free.empty();
                 });
+                // (E53: every buffer lent to other copies -- the component load's free-list wait)
+                if (lent_out)
+                    freelist_wait_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - waiting_since).count());
                 if (dr.transfer_failed.load(std::memory_order_acquire))
                     throw std::runtime_error("pinned_staging: device staging buffers are quarantined");
                 idx = dr.free.front();
@@ -472,7 +475,7 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - t0).count());
                 dr.ev_block_ns.fetch_add(waited, std::memory_order_relaxed);
-                t_copies.blocked_ns += waited;
+                event_wait_ns += waited;
                 b.ev_pending = false;
             }
             const auto n = std::min(copy_chunk_bytes_, bytes - off);

@@ -5489,6 +5489,15 @@ PinnedStagingRing keeps THIS THREAD's copies (thread_copies: transfers, those on
 buffers' DMA-wait time), and the loader's line (model_loader.hpp) adds the load's own share -- "copies N (M on a
 fill stream), ring wait W ms" -- so each contended load says whether its copies took the fill stream and how long
 its buffers waited for the copy engine.
+AUDIT (41d3aa8c): no correctness finding. FIXED (this commit): LOW -- "ring wait" timed only the DMA-event wait,
+not the wait for a free buffer (every buffer lent out: the free list), so a load stalled there would read 0 ms --
+both are timed and said apart; LOW -- a load nested in another on one thread was counted on the outer line too;
+NIT -- a second per-thread counter beside stage.cpp's t_h2d_bytes, fed from the same call. ONE MECHANISM NOW: the
+per-thread H2D counter becomes a tally (H2DTally: bytes, copies, fill-stream copies, event wait, free-list wait,
+h2d_transfer_scope.hpp), telescoped net of nested scopes exactly as the bytes were (ComponentLoadScope,
+LoraBakeScope); the ring adds each copy's facts (add_component_h2d_copy), and the component load's [load] line
+says them -- "copies N (M on a fill stream), ring wait E ms event + F ms free list". The ring's own ThreadCopies and
+the loader line's addition are gone.
 
 **DEPLOY 12-24 18:14 local (00:14 UTC) -- THE UNDISTURBED RUN (again): glucose on 8f9ab715's code (E53 with its six audits,
 E54 with its audit), run traces off (conf plan_trace_dir removed). P3's window starts here; p3c.py's start moves

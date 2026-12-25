@@ -86,10 +86,10 @@ thread_local std::int64_t t_nested_billed_ms = 0;
 // alloc/h2d (a row's alloc_ms could exceed its own net duration). Monotone
 // per thread, snapshot-diffed like t_h2d_bytes; never reset.
 thread_local std::int64_t  t_nested_alloc_ms = 0;
-thread_local std::uint64_t t_nested_h2d      = 0;
-// Per-thread H2D byte counter, fed by PinnedStagingRing::copy_h2d. Monotonic per thread;
-// ComponentLoadScope diffs it across its window for the per-component H2D log line.
-thread_local std::uint64_t t_h2d_bytes = 0;
+thread_local H2DTally      t_nested_h2d;
+// Per-thread H2D tally, fed by PinnedStagingRing::copy_h2d (bytes through H2DTransferScope, the copies' facts
+// directly). Monotonic per thread; ComponentLoadScope diffs it across its window for the per-component log line.
+thread_local H2DTally      t_h2d;
 thread_local std::string  t_stage_model_override;  // per-stage model override (the stage's gen model)
 thread_local std::string  t_stage_vae_model;       // VAE-kind-scoped override (set by get_vae; see header)
 thread_local StageKind    t_stage_kind_override = StageKind::UNKNOWN;  // per-stage kind override (VAE_DECODE_TILED when the decode tiled)
@@ -446,7 +446,14 @@ void add_lora_read_us(std::int64_t us) { if (us > 0) t_lora_read_us += us; }
 
 // Unconditional (no t_load_active gate): the counter is a cheap per-thread monotonic tally and
 // the scopes diff it, so accruing outside a stage costs one add and reads as zero to everyone.
-void add_component_h2d_bytes(std::size_t bytes) { t_h2d_bytes += bytes; }
+void add_component_h2d_bytes(std::size_t bytes) { t_h2d.bytes += bytes; }
+void add_component_h2d_copy(bool fill, std::uint64_t event_wait_ns, std::uint64_t freelist_wait_ns) noexcept {
+    ++t_h2d.copies;
+    if (fill) ++t_h2d.fill_copies;
+    t_h2d.event_wait_ns += event_wait_ns;
+    t_h2d.freelist_wait_ns += freelist_wait_ns;
+}
+H2DTally component_h2d() noexcept { return t_h2d; }
 
 LoraBakeScope::LoraBakeScope(std::vector<std::pair<std::string, std::size_t>> loras)
     : active_(t_load_active), loras_(std::move(loras)), start_ms_(0) {
@@ -459,7 +466,7 @@ LoraBakeScope::LoraBakeScope(std::vector<std::pair<std::string, std::size_t>> lo
     // Overlay-twin snapshots, symmetric with ComponentLoadScope's ctor: the
     // dtor claims this bake window's alloc/h2d so the ENCLOSING scope — whose
     // duration already excludes the bake — excludes its overlays too.
-    h2d_snap_        = t_h2d_bytes;
+    h2d_snap_        = t_h2d;
     alloc_snap_      = t_alloc_ms;
     excl_alloc_snap_ = t_nested_alloc_ms;
     excl_h2d_snap_   = t_nested_h2d;
@@ -504,11 +511,9 @@ LoraBakeScope::~LoraBakeScope() {
         const std::int64_t nested_alloc =
             std::clamp<std::int64_t>(t_nested_alloc_ms - excl_alloc_snap_, 0,
                                      t_alloc_ms - alloc_snap_);
-        const std::uint64_t nested_h2d =
-            std::min<std::uint64_t>(t_nested_h2d - excl_h2d_snap_,
-                                    t_h2d_bytes - h2d_snap_);
+        const H2DTally nested_h2d = H2DTally::least(t_nested_h2d - excl_h2d_snap_, t_h2d - h2d_snap_);
         t_nested_alloc_ms += (t_alloc_ms - alloc_snap_) - nested_alloc;
-        t_nested_h2d      += (t_h2d_bytes - h2d_snap_) - nested_h2d;
+        t_nested_h2d      += (t_h2d - h2d_snap_) - nested_h2d;
     }
     const std::int64_t read_ms  = std::min((read_us + 500) / 1000, total);
     EventBus* bus = current_event_bus();
@@ -555,7 +560,7 @@ ComponentLoadScope::ComponentLoadScope(StageKind kind, std::string model)
     start_ms_        = now_utc_ms();
     timing_checkpoint_ = stage_timing_checkpoint();
     excl_snap_       = t_nested_billed_ms;
-    h2d_snap_        = t_h2d_bytes;
+    h2d_snap_        = t_h2d;
     alloc_snap_      = t_alloc_ms;
     excl_alloc_snap_ = t_nested_alloc_ms;
     excl_h2d_snap_   = t_nested_h2d;
@@ -607,13 +612,12 @@ ComponentLoadScope::~ComponentLoadScope() {
         const std::int64_t nested_alloc =
             std::clamp<std::int64_t>(t_nested_alloc_ms - excl_alloc_snap_, 0,
                                      t_alloc_ms - alloc_snap_);
-        const std::uint64_t nested_h2d =
-            std::min<std::uint64_t>(t_nested_h2d - excl_h2d_snap_,
-                                    t_h2d_bytes - h2d_snap_);
-        const std::uint64_t h2d_b    = (t_h2d_bytes - h2d_snap_) - nested_h2d;
+        const H2DTally nested_h2d = H2DTally::least(t_nested_h2d - excl_h2d_snap_, t_h2d - h2d_snap_);
+        const H2DTally own_h2d   = (t_h2d - h2d_snap_) - nested_h2d;
+        const std::uint64_t h2d_b    = own_h2d.bytes;
         const std::int64_t  alloc_ms = (t_alloc_ms - alloc_snap_) - nested_alloc;
         t_nested_alloc_ms += alloc_ms;
-        t_nested_h2d      += h2d_b;
+        t_nested_h2d      += own_h2d;
         // LOG IT. This scope published a StageTimingRecord to the EventBus and
         // nothing else, so component loads were invisible in the daemon log --
         // only the `stage X done in Nms` lines showed, and those cover COMPUTE.
@@ -624,9 +628,17 @@ ComponentLoadScope::~ComponentLoadScope() {
         if (h2d_b > 0) {
             const double mib  = static_cast<double>(h2d_b) / (1024.0 * 1024.0);
             const double gbps = net > 0 ? (static_cast<double>(h2d_b) / 1e9) / (net / 1000.0) : 0.0;
+            // (E53: the staging ring's copies of this row -- on a slot fill's own stream or the caller's -- and
+            //  their waits for a staging buffer: its DMA still running (event), or every buffer lent (free list))
             spdlog::info("[load] {} '{}' in {}ms (h2d {:.1f} MiB = {:.2f} GB/s effective, "
-                         "alloc {}ms{})",
+                         "alloc {}ms{}{})",
                          to_string(kind_), model_, net, mib, gbps, alloc_ms,
+                         own_h2d.copies != 0
+                             ? fmt::format("; copies {} ({} on a fill stream), ring wait {:.0f} ms event + {:.0f} ms "
+                                           "free list", own_h2d.copies, own_h2d.fill_copies,
+                                           static_cast<double>(own_h2d.event_wait_ns) / 1e6,
+                                           static_cast<double>(own_h2d.freelist_wait_ns) / 1e6)
+                             : std::string{},
                          nested > 0 ? fmt::format("; {}ms nested work billed on its own rows",
                                                   nested)
                                     : std::string{});

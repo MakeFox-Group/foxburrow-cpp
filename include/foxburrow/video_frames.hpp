@@ -28,6 +28,12 @@ namespace foxburrow {
 // itself: whether the asked size equals the grid's is a guard between two
 // symbols, and a cut that only removes the grid's surplus never decides (§5.2a,
 // E20's rule for pads; E60: the early return split the decode's variants).
+// For the same reason a frame's kept region is GATHERED (index_select of its
+// rows, then its columns) from the whole frame, never read through a cropped
+// view: a view's layout flags (contiguous, dense) follow whether the cut
+// removes columns, and S9 guards every operator input's flags (E60's second
+// reading: the guard "at rule aten::clone" that a narrowed piece made). The
+// whole frame is contiguous at every size, so nothing is asked of it.
 inline torch::Tensor crop_frames_in_place(const torch::Tensor& frames, const plan::Dim& out_height,
                                           const plan::Dim& out_width) {
     if (fb::rank(frames) != 4) throw std::logic_error("crop_frames_in_place: expected [T, C, H, W]");
@@ -40,11 +46,13 @@ inline torch::Tensor crop_frames_in_place(const torch::Tensor& frames, const pla
     const auto top = plan::floordiv(h - out_height, 2), left = plan::floordiv(w - out_width, 2);
     const auto kept = channels * out_height * out_width;
     auto flat = fb::view(frames, {fb::numel(frames)});
+    const auto index = frames.options().dtype(at::kLong);
+    const auto rows = fb::arange(top, top + out_height, index), columns = fb::arange(left, left + out_width, index);
     // Front to back: frame t lands in [t*kept, (t+1)*kept), which ends at or
     // before frame t+1's own data begins, and frame t's kept region is copied
     // out before its place is written.
     fb::plan_repeat("crop_frames", count, [&](std::int64_t t) {
-        const auto piece = fb::narrow(fb::narrow(frames.select(0, t), 1, top, out_height), 2, left, out_width).clone();
+        const auto piece = frames.select(0, t).index_select(1, rows).index_select(2, columns);
         fb::narrow(flat, 0, kept * t, kept).copy_(fb::view(piece, {kept}));
     }, fb::RepeatPasses::InPlace);
     return fb::view(fb::narrow(flat, 0, 0, kept * count), {count, channels, out_height, out_width});

@@ -5710,6 +5710,34 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     frames only on the non-causal path; its empty-input comment names LibTorch's bounds check.
   - DEPLOYED 12-25 02:34:09 to glucose (6939c969 + f5f9304b; 6bde3bd5 is a comment). This ends the P3 window
     of 22:39-02:31 (its last reading at 01:13; one discard since, this one); the P3 window restarts at 02:34.
+  - **READING 12-25 03:13 (39 min on the E60 build, store cold -- the build id changed):** 0 discards, 0 [error];
+    settle 486 / 0 / 0 / 0, offsets 493 / 0. ltx_vae_decode 74 traces, 10 template answers; the traces' reasons:
+    "no variant yet" 48, "loop ltx_upsample_by_time runs 4 passes; its bodies serve 2" 8 (a variant traced at two
+    windows has no middle: expected, §5.2a -- the first trace at four or more windows makes the middle that serves
+    every count from 2), **"guard ... at rule aten::clone" 16**, "guard at foxburrowd+0x1397d85" 4 (decode's
+    whole-or-windowed tests). Sizes seen: 504x576, 488x592, 1080x848 (121 frames, tails 0/10/20/40). pad_t's guard
+    and the head-pass splits are gone.
+  - **SECOND CAUSE (read 03:1x): the crop's piece was read through a cropped view.** The clone guard is S9's
+    (plan_trace.cpp settle_inputs -> settle_layout: every operator input's layout flags are settled -- guarded
+    where they could differ -- before the operator runs, whatever it is). `narrow(narrow(frame, 1, top, out_h), 2,
+    left, out_w).clone()`: that view's contiguity and density follow whether the cut removes columns (out_w == w)
+    and rows, the same two-symbol question the early return asked, now asked by S9 -- and with the crop always
+    running it is asked on every job. An explicit `clone(Contiguous)` would not help (S9 guards the input, not the
+    output's format). **FIX (written 03:2x):** the kept region is GATHERED from the whole frame:
+    `frames.select(0, t).index_select(1, rows).index_select(2, columns)` with `rows` / `columns` aranges made once
+    before the loop (fb::arange of Dims; the rules have aten::index_select, plan_rules.cpp:878). The whole frame
+    [3, h, w] of a contiguous clip is contiguous at every size (h, w symbols, never 1, S3), so nothing is guarded;
+    the gathers' outputs are fresh. Cost: two gathers per frame in place of one strided copy (the first gathers
+    whole rows; the intermediate [3, out_h, w] is one frame).
+  - **THE REMAINING REAL BRANCHES, computed (decode_window_frames at 121 frames, bf16, 1 GiB windows; latent h x w =
+    hw):** stage 0 res and up 1 and stage 2 res run whole below hw 32,768 / 8,192 / 8,456 (never windowed at served
+    sizes); up 3 windows above hw 1,057, res 4 and up 5 above 1,074, res 6 above 1,083; up 7, res 8 and the pixel
+    stage above 541 -- one identical formula (floor(65536 / hw) against 121), so one decision, never a split among
+    them. So a key meets three structural classes over every served size (hw <= 541: 504x576 hw 288, 488x592 hw
+    304; 541 < hw <= 1,057: 1080x848 hw 918; above 1,083: 1920x1088 hw 2,040) plus the 1,057-1,083 band (sizes
+    whose latent is 32-33 x 33); each windowed group adds its window-count classes (2, 3, then 4-or-more, which
+    serves them all once traced). This is bounded and below the limit of 8 when the clone guard is gone; the
+    P3 reading must show it (variants per ltx_vae_decode key).
   - TEST (owed): ltx_vae_decode at sizes on and off the grid (the traffic's own) must read 0
     discards, its variant count per key small and stable, settle differences 0; plan_rules_check passes.
 **P3 READING 12-25 01:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 2.5 h, undisturbed).** GET

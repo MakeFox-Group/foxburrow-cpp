@@ -125,7 +125,8 @@ for kind, k in events:
         real_pool += block
         real_growths.append((k, asked))   # ([pool-growths] says the ask, as the arena's growth_at keeps it)
     else:
-        # (a reused block the replay's free list lacks departed above already: the rule chose otherwise)
+        # (a reused block the replay's free list lacks departed above already: the rule's choice is then None or
+        #  a member of the free list, neither of which is that block)
         j = bisect.bisect_left(free, block)
         if j < len(free) and free[j] == block:
             free.pop(j)

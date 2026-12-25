@@ -3614,8 +3614,10 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                         queue_region_report_locked_({fmt::format("[pool-growths] dev={} owner={} allocations={} "
                                                                  "growths={}{}:{}", device_, owner, p.allocations,
                                                                  p.growths,
-                                                                 p.growth_at_lost ? " (incomplete: a record was lost)"
-                                                                                  : "", at), false});
+                                                                 p.growth_at_lost
+                                                                     ? fmt::format(" (incomplete: {} listed)",
+                                                                                   p.growth_at.size())
+                                                                     : std::string(), at), false});
                     }
                     queue_region_report_locked_({fmt::format("[pool-refusals] dev={} owner={} growths={}/{:.1f}MiB, "
                                                              "no block that size={}/{:.1f}MiB, past a block that "

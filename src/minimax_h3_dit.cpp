@@ -1218,16 +1218,11 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
         // THE BIAS MUST FOLLOW THE WEIGHT. It was loading at
         // l->bias.scalar_type() -- the dtype of the freshly-constructed empty
         // tensor, i.e. libtorch's fp32 default -- so every bf16 layer got an
-        // fp32 bias and at::linear threw on the first one it reached.
-        // (a bias the checkpoint lacks is missing as a weight is: left unbound it is a placeholder the first
-        //  forward would throw on)
-        if (l->bias.defined()) {
-            if (f.get(base + ".bias"))
-                put(l->bias, base + ".bias",
-                    force ? force : std::optional<c10::ScalarType>(l->weight.scalar_type()));
-            else
-                ++missing;
-        }
+        // fp32 bias and at::linear threw on the first one it reached. A bias
+        // the checkpoint lacks is missing (put counts it), as a weight is: left
+        // unbound it is a placeholder the first forward would throw on.
+        if (l->bias.defined())
+            put(l->bias, base + ".bias", force ? force : std::optional<c10::ScalarType>(l->weight.scalar_type()));
     };
 
     // ---- embedders. video/audio patch projections and the output heads are
@@ -1325,9 +1320,11 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
     if (missing > 0)
         throw std::runtime_error("minimax-h3: " + std::to_string(missing) +
                                  " tensors missing from the checkpoint");
-    ResidentTensors resident(device);
-    add_h3_dit_resident(resident, *this);
-    dit_fill.validate(resident);
+    if (dit_fill.active()) {
+        ResidentTensors resident(device);
+        add_h3_dit_resident(resident, *this);
+        dit_fill.validate(resident);
+    }
 }
 
 void add_h3_dit_resident(ResidentTensors& tensors, const torch::nn::Module& model) {

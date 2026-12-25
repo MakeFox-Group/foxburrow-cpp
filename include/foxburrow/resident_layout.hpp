@@ -59,6 +59,8 @@ public:
     // walks ResidentTensors::module; a family with loose tensors of its own walks them and passes the walk.
     void validate(const torch::nn::Module& model) const;
     void validate(const ResidentTensors& actual) const;
+    // Whether a declared slot is open (CUDA, resident): when not, validate has nothing to check.
+    [[nodiscard]] bool active() const noexcept { return layout_ != nullptr; }
 private:
     std::string name_;
     torch::Device device_;

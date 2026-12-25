@@ -118,6 +118,7 @@ struct CudaGraphSession::Impl : fb::VmmSpace::DeferredRelease {
     std::thread::id owner = std::this_thread::get_id();
     std::unique_ptr<fb::VmmSpace::CaptureBarrier> barrier;
     bool pool_prepared = false;
+    bool workspace_made = false;   // (E40: the stream's BLAS workspace made in the pool, its first allocation)
     bool warmed = false;
     bool attempted = false;
     bool begin_completed = false;
@@ -323,6 +324,7 @@ void CudaGraphSession::with_pool_warmup(const std::function<void()>& forward) {
         allocator.record_pool_use(state.device, state.pool, state.stream.stream());
         allocator.beginAllocateToPool(state.device, state.pool,
             [owner = state.owner](cudaStream_t) { return std::this_thread::get_id() == owner; });
+        make_library_workspace(*this, state.workspace_made);
         forward();
         allocator.endAllocateToPool(state.device, state.pool);
         allocator.releasePool(state.device, state.pool);
@@ -433,6 +435,33 @@ std::size_t CudaGraphSession::pool_block_count() const noexcept {
     return impl_->arena.pool_block_count(impl_->pool);
 }
 
+std::size_t CudaGraphSession::library_workspace_bytes() {
+    return std::max(at::cuda::getChosenWorkspaceSize(), at::cuda::getCUDABlasLtWorkspaceSize());
+}
+
+namespace {
+// E40: the session stream's BLAS workspace made now, with the allocator routed to the session's pool and the
+// session's stream current: before anything else of the session's, so it grows a block of its own where a plan
+// simulates it, instead of taking whichever free block its first BLAS call finds (a GEGLU block, LoRA jobs
+// 12-23..12-25). Once a session; a pool that grew otherwise than library_workspace_bytes is said, never silent.
+void make_library_workspace(CudaGraphSession& session, bool& made) {
+    if (made) return;
+    made = true;
+    const auto sum = [](const std::vector<std::size_t>& sizes) {
+        std::size_t total = 0;
+        for (const auto size : sizes) total += size;
+        return total;
+    };
+    const auto before = sum(session.pool_block_sizes());
+    (void)at::cuda::getCurrentCUDABlasHandle();
+    (void)at::cuda::getCUDABlasLtWorkspace();
+    const auto grew = sum(session.pool_block_sizes()) - before;
+    if (const auto expected = fb::align_up(CudaGraphSession::library_workspace_bytes()); grew != expected)
+        spdlog::warn("[graph-session] the stream's BLAS workspace grew the pool by {} B, its plans simulate {} B: "
+                     "the plan and the run place it differently", grew, expected);
+}
+}  // namespace
+
 std::vector<std::size_t> CudaGraphSession::pool_block_sizes() const {
     return impl_->arena.pool_block_sizes(impl_->pool);
 }
@@ -467,6 +496,7 @@ void CudaGraphSession::run_in_pool(const std::function<void()>& work) {
         allocator.record_pool_use(state.device, state.pool, state.stream.stream());
         allocator.beginAllocateToPool(state.device, state.pool,
             [owner = state.owner](cudaStream_t) { return std::this_thread::get_id() == owner; });
+        make_library_workspace(*this, state.workspace_made);
         work();
         allocator.endAllocateToPool(state.device, state.pool);
         allocator.releasePool(state.device, state.pool);

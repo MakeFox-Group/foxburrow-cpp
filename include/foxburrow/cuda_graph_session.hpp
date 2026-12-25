@@ -68,6 +68,13 @@ public:
     [[nodiscard]] bool retire_now() noexcept;
     // Nonblocking retirement progress, also called by the periodic reaper.
     static void settle_retirement() noexcept;
+    // E40: the bytes of the session stream's cuBLAS/cuBLASLt workspace. LibTorch makes a (handle, stream)'s
+    // workspace at its first BLAS call, and with workspace caching its cuBLASLt workspace shares that allocation
+    // (unified: one allocation of the larger size). The session makes it as its pool's FIRST allocation (the
+    // first run_in_pool or with_pool_warmup), held to its retirement (clearCublasWorkspacesForStream), so a plan
+    // that simulates the session's pool makes one held allocation of these bytes first; the session says at
+    // warning if its pool grew otherwise.
+    static std::size_t library_workspace_bytes();
 
 private:
     explicit CudaGraphSession(int device);

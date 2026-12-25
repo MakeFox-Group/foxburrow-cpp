@@ -2,6 +2,7 @@
 #include "foxburrow/ltx_resource_plan.hpp"
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/cuda_graph_session.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/job.hpp"
@@ -213,7 +214,11 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
     if (choices.graph) {
         auto graph = *traced;
         graph.plan.representation = "ltx-dit-cuda-graph";
-        graph.set(plan::PlanField::graph_storage_bytes, graph.get(plan::PlanField::workspace_reuse_bytes));
+        // (E40: and the session stream's BLAS workspace, its pool's first allocation, held to its end: a block of
+        //  its own beside the eager pool's)
+        graph.set(plan::PlanField::graph_storage_bytes,
+                  graph.get(plan::PlanField::workspace_reuse_bytes) +
+                      plan::Dim(static_cast<std::int64_t>(fb::align_up(CudaGraphSession::library_workspace_bytes()))));
         // (its captured graph's component is named per job by finish, from the job's capture geometry)
         // Graph replay submits the captured forward as one driver operation per
         // diffusion step.  Arithmetic is unchanged; only the thousands of

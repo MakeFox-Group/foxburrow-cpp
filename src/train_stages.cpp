@@ -3108,6 +3108,11 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
         MetaOperatorPlanningScope operators(card.cuda_index(), plan,
             fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
         const auto meta = at::TensorOptions().device(at::kMeta);
+        // (E40: the graph session's stream workspace, its pool's first allocation, held to its end -- as
+        //  CudaGraphSession makes it before the segment's state)
+        const auto session_workspace = graph
+            ? at::empty({static_cast<std::int64_t>(CudaGraphSession::library_workspace_bytes())}, meta.dtype(at::kByte))
+            : at::Tensor{};
         auto device = train::make_meta_state(layout, params.optimizer);
         train::prepare_dora(layout, params.optimizer, device, modules,
                             /*initialise=*/begin == 0 && params.init_lora.empty());

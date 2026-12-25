@@ -5463,6 +5463,11 @@ and its four audits, E49(b) and its NIT, E51), build id 249bd4e8be4eae8f, MainPI
 PASSED, run traces off (conf plan_trace_dir removed). No restart from here unless a real defect needs one: P3's
 items read their traces settle over hours of this build. P3 window start for p3c.py: 2026-12-24T23:32 UTC.**
 
+**DEPLOY 12-24 19:22 local (01:22 UTC) -- THE UNDISTURBED RUN: glucose on 7903bb5d (8f9ab715's E53 + E54, plus
+E53's per-load diagnostic and the H2D tally, three audits), build id 26e62d46c6d39d98, full plan_rules_check PASSED,
+0 error lines at start. Deployed now rather than later: P3's settling and E53's contended-load attribution both
+want one long run on one build. P3's window and p3c.py's start move here. No restart unless a real defect needs one.**
+
 **P3 READING 12-24 19:13 local (glucose on e573facc = 8f9ab715 since 18:14, 0.9 h, undisturbed).** GET /plan
 settle_checks 1,013, differences 0, refusals 0, errors 0; run_verify 24 answers, 0 misses. Log since 18:14: 0
 discards, 0 execution overdrafts, 0 undeclared, 0 overdrawn, 0 conflicts, 0 plan-proof, 0 [error]; 337 offsets

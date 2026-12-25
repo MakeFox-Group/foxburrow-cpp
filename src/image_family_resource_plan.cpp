@@ -475,7 +475,10 @@ std::vector<SlotTensor> text_layer_layout(const Qwen3Geometry& geometry, c10::Sc
 }
 
 struct TextStorage {
-    std::size_t resident = 0;
+    // The load's one weight slot, declared ("diffusion-text", E57): the embedding, every layer's tensors in
+    // registration order, the norm -- or, with the layers streamed, the embedding and the norm. Named and ordered as
+    // the loaded Qwen3Model's parameters, so the load's walk validates against it.
+    ModuleLayout loaded, loaded_streamed;
     std::size_t initial_upload = 0;
     std::size_t layer_upload = 0;
     std::size_t conversion_held = 0;
@@ -498,12 +501,18 @@ TextStorage text_storage(const ModelSource& source, const Qwen3Geometry& geometr
         const auto entry = validate(name, shape);
         if (entry.dtype != "BF16" && entry.dtype != "F16" && entry.dtype != "F32")
             throw std::logic_error("diffusion text embedding/norm requires its prepared floating representation");
-        const auto bytes = ResourceLiveness::bytes(shape, dtype);
-        storage.resident = checked_resource_add(storage.resident, aligned_device_tensor_bytes(bytes));
-        storage.initial_upload = checked_resource_add(storage.initial_upload, bytes);
+        storage.initial_upload = checked_resource_add(storage.initial_upload, ResourceLiveness::bytes(shape, dtype));
     };
-    add_resident("model.embed_tokens.weight", {geometry.vocabulary, geometry.hidden});
-    add_resident("model.norm.weight", {geometry.hidden});
+    const Shape embedding{geometry.vocabulary, geometry.hidden}, norm{geometry.hidden};
+    add_resident("model.embed_tokens.weight", embedding);
+    add_resident("model.norm.weight", norm);
+    std::vector<SlotTensor> loaded{{"embed_tokens.weight", dtype, embedding}};
+    for (int layer = 0; layer < geometry.layers; ++layer)
+        for (const auto& tensor : layout)
+            loaded.push_back({"layers." + std::to_string(layer) + "." + tensor.name, tensor.dtype, tensor.sizes});
+    loaded.push_back({"norm.weight", dtype, norm});
+    storage.loaded = tensor_layout(loaded);
+    storage.loaded_streamed = tensor_layout({{"embed_tokens.weight", dtype, embedding}, {"norm.weight", dtype, norm}});
     // Every FP8 tensor's conversion, in the run's order (the layers', each in its registration order: the layout's),
     // in one caching pool: the run converts each in the stage's execution pool, which keeps its freed temporaries'
     // blocks for the next tensor that fits them, so its scratch holds the pool they grow, not one conversion's peak
@@ -662,15 +671,15 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
                     ":query-tile:" + std::to_string(query_tile);
                 plan.streamed = depth > 0;
                 plan.prefetch_depth = depth;
-                plan.resident_weights_bytes = storage.resident;
+                const auto& loaded = plan.streamed ? storage.loaded_streamed : storage.loaded;
+                plan.resident_weights_bytes = loaded.bytes;
+                plan.resident_load_layouts.push_back({"diffusion-text", loaded.hash, loaded.bytes});
                 plan.initial_h2d_bytes = storage.initial_upload;
                 if (plan.streamed) {
                     plan.streaming_layouts.push_back({"qwen3-layer", storage.block.hash, storage.block.bytes});
                     plan.streaming_ring_bytes = streaming_ring_bytes(plan.streaming_layouts, depth, depths.ring_granule);
                     plan.h2d_bytes_per_forward = storage.layer_upload;
                 } else {
-                    plan.resident_weights_bytes = checked_resource_add(storage.resident,
-                        checked_resource_mul(storage.block.bytes, model.layers));
                     plan.initial_h2d_bytes = checked_resource_add(storage.initial_upload, storage.layer_upload);
                 }
                 plan.transient_load_bytes = storage.conversion_held;

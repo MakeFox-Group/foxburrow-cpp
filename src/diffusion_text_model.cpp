@@ -1,4 +1,5 @@
 #include "foxburrow/module_load.hpp"
+#include "foxburrow/resident_layout.hpp"   // DeclaredWeightFill: the text load's one slot
 #include "foxburrow/safetensors.hpp"   // master_from_file
 #include "foxburrow/diffusion_text_model.hpp"
 
@@ -79,31 +80,34 @@ ComponentLoaded<Qwen3Model> load_diffusion_qwen3(
                 PinnedStagingRing::instance().copy_h2d(destination.data_ptr(), value->const_data_ptr(),
                     value->nbytes(), at::cuda::getCurrentCUDAStream(target.index()).stream(), target.index());
             };
-            // (one weight slot for the resident tensors, E29: the whole model, or the embedding and norm when the
-            //  layers stream -- a CUDA target, a named tenant, no fill open (the loader holds Weights), sized by
-            //  the host master's or those two's bytes)
-            WeightFillGuard fill;
-            if (target.is_cuda() && !fb::WeightTenantScope::current().empty() && !fb::Arena::filling_on_this_thread()) {
-                const auto* embed = prepared->get("model.embed_tokens.weight");
-                const auto* norm = prepared->get("model.norm.weight");
-                // (aligned as the slot bumps: a tensor at most one alignment over its bytes)
-                const auto aligned = [](const torch::Tensor* t) {
-                    return t ? aligned_device_tensor_bytes(t->nbytes()) : std::size_t{0};
-                };
-                const std::size_t bytes = streamed ? aligned(embed) + aligned(norm)
-                    : prepared->bytes() + model->parameters().size() * aligned_device_tensor_bytes(1);
-                fill = begin_weight_fill(target, weight_fill_key(fb::WeightTenantScope::current()), bytes);
+            {
+                // ONE weight slot for the resident tensors (E29), at the plan's declared layout ("diffusion-text":
+                // the whole model, or the embedding and norm when the layers stream), validated after (E57); the
+                // adapters attach after it closes.
+                const DeclaredWeightFill fill(target, "diffusion-text", DeclaredWeightFill::Covers::part,
+                                              DeclaredWeightFill::Key::tenant);
+                upload(model->embed_tokens->weight, "model.embed_tokens.weight");
+                upload(model->norm->weight, "model.norm.weight");
+                Qwen3StreamingSource blocks;
+                blocks.host = prepared;
+                blocks.device = target;
+                blocks.dtype = target_dtype;
+                blocks.prefetch_depth = depth;
+                blocks.is_fp8_mixed = prepared->get("model.layers.0.mlp.gate_proj.weight_scale") != nullptr;
+                if (streamed) model->set_streaming_source(std::move(blocks));
+                else model->materialize_diffusion_layers(blocks);
+                if (fill.active()) {
+                    ResidentTensors resident(target);
+                    if (streamed) {
+                        // (the layers' parameters are the ring's, bound per forward: not the slot's)
+                        resident.add("embed_tokens.weight", model->embed_tokens->weight);
+                        resident.add("norm.weight", model->norm->weight);
+                    } else {
+                        resident.module(*model);
+                    }
+                    fill.validate(resident);
+                }
             }
-            upload(model->embed_tokens->weight, "model.embed_tokens.weight");
-            upload(model->norm->weight, "model.norm.weight");
-            Qwen3StreamingSource blocks;
-            blocks.host = prepared;
-            blocks.device = target;
-            blocks.dtype = target_dtype;
-            blocks.prefetch_depth = depth;
-            blocks.is_fp8_mixed = prepared->get("model.layers.0.mlp.gate_proj.weight_scale") != nullptr;
-            if (streamed) model->set_streaming_source(std::move(blocks));
-            else model->materialize_diffusion_layers(blocks);
             const auto factors = factor_owner.lock();
             if (needs_factors && !factors) throw std::logic_error("Anima text factors expired before loading");
             if (factors && !factors->records.empty()) {

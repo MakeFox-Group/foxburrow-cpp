@@ -4766,7 +4766,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 (!pool.region || std::this_thread::get_id() == pool.region->thread);
             pool_blocks_.emplace(s.base, PoolBlock{pool_id, s, stream, true, false, false, false, false,
                 load_phase ? foxburrow::plan::StageAllocationScope::off_phase() : 0, false,
-                std::this_thread::get_id()});
+                std::this_thread::get_id(), 0, std::this_thread::get_id(), false});   // (E45: its ordinal at the commit)
             pool.blocks.insert(s.base);
             ++pool.live_blocks;
             if (load_phase) {
@@ -4884,12 +4884,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 pool.bare_bytes += asked;
             }
             // (E45: the growth's ordinal among the pool's allocations, its bytes and its holder; the new block keeps
-            //  its ordinal and taker. A holder freed while serve() had dropped the lock is recorded freed here.)
+            //  its ordinal. A holder freed while serve() had dropped the lock is recorded freed here.)
             ++pool.allocations;
-            if (const auto made = pool_blocks_.find(s.base); made != pool_blocks_.end()) {
+            // (its taker was set when it was registered: this thread)
+            if (const auto made = pool_blocks_.find(s.base); made != pool_blocks_.end())
                 made->second.ordinal = pool.allocations;
-                made->second.taker = std::this_thread::get_id();
-            }
             try {
                 pool.growth_at.push_back(PrivatePool::GrowthAt{pool.allocations, asked, holder_ordinal});
                 if (holder_base != 0) {

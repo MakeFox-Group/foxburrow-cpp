@@ -5498,6 +5498,9 @@ h2d_transfer_scope.hpp), telescoped net of nested scopes exactly as the bytes we
 LoraBakeScope); the ring adds each copy's facts (add_component_h2d_copy), and the component load's [load] line
 says them -- "copies N (M on a fill stream), ring wait E ms event + F ms free list". The ring's own ThreadCopies and
 the loader line's addition are gone.
+AUDIT (d2fd6465): no defect (the telescoping equivalent for bytes and sound per field, no stale use, the ring's
+scope_exit once a call and noexcept, the free-list timing only on an empty list). FIXED: two stale comments
+(t_h2d_bytes, "H2D bytes"); component_h2d(), declared and never called, removed.
 
 **DEPLOY 12-24 18:14 local (00:14 UTC) -- THE UNDISTURBED RUN (again): glucose on 8f9ab715's code (E53 with its six audits,
 E54 with its audit), run traces off (conf plan_trace_dir removed). P3's window starts here; p3c.py's start moves

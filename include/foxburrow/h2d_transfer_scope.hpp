@@ -30,8 +30,6 @@ struct H2DTally {
                 std::min(a.event_wait_ns, b.event_wait_ns), std::min(a.freelist_wait_ns, b.freelist_wait_ns)};
     }
 };
-// This thread's tally so far.
-H2DTally component_h2d() noexcept;
 // Thread-local attempted weight bytes, sampled by ComponentLoadScope.
 void add_component_h2d_bytes(std::size_t bytes);
 // (E53) one staging-ring copy of this thread's: on a fill stream or not, and its buffer waits.

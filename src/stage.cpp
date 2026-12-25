@@ -84,7 +84,7 @@ thread_local std::int64_t t_nested_billed_ms = 0;
 // diffs these across its window and subtracts, so each overlay unit lands on
 // exactly one row — previously the outer row re-reported the nested scope's
 // alloc/h2d (a row's alloc_ms could exceed its own net duration). Monotone
-// per thread, snapshot-diffed like t_h2d_bytes; never reset.
+// per thread, snapshot-diffed like t_h2d; never reset.
 thread_local std::int64_t  t_nested_alloc_ms = 0;
 thread_local H2DTally      t_nested_h2d;
 // Per-thread H2D tally, fed by PinnedStagingRing::copy_h2d (bytes through H2DTransferScope, the copies' facts
@@ -453,7 +453,6 @@ void add_component_h2d_copy(bool fill, std::uint64_t event_wait_ns, std::uint64_
     t_h2d.event_wait_ns += event_wait_ns;
     t_h2d.freelist_wait_ns += freelist_wait_ns;
 }
-H2DTally component_h2d() noexcept { return t_h2d; }
 
 LoraBakeScope::LoraBakeScope(std::vector<std::pair<std::string, std::size_t>> loras)
     : active_(t_load_active), loras_(std::move(loras)), start_ms_(0) {
@@ -501,8 +500,8 @@ LoraBakeScope::~LoraBakeScope() {
     // so the bake is charged exactly once and LOAD_UNET reports only the actual load.
     t_nested_billed_ms += total;
     // OVERLAY TWINS, telescoped exactly like ComponentLoadScope's dtor: claim this bake window's
-    // own alloc-bracket ms and ring-fed H2D bytes (net of any scope nested INSIDE the bake, which
-    // already claimed its share) so the enclosing row's alloc_ms/h2d_bytes exclude the bake window
+    // own alloc-bracket ms and ring-fed H2D tally (net of any scope nested INSIDE the bake, which
+    // already claimed its share) so the enclosing row's alloc_ms / H2D tally exclude the bake window
     // the way its duration already does. Without this, a bake that routes uploads through
     // PinnedStagingRing::copy_h2d or an alloc bracket lands them on LOAD_UNET's overlays — a row
     // whose alloc_ms exceeds its own net duration. (Today's resident bake is a bare .to(dev), so

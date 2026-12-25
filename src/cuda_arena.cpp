@@ -4452,9 +4452,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         if ((pool.execution_workspace && !making) || said) {
             // E45's census: every block of the pool at least the request's size, by why it did not serve it -- the
             // cached ones the reuse walked, the live, those behind their events (which the reuse never sees) and
-            // those too large for the reuse rule alike. One walk of the pool's blocks a growth (a pool grows tens
-            // of times a stage, its blocks as many), under the lock the reuse held. An execution pool counts it (at
-            // the carve, below); a traced growth in any pool lists it (E40: a training graph session's too).
+            // those too large for the reuse rule alike. One walk of the pool's blocks a growth, under the lock the
+            // reuse held: a stage's pool grows about fifty times and its worst seen run 568 (12-25), so the walk is
+            // tens of microseconds a growth beside the carve that follows. An execution pool counts it (at the
+            // carve, below); a traced growth in any pool lists it (E40: a training graph session's too).
             std::string held;
             for (const auto base : pool.blocks) {
                 const auto found = pool_blocks_.find(base);
@@ -4472,9 +4473,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             }
             // (the stack names where the run asks a block the plan's simulation, the same rule, did not grow)
             if (said) try {
-                    spdlog::info("[pool-growth] side=stage{} bytes={} fitting:{} stack:\n{}",
-                                 traced ? " traced=1" : "", bytes, held.empty() ? std::string(" none") : held,
-                                 c10::get_backtrace(1, 40));
+                    // (a region's own block skips the reuse, so a `cached` block beside it was not refused)
+                    spdlog::info("[pool-growth] side=stage{}{} bytes={} fitting:{} stack:\n{}",
+                                 traced ? " traced=1" : "", making ? " region=1" : "", bytes,
+                                 held.empty() ? std::string(" none") : held, c10::get_backtrace(1, 40));
                 } catch (...) {}
         }
         if (!pool.execution_workspace) lt = Lifetime::Pool;
@@ -4795,8 +4797,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             const auto asked = align_up(bytes);
             ++pool.growths;
             pool.growth_bytes += asked;
-            // (`cached` is never set: a block the reuse could take is taken, and the census names every other
-            //  block by an earlier state -- fitting_block_state_locked_'s order)
+            // (`cached` is not expected here: a block the reuse could take is taken, and the census names every
+            //  other block by an earlier state -- fitting_block_state_locked_'s order. One counted would be a cached
+            //  block missing from cached_by_size, which no path makes today: the count would show it.)
             for (std::size_t i = 0; i < kBlockRefusals; ++i)
                 if (passed[i]) {
                     ++pool.refused_growths[i];

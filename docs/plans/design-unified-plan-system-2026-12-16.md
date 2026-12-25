@@ -5914,6 +5914,19 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     are gone (one census, not two). The traced listing walks the same census for any pool, so a training graph
     session's traced growths still list. Cost: one walk of the pool's blocks a growth, under the lock the reuse
     already holds (pools hold tens to hundreds of blocks; 47 growths a normal stage).
+  - AUDIT 1 (65558e1b): no behaviour bug. FIXED (this commit):
+    - A region's own growth (`making`) skips the reuse, so its traced listing could name a block `cached` that
+      was never refused. That listing now reads `region=1`, and the header says only that listing can name one.
+    - The cost comment said "tens of growths"; the worst run seen is 568 (tens of microseconds a growth). Reworded.
+    - The count's "`cached` is never set" now reads "not expected": a cached block missing from cached_by_size
+      would be counted, and no path makes one today.
+    - The enum comment now says the census covers only blocks at least the request's size, and what too-large
+      means.
+    - KEPT: the census runs at every execution-pool growth, where the old pending walk skipped an empty pending
+      table. That cost is measured above as negligible; an early break was judged not worth the code.
+    - NOTE ON THE TEXT ABOVE: E45's earlier entries quote the old line, "past a fitting block: ...". From 65558e1b
+      the line reads "no block that size=N/MiB, past a block that size: ...", and the reuse-walk and pending-walk
+      counting they describe is replaced by the census.
   - WHAT THE NEXT OCCURRENCE WILL SAY: `live` means the run's live set outgrew the simulation's (a tensor freed
     later than the program says, or held by work on another lane); `uncached` means frees in transit
     (capture-deferred, or between free and index); `too-large` or `no block that size` means the pool's blocks

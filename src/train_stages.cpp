@@ -1,6 +1,7 @@
 // Training job stages. See train_job.hpp for how a training job relates to a
 // generation job, and train_state.hpp for the trainable state.
 
+#include "foxburrow/cuda_arena.hpp"   // fb::TracedPoolGrowth
 #include "foxburrow/pixel_encoding.hpp"
 #include "foxburrow/safetensors.hpp"   // master_from_file
 #include "foxburrow/failure.hpp"
@@ -705,7 +706,9 @@ void write_preview(const TrainJob& job, const std::string& tag, int sample, int 
 // whole simulated pool, StageResourcePlan::simulated_pool), unsimulated (the
 // real pool's blocks the simulation did not grow, E40), traced-not-grown (the
 // sizes an earlier segment found unsimulated that this one's pool never grew:
-// the trace armed for them said nothing).
+// the trace armed for them said nothing), traced-holder-live (the bytes of the
+// traced growths' holders still live at the segment's end: freed only at the
+// session's teardown, their [pool-growth-holder] line then carries its stack).
 void log_pool_histogram(const char* side, const std::string& job, int begin, int end,
                         const std::vector<std::size_t>& sizes) {
     std::map<std::size_t, int> histogram;
@@ -1755,7 +1758,7 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
     try {
         // (the sizes armed at the segment's start that its pool never grew; the run's word was consumed there,
         //  so a comparison that throws leaves nothing stale; a line that cannot be said costs only itself)
-        // (and the traced growths' holders still live: never freed, so no [pool-growth-holder] line said them)
+        // (and the traced growths' holders still live: not freed yet, so no [pool-growth-holder] line said them)
         if (session) try {
             const auto traced = session->traced_pool_growth();
             if (!traced.unsaid.empty()) log_pool_histogram("traced-not-grown", job.id(), begin, end, traced.unsaid);
@@ -1763,7 +1766,8 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
                 log_pool_histogram("traced-holder-live", job.id(), begin, end, traced.holders_live);
         } catch (...) {
             try {
-                spdlog::warn("[train-pool] job={} steps={}..{} the traced sizes not grown could not be read",
+                spdlog::warn("[train-pool] job={} steps={}..{} the trace's unsaid sizes and live holders could "
+                             "not be read",
                              job.id(), begin, end);
             } catch (...) {}
         }

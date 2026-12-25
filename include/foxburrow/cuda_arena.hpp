@@ -60,8 +60,9 @@ class StageCursor;   // (plan_offsets.hpp: E23 step 9's walk of a stage's progra
 namespace fb {
 
 // (E40) What a pool's growth trace (Arena::trace_pool_growth) has not said yet: the sizes it armed that no growth
-// has said (ascending), and the bytes of each traced growth's holder still live (ascending) -- one never freed logs
-// no [pool-growth-holder] line, so its absence is said here rather than read as a lost line.
+// has said (ascending), and the bytes of each traced growth's holder still live (ascending) -- one not yet freed
+// has logged no [pool-growth-holder] line, so its absence is said here rather than read as a lost line (its free,
+// at the pool owner's teardown, logs the teardown's stack).
 struct TracedPoolGrowth {
     std::vector<std::size_t> unsaid, holders_live;
 };
@@ -1922,7 +1923,8 @@ private:
         // with its stack, `[pool-growth-holder]` -- the growth's stack says who asked, this one what let go of the
         // block the simulation had free by then. The mark is set at the census, before the carve: a growth the
         // carve then refuses or unwinds (retried untraced, its size spent) leaves its holder marked, its line
-        // already said. Never freed (held to the arena's end), it is named by traced_pool_growth instead.
+        // already said. Still live when its pool's owner reads traced_pool_growth (a training segment's end), it
+        // is named there; its free, at the session's teardown, then logs the teardown's stack.
         std::size_t ordinal = 0;
         std::thread::id taker;
         bool holder = false;

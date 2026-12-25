@@ -5333,6 +5333,20 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   DEPLOYED 12-24 21:1x (4ba682d1; full plan_rules_check PASSED on f7bcd5d0's build, store check on 4ba682d1's). MOSS's
   Qwen3 text (diffusion_text_model.cpp) is E57's last loader: its plan sizes from geometry (text_storage), never a
   Meta module, so its declared layout needs the walk's names from that geometry -- designed next.
+  QWEN3 DIFFUSION TEXT WRITTEN (e483c84d; Anima / Flux2 / Z-Image -- MOSS's text is its own loader, outside this
+  path): text_storage declares "diffusion-text" from geometry -- kQwen3EmbeddingWeight, then "layers.N." + each
+  text_layer_layout name (Qwen3DecoderLayer's registration order), then kQwen3NormWeight, at the plan's dtype (the
+  run converts FP8 layers to it); streamed, the embedding and norm only -- its resident bytes that layout's. The load
+  opens DeclaredWeightFill (Covers::part: the factors' bytes ride beside it, Key::tenant) around the embedding, norm
+  and layers, validates (resident: the module walk; streamed: the two by the same names), and closes it before the
+  adapters attach (they overflowed the slot's end before). Built (full plan_rules_check PASSED), not deployed alone
+  (P3's undisturbed run). AUDIT: no HIGH/MEDIUM -- the run's named_parameters order and names traced equal to the
+  plan's (pre-order: embed_tokens, layers.N in registration order, norm; no buffers; bias undefined; no quantised
+  buffers on this path), dtypes the plan's (family_compute_dtype on both), bytes as before for the layers and now
+  exact for an FP8 master (the old size read the master's FP8 bytes, under the bf16 load). FIXED (2ac817c0): NIT --
+  the streamed slot's two names defined once (qwen3_geometry.hpp) for plan and load; NIT -- the comment says the
+  streamed walk; NIT -- include order. KEPT: LOW -- a nested fill or an empty tenant is now said by begin_weight_fill
+  (joined / skipped, as before, but logged), no loader nests one.
 - [ ] **E58** written 2e35e7d1 (21:0x): FullPrecisionDowns -- a module's chunks share each source LoRA part's fp32
   `down` and alpha, uploaded by the first chunk that touches the part; the Meta replay walks the same code, so the
   priced uploads fall with the run's. Building with its audit.

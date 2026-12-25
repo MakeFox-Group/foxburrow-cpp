@@ -4120,6 +4120,15 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
     auto& pool = private_pools_.at(block.pool);
     block.live = false;
     --pool.live_blocks;
+    if (block.trace_free) {
+        // (E40: a traced growth's holder freed: what let go of it, by its stack; once)
+        block.trace_free = false;
+        try {
+            spdlog::info("[pool-growth-holder] side=stage freed bytes={}#{}{} stack:\n{}", block.span.bytes,
+                         block.ordinal, std::this_thread::get_id() != block.taker ? " other-thread=1" : "",
+                         c10::get_backtrace(1, 40));
+        } catch (...) {}
+    }
     if (block.holder) {
         // (E45: a growth's holder freed: when, among the pool's allocations, and by whom)
         block.holder = false;
@@ -4487,11 +4496,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
             note_run_allocation_locked_(pool, reuse_asked, block.span, walked, false);
-            if (pool.execution_workspace) {
-                // (E45: the reuse's ordinal, kept by the block with its taker for a growth that names it holder)
-                block.ordinal = ++pool.allocations;
-                block.taker = std::this_thread::get_id();
-            }
+            // (E45: the reuse's ordinal in an execution pool, kept by the block for a growth that names it holder;
+            //  its taker in any pool, for a holder's free: E40's traced growths name holders in any pool)
+            if (pool.execution_workspace) block.ordinal = ++pool.allocations;
+            block.taker = std::this_thread::get_id();
             out.fail = VmmSpace::Fail::ok;
             out.span = block.span;
             // (the pool trace's other half: a smaller request taking a block of the traced size is invisible to
@@ -4531,9 +4539,12 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 const auto state = fitting_block_state_locked_(pool, base, found->second, reuse_asked, stream);
                 passed[static_cast<std::size_t>(state)] = true;
                 held_any = true;
-                if (const auto& b = found->second; pool.execution_workspace && state == BlockRefusal::live &&
-                    b.ordinal != 0 && (holder_base == 0 || b.span.bytes < holder_bytes ||
-                                       (b.span.bytes == holder_bytes && b.ordinal < holder_ordinal))) {
+                // (the holder: an execution pool's growth (a region's own block, ordinal 0, never), or a said one in
+                //  any pool -- a graph pool counts no ordinals, so its first smallest live block)
+                if (const auto& b = found->second; state == BlockRefusal::live &&
+                    (pool.execution_workspace ? b.ordinal != 0 : said) &&
+                    (holder_base == 0 || b.span.bytes < holder_bytes ||
+                     (b.span.bytes == holder_bytes && b.ordinal < holder_ordinal))) {
                     holder_base = base;
                     holder_ordinal = b.ordinal;
                     holder_bytes = b.span.bytes;
@@ -4544,12 +4555,18 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                             kBlockRefusalNames[static_cast<std::size_t>(state)]);
                     } catch (...) {}
             }
+            // (E40: a traced growth's holder logs its free's stack, once -- marked under this lock while it is live)
+            if (traced && holder_base != 0)
+                if (const auto h = pool_blocks_.find(holder_base); h != pool_blocks_.end()) h->second.trace_free = true;
             // (the stack names where the run asks a block the plan's simulation, the same rule, did not grow)
             if (said) try {
                     // (a region's own block skips the reuse, so a `cached` block beside it was not refused)
-                    spdlog::info("[pool-growth] side=stage{}{} bytes={} fitting:{} stack:\n{}",
+                    spdlog::info("[pool-growth] side=stage{}{} bytes={} fitting:{} holder={} stack:\n{}",
                                  traced ? " traced=1" : "", making ? " region=1" : "", bytes,
-                                 held.empty() ? std::string(" none") : held, c10::get_backtrace(1, 40));
+                                 held.empty() ? std::string(" none") : held,
+                                 holder_base == 0 ? std::string("none")
+                                                  : fmt::format("{}#{}", holder_bytes, holder_ordinal),
+                                 c10::get_backtrace(1, 40));
                 } catch (...) {}
         }
         if (!pool.execution_workspace) lt = Lifetime::Pool;

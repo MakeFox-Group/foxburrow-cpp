@@ -67,6 +67,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <map>
 #include <future>
 #include <random>
 #include <sstream>
@@ -849,13 +850,19 @@ std::vector<SourcePart> source_parts(const std::string& module, std::int64_t out
     return {{"diffusion_model." + module, 0, out}};
 }
 
+// A source LoRA's `down` for one part of a module, uploaded once at fp32, and its alpha: the same for every chunk of
+// the module's rows, so a module's chunks share them (keyed by the LoRA's index and the part's stem), E58.
+struct FullPrecisionDown { torch::Tensor down; float alpha = 0; };
+using FullPrecisionDowns = std::map<std::pair<std::size_t, std::string>, FullPrecisionDown>;
+
 // Rows [r0, r0 + n) of `module` at full precision, fp32 on `device`, unrotated:
 // the bf16 source's rows with the source's own LoRAs merged exactly as
 // tools/moss_bake_lora.py merged them before quantising the file (fp32,
 // strength * alpha / rank). A planning replay (meta device) allocates the same
-// tensors from the headers.
+// tensors from the headers. `downs`: the module's, filled by its first chunk.
 torch::Tensor full_precision_rows(const MossFullPrecisionFiles& full, const std::string& module, std::int64_t out,
-                                  std::int64_t in, std::int64_t r0, std::int64_t n, torch::Device device) {
+                                  std::int64_t in, std::int64_t r0, std::int64_t n, torch::Device device,
+                                  FullPrecisionDowns& downs) {
     const bool meta = device.is_meta();
     const auto& sources = *full.sources;
     const auto key = module + ".weight";
@@ -884,27 +891,32 @@ torch::Tensor full_precision_rows(const MossFullPrecisionFiles& full, const std:
                 down_entry->shape[1] != in || up_entry->shape[0] != part.rows || up_entry->shape[1] != down_entry->shape[0])
                 throw std::runtime_error("MOSS full-precision LoRA " + source.path().string() + " does not fit " + part.stem);
             const auto rank = down_entry->shape[0];
-            float alpha = static_cast<float>(rank);
-            torch::Tensor down, up;
-            if (meta) {
-                // (as the run makes them: uploaded as stored, then at fp32)
-                const auto stored = [&](const auto& entry) {
-                    return torch::TensorOptions().dtype(safetensors_dtype_to_torch(entry->dtype));
-                };
-                down = meta_upload({rank, in}, stored(down_entry)).to(torch::kFloat32);
-                up = meta_upload({hi - lo, rank}, stored(up_entry)).to(torch::kFloat32);
-            } else {
-                auto& file = *full.loras.at(index);
-                const auto down_key = part.stem + ".lora_down.weight", up_key = part.stem + ".lora_up.weight";
-                down = transfer_prepared_tensor(file.materialize_ready(down_key, safetensors_dtype_to_torch(down_entry->dtype)),
-                                                device).to(torch::kFloat32);
-                up = transfer_prepared_tensor(file.materialize_ready(up_key, safetensors_dtype_to_torch(up_entry->dtype))
-                                                  .narrow(0, lo - part.row0, hi - lo), device).to(torch::kFloat32);
-                if (const auto alpha_entry = source.get(part.stem + ".alpha"))
-                    alpha = file.materialize_ready(part.stem + ".alpha", safetensors_dtype_to_torch(alpha_entry->dtype))
-                                .to(torch::kFloat32).item<float>();
+            // (as the run makes them: uploaded as stored, then at fp32; on Meta, from the headers)
+            const auto stored = [&](const auto& entry) { return safetensors_dtype_to_torch(entry->dtype); };
+            auto [found, first] = downs.try_emplace({index, part.stem});
+            auto& held = found->second;
+            if (first) {
+                held.alpha = static_cast<float>(rank);
+                if (meta) {
+                    held.down = meta_upload({rank, in}, torch::TensorOptions().dtype(stored(down_entry)))
+                                    .to(torch::kFloat32);
+                } else {
+                    auto& file = *full.loras.at(index);
+                    held.down = transfer_prepared_tensor(
+                        file.materialize_ready(part.stem + ".lora_down.weight", stored(down_entry)), device)
+                                    .to(torch::kFloat32);
+                    if (const auto alpha_entry = source.get(part.stem + ".alpha"))
+                        held.alpha = file.materialize_ready(part.stem + ".alpha", stored(alpha_entry))
+                                         .to(torch::kFloat32).item<float>();
+                }
             }
-            rows.narrow(0, lo - r0, hi - lo).addmm_(up, down, 1.0, strength * alpha / static_cast<float>(rank));
+            const auto up = meta
+                ? meta_upload({hi - lo, rank}, torch::TensorOptions().dtype(stored(up_entry))).to(torch::kFloat32)
+                : transfer_prepared_tensor(full.loras.at(index)->materialize_ready(part.stem + ".lora_up.weight",
+                                               stored(up_entry)).narrow(0, lo - part.row0, hi - lo), device)
+                      .to(torch::kFloat32);
+            rows.narrow(0, lo - r0, hi - lo)
+                .addmm_(up, held.down, 1.0, strength * held.alpha / static_cast<float>(rank));
         }
     }
     return rows;
@@ -950,9 +962,10 @@ void merge_module(nn::LinearImpl& linear, const MossBakeModule& m,
             if (records[i]->A.defined() && records[i]->B.defined() && !records[i]->D.defined())
                 rotated[i] = rotate_rows(up(records[i]->A), m.in);
         const auto step = merge_chunk_rows(m.out, m.in);
+        FullPrecisionDowns downs;   // (the module's source-LoRA downs, uploaded by its first chunk)
         for (std::int64_t r0 = 0; r0 < m.out; r0 += step) {
             const auto n = std::min(step, m.out - r0);
-            auto rows = rotate_rows(full_precision_rows(*full, m.name, m.out, m.in, r0, n, device), m.in);
+            auto rows = rotate_rows(full_precision_rows(*full, m.name, m.out, m.in, r0, n, device, downs), m.in);
             auto stored = linear.weight_int8.narrow(0, r0, n);
             auto stored_scale = scales.narrow(0, r0, n);
             for (std::size_t i = 0; i < records.size(); ++i) {
@@ -1448,7 +1461,8 @@ std::vector<LoraPreparationTarget> dit_lora_targets(const PreparedGenerateHost& 
             return torch::empty(entry->shape, torch::TensorOptions().device(torch::kMeta).dtype(dtype));
         if (int8 && full) {
             const auto out = entry->shape.at(0), in = entry->shape.at(1);
-            return full_precision_rows(*full, module, out, in, 0, out, device).to(dtype);
+            FullPrecisionDowns downs;
+            return full_precision_rows(*full, module, out, in, 0, out, device, downs).to(dtype);
         }
         if (int8) {
             auto weight = resident->materialize(key).to(device);
